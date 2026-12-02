@@ -342,7 +342,7 @@ pub fn TerminalStage(
 
     view! {
         <main
-            class="fixed top-0 left-0 right-0 bottom-[var(--kb-inset,0px)] z-[1] pt-[72px] px-6 pb-[86px] max-sm:pt-[68px] max-sm:px-2.5 max-sm:pb-[78px] [[data-kb=open]_&]:pb-2.5 flex bg-canvas overscroll-contain"
+            class="fixed top-0 left-0 right-0 bottom-[var(--kb-inset,0px)] z-[1] pt-[72px] px-6 pb-[86px] max-sm:pt-[68px] max-sm:px-2.5 max-sm:pb-[78px] [[data-kb=open]_&]:pb-2.5 flex bg-term-bg overscroll-contain"
             on:click=move |_| {
                 on_backdrop_click.run(());
                 handle_stage_click(paste_ref, grid);

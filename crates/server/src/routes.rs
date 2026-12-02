@@ -38,6 +38,8 @@ pub struct ServerContext {
 pub fn build_router(context: Arc<ServerContext>) -> Router {
     Router::new()
         .route("/", get(assets::index))
+        .route("/p/{*rest}", get(assets::index))
+        .route("/projects/{*rest}", get(assets::index))
         .route("/assets/style.css", get(assets::style))
         .route("/assets/beamshift_web.js", get(assets::wasm_js))
         .route("/assets/beamshift_web_bg.wasm", get(assets::wasm_binary))

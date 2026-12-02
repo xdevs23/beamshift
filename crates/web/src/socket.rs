@@ -65,7 +65,6 @@ pub struct RevSignals {
     pub projects: WriteSignal<u64>,
     pub tabs: WriteSignal<u64>,
     pub goals: WriteSignal<u64>,
-    pub ideas: WriteSignal<u64>,
     pub terminal_sync: WriteSignal<u64>,
 }
 
@@ -522,7 +521,6 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             revs.projects.update(|rev| *rev = rev.wrapping_add(1));
             revs.tabs.update(|rev| *rev = rev.wrapping_add(1));
             revs.goals.update(|rev| *rev = rev.wrapping_add(1));
-            revs.ideas.update(|rev| *rev = rev.wrapping_add(1));
             if is_reconnect {
                 revs.terminal_sync.update(|rev| *rev = rev.wrapping_add(1));
             }
@@ -534,7 +532,6 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             revs.projects.update(|rev| *rev = rev.wrapping_add(1));
             revs.tabs.update(|rev| *rev = rev.wrapping_add(1));
             revs.goals.update(|rev| *rev = rev.wrapping_add(1));
-            revs.ideas.update(|rev| *rev = rev.wrapping_add(1));
         }
         ServerMessage::Changed {
             topic: ChangeTopic::Projects,
@@ -555,13 +552,7 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             goals.update(|rev| *rev = rev.wrapping_add(1));
         }
         ServerMessage::Changed {
-            topic: ChangeTopic::Ideas,
-        } => {
-            let ideas = handle.controller.borrow().revs.ideas;
-            ideas.update(|rev| *rev = rev.wrapping_add(1));
-        }
-        ServerMessage::Changed {
-            topic: ChangeTopic::Ledger | ChangeTopic::Unknown,
+            topic: ChangeTopic::Ideas | ChangeTopic::Ledger | ChangeTopic::Unknown,
         }
         | ServerMessage::Pong { .. }
         | ServerMessage::Unknown => {}

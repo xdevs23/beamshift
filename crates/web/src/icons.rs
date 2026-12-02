@@ -120,22 +120,45 @@ pub fn IconGitBranch(#[prop(optional)] class: &'static str) -> impl IntoView {
 }
 
 #[component]
-pub fn IconTarget() -> impl IntoView {
+pub fn IconMessageSquare(#[prop(optional)] class: &'static str) -> impl IntoView {
+    let cls = icon_class(class);
     view! {
-        <svg class=ICON_SVG viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="12" cy="12" r="9"/>
-            <circle cx="12" cy="12" r="5"/>
-            <circle cx="12" cy="12" r="1.5"/>
+        <svg class=cls viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
         </svg>
     }
 }
 
 #[component]
-pub fn IconLightbulb() -> impl IntoView {
+pub fn IconColumns(#[prop(optional)] class: &'static str) -> impl IntoView {
+    let cls = icon_class(class);
     view! {
-        <svg class=ICON_SVG viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M9 18h6M10 21h4"/>
-            <path d="M12 3a6 6 0 0 0-3.5 10.9c.7.5 1.2 1.3 1.3 2.1h4.4c.1-.8.6-1.6 1.3-2.1A6 6 0 0 0 12 3Z"/>
+        <svg class=cls viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="4" width="5" height="16" rx="1.5"/>
+            <rect x="10" y="4" width="5" height="11" rx="1.5"/>
+            <rect x="17" y="4" width="4" height="14" rx="1.5"/>
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconTerminal(#[prop(optional)] class: &'static str) -> impl IntoView {
+    let cls = icon_class(class);
+    view! {
+        <svg class=cls viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m4 17 6-6-6-6"/>
+            <path d="M12 19h8"/>
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconRadar(#[prop(optional)] class: &'static str) -> impl IntoView {
+    let cls = icon_class(class);
+    view! {
+        <svg class=cls viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <circle cx="12" cy="12" r="3"/>
         </svg>
     }
 }
@@ -170,9 +193,10 @@ pub fn IconMonitor() -> impl IntoView {
 }
 
 #[component]
-pub fn IconStop() -> impl IntoView {
+pub fn IconStop(#[prop(optional)] class: &'static str) -> impl IntoView {
+    let cls = icon_class(class);
     view! {
-        <svg class=ICON_SVG viewBox="0 0 24 24" aria-hidden="true">
+        <svg class=cls viewBox="0 0 24 24" aria-hidden="true">
             <rect x="6" y="6" width="12" height="12" rx="2"/>
         </svg>
     }

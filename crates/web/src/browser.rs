@@ -20,6 +20,8 @@ struct BrowserState {
     url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
     editing_project: Memo<Option<ProjectRecord>>,
+    dir: RwSignal<Option<String>>,
+    show_hidden: RwSignal<bool>,
     listing: RwSignal<Option<FsBrowseResponse>>,
     loading: RwSignal<bool>,
     browse_error: RwSignal<Option<String>>,
@@ -57,6 +59,8 @@ impl BrowserState {
             url_state,
             set_url_state,
             editing_project,
+            dir: RwSignal::new(None),
+            show_hidden: RwSignal::new(false),
             listing: RwSignal::new(None),
             loading: RwSignal::new(false),
             browse_error: RwSignal::new(None),
@@ -87,11 +91,11 @@ pub fn ProjectFormSheet(
     setup_browse_effect(st);
 
     let close_sheet = Callback::new(move |()| {
+        st.dir.set(None);
+        st.show_hidden.set(false);
         set_url_state.update(|state| {
             state.view = SheetView::None;
             state.edit_project = None;
-            state.dir = None;
-            state.show_hidden = false;
         });
     });
 
@@ -117,7 +121,7 @@ pub fn ProjectFormSheet(
         if st.browse_error.get_untracked().is_some() {
             st.browse_error.set(None);
         }
-        set_url_state.update(|state| state.dir = Some(target));
+        st.dir.set(Some(target));
     });
 
     let go_back = Callback::new(move |()| {
@@ -127,7 +131,7 @@ pub fn ProjectFormSheet(
             st.filter.set(String::new());
             st.editing_path.set(false);
             st.browse_error.set(None);
-            set_url_state.update(|state| state.dir = Some(target));
+            st.dir.set(Some(target));
         }
     });
 
@@ -196,11 +200,9 @@ fn BrowserHeader(st: BrowserState, on_close: Callback<()>) -> impl IntoView {
                 type="button"
                 class="group flex items-center gap-2.5 h-9 px-2.5 rounded-[7px] text-[13px] text-text-muted hover:bg-glass-hover hover:text-text whitespace-nowrap cursor-pointer max-sm:col-start-2 max-sm:row-start-2 max-sm:justify-self-end"
                 role="switch"
-                aria-checked=move || if st.url_state.get().show_hidden { "true" } else { "false" }
+                aria-checked=move || if st.show_hidden.get() { "true" } else { "false" }
                 on:click=move |_| {
-                    st.set_url_state.update(|state| {
-                        state.show_hidden = !state.show_hidden;
-                    });
+                    st.show_hidden.update(|flag| *flag = !*flag);
                 }
             >
                 <span>"Hidden files"</span>
@@ -235,7 +237,7 @@ fn BrowserToolbar(
             .listing
             .get_untracked()
             .map(|data| data.current_path)
-            .or_else(|| st.url_state.get_untracked().dir)
+            .or_else(|| st.dir.get_untracked())
             .unwrap_or_else(|| String::from("/"));
         st.path_input.set(current);
         st.editing_path.set(true);
@@ -668,7 +670,7 @@ fn setup_reset_effects(st: BrowserState) {
         let next_key = match state.view {
             SheetView::AddProject => Some(String::from("add")),
             SheetView::EditProject => state.edit_project.as_ref().map(|id| format!("edit:{id}")),
-            SheetView::None | SheetView::Goals | SheetView::Ideas => None,
+            SheetView::None | SheetView::Goals => None,
         };
         if next_key == st.initialized_key.get_untracked() {
             return;
@@ -681,23 +683,26 @@ fn setup_reset_effects(st: BrowserState) {
         st.filter.set(String::new());
         st.editing_path.set(false);
         st.history.set(Vec::new());
+        st.show_hidden.set(false);
 
         match state.view {
             SheetView::AddProject => {
                 st.name_input.set(String::new());
                 st.name_touched.set(false);
+                st.dir.set(None);
             }
             SheetView::EditProject => {
                 if let Some(project) = st.editing_project.get() {
                     st.name_input.set(project.name.clone());
                     st.name_touched.set(true);
-                    if state.dir.is_none() {
-                        st.set_url_state
-                            .update(|current| current.dir = Some(project.root_path));
-                    }
+                    st.dir.set(Some(project.root_path));
+                } else {
+                    st.dir.set(None);
                 }
             }
-            SheetView::None | SheetView::Goals | SheetView::Ideas => {}
+            SheetView::None | SheetView::Goals => {
+                st.dir.set(None);
+            }
         }
     });
 
@@ -707,9 +712,8 @@ fn setup_reset_effects(st: BrowserState) {
         {
             st.name_input.set(project.name.clone());
             st.name_touched.set(true);
-            if st.url_state.get_untracked().dir.is_none() {
-                st.set_url_state
-                    .update(|current| current.dir = Some(project.root_path));
+            if st.dir.get_untracked().is_none() {
+                st.dir.set(Some(project.root_path));
             }
         }
     });
@@ -719,7 +723,7 @@ fn setup_browse_effect(st: BrowserState) {
     let query = Memo::new(move |_| {
         let state = st.url_state.get();
         matches!(state.view, SheetView::AddProject | SheetView::EditProject)
-            .then_some((state.dir, state.show_hidden))
+            .then_some((st.dir.get(), st.show_hidden.get()))
     });
 
     let _loader = Effect::new(move |_| {
@@ -768,7 +772,7 @@ fn submit_project_form(
         .listing
         .get_untracked()
         .map(|data| data.current_path)
-        .or_else(|| st.url_state.get_untracked().dir)
+        .or_else(|| st.dir.get_untracked())
     else {
         st.form_error
             .set(Some(String::from("Pick a folder on the server first.")));
@@ -845,14 +849,14 @@ fn delete_editing_project(st: BrowserState, on_toast: Callback<(String, bool)>) 
         st.submitting.set(false);
         match result {
             Ok(()) => {
+                st.dir.set(None);
+                st.show_hidden.set(false);
                 st.set_url_state.update(|state| {
                     if state.project.as_deref() == Some(id.as_str()) {
                         state.project = None;
                     }
                     state.view = SheetView::None;
                     state.edit_project = None;
-                    state.dir = None;
-                    state.show_hidden = false;
                 });
                 on_toast.run((format!("Removed {removed_name}"), false));
             }

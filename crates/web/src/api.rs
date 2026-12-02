@@ -4,10 +4,10 @@ use std::error::Error;
 use std::fmt;
 
 use beamshift_contracts::{
-    ApiErrorResponse, AttachTodoRequest, CreateGoalRequest, CreateIdeaRequest,
-    CreateProjectRequest, EditGoalRequest, FsBrowseResponse, GoalRecord, IdeaRecord,
-    MarkGoalDoneRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, SetDependencyRequest,
-    SetPriorityRequest, TabSummary, UpdateProjectRequest, VmCatalogResponse,
+    ApiErrorResponse, AttachTodoRequest, CreateGoalRequest, CreateProjectRequest, EditGoalRequest,
+    FsBrowseResponse, GoalRecord, MarkGoalDoneRequest, OpenTabRequest, OpenTabResponse,
+    ProjectRecord, SetDependencyRequest, SetPriorityRequest, TabSummary, UpdateProjectRequest,
+    VmCatalogResponse,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -193,31 +193,6 @@ pub async fn attach_goal_todo(
 pub async fn detach_goal_todo(goal_id: i64, entry_number: &str) -> Result<(), ClientApiError> {
     let encoded_entry = encode_path_segment(entry_number);
     let url = format!("/api/goals/{goal_id}/todos/{encoded_entry}");
-    send_json::<()>("DELETE", &url, None).await
-}
-
-pub async fn fetch_ideas(project_id: &str) -> Result<Vec<IdeaRecord>, ClientApiError> {
-    let encoded_id = encode_path_segment(project_id);
-    let url = format!("/api/projects/{encoded_id}/ideas");
-    get_json(&url).await
-}
-
-pub async fn create_idea(
-    project_id: &str,
-    payload: &CreateIdeaRequest,
-) -> Result<IdeaRecord, ClientApiError> {
-    let encoded_id = encode_path_segment(project_id);
-    let url = format!("/api/projects/{encoded_id}/ideas");
-    post_json(&url, payload).await
-}
-
-pub async fn relink_idea_to_project(idea_id: i64) -> Result<(), ClientApiError> {
-    let url = format!("/api/ideas/{idea_id}/relink-project");
-    send_json::<()>("POST", &url, None).await
-}
-
-pub async fn delete_idea(idea_id: i64) -> Result<(), ClientApiError> {
-    let url = format!("/api/ideas/{idea_id}");
     send_json::<()>("DELETE", &url, None).await
 }
 

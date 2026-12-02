@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use beamshift_core::store::{Migration, SchemaVersion};
+
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: SchemaVersion::new(1),
+        name: "init_schema_migrations",
+        sql: "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at INTEGER NOT NULL
+        ) STRICT;",
+    },
+    Migration {
+        version: SchemaVersion::new(2),
+        name: "create_projects_table",
+        sql: "CREATE TABLE projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            root_path TEXT NOT NULL UNIQUE,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;",
+    },
+    Migration {
+        version: SchemaVersion::new(3),
+        name: "create_goals_tables",
+        sql: "CREATE TABLE goals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            number INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            priority INTEGER,
+            depends_on_id INTEGER REFERENCES goals(id) ON DELETE SET NULL,
+            done_evidence TEXT,
+            done_at INTEGER,
+            cleared_at INTEGER,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(project_id, number)
+        ) STRICT;
+        CREATE INDEX idx_goals_project ON goals(project_id);
+        CREATE TABLE goal_todos (
+            goal_id INTEGER NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+            entry_number TEXT NOT NULL,
+            title TEXT NOT NULL,
+            attached_at INTEGER NOT NULL,
+            PRIMARY KEY(goal_id, entry_number)
+        ) STRICT;",
+    },
+    Migration {
+        version: SchemaVersion::new(4),
+        name: "create_ideas_table",
+        sql: "CREATE TABLE ideas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            link_kind TEXT NOT NULL,
+            entry_number TEXT,
+            goal_id INTEGER REFERENCES goals(id) ON DELETE SET NULL,
+            was_for_kind TEXT,
+            was_for_label TEXT,
+            words TEXT NOT NULL,
+            recorded_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_ideas_project ON ideas(project_id);
+        CREATE INDEX idx_ideas_goal ON ideas(goal_id);",
+    },
+    Migration {
+        version: SchemaVersion::new(5),
+        name: "create_ledger_tables",
+        sql: "CREATE TABLE conversations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            parent_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
+            inherited_block_count INTEGER NOT NULL DEFAULT 0,
+            last_processed_block_id INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_conversations_project ON conversations(project_id);
+        CREATE INDEX idx_conversations_parent ON conversations(parent_id);
+        CREATE TABLE blocks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            block_type TEXT NOT NULL,
+            frontend_visible INTEGER NOT NULL DEFAULT 1 CHECK (frontend_visible IN (0, 1)),
+            created_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE conversation_blocks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            block_id INTEGER NOT NULL REFERENCES blocks(id) ON DELETE CASCADE,
+            UNIQUE(conversation_id, block_id)
+        ) STRICT;
+        CREATE INDEX idx_conversation_blocks_block ON conversation_blocks(block_id);
+        CREATE TABLE block_text (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            queued_from INTEGER REFERENCES blocks(id) DEFERRABLE INITIALLY DEFERRED
+        ) STRICT;
+        CREATE TABLE block_thinking (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            content TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE block_tool_call (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            call_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            input TEXT NOT NULL,
+            interactive INTEGER NOT NULL CHECK (interactive IN (0, 1))
+        ) STRICT;
+        CREATE TABLE block_tool_result (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            call_id TEXT NOT NULL,
+            source_block_id INTEGER NOT NULL REFERENCES blocks(id) DEFERRABLE INITIALLY DEFERRED,
+            content TEXT NOT NULL,
+            render_version INTEGER NOT NULL CHECK (render_version >= 0)
+        ) STRICT;
+        CREATE INDEX idx_block_tool_result_source ON block_tool_result(source_block_id);
+        CREATE TABLE block_tool_error (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            call_id TEXT NOT NULL,
+            source_block_id INTEGER NOT NULL REFERENCES blocks(id) DEFERRABLE INITIALLY DEFERRED,
+            message TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_block_tool_error_source ON block_tool_error(source_block_id);
+        CREATE TABLE block_gate_response (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            call_block_id INTEGER NOT NULL REFERENCES blocks(id) DEFERRABLE INITIALLY DEFERRED,
+            outcome TEXT NOT NULL,
+            reason TEXT
+        ) STRICT;
+        CREATE INDEX idx_block_gate_response_call ON block_gate_response(call_block_id);
+        CREATE TABLE block_approval_request (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            call_block_id INTEGER NOT NULL REFERENCES blocks(id) DEFERRABLE INITIALLY DEFERRED,
+            target TEXT NOT NULL,
+            reason TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE block_approval_decision (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            for_block_id INTEGER NOT NULL REFERENCES blocks(id) DEFERRABLE INITIALLY DEFERRED,
+            decision TEXT NOT NULL,
+            user_reason TEXT,
+            system_reason TEXT,
+            auto INTEGER NOT NULL CHECK (auto IN (0, 1))
+        ) STRICT;
+        CREATE INDEX idx_block_approval_decision_for ON block_approval_decision(for_block_id);
+        CREATE TABLE block_queued_user (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            content TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE block_queued_removed (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            queued_block_id INTEGER NOT NULL REFERENCES blocks(id) DEFERRABLE INITIALLY DEFERRED
+        ) STRICT;
+        CREATE TABLE block_status (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            detail TEXT
+        ) STRICT;
+        CREATE TABLE block_turn_error (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            message TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE block_turn_retry (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            for_error_block_id INTEGER NOT NULL REFERENCES blocks(id) DEFERRABLE INITIALLY DEFERRED
+        ) STRICT;
+        CREATE TABLE standing_grants (
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            scope_key TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY(project_id, scope_key)
+        ) STRICT;
+        CREATE TABLE block_streaming_text (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            stream_key TEXT NOT NULL,
+            content TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(conversation_id, stream_key)
+        ) STRICT;
+        CREATE TABLE block_streaming_thinking (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            stream_key TEXT NOT NULL,
+            content TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(conversation_id, stream_key)
+        ) STRICT;
+        CREATE TABLE block_streaming_tool_call (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            stream_key TEXT NOT NULL,
+            tool_call_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            content TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(conversation_id, stream_key)
+        ) STRICT;
+        CREATE TRIGGER release_unshared_block
+        AFTER DELETE ON conversation_blocks
+        WHEN NOT EXISTS (SELECT 1 FROM conversation_blocks WHERE block_id = OLD.block_id)
+        BEGIN
+            DELETE FROM blocks WHERE id = OLD.block_id;
+        END;
+        CREATE TRIGGER gate_response_once_per_conversation
+        BEFORE INSERT ON conversation_blocks
+        WHEN EXISTS (
+            SELECT 1
+            FROM block_gate_response AS incoming
+            JOIN block_gate_response AS earlier
+                ON earlier.call_block_id = incoming.call_block_id
+                AND earlier.block_id <> incoming.block_id
+            JOIN conversation_blocks AS member
+                ON member.block_id = earlier.block_id
+                AND member.conversation_id = NEW.conversation_id
+            WHERE incoming.block_id = NEW.block_id
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'tool call already gated in this conversation');
+        END;
+        CREATE TRIGGER approval_decision_once_per_conversation
+        BEFORE INSERT ON conversation_blocks
+        WHEN EXISTS (
+            SELECT 1
+            FROM block_approval_decision AS incoming
+            JOIN block_approval_decision AS earlier
+                ON earlier.for_block_id = incoming.for_block_id
+                AND earlier.block_id <> incoming.block_id
+            JOIN conversation_blocks AS member
+                ON member.block_id = earlier.block_id
+                AND member.conversation_id = NEW.conversation_id
+            WHERE incoming.block_id = NEW.block_id
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'approval request already decided in this conversation');
+        END;",
+    },
+];

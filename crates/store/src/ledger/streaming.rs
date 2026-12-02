@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use beamshift_core::ledger::{
+    BlockKind, ConversationId, StreamId, StreamingDelta, StreamingKind, StreamingTail,
+};
+use rusqlite::{Connection, params};
+
+use crate::StoreError;
+use crate::ledger::LedgerError;
+use crate::ledger::rows::{execute, query_rows};
+use crate::ledger::spelling::StoredSpelling;
+
+pub fn upsert_tail(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    delta: &StreamingDelta,
+    now: i64,
+) -> Result<StreamingTail, StoreError> {
+    let stream_key = delta.stream_id.as_str();
+    let upsert_failed = |source| StoreError::Query {
+        operation: "upsert streaming tail",
+        source,
+    };
+    let (kind, content) = match &delta.kind {
+        StreamingKind::Text => (
+            StreamingKind::Text,
+            connection.query_row(
+                "INSERT INTO block_streaming_text (conversation_id, stream_key, content, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(conversation_id, stream_key) DO UPDATE
+                 SET content = content || excluded.content, updated_at = excluded.updated_at
+                 RETURNING content;",
+                params![conversation_id.as_i64(), stream_key, delta.delta, now],
+                |row| row.get(0),
+            )
+            .map_err(upsert_failed)?,
+        ),
+        StreamingKind::Thinking => (
+            StreamingKind::Thinking,
+            connection.query_row(
+                "INSERT INTO block_streaming_thinking (conversation_id, stream_key, content, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(conversation_id, stream_key) DO UPDATE
+                 SET content = content || excluded.content, updated_at = excluded.updated_at
+                 RETURNING content;",
+                params![conversation_id.as_i64(), stream_key, delta.delta, now],
+                |row| row.get(0),
+            )
+            .map_err(upsert_failed)?,
+        ),
+        StreamingKind::ToolCall { call_id, name } => {
+            let (call_id, name, content) = connection
+                .query_row(
+                    "INSERT INTO block_streaming_tool_call
+                        (conversation_id, stream_key, tool_call_id, tool_name, content, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(conversation_id, stream_key) DO UPDATE
+                     SET content = content || excluded.content, updated_at = excluded.updated_at
+                     RETURNING tool_call_id, tool_name, content;",
+                    params![
+                        conversation_id.as_i64(),
+                        stream_key,
+                        call_id,
+                        name,
+                        delta.delta,
+                        now
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(upsert_failed)?;
+            (StreamingKind::ToolCall { call_id, name }, content)
+        }
+    };
+    Ok(StreamingTail {
+        conversation_id,
+        stream_id: delta.stream_id.clone(),
+        kind,
+        content,
+        updated_at: now,
+    })
+}
+
+pub fn delete_tail(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    stream_id: &StreamId,
+    final_kind: BlockKind,
+) -> Result<(), StoreError> {
+    let sql = match final_kind {
+        BlockKind::Text => {
+            "DELETE FROM block_streaming_text WHERE conversation_id = ?1 AND stream_key = ?2;"
+        }
+        BlockKind::Thinking => {
+            "DELETE FROM block_streaming_thinking WHERE conversation_id = ?1 AND stream_key = ?2;"
+        }
+        BlockKind::ToolCall => {
+            "DELETE FROM block_streaming_tool_call WHERE conversation_id = ?1 AND stream_key = ?2;"
+        }
+        BlockKind::ToolResult
+        | BlockKind::ToolError
+        | BlockKind::GateResponse
+        | BlockKind::ApprovalRequest
+        | BlockKind::ApprovalDecision
+        | BlockKind::QueuedUserMessage
+        | BlockKind::QueuedRemoved
+        | BlockKind::Status
+        | BlockKind::TurnError
+        | BlockKind::TurnRetry => {
+            return Err(LedgerError::BlockNotStreamable {
+                block_type: final_kind.spelling(),
+            }
+            .into());
+        }
+    };
+    let _deleted = execute(
+        connection,
+        "delete streaming tail",
+        sql,
+        params![conversation_id.as_i64(), stream_id.as_str()],
+    )?;
+    Ok(())
+}
+
+pub fn list_tails(
+    connection: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Vec<StreamingTail>, StoreError> {
+    let id = conversation_id.as_i64();
+    let text = query_rows(
+        connection,
+        "list streaming text",
+        "SELECT stream_key, content, updated_at FROM block_streaming_text
+         WHERE conversation_id = ?1 ORDER BY updated_at ASC, stream_key ASC;",
+        params![id],
+        |row| {
+            Ok(StreamingTail {
+                conversation_id,
+                stream_id: StreamId::new(row.get::<_, String>(0)?),
+                kind: StreamingKind::Text,
+                content: row.get(1)?,
+                updated_at: row.get(2)?,
+            })
+        },
+    )?;
+    let thinking = query_rows(
+        connection,
+        "list streaming thinking",
+        "SELECT stream_key, content, updated_at FROM block_streaming_thinking
+         WHERE conversation_id = ?1 ORDER BY updated_at ASC, stream_key ASC;",
+        params![id],
+        |row| {
+            Ok(StreamingTail {
+                conversation_id,
+                stream_id: StreamId::new(row.get::<_, String>(0)?),
+                kind: StreamingKind::Thinking,
+                content: row.get(1)?,
+                updated_at: row.get(2)?,
+            })
+        },
+    )?;
+    let tool_calls = query_rows(
+        connection,
+        "list streaming tool calls",
+        "SELECT stream_key, tool_call_id, tool_name, content, updated_at
+         FROM block_streaming_tool_call
+         WHERE conversation_id = ?1 ORDER BY updated_at ASC, stream_key ASC;",
+        params![id],
+        |row| {
+            Ok(StreamingTail {
+                conversation_id,
+                stream_id: StreamId::new(row.get::<_, String>(0)?),
+                kind: StreamingKind::ToolCall {
+                    call_id: row.get(1)?,
+                    name: row.get(2)?,
+                },
+                content: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        },
+    )?;
+    let mut tails: Vec<StreamingTail> =
+        text.into_iter().chain(thinking).chain(tool_calls).collect();
+    tails.sort_by_key(|tail| tail.updated_at);
+    Ok(tails)
+}

@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BlockId(i64);
+
+impl BlockId {
+    #[must_use]
+    pub const fn new(value: i64) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn as_i64(self) -> i64 {
+        self.0
+    }
+}
+
+impl fmt::Display for BlockId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockRef {
+    Stored(BlockId),
+    InBatch(usize),
+}
+
+impl From<BlockId> for BlockRef {
+    fn from(id: BlockId) -> Self {
+        Self::Stored(id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RenderVersion(u32);
+
+impl RenderVersion {
+    #[must_use]
+    pub const fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Awaiting {
+    Model,
+    User,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GateOutcome {
+    Proceed,
+    Defer,
+    Refuse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ApprovalDecisionKind {
+    Approved,
+    Denied,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StatusKind {
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockKind {
+    Text,
+    Thinking,
+    ToolCall,
+    ToolResult,
+    ToolError,
+    GateResponse,
+    ApprovalRequest,
+    ApprovalDecision,
+    QueuedUserMessage,
+    QueuedRemoved,
+    Status,
+    TurnError,
+    TurnRetry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockPayload<R = BlockId> {
+    Text {
+        role: Role,
+        content: String,
+        queued_from: Option<R>,
+    },
+    Thinking {
+        content: String,
+    },
+    ToolCall {
+        call_id: String,
+        name: String,
+        input: String,
+        interactive: bool,
+    },
+    ToolResult {
+        call_id: String,
+        source_block_id: R,
+        content: String,
+        render_version: RenderVersion,
+    },
+    ToolError {
+        call_id: String,
+        source_block_id: R,
+        message: String,
+    },
+    GateResponse {
+        call_block_id: R,
+        outcome: GateOutcome,
+        reason: Option<String>,
+    },
+    ApprovalRequest {
+        call_block_id: R,
+        target: String,
+        reason: String,
+    },
+    ApprovalDecision {
+        for_block_id: R,
+        decision: ApprovalDecisionKind,
+        user_reason: Option<String>,
+        system_reason: Option<String>,
+        auto: bool,
+    },
+    QueuedUserMessage {
+        content: String,
+    },
+    QueuedRemoved {
+        queued_block_id: R,
+    },
+    Status {
+        kind: StatusKind,
+        detail: Option<String>,
+    },
+    TurnError {
+        message: String,
+    },
+    TurnRetry {
+        for_error_block_id: R,
+    },
+}
+
+impl<R> BlockPayload<R> {
+    #[must_use]
+    pub const fn kind(&self) -> BlockKind {
+        match self {
+            Self::Text { .. } => BlockKind::Text,
+            Self::Thinking { .. } => BlockKind::Thinking,
+            Self::ToolCall { .. } => BlockKind::ToolCall,
+            Self::ToolResult { .. } => BlockKind::ToolResult,
+            Self::ToolError { .. } => BlockKind::ToolError,
+            Self::GateResponse { .. } => BlockKind::GateResponse,
+            Self::ApprovalRequest { .. } => BlockKind::ApprovalRequest,
+            Self::ApprovalDecision { .. } => BlockKind::ApprovalDecision,
+            Self::QueuedUserMessage { .. } => BlockKind::QueuedUserMessage,
+            Self::QueuedRemoved { .. } => BlockKind::QueuedRemoved,
+            Self::Status { .. } => BlockKind::Status,
+            Self::TurnError { .. } => BlockKind::TurnError,
+            Self::TurnRetry { .. } => BlockKind::TurnRetry,
+        }
+    }
+
+    /// Converts every block reference of the payload with `resolve`, keeping all other content.
+    ///
+    /// # Errors
+    /// Returns the first error returned by `resolve`.
+    pub fn try_map_refs<T, E>(
+        self,
+        mut resolve: impl FnMut(R) -> Result<T, E>,
+    ) -> Result<BlockPayload<T>, E> {
+        Ok(match self {
+            Self::Text {
+                role,
+                content,
+                queued_from,
+            } => BlockPayload::Text {
+                role,
+                content,
+                queued_from: queued_from.map(&mut resolve).transpose()?,
+            },
+            Self::Thinking { content } => BlockPayload::Thinking { content },
+            Self::ToolCall {
+                call_id,
+                name,
+                input,
+                interactive,
+            } => BlockPayload::ToolCall {
+                call_id,
+                name,
+                input,
+                interactive,
+            },
+            Self::ToolResult {
+                call_id,
+                source_block_id,
+                content,
+                render_version,
+            } => BlockPayload::ToolResult {
+                call_id,
+                source_block_id: resolve(source_block_id)?,
+                content,
+                render_version,
+            },
+            Self::ToolError {
+                call_id,
+                source_block_id,
+                message,
+            } => BlockPayload::ToolError {
+                call_id,
+                source_block_id: resolve(source_block_id)?,
+                message,
+            },
+            Self::GateResponse {
+                call_block_id,
+                outcome,
+                reason,
+            } => BlockPayload::GateResponse {
+                call_block_id: resolve(call_block_id)?,
+                outcome,
+                reason,
+            },
+            Self::ApprovalRequest {
+                call_block_id,
+                target,
+                reason,
+            } => BlockPayload::ApprovalRequest {
+                call_block_id: resolve(call_block_id)?,
+                target,
+                reason,
+            },
+            Self::ApprovalDecision {
+                for_block_id,
+                decision,
+                user_reason,
+                system_reason,
+                auto,
+            } => BlockPayload::ApprovalDecision {
+                for_block_id: resolve(for_block_id)?,
+                decision,
+                user_reason,
+                system_reason,
+                auto,
+            },
+            Self::QueuedUserMessage { content } => BlockPayload::QueuedUserMessage { content },
+            Self::QueuedRemoved { queued_block_id } => BlockPayload::QueuedRemoved {
+                queued_block_id: resolve(queued_block_id)?,
+            },
+            Self::Status { kind, detail } => BlockPayload::Status { kind, detail },
+            Self::TurnError { message } => BlockPayload::TurnError { message },
+            Self::TurnRetry { for_error_block_id } => BlockPayload::TurnRetry {
+                for_error_block_id: resolve(for_error_block_id)?,
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub id: BlockId,
+    pub created_at: i64,
+    pub frontend_visible: bool,
+    pub payload: BlockPayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewBlock {
+    pub frontend_visible: bool,
+    pub payload: BlockPayload<BlockRef>,
+}
+
+impl NewBlock {
+    #[must_use]
+    pub const fn visible(payload: BlockPayload<BlockRef>) -> Self {
+        Self {
+            frontend_visible: true,
+            payload,
+        }
+    }
+
+    #[must_use]
+    pub const fn hidden(payload: BlockPayload<BlockRef>) -> Self {
+        Self {
+            frontend_visible: false,
+            payload,
+        }
+    }
+}

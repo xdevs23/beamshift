@@ -1,0 +1,906 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{HashMap, HashSet};
+
+use beamshift_contracts::{
+    AttachTodoRequest, CreateGoalRequest, EditGoalRequest, GoalRecord, MarkGoalDoneRequest,
+    ProjectRecord, SetDependencyRequest, SetPriorityRequest,
+};
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::api;
+use crate::icons::{IconCheck, IconChevronDown, IconChevronRight, IconClose, IconPlus};
+use crate::url_state::{SheetView, UrlState};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CardForm {
+    EditText { id: i64, original: String },
+    MarkDone { id: i64 },
+    AttachTodo { id: i64 },
+    ConfirmClear { id: i64 },
+}
+
+#[derive(Clone, Copy)]
+struct GoalsState {
+    active_project: Memo<Option<ProjectRecord>>,
+    goals: ReadSignal<Vec<GoalRecord>>,
+    add_text: RwSignal<String>,
+    add_priority: RwSignal<String>,
+    active_form: RwSignal<Option<CardForm>>,
+    draft_primary: RwSignal<String>,
+    draft_secondary: RwSignal<String>,
+    card_error: RwSignal<Option<(i64, String)>>,
+    add_error: RwSignal<Option<String>>,
+    busy: RwSignal<bool>,
+    show_cleared: RwSignal<bool>,
+    on_toast: Callback<(String, bool)>,
+}
+
+impl GoalsState {
+    fn new(
+        active_project: Memo<Option<ProjectRecord>>,
+        goals: ReadSignal<Vec<GoalRecord>>,
+        on_toast: Callback<(String, bool)>,
+    ) -> Self {
+        Self {
+            active_project,
+            goals,
+            add_text: RwSignal::new(String::new()),
+            add_priority: RwSignal::new(String::new()),
+            active_form: RwSignal::new(None),
+            draft_primary: RwSignal::new(String::new()),
+            draft_secondary: RwSignal::new(String::new()),
+            card_error: RwSignal::new(None),
+            add_error: RwSignal::new(None),
+            busy: RwSignal::new(false),
+            show_cleared: RwSignal::new(false),
+            on_toast,
+        }
+    }
+
+    fn close_form(self) {
+        self.active_form.set(None);
+        self.draft_primary.set(String::new());
+        self.draft_secondary.set(String::new());
+    }
+
+    fn set_error(self, goal_id: i64, message: String) {
+        self.card_error.set(Some((goal_id, message.clone())));
+        self.on_toast.run((message, true));
+    }
+}
+
+#[component]
+pub fn GoalsDrawer(
+    url_state: ReadSignal<UrlState>,
+    set_url_state: WriteSignal<UrlState>,
+    active_project: Memo<Option<ProjectRecord>>,
+    goals: ReadSignal<Vec<GoalRecord>>,
+    on_toast: Callback<(String, bool)>,
+) -> impl IntoView {
+    let st = GoalsState::new(active_project, goals, on_toast);
+    let is_open = Memo::new(move |_| url_state.get().view == SheetView::Goals);
+
+    // Reset open inline forms when switching projects.
+    let _project_reset = Effect::new(move |_| {
+        let _pid = active_project.get().map(|project| project.id);
+        st.close_form();
+        st.card_error.set(None);
+        st.add_error.set(None);
+    });
+
+    let open_count = Memo::new(move |_| {
+        goals
+            .get()
+            .iter()
+            .filter(|goal| goal.cleared_at.is_none())
+            .count()
+    });
+
+    view! {
+        <Show when=move || is_open.get()>
+            <aside class="glass sheet side-sheet goals-sheet rise" aria-label="Project goals">
+                <header class="sheet-head">
+                    <div class="sheet-title">
+                        <h2>"Goals"</h2>
+                        <span class="gcount mono">{move || open_count.get()}</span>
+                    </div>
+                    <button
+                        type="button"
+                        class="icon-btn"
+                        aria-label="Close"
+                        on:click=move |_| {
+                            set_url_state.update(|state| state.view = SheetView::None);
+                        }
+                    >
+                        <IconClose />
+                    </button>
+                </header>
+
+                {move || {
+                    if st.active_project.get().is_none() {
+                        return view! {
+                            <p class="sheet-empty">"Add or select a project to track goals."</p>
+                        }
+                        .into_any();
+                    }
+                    view! {
+                        <>
+                            <AddGoalForm st=st />
+                            <GoalsBody st=st />
+                        </>
+                    }
+                    .into_any()
+                }}
+            </aside>
+        </Show>
+    }
+}
+
+#[component]
+fn AddGoalForm(st: GoalsState) -> impl IntoView {
+    view! {
+        <form
+            class="goal-add"
+            on:submit=move |event| {
+                event.prevent_default();
+                submit_add_goal(st);
+            }
+        >
+            <div class="goal-add-row">
+                <input
+                    type="text"
+                    class="goal-add-input"
+                    placeholder="Add a goal…"
+                    aria-label="New goal text"
+                    prop:value=move || st.add_text.get()
+                    disabled=move || st.busy.get()
+                    on:input=move |event| {
+                        st.add_error.set(None);
+                        st.add_text.set(event_target_value(&event));
+                    }
+                />
+                <select
+                    class="gselect mono"
+                    aria-label="New goal priority"
+                    prop:value=move || st.add_priority.get()
+                    disabled=move || st.busy.get()
+                    on:change=move |event| st.add_priority.set(event_target_value(&event))
+                >
+                    <option value="">"P—"</option>
+                    <option value="0">"P0"</option>
+                    <option value="1">"P1"</option>
+                    <option value="2">"P2"</option>
+                    <option value="3">"P3"</option>
+                    <option value="4">"P4"</option>
+                    <option value="5">"P5"</option>
+                    <option value="6">"P6"</option>
+                    <option value="7">"P7"</option>
+                    <option value="8">"P8"</option>
+                    <option value="9">"P9"</option>
+                </select>
+                <button
+                    type="submit"
+                    class="btn primary gadd-btn"
+                    disabled=move || st.busy.get() || st.add_text.get().trim().is_empty()
+                >
+                    <IconPlus />
+                    <span>"Add"</span>
+                </button>
+            </div>
+            <Show when=move || st.add_error.get().is_some()>
+                <p class="err" role="alert">
+                    {move || st.add_error.get().unwrap_or_default()}
+                </p>
+            </Show>
+        </form>
+    }
+}
+
+#[component]
+fn GoalsBody(st: GoalsState) -> impl IntoView {
+    view! {
+        <div class="goals-scroll">
+            {move || {
+                let all = st.goals.get();
+                let (open, cleared): (Vec<GoalRecord>, Vec<GoalRecord>) =
+                    all.into_iter().partition(|goal| goal.cleared_at.is_none());
+
+                let open_section = if open.is_empty() {
+                    view! {
+                        <p class="sheet-empty">"No open goals yet. Add one above to get started."</p>
+                    }
+                    .into_any()
+                } else {
+                    let open_snapshot = open.clone();
+                    view! {
+                        <div class="goal-list">
+                            {open
+                                .into_iter()
+                                .map(|goal| render_open_goal_card(st, goal, &open_snapshot))
+                                .collect_view()}
+                        </div>
+                    }
+                    .into_any()
+                };
+
+                let cleared_count = cleared.len();
+                let cleared_section = (cleared_count > 0).then(|| {
+                    view! {
+                        <div class="cleared-wrap">
+                            <button
+                                type="button"
+                                class="cleared-toggle"
+                                aria-expanded=move || if st.show_cleared.get() { "true" } else { "false" }
+                                on:click=move |_| st.show_cleared.update(|shown| *shown = !*shown)
+                            >
+                                {move || if st.show_cleared.get() {
+                                    view! { <IconChevronDown class="i" /> }.into_any()
+                                } else {
+                                    view! { <IconChevronRight class="i" /> }.into_any()
+                                }}
+                                <span>{format!("Cleared ({cleared_count})")}</span>
+                            </button>
+                            <Show when=move || st.show_cleared.get()>
+                                <div class="goal-list cleared-list">
+                                    {cleared
+                                        .clone()
+                                        .into_iter()
+                                        .map(render_cleared_goal_card)
+                                        .collect_view()}
+                                </div>
+                            </Show>
+                        </div>
+                    }
+                });
+
+                view! {
+                    <>
+                        {open_section}
+                        {cleared_section}
+                    </>
+                }
+            }}
+        </div>
+    }
+}
+
+fn render_open_goal_card(
+    st: GoalsState,
+    goal: GoalRecord,
+    open_goals: &[GoalRecord],
+) -> impl IntoView + use<> {
+    let goal_id = goal.id;
+    let goal_num = goal.number;
+    let is_done = goal.done_at.is_some();
+    let card_cls = if is_done {
+        "goal-card done"
+    } else {
+        "goal-card"
+    };
+    let edit_text_orig = goal.text.clone();
+    let done_evidence = goal.done_evidence.clone();
+    let todos = goal.todos.clone();
+
+    view! {
+        <article class=card_cls data-goal-id=goal_id.to_string() data-goal-num=format!("G{goal_num}")>
+            {render_goal_top(st, &goal, open_goals, is_done)}
+
+            <p class="goal-text">{goal.text}</p>
+
+            {done_evidence.map(|ev| view! {
+                <p class="goal-ev mono">{ev}</p>
+            })}
+
+            {(!todos.is_empty()).then(|| render_goal_todos(st, goal_id, todos))}
+
+            {move || render_card_inline_form(st, goal_id, goal_num)}
+
+            <Show when=move || st.card_error.get().is_some_and(|(err_id, _)| err_id == goal_id)>
+                <p class="err" role="alert">
+                    {move || {
+                        st.card_error
+                            .get()
+                            .filter(|(err_id, _)| *err_id == goal_id)
+                            .map(|(_, msg)| msg)
+                            .unwrap_or_default()
+                    }}
+                </p>
+            </Show>
+
+            {render_goal_actions(st, goal_id, is_done, edit_text_orig)}
+        </article>
+    }
+}
+
+fn render_goal_top(
+    st: GoalsState,
+    goal: &GoalRecord,
+    open_goals: &[GoalRecord],
+    is_done: bool,
+) -> impl IntoView + use<> {
+    let goal_id = goal.id;
+    let goal_num = goal.number;
+    let prio_val = goal.priority.map_or_else(String::new, |p| p.to_string());
+    let dep_val = active_open_dep(open_goals, goal.depends_on_id)
+        .map_or_else(String::new, |dep_id| dep_id.to_string());
+    let dep_choices = valid_dependency_choices(open_goals, goal_id);
+    let prio_cls = match goal.priority {
+        Some(0) => "gselect mono p0",
+        Some(1..=2) => "gselect mono p-hi",
+        _ => "gselect mono",
+    };
+
+    view! {
+        <div class="goal-top">
+            <span class="gbadge mono">{format!("G{goal_num}")}</span>
+            <select
+                class=prio_cls
+                aria-label=format!("Priority for G{goal_num}")
+                prop:value=prio_val
+                disabled=move || st.busy.get()
+                on:change=move |event| {
+                    let raw = event_target_value(&event);
+                    update_priority(st, goal_id, raw.parse::<u8>().ok());
+                }
+            >
+                <option value="">"P—"</option>
+                <option value="0">"P0"</option>
+                <option value="1">"P1"</option>
+                <option value="2">"P2"</option>
+                <option value="3">"P3"</option>
+                <option value="4">"P4"</option>
+                <option value="5">"P5"</option>
+                <option value="6">"P6"</option>
+                <option value="7">"P7"</option>
+                <option value="8">"P8"</option>
+                <option value="9">"P9"</option>
+            </select>
+            <select
+                class="gselect mono gdep"
+                aria-label=format!("Dependency for G{goal_num}")
+                prop:value=dep_val
+                disabled=move || st.busy.get()
+                on:change=move |event| {
+                    let raw = event_target_value(&event);
+                    update_dependency(st, goal_id, raw.parse::<i64>().ok());
+                }
+            >
+                <option value="">"No dep"</option>
+                {dep_choices
+                    .into_iter()
+                    .map(|(cand_id, cand_num)| {
+                        view! {
+                            <option value=cand_id.to_string()>{format!("After G{cand_num}")}</option>
+                        }
+                    })
+                    .collect_view()}
+            </select>
+            {is_done.then(|| view! {
+                <span class="gbadge ok">
+                    <IconCheck class="i" />
+                    <span>"Done"</span>
+                </span>
+            })}
+        </div>
+    }
+}
+
+fn render_goal_todos(
+    st: GoalsState,
+    goal_id: i64,
+    todos: Vec<beamshift_contracts::AttachedTodoRecord>,
+) -> impl IntoView {
+    view! {
+        <div class="goal-todos">
+            {todos
+                .into_iter()
+                .map(|todo| {
+                    let detach_num = todo.entry_number.clone();
+                    view! {
+                        <span class="todo-chip">
+                            <span class="mono">{todo.entry_number}</span>
+                            <span class="todo-title">{todo.title}</span>
+                            <button
+                                type="button"
+                                class="chip-x"
+                                title="Detach entry"
+                                aria-label="Detach entry"
+                                disabled=move || st.busy.get()
+                                on:click=move |_| detach_todo(st, goal_id, detach_num.clone())
+                            >
+                                <IconClose />
+                            </button>
+                        </span>
+                    }
+                })
+                .collect_view()}
+        </div>
+    }
+}
+
+fn render_goal_actions(
+    st: GoalsState,
+    goal_id: i64,
+    is_done: bool,
+    edit_text_orig: String,
+) -> impl IntoView {
+    view! {
+        <div class="goal-acts">
+            {if is_done {
+                view! {
+                    <button
+                        type="button"
+                        class="gact"
+                        disabled=move || st.busy.get()
+                        on:click=move |_| unmark_done(st, goal_id)
+                    >
+                        "Unmark"
+                    </button>
+                }
+                .into_any()
+            } else {
+                view! {
+                    <button
+                        type="button"
+                        class="gact"
+                        disabled=move || st.busy.get()
+                        on:click=move |_| {
+                            st.card_error.set(None);
+                            st.draft_primary.set(String::new());
+                            st.active_form.set(Some(CardForm::MarkDone { id: goal_id }));
+                        }
+                    >
+                        "Mark done"
+                    </button>
+                }
+                .into_any()
+            }}
+            <button
+                type="button"
+                class="gact"
+                disabled=move || st.busy.get()
+                on:click=move |_| {
+                    st.card_error.set(None);
+                    st.draft_primary.set(edit_text_orig.clone());
+                    st.active_form.set(Some(CardForm::EditText {
+                        id: goal_id,
+                        original: edit_text_orig.clone(),
+                    }));
+                }
+            >
+                "Edit"
+            </button>
+            <button
+                type="button"
+                class="gact"
+                disabled=move || st.busy.get()
+                on:click=move |_| {
+                    st.card_error.set(None);
+                    st.draft_primary.set(String::new());
+                    st.draft_secondary.set(String::new());
+                    st.active_form.set(Some(CardForm::AttachTodo { id: goal_id }));
+                }
+            >
+                "+ Entry"
+            </button>
+            <button
+                type="button"
+                class="gact danger"
+                disabled=move || st.busy.get()
+                on:click=move |_| {
+                    st.card_error.set(None);
+                    st.active_form.set(Some(CardForm::ConfirmClear { id: goal_id }));
+                }
+            >
+                "Clear"
+            </button>
+        </div>
+    }
+}
+
+fn render_card_inline_form(st: GoalsState, goal_id: i64, goal_num: u32) -> Option<AnyView> {
+    match st.active_form.get()? {
+        CardForm::EditText { id, original } if id == goal_id => {
+            Some(render_edit_text_form(st, goal_id, goal_num, original))
+        }
+        CardForm::MarkDone { id } if id == goal_id => {
+            Some(render_mark_done_form(st, goal_id, goal_num))
+        }
+        CardForm::AttachTodo { id } if id == goal_id => Some(render_attach_todo_form(st, goal_id)),
+        CardForm::ConfirmClear { id } if id == goal_id => {
+            Some(render_confirm_clear_form(st, goal_id, goal_num))
+        }
+        _ => None,
+    }
+}
+
+fn render_edit_text_form(st: GoalsState, goal_id: i64, goal_num: u32, original: String) -> AnyView {
+    view! {
+        <form
+            class="goal-inline"
+            on:submit=move |event| {
+                event.prevent_default();
+                submit_edit_text(st, goal_id, original.clone());
+            }
+        >
+            <input
+                type="text"
+                aria-label=format!("Edit text for G{goal_num}")
+                prop:value=move || st.draft_primary.get()
+                disabled=move || st.busy.get()
+                on:input=move |event| st.draft_primary.set(event_target_value(&event))
+            />
+            <div class="goal-inline-acts">
+                <button type="button" class="btn gbtn" on:click=move |_| st.close_form()>
+                    "Cancel"
+                </button>
+                <button
+                    type="submit"
+                    class="btn primary gbtn"
+                    disabled=move || st.busy.get() || st.draft_primary.get().trim().is_empty()
+                >
+                    "Save"
+                </button>
+            </div>
+        </form>
+    }
+    .into_any()
+}
+
+fn render_mark_done_form(st: GoalsState, goal_id: i64, goal_num: u32) -> AnyView {
+    view! {
+        <form
+            class="goal-inline"
+            on:submit=move |event| {
+                event.prevent_default();
+                submit_mark_done(st, goal_id);
+            }
+        >
+            <input
+                type="text"
+                class="mono"
+                maxlength="80"
+                placeholder="One-line evidence (≤80 chars)…"
+                aria-label=format!("Done evidence for G{goal_num}")
+                prop:value=move || st.draft_primary.get()
+                disabled=move || st.busy.get()
+                on:input=move |event| st.draft_primary.set(event_target_value(&event))
+            />
+            <div class="goal-inline-acts">
+                <button type="button" class="btn gbtn" on:click=move |_| st.close_form()>
+                    "Cancel"
+                </button>
+                <button
+                    type="submit"
+                    class="btn primary gbtn"
+                    disabled=move || st.busy.get() || st.draft_primary.get().trim().is_empty()
+                >
+                    "Mark done"
+                </button>
+            </div>
+        </form>
+    }
+    .into_any()
+}
+
+fn render_attach_todo_form(st: GoalsState, goal_id: i64) -> AnyView {
+    view! {
+        <form
+            class="goal-inline"
+            on:submit=move |event| {
+                event.prevent_default();
+                submit_attach_todo(st, goal_id);
+            }
+        >
+            <div class="goal-inline-pair">
+                <input
+                    type="text"
+                    class="mono entry-in"
+                    placeholder="#351.4"
+                    aria-label="Entry number"
+                    prop:value=move || st.draft_primary.get()
+                    disabled=move || st.busy.get()
+                    on:input=move |event| st.draft_primary.set(event_target_value(&event))
+                />
+                <input
+                    type="text"
+                    placeholder="Entry title"
+                    aria-label="Entry title"
+                    prop:value=move || st.draft_secondary.get()
+                    disabled=move || st.busy.get()
+                    on:input=move |event| st.draft_secondary.set(event_target_value(&event))
+                />
+            </div>
+            <div class="goal-inline-acts">
+                <button type="button" class="btn gbtn" on:click=move |_| st.close_form()>
+                    "Cancel"
+                </button>
+                <button
+                    type="submit"
+                    class="btn primary gbtn"
+                    disabled=move || {
+                        st.busy.get()
+                            || st.draft_primary.get().trim().is_empty()
+                            || st.draft_secondary.get().trim().is_empty()
+                    }
+                >
+                    "Attach"
+                </button>
+            </div>
+        </form>
+    }
+    .into_any()
+}
+
+fn render_confirm_clear_form(st: GoalsState, goal_id: i64, goal_num: u32) -> AnyView {
+    view! {
+        <div class="goal-inline confirm-row">
+            <span>{format!("Retire G{goal_num}? Number will not be reused.")}</span>
+            <div class="goal-inline-acts">
+                <button type="button" class="btn gbtn" on:click=move |_| st.close_form()>
+                    "Keep"
+                </button>
+                <button
+                    type="button"
+                    class="btn danger gbtn"
+                    disabled=move || st.busy.get()
+                    on:click=move |_| submit_clear_goal(st, goal_id, goal_num)
+                >
+                    "Clear"
+                </button>
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
+fn render_cleared_goal_card(goal: GoalRecord) -> impl IntoView {
+    view! {
+        <article class="goal-card cleared">
+            <div class="goal-top">
+                <span class="gbadge mono">{format!("G{}", goal.number)}</span>
+                {goal.priority.map(|p| view! {
+                    <span class="gbadge mono">{format!("P{p}")}</span>
+                })}
+                <span class="gbadge">"Cleared"</span>
+            </div>
+            <p class="goal-text">{goal.text}</p>
+            {goal.done_evidence.map(|ev| view! {
+                <p class="goal-ev mono">{ev}</p>
+            })}
+        </article>
+    }
+}
+
+fn active_open_dep(open_goals: &[GoalRecord], dep_id: Option<i64>) -> Option<i64> {
+    let target = dep_id?;
+    open_goals
+        .iter()
+        .any(|goal| goal.id == target)
+        .then_some(target)
+}
+
+fn valid_dependency_choices(open_goals: &[GoalRecord], goal_id: i64) -> Vec<(i64, u32)> {
+    let dep_map: HashMap<i64, Option<i64>> = open_goals
+        .iter()
+        .map(|goal| (goal.id, goal.depends_on_id))
+        .collect();
+    let mut choices: Vec<(i64, u32)> = open_goals
+        .iter()
+        .filter(|candidate| !would_cycle(&dep_map, goal_id, candidate.id))
+        .map(|candidate| (candidate.id, candidate.number))
+        .collect();
+    choices.sort_by_key(|&(_, number)| number);
+    choices
+}
+
+fn would_cycle(dep_map: &HashMap<i64, Option<i64>>, goal_id: i64, candidate_id: i64) -> bool {
+    let mut visited = HashSet::new();
+    let mut current = Some(candidate_id);
+    while let Some(node) = current {
+        if node == goal_id {
+            return true;
+        }
+        if !visited.insert(node) {
+            break;
+        }
+        current = dep_map.get(&node).copied().flatten();
+    }
+    false
+}
+
+fn submit_add_goal(st: GoalsState) {
+    if st.busy.get_untracked() {
+        return;
+    }
+    let Some(project) = st.active_project.get_untracked() else {
+        return;
+    };
+    let text = st.add_text.get_untracked().trim().to_owned();
+    if text.is_empty() {
+        return;
+    }
+    let priority = st.add_priority.get_untracked().parse::<u8>().ok();
+    st.busy.set(true);
+    st.add_error.set(None);
+
+    spawn_local(async move {
+        let result = api::create_goal(
+            &project.id,
+            &CreateGoalRequest {
+                text,
+                priority,
+                depends_on_id: None,
+            },
+        )
+        .await;
+        st.busy.set(false);
+        match result {
+            Ok(created) => {
+                st.add_text.set(String::new());
+                st.add_priority.set(String::new());
+                st.on_toast
+                    .run((format!("Added G{}", created.number), false));
+            }
+            Err(err) => st.add_error.set(Some(err.to_string())),
+        }
+    });
+}
+
+fn submit_edit_text(st: GoalsState, goal_id: i64, original: String) {
+    if st.busy.get_untracked() {
+        return;
+    }
+    let text = st.draft_primary.get_untracked().trim().to_owned();
+    if text.is_empty() {
+        return;
+    }
+    st.busy.set(true);
+    st.card_error.set(None);
+
+    spawn_local(async move {
+        let result = api::edit_goal_text(
+            goal_id,
+            &EditGoalRequest {
+                text,
+                edited_from: Some(original),
+            },
+        )
+        .await;
+        st.busy.set(false);
+        match result {
+            Ok(()) => st.close_form(),
+            Err(err) => st.set_error(goal_id, err.to_string()),
+        }
+    });
+}
+
+fn update_priority(st: GoalsState, goal_id: i64, priority: Option<u8>) {
+    if st.busy.get_untracked() {
+        return;
+    }
+    st.busy.set(true);
+    st.card_error.set(None);
+    spawn_local(async move {
+        let result = api::set_goal_priority(goal_id, &SetPriorityRequest { priority }).await;
+        st.busy.set(false);
+        if let Err(err) = result {
+            st.set_error(goal_id, err.to_string());
+        }
+    });
+}
+
+fn update_dependency(st: GoalsState, goal_id: i64, depends_on_id: Option<i64>) {
+    if st.busy.get_untracked() {
+        return;
+    }
+    st.busy.set(true);
+    st.card_error.set(None);
+    spawn_local(async move {
+        let result =
+            api::set_goal_dependency(goal_id, &SetDependencyRequest { depends_on_id }).await;
+        st.busy.set(false);
+        if let Err(err) = result {
+            st.set_error(goal_id, err.to_string());
+        }
+    });
+}
+
+fn submit_mark_done(st: GoalsState, goal_id: i64) {
+    if st.busy.get_untracked() {
+        return;
+    }
+    let evidence = st.draft_primary.get_untracked().trim().to_owned();
+    if evidence.is_empty() {
+        return;
+    }
+    st.busy.set(true);
+    st.card_error.set(None);
+    spawn_local(async move {
+        let result = api::mark_goal_done(goal_id, &MarkGoalDoneRequest { evidence }).await;
+        st.busy.set(false);
+        match result {
+            Ok(()) => st.close_form(),
+            Err(err) => st.set_error(goal_id, err.to_string()),
+        }
+    });
+}
+
+fn unmark_done(st: GoalsState, goal_id: i64) {
+    if st.busy.get_untracked() {
+        return;
+    }
+    st.busy.set(true);
+    st.card_error.set(None);
+    spawn_local(async move {
+        let result = api::unmark_goal_done(goal_id).await;
+        st.busy.set(false);
+        if let Err(err) = result {
+            st.set_error(goal_id, err.to_string());
+        }
+    });
+}
+
+fn submit_clear_goal(st: GoalsState, goal_id: i64, goal_num: u32) {
+    if st.busy.get_untracked() {
+        return;
+    }
+    st.busy.set(true);
+    st.card_error.set(None);
+    spawn_local(async move {
+        let result = api::clear_goal(goal_id).await;
+        st.busy.set(false);
+        match result {
+            Ok(()) => {
+                st.close_form();
+                st.on_toast.run((format!("Cleared G{goal_num}"), false));
+            }
+            Err(err) => st.set_error(goal_id, err.to_string()),
+        }
+    });
+}
+
+fn submit_attach_todo(st: GoalsState, goal_id: i64) {
+    if st.busy.get_untracked() {
+        return;
+    }
+    let entry_number = st.draft_primary.get_untracked().trim().to_owned();
+    let title = st.draft_secondary.get_untracked().trim().to_owned();
+    if entry_number.is_empty() || title.is_empty() {
+        return;
+    }
+    st.busy.set(true);
+    st.card_error.set(None);
+    spawn_local(async move {
+        let result = api::attach_goal_todo(
+            goal_id,
+            &AttachTodoRequest {
+                entry_number,
+                title,
+            },
+        )
+        .await;
+        st.busy.set(false);
+        match result {
+            Ok(()) => st.close_form(),
+            Err(err) => st.set_error(goal_id, err.to_string()),
+        }
+    });
+}
+
+fn detach_todo(st: GoalsState, goal_id: i64, entry_number: String) {
+    if st.busy.get_untracked() {
+        return;
+    }
+    st.busy.set(true);
+    st.card_error.set(None);
+    spawn_local(async move {
+        let result = api::detach_goal_todo(goal_id, &entry_number).await;
+        st.busy.set(false);
+        if let Err(err) = result {
+            st.set_error(goal_id, err.to_string());
+        }
+    });
+}

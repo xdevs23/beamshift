@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#![forbid(unsafe_code)]
+
+mod change_feed;
+mod error;
+mod goals;
+mod ideas;
+mod ledger;
+mod migrations;
+mod writer;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use beamshift_core::project::{NewProject, Project, ProjectId, ProjectStore, ProjectUpdate};
+use beamshift_core::store::{Database, Migration, SchemaVersion, StoreStatus};
+use beamshift_ledger::reactivity::ChangeLog;
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, params};
+
+pub use change_feed::{RowAction, TableChange};
+pub use error::StoreError;
+pub use ledger::LedgerError;
+pub use writer::WriterError;
+
+use writer::SqliteWriter;
+
+const DATABASE_FILENAME: &str = "state.db";
+
+pub struct SqliteStore {
+    writer: SqliteWriter,
+    change_log: ChangeLog<TableChange>,
+    path: PathBuf,
+}
+
+impl SqliteStore {
+    /// Opens `<data_dir>/state.db` in WAL mode with foreign keys enabled and applies forward migrations.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if the data directory cannot be created, SQLite cannot open or verify
+    /// WAL/foreign-key pragmas, or any pending migration fails.
+    pub fn open(data_dir: &Path) -> Result<Self, StoreError> {
+        fs::create_dir_all(data_dir).map_err(|source| StoreError::CreateDirectory {
+            path: data_dir.to_path_buf(),
+            source,
+        })?;
+
+        let path = data_dir.join(DATABASE_FILENAME);
+        let mut connection =
+            Connection::open(&path).map_err(|source| StoreError::OpenDatabase {
+                path: path.clone(),
+                source,
+            })?;
+
+        configure_connection(&connection)?;
+        apply_migrations(&mut connection, migrations::MIGRATIONS)?;
+
+        let change_log = ChangeLog::new();
+        change_feed::install_change_hooks(&mut connection, change_log.clone())?;
+
+        Ok(Self {
+            writer: SqliteWriter::spawn(connection)?,
+            change_log,
+            path,
+        })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Row changes of every committed transaction, in commit order.
+    #[must_use]
+    pub fn change_log(&self) -> &ChangeLog<TableChange> {
+        &self.change_log
+    }
+
+    /// Executes `work` inside a single SQLite transaction on the writer thread and waits for it.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if starting or committing the transaction fails, the writer thread
+    /// stopped, or propagates any error returned by `work`.
+    pub fn transact<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.writer
+            .run_blocking(move |connection| run_transaction(connection, work))
+    }
+
+    /// Executes `work` inside a single SQLite transaction on the writer thread without blocking
+    /// the calling task.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] for the same causes as [`SqliteStore::transact`].
+    pub async fn transact_async<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.writer
+            .run_async(move |connection| run_transaction(connection, work))
+            .await
+    }
+
+    fn with_connection<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.writer.run_blocking(work)
+    }
+}
+
+fn run_transaction<T>(
+    connection: &mut Connection,
+    work: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let transaction = connection
+        .transaction()
+        .map_err(|source| StoreError::BeginTransaction { source })?;
+    let output = work(&transaction)?;
+    transaction
+        .commit()
+        .map_err(|source| StoreError::CommitTransaction { source })?;
+    Ok(output)
+}
+
+impl Database for SqliteStore {
+    type Error = StoreError;
+
+    fn status(&self) -> Result<StoreStatus, Self::Error> {
+        self.with_connection(move |connection| {
+            let journal_mode = query_journal_mode(connection)?;
+            let foreign_keys = query_foreign_keys(connection)?;
+            let schema_version = query_schema_version(connection)?;
+            Ok(StoreStatus {
+                schema_version,
+                wal_enabled: journal_mode.eq_ignore_ascii_case("wal"),
+                foreign_keys_enabled: foreign_keys == 1,
+            })
+        })
+    }
+}
+
+impl ProjectStore for SqliteStore {
+    type Error = StoreError;
+
+    fn list_projects(&self) -> Result<Vec<Project>, Self::Error> {
+        self.with_connection(move |connection| {
+            let mut stmt = connection
+                .prepare(
+                    "SELECT id, name, root_path, created_at, updated_at
+                     FROM projects
+                     ORDER BY created_at ASC, id ASC;",
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "prepare list_projects",
+                    source,
+                })?;
+            let rows = stmt
+                .query_map([], map_project_row)
+                .map_err(|source| StoreError::Query {
+                    operation: "list_projects",
+                    source,
+                })?;
+            let mut projects = Vec::new();
+            for row in rows {
+                projects.push(row.map_err(|source| StoreError::Query {
+                    operation: "read project row",
+                    source,
+                })?);
+            }
+            Ok(projects)
+        })
+    }
+
+    fn get_project(&self, id: &ProjectId) -> Result<Option<Project>, Self::Error> {
+        let id = id.clone();
+        self.with_connection(move |connection| {
+            connection
+                .query_row(
+                    "SELECT id, name, root_path, created_at, updated_at
+                     FROM projects
+                     WHERE id = ?1;",
+                    params![id.as_str()],
+                    map_project_row,
+                )
+                .optional()
+                .map_err(|source| StoreError::Query {
+                    operation: "get_project",
+                    source,
+                })
+        })
+    }
+
+    fn create_project(&self, input: &NewProject) -> Result<Project, Self::Error> {
+        let now = unix_millis_now()?;
+        let input = input.clone();
+        self.transact(move |transaction| {
+            let rows = transaction
+                .execute(
+                    "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5);",
+                    params![
+                        input.id.as_str(),
+                        input.name.as_str(),
+                        input.root_path.as_str(),
+                        now,
+                        now,
+                    ],
+                )
+                .map_err(|source| {
+                    map_project_write_error("create_project", &input.root_path, source)
+                })?;
+            if rows != 1 {
+                return Err(StoreError::VerifyPragma {
+                    pragma: "create_project affected rows",
+                    expected: "1",
+                    actual: rows.to_string(),
+                });
+            }
+            Ok(Project {
+                id: input.id.clone(),
+                name: input.name.clone(),
+                root_path: input.root_path.clone(),
+                created_at: now,
+                updated_at: now,
+            })
+        })
+    }
+
+    fn update_project(&self, input: &ProjectUpdate) -> Result<Option<Project>, Self::Error> {
+        let now = unix_millis_now()?;
+        let input = input.clone();
+        self.transact(move |transaction| {
+            let updated = transaction
+                .execute(
+                    "UPDATE projects
+                     SET name = ?2, root_path = ?3, updated_at = ?4
+                     WHERE id = ?1;",
+                    params![
+                        input.id.as_str(),
+                        input.name.as_str(),
+                        input.root_path.as_str(),
+                        now,
+                    ],
+                )
+                .map_err(|source| {
+                    map_project_write_error("update_project", &input.root_path, source)
+                })?;
+            if updated == 0 {
+                return Ok(None);
+            }
+            transaction
+                .query_row(
+                    "SELECT id, name, root_path, created_at, updated_at
+                     FROM projects
+                     WHERE id = ?1;",
+                    params![input.id.as_str()],
+                    map_project_row,
+                )
+                .optional()
+                .map_err(|source| StoreError::Query {
+                    operation: "read updated project",
+                    source,
+                })
+        })
+    }
+
+    fn delete_project(&self, id: &ProjectId) -> Result<bool, Self::Error> {
+        let id = id.clone();
+        self.transact(move |transaction| {
+            let deleted = transaction
+                .execute("DELETE FROM projects WHERE id = ?1;", params![id.as_str()])
+                .map_err(|source| StoreError::Query {
+                    operation: "delete_project",
+                    source,
+                })?;
+            Ok(deleted > 0)
+        })
+    }
+}
+
+fn map_project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
+    let id: String = row.get(0)?;
+    let name: String = row.get(1)?;
+    let root_path: String = row.get(2)?;
+    let created_at: i64 = row.get(3)?;
+    let updated_at: i64 = row.get(4)?;
+    Ok(Project {
+        id: ProjectId::new(id),
+        name,
+        root_path,
+        created_at,
+        updated_at,
+    })
+}
+
+fn map_project_write_error(
+    operation: &'static str,
+    root_path: &str,
+    source: rusqlite::Error,
+) -> StoreError {
+    if let rusqlite::Error::SqliteFailure(err, _) = &source
+        && err.code == ErrorCode::ConstraintViolation
+        && err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+    {
+        return StoreError::DuplicateRootPath {
+            root_path: root_path.to_owned(),
+        };
+    }
+    StoreError::Query { operation, source }
+}
+
+fn configure_connection(connection: &Connection) -> Result<(), StoreError> {
+    let journal_mode: String = connection
+        .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
+        .map_err(|source| StoreError::ConfigurePragma {
+            pragma: "journal_mode",
+            source,
+        })?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(StoreError::VerifyPragma {
+            pragma: "journal_mode",
+            expected: "wal",
+            actual: journal_mode,
+        });
+    }
+
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
+        .map_err(|source| StoreError::ConfigurePragma {
+            pragma: "foreign_keys/synchronous",
+            source,
+        })?;
+
+    let foreign_keys = query_foreign_keys(connection)?;
+    if foreign_keys != 1 {
+        return Err(StoreError::VerifyPragma {
+            pragma: "foreign_keys",
+            expected: "1",
+            actual: foreign_keys.to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+fn apply_migrations(connection: &mut Connection, list: &[Migration]) -> Result<(), StoreError> {
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at INTEGER NOT NULL
+            ) STRICT;",
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "bootstrap schema_migrations",
+            source,
+        })?;
+
+    let current = query_schema_version(connection)?;
+    for migration in list {
+        if migration.version <= current {
+            continue;
+        }
+        let applied_at = unix_millis_now()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|source| StoreError::BeginTransaction { source })?;
+        transaction
+            .execute_batch(migration.sql)
+            .map_err(|source| StoreError::Migration {
+                version: migration.version.as_u32(),
+                name: migration.name,
+                source,
+            })?;
+        let inserted_rows = transaction
+            .execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3);",
+                params![
+                    i64::from(migration.version.as_u32()),
+                    migration.name,
+                    applied_at
+                ],
+            )
+            .map_err(|source| StoreError::Migration {
+                version: migration.version.as_u32(),
+                name: migration.name,
+                source,
+            })?;
+        if inserted_rows != 1 {
+            return Err(StoreError::VerifyPragma {
+                pragma: "schema_migrations insert rows",
+                expected: "1",
+                actual: inserted_rows.to_string(),
+            });
+        }
+        transaction
+            .commit()
+            .map_err(|source| StoreError::CommitTransaction { source })?;
+    }
+
+    Ok(())
+}
+
+fn query_journal_mode(connection: &Connection) -> Result<String, StoreError> {
+    connection
+        .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+        .map_err(|source| StoreError::Query {
+            operation: "journal_mode",
+            source,
+        })
+}
+
+fn query_foreign_keys(connection: &Connection) -> Result<i64, StoreError> {
+    connection
+        .query_row("PRAGMA foreign_keys;", [], |row| row.get(0))
+        .map_err(|source| StoreError::Query {
+            operation: "foreign_keys",
+            source,
+        })
+}
+
+fn query_schema_version(connection: &Connection) -> Result<SchemaVersion, StoreError> {
+    let raw: i64 = connection
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "schema_version",
+            source,
+        })?;
+    let version = u32::try_from(raw).map_err(|_| StoreError::InvalidSchemaVersion { raw })?;
+    Ok(SchemaVersion::new(version))
+}
+
+fn unix_millis_now() -> Result<i64, StoreError> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|source| StoreError::Clock { source })?
+        .as_millis();
+    i64::try_from(millis).map_err(|_| StoreError::InvalidTimestamp { raw: millis })
+}

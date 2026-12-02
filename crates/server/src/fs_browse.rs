@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::cmp::Ordering;
+use std::env;
+use std::error::Error;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use beamshift_contracts::{FsBreadcrumb, FsBrowseResponse, FsEntry, FsEntryKind, FsPlace};
+
+// UI bound: cap single directory listings so gigantic store trees stay responsive in the browser.
+const MAX_DIRECTORY_ENTRIES: usize = 1000;
+const COMMON_WORKSPACE_DIRS: &[&str] = &["Projects", "projects", "workspace", "Code", "dev", "src"];
+
+#[derive(Debug)]
+pub enum FsBrowseError {
+    EmptyPath,
+    NotAbsolute { path: String },
+    NotFound { path: String },
+    NotDirectory { path: String },
+    PermissionDenied { path: String },
+    Io { path: String, source: io::Error },
+}
+
+impl fmt::Display for FsBrowseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyPath => write!(formatter, "folder path cannot be empty"),
+            Self::NotAbsolute { path } => {
+                write!(formatter, "folder path must be absolute: {path}")
+            }
+            Self::NotFound { path } => write!(formatter, "folder does not exist: {path}"),
+            Self::NotDirectory { path } => write!(formatter, "path is not a folder: {path}"),
+            Self::PermissionDenied { path } => {
+                write!(formatter, "permission denied reading folder: {path}")
+            }
+            Self::Io { path, .. } => write!(formatter, "failed to read folder: {path}"),
+        }
+    }
+}
+
+impl Error for FsBrowseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::EmptyPath
+            | Self::NotAbsolute { .. }
+            | Self::NotFound { .. }
+            | Self::NotDirectory { .. }
+            | Self::PermissionDenied { .. } => None,
+        }
+    }
+}
+
+pub fn validate_project_directory(raw_path: &str) -> Result<String, FsBrowseError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(FsBrowseError::EmptyPath);
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(FsBrowseError::NotAbsolute {
+            path: trimmed.to_owned(),
+        });
+    }
+    let canonical = canonicalize_dir(path)?;
+    Ok(path_to_string(&canonical))
+}
+
+pub fn browse(
+    requested: Option<&str>,
+    show_hidden: bool,
+) -> Result<FsBrowseResponse, FsBrowseError> {
+    let home = resolve_home_dir();
+    let target = match requested.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(raw) => {
+            let expanded = expand_tilde(raw, &home);
+            if !expanded.is_absolute() {
+                return Err(FsBrowseError::NotAbsolute {
+                    path: raw.to_owned(),
+                });
+            }
+            canonicalize_dir(&expanded)?
+        }
+        None => home.clone(),
+    };
+
+    let breadcrumbs = build_breadcrumbs(&target);
+    let places = discover_places(&home);
+    let parent_path = target.parent().map(path_to_string);
+    let (entries, truncated) = read_directory_entries(&target, show_hidden)?;
+
+    Ok(FsBrowseResponse {
+        host_name: read_host_name(),
+        home_path: path_to_string(&home),
+        current_path: path_to_string(&target),
+        parent_path,
+        breadcrumbs,
+        places,
+        entries,
+        truncated,
+    })
+}
+
+fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
+    if raw == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn canonicalize_dir(path: &Path) -> Result<PathBuf, FsBrowseError> {
+    let canonical = fs::canonicalize(path).map_err(|source| map_io_error(path, source))?;
+    let metadata = fs::metadata(&canonical).map_err(|source| map_io_error(&canonical, source))?;
+    if !metadata.is_dir() {
+        return Err(FsBrowseError::NotDirectory {
+            path: path_to_string(&canonical),
+        });
+    }
+    Ok(canonical)
+}
+
+fn resolve_home_dir() -> PathBuf {
+    if let Some(raw) = env::var_os("HOME").filter(|value| !value.is_empty())
+        && let Ok(canonical) = fs::canonicalize(PathBuf::from(raw))
+        && canonical.is_dir()
+    {
+        return canonical;
+    }
+    PathBuf::from("/")
+}
+
+fn read_host_name() -> String {
+    if let Ok(raw) = fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Ok(raw) = env::var("HOSTNAME") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    String::from("server")
+}
+
+fn discover_places(home: &Path) -> Vec<FsPlace> {
+    let mut places = Vec::new();
+    let home_str = path_to_string(home);
+    if home_str != "/" {
+        places.push(FsPlace {
+            label: String::from("Home"),
+            path: home_str,
+        });
+    }
+
+    for candidate in COMMON_WORKSPACE_DIRS {
+        let dir = home.join(candidate);
+        if let Ok(canonical) = fs::canonicalize(&dir)
+            && canonical.is_dir()
+        {
+            let canonical_str = path_to_string(&canonical);
+            if !places.iter().any(|existing| existing.path == canonical_str) {
+                places.push(FsPlace {
+                    label: (*candidate).to_owned(),
+                    path: canonical_str,
+                });
+            }
+        }
+    }
+
+    places.push(FsPlace {
+        label: String::from("Root (/)"),
+        path: String::from("/"),
+    });
+    places
+}
+
+fn build_breadcrumbs(target: &Path) -> Vec<FsBreadcrumb> {
+    let mut crumbs = Vec::new();
+    let mut accumulated = PathBuf::new();
+
+    for component in target.components() {
+        match component {
+            Component::RootDir => {
+                accumulated.push("/");
+                crumbs.push(FsBreadcrumb {
+                    label: String::from("/"),
+                    path: String::from("/"),
+                });
+            }
+            Component::Normal(segment) => {
+                accumulated.push(segment);
+                crumbs.push(FsBreadcrumb {
+                    label: segment.to_string_lossy().into_owned(),
+                    path: path_to_string(&accumulated),
+                });
+            }
+            Component::Prefix(prefix) => {
+                accumulated.push(prefix.as_os_str());
+                crumbs.push(FsBreadcrumb {
+                    label: prefix.as_os_str().to_string_lossy().into_owned(),
+                    path: path_to_string(&accumulated),
+                });
+            }
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+
+    if crumbs.is_empty() {
+        crumbs.push(FsBreadcrumb {
+            label: String::from("/"),
+            path: String::from("/"),
+        });
+    }
+    crumbs
+}
+
+fn read_directory_entries(
+    dir: &Path,
+    show_hidden: bool,
+) -> Result<(Vec<FsEntry>, bool), FsBrowseError> {
+    let dir_iter = fs::read_dir(dir).map_err(|source| map_io_error(dir, source))?;
+    let mut entries = Vec::new();
+
+    for entry_result in dir_iter {
+        let Ok(entry) = entry_result else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let hidden = name.starts_with('.');
+        if hidden && !show_hidden {
+            continue;
+        }
+
+        let path = entry.path();
+        let kind = match fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => FsEntryKind::Directory,
+            Ok(_) => FsEntryKind::File,
+            Err(_) => match entry.file_type() {
+                Ok(file_type) if file_type.is_dir() => FsEntryKind::Directory,
+                Ok(_) => FsEntryKind::File,
+                Err(_) => continue,
+            },
+        };
+
+        let is_git_repo = kind == FsEntryKind::Directory && path.join(".git").exists();
+        entries.push(FsEntry {
+            name,
+            path: path_to_string(&path),
+            kind,
+            hidden,
+            is_git_repo,
+        });
+    }
+
+    entries.sort_by(compare_entries);
+    let truncated = entries.len() > MAX_DIRECTORY_ENTRIES;
+    if truncated {
+        entries.truncate(MAX_DIRECTORY_ENTRIES);
+    }
+    Ok((entries, truncated))
+}
+
+fn compare_entries(left: &FsEntry, right: &FsEntry) -> Ordering {
+    let left_rank = u8::from(left.kind != FsEntryKind::Directory);
+    let right_rank = u8::from(right.kind != FsEntryKind::Directory);
+    left_rank
+        .cmp(&right_rank)
+        .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+        .then_with(|| left.name.cmp(&right.name))
+}
+
+fn map_io_error(path: &Path, source: io::Error) -> FsBrowseError {
+    let display = path_to_string(path);
+    match source.kind() {
+        io::ErrorKind::NotFound => FsBrowseError::NotFound { path: display },
+        io::ErrorKind::PermissionDenied => FsBrowseError::PermissionDenied { path: display },
+        io::ErrorKind::NotADirectory => FsBrowseError::NotDirectory { path: display },
+        _ => FsBrowseError::Io {
+            path: display,
+            source,
+        },
+    }
+}
+
+fn path_to_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}

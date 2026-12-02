@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "beamshift-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+beamshift-core.workspace = true
+beamshift-ledger.workspace = true
+rusqlite = { workspace = true, features = ["bundled", "hooks"] }
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[lints]
+workspace = true

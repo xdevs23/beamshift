@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+
+// Product contract: bumped whenever wire messages change incompatibly between server and web client.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+pub const SPAN_BOLD: u8 = 1 << 0;
+pub const SPAN_ITALIC: u8 = 1 << 1;
+pub const SPAN_UNDERLINE: u8 = 1 << 2;
+pub const SPAN_DIM: u8 = 1 << 3;
+pub const SPAN_INVERSE: u8 = 1 << 4;
+pub const SPAN_STRIKE: u8 = 1 << 5;
+pub const SPAN_WIDE: u8 = 1 << 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChangeTopic {
+    System,
+    Projects,
+    Tabs,
+    Goals,
+    Ideas,
+    Ledger,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ClientMessage {
+    Ping { seq: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ServerMessage {
+    Hello {
+        server_version: String,
+        protocol_version: u32,
+        schema_version: u32,
+    },
+    Pong {
+        seq: u64,
+    },
+    Changed {
+        topic: ChangeTopic,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthStatus {
+    pub server_version: String,
+    pub protocol_version: u32,
+    pub schema_version: u32,
+    pub wal_enabled: bool,
+    pub foreign_keys_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRecord {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateProjectRequest {
+    pub name: String,
+    pub root_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProjectRequest {
+    pub name: String,
+    pub root_path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FsEntryKind {
+    Directory,
+    File,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: FsEntryKind,
+    pub hidden: bool,
+    pub is_git_repo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsBreadcrumb {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsPlace {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsBrowseResponse {
+    pub host_name: String,
+    pub home_path: String,
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub breadcrumbs: Vec<FsBreadcrumb>,
+    pub places: Vec<FsPlace>,
+    pub entries: Vec<FsEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmEntrypoint {
+    pub id: String,
+    pub label: String,
+    pub flag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningVmSummary {
+    pub id: String,
+    pub project_path: Option<String>,
+    pub entrypoint: Option<String>,
+    pub uptime_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmCatalogResponse {
+    pub running: Vec<RunningVmSummary>,
+    pub entrypoints: Vec<VmEntrypoint>,
+    #[serde(default)]
+    pub host_shell: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TabKindWire {
+    #[default]
+    Vm,
+    Local,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum TabStateWire {
+    Booting,
+    Running,
+    Exited {
+        code: i32,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabSummary {
+    pub id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub kind: TabKindWire,
+    pub label: String,
+    pub entrypoint: Option<String>,
+    pub vm_id: Option<String>,
+    pub title: Option<String>,
+    pub state: TabStateWire,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum OpenTabRequest {
+    Launch {
+        entrypoint: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
+    Attach {
+        vm_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    Local {
+        cols: u16,
+        rows: u16,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenTabResponse {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum TermClientMessage {
+    Input { data: String },
+    Resize { cols: u16, rows: u16 },
+    Scroll { delta: i32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "kebab-case")]
+pub enum TermColor {
+    DefaultFg,
+    DefaultBg,
+    Indexed { i: u8 },
+    Rgb { r: u8, g: u8, b: u8 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermSpan {
+    pub col: u16,
+    pub text: String,
+    pub fg: TermColor,
+    pub bg: TermColor,
+    pub flags: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermRow {
+    pub row: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wrapped: bool,
+    pub spans: Vec<TermSpan>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CursorShapeWire {
+    Block,
+    Underline,
+    Beam,
+    Hollow,
+    Hidden,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermCursor {
+    pub col: u16,
+    pub row: u16,
+    pub shape: CursorShapeWire,
+    pub visible: bool,
+}
+
+pub const MODE_APP_CURSOR: u8 = 1 << 0;
+pub const MODE_BRACKETED_PASTE: u8 = 1 << 1;
+pub const MODE_MOUSE_REPORTING: u8 = 1 << 2;
+pub const MODE_ALT_SCREEN: u8 = 1 << 3;
+pub const MODE_SGR_MOUSE: u8 = 1 << 4;
+pub const MODE_MOUSE_DRAG: u8 = 1 << 5;
+pub const MODE_MOUSE_MOTION: u8 = 1 << 6;
+pub const MODE_ALT_SCROLL: u8 = 1 << 7;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermModes {
+    pub bits: u8,
+}
+
+impl TermModes {
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self { bits }
+    }
+
+    #[must_use]
+    pub const fn app_cursor(self) -> bool {
+        (self.bits & MODE_APP_CURSOR) != 0
+    }
+
+    #[must_use]
+    pub const fn bracketed_paste(self) -> bool {
+        (self.bits & MODE_BRACKETED_PASTE) != 0
+    }
+
+    #[must_use]
+    pub const fn mouse_reporting(self) -> bool {
+        (self.bits & MODE_MOUSE_REPORTING) != 0
+    }
+
+    #[must_use]
+    pub const fn alt_screen(self) -> bool {
+        (self.bits & MODE_ALT_SCREEN) != 0
+    }
+
+    #[must_use]
+    pub const fn sgr_mouse(self) -> bool {
+        (self.bits & MODE_SGR_MOUSE) != 0
+    }
+
+    #[must_use]
+    pub const fn mouse_drag(self) -> bool {
+        (self.bits & MODE_MOUSE_DRAG) != 0
+    }
+
+    #[must_use]
+    pub const fn mouse_motion(self) -> bool {
+        (self.bits & MODE_MOUSE_MOTION) != 0
+    }
+
+    #[must_use]
+    pub const fn alt_scroll(self) -> bool {
+        (self.bits & MODE_ALT_SCROLL) != 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum ClipboardOp {
+    ListTypes,
+    Read {
+        mime: Option<String>,
+    },
+    Write {
+        mime: String,
+    },
+    Clear,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum TermServerMessage {
+    Snapshot {
+        cols: u16,
+        rows: u16,
+        display_offset: usize,
+        history_size: usize,
+        cursor: TermCursor,
+        modes: TermModes,
+        title: Option<String>,
+        lines: Vec<TermRow>,
+    },
+    Update {
+        cols: u16,
+        rows: u16,
+        display_offset: usize,
+        history_size: usize,
+        cursor: TermCursor,
+        modes: TermModes,
+        title: Option<String>,
+        rows_changed: Vec<TermRow>,
+    },
+    Exited {
+        code: i32,
+    },
+    ClipboardRequest {
+        request_id: String,
+        op: ClipboardOp,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedTodoRecord {
+    pub entry_number: String,
+    pub title: String,
+    pub attached_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalRecord {
+    pub id: i64,
+    pub project_id: String,
+    pub number: u32,
+    pub text: String,
+    pub priority: Option<u8>,
+    pub depends_on_id: Option<i64>,
+    pub done_evidence: Option<String>,
+    pub done_at: Option<i64>,
+    pub cleared_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub todos: Vec<AttachedTodoRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateGoalRequest {
+    pub text: String,
+    pub priority: Option<u8>,
+    pub depends_on_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditGoalRequest {
+    pub text: String,
+    pub edited_from: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPriorityRequest {
+    pub priority: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDependencyRequest {
+    pub depends_on_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkGoalDoneRequest {
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachTodoRequest {
+    pub entry_number: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum IdeaLinkWire {
+    Entry {
+        entry_number: String,
+    },
+    Goal {
+        goal_id: i64,
+        goal_number: Option<u32>,
+        goal_text: Option<String>,
+    },
+    Project {
+        was_for_kind: Option<String>,
+        was_for_label: Option<String>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaRecord {
+    pub id: i64,
+    pub project_id: String,
+    pub link: IdeaLinkWire,
+    pub words: String,
+    pub recorded_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum CreateIdeaLinkRequest {
+    Entry { entry_number: String },
+    Goal { goal_id: i64 },
+    Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateIdeaRequest {
+    pub link: CreateIdeaLinkRequest,
+    pub words: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlinkEntryIdeasRequest {
+    pub entry_number: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlinkEntryIdeasResponse {
+    pub relinked: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiErrorResponse {
+    pub code: String,
+    pub message: String,
+}

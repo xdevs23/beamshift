@@ -16,7 +16,7 @@ Beamshift is a self-hosted web workspace for running software projects, local sh
 Requires Nix with flakes enabled.
 
 ```bash
-nix run .
+nix run github:xdevs23/beamshift
 ```
 
 Open `http://127.0.0.1:8787` in a browser.
@@ -24,10 +24,10 @@ Open `http://127.0.0.1:8787` in a browser.
 To bind to another address or store the SQLite database in a specific directory:
 
 ```bash
-nix run . -- --bind 0.0.0.0:8787 --data-dir ./beamshift-data
+nix run github:xdevs23/beamshift -- --bind 0.0.0.0:8787 --data-dir ./beamshift-data
 ```
 
-To build the release binary or run formatting and clippy checks:
+From a local checkout, build the release binary or run formatting and clippy checks:
 
 ```bash
 nix build .

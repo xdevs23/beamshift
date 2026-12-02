@@ -12,6 +12,7 @@ use crate::icons::{
     IconArrowLeft, IconArrowUp, IconChevronRight, IconClose, IconFile, IconFolder, IconGitBranch,
     IconHome, IconPencil, IconSearch, IconServer,
 };
+use crate::styles::{BTN, BTN_DANGER, BTN_DANGER_GHOST, BTN_PRIMARY, GLASS_SHEET, ICON_BTN, RISE};
 use crate::url_state::{SheetView, UrlState};
 
 #[derive(Clone, Copy)]
@@ -140,11 +141,15 @@ pub fn ProjectFormSheet(
         )
     });
 
+    let dialog_cls = format!(
+        "{GLASS_SHEET} {RISE} pointer-events-auto w-[min(920px,100%)] max-w-full h-[min(640px,100%)] max-h-full max-sm:w-full max-sm:h-full max-sm:rounded-none min-w-0 min-h-0 overflow-hidden grid grid-cols-[minmax(0,1fr)] grid-rows-[auto_auto_minmax(0,1fr)_auto]"
+    );
+
     view! {
         <Show when=move || is_open.get()>
-            <div class="browser-wrap">
+            <div class="fixed z-[35] inset-x-4 top-20 bottom-[88px] max-sm:inset-0 max-sm:bottom-[var(--kb-inset,0px)] grid place-items-center pointer-events-none">
                 <section
-                    class="glass sheet browser rise"
+                    class=dialog_cls.clone()
                     role="dialog"
                     aria-modal="true"
                     aria-labelledby="project-form-title"
@@ -168,28 +173,28 @@ pub fn ProjectFormSheet(
 #[component]
 fn BrowserHeader(st: BrowserState, on_close: Callback<()>) -> impl IntoView {
     view! {
-        <header class="b-head">
-            <h2 id="project-form-title">
+        <header class="flex items-center gap-3 pt-3.5 pr-3.5 pb-2.5 pl-5 max-sm:grid max-sm:grid-cols-[minmax(0,1fr)_auto] max-sm:pt-2.5 max-sm:pr-2 max-sm:pb-2 max-sm:pl-3.5 max-sm:gap-y-1 max-sm:gap-x-2 min-w-0">
+            <h2 id="project-form-title" class="text-[17px] font-semibold tracking-[-0.012em] max-sm:col-start-1 max-sm:row-start-1">
                 {move || if st.url_state.get().view == SheetView::EditProject {
                     "Edit project"
                 } else {
                     "Add project"
                 }}
             </h2>
-            <span class="host">
-                <IconServer />
+            <span class="flex items-center gap-[7px] h-7 px-2.5 rounded-md bg-well text-[12.5px] text-text-muted whitespace-nowrap max-sm:col-start-1 max-sm:row-start-2 max-sm:justify-self-start max-sm:max-w-full max-sm:overflow-hidden max-sm:text-ellipsis">
+                <IconServer class="!w-[15px] !h-[15px]" />
                 "Server: "
-                <b>
+                <b class="font-semibold text-text">
                     {move || st.listing.get().map_or_else(
                         || String::from("…"),
                         |data| data.host_name,
                     )}
                 </b>
             </span>
-            <span class="spacer"></span>
+            <span class="flex-1 max-sm:hidden"></span>
             <button
                 type="button"
-                class="switch"
+                class="group flex items-center gap-2.5 h-9 px-2.5 rounded-[7px] text-[13px] text-text-muted hover:bg-glass-hover hover:text-text whitespace-nowrap cursor-pointer max-sm:col-start-2 max-sm:row-start-2 max-sm:justify-self-end"
                 role="switch"
                 aria-checked=move || if st.url_state.get().show_hidden { "true" } else { "false" }
                 on:click=move |_| {
@@ -199,11 +204,13 @@ fn BrowserHeader(st: BrowserState, on_close: Callback<()>) -> impl IntoView {
                 }
             >
                 <span>"Hidden files"</span>
-                <span class="track" aria-hidden="true"></span>
+                <span class="w-8 h-[18px] rounded-[5px] bg-trail group-aria-[checked=true]:bg-accent relative transition-colors" aria-hidden="true">
+                    <span class="block absolute top-0.5 left-0.5 w-3.5 h-3.5 rounded-[3px] bg-text group-aria-[checked=true]:translate-x-3.5 group-aria-[checked=true]:bg-on-accent transition-transform"></span>
+                </span>
             </button>
             <button
                 type="button"
-                class="icon-btn"
+                class=format!("{ICON_BTN} max-sm:col-start-2 max-sm:row-start-1 max-sm:justify-self-end")
                 aria-label="Close"
                 on:click=move |_| on_close.run(())
             >
@@ -221,6 +228,7 @@ fn BrowserToolbar(
 ) -> impl IntoView {
     let can_go_back = move || !st.history.get().is_empty();
     let parent_path = move || st.listing.get().and_then(|data| data.parent_path);
+    let nav_btn = "w-[34px] h-[34px] flex-none grid place-items-center rounded-md text-text-muted hover:enabled:bg-glass-hover hover:enabled:text-text disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default";
 
     let start_edit_path = move |_| {
         let current = st
@@ -234,11 +242,11 @@ fn BrowserToolbar(
     };
 
     view! {
-        <div class="b-nav">
-            <div class="b-nav-btns">
+        <div class="flex items-center gap-2 px-3.5 pb-2.5 max-sm:flex-wrap max-sm:px-2.5 max-sm:pb-2 min-w-0">
+            <div class="flex items-center gap-0.5 flex-none">
                 <button
                     type="button"
-                    class="nav-btn"
+                    class=nav_btn
                     title="Back"
                     aria-label="Back"
                     disabled=move || !can_go_back()
@@ -248,7 +256,7 @@ fn BrowserToolbar(
                 </button>
                 <button
                     type="button"
-                    class="nav-btn"
+                    class=nav_btn
                     title="Parent folder"
                     aria-label="Parent folder"
                     disabled=move || parent_path().is_none()
@@ -265,7 +273,7 @@ fn BrowserToolbar(
             {move || if st.editing_path.get() {
                 view! {
                     <form
-                        class="path-edit"
+                        class="flex-1 min-w-0 flex items-center gap-1.5"
                         on:submit=move |event| {
                             event.prevent_default();
                             let raw = st.path_input.get_untracked().trim().to_owned();
@@ -276,7 +284,7 @@ fn BrowserToolbar(
                     >
                         <input
                             type="text"
-                            class="mono"
+                            class="flex-1 min-w-0 h-9 px-2.5 rounded-[7px] border-0 bg-field font-mono [font-variant-ligatures:none] text-[13px] max-sm:text-[16px] shadow-[inset_0_0_0_1px_var(--focus)]"
                             placeholder="/path/on/server or ~/Projects"
                             prop:value=move || st.path_input.get()
                             on:input=move |event| st.path_input.set(event_target_value(&event))
@@ -287,10 +295,10 @@ fn BrowserToolbar(
                                 }
                             }
                         />
-                        <button type="submit" class="btn">"Go"</button>
+                        <button type="submit" class=format!("{BTN} !min-h-[34px] !px-3")>"Go"</button>
                         <button
                             type="button"
-                            class="nav-btn"
+                            class=nav_btn
                             aria-label="Cancel path edit"
                             on:click=move |_| st.editing_path.set(false)
                         >
@@ -300,13 +308,13 @@ fn BrowserToolbar(
                 }.into_any()
             } else {
                 view! {
-                    <div class="crumbs-bar" on:dblclick=start_edit_path>
-                        <nav class="crumbs" aria-label="Server folder path">
+                    <div class="flex-1 min-w-0 h-9 flex items-center gap-1 pr-1 pl-2 rounded-[7px] bg-well shadow-[inset_0_0_0_1px_var(--edge)]" on:dblclick=start_edit_path>
+                        <nav class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] whitespace-nowrap" aria-label="Server folder path">
                             {move || render_breadcrumbs(st, on_navigate)}
                         </nav>
                         <button
                             type="button"
-                            class="nav-btn"
+                            class=nav_btn
                             title="Type or paste server path"
                             aria-label="Edit path"
                             on:click=start_edit_path
@@ -317,10 +325,11 @@ fn BrowserToolbar(
                 }.into_any()
             }}
 
-            <div class="filter-box">
-                <IconSearch />
+            <div class="flex-[0_0_190px] max-sm:flex-[1_0_100%] min-w-0 h-9 flex items-center gap-[7px] pr-2 pl-2.5 rounded-[7px] bg-field shadow-[inset_0_0_0_1px_var(--edge)]">
+                <IconSearch class="!w-[15px] !h-[15px] text-text-faint" />
                 <input
                     type="text"
+                    class="flex-1 min-w-0 border-0 bg-transparent text-[13px] max-sm:text-[16px] outline-none"
                     placeholder="Filter…"
                     aria-label="Filter current folder"
                     prop:value=move || st.filter.get()
@@ -335,11 +344,11 @@ fn BrowserToolbar(
                 <Show when=move || !st.filter.get().is_empty()>
                     <button
                         type="button"
-                        class="filter-clear"
+                        class="w-6 h-6 flex-none grid place-items-center rounded-[5px] text-text-faint hover:bg-glass-hover hover:text-text cursor-pointer"
                         aria-label="Clear filter"
                         on:click=move |_| st.filter.set(String::new())
                     >
-                        <IconClose />
+                        <IconClose class="!w-[13px] !h-[13px]" />
                     </button>
                 </Show>
             </div>
@@ -360,10 +369,10 @@ fn render_breadcrumbs(st: BrowserState, on_navigate: Callback<String>) -> Vec<An
             let target = crumb.path.clone();
             view! {
                 <>
-                    {(index != 0).then(|| view! { <IconChevronRight class="i sep" /> })}
+                    {(index != 0).then(|| view! { <IconChevronRight class="!w-[13px] !h-[13px] text-text-faint" /> })}
                     <button
                         type="button"
-                        class="crumb mono"
+                        class="h-7 px-[7px] rounded-[5px] font-mono [font-variant-ligatures:none] text-[12.5px] text-text-muted hover:bg-glass-hover hover:text-text aria-[current=page]:text-text aria-[current=page]:font-semibold flex items-center cursor-pointer"
                         aria-current=if is_last { Some("page") } else { None }
                         on:click=move |event| {
                             event.stop_propagation();
@@ -382,8 +391,8 @@ fn render_breadcrumbs(st: BrowserState, on_navigate: Callback<String>) -> Vec<An
 #[component]
 fn BrowserBody(st: BrowserState, on_navigate: Callback<String>) -> impl IntoView {
     view! {
-        <div class="b-body">
-            <aside class="places" aria-label="Server places">
+        <div class="grid grid-cols-[184px_minmax(0,1fr)] max-sm:grid-cols-[minmax(0,1fr)] max-sm:grid-rows-[auto_minmax(0,1fr)] gap-0.5 mx-3.5 max-sm:mx-2.5 rounded-lg overflow-hidden min-w-0 min-h-0">
+            <aside class="bg-well px-1.5 py-2 overflow-auto overscroll-contain min-w-0 min-h-0 flex flex-col gap-0.5 max-sm:flex-row max-sm:overflow-x-auto max-sm:overflow-y-hidden max-sm:p-1 max-sm:touch-pan-x" aria-label="Server places">
                 {move || {
                     let Some(data) = st.listing.get() else {
                         return Vec::new();
@@ -395,10 +404,15 @@ fn BrowserBody(st: BrowserState, on_navigate: Callback<String>) -> impl IntoView
                             let is_active = place.path == current;
                             let is_home = place.label == "Home";
                             let target = place.path.clone();
+                            let cls = if is_active {
+                                "w-full max-sm:w-auto max-sm:flex-none min-h-[36px] [@media(pointer:coarse)]:min-h-[44px] flex items-center gap-[9px] px-2.5 rounded-md text-left text-[13.5px] bg-glass-raised text-text font-medium transition-colors cursor-pointer"
+                            } else {
+                                "w-full max-sm:w-auto max-sm:flex-none min-h-[36px] [@media(pointer:coarse)]:min-h-[44px] flex items-center gap-[9px] px-2.5 rounded-md text-left text-[13.5px] text-text-muted hover:bg-glass-hover hover:text-text transition-colors cursor-pointer"
+                            };
                             view! {
                                 <button
                                     type="button"
-                                    class=if is_active { "place on" } else { "place" }
+                                    class=cls
                                     title=place.path
                                     on:click=move |event| {
                                         event.stop_propagation();
@@ -408,7 +422,7 @@ fn BrowserBody(st: BrowserState, on_navigate: Callback<String>) -> impl IntoView
                                     {if is_home {
                                         view! { <IconHome /> }.into_any()
                                     } else {
-                                        view! { <IconFolder class="i fold" /> }.into_any()
+                                        view! { <IconFolder class="text-accent-text" /> }.into_any()
                                     }}
                                     <span>{place.label}</span>
                                 </button>
@@ -418,22 +432,22 @@ fn BrowserBody(st: BrowserState, on_navigate: Callback<String>) -> impl IntoView
                 }}
             </aside>
 
-            <div class="dir-pane">
+            <div class="bg-[color-mix(in_oklch,var(--well)_74%,transparent)] flex flex-col min-w-0 min-h-0 overflow-hidden">
                 <Show when=move || st.browse_error.get().is_some()>
-                    <div class="b-banner" role="alert">
+                    <div class="flex items-center justify-between gap-2.5 px-3 py-2 bg-[color-mix(in_oklch,var(--danger)_16%,transparent)] text-danger-text text-[12.5px]" role="alert">
                         <span>{move || st.browse_error.get().unwrap_or_default()}</span>
                         <button
                             type="button"
-                            class="filter-clear"
+                            class="w-6 h-6 flex-none grid place-items-center rounded-[5px] text-text-faint hover:bg-glass-hover hover:text-text cursor-pointer"
                             aria-label="Dismiss error"
                             on:click=move |_| st.browse_error.set(None)
                         >
-                            <IconClose />
+                            <IconClose class="!w-[13px] !h-[13px]" />
                         </button>
                     </div>
                 </Show>
 
-                <div class="dir-list" role="list">
+                <div class="flex-1 min-w-0 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y p-1.5" role="list">
                     {move || render_directory_list(st, on_navigate)}
                 </div>
             </div>
@@ -442,13 +456,14 @@ fn BrowserBody(st: BrowserState, on_navigate: Callback<String>) -> impl IntoView
 }
 
 fn render_directory_list(st: BrowserState, on_navigate: Callback<String>) -> AnyView {
+    let none_cls = "px-3 py-3.5 text-[13px] text-text-faint";
     let Some(data) = st.listing.get() else {
         let message = if st.loading.get() {
             "Reading server folder…"
         } else {
             "No folder loaded"
         };
-        return view! { <p class="none">{message}</p> }.into_any();
+        return view! { <p class=none_cls>{message}</p> }.into_any();
     };
 
     let needle = st.filter.get().trim().to_lowercase();
@@ -467,7 +482,7 @@ fn render_directory_list(st: BrowserState, on_navigate: Callback<String>) -> Any
         } else {
             "No matching folders or files"
         };
-        return view! { <p class="none">{msg}</p> }.into_any();
+        return view! { <p class=none_cls>{msg}</p> }.into_any();
     }
 
     let truncated = data.truncated;
@@ -478,7 +493,7 @@ fn render_directory_list(st: BrowserState, on_navigate: Callback<String>) -> Any
                 .map(|entry| render_dir_entry(entry, on_navigate))
                 .collect_view()}
             {truncated.then(|| view! {
-                <p class="none">"Showing first 1,000 items — use the path bar or filter to narrow down."</p>
+                <p class=none_cls>"Showing first 1,000 items — use the path bar or filter to narrow down."</p>
             })}
         </>
     }
@@ -487,13 +502,11 @@ fn render_directory_list(st: BrowserState, on_navigate: Callback<String>) -> Any
 
 fn render_dir_entry(entry: FsEntry, on_navigate: Callback<String>) -> AnyView {
     let is_dir = entry.kind == FsEntryKind::Directory;
-    let mut cls = String::from("f");
-    if !is_dir {
-        cls.push_str(" file");
-    }
-    if entry.hidden {
-        cls.push_str(" hid");
-    }
+    let name_cls = if entry.hidden {
+        "flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-text-muted"
+    } else {
+        "flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap"
+    };
 
     if is_dir {
         let target = entry.path.clone();
@@ -501,30 +514,30 @@ fn render_dir_entry(entry: FsEntry, on_navigate: Callback<String>) -> AnyView {
         view! {
             <button
                 type="button"
-                class=cls
+                class="w-full min-h-[36px] [@media(pointer:coarse)]:min-h-[44px] flex items-center gap-2.5 px-2.5 rounded-md text-left text-[13.5px] hover:bg-glass-hover transition-colors cursor-pointer"
                 title=entry.path
                 on:click=move |event| {
                     event.stop_propagation();
                     on_navigate.run(target.clone());
                 }
             >
-                <IconFolder class="i fold" />
-                <span class="nm">{entry.name}</span>
+                <IconFolder class="!w-[17px] !h-[17px] text-accent-text" />
+                <span class=name_cls>{entry.name}</span>
                 {is_git.then(|| view! {
-                    <span class="git" title="Git repository">
-                        <IconGitBranch />
+                    <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] bg-glass-hover text-[11.5px] text-text-muted flex-none" title="Git repository">
+                        <IconGitBranch class="!w-[13px] !h-[13px]" />
                         <span>"git"</span>
                     </span>
                 })}
-                <IconChevronRight class="i more" />
+                <IconChevronRight class="!w-[14px] !h-[14px] text-text-faint" />
             </button>
         }
         .into_any()
     } else {
         view! {
-            <div class=cls title=entry.path>
-                <IconFile />
-                <span class="nm">{entry.name}</span>
+            <div class="w-full min-h-[36px] [@media(pointer:coarse)]:min-h-[44px] flex items-center gap-2.5 px-2.5 rounded-md text-left text-[13.5px] text-text-faint cursor-default" title=entry.path>
+                <IconFile class="!w-[17px] !h-[17px] text-text-faint" />
+                <span class=name_cls>{entry.name}</span>
             </div>
         }
         .into_any()
@@ -540,15 +553,15 @@ fn ProjectFormFooter(
 ) -> impl IntoView {
     view! {
         <form
-            class="b-foot"
+            class="flex flex-col gap-2.5 pt-3 px-4 pb-3.5 max-sm:px-3 min-w-0"
             on:submit=move |event| {
                 event.prevent_default();
                 on_submit.run(());
             }
         >
-            <div class="sel-strip">
-                <span class="sel-lbl">"Folder"</span>
-                <span class="sel-path mono">
+            <div class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md bg-well text-[12.5px]">
+                <span class="text-text-faint font-semibold flex-none">"Folder"</span>
+                <span class="text-text font-mono [font-variant-ligatures:none] text-[12.5px] overflow-hidden text-ellipsis whitespace-nowrap">
                     {move || st.listing.get().map_or_else(
                         || String::from("…"),
                         |data| data.current_path,
@@ -556,12 +569,13 @@ fn ProjectFormFooter(
                 </span>
             </div>
 
-            <div class="b-foot-row">
-                <div class="field">
-                    <label for="project-name-input">"Project name"</label>
+            <div class="flex flex-wrap items-end gap-3.5 max-sm:flex-col max-sm:items-stretch max-sm:gap-2.5">
+                <div class="flex flex-col gap-[5px] flex-[1_1_240px] max-sm:flex-none min-w-0">
+                    <label for="project-name-input" class="text-[12.5px] font-medium text-text-muted">"Project name"</label>
                     <input
                         id="project-name-input"
                         type="text"
+                        class="h-[38px] px-3 rounded-[7px] border-0 bg-field text-sm max-sm:text-[16px] font-medium shadow-[inset_0_0_0_1px_var(--edge)] disabled:text-text-muted focus-visible:outline-2 focus-visible:outline-focus aria-[invalid=true]:shadow-[inset_0_0_0_1px_var(--danger-text)]"
                         placeholder="e.g. workflow-skills"
                         prop:value=move || st.name_input.get()
                         aria-invalid=move || if st.form_error.get().is_some() { "true" } else { "false" }
@@ -574,15 +588,15 @@ fn ProjectFormFooter(
                     />
                 </div>
 
-                <div class="acts">
+                <div class="ml-auto max-sm:ml-0 flex items-center justify-end gap-2">
                     <Show when=move || st.url_state.get().view == SheetView::EditProject>
                         {move || if st.confirm_delete.get() {
                             view! {
-                                <span class="confirm-inline">
+                                <span class="inline-flex items-center gap-2 py-0.5 pr-1.5 pl-2.5 rounded-[7px] bg-well text-[13px] text-text-muted">
                                     <span>"Remove project?"</span>
                                     <button
                                         type="button"
-                                        class="btn"
+                                        class=BTN
                                         disabled=move || st.submitting.get()
                                         on:click=move |_| st.confirm_delete.set(false)
                                     >
@@ -590,7 +604,7 @@ fn ProjectFormFooter(
                                     </button>
                                     <button
                                         type="button"
-                                        class="btn danger"
+                                        class=BTN_DANGER
                                         disabled=move || st.submitting.get()
                                         on:click=move |_| on_delete.run(())
                                     >
@@ -602,7 +616,7 @@ fn ProjectFormFooter(
                             view! {
                                 <button
                                     type="button"
-                                    class="btn danger-ghost"
+                                    class=BTN_DANGER_GHOST
                                     disabled=move || st.submitting.get()
                                     on:click=move |_| st.confirm_delete.set(true)
                                 >
@@ -614,7 +628,7 @@ fn ProjectFormFooter(
 
                     <button
                         type="button"
-                        class="btn"
+                        class=BTN
                         disabled=move || st.submitting.get()
                         on:click=move |_| on_close.run(())
                     >
@@ -622,7 +636,7 @@ fn ProjectFormFooter(
                     </button>
                     <button
                         type="submit"
-                        class="btn primary"
+                        class=BTN_PRIMARY
                         disabled=move || {
                             st.submitting.get()
                                 || st.listing.get().is_none()
@@ -640,7 +654,7 @@ fn ProjectFormFooter(
             </div>
 
             <Show when=move || st.form_error.get().is_some()>
-                <p class="err" role="alert">
+                <p class="text-[12.5px] text-danger-text w-full" role="alert">
                     {move || st.form_error.get().unwrap_or_default()}
                 </p>
             </Show>

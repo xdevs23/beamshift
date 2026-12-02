@@ -8,6 +8,10 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api;
 use crate::icons::{IconClose, IconPlus};
+use crate::styles::{
+    BADGE, BTN_COMPACT, BTN_COMPACT_DANGER, BTN_PRIMARY, CARD, GACT, GACT_DANGER, ICON_BTN,
+    SELECT_SM, SHEET_EMPTY, SIDE_SHEET,
+};
 use crate::url_state::{SheetView, UrlState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,15 +91,15 @@ pub fn IdeasDrawer(
 
     view! {
         <Show when=move || is_open.get()>
-            <aside class="glass sheet side-sheet ideas-sheet rise" aria-label="Project ideas">
-                <header class="sheet-head">
-                    <div class="sheet-title">
-                        <h2>"Ideas"</h2>
-                        <span class="gcount mono">{move || total_count.get()}</span>
+            <aside class=SIDE_SHEET aria-label="Project ideas">
+                <header class="flex items-center justify-between min-h-[44px]">
+                    <div class="flex items-center gap-2">
+                        <h2 class="text-base font-semibold tracking-[-0.01em]">"Ideas"</h2>
+                        <span class="px-[7px] py-0.5 rounded-[5px] bg-well text-text-muted text-[12.5px] font-semibold font-mono">{move || total_count.get()}</span>
                     </div>
                     <button
                         type="button"
-                        class="icon-btn"
+                        class=ICON_BTN
                         aria-label="Close"
                         on:click=move |_| {
                             set_url_state.update(|state| state.view = SheetView::None);
@@ -108,7 +112,7 @@ pub fn IdeasDrawer(
                 {move || {
                     if st.active_project.get().is_none() {
                         return view! {
-                            <p class="sheet-empty">"Add or select a project to record ideas."</p>
+                            <p class=SHEET_EMPTY>"Add or select a project to record ideas."</p>
                         }
                         .into_any();
                     }
@@ -138,14 +142,14 @@ fn RecordIdeaForm(st: IdeasState) -> impl IntoView {
 
     view! {
         <form
-            class="idea-add"
+            class="flex flex-col gap-1.5"
             on:submit=move |event| {
                 event.prevent_default();
                 submit_create_idea(st);
             }
         >
             <textarea
-                class="idea-input"
+                class="w-full min-h-[58px] max-h-[150px] resize-y px-[11px] py-2 rounded-[7px] border-0 bg-field text-[13.5px] leading-[1.45] shadow-[inset_0_0_0_1px_var(--edge)] focus-visible:outline-2 focus-visible:outline-focus"
                 rows="2"
                 placeholder="Record exact verbatim words…"
                 aria-label="Verbatim idea words"
@@ -156,9 +160,9 @@ fn RecordIdeaForm(st: IdeasState) -> impl IntoView {
                     st.draft_words.set(event_target_value(&event));
                 }
             />
-            <div class="idea-add-row">
+            <div class="flex items-center gap-1.5">
                 <select
-                    class="gselect"
+                    class=format!("{SELECT_SM} !h-[34px] !font-sans")
                     aria-label="Idea link type"
                     prop:value=move || match st.draft_kind.get() {
                         DraftLinkKind::Project => "project",
@@ -187,13 +191,13 @@ fn RecordIdeaForm(st: IdeasState) -> impl IntoView {
                 </select>
 
                 {move || match st.draft_kind.get() {
-                    DraftLinkKind::Project => view! { <span class="idea-spacer"></span> }.into_any(),
+                    DraftLinkKind::Project => view! { <span class="flex-1"></span> }.into_any(),
                     DraftLinkKind::Goal => {
                         let list = open_goals.get();
                         let no_goals = list.is_empty();
                         view! {
                             <select
-                                class="gselect mono idea-target"
+                                class=format!("{SELECT_SM} !h-[34px] flex-1 min-w-0")
                                 aria-label="Target open goal"
                                 prop:value=move || st.draft_goal_id.get()
                                 disabled=move || st.busy.get() || no_goals
@@ -220,7 +224,7 @@ fn RecordIdeaForm(st: IdeasState) -> impl IntoView {
                     DraftLinkKind::Entry => view! {
                         <input
                             type="text"
-                            class="idea-entry-in mono"
+                            class="flex-1 min-w-0 h-[34px] px-2.5 rounded-md border-0 bg-field font-mono text-[12.5px] shadow-[inset_0_0_0_1px_var(--edge)] focus-visible:outline-2 focus-visible:outline-focus"
                             placeholder="#351.5"
                             aria-label="Target entry number"
                             prop:value=move || st.draft_entry.get()
@@ -236,15 +240,15 @@ fn RecordIdeaForm(st: IdeasState) -> impl IntoView {
 
                 <button
                     type="submit"
-                    class="btn primary gadd-btn"
+                    class=format!("{BTN_PRIMARY} !min-h-[36px] !px-[11px] !text-[13px]")
                     disabled=move || !can_submit_idea(st)
                 >
-                    <IconPlus />
+                    <IconPlus class="!w-[15px] !h-[15px]" />
                     <span>"Record"</span>
                 </button>
             </div>
             <Show when=move || st.form_error.get().is_some()>
-                <p class="err" role="alert">
+                <p class="text-[12.5px] text-danger-text w-full" role="alert">
                     {move || st.form_error.get().unwrap_or_default()}
                 </p>
             </Show>
@@ -255,7 +259,7 @@ fn RecordIdeaForm(st: IdeasState) -> impl IntoView {
 #[component]
 fn IdeaFilterBar(st: IdeasState) -> impl IntoView {
     view! {
-        <div class="idea-filters" role="tablist" aria-label="Filter ideas by link">
+        <div class="flex items-center gap-1 flex-wrap" role="tablist" aria-label="Filter ideas by link">
             {move || {
                 let list = st.ideas.get();
                 let all_n = list.len();
@@ -282,7 +286,11 @@ fn IdeaFilterBar(st: IdeasState) -> impl IntoView {
 
                 tabs.into_iter()
                     .map(|(kind, label)| {
-                        let cls = if current == kind { "ifilter on" } else { "ifilter" };
+                        let cls = if current == kind {
+                            "h-7 px-[9px] rounded-md text-xs font-semibold text-text bg-glass-raised shadow-[inset_0_0_0_1px_var(--edge)] transition-colors cursor-pointer"
+                        } else {
+                            "h-7 px-[9px] rounded-md text-xs font-medium text-text-muted bg-well hover:bg-glass-hover hover:text-text shadow-[inset_0_0_0_1px_var(--edge)] transition-colors cursor-pointer"
+                        };
                         view! {
                             <button
                                 type="button"
@@ -304,7 +312,7 @@ fn IdeaFilterBar(st: IdeasState) -> impl IntoView {
 #[component]
 fn IdeasList(st: IdeasState) -> impl IntoView {
     view! {
-        <div class="goals-scroll">
+        <div class="flex-1 min-h-0 overflow-auto flex flex-col gap-3 pr-0.5">
             {move || {
                 let current_filter = st.filter.get();
                 let filtered: Vec<IdeaRecord> = st
@@ -320,11 +328,11 @@ fn IdeasList(st: IdeasState) -> impl IntoView {
                     } else {
                         "No ideas match this filter."
                     };
-                    return view! { <p class="sheet-empty">{msg}</p> }.into_any();
+                    return view! { <p class=SHEET_EMPTY>{msg}</p> }.into_any();
                 }
 
                 view! {
-                    <div class="goal-list">
+                    <div class="flex flex-col gap-2">
                         {filtered
                             .into_iter()
                             .map(|idea| render_idea_card(st, idea))
@@ -343,25 +351,25 @@ fn render_idea_card(st: IdeasState, idea: IdeaRecord) -> impl IntoView + use<> {
     let header = render_idea_link_header(&idea.link);
 
     view! {
-        <article class="goal-card idea-card" data-idea-id=idea_id.to_string()>
-            <div class="goal-top">{header}</div>
-            <blockquote class="idea-words">{idea.words}</blockquote>
+        <article class=CARD data-idea-id=idea_id.to_string()>
+            <div class="flex items-center gap-1.5 flex-wrap">{header}</div>
+            <blockquote class="text-[13.5px] leading-normal text-text whitespace-pre-wrap [overflow-wrap:anywhere] px-2.5 py-1.5 rounded-[5px] bg-[color-mix(in_oklch,var(--glass-hover)_60%,transparent)]">{idea.words}</blockquote>
 
             {move || if st.confirm_delete.get() == Some(idea_id) {
                 view! {
-                    <div class="goal-inline confirm-row">
+                    <div class="flex flex-col gap-1.5 p-2 rounded-md bg-glass-hover text-[12.5px] text-text-muted">
                         <span>"Delete this recorded idea?"</span>
-                        <div class="goal-inline-acts">
+                        <div class="flex justify-end gap-1.5">
                             <button
                                 type="button"
-                                class="btn gbtn"
+                                class=BTN_COMPACT
                                 on:click=move |_| st.confirm_delete.set(None)
                             >
                                 "Keep"
                             </button>
                             <button
                                 type="button"
-                                class="btn danger gbtn"
+                                class=BTN_COMPACT_DANGER
                                 disabled=move || st.busy.get()
                                 on:click=move |_| submit_delete_idea(st, idea_id)
                             >
@@ -373,11 +381,11 @@ fn render_idea_card(st: IdeasState, idea: IdeaRecord) -> impl IntoView + use<> {
                 .into_any()
             } else {
                 view! {
-                    <div class="goal-acts">
+                    <div class="flex items-center gap-1 pt-0.5">
                         {can_relink.then(|| view! {
                             <button
                                 type="button"
-                                class="gact"
+                                class=GACT
                                 disabled=move || st.busy.get()
                                 on:click=move |_| submit_relink_project(st, idea_id)
                             >
@@ -386,7 +394,7 @@ fn render_idea_card(st: IdeasState, idea: IdeaRecord) -> impl IntoView + use<> {
                         })}
                         <button
                             type="button"
-                            class="gact danger"
+                            class=GACT_DANGER
                             disabled=move || st.busy.get()
                             on:click=move |_| st.confirm_delete.set(Some(idea_id))
                         >
@@ -404,8 +412,8 @@ fn render_idea_link_header(link: &IdeaLinkWire) -> AnyView {
     match link {
         IdeaLinkWire::Entry { entry_number } => view! {
             <>
-                <span class="gbadge mono">{entry_number.clone()}</span>
-                <span class="gbadge muted">"Entry"</span>
+                <span class=BADGE>{entry_number.clone()}</span>
+                <span class=format!("{BADGE} !text-text-muted !font-medium !font-sans")>"Entry"</span>
             </>
         }
         .into_any(),
@@ -419,12 +427,12 @@ fn render_idea_link_header(link: &IdeaLinkWire) -> AnyView {
             let title_opt = goal_text.clone();
             view! {
                 <>
-                    <span class="gbadge mono ibadge-goal">{num_label}</span>
-                    <span class="gbadge muted">"Goal"</span>
+                    <span class=format!("{BADGE} !bg-[color-mix(in_oklch,var(--info)_20%,transparent)]")>{num_label}</span>
+                    <span class=format!("{BADGE} !text-text-muted !font-medium !font-sans")>"Goal"</span>
                     {title_opt.map(|text| {
                         let title_attr = text.clone();
                         view! {
-                            <span class="idea-ref" title=title_attr>{text}</span>
+                            <span class="flex-1 min-w-0 text-xs text-text-muted overflow-hidden text-ellipsis whitespace-nowrap" title=title_attr>{text}</span>
                         }
                     })}
                 </>
@@ -435,15 +443,15 @@ fn render_idea_link_header(link: &IdeaLinkWire) -> AnyView {
             let former = was_for_label.clone();
             view! {
                 <>
-                    <span class="gbadge ibadge-proj">"Project"</span>
+                    <span class=format!("{BADGE} !font-sans !bg-[color-mix(in_oklch,var(--done)_16%,transparent)] !text-done")>"Project"</span>
                     {former.map(|label| view! {
-                        <span class="gbadge mono muted">{format!("was {label}")}</span>
+                        <span class=format!("{BADGE} !text-text-muted !font-medium")>{format!("was {label}")}</span>
                     })}
                 </>
             }
             .into_any()
         }
-        IdeaLinkWire::Unknown => view! { <span class="gbadge muted">"Idea"</span> }.into_any(),
+        IdeaLinkWire::Unknown => view! { <span class=format!("{BADGE} !text-text-muted !font-medium !font-sans")>"Idea"</span> }.into_any(),
     }
 }
 

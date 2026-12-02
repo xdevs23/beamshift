@@ -342,7 +342,7 @@ pub fn TerminalStage(
 
     view! {
         <main
-            class="term-stage"
+            class="fixed top-0 left-0 right-0 bottom-[var(--kb-inset,0px)] z-[1] pt-[72px] px-6 pb-[86px] max-sm:pt-[68px] max-sm:px-2.5 max-sm:pb-[78px] [[data-kb=open]_&]:pb-2.5 flex bg-canvas overscroll-contain"
             on:click=move |_| {
                 on_backdrop_click.run(());
                 handle_stage_click(paste_ref, grid);
@@ -351,7 +351,7 @@ pub fn TerminalStage(
         >
             <div
                 node_ref=paste_ref
-                class="term-paste-sink"
+                class="fixed top-1/2 left-0 w-px h-px text-[16px] leading-none opacity-0 overflow-hidden pointer-events-none whitespace-pre caret-transparent select-text"
                 contenteditable="true"
                 inputmode="text"
                 enterkeyhint="send"
@@ -370,8 +370,8 @@ pub fn TerminalStage(
             />
             <canvas
                 node_ref=canvas_ref
-                class="term-canvas"
-                class:link-hover=move || hovered_url.get().is_some()
+                class="w-full h-full block outline-none cursor-text touch-none select-none"
+                class:cursor-pointer=move || hovered_url.get().is_some()
                 tabindex="-1"
                 aria-label="Live VM terminal"
                 on:keydown=move |event| handle_keydown_event(&event, paste_ctx, grid, conn)
@@ -401,14 +401,22 @@ fn TerminalOverlays(
     hovered_url: ReadSignal<Option<String>>,
     exited_code: ReadSignal<Option<i32>>,
 ) -> impl IntoView {
+    let link_cls = format!(
+        "{} fixed z-20 left-[18px] bottom-[18px] max-w-[min(460px,calc(50vw-40px))] px-2.5 py-[5px] text-xs font-mono [font-variant-ligatures:none] text-text-muted whitespace-nowrap overflow-hidden text-ellipsis pointer-events-none max-[900px]:hidden [@media(hover:none)]:hidden",
+        crate::styles::GLASS_SHEET,
+    );
+    let exit_cls = format!(
+        "{} fixed z-[15] top-5 left-1/2 -translate-x-1/2 px-3 py-1.5 text-[12.5px] font-mono [font-variant-ligatures:none] text-text-muted",
+        crate::styles::GLASS_SHEET,
+    );
     view! {
         <Show when=move || hovered_url.get().is_some()>
-            <div class="glass sheet term-link-pill mono">
+            <div class=link_cls.clone()>
                 {move || hovered_url.get().unwrap_or_default()}
             </div>
         </Show>
         <Show when=move || exited_code.get().is_some()>
-            <div class="glass sheet term-exit-pill mono">
+            <div class=exit_cls.clone()>
                 {move || format!("Session exited ({})", exited_code.get().unwrap_or(0))}
             </div>
         </Show>

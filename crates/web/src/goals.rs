@@ -11,6 +11,10 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api;
 use crate::icons::{IconCheck, IconChevronDown, IconChevronRight, IconClose, IconPlus};
+use crate::styles::{
+    BADGE, BTN_COMPACT, BTN_COMPACT_DANGER, BTN_COMPACT_PRIMARY, BTN_PRIMARY, CARD, CARD_CLEARED,
+    CARD_DONE, GACT, GACT_DANGER, ICON_BTN, INPUT_INLINE, SELECT_SM, SHEET_EMPTY, SIDE_SHEET,
+};
 use crate::url_state::{SheetView, UrlState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,15 +104,15 @@ pub fn GoalsDrawer(
 
     view! {
         <Show when=move || is_open.get()>
-            <aside class="glass sheet side-sheet goals-sheet rise" aria-label="Project goals">
-                <header class="sheet-head">
-                    <div class="sheet-title">
-                        <h2>"Goals"</h2>
-                        <span class="gcount mono">{move || open_count.get()}</span>
+            <aside class=SIDE_SHEET aria-label="Project goals">
+                <header class="flex items-center justify-between min-h-[44px]">
+                    <div class="flex items-center gap-2">
+                        <h2 class="text-base font-semibold tracking-[-0.01em]">"Goals"</h2>
+                        <span class="px-[7px] py-0.5 rounded-[5px] bg-well text-text-muted text-[12.5px] font-semibold font-mono">{move || open_count.get()}</span>
                     </div>
                     <button
                         type="button"
-                        class="icon-btn"
+                        class=ICON_BTN
                         aria-label="Close"
                         on:click=move |_| {
                             set_url_state.update(|state| state.view = SheetView::None);
@@ -121,7 +125,7 @@ pub fn GoalsDrawer(
                 {move || {
                     if st.active_project.get().is_none() {
                         return view! {
-                            <p class="sheet-empty">"Add or select a project to track goals."</p>
+                            <p class=SHEET_EMPTY>"Add or select a project to track goals."</p>
                         }
                         .into_any();
                     }
@@ -142,16 +146,16 @@ pub fn GoalsDrawer(
 fn AddGoalForm(st: GoalsState) -> impl IntoView {
     view! {
         <form
-            class="goal-add"
+            class="flex flex-col gap-1.5"
             on:submit=move |event| {
                 event.prevent_default();
                 submit_add_goal(st);
             }
         >
-            <div class="goal-add-row">
+            <div class="flex items-center gap-1.5">
                 <input
                     type="text"
-                    class="goal-add-input"
+                    class="flex-1 min-w-0 h-9 px-[11px] rounded-[7px] border-0 bg-field text-[13.5px] shadow-[inset_0_0_0_1px_var(--edge)] focus-visible:outline-2 focus-visible:outline-focus"
                     placeholder="Add a goal…"
                     aria-label="New goal text"
                     prop:value=move || st.add_text.get()
@@ -162,7 +166,7 @@ fn AddGoalForm(st: GoalsState) -> impl IntoView {
                     }
                 />
                 <select
-                    class="gselect mono"
+                    class=SELECT_SM
                     aria-label="New goal priority"
                     prop:value=move || st.add_priority.get()
                     disabled=move || st.busy.get()
@@ -182,15 +186,15 @@ fn AddGoalForm(st: GoalsState) -> impl IntoView {
                 </select>
                 <button
                     type="submit"
-                    class="btn primary gadd-btn"
+                    class=format!("{BTN_PRIMARY} !min-h-[36px] !px-[11px] !text-[13px]")
                     disabled=move || st.busy.get() || st.add_text.get().trim().is_empty()
                 >
-                    <IconPlus />
+                    <IconPlus class="!w-[15px] !h-[15px]" />
                     <span>"Add"</span>
                 </button>
             </div>
             <Show when=move || st.add_error.get().is_some()>
-                <p class="err" role="alert">
+                <p class="text-[12.5px] text-danger-text w-full" role="alert">
                     {move || st.add_error.get().unwrap_or_default()}
                 </p>
             </Show>
@@ -201,7 +205,7 @@ fn AddGoalForm(st: GoalsState) -> impl IntoView {
 #[component]
 fn GoalsBody(st: GoalsState) -> impl IntoView {
     view! {
-        <div class="goals-scroll">
+        <div class="flex-1 min-h-0 overflow-auto flex flex-col gap-3 pr-0.5">
             {move || {
                 let all = st.goals.get();
                 let (open, cleared): (Vec<GoalRecord>, Vec<GoalRecord>) =
@@ -209,13 +213,13 @@ fn GoalsBody(st: GoalsState) -> impl IntoView {
 
                 let open_section = if open.is_empty() {
                     view! {
-                        <p class="sheet-empty">"No open goals yet. Add one above to get started."</p>
+                        <p class=SHEET_EMPTY>"No open goals yet. Add one above to get started."</p>
                     }
                     .into_any()
                 } else {
                     let open_snapshot = open.clone();
                     view! {
-                        <div class="goal-list">
+                        <div class="flex flex-col gap-2">
                             {open
                                 .into_iter()
                                 .map(|goal| render_open_goal_card(st, goal, &open_snapshot))
@@ -228,22 +232,22 @@ fn GoalsBody(st: GoalsState) -> impl IntoView {
                 let cleared_count = cleared.len();
                 let cleared_section = (cleared_count > 0).then(|| {
                     view! {
-                        <div class="cleared-wrap">
+                        <div class="flex flex-col gap-2 pt-1">
                             <button
                                 type="button"
-                                class="cleared-toggle"
+                                class="flex items-center gap-1.5 h-[30px] px-1.5 rounded-md text-[12.5px] font-medium text-text-muted hover:bg-glass-hover hover:text-text w-fit cursor-pointer"
                                 aria-expanded=move || if st.show_cleared.get() { "true" } else { "false" }
                                 on:click=move |_| st.show_cleared.update(|shown| *shown = !*shown)
                             >
                                 {move || if st.show_cleared.get() {
-                                    view! { <IconChevronDown class="i" /> }.into_any()
+                                    view! { <IconChevronDown class="!w-[15px] !h-[15px]" /> }.into_any()
                                 } else {
-                                    view! { <IconChevronRight class="i" /> }.into_any()
+                                    view! { <IconChevronRight class="!w-[15px] !h-[15px]" /> }.into_any()
                                 }}
                                 <span>{format!("Cleared ({cleared_count})")}</span>
                             </button>
                             <Show when=move || st.show_cleared.get()>
-                                <div class="goal-list cleared-list">
+                                <div class="flex flex-col gap-2">
                                     {cleared
                                         .clone()
                                         .into_iter()
@@ -274,11 +278,7 @@ fn render_open_goal_card(
     let goal_id = goal.id;
     let goal_num = goal.number;
     let is_done = goal.done_at.is_some();
-    let card_cls = if is_done {
-        "goal-card done"
-    } else {
-        "goal-card"
-    };
+    let card_cls = if is_done { CARD_DONE } else { CARD };
     let edit_text_orig = goal.text.clone();
     let done_evidence = goal.done_evidence.clone();
     let todos = goal.todos.clone();
@@ -287,10 +287,10 @@ fn render_open_goal_card(
         <article class=card_cls data-goal-id=goal_id.to_string() data-goal-num=format!("G{goal_num}")>
             {render_goal_top(st, &goal, open_goals, is_done)}
 
-            <p class="goal-text">{goal.text}</p>
+            <p class="text-[13.5px] leading-[1.45] text-text [overflow-wrap:anywhere]">{goal.text}</p>
 
             {done_evidence.map(|ev| view! {
-                <p class="goal-ev mono">{ev}</p>
+                <p class="text-[12.5px] leading-[1.35] text-done px-2 py-1 rounded-[5px] bg-[color-mix(in_oklch,var(--done)_10%,transparent)] font-mono [overflow-wrap:anywhere]">{ev}</p>
             })}
 
             {(!todos.is_empty()).then(|| render_goal_todos(st, goal_id, todos))}
@@ -298,7 +298,7 @@ fn render_open_goal_card(
             {move || render_card_inline_form(st, goal_id, goal_num)}
 
             <Show when=move || st.card_error.get().is_some_and(|(err_id, _)| err_id == goal_id)>
-                <p class="err" role="alert">
+                <p class="text-[12.5px] text-danger-text w-full" role="alert">
                     {move || {
                         st.card_error
                             .get()
@@ -327,14 +327,16 @@ fn render_goal_top(
         .map_or_else(String::new, |dep_id| dep_id.to_string());
     let dep_choices = valid_dependency_choices(open_goals, goal_id);
     let prio_cls = match goal.priority {
-        Some(0) => "gselect mono p0",
-        Some(1..=2) => "gselect mono p-hi",
-        _ => "gselect mono",
+        Some(0) => format!(
+            "{SELECT_SM} !text-danger-text !shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--danger-text)_35%,transparent)]"
+        ),
+        Some(1..=2) => format!("{SELECT_SM} !text-text font-semibold"),
+        _ => String::from(SELECT_SM),
     };
 
     view! {
-        <div class="goal-top">
-            <span class="gbadge mono">{format!("G{goal_num}")}</span>
+        <div class="flex items-center gap-1.5 flex-wrap">
+            <span class=BADGE>{format!("G{goal_num}")}</span>
             <select
                 class=prio_cls
                 aria-label=format!("Priority for G{goal_num}")
@@ -358,7 +360,7 @@ fn render_goal_top(
                 <option value="9">"P9"</option>
             </select>
             <select
-                class="gselect mono gdep"
+                class=format!("{SELECT_SM} max-w-[120px]")
                 aria-label=format!("Dependency for G{goal_num}")
                 prop:value=dep_val
                 disabled=move || st.busy.get()
@@ -378,8 +380,8 @@ fn render_goal_top(
                     .collect_view()}
             </select>
             {is_done.then(|| view! {
-                <span class="gbadge ok">
-                    <IconCheck class="i" />
+                <span class=format!("{BADGE} ml-auto !bg-[color-mix(in_oklch,var(--done)_18%,transparent)] !text-done")>
+                    <IconCheck class="!w-[13px] !h-[13px]" />
                     <span>"Done"</span>
                 </span>
             })}
@@ -393,24 +395,24 @@ fn render_goal_todos(
     todos: Vec<beamshift_contracts::AttachedTodoRecord>,
 ) -> impl IntoView {
     view! {
-        <div class="goal-todos">
+        <div class="flex flex-wrap gap-[5px]">
             {todos
                 .into_iter()
                 .map(|todo| {
                     let detach_num = todo.entry_number.clone();
                     view! {
-                        <span class="todo-chip">
-                            <span class="mono">{todo.entry_number}</span>
-                            <span class="todo-title">{todo.title}</span>
+                        <span class="inline-flex items-center gap-[5px] max-w-full py-0.5 pr-1 pl-[7px] rounded-[5px] bg-glass-hover shadow-[inset_0_0_0_1px_var(--edge)] text-xs text-text-muted">
+                            <span class="font-mono text-xs text-text flex-none">{todo.entry_number}</span>
+                            <span class="overflow-hidden text-ellipsis whitespace-nowrap">{todo.title}</span>
                             <button
                                 type="button"
-                                class="chip-x"
+                                class="w-5 h-5 flex-none grid place-items-center rounded text-text-faint hover:bg-glass-raised hover:text-text cursor-pointer"
                                 title="Detach entry"
                                 aria-label="Detach entry"
                                 disabled=move || st.busy.get()
                                 on:click=move |_| detach_todo(st, goal_id, detach_num.clone())
                             >
-                                <IconClose />
+                                <IconClose class="!w-[11px] !h-[11px]" />
                             </button>
                         </span>
                     }
@@ -427,12 +429,12 @@ fn render_goal_actions(
     edit_text_orig: String,
 ) -> impl IntoView {
     view! {
-        <div class="goal-acts">
+        <div class="flex items-center gap-1 pt-0.5">
             {if is_done {
                 view! {
                     <button
                         type="button"
-                        class="gact"
+                        class=GACT
                         disabled=move || st.busy.get()
                         on:click=move |_| unmark_done(st, goal_id)
                     >
@@ -444,7 +446,7 @@ fn render_goal_actions(
                 view! {
                     <button
                         type="button"
-                        class="gact"
+                        class=GACT
                         disabled=move || st.busy.get()
                         on:click=move |_| {
                             st.card_error.set(None);
@@ -459,7 +461,7 @@ fn render_goal_actions(
             }}
             <button
                 type="button"
-                class="gact"
+                class=GACT
                 disabled=move || st.busy.get()
                 on:click=move |_| {
                     st.card_error.set(None);
@@ -474,7 +476,7 @@ fn render_goal_actions(
             </button>
             <button
                 type="button"
-                class="gact"
+                class=GACT
                 disabled=move || st.busy.get()
                 on:click=move |_| {
                     st.card_error.set(None);
@@ -487,7 +489,7 @@ fn render_goal_actions(
             </button>
             <button
                 type="button"
-                class="gact danger"
+                class=GACT_DANGER
                 disabled=move || st.busy.get()
                 on:click=move |_| {
                     st.card_error.set(None);
@@ -519,7 +521,7 @@ fn render_card_inline_form(st: GoalsState, goal_id: i64, goal_num: u32) -> Optio
 fn render_edit_text_form(st: GoalsState, goal_id: i64, goal_num: u32, original: String) -> AnyView {
     view! {
         <form
-            class="goal-inline"
+            class="flex flex-col gap-1.5 p-2 rounded-md bg-glass-hover"
             on:submit=move |event| {
                 event.prevent_default();
                 submit_edit_text(st, goal_id, original.clone());
@@ -527,18 +529,19 @@ fn render_edit_text_form(st: GoalsState, goal_id: i64, goal_num: u32, original: 
         >
             <input
                 type="text"
+                class=INPUT_INLINE
                 aria-label=format!("Edit text for G{goal_num}")
                 prop:value=move || st.draft_primary.get()
                 disabled=move || st.busy.get()
                 on:input=move |event| st.draft_primary.set(event_target_value(&event))
             />
-            <div class="goal-inline-acts">
-                <button type="button" class="btn gbtn" on:click=move |_| st.close_form()>
+            <div class="flex justify-end gap-1.5">
+                <button type="button" class=BTN_COMPACT on:click=move |_| st.close_form()>
                     "Cancel"
                 </button>
                 <button
                     type="submit"
-                    class="btn primary gbtn"
+                    class=BTN_COMPACT_PRIMARY
                     disabled=move || st.busy.get() || st.draft_primary.get().trim().is_empty()
                 >
                     "Save"
@@ -552,7 +555,7 @@ fn render_edit_text_form(st: GoalsState, goal_id: i64, goal_num: u32, original: 
 fn render_mark_done_form(st: GoalsState, goal_id: i64, goal_num: u32) -> AnyView {
     view! {
         <form
-            class="goal-inline"
+            class="flex flex-col gap-1.5 p-2 rounded-md bg-glass-hover"
             on:submit=move |event| {
                 event.prevent_default();
                 submit_mark_done(st, goal_id);
@@ -560,7 +563,7 @@ fn render_mark_done_form(st: GoalsState, goal_id: i64, goal_num: u32) -> AnyView
         >
             <input
                 type="text"
-                class="mono"
+                class=format!("{INPUT_INLINE} font-mono text-[12.5px]")
                 maxlength="80"
                 placeholder="One-line evidence (≤80 chars)…"
                 aria-label=format!("Done evidence for G{goal_num}")
@@ -568,13 +571,13 @@ fn render_mark_done_form(st: GoalsState, goal_id: i64, goal_num: u32) -> AnyView
                 disabled=move || st.busy.get()
                 on:input=move |event| st.draft_primary.set(event_target_value(&event))
             />
-            <div class="goal-inline-acts">
-                <button type="button" class="btn gbtn" on:click=move |_| st.close_form()>
+            <div class="flex justify-end gap-1.5">
+                <button type="button" class=BTN_COMPACT on:click=move |_| st.close_form()>
                     "Cancel"
                 </button>
                 <button
                     type="submit"
-                    class="btn primary gbtn"
+                    class=BTN_COMPACT_PRIMARY
                     disabled=move || st.busy.get() || st.draft_primary.get().trim().is_empty()
                 >
                     "Mark done"
@@ -588,16 +591,16 @@ fn render_mark_done_form(st: GoalsState, goal_id: i64, goal_num: u32) -> AnyView
 fn render_attach_todo_form(st: GoalsState, goal_id: i64) -> AnyView {
     view! {
         <form
-            class="goal-inline"
+            class="flex flex-col gap-1.5 p-2 rounded-md bg-glass-hover"
             on:submit=move |event| {
                 event.prevent_default();
                 submit_attach_todo(st, goal_id);
             }
         >
-            <div class="goal-inline-pair">
+            <div class="grid grid-cols-[92px_minmax(0,1fr)] gap-1.5">
                 <input
                     type="text"
-                    class="mono entry-in"
+                    class=format!("{INPUT_INLINE} font-mono text-[12.5px]")
                     placeholder="#351.4"
                     aria-label="Entry number"
                     prop:value=move || st.draft_primary.get()
@@ -606,6 +609,7 @@ fn render_attach_todo_form(st: GoalsState, goal_id: i64) -> AnyView {
                 />
                 <input
                     type="text"
+                    class=INPUT_INLINE
                     placeholder="Entry title"
                     aria-label="Entry title"
                     prop:value=move || st.draft_secondary.get()
@@ -613,13 +617,13 @@ fn render_attach_todo_form(st: GoalsState, goal_id: i64) -> AnyView {
                     on:input=move |event| st.draft_secondary.set(event_target_value(&event))
                 />
             </div>
-            <div class="goal-inline-acts">
-                <button type="button" class="btn gbtn" on:click=move |_| st.close_form()>
+            <div class="flex justify-end gap-1.5">
+                <button type="button" class=BTN_COMPACT on:click=move |_| st.close_form()>
                     "Cancel"
                 </button>
                 <button
                     type="submit"
-                    class="btn primary gbtn"
+                    class=BTN_COMPACT_PRIMARY
                     disabled=move || {
                         st.busy.get()
                             || st.draft_primary.get().trim().is_empty()
@@ -636,15 +640,15 @@ fn render_attach_todo_form(st: GoalsState, goal_id: i64) -> AnyView {
 
 fn render_confirm_clear_form(st: GoalsState, goal_id: i64, goal_num: u32) -> AnyView {
     view! {
-        <div class="goal-inline confirm-row">
+        <div class="flex flex-col gap-1.5 p-2 rounded-md bg-glass-hover text-[12.5px] text-text-muted">
             <span>{format!("Retire G{goal_num}? Number will not be reused.")}</span>
-            <div class="goal-inline-acts">
-                <button type="button" class="btn gbtn" on:click=move |_| st.close_form()>
+            <div class="flex justify-end gap-1.5">
+                <button type="button" class=BTN_COMPACT on:click=move |_| st.close_form()>
                     "Keep"
                 </button>
                 <button
                     type="button"
-                    class="btn danger gbtn"
+                    class=BTN_COMPACT_DANGER
                     disabled=move || st.busy.get()
                     on:click=move |_| submit_clear_goal(st, goal_id, goal_num)
                 >
@@ -658,17 +662,17 @@ fn render_confirm_clear_form(st: GoalsState, goal_id: i64, goal_num: u32) -> Any
 
 fn render_cleared_goal_card(goal: GoalRecord) -> impl IntoView {
     view! {
-        <article class="goal-card cleared">
-            <div class="goal-top">
-                <span class="gbadge mono">{format!("G{}", goal.number)}</span>
+        <article class=CARD_CLEARED>
+            <div class="flex items-center gap-1.5 flex-wrap">
+                <span class=BADGE>{format!("G{}", goal.number)}</span>
                 {goal.priority.map(|p| view! {
-                    <span class="gbadge mono">{format!("P{p}")}</span>
+                    <span class=BADGE>{format!("P{p}")}</span>
                 })}
-                <span class="gbadge">"Cleared"</span>
+                <span class=BADGE>"Cleared"</span>
             </div>
-            <p class="goal-text">{goal.text}</p>
+            <p class="text-[13.5px] leading-[1.45] text-text [overflow-wrap:anywhere]">{goal.text}</p>
             {goal.done_evidence.map(|ev| view! {
-                <p class="goal-ev mono">{ev}</p>
+                <p class="text-[12.5px] leading-[1.35] text-done px-2 py-1 rounded-[5px] bg-[color-mix(in_oklch,var(--done)_10%,transparent)] font-mono [overflow-wrap:anywhere]">{ev}</p>
             })}
         </article>
     }

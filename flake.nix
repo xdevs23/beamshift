@@ -25,6 +25,7 @@
         pkgs.gcc
         pkgs.lld
         pkgs.wasm-bindgen-cli
+        pkgs.tailwindcss_4
       ];
       beamshiftFontsFor = pkgs: pkgs.runCommand "beamshift-fonts" { } ''
         mkdir -p "$out"
@@ -61,6 +62,7 @@
           pkgs.rustc
           pkgs.lld
           pkgs.wasm-bindgen-cli
+          pkgs.tailwindcss_4
           pkgs.rustPlatform.cargoSetupHook
         ];
         buildPhase = ''
@@ -71,7 +73,8 @@
         installPhase = ''
           runHook preInstall
           mkdir -p "$out"
-          cp crates/web/index.html crates/web/style.css "$out/"
+          cp crates/web/index.html "$out/"
+          tailwindcss --cwd crates/web -i style.css -o "$out/style.css" --minify
           wasm-bindgen --target web --no-typescript \
             --out-dir "$out" \
             target/wasm32-unknown-unknown/release/beamshift_web.wasm

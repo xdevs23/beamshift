@@ -9,6 +9,7 @@ mod icons;
 mod ideas;
 mod links;
 mod socket;
+mod styles;
 mod terminal;
 mod theme;
 mod url_state;
@@ -32,6 +33,10 @@ use icons::{
 };
 use ideas::IdeasDrawer;
 use socket::{ConnectionState, RevSignals, SocketHandle, SocketInitError};
+use styles::{
+    BTN, BTN_DANGER, BTN_PRIMARY, DOT_LIVE, DOT_OFF, DOT_WARN, GLASS, GLASS_SHEET, RISE, ROW_BTN,
+    TILE_BASE,
+};
 use terminal::TerminalStage;
 use theme::ThemeMode;
 use url_state::{SheetView, UrlState};
@@ -376,7 +381,7 @@ fn App() -> impl IntoView {
     });
 
     view! {
-        <div class="atmos" aria-hidden="true"></div>
+        <div class="fixed inset-0 z-0 pointer-events-none bg-canvas" aria-hidden="true"></div>
 
         <Show
             when=move || active_tab_id.get().is_some()
@@ -458,9 +463,13 @@ fn App() -> impl IntoView {
         <Show when=move || toast.get().is_some()>
             {move || toast.get().map(|item| {
                 let cls = if item.is_error {
-                    "glass sheet toast error rise"
+                    format!(
+                        "{GLASS_SHEET} {RISE} fixed z-40 top-4 left-4 max-w-[min(440px,calc(100vw-320px))] max-[900px]:max-w-[calc(100vw-220px)] px-4 py-3 text-[13.5px] leading-[1.4] !shadow-[inset_0_0_0_1px_var(--danger-text),0_28px_70px_-18px_var(--shade)]"
+                    )
                 } else {
-                    "glass sheet toast rise"
+                    format!(
+                        "{GLASS_SHEET} {RISE} fixed z-40 top-4 left-4 max-w-[min(440px,calc(100vw-320px))] max-[900px]:max-w-[calc(100vw-220px)] px-4 py-3 text-[13.5px] leading-[1.4]"
+                    )
                 };
                 view! {
                     <div class=cls role="status">{item.text}</div>
@@ -479,21 +488,21 @@ fn StageView(
     on_edit_project: Callback<ProjectRecord>,
 ) -> impl IntoView {
     view! {
-        <main class="empty" on:click=move |_| on_backdrop_click.run(())>
+        <main class="fixed inset-0 z-[1] grid place-content-center justify-items-center gap-3 p-6 text-center" on:click=move |_| on_backdrop_click.run(())>
             {move || {
                 if !projects_loaded.get() {
-                    return view! { <h2>"Loading workspace…"</h2> }.into_any();
+                    return view! { <h2 class="text-lg font-semibold tracking-[-0.01em]">"Loading workspace…"</h2> }.into_any();
                 }
 
                 match active_project.get() {
                     None => view! {
                         <>
-                            <h2>"No projects yet"</h2>
-                            <p>"Browse a folder on the server to add your first project."</p>
-                            <div class="empty-acts">
+                            <h2 class="text-lg font-semibold tracking-[-0.01em]">"No projects yet"</h2>
+                            <p class="text-[13.5px] text-text-muted max-w-[440px]">"Browse a folder on the server to add your first project."</p>
+                            <div class="flex gap-2 mt-1.5">
                                 <button
                                     type="button"
-                                    class="btn primary"
+                                    class=BTN_PRIMARY
                                     on:click=move |event| {
                                         event.stop_propagation();
                                         on_add_project.run(());
@@ -510,15 +519,15 @@ fn StageView(
                         let root_title = project.root_path.clone();
                         view! {
                             <>
-                                <h2>{project.name}</h2>
-                                <p class="path-pill mono" title=root_title>
+                                <h2 class="text-lg font-semibold tracking-[-0.01em]">{project.name}</h2>
+                                <p class="px-2.5 py-[5px] rounded-md bg-glass-fill shadow-[inset_0_0_0_1px_var(--edge)] font-mono text-[13px] text-text-muted max-w-[min(560px,calc(100vw-48px))] overflow-hidden text-ellipsis whitespace-nowrap" title=root_title>
                                     {project.root_path}
                                 </p>
-                                <p>"Use + in the dock to open a local terminal, pick a running VM, or launch an agentic-vm entrypoint."</p>
-                                <div class="empty-acts">
+                                <p class="text-[13.5px] text-text-muted max-w-[440px]">"Use + in the dock to open a local terminal, pick a running VM, or launch an agentic-vm entrypoint."</p>
+                                <div class="flex gap-2 mt-1.5">
                                     <button
                                         type="button"
-                                        class="btn"
+                                        class=BTN
                                         on:click=move |event| {
                                             event.stop_propagation();
                                             on_edit_project.run(edit_copy.clone());
@@ -554,6 +563,9 @@ fn TopCluster(
     set_open_popover: WriteSignal<PopoverKind>,
 ) -> impl IntoView {
     let active_vm_id = Memo::new(move |_| active_tab.get().and_then(|tab| tab.vm_id));
+    let cbtn = "h-11 flex items-center gap-2 px-3 max-[900px]:px-2.5 max-sm:px-0 max-sm:w-11 max-sm:justify-center rounded-md font-medium text-[13.5px] text-text-muted hover:bg-glass-hover hover:text-text aria-[expanded=true]:bg-glass-raised aria-[expanded=true]:text-text aria-[expanded=true]:shadow-[inset_0_1px_0_0_var(--rim)] whitespace-nowrap transition-colors cursor-pointer";
+    let cbtn_icon = "h-11 w-11 flex items-center justify-center rounded-md text-text-muted hover:bg-glass-hover hover:text-text aria-[expanded=true]:bg-glass-raised aria-[expanded=true]:text-text transition-colors cursor-pointer";
+    let cbadge = "min-w-5 h-5 px-[5px] rounded-[5px] bg-glass-raised text-text text-xs font-semibold font-mono inline-grid place-items-center";
 
     let toggle_sheet = move |target: SheetView| {
         set_open_popover.set(PopoverKind::None);
@@ -570,8 +582,8 @@ fn TopCluster(
     };
 
     view! {
-        <div class="cluster-anchor">
-            <div class="glass cluster">
+        <div class="fixed z-30 top-4 right-4 max-sm:top-3 max-sm:right-3">
+            <div class=format!("{GLASS} flex items-center gap-0.5 p-[5px]")>
                 <ConnectionButton
                     connection=connection
                     open_popover=open_popover
@@ -581,7 +593,7 @@ fn TopCluster(
                 <Show when=move || active_vm_id.get().is_some()>
                     <button
                         type="button"
-                        class="cbtn stop"
+                        class=format!("{cbtn} hover:enabled:text-danger-text")
                         title="Stop running VM"
                         aria-expanded=move || if open_popover.get() == PopoverKind::StopVm { "true" } else { "false" }
                         on:click=move |_| {
@@ -595,13 +607,13 @@ fn TopCluster(
                         }
                     >
                         <IconStop />
-                        <span class="lbl">"Stop VM"</span>
+                        <span class="max-[900px]:hidden">"Stop VM"</span>
                     </button>
                 </Show>
 
                 <button
                     type="button"
-                    class="cbtn icon-only"
+                    class=cbtn_icon
                     title=move || theme.get().label()
                     aria-label=move || theme.get().label()
                     on:click=move |_| set_theme.update(|current| *current = current.next())
@@ -613,30 +625,30 @@ fn TopCluster(
                     }}
                 </button>
 
-                <span class="cgap" aria-hidden="true"></span>
+                <span class="w-1.5 max-sm:w-1 flex-none" aria-hidden="true"></span>
 
                 <button
                     type="button"
-                    class="cbtn"
+                    class=cbtn
                     aria-expanded=move || if url_state.get().view == SheetView::Goals { "true" } else { "false" }
                     on:click=move |_| toggle_sheet(SheetView::Goals)
                 >
                     <IconTarget />
-                    <span class="lbl">"Goals"</span>
+                    <span class="max-[900px]:hidden">"Goals"</span>
                     <Show when=move || open_goal_count.get() != 0>
-                        <span class="cbadge mono">{move || open_goal_count.get()}</span>
+                        <span class=cbadge>{move || open_goal_count.get()}</span>
                     </Show>
                 </button>
                 <button
                     type="button"
-                    class="cbtn"
+                    class=cbtn
                     aria-expanded=move || if url_state.get().view == SheetView::Ideas { "true" } else { "false" }
                     on:click=move |_| toggle_sheet(SheetView::Ideas)
                 >
                     <IconLightbulb />
-                    <span class="lbl">"Ideas"</span>
+                    <span class="max-[900px]:hidden">"Ideas"</span>
                     <Show when=move || idea_count.get() != 0>
-                        <span class="cbadge mono">{move || idea_count.get()}</span>
+                        <span class=cbadge>{move || idea_count.get()}</span>
                     </Show>
                 </button>
             </div>
@@ -649,17 +661,17 @@ fn TopCluster(
                 {move || active_vm_id.get().map(|vm_id| {
                     let id_for_stop = vm_id.clone();
                     view! {
-                        <section class="glass sheet conn-pop rise" aria-label="Stop VM confirmation">
-                            <h3>
+                        <section class=format!("{GLASS_SHEET} {RISE} absolute top-[calc(100%+10px)] right-0 w-[min(320px,calc(100vw-24px))] p-4") aria-label="Stop VM confirmation">
+                            <h3 class="text-[14.5px] font-semibold">
                                 "Stop VM "
-                                <span class="mono">{vm_id}</span>
+                                <span class="font-mono">{vm_id}</span>
                                 "?"
                             </h3>
-                            <p>"Runs isolated-vm-manager stop and closes every tab attached to this VM."</p>
-                            <div class="acts">
+                            <p class="mt-1.5 text-text-muted text-[13px]">"Runs isolated-vm-manager stop and closes every tab attached to this VM."</p>
+                            <div class="flex justify-end gap-2 mt-3.5">
                                 <button
                                     type="button"
-                                    class="btn"
+                                    class=BTN
                                     disabled=move || stopping_vm.get()
                                     on:click=move |_| set_open_popover.set(PopoverKind::None)
                                 >
@@ -667,7 +679,7 @@ fn TopCluster(
                                 </button>
                                 <button
                                     type="button"
-                                    class="btn danger"
+                                    class=BTN_DANGER
                                     disabled=move || stopping_vm.get()
                                     on:click=move |_| on_stop_vm.run(id_for_stop.clone())
                                 >
@@ -695,34 +707,34 @@ fn ConnectionButton(
                 schema_version,
                 ..
             } => (
-                "dot",
+                DOT_LIVE,
                 format!("Connected · v{server_version} · schema v{schema_version}"),
                 false,
                 String::new(),
             ),
             ConnectionState::Connecting { .. } => (
-                "dot warn",
+                DOT_WARN,
                 String::from("Connecting to beamshift-server"),
                 true,
                 String::from("Connecting…"),
             ),
             ConnectionState::Reconnecting { attempts, .. } => (
-                "dot warn",
+                DOT_WARN,
                 format!("Reconnecting ({attempts} attempts)"),
                 true,
                 format!("Retry ({attempts})"),
             ),
             ConnectionState::Paused { .. } => (
-                "dot off",
+                DOT_OFF,
                 String::from("Reconnect paused"),
                 true,
                 String::from("Offline"),
             ),
         };
         let btn_cls = if show_label {
-            "cbtn conn-warn"
+            "h-11 flex items-center gap-2 px-3 max-sm:px-0 max-sm:w-11 max-sm:justify-center rounded-md font-medium text-[13.5px] text-warn hover:bg-glass-hover whitespace-nowrap transition-colors cursor-pointer"
         } else {
-            "cbtn icon-only"
+            "h-11 w-11 flex items-center justify-center rounded-md text-text-muted hover:bg-glass-hover hover:text-text transition-colors cursor-pointer"
         };
         view! {
             <button
@@ -742,7 +754,7 @@ fn ConnectionButton(
             >
                 <span class=dot_cls aria-hidden="true"></span>
                 <Show when=move || show_label>
-                    <span class="lbl">{label_text.clone()}</span>
+                    <span class="max-[900px]:hidden">{label_text.clone()}</span>
                 </Show>
             </button>
         }
@@ -755,7 +767,7 @@ fn ConnectionPopover(
     socket: StoredValue<Result<SocketHandle, SocketInitError>, LocalStorage>,
 ) -> impl IntoView {
     view! {
-        <section class="glass sheet conn-pop rise" aria-label="Server connection">
+        <section class=format!("{GLASS_SHEET} {RISE} absolute top-[calc(100%+10px)] right-0 w-[min(320px,calc(100vw-24px))] p-4") aria-label="Server connection">
             {move || match connection.get() {
                 ConnectionState::Connected {
                     url,
@@ -764,25 +776,25 @@ fn ConnectionPopover(
                     schema_version,
                 } => view! {
                     <>
-                        <h3>"Connected"</h3>
-                        <p class="mono">{url}</p>
-                        <p>{format!("v{server_version} · protocol {protocol_version} · schema v{schema_version}")}</p>
+                        <h3 class="text-[14.5px] font-semibold">"Connected"</h3>
+                        <p class="mt-1.5 text-text-muted text-[13px] font-mono">{url}</p>
+                        <p class="mt-1.5 text-text-muted text-[13px]">{format!("v{server_version} · protocol {protocol_version} · schema v{schema_version}")}</p>
                     </>
                 }.into_any(),
                 ConnectionState::Connecting { url } => view! {
                     <>
-                        <h3>"Connecting…"</h3>
-                        <p class="mono">{url}</p>
+                        <h3 class="text-[14.5px] font-semibold">"Connecting…"</h3>
+                        <p class="mt-1.5 text-text-muted text-[13px] font-mono">{url}</p>
                     </>
                 }.into_any(),
                 ConnectionState::Reconnecting { url, attempts } => view! {
                     <>
-                        <h3>{format!("Connection lost ({attempts} retries)")}</h3>
-                        <p class="mono">{url}</p>
-                        <div class="acts">
+                        <h3 class="text-[14.5px] font-semibold">{format!("Connection lost ({attempts} retries)")}</h3>
+                        <p class="mt-1.5 text-text-muted text-[13px] font-mono">{url}</p>
+                        <div class="flex justify-end gap-2 mt-3.5">
                             <button
                                 type="button"
-                                class="btn"
+                                class=BTN
                                 on:click=move |_| {
                                     socket.with_value(|handle| {
                                         if let Ok(live) = handle {
@@ -795,7 +807,7 @@ fn ConnectionPopover(
                             </button>
                             <button
                                 type="button"
-                                class="btn primary"
+                                class=BTN_PRIMARY
                                 on:click=move |_| {
                                     socket.with_value(|handle| {
                                         if let Ok(live) = handle {
@@ -811,12 +823,12 @@ fn ConnectionPopover(
                 }.into_any(),
                 ConnectionState::Paused { url, attempts } => view! {
                     <>
-                        <h3>"Reconnect paused"</h3>
-                        <p class="mono">{format!("{url} · prior attempts: {attempts}")}</p>
-                        <div class="acts">
+                        <h3 class="text-[14.5px] font-semibold">"Reconnect paused"</h3>
+                        <p class="mt-1.5 text-text-muted text-[13px] font-mono">{format!("{url} · prior attempts: {attempts}")}</p>
+                        <div class="flex justify-end gap-2 mt-3.5">
                             <button
                                 type="button"
-                                class="btn primary"
+                                class=BTN_PRIMARY
                                 on:click=move |_| {
                                     socket.with_value(|handle| {
                                         if let Ok(live) = handle {
@@ -853,7 +865,7 @@ fn DockIsland(
     on_close_tab: Callback<String>,
 ) -> impl IntoView {
     view! {
-        <div class="dock-anchor">
+        <div class="fixed z-30 left-1/2 bottom-[18px] -translate-x-1/2 w-max max-w-[calc(100vw-24px)] max-sm:left-3 max-sm:right-3 max-sm:bottom-3 max-sm:translate-x-0 max-sm:w-auto max-sm:max-w-none [[data-kb=open]_&]:hidden">
             <Show when=move || open_popover.get() == PopoverKind::Projects>
                 <ProjectsPopover
                     projects=projects
@@ -873,10 +885,10 @@ fn DockIsland(
                 />
             </Show>
 
-            <nav class="glass dock" aria-label="Workspace dock">
+            <nav class=format!("{GLASS} relative flex items-center gap-1 p-[5px] max-sm:w-full") aria-label="Workspace dock">
                 <button
                     type="button"
-                    class="proj-trigger"
+                    class="flex items-center gap-2.5 h-11 pr-2.5 pl-[7px] max-sm:px-2 max-sm:w-11 max-sm:justify-center rounded-md bg-glass-hover hover:bg-glass-raised aria-[expanded=true]:bg-glass-raised transition-colors min-w-0 cursor-pointer"
                     aria-expanded=move || if open_popover.get() == PopoverKind::Projects { "true" } else { "false" }
                     on:click=move |_| {
                         set_open_popover.update(|current| {
@@ -890,34 +902,34 @@ fn DockIsland(
                 >
                     {move || match active_project.get() {
                         Some(project) => {
-                            let tile_cls = format!("tile {}", tile_class(&project.id));
+                            let tile_cls = format!("{TILE_BASE} {}", tile_class(&project.id));
                             let initial = project_initial(&project.name);
                             view! {
                                 <>
                                     <span class=tile_cls aria-hidden="true">{initial}</span>
-                                    <span class="proj-name">{project.name}</span>
+                                    <span class="font-semibold text-[14.5px] tracking-[-0.005em] max-w-[220px] overflow-hidden text-ellipsis whitespace-nowrap max-sm:hidden">{project.name}</span>
                                 </>
                             }.into_any()
                         }
                         None => view! {
                             <>
-                                <span class="tile tile-2" aria-hidden="true">"+"</span>
-                                <span class="proj-name">"Select project"</span>
+                                <span class=format!("{TILE_BASE} bg-tile-2") aria-hidden="true">"+"</span>
+                                <span class="font-semibold text-[14.5px] tracking-[-0.005em] max-w-[220px] overflow-hidden text-ellipsis whitespace-nowrap max-sm:hidden">"Select project"</span>
                             </>
                         }.into_any(),
                     }}
-                    <IconChevronDown class="i chev" />
+                    <IconChevronDown class="!w-4 !h-4 text-text-muted max-sm:hidden" />
                 </button>
 
-                <span class="gap" aria-hidden="true"></span>
+                <span class="w-2 max-sm:w-1 flex-none" aria-hidden="true"></span>
 
-                <div class="tabs" role="tablist" aria-label="Terminal tabs">
+                <div class="flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] min-w-0 max-sm:flex-1" role="tablist" aria-label="Terminal tabs">
                     {move || {
                         let list = tabs.get();
                         let current_id = active_tab_id.get();
                         if list.is_empty() {
                             return view! {
-                                <span class="tab-placeholder">"No open tabs"</span>
+                                <span class="h-11 px-3 flex items-center text-[13px] text-text-faint whitespace-nowrap">"No open tabs"</span>
                             }.into_any();
                         }
                         list.into_iter()
@@ -926,9 +938,9 @@ fn DockIsland(
                                 let select_id = tab.id.clone();
                                 let close_id = tab.id.clone();
                                 let dot_cls = match tab.state {
-                                    TabStateWire::Running => "dot",
-                                    TabStateWire::Booting => "dot warn",
-                                    TabStateWire::Exited { .. } | TabStateWire::Unknown => "dot off",
+                                    TabStateWire::Running => DOT_LIVE,
+                                    TabStateWire::Booting => DOT_WARN,
+                                    TabStateWire::Exited { .. } | TabStateWire::Unknown => DOT_OFF,
                                 };
                                 let secondary_tag = if tab.kind == TabKindWire::Local {
                                     Some(String::from("host"))
@@ -942,12 +954,26 @@ fn DockIsland(
                                 } else {
                                     "Close tab (detaches VM)"
                                 };
-                                let tab_cls = if is_active { "tab on" } else { "tab" };
+                                let tab_cls = if is_active {
+                                    "group relative flex items-center flex-none h-11 rounded-md bg-glass-raised shadow-[inset_0_1px_0_0_var(--rim)] transition-colors"
+                                } else {
+                                    "group relative flex items-center flex-none h-11 rounded-md hover:bg-glass-hover transition-colors"
+                                };
+                                let sel_cls = if is_active {
+                                    "flex items-center gap-2 h-11 pr-1 pl-3 rounded-md font-mono font-medium text-sm text-text whitespace-nowrap cursor-pointer"
+                                } else {
+                                    "flex items-center gap-2 h-11 pr-1 pl-3 rounded-md font-mono font-medium text-sm text-text-muted whitespace-nowrap cursor-pointer"
+                                };
+                                let x_cls = if is_active {
+                                    "w-[34px] h-11 grid place-items-center rounded-md text-text-faint opacity-100 transition-opacity cursor-pointer"
+                                } else {
+                                    "w-[34px] h-11 grid place-items-center rounded-md text-text-faint opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity cursor-pointer"
+                                };
                                 view! {
                                     <div class=tab_cls role="presentation">
                                         <button
                                             type="button"
-                                            class="tab-sel"
+                                            class=sel_cls
                                             role="tab"
                                             aria-selected=if is_active { "true" } else { "false" }
                                             on:click=move |_| {
@@ -958,17 +984,19 @@ fn DockIsland(
                                             <span class=dot_cls aria-hidden="true"></span>
                                             <span>{tab.label}</span>
                                             {secondary_tag.map(|tag| view! {
-                                                <span class="tab-vm">{tag}</span>
+                                                <span class="text-xs text-text-faint">{tag}</span>
                                             })}
                                         </button>
                                         <button
                                             type="button"
-                                            class="tab-x"
+                                            class=x_cls
                                             title=close_title
                                             aria-label="Close tab"
                                             on:click=move |_| on_close_tab.run(close_id.clone())
                                         >
-                                            <span><IconClose /></span>
+                                            <span class="w-[22px] h-[22px] grid place-items-center rounded-[5px] hover:bg-glass-hover hover:text-text">
+                                                <IconClose class="!w-[13px] !h-[13px]" />
+                                            </span>
                                         </button>
                                     </div>
                                 }
@@ -980,14 +1008,14 @@ fn DockIsland(
 
                 <button
                     type="button"
-                    class="plus"
+                    class="w-11 h-11 flex-none grid place-items-center rounded-md bg-glass-hover hover:bg-glass-raised aria-[expanded=true]:bg-glass-raised disabled:opacity-45 text-text transition-colors cursor-pointer disabled:cursor-default"
                     title="Open terminal tab"
                     aria-label="Open terminal tab"
                     disabled=move || active_project.get().is_none()
                     aria-expanded=move || if open_popover.get() == PopoverKind::NewTab { "true" } else { "false" }
                     on:click=move |_| on_toggle_new_tab.run(())
                 >
-                    <IconPlus />
+                    <IconPlus class="[stroke-width:1.9]" />
                 </button>
             </nav>
         </div>
@@ -1004,26 +1032,26 @@ fn ProjectsPopover(
     on_edit_project: Callback<ProjectRecord>,
 ) -> impl IntoView {
     view! {
-        <section class="glass sheet pop left rise" aria-label="Projects">
-            <h3>"Projects"</h3>
+        <section class=format!("{GLASS_SHEET} {RISE} absolute bottom-[calc(100%+10px)] left-0 w-[min(360px,calc(100vw-24px))] p-1.5 z-[32]") aria-label="Projects">
+            <h3 class="text-[12.5px] font-semibold text-text-muted pt-2.5 px-2.5 pb-1.5">"Projects"</h3>
             {move || {
                 let list = projects.get();
                 let active_id = active_project.get().map(|project| project.id);
                 if list.is_empty() {
-                    return view! { <p class="none">"No projects added yet."</p> }.into_any();
+                    return view! { <p class="pt-1.5 px-2.5 pb-2.5 text-[13px] text-text-faint">"No projects added yet."</p> }.into_any();
                 }
                 list.into_iter()
                     .map(|project| {
                         let is_active = active_id.as_deref() == Some(project.id.as_str());
                         let select_id = project.id.clone();
                         let edit_target = project.clone();
-                        let tile_cls = format!("tile {}", tile_class(&project.id));
+                        let tile_cls = format!("{TILE_BASE} {}", tile_class(&project.id));
                         let initial = project_initial(&project.name);
                         view! {
-                            <div class="row-wrap">
+                            <div class="flex items-center gap-0.5">
                                 <button
                                     type="button"
-                                    class="row"
+                                    class=ROW_BTN
                                     aria-current=if is_active { Some("true") } else { None }
                                     on:click=move |_| {
                                         set_url_state.update(|state| {
@@ -1034,22 +1062,22 @@ fn ProjectsPopover(
                                     }
                                 >
                                     <span class=tile_cls aria-hidden="true">{initial}</span>
-                                    <span class="grow">
-                                        <span class="name">{project.name}</span>
-                                        <span class="sub mono">{project.root_path}</span>
+                                    <span class="flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">
+                                        <span class="font-medium">{project.name}</span>
+                                        <span class="block font-mono text-[12.5px] text-text-faint overflow-hidden text-ellipsis whitespace-nowrap">{project.root_path}</span>
                                     </span>
                                     <Show when=move || is_active>
-                                        <IconCheck class="i tick" />
+                                        <IconCheck class="!w-4 !h-4 text-accent-text" />
                                     </Show>
                                 </button>
                                 <button
                                     type="button"
-                                    class="row-act"
+                                    class="w-9 h-9 flex-none grid place-items-center rounded-md text-text-faint hover:bg-glass-hover hover:text-text transition-colors cursor-pointer"
                                     title="Edit project"
                                     aria-label="Edit project"
                                     on:click=move |_| on_edit_project.run(edit_target.clone())
                                 >
-                                    <IconPencil />
+                                    <IconPencil class="!w-[15px] !h-[15px]" />
                                 </button>
                             </div>
                         }
@@ -1057,13 +1085,13 @@ fn ProjectsPopover(
                     .collect_view()
                     .into_any()
             }}
-            <div class="foot">
+            <div class="pt-1.5 px-1 pb-0.5">
                 <button
                     type="button"
-                    class="btn"
+                    class=format!("{BTN} w-full !justify-start !px-2.5 !min-h-[44px] !bg-transparent hover:!bg-glass-hover")
                     on:click=move |_| on_add_project.run(())
                 >
-                    <IconPlus />
+                    <IconPlus class="text-accent-text" />
                     <span>"Add project…"</span>
                 </button>
             </div>
@@ -1086,20 +1114,20 @@ fn VmPickerPopover(
     };
 
     view! {
-        <section class="glass sheet pop right rise" aria-label="Open terminal tab">
-            <div class="grp">
-                <h3>"Local"</h3>
+        <section class=format!("{GLASS_SHEET} {RISE} absolute bottom-[calc(100%+10px)] right-0 w-[min(360px,calc(100vw-24px))] p-1.5 z-[32]") aria-label="Open terminal tab">
+            <div>
+                <h3 class="text-[12.5px] font-semibold text-text-muted pt-2.5 px-2.5 pb-1.5">"Local"</h3>
                 <button
                     type="button"
-                    class="row"
+                    class=ROW_BTN
                     on:click=move |_| {
                         on_open_tab.run(OpenTabAction::Local {
                             label: host_shell_label(),
                         });
                     }
                 >
-                    <span class="grow name">"Terminal"</span>
-                    <span class="flag">{host_shell_label}</span>
+                    <span class="flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap font-medium">"Terminal"</span>
+                    <span class="font-mono text-[12.5px] text-text-muted">{host_shell_label}</span>
                 </button>
             </div>
             <VmCatalogGroups
@@ -1119,17 +1147,17 @@ fn VmCatalogGroups(
 ) -> impl IntoView {
     move || {
         if vm_loading.get() && vm_catalog.get().is_none() {
-            return view! { <p class="none">"Checking server VMs…"</p> }.into_any();
+            return view! { <p class="pt-1.5 px-2.5 pb-2.5 text-[13px] text-text-faint">"Checking server VMs…"</p> }.into_any();
         }
         let Some(catalog) = vm_catalog.get() else {
-            return view! { <p class="none">"No VM information available."</p> }.into_any();
+            return view! { <p class="pt-1.5 px-2.5 pb-2.5 text-[13px] text-text-faint">"No VM information available."</p> }.into_any();
         };
         view! {
             <>
-                <div class="grp">
-                    <h3>"Running VMs"</h3>
+                <div class="mt-1">
+                    <h3 class="text-[12.5px] font-semibold text-text-muted pt-2.5 px-2.5 pb-1.5">"Running VMs"</h3>
                     {if catalog.running.is_empty() {
-                        view! { <p class="none">"No running VMs for this project"</p> }.into_any()
+                        view! { <p class="pt-1.5 px-2.5 pb-2.5 text-[13px] text-text-faint">"No running VMs for this project"</p> }.into_any()
                     } else {
                         catalog
                             .running
@@ -1141,18 +1169,18 @@ fn VmCatalogGroups(
                                 view! {
                                     <button
                                         type="button"
-                                        class="row"
+                                        class=ROW_BTN
                                         on:click=move |_| {
                                             on_open_tab.run(OpenTabAction::Attach {
                                                 vm_id: vm_id.clone(),
                                             });
                                         }
                                     >
-                                        <span class="dot" aria-hidden="true"></span>
-                                        <span class="grow vmid">{vm.id}</span>
-                                        <span class="meta">{entry_label}</span>
+                                        <span class=DOT_LIVE aria-hidden="true"></span>
+                                        <span class="flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap font-mono font-medium text-sm">{vm.id}</span>
+                                        <span class="text-[12.5px] text-text-muted whitespace-nowrap">{entry_label}</span>
                                         {uptime.map(|text| view! {
-                                            <span class="meta mono">{text}</span>
+                                            <span class="text-[12.5px] text-text-muted whitespace-nowrap font-mono">{text}</span>
                                         })}
                                     </button>
                                 }
@@ -1161,10 +1189,10 @@ fn VmCatalogGroups(
                             .into_any()
                     }}
                 </div>
-                <div class="grp">
-                    <h3>
+                <div class="mt-1">
+                    <h3 class="text-[12.5px] font-semibold text-text-muted pt-2.5 px-2.5 pb-1.5">
                         "Launch "
-                        <span class="mono">"agentic-vm#multi"</span>
+                        <span class="font-mono text-text">"agentic-vm#multi"</span>
                     </h3>
                     {catalog
                         .entrypoints
@@ -1175,7 +1203,7 @@ fn VmCatalogGroups(
                             view! {
                                 <button
                                     type="button"
-                                    class="row"
+                                    class=ROW_BTN
                                     on:click=move |_| {
                                         on_open_tab.run(OpenTabAction::Launch {
                                             entrypoint: ep_opt.clone(),
@@ -1183,8 +1211,8 @@ fn VmCatalogGroups(
                                         });
                                     }
                                 >
-                                    <span class="grow name">{ep.label}</span>
-                                    <span class="flag">{ep.flag}</span>
+                                    <span class="flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap font-medium">{ep.label}</span>
+                                    <span class="font-mono text-[12.5px] text-text-muted">{ep.flag}</span>
                                 </button>
                             }
                         })
@@ -1263,10 +1291,10 @@ fn install_window_listeners(
 fn tile_class(id: &str) -> &'static str {
     let hash = id.bytes().fold(0_u8, u8::wrapping_add);
     match hash % 4 {
-        0 => "tile-1",
-        1 => "tile-2",
-        2 => "tile-3",
-        _ => "tile-4",
+        0 => "bg-tile-1",
+        1 => "bg-tile-2",
+        2 => "bg-tile-3",
+        _ => "bg-tile-4",
     }
 }
 

@@ -255,6 +255,7 @@ pub fn SupervisionStage(on_backdrop_click: Callback<()>) -> impl IntoView {
 #[component]
 pub fn TerminalEmptyStage(
     has_project: Memo<bool>,
+    has_detached_vms: Memo<bool>,
     on_toggle_new_tab: Callback<()>,
     on_backdrop_click: Callback<()>,
 ) -> impl IntoView {
@@ -269,7 +270,11 @@ pub fn TerminalEmptyStage(
                 </div>
                 <h1 class="text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No open terminals"</h1>
                 <p class="text-[13.5px] text-text-muted max-w-[34ch] leading-relaxed">
-                    "Start a local shell or launch an isolated microVM session for this project."
+                    {move || if has_detached_vms.get() {
+                        "Pick a running VM below to attach, or start a new terminal for this project."
+                    } else {
+                        "Start a local shell or launch an isolated microVM session for this project."
+                    }}
                 </p>
                 <div class="mt-2">
                     <button

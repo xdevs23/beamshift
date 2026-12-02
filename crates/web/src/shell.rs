@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    ProjectRecord, TabKindWire, TabStateWire, TabSummary, VmCatalogResponse,
+    ProjectRecord, RunningVmSummary, TabKindWire, TabStateWire, TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 
@@ -46,6 +46,7 @@ pub struct TopIslandsCtx {
     pub active_project: Memo<Option<ProjectRecord>>,
     pub tabs: ReadSignal<Vec<TabSummary>>,
     pub active_tab: Memo<Option<TabSummary>>,
+    pub detached_vms: Memo<Vec<RunningVmSummary>>,
     pub open_goal_count: Memo<usize>,
     pub url_state: ReadSignal<UrlState>,
     pub set_url_state: WriteSignal<UrlState>,
@@ -66,6 +67,7 @@ pub struct TerminalBarCtx {
     pub active_project: Memo<Option<ProjectRecord>>,
     pub tabs: ReadSignal<Vec<TabSummary>>,
     pub active_tab: Memo<Option<TabSummary>>,
+    pub detached_vms: Memo<Vec<RunningVmSummary>>,
     pub url_state: ReadSignal<UrlState>,
     pub set_url_state: WriteSignal<UrlState>,
     pub open_popover: ReadSignal<PopoverKind>,
@@ -265,7 +267,7 @@ fn MobileTopIsland(ctx: TopIslandsCtx, active_vm_id: Memo<Option<String>>) -> im
 #[component]
 fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
     let has_project = Memo::new(move |_| ctx.active_project.get().is_some());
-    let tab_count = Memo::new(move |_| ctx.tabs.get().len());
+    let terminal_count = Memo::new(move |_| ctx.tabs.get().len() + ctx.detached_vms.get().len());
 
     let pick_stage = move |target: Stage| {
         ctx.set_open_popover.set(PopoverKind::None);
@@ -315,7 +317,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
             <IconColumns class="!w-3.5 !h-3.5 max-md:hidden" />
             <span>"Board"</span>
             <Show when=move || ctx.open_goal_count.get() != 0>
-                <span class="min-w-[18px] h-[18px] px-1 rounded-md bg-brand-bg text-brand-text text-[11px] font-semibold grid place-items-center">
+                <span class="min-w-[18px] h-[18px] px-1 rounded-md bg-active text-text text-[11px] font-semibold font-mono grid place-items-center">
                     {move || ctx.open_goal_count.get()}
                 </span>
             </Show>
@@ -330,9 +332,9 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
         >
             <IconTerminal class="!w-3.5 !h-3.5 max-md:hidden" />
             <span>"Terminal"</span>
-            <Show when=move || tab_count.get() != 0>
-                <span class="min-w-[18px] h-[18px] px-1 rounded-md bg-live-bg text-live text-[11px] font-semibold grid place-items-center">
-                    {move || tab_count.get()}
+            <Show when=move || terminal_count.get() != 0>
+                <span class="min-w-[18px] h-[18px] px-1 rounded-md bg-active text-text text-[11px] font-semibold font-mono grid place-items-center">
+                    {move || terminal_count.get()}
                 </span>
             </Show>
         </button>
@@ -359,7 +361,7 @@ pub fn TerminalTabsBar(ctx: TerminalBarCtx) -> impl IntoView {
 
     view! {
         <Show when=move || ctx.url_state.get().stage == Stage::Terminal>
-            <div class="max-md:hidden fixed left-1/2 bottom-4 -translate-x-1/2 z-40 max-w-[calc(100vw-40px)] [[data-kb=open]_&]:hidden">
+            <div class="max-md:hidden fixed left-1/2 bottom-4 -translate-x-1/2 z-40 max-w-[min(max(50vw,440px),100vw)] [[data-kb=open]_&]:hidden">
                 <Show when=move || ctx.open_popover.get() == PopoverKind::NewTab>
                     <VmPickerPopover
                         vm_catalog=ctx.vm_catalog
@@ -371,17 +373,19 @@ pub fn TerminalTabsBar(ctx: TerminalBarCtx) -> impl IntoView {
 
                 <div
                     aria-label="Terminal tabs"
-                    class=format!("flex items-center gap-1 p-[5px] {ISLAND}")
+                    class=format!("flex items-center gap-1 p-[5px] max-w-full {ISLAND}")
                 >
                     <div
-                        class="flex items-center gap-0.5 min-w-0 overflow-x-auto [scrollbar-width:none]"
+                        class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none]"
                         role="tablist"
                         aria-label="Terminal tabs"
                     >
                         <TabListItems
                             tabs=ctx.tabs
+                            detached_vms=ctx.detached_vms
                             active_tab_id=active_tab_id
                             set_url_state=ctx.set_url_state
+                            on_open_tab=ctx.open_tab
                             on_close_tab=ctx.close_tab
                         />
                     </div>
@@ -418,8 +422,10 @@ pub fn TerminalTabsBar(ctx: TerminalBarCtx) -> impl IntoView {
                     >
                         <TabListItems
                             tabs=ctx.tabs
+                            detached_vms=ctx.detached_vms
                             active_tab_id=active_tab_id
                             set_url_state=ctx.set_url_state
+                            on_open_tab=ctx.open_tab
                             on_close_tab=ctx.close_tab
                         />
                     </div>
@@ -455,88 +461,136 @@ pub fn TerminalTabsBar(ctx: TerminalBarCtx) -> impl IntoView {
 #[component]
 fn TabListItems(
     tabs: ReadSignal<Vec<TabSummary>>,
+    detached_vms: Memo<Vec<RunningVmSummary>>,
     active_tab_id: Memo<Option<String>>,
     set_url_state: WriteSignal<UrlState>,
+    on_open_tab: Callback<OpenTabAction>,
     on_close_tab: Callback<String>,
 ) -> impl IntoView {
     move || {
         let list = tabs.get();
+        let vms = detached_vms.get();
         let current_id = active_tab_id.get();
-        if list.is_empty() {
+        if list.is_empty() && vms.is_empty() {
             return view! {
                 <span class="px-2.5 text-xs text-text-faint whitespace-nowrap select-none">"No open terminals"</span>
             }
             .into_any();
         }
-        list.into_iter()
-            .map(|tab| {
-                let is_active = current_id.as_deref() == Some(tab.id.as_str());
-                let select_id = tab.id.clone();
-                let close_id = tab.id.clone();
-                let dot_cls = match tab.state {
-                    TabStateWire::Running => "w-[6px] h-[6px] rounded-full flex-none bg-live",
-                    TabStateWire::Booting => "w-[6px] h-[6px] rounded-full flex-none bg-warn",
-                    TabStateWire::Exited { .. } | TabStateWire::Unknown => {
-                        "w-[6px] h-[6px] rounded-full flex-none bg-text-faint"
-                    }
-                };
-                let secondary_tag = if tab.kind == TabKindWire::Local {
-                    Some(String::from("host"))
-                } else {
-                    tab.vm_id
-                        .filter(|id| !tab.label.contains(id.as_str()))
-                        .map(|id| id.chars().take(4).collect::<String>())
-                };
-                let close_title = if tab.kind == TabKindWire::Local {
-                    "Close terminal"
-                } else {
-                    "Close tab (detaches VM)"
-                };
-                let wrap_cls = if is_active {
-                    "inline-flex items-center rounded-[9px] flex-none bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors"
-                } else {
-                    "inline-flex items-center rounded-[9px] flex-none hover:bg-hover transition-colors"
-                };
-                let sel_cls = if is_active {
-                    "h-9 pl-2.5 pr-1.5 inline-flex items-center gap-1.5 text-[13px] whitespace-nowrap cursor-pointer text-text-strong font-medium"
-                } else {
-                    "h-9 pl-2.5 pr-1.5 inline-flex items-center gap-1.5 text-[13px] whitespace-nowrap cursor-pointer text-text-muted hover:text-text-strong"
-                };
-                view! {
-                    <div class=wrap_cls role="presentation">
-                        <button
-                            type="button"
-                            class=sel_cls
-                            role="tab"
-                            aria-selected=if is_active { "true" } else { "false" }
-                            on:click=move |_| {
-                                let chosen = select_id.clone();
-                                set_url_state.update(|current| {
-                                    current.stage = Stage::Terminal;
-                                    current.tab = Some(chosen);
-                                });
-                            }
-                        >
-                            <span class=dot_cls aria-hidden="true"></span>
-                            <span class="font-mono text-[12.5px]">{tab.label}</span>
-                            {secondary_tag.map(|tag| view! {
-                                <span class="font-mono text-[11px] text-text-faint">{tag}</span>
-                            })}
-                        </button>
-                        <button
-                            type="button"
-                            class="w-6 h-6 mr-1 rounded-md grid place-items-center text-text-faint hover:bg-hover hover:text-text-strong cursor-pointer"
-                            title=close_title
-                            aria-label="Close tab"
-                            on:click=move |_| on_close_tab.run(close_id.clone())
-                        >
-                            <IconClose class="!w-3 !h-3 [stroke-width:2]" />
-                        </button>
-                    </div>
+        let show_divider = !list.is_empty() && !vms.is_empty();
+        let open_views = list
+            .into_iter()
+            .map(|tab| render_open_tab(tab, current_id.as_deref(), set_url_state, on_close_tab))
+            .collect_view();
+        let vm_views = vms
+            .into_iter()
+            .map(|vm| render_detached_vm(vm, on_open_tab))
+            .collect_view();
+        view! {
+            <>
+                {open_views}
+                {show_divider.then(|| view! {
+                    <span class="w-px h-4 bg-border-strong mx-1 flex-none" aria-hidden="true"></span>
+                })}
+                {vm_views}
+            </>
+        }
+        .into_any()
+    }
+}
+
+fn render_open_tab(
+    tab: TabSummary,
+    current_id: Option<&str>,
+    set_url_state: WriteSignal<UrlState>,
+    on_close_tab: Callback<String>,
+) -> impl IntoView {
+    let is_active = current_id == Some(tab.id.as_str());
+    let select_id = tab.id.clone();
+    let close_id = tab.id.clone();
+    let dot_cls = match tab.state {
+        TabStateWire::Running => "w-[6px] h-[6px] rounded-full flex-none bg-live",
+        TabStateWire::Booting => "w-[6px] h-[6px] rounded-full flex-none bg-warn",
+        TabStateWire::Exited { .. } | TabStateWire::Unknown => {
+            "w-[6px] h-[6px] rounded-full flex-none bg-text-faint"
+        }
+    };
+    let secondary_tag = if tab.kind == TabKindWire::Local {
+        Some(String::from("host"))
+    } else {
+        tab.vm_id
+            .filter(|id| !tab.label.contains(id.as_str()))
+            .map(|id| id.chars().take(4).collect::<String>())
+    };
+    let close_title = if tab.kind == TabKindWire::Local {
+        "Close terminal"
+    } else {
+        "Close tab (detaches VM)"
+    };
+    let wrap_cls = if is_active {
+        "inline-flex items-center rounded-[9px] flex-none bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors"
+    } else {
+        "inline-flex items-center rounded-[9px] flex-none hover:bg-hover transition-colors"
+    };
+    let sel_cls = if is_active {
+        "h-9 pl-2.5 pr-1.5 inline-flex items-center gap-1.5 text-[13px] whitespace-nowrap cursor-pointer text-text-strong font-medium"
+    } else {
+        "h-9 pl-2.5 pr-1.5 inline-flex items-center gap-1.5 text-[13px] whitespace-nowrap cursor-pointer text-text-muted hover:text-text-strong"
+    };
+    view! {
+        <div class=wrap_cls role="presentation">
+            <button
+                type="button"
+                class=sel_cls
+                role="tab"
+                aria-selected=if is_active { "true" } else { "false" }
+                on:click=move |_| {
+                    let chosen = select_id.clone();
+                    set_url_state.update(|current| {
+                        current.stage = Stage::Terminal;
+                        current.tab = Some(chosen);
+                    });
                 }
-            })
-            .collect_view()
-            .into_any()
+            >
+                <span class=dot_cls aria-hidden="true"></span>
+                <span class="font-mono text-[12.5px]">{tab.label}</span>
+                {secondary_tag.map(|tag| view! {
+                    <span class="font-mono text-[11px] text-text-faint">{tag}</span>
+                })}
+            </button>
+            <button
+                type="button"
+                class="w-6 h-6 mr-1 rounded-md grid place-items-center text-text-faint hover:bg-hover hover:text-text-strong cursor-pointer"
+                title=close_title
+                aria-label="Close tab"
+                on:click=move |_| on_close_tab.run(close_id.clone())
+            >
+                <IconClose class="!w-3 !h-3 [stroke-width:2]" />
+            </button>
+        </div>
+    }
+}
+
+fn render_detached_vm(vm: RunningVmSummary, on_open_tab: Callback<OpenTabAction>) -> impl IntoView {
+    let vm_id = vm.id.clone();
+    let short_id: String = vm.id.chars().take(4).collect();
+    let entry_label = vm.entrypoint.unwrap_or_else(|| String::from("vm"));
+    let title = format!("Attach to running VM {} ({entry_label})", vm.id);
+    view! {
+        <button
+            type="button"
+            class="h-9 px-2.5 rounded-[9px] flex-none inline-flex items-center gap-1.5 text-[13px] whitespace-nowrap text-text-muted hover:bg-hover hover:text-text-strong transition-colors cursor-pointer"
+            title=title
+            on:click=move |_| {
+                on_open_tab.run(OpenTabAction::Attach {
+                    vm_id: vm_id.clone(),
+                });
+            }
+        >
+            <span class="w-[6px] h-[6px] rounded-full flex-none bg-live" aria-hidden="true"></span>
+            <span class="font-mono text-[12.5px]">{entry_label}</span>
+            <span class="font-mono text-[11px] text-text-faint">{short_id}</span>
+        </button>
     }
 }
 
@@ -904,44 +958,6 @@ fn VmCatalogGroups(
         view! {
             <>
                 <div class="h-px bg-border my-1 mx-1.5"></div>
-                <div class="px-2.5 pt-1 pb-1 text-xs font-semibold text-text-faint">"Running VMs"</div>
-                {if catalog.running.is_empty() {
-                    view! {
-                        <p class="py-1.5 px-2.5 text-xs text-text-faint">"No running VMs for this project"</p>
-                    }
-                    .into_any()
-                } else {
-                    catalog
-                        .running
-                        .into_iter()
-                        .map(|vm| {
-                            let vm_id = vm.id.clone();
-                            let entry_label = vm.entrypoint.unwrap_or_else(|| String::from("vm"));
-                            let uptime = vm.uptime_secs.map(format_uptime);
-                            view! {
-                                <button
-                                    type="button"
-                                    class="w-full px-2.5 py-2 rounded-[9px] flex items-center justify-between gap-2.5 text-left hover:bg-hover cursor-pointer"
-                                    on:click=move |_| {
-                                        on_open_tab.run(OpenTabAction::Attach {
-                                            vm_id: vm_id.clone(),
-                                        });
-                                    }
-                                >
-                                    <span class="inline-flex items-center gap-2 min-w-0">
-                                        <span class=DOT_LIVE aria-hidden="true"></span>
-                                        <span class="font-mono text-[13px] font-medium text-text-strong truncate">{vm.id}</span>
-                                    </span>
-                                    <span class="font-mono text-xs text-text-muted whitespace-nowrap">
-                                        {uptime.map_or(entry_label.clone(), |time| format!("{entry_label} {time}"))}
-                                    </span>
-                                </button>
-                            }
-                        })
-                        .collect_view()
-                        .into_any()
-                }}
-                <div class="h-px bg-border my-1 mx-1.5"></div>
                 <div class="px-2.5 pt-1 pb-1 text-xs font-semibold text-text-faint">
                     "Launch "
                     <span class="font-mono text-text-muted">"agentic-vm#multi"</span>
@@ -1000,14 +1016,4 @@ fn project_initial(name: &str) -> String {
         .chars()
         .next()
         .map_or_else(|| String::from("P"), |ch| ch.to_uppercase().to_string())
-}
-
-fn format_uptime(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3_600 {
-        format!("{}m", secs / 60)
-    } else {
-        format!("{}h", secs / 3_600)
-    }
 }

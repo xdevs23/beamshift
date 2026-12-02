@@ -16,7 +16,7 @@ mod theme;
 mod url_state;
 
 use beamshift_contracts::{
-    GoalRecord, OpenTabRequest, ProjectRecord, TabSummary, VmCatalogResponse,
+    GoalRecord, OpenTabRequest, ProjectRecord, RunningVmSummary, TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -118,6 +118,13 @@ fn App() -> impl IntoView {
         set_tabs,
         show_toast,
     );
+    setup_vms_loader(
+        tabs_rev,
+        active_project,
+        url_state,
+        set_vm_catalog,
+        set_vm_loading,
+    );
     setup_goals_loader(goals_rev, active_project, set_goals, show_toast);
 
     let open_goal_count = Memo::new(move |_| {
@@ -141,6 +148,21 @@ fn App() -> impl IntoView {
 
     let active_tab_id = Memo::new(move |_| active_tab.get().map(|tab| tab.id));
     let has_project = Memo::new(move |_| active_project.get().is_some());
+    let detached_vms = Memo::new(move |_| {
+        let open_tabs = tabs.get();
+        vm_catalog.get().map_or_else(Vec::new, |catalog| {
+            catalog
+                .running
+                .into_iter()
+                .filter(|vm| {
+                    !open_tabs
+                        .iter()
+                        .any(|tab| tab.vm_id.as_deref() == Some(vm.id.as_str()))
+                })
+                .collect::<Vec<RunningVmSummary>>()
+        })
+    });
+    let has_detached_vms = Memo::new(move |_| !detached_vms.get().is_empty());
 
     setup_title_sync(active_project);
     install_window_listeners(open_popover, set_open_popover, url_state, set_url_state);
@@ -195,6 +217,7 @@ fn App() -> impl IntoView {
         active_project,
         tabs,
         active_tab,
+        detached_vms,
         open_goal_count,
         url_state,
         set_url_state,
@@ -214,6 +237,7 @@ fn App() -> impl IntoView {
         active_project,
         tabs,
         active_tab,
+        detached_vms,
         url_state,
         set_url_state,
         open_popover,
@@ -257,6 +281,7 @@ fn App() -> impl IntoView {
                     fallback=move || view! {
                         <TerminalEmptyStage
                             has_project=has_project
+                            has_detached_vms=has_detached_vms
                             on_toggle_new_tab=toggle_new_tab
                             on_backdrop_click=close_popovers
                         />
@@ -415,6 +440,41 @@ fn setup_tabs_loader(
                     set_tabs.set(list);
                 }
                 Err(err) => show_toast.run((err.to_string(), true)),
+            }
+        });
+    });
+}
+
+fn setup_vms_loader(
+    tabs_rev: ReadSignal<u64>,
+    active_project: Memo<Option<ProjectRecord>>,
+    url_state: ReadSignal<UrlState>,
+    set_vm_catalog: WriteSignal<Option<VmCatalogResponse>>,
+    set_vm_loading: WriteSignal<bool>,
+) {
+    let _loader = Effect::new(move |_| {
+        let _rev = tabs_rev.get();
+        let _in_terminal = url_state.get().stage == Stage::Terminal;
+        let project_id = active_project.get().map(|project| project.id);
+        let Some(pid) = project_id else {
+            set_vm_catalog.set(None);
+            return;
+        };
+        set_vm_loading.set(true);
+        spawn_local(async move {
+            match api::fetch_vms(Some(&pid)).await {
+                Ok(catalog) => {
+                    if active_project
+                        .get_untracked()
+                        .is_some_and(|project| project.id == pid)
+                    {
+                        set_vm_catalog.set(Some(catalog));
+                    }
+                    set_vm_loading.set(false);
+                }
+                Err(_) => {
+                    set_vm_loading.set(false);
+                }
             }
         });
     });

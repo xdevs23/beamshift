@@ -370,8 +370,13 @@ pub fn TerminalStage(
             />
             <canvas
                 node_ref=canvas_ref
-                class="w-full h-full block outline-none cursor-text touch-none select-none"
-                class:cursor-pointer=move || hovered_url.get().is_some()
+                class=move || {
+                    if hovered_url.get().is_some() {
+                        "w-full h-full block outline-none cursor-pointer touch-none select-none"
+                    } else {
+                        "w-full h-full block outline-none cursor-text touch-none select-none"
+                    }
+                }
                 tabindex="-1"
                 aria-label="Live VM terminal"
                 on:keydown=move |event| handle_keydown_event(&event, paste_ctx, grid, conn)

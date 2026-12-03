@@ -15,7 +15,7 @@ use crate::styles::{
     NAV_PILL_IDLE, POP_SHEET, ROW_BTN, TILE_BASE,
 };
 use crate::theme::ThemeMode;
-use crate::url_state::{SheetView, Stage, UrlState};
+use crate::url_state::{SheetView, Stage, UrlState, recall_project_tab};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverKind {
@@ -272,7 +272,12 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
     let pick_stage = move |target: Stage| {
         ctx.set_open_popover.set(PopoverKind::None);
         let fallback_tab = if target == Stage::Terminal {
-            ctx.tabs.get_untracked().last().map(|tab| tab.id.clone())
+            let list = ctx.tabs.get_untracked();
+            ctx.active_project
+                .get_untracked()
+                .and_then(|project| recall_project_tab(&project.id))
+                .filter(|remembered| list.iter().any(|tab| tab.id == *remembered))
+                .or_else(|| list.last().map(|tab| tab.id.clone()))
         } else {
             None
         };
@@ -713,8 +718,11 @@ fn ProjectsPopover(ctx: TopIslandsCtx, placement: &'static str) -> impl IntoView
                                     on:click=move |_| {
                                         ctx.set_url_state.update(|current| {
                                             current.project = Some(select_id.clone());
-                                            current.stage = Stage::Manager;
-                                            current.tab = None;
+                                            current.tab = if current.stage == Stage::Terminal {
+                                                recall_project_tab(&select_id)
+                                            } else {
+                                                None
+                                            };
                                             current.view = SheetView::None;
                                             current.edit_project = None;
                                         });

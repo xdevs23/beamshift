@@ -34,7 +34,7 @@ use stages::{BoardStage, ManagerStage, SupervisionStage, TerminalEmptyStage};
 use styles::POP_SHEET;
 use terminal::TerminalStage;
 use theme::ThemeMode;
-use url_state::{SheetView, Stage, UrlState};
+use url_state::{SheetView, Stage, UrlState, recall_project_tab, remember_project_tab};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ToastMessage {
@@ -140,14 +140,28 @@ fn App() -> impl IntoView {
         Memo::new(move |_| board.get().map_or(0, |snapshot| snapshot.milestones.len()));
 
     let active_tab = Memo::new(move |_| {
+        let project_id = active_project.get().map(|project| project.id)?;
         let list = tabs.get();
         let wanted = url_state.get().tab;
         if let Some(id) = wanted
-            && let Some(found) = list.iter().find(|tab| tab.id == id)
+            && let Some(found) = list
+                .iter()
+                .find(|tab| tab.id == id && tab.project_id == project_id)
         {
             return Some(found.clone());
         }
-        list.into_iter().last()
+        list.into_iter()
+            .rev()
+            .find(|tab| tab.project_id == project_id)
+    });
+
+    let _remember_tab = Effect::new(move |_| {
+        let state = url_state.get();
+        if state.stage == Stage::Terminal
+            && let Some(tab) = active_tab.get()
+        {
+            remember_project_tab(&tab.project_id, &tab.id);
+        }
     });
 
     let active_tab_id = Memo::new(move |_| active_tab.get().map(|tab| tab.id));
@@ -418,6 +432,12 @@ fn setup_tabs_loader(
         spawn_local(async move {
             match api::fetch_tabs(Some(&pid)).await {
                 Ok(list) => {
+                    if active_project
+                        .get_untracked()
+                        .is_none_or(|project| project.id != pid)
+                    {
+                        return;
+                    }
                     let current = url_state.get_untracked();
                     let tab_valid = current
                         .tab
@@ -425,7 +445,9 @@ fn setup_tabs_loader(
                         .is_some_and(|wanted| list.iter().any(|item| item.id == wanted));
                     if !tab_valid {
                         let fallback = if current.stage == Stage::Terminal {
-                            list.last().map(|item| item.id.clone())
+                            recall_project_tab(&pid)
+                                .filter(|remembered| list.iter().any(|item| item.id == *remembered))
+                                .or_else(|| list.last().map(|item| item.id.clone()))
                         } else {
                             None
                         };

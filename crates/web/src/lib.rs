@@ -6,6 +6,7 @@ mod browser;
 mod clipboard;
 mod icons;
 mod links;
+mod mobile_keys;
 mod shell;
 mod socket;
 mod stages;

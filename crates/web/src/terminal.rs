@@ -21,6 +21,7 @@ use web_sys::{
 
 use crate::clipboard::{self, BrowserClipboard, PasteMode};
 use crate::links::{self, LinkHit, LinkTarget};
+use crate::mobile_keys::{MobileExtraKey, MobileKeysBar, MobileModifiers, ModifierFlags};
 use crate::theme::ThemeMode;
 
 // Matches Alacritty IosevkaTerm Nerd Font Mono 10.5pt (14px at 96 CSS dpi) with 1.25 natural cell height.
@@ -310,6 +311,8 @@ pub fn TerminalStage(
     let canvas_ref = NodeRef::<html::Canvas>::new();
     let paste_ref = NodeRef::<html::Div>::new();
     let paste_ctx = PasteCtx::new(canvas_ref, paste_ref);
+    let modifiers = MobileModifiers::new();
+    let (keys_collapsed, set_keys_collapsed) = signal(false);
     let grid = StoredValue::new_local(Rc::new(RefCell::new(TermGridState::default())));
     let conn = StoredValue::new_local(Rc::new(RefCell::new(Option::<LiveTermConn>::None)));
     let (exited_code, set_exited_code) = signal(Option::<i32>::None);
@@ -331,6 +334,14 @@ pub fn TerminalStage(
         ui,
     );
 
+    let _rail_resize = Effect::new(move |prev: Option<bool>| {
+        let now = keys_collapsed.get();
+        if prev.is_some() {
+            schedule_canvas_resync(canvas_ref, grid, conn);
+        }
+        now
+    });
+
     let set_focus = move |focused: bool| {
         grid.with_value(|state| {
             state.borrow_mut().focused = focused;
@@ -340,64 +351,95 @@ pub fn TerminalStage(
         });
     };
 
+    let on_mobile_key = Callback::new(move |key: MobileExtraKey| {
+        handle_mobile_extra_key(key, modifiers, canvas_ref, grid, conn);
+    });
+
     view! {
         <main
-            class="fixed top-0 left-0 right-0 bottom-[var(--kb-inset,0px)] z-[1] pt-[72px] px-6 pb-[86px] max-sm:pt-[68px] max-sm:px-2.5 max-sm:pb-[78px] [[data-kb=open]_&]:pb-2.5 flex bg-term-bg overscroll-contain"
+            class="fixed top-0 left-0 right-0 bottom-[var(--kb-inset,0px)] z-[1] flex flex-col bg-term-bg overscroll-contain max-md:pb-[64px] [@media(pointer:coarse)]:pb-[64px] [[data-kb=open]_&]:pb-0"
             on:click=move |_| {
                 on_backdrop_click.run(());
                 handle_stage_click(paste_ref, grid);
             }
             on:mouseup=move |event| handle_mouse_up(&event, canvas_ref, grid, conn)
         >
-            <div
-                node_ref=paste_ref
-                class="fixed top-1/2 left-0 w-px h-px text-[16px] leading-none opacity-0 overflow-hidden pointer-events-none whitespace-pre caret-transparent select-text"
-                contenteditable="true"
-                inputmode="text"
-                enterkeyhint="send"
-                autocapitalize="off"
-                spellcheck="false"
-                aria-label="Live VM terminal input"
-                tabindex="0"
-                on:keydown=move |event| handle_keydown_event(&event, paste_ctx, grid, conn)
-                on:input=move |event| handle_input_event(&event, paste_ctx, grid, conn)
-                on:compositionstart=move |_| paste_ctx.composing.with_value(|flag| flag.set(true))
-                on:compositionend=move |_| handle_composition_end(paste_ctx, grid, conn)
-                on:copy=move |event| handle_copy_event(&event, grid)
-                on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
-                on:focus=move |_| set_focus(true)
-                on:blur=move |_| set_focus(false)
+            <TerminalInputSink
+                paste_ctx=paste_ctx
+                modifiers=modifiers
+                grid=grid
+                conn=conn
+                on_focus_change=Callback::new(set_focus)
             />
-            <canvas
-                node_ref=canvas_ref
-                class=move || {
-                    if hovered_url.get().is_some() {
-                        "w-full h-full block outline-none cursor-pointer touch-none select-none"
-                    } else {
-                        "w-full h-full block outline-none cursor-text touch-none select-none"
+            <div class="flex-1 min-h-0 min-w-0 pt-[72px] px-6 pb-[86px] max-md:pt-[68px] max-md:px-2.5 max-md:pb-1 [@media(pointer:coarse)]:pt-[68px] [@media(pointer:coarse)]:px-2.5 [@media(pointer:coarse)]:pb-1">
+                <canvas
+                    node_ref=canvas_ref
+                    class=move || {
+                        if hovered_url.get().is_some() {
+                            "w-full h-full block outline-none cursor-pointer touch-none select-none"
+                        } else {
+                            "w-full h-full block outline-none cursor-text touch-none select-none"
+                        }
                     }
-                }
-                tabindex="-1"
-                aria-label="Live VM terminal"
-                on:keydown=move |event| handle_keydown_event(&event, paste_ctx, grid, conn)
-                on:copy=move |event| handle_copy_event(&event, grid)
-                on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
-                on:wheel=move |event| handle_wheel_event(&event, canvas_ref, grid, conn)
-                on:mousedown=move |event| handle_mouse_down(&event, canvas_ref, paste_ref, grid, conn)
-                on:mousemove=move |event| handle_mouse_move(&event, canvas_ref, grid, conn, set_hovered_url)
-                on:mouseleave=move |_| handle_mouse_leave(canvas_ref, grid, set_hovered_url)
-                on:click=move |event| handle_canvas_click(&event, canvas_ref, grid, on_backdrop_click)
-                on:dblclick=move |event| handle_dblclick(&event, canvas_ref, grid)
-                on:contextmenu=move |event| {
-                    if grid.with_value(|state| state.borrow().modes.mouse_reporting()) {
-                        event.prevent_default();
+                    tabindex="-1"
+                    aria-label="Live VM terminal"
+                    on:keydown=move |event| handle_keydown_event(&event, paste_ctx, modifiers, grid, conn)
+                    on:copy=move |event| handle_copy_event(&event, grid)
+                    on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
+                    on:wheel=move |event| handle_wheel_event(&event, canvas_ref, grid, conn)
+                    on:mousedown=move |event| handle_mouse_down(&event, canvas_ref, paste_ref, grid, conn)
+                    on:mousemove=move |event| handle_mouse_move(&event, canvas_ref, grid, conn, set_hovered_url)
+                    on:mouseleave=move |_| handle_mouse_leave(canvas_ref, grid, set_hovered_url)
+                    on:click=move |event| handle_canvas_click(&event, canvas_ref, grid, on_backdrop_click)
+                    on:dblclick=move |event| handle_dblclick(&event, canvas_ref, grid)
+                    on:contextmenu=move |event| {
+                        if grid.with_value(|state| state.borrow().modes.mouse_reporting()) {
+                            event.prevent_default();
+                        }
                     }
-                }
-                on:focus=move |_| set_focus(true)
-                on:blur=move |_| set_focus(false)
+                    on:focus=move |_| set_focus(true)
+                    on:blur=move |_| set_focus(false)
+                />
+            </div>
+            <MobileKeysBar
+                modifiers=modifiers
+                collapsed=keys_collapsed
+                set_collapsed=set_keys_collapsed
+                on_key=on_mobile_key
             />
             <TerminalOverlays hovered_url=hovered_url exited_code=exited_code />
         </main>
+    }
+}
+
+#[component]
+fn TerminalInputSink(
+    paste_ctx: PasteCtx,
+    modifiers: MobileModifiers,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    on_focus_change: Callback<bool>,
+) -> impl IntoView {
+    view! {
+        <div
+            node_ref=paste_ctx.paste_ref
+            class="fixed top-1/2 left-0 w-px h-px text-[16px] leading-none opacity-0 overflow-hidden pointer-events-none whitespace-pre caret-transparent select-text"
+            contenteditable="true"
+            inputmode="text"
+            enterkeyhint="send"
+            autocapitalize="off"
+            spellcheck="false"
+            aria-label="Live VM terminal input"
+            tabindex="0"
+            on:keydown=move |event| handle_keydown_event(&event, paste_ctx, modifiers, grid, conn)
+            on:input=move |event| handle_input_event(&event, paste_ctx, modifiers, grid, conn)
+            on:compositionstart=move |_| paste_ctx.composing.with_value(|flag| flag.set(true))
+            on:compositionend=move |_| handle_composition_end(paste_ctx, modifiers, grid, conn)
+            on:copy=move |event| handle_copy_event(&event, grid)
+            on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
+            on:focus=move |_| on_focus_change.run(true)
+            on:blur=move |_| on_focus_change.run(false)
+        />
     }
 }
 
@@ -576,9 +618,111 @@ fn place_caret_at_end(sink: &HtmlElement) {
     }
 }
 
+fn handle_mobile_extra_key(
+    key: MobileExtraKey,
+    modifiers: MobileModifiers,
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    match key {
+        MobileExtraKey::Ctrl => {
+            modifiers.toggle_ctrl();
+            return;
+        }
+        MobileExtraKey::Alt => {
+            modifiers.toggle_alt();
+            return;
+        }
+        MobileExtraKey::Escape => {
+            modifiers.clear();
+            clear_selection_if_present(canvas_ref, grid);
+            send_terminal_message(
+                conn,
+                &TermClientMessage::Input {
+                    data: String::from("\x1b"),
+                },
+            );
+            return;
+        }
+        _ => {}
+    }
+
+    let Some(dom_key) = key.dom_key() else {
+        return;
+    };
+    let mods = modifiers.take();
+    let xterm_mod = 1_u8 + (u8::from(mods.alt) << 1) + (u8::from(mods.ctrl) << 2);
+    let term_modes = grid.with_value(|state| state.borrow().modes);
+    if let Some(encoded) =
+        encode_special_key(dom_key, xterm_mod, false, mods.ctrl, mods.alt, term_modes)
+    {
+        clear_selection_if_present(canvas_ref, grid);
+        send_terminal_message(conn, &TermClientMessage::Input { data: encoded });
+    }
+}
+
+fn apply_mobile_modifiers(text: String, mods: ModifierFlags) -> String {
+    if !mods.any() {
+        return text;
+    }
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return text;
+    };
+    let mut out = String::with_capacity(text.len().saturating_add(1));
+    if mods.alt {
+        out.push('\x1b');
+    }
+    if mods.ctrl {
+        out.push(ctrl_char_code(first).unwrap_or(first));
+    } else {
+        out.push(first);
+    }
+    out.push_str(chars.as_str());
+    out
+}
+
+fn schedule_canvas_resync(
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let grid_rc = grid.get_value();
+    let conn_rc = conn.get_value();
+    let immediate = Closure::once_into_js(move || {
+        if let Some(canvas) = canvas_ref.get_untracked() {
+            let (cols, rows) = fit_canvas_and_measure(&canvas, &grid_rc);
+            if let Some(live) = conn_rc.borrow().as_ref() {
+                live.send(&TermClientMessage::Resize { cols, rows });
+            }
+            paint_canvas(&canvas, &grid_rc.borrow());
+        }
+    });
+    let _raf = window.request_animation_frame(immediate.unchecked_ref());
+
+    let settled_grid = grid.get_value();
+    let settled_conn = conn.get_value();
+    let settled = Closure::once_into_js(move || {
+        if let Some(canvas) = canvas_ref.get_untracked() {
+            let (cols, rows) = fit_canvas_and_measure(&canvas, &settled_grid);
+            if let Some(live) = settled_conn.borrow().as_ref() {
+                live.send(&TermClientMessage::Resize { cols, rows });
+            }
+            paint_canvas(&canvas, &settled_grid.borrow());
+        }
+    });
+    let _timer =
+        window.set_timeout_with_callback_and_timeout_and_arguments_0(settled.unchecked_ref(), 230);
+}
+
 fn handle_input_event(
     event: &Event,
     paste_ctx: PasteCtx,
+    modifiers: MobileModifiers,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
@@ -601,21 +745,25 @@ fn handle_input_event(
     place_caret_at_end(&sink);
 
     if input_type == "deleteContentBackward" || raw.is_empty() {
+        let mods = modifiers.take();
+        let seq = if mods.alt { "\x1b\x7f" } else { "\x7f" };
         clear_selection_if_present(paste_ctx.canvas_ref, grid);
         send_terminal_message(
             conn,
             &TermClientMessage::Input {
-                data: String::from("\x7f"),
+                data: String::from(seq),
             },
         );
         return;
     }
     if matches!(input_type.as_str(), "insertLineBreak" | "insertParagraph") {
+        let mods = modifiers.take();
+        let seq = if mods.alt { "\x1b\r" } else { "\r" };
         clear_selection_if_present(paste_ctx.canvas_ref, grid);
         send_terminal_message(
             conn,
             &TermClientMessage::Input {
-                data: String::from("\r"),
+                data: String::from(seq),
             },
         );
         return;
@@ -626,13 +774,15 @@ fn handle_input_event(
         .replace("\r\n", "\r")
         .replace('\n', "\r");
     if !cleaned.is_empty() {
+        let payload = apply_mobile_modifiers(cleaned, modifiers.take());
         clear_selection_if_present(paste_ctx.canvas_ref, grid);
-        send_terminal_message(conn, &TermClientMessage::Input { data: cleaned });
+        send_terminal_message(conn, &TermClientMessage::Input { data: payload });
     }
 }
 
 fn handle_composition_end(
     paste_ctx: PasteCtx,
+    modifiers: MobileModifiers,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
@@ -649,14 +799,16 @@ fn handle_composition_end(
         .replace("\r\n", "\r")
         .replace('\n', "\r");
     if !cleaned.is_empty() {
+        let payload = apply_mobile_modifiers(cleaned, modifiers.take());
         clear_selection_if_present(paste_ctx.canvas_ref, grid);
-        send_terminal_message(conn, &TermClientMessage::Input { data: cleaned });
+        send_terminal_message(conn, &TermClientMessage::Input { data: payload });
     }
 }
 
 fn handle_keydown_event(
     event: &KeyboardEvent,
     paste_ctx: PasteCtx,
+    modifiers: MobileModifiers,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
@@ -695,8 +847,12 @@ fn handle_keydown_event(
         return;
     }
 
+    let latched = modifiers.peek();
     let modes = grid.with_value(|state| state.borrow().modes);
-    if let Some(encoded) = encode_key_event(event, modes) {
+    if let Some(encoded) = encode_key_event(event, modes, latched) {
+        if latched.any() {
+            modifiers.clear();
+        }
         event.prevent_default();
         event.stop_propagation();
         clear_selection_if_present(paste_ctx.canvas_ref, grid);
@@ -2347,13 +2503,17 @@ const fn xterm_cube_channel(step: u8) -> u8 {
     }
 }
 
-fn encode_key_event(event: &KeyboardEvent, modes: TermModes) -> Option<String> {
+fn encode_key_event(
+    event: &KeyboardEvent,
+    modes: TermModes,
+    latched: ModifierFlags,
+) -> Option<String> {
     if event.meta_key() {
         return None;
     }
     let key = event.key();
-    let ctrl = event.ctrl_key();
-    let alt = event.alt_key();
+    let ctrl = event.ctrl_key() || latched.ctrl;
+    let alt = event.alt_key() || latched.alt;
     let shift = event.shift_key();
 
     // Let browser handle Ctrl+Shift+C / Ctrl+Shift+V copy/paste.
@@ -2413,6 +2573,8 @@ fn encode_special_key(
         "Tab" => {
             if shift {
                 String::from("\x1b[Z")
+            } else if alt {
+                String::from("\x1b\t")
             } else {
                 String::from("\t")
             }

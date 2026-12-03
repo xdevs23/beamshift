@@ -221,6 +221,34 @@ pub fn IconArrowUp() -> impl IntoView {
 }
 
 #[component]
+pub fn IconArrowDown() -> impl IntoView {
+    view! {
+        <svg class=ICON_SVG viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 5v14M18 13l-6 6-6-6"/>
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconArrowRight() -> impl IntoView {
+    view! {
+        <svg class=ICON_SVG viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5 12h14M13 6l6 6-6 6"/>
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconKeyboard() -> impl IntoView {
+    view! {
+        <svg class=ICON_SVG viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2.5" y="5" width="19" height="14" rx="2.5"/>
+            <path d="M6.5 9.5h1.5m3 0h2m3 0h1.5M6.5 14h2.5m3.5 0h5"/>
+        </svg>
+    }
+}
+
+#[component]
 pub fn IconHome() -> impl IntoView {
     view! {
         <svg class=ICON_SVG viewBox="0 0 24 24" aria-hidden="true">

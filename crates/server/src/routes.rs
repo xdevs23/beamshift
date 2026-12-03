@@ -25,6 +25,7 @@ use crate::clipboard::{self, ClipboardBroker};
 use crate::files_api;
 use crate::mcp_api;
 use crate::term_ws;
+use crate::vm_files::{self, VmFileBroker};
 use crate::ws;
 
 pub struct ServerContext {
@@ -32,6 +33,7 @@ pub struct ServerContext {
     pub pty: Arc<PtyRuntime>,
     pub bus: Arc<ChangeHub>,
     pub clipboard: Arc<ClipboardBroker>,
+    pub vm_files: Arc<VmFileBroker>,
     pub fonts_dir: Option<PathBuf>,
     pub shutdown: CancellationToken,
 }
@@ -54,6 +56,11 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/api/clipboard/paste", get(clipboard::paste))
         .route("/api/clipboard/copy", post(clipboard::copy_from_vm))
         .route("/api/clipboard/clear", post(clipboard::clear_from_vm))
+        .route("/api/vm-files/poll", get(vm_files::poll_requests))
+        .route(
+            "/api/vm-files/stream/{request_id}",
+            post(vm_files::upload_stream),
+        )
         .route(
             "/api/clipboard/stream/{request_id}",
             post(clipboard::browser_upload_stream).get(clipboard::browser_download_stream),

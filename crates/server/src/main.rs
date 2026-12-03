@@ -14,6 +14,7 @@ mod fs_browse;
 mod mcp_api;
 mod routes;
 mod term_ws;
+mod vm_files;
 mod vms;
 mod ws;
 
@@ -38,6 +39,7 @@ use bus::ChangeHub;
 use clipboard::ClipboardBroker;
 use error::ServerError;
 use routes::{ServerContext, build_router};
+use vm_files::VmFileBroker;
 
 #[derive(Debug, Parser)]
 #[command(name = "beamshift-server", version)]
@@ -122,6 +124,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
         pty: Arc::clone(&pty),
         bus,
         clipboard: Arc::clone(&clipboard),
+        vm_files: Arc::new(VmFileBroker::new()),
         fonts_dir,
         shutdown: shutdown.clone(),
     });

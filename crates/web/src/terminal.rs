@@ -390,7 +390,7 @@ pub fn TerminalStage(
                     on:mousedown=move |event| handle_mouse_down(&event, canvas_ref, paste_ref, grid, conn)
                     on:mousemove=move |event| handle_mouse_move(&event, canvas_ref, grid, conn, set_hovered_url)
                     on:mouseleave=move |_| handle_mouse_leave(canvas_ref, grid, set_hovered_url)
-                    on:click=move |event| handle_canvas_click(&event, canvas_ref, grid, on_backdrop_click)
+                    on:click=move |event| handle_canvas_click(&event, canvas_ref, grid, tab_id, on_backdrop_click)
                     on:dblclick=move |event| handle_dblclick(&event, canvas_ref, grid)
                     on:contextmenu=move |event| {
                         if grid.with_value(|state| state.borrow().modes.mouse_reporting()) {
@@ -1497,6 +1497,7 @@ fn handle_canvas_click(
     event: &MouseEvent,
     canvas_ref: NodeRef<html::Canvas>,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    tab_id: Memo<Option<String>>,
     on_backdrop_click: Callback<()>,
 ) {
     let Some(canvas) = canvas_ref.get_untracked() else {
@@ -1535,12 +1536,13 @@ fn handle_canvas_click(
         event.prevent_default();
         event.stop_propagation();
         on_backdrop_click.run(());
-        open_link_target(&target);
+        let active_tab = tab_id.get_untracked();
+        open_link_target(&target, active_tab.as_deref());
     }
 }
 
-fn open_link_target(target: &LinkTarget) {
-    let url = target.browser_open_url();
+fn open_link_target(target: &LinkTarget, tab_id: Option<&str>) {
+    let url = target.browser_open_url(tab_id);
     if let Some(window) = web_sys::window() {
         let _opened =
             window.open_with_url_and_target_and_features(&url, "_blank", "noopener,noreferrer");

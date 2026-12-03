@@ -110,6 +110,23 @@ impl ClipboardBroker {
         lock_unpoison(&self.pending).clear();
     }
 
+    pub fn token_for_tab(&self, tab_id: &TabId) -> Option<String> {
+        let reg = lock_unpoison(&self.tokens);
+        reg.token_by_tab.get(tab_id).cloned()
+    }
+
+    pub fn is_valid_token(&self, token: &str) -> bool {
+        let reg = lock_unpoison(&self.tokens);
+        reg.by_token
+            .keys()
+            .any(|stored| constant_time_eq(stored.as_bytes(), token.as_bytes()))
+    }
+
+    #[must_use]
+    pub fn tokens_equal(left: &str, right: &str) -> bool {
+        constant_time_eq(left.as_bytes(), right.as_bytes())
+    }
+
     fn resolve_token(&self, token: &str) -> Option<TabId> {
         let reg = lock_unpoison(&self.tokens);
         reg.by_token.iter().find_map(|(stored, binding)| {

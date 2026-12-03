@@ -13,6 +13,10 @@ path = "src/bin/wl_paste.rs"
 name = "wl-copy"
 path = "src/bin/wl_copy.rs"
 
+[[bin]]
+name = "beamshift-vm-filesd"
+path = "src/bin/beamshift_vm_filesd.rs"
+
 [dependencies]
 
 [lints]

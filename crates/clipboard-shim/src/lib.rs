@@ -12,8 +12,12 @@ use std::time::Duration;
 const DEFAULT_CONFIG_PATH: &str = "/run/isolated-vm-host/beamshift-clipboard.json";
 const CONFIG_ENV_VAR: &str = "BEAMSHIFT_CLIPBOARD_CONFIG";
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const POLL_READ_TIMEOUT: Duration = Duration::from_secs(40);
+const FILE_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_ERROR_BODY_BYTES: u64 = 512;
+const MAX_POLL_BODY_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ClipboardConfig {
@@ -33,6 +37,13 @@ pub struct GetOutcome {
     pub content_type: String,
     pub bytes_written: u64,
     pub last_byte: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmFileRequest {
+    pub request_id: String,
+    pub path: String,
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -237,6 +248,241 @@ pub fn post_empty(config: &ClipboardConfig, sub_path: &str) -> Result<(), ShimEr
         });
     }
     Ok(())
+}
+
+/// Polls the Beamshift server for the next pending VM file stream request.
+///
+/// # Errors
+/// Returns [`ShimError`] on transport, protocol, or server errors.
+pub fn poll_vm_file_request(config: &ClipboardConfig) -> Result<Option<VmFileRequest>, ShimError> {
+    let mut stream = connect_bridge_with_timeout(&config.url, POLL_READ_TIMEOUT, IO_TIMEOUT)?;
+    let full_path = join_vm_files_path(&config.url.base_path, "/poll");
+    let host_header = format_host_header(&config.url);
+    let req = format!(
+        "GET {full_path} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Authorization: Bearer {}\r\n\
+         Connection: close\r\n\r\n",
+        config.token
+    );
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|source| ShimError::Io { source })?;
+
+    let mut reader = BufReader::new(stream);
+    let head = read_response_head(&mut reader)?;
+    if head.status == 204 {
+        return Ok(None);
+    }
+    if head.status >= 400 {
+        let detail = read_error_detail(&mut reader, &head);
+        return Err(ShimError::Server {
+            status: head.status,
+            detail,
+        });
+    }
+
+    let body = read_bounded_body(&mut reader, &head, MAX_POLL_BODY_BYTES)?;
+    let text = String::from_utf8(body).map_err(|_| ShimError::Protocol {
+        detail: String::from("poll response was not valid UTF-8"),
+    })?;
+    let request_id =
+        extract_json_string_field(&text, "request_id").ok_or_else(|| ShimError::Protocol {
+            detail: String::from("poll response missing request_id"),
+        })?;
+    let path = extract_json_string_field(&text, "path").ok_or_else(|| ShimError::Protocol {
+        detail: String::from("poll response missing path"),
+    })?;
+    let max_bytes =
+        extract_json_string_field(&text, "max_bytes").and_then(|value| value.parse::<u64>().ok());
+
+    Ok(Some(VmFileRequest {
+        request_id,
+        path,
+        max_bytes,
+    }))
+}
+
+/// Streams a local file directly from disk to the Beamshift bridge in bounded chunks.
+///
+/// # Errors
+/// Returns [`ShimError`] on transport, protocol, or server errors.
+pub fn stream_file_to_bridge(
+    config: &ClipboardConfig,
+    req: &VmFileRequest,
+) -> Result<(), ShimError> {
+    let path = PathBuf::from(&req.path);
+    if !path.is_absolute() {
+        return post_vm_file_status(config, &req.request_id, "forbidden");
+    }
+
+    let mut file = match fs::File::open(&path) {
+        Ok(opened) => opened,
+        Err(err) => {
+            let status = match err.kind() {
+                io::ErrorKind::NotFound => "not_found",
+                io::ErrorKind::PermissionDenied => "forbidden",
+                _ => "error",
+            };
+            return post_vm_file_status(config, &req.request_id, status);
+        }
+    };
+
+    let Ok(meta) = file.metadata() else {
+        return post_vm_file_status(config, &req.request_id, "error");
+    };
+    if !meta.is_file() {
+        return post_vm_file_status(config, &req.request_id, "not_file");
+    }
+    let size = meta.len();
+    if req.max_bytes.is_some_and(|limit| size > limit) {
+        return post_vm_file_status(config, &req.request_id, "too_large");
+    }
+
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("download");
+    let encoded_name = percent_encode(filename);
+    let encoded_id = percent_encode(&req.request_id);
+    let full_path = join_vm_files_path(&config.url.base_path, &format!("/stream/{encoded_id}"));
+    let host_header = format_host_header(&config.url);
+
+    let mut stream =
+        connect_bridge_with_timeout(&config.url, FILE_STREAM_TIMEOUT, FILE_STREAM_TIMEOUT)?;
+    let header = format!(
+        "POST {full_path} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Authorization: Bearer {}\r\n\
+         X-Beamshift-File-Status: ok\r\n\
+         X-Beamshift-File-Size: {size}\r\n\
+         X-Beamshift-File-Name: {encoded_name}\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Content-Length: {size}\r\n\
+         Connection: close\r\n\r\n",
+        config.token
+    );
+    stream
+        .write_all(header.as_bytes())
+        .map_err(|source| ShimError::Io { source })?;
+
+    let mut buf = vec![0_u8; FILE_STREAM_CHUNK_BYTES];
+    let mut remaining = size;
+    while remaining > 0 {
+        let want = usize::try_from(remaining)
+            .unwrap_or(FILE_STREAM_CHUNK_BYTES)
+            .min(buf.len());
+        let read = file
+            .read(&mut buf[..want])
+            .map_err(|source| ShimError::Io { source })?;
+        if read == 0 {
+            return Err(ShimError::Protocol {
+                detail: String::from("file truncated while streaming"),
+            });
+        }
+        stream
+            .write_all(&buf[..read])
+            .map_err(|source| ShimError::Io { source })?;
+        remaining = remaining.saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
+    }
+    stream.flush().map_err(|source| ShimError::Io { source })?;
+
+    let mut resp_reader = BufReader::new(stream);
+    let head = read_response_head(&mut resp_reader)?;
+    if head.status >= 400 {
+        let detail = read_error_detail(&mut resp_reader, &head);
+        return Err(ShimError::Server {
+            status: head.status,
+            detail,
+        });
+    }
+    Ok(())
+}
+
+fn post_vm_file_status(
+    config: &ClipboardConfig,
+    request_id: &str,
+    status_code: &str,
+) -> Result<(), ShimError> {
+    let encoded_id = percent_encode(request_id);
+    let full_path = join_vm_files_path(&config.url.base_path, &format!("/stream/{encoded_id}"));
+    let host_header = format_host_header(&config.url);
+    let mut stream = connect_bridge(&config.url)?;
+    let req = format!(
+        "POST {full_path} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Authorization: Bearer {}\r\n\
+         X-Beamshift-File-Status: {status_code}\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\r\n",
+        config.token
+    );
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|source| ShimError::Io { source })?;
+
+    let mut resp_reader = BufReader::new(stream);
+    let head = read_response_head(&mut resp_reader)?;
+    if head.status >= 400 {
+        let detail = read_error_detail(&mut resp_reader, &head);
+        return Err(ShimError::Server {
+            status: head.status,
+            detail,
+        });
+    }
+    Ok(())
+}
+
+fn join_vm_files_path(clipboard_base: &str, suffix: &str) -> String {
+    let root = clipboard_base
+        .strip_suffix("/api/clipboard")
+        .unwrap_or(clipboard_base);
+    join_request_path(root, &format!("/api/vm-files{suffix}"))
+}
+
+fn connect_bridge_with_timeout(
+    url: &ParsedUrl,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) -> Result<TcpStream, ShimError> {
+    let addr = format!("{}:{}", url.host, url.port);
+    let stream = TcpStream::connect((url.host.as_str(), url.port))
+        .map_err(|source| ShimError::Connect { addr, source })?;
+    let _r = stream.set_read_timeout(Some(read_timeout));
+    let _w = stream.set_write_timeout(Some(write_timeout));
+    Ok(stream)
+}
+
+fn read_bounded_body<R: BufRead>(
+    reader: &mut R,
+    head: &ResponseHead,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ShimError> {
+    let mut out = Vec::new();
+    let mut tracker = TrackingWriter {
+        inner: &mut out,
+        bytes_written: 0,
+        last_byte: None,
+    };
+    if head.chunked {
+        decode_chunked_stream(reader, &mut tracker)?;
+    } else if let Some(len) = head.content_length {
+        if len > max_bytes {
+            return Err(ShimError::Protocol {
+                detail: String::from("poll response exceeded size limit"),
+            });
+        }
+        copy_exact_stream(reader, &mut tracker, len)?;
+    } else {
+        let mut limited = reader.take(max_bytes);
+        let _read = limited
+            .read_to_end(&mut out)
+            .map_err(|source| ShimError::Io { source })?;
+    }
+    Ok(out)
 }
 
 /// Percent-encodes a query parameter value for HTTP requests.

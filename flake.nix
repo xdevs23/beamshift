@@ -54,6 +54,10 @@
           ${./crates/clipboard-shim/src/bin/wl_copy.rs} \
           --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
           -o "$out/bin/wl-copy"
+        rustc --edition 2024 -O --crate-name beamshift_vm_filesd \
+          ${./crates/clipboard-shim/src/bin/beamshift_vm_filesd.rs} \
+          --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
+          -o "$out/bin/beamshift-vm-filesd"
       '';
       beamshiftWebFor = pkgs: pkgs.stdenv.mkDerivation {
         pname = "beamshift-web";
@@ -138,6 +142,17 @@
             environment.systemPackages = [ shim ];
             environment.variables = {
               WAYLAND_DISPLAY = "beamshift";
+            };
+            systemd.services.beamshift-vm-filesd = {
+              description = "Beamshift VM file streaming daemon";
+              wantedBy = [ "multi-user.target" ];
+              after = [ "isolated-vm-setup.service" "network.target" ];
+              unitConfig.ConditionPathExists = "/run/isolated-vm-host/beamshift-clipboard.json";
+              serviceConfig = {
+                ExecStart = "${shim}/bin/beamshift-vm-filesd";
+                Restart = "always";
+                RestartSec = "2s";
+              };
             };
           };
           cc10xGuestModule = { config, lib, pkgs, ... }:

@@ -122,7 +122,8 @@ fn is_public_path(path: &str) -> bool {
             | "/api/clipboard/paste"
             | "/api/clipboard/copy"
             | "/api/clipboard/clear"
-    )
+            | "/api/vm-files/poll"
+    ) || path.starts_with("/api/vm-files/stream/")
 }
 
 fn is_browser_page_path(path: &str) -> bool {

@@ -47,7 +47,7 @@ pub struct TopIslandsCtx {
     pub tabs: ReadSignal<Vec<TabSummary>>,
     pub active_tab: Memo<Option<TabSummary>>,
     pub detached_vms: Memo<Vec<RunningVmSummary>>,
-    pub open_goal_count: Memo<usize>,
+    pub open_task_count: Memo<usize>,
     pub url_state: ReadSignal<UrlState>,
     pub set_url_state: WriteSignal<UrlState>,
     pub open_popover: ReadSignal<PopoverKind>,
@@ -316,9 +316,9 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
         >
             <IconColumns class="!w-3.5 !h-3.5 max-md:hidden" />
             <span>"Board"</span>
-            <Show when=move || ctx.open_goal_count.get() != 0>
+            <Show when=move || ctx.open_task_count.get() != 0>
                 <span class="min-w-[18px] h-[18px] px-1 rounded-md bg-active text-text text-[11px] font-semibold font-mono grid place-items-center">
-                    {move || ctx.open_goal_count.get()}
+                    {move || ctx.open_task_count.get()}
                 </span>
             </Show>
         </button>

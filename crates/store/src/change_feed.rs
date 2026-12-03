@@ -30,8 +30,7 @@ impl TableChange {
     pub fn topic(&self) -> Option<ChangeTopic> {
         match self.table.as_str() {
             "projects" => Some(ChangeTopic::Projects),
-            "goals" | "goal_todos" => Some(ChangeTopic::Goals),
-            "ideas" => Some(ChangeTopic::Ideas),
+            "milestones" | "tasks" => Some(ChangeTopic::Board),
             "conversations" | "blocks" | "conversation_blocks" | "standing_grants" => {
                 Some(ChangeTopic::Ledger)
             }

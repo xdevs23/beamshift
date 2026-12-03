@@ -4,7 +4,6 @@
 mod api;
 mod browser;
 mod clipboard;
-mod goals;
 mod icons;
 mod links;
 mod shell;
@@ -16,7 +15,8 @@ mod theme;
 mod url_state;
 
 use beamshift_contracts::{
-    GoalRecord, OpenTabRequest, ProjectRecord, RunningVmSummary, TabSummary, VmCatalogResponse,
+    BoardSnapshot, OpenTabRequest, ProjectRecord, RunningVmSummary, StatusBuckets, TabSummary,
+    VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -26,7 +26,6 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
 use browser::ProjectFormSheet;
-use goals::GoalsDrawer;
 use shell::{
     OpenTabAction, PopoverKind, TerminalBarCtx, TerminalTabsBar, TopIslands, TopIslandsCtx,
 };
@@ -62,12 +61,12 @@ fn App() -> impl IntoView {
     });
     let (projects_rev, set_projects_rev) = signal(1_u64);
     let (tabs_rev, set_tabs_rev) = signal(1_u64);
-    let (goals_rev, set_goals_rev) = signal(1_u64);
+    let (board_rev, set_board_rev) = signal(1_u64);
     let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
     let (projects, set_projects) = signal(Vec::<ProjectRecord>::new());
     let (projects_loaded, set_projects_loaded) = signal(false);
     let (tabs, set_tabs) = signal(Vec::<TabSummary>::new());
-    let (goals, set_goals) = signal(Vec::<GoalRecord>::new());
+    let (board, set_board) = signal(Option::<BoardSnapshot>::None);
     let (open_popover, set_open_popover) = signal(PopoverKind::None);
     let (vm_catalog, set_vm_catalog) = signal(Option::<VmCatalogResponse>::None);
     let (vm_loading, set_vm_loading) = signal(false);
@@ -80,7 +79,7 @@ fn App() -> impl IntoView {
         RevSignals {
             projects: set_projects_rev,
             tabs: set_tabs_rev,
-            goals: set_goals_rev,
+            board: set_board_rev,
             terminal_sync: set_terminal_sync_rev,
         },
     ));
@@ -125,15 +124,20 @@ fn App() -> impl IntoView {
         set_vm_catalog,
         set_vm_loading,
     );
-    setup_goals_loader(goals_rev, active_project, set_goals, show_toast);
+    setup_board_loader(board_rev, active_project, set_board, show_toast);
 
-    let open_goal_count = Memo::new(move |_| {
-        goals
-            .get()
-            .iter()
-            .filter(|goal| goal.cleared_at.is_none())
-            .count()
+    let open_task_count = Memo::new(move |_| {
+        board.get().map_or(0, |snapshot| {
+            let lane_open: usize = snapshot
+                .milestones
+                .iter()
+                .map(|lane| count_open_tasks(&lane.buckets))
+                .sum();
+            lane_open + count_open_tasks(&snapshot.unassigned)
+        })
     });
+    let milestone_count =
+        Memo::new(move |_| board.get().map_or(0, |snapshot| snapshot.milestones.len()));
 
     let active_tab = Memo::new(move |_| {
         let list = tabs.get();
@@ -218,7 +222,7 @@ fn App() -> impl IntoView {
         tabs,
         active_tab,
         detached_vms,
-        open_goal_count,
+        open_task_count,
         url_state,
         set_url_state,
         open_popover,
@@ -265,8 +269,8 @@ fn App() -> impl IntoView {
             .into_any(),
             Stage::Board => view! {
                 <BoardStage
-                    open_goal_count=open_goal_count
-                    set_url_state=set_url_state
+                    milestone_count=milestone_count
+                    open_task_count=open_task_count
                     on_backdrop_click=close_popovers
                 />
             }
@@ -300,14 +304,6 @@ fn App() -> impl IntoView {
 
         <TopIslands ctx=top_ctx />
         <TerminalTabsBar ctx=term_bar_ctx />
-
-        <GoalsDrawer
-            url_state=url_state
-            set_url_state=set_url_state
-            active_project=active_project
-            goals=goals
-            on_toast=show_toast
-        />
 
         <ProjectFormSheet
             url_state=url_state
@@ -480,26 +476,30 @@ fn setup_vms_loader(
     });
 }
 
-fn setup_goals_loader(
-    goals_rev: ReadSignal<u64>,
+fn setup_board_loader(
+    board_rev: ReadSignal<u64>,
     active_project: Memo<Option<ProjectRecord>>,
-    set_goals: WriteSignal<Vec<GoalRecord>>,
+    set_board: WriteSignal<Option<BoardSnapshot>>,
     show_toast: Callback<(String, bool)>,
 ) {
     let _loader = Effect::new(move |_| {
-        let _rev = goals_rev.get();
+        let _rev = board_rev.get();
         let project_id = active_project.get().map(|project| project.id);
         let Some(pid) = project_id else {
-            set_goals.set(Vec::new());
+            set_board.set(None);
             return;
         };
         spawn_local(async move {
-            match api::fetch_goals(&pid).await {
-                Ok(list) => set_goals.set(list),
+            match api::fetch_board(&pid).await {
+                Ok(snapshot) => set_board.set(Some(snapshot)),
                 Err(err) => show_toast.run((err.to_string(), true)),
             }
         });
     });
+}
+
+fn count_open_tasks(buckets: &StatusBuckets) -> usize {
+    buckets.recorded.len() + buckets.ready.len() + buckets.in_progress.len()
 }
 
 fn setup_title_sync(active_project: Memo<Option<ProjectRecord>>) {

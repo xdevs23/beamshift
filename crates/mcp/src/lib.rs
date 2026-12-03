@@ -5,8 +5,7 @@ mod tools;
 
 use std::error::Error;
 
-use beamshift_core::goal::GoalStore;
-use beamshift_core::idea::IdeaStore;
+use beamshift_core::board::BoardStore;
 use beamshift_core::project::ProjectStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -48,7 +47,7 @@ struct ToolCallParams {
 pub fn handle_json_request<S, E>(store: &S, scope: &ProjectScope, raw_body: &str) -> McpOutcome
 where
     E: Error + Send + Sync + 'static,
-    S: ProjectStore<Error = E> + GoalStore<Error = E> + IdeaStore<Error = E>,
+    S: ProjectStore<Error = E> + BoardStore<Error = E>,
 {
     let request: RpcRequest = match serde_json::from_str(raw_body) {
         Ok(req) => req,
@@ -103,7 +102,7 @@ where
 fn handle_tool_call<S, E>(store: &S, scope: &ProjectScope, id: &Value, params: Value) -> Value
 where
     E: Error + Send + Sync + 'static,
-    S: ProjectStore<Error = E> + GoalStore<Error = E> + IdeaStore<Error = E>,
+    S: ProjectStore<Error = E> + BoardStore<Error = E>,
 {
     let call: ToolCallParams = match serde_json::from_value(params) {
         Ok(parsed) => parsed,

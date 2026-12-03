@@ -15,7 +15,6 @@ pub enum SheetView {
     None,
     AddProject,
     EditProject,
-    Goals,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,12 +59,6 @@ impl UrlState {
                     ["board"] => Self {
                         project,
                         stage: Stage::Board,
-                        ..Self::empty()
-                    },
-                    ["goals"] => Self {
-                        project,
-                        stage: Stage::Board,
-                        view: SheetView::Goals,
                         ..Self::empty()
                     },
                     ["supervision"] => Self {
@@ -113,9 +106,6 @@ impl UrlState {
             return String::from("/");
         };
         let encoded_project = encode_segment(project);
-        if self.view == SheetView::Goals {
-            return format!("/p/{encoded_project}/goals");
-        }
         match self.stage {
             Stage::Manager => format!("/p/{encoded_project}"),
             Stage::Board => format!("/p/{encoded_project}/board"),

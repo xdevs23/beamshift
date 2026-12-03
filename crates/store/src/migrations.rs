@@ -239,4 +239,35 @@ pub const MIGRATIONS: &[Migration] = &[
             SELECT RAISE(ABORT, 'approval request already decided in this conversation');
         END;",
     },
+    Migration {
+        version: SchemaVersion::new(6),
+        name: "replace_goals_and_ideas_with_board_tables",
+        sql: "DROP TABLE IF EXISTS ideas;
+        DROP TABLE IF EXISTS goal_todos;
+        DROP TABLE IF EXISTS goals;
+        CREATE TABLE milestones (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_milestones_project ON milestones(project_id);
+        CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            parent_task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+            milestone_id INTEGER REFERENCES milestones(id) ON DELETE SET NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'recorded' CHECK (status IN ('recorded', 'ready', 'in_progress', 'done')),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            CHECK (parent_task_id IS NULL OR parent_task_id <> id)
+        ) STRICT;
+        CREATE INDEX idx_tasks_project ON tasks(project_id);
+        CREATE INDEX idx_tasks_milestone ON tasks(milestone_id);
+        CREATE INDEX idx_tasks_parent ON tasks(parent_task_id);",
+    },
 ];

@@ -1,26 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::Write;
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 
-use beamshift_core::goal::{
-    Goal, GoalId, GoalStore, MAX_ENTRY_NUMBER_CHARS, MAX_TODO_TITLE_CHARS, TodoAttachment,
-    validate_evidence,
+use beamshift_core::board::{
+    BoardStore, FieldPatch, MAX_DESCRIPTION_CHARS, MAX_TITLE_CHARS, MilestoneId, MilestonePatch,
+    NewMilestone, NewTask, Task, TaskId, TaskPatch, TaskStatus,
 };
-use beamshift_core::idea::{Idea, IdeaLink, IdeaStore, MAX_IDEA_WORDS_CHARS, NewIdea, NewIdeaLink};
 use beamshift_core::project::{Project, ProjectId, ProjectStore};
 use serde_json::{Value, json};
 
 use crate::ProjectScope;
 
 pub fn tool_definitions() -> Vec<Value> {
+    let mut tools = milestone_tool_definitions();
+    tools.extend(task_tool_definitions());
+    tools
+}
+
+fn milestone_tool_definitions() -> Vec<Value> {
     vec![
         json!({
-            "name": "list_goals",
-            "description": "List open project goals sorted by priority (P0..P9 then unset), with dependencies, attached TODO entries, and done marks.",
+            "name": "get_board",
+            "description": "Read all milestones (M<id>), tasks (#<id>), and nested sub-tasks (#<parent>.<rank>) for the current project.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -28,91 +34,99 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "attach_todo",
-            "description": "Attach a TODO entry to an open goal using its heading form '#<number> - <title>'.",
+            "name": "create_milestone",
+            "description": "Create a milestone in the current project.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "goal": { "type": "integer", "minimum": 1, "description": "Per-project goal number (e.g. 2 for G2)." },
-                    "todo": { "type": "string", "description": "TODO entry as '#<number> - <title>'." }
+                    "title": { "type": "string", "description": "Milestone title." },
+                    "description": { "type": "string", "description": "Optional Markdown description." }
                 },
-                "required": ["goal", "todo"],
+                "required": ["title"],
                 "additionalProperties": false
             }
         }),
         json!({
-            "name": "detach_todo",
-            "description": "Detach a TODO entry from an open goal.",
+            "name": "update_milestone",
+            "description": "Update a milestone's title or Markdown description.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "goal": { "type": "integer", "minimum": 1, "description": "Per-project goal number (e.g. 2 for G2)." },
-                    "todo": { "type": "string", "description": "TODO entry number as '#<number>'." }
+                    "milestone_id": { "type": "integer", "minimum": 1, "description": "Milestone SQLite id (e.g. 2 for M2)." },
+                    "title": { "type": "string", "description": "Updated milestone title." },
+                    "description": { "type": "string", "description": "Updated Markdown description." }
                 },
-                "required": ["goal", "todo"],
+                "required": ["milestone_id"],
                 "additionalProperties": false
             }
         }),
         json!({
-            "name": "mark_goal_done",
-            "description": "Mark an open goal done with concise one-line evidence (<= 80 characters).",
+            "name": "delete_milestone",
+            "description": "Delete a milestone (its tasks move to Unassigned).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "goal": { "type": "integer", "minimum": 1, "description": "Per-project goal number (e.g. 2 for G2)." },
-                    "evidence": { "type": "string", "maxLength": 80, "description": "One-line verification evidence (<= 80 chars)." }
+                    "milestone_id": { "type": "integer", "minimum": 1, "description": "Milestone SQLite id (e.g. 2 for M2)." }
                 },
-                "required": ["goal", "evidence"],
+                "required": ["milestone_id"],
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
+fn task_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "create_task",
+            "description": "Create a task or nested sub-task in the current project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Task title." },
+                    "description": { "type": "string", "description": "Optional Markdown description." },
+                    "status": {
+                        "type": "string",
+                        "enum": ["recorded", "ready", "in_progress", "done"],
+                        "description": "Initial status (defaults to 'recorded')."
+                    },
+                    "milestone_id": { "type": ["integer", "null"], "minimum": 1, "description": "Optional milestone id." },
+                    "parent_task_id": { "type": ["integer", "null"], "minimum": 1, "description": "Optional parent task id to create a nested sub-task." }
+                },
+                "required": ["title"],
                 "additionalProperties": false
             }
         }),
         json!({
-            "name": "unmark_goal_done",
-            "description": "Remove the done mark from an open goal, cascading to any open goals that depend on it.",
+            "name": "update_task",
+            "description": "Update a task's title, Markdown description, status, milestone assignment, or nesting (pass null to unassign or un-nest).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "goal": { "type": "integer", "minimum": 1, "description": "Per-project goal number (e.g. 2 for G2)." }
+                    "task_id": { "type": "integer", "minimum": 1, "description": "Task SQLite id (e.g. 10 for #10, 21 for #10.3)." },
+                    "title": { "type": "string", "description": "Updated task title." },
+                    "description": { "type": "string", "description": "Updated Markdown description." },
+                    "status": {
+                        "type": "string",
+                        "enum": ["recorded", "ready", "in_progress", "done"],
+                        "description": "Updated task status."
+                    },
+                    "milestone_id": { "type": ["integer", "null"], "minimum": 1, "description": "New milestone id, or null to unassign." },
+                    "parent_task_id": { "type": ["integer", "null"], "minimum": 1, "description": "New parent task id to nest under, or null to un-nest." }
                 },
-                "required": ["goal"],
+                "required": ["task_id"],
                 "additionalProperties": false
             }
         }),
         json!({
-            "name": "record_idea",
-            "description": "Record exact verbatim words linked to a TODO entry, an open goal, or the whole project.",
+            "name": "delete_task",
+            "description": "Delete a task (and any sub-tasks nested under it).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "entry": { "type": "string", "description": "TODO entry number like '#351.6'." },
-                    "goal": { "type": "integer", "minimum": 1, "description": "Open per-project goal number (instead of entry)." },
-                    "words": { "type": "string", "description": "Exact verbatim words to record." }
+                    "task_id": { "type": "integer", "minimum": 1, "description": "Task SQLite id." }
                 },
-                "required": ["words"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "get_ideas",
-            "description": "Read recorded verbatim ideas for an entry, an open goal, or the project.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "entry": { "type": "string", "description": "TODO entry number like '#351.6'." },
-                    "goal": { "type": "integer", "minimum": 1, "description": "Open per-project goal number (instead of entry)." }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "unlink_ideas",
-            "description": "Relink ideas attached to a TODO entry (and its sub-entries) to the project.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "entry": { "type": "string", "description": "TODO entry number like '#351.6'." }
-                },
-                "required": ["entry"],
+                "required": ["task_id"],
                 "additionalProperties": false
             }
         }),
@@ -127,18 +141,17 @@ pub fn dispatch_tool<S, E>(
 ) -> Result<String, String>
 where
     E: Error + Send + Sync + 'static,
-    S: ProjectStore<Error = E> + GoalStore<Error = E> + IdeaStore<Error = E>,
+    S: ProjectStore<Error = E> + BoardStore<Error = E>,
 {
     let project = resolve_project(store, scope)?;
     match name {
-        "list_goals" => tool_list_goals(store, &project),
-        "attach_todo" => tool_attach_todo(store, &project, args),
-        "detach_todo" => tool_detach_todo(store, &project, args),
-        "mark_goal_done" => tool_mark_goal_done(store, &project, args),
-        "unmark_goal_done" => tool_unmark_goal_done(store, &project, args),
-        "record_idea" => tool_record_idea(store, &project, args),
-        "get_ideas" => tool_get_ideas(store, &project, args),
-        "unlink_ideas" => tool_unlink_ideas(store, &project, args),
+        "get_board" => tool_get_board(store, &project),
+        "create_milestone" => tool_create_milestone(store, &project, args),
+        "update_milestone" => tool_update_milestone(store, &project, args),
+        "delete_milestone" => tool_delete_milestone(store, &project, args),
+        "create_task" => tool_create_task(store, &project, args),
+        "update_task" => tool_update_task(store, &project, args),
+        "delete_task" => tool_delete_task(store, &project, args),
         unknown => Err(format!("Unknown MCP tool: {unknown}")),
     }
 }
@@ -193,290 +206,374 @@ where
     best.ok_or_else(|| format!("No Beamshift project matches path '{raw_path}'."))
 }
 
-fn resolve_open_goal_by_number<S, E>(
-    store: &S,
-    project: &Project,
-    goal_number: u32,
-) -> Result<Goal, String>
+fn tool_get_board<S, E>(store: &S, project: &Project) -> Result<String, String>
 where
     E: Error + Send + Sync + 'static,
-    S: GoalStore<Error = E>,
+    S: BoardStore<Error = E>,
 {
-    let goals = store
-        .list_goals(&project.id)
-        .map_err(|err| format!("Failed to list goals: {err}"))?;
-    goals
-        .into_iter()
-        .find(|goal| goal.cleared_at.is_none() && goal.number.as_u32() == goal_number)
-        .ok_or_else(|| format!("G{goal_number} is not an open goal in {}.", project.name))
-}
+    let board = store
+        .load_board(&project.id)
+        .map_err(|err| format!("Failed to load board: {err}"))?;
 
-fn tool_list_goals<S, E>(store: &S, project: &Project) -> Result<String, String>
-where
-    E: Error + Send + Sync + 'static,
-    S: GoalStore<Error = E>,
-{
-    let goals = store
-        .list_goals(&project.id)
-        .map_err(|err| format!("Failed to read goals: {err}"))?;
-    let open: Vec<Goal> = goals
-        .into_iter()
-        .filter(|goal| goal.cleared_at.is_none())
-        .collect();
-    if open.is_empty() {
-        return Ok(format!("No open goals for {}.", project.name));
+    if board.milestones.is_empty() && board.tasks.is_empty() {
+        return Ok(format!("Board is empty for {}.", project.name));
     }
 
-    let number_by_id: HashMap<GoalId, u32> = open
-        .iter()
-        .map(|goal| (goal.id, goal.number.as_u32()))
-        .collect();
+    let mut top_level: Vec<&Task> = Vec::new();
+    let mut children_by_parent: HashMap<TaskId, Vec<&Task>> = HashMap::new();
+    for task in &board.tasks {
+        if let Some(parent_id) = task.parent_task_id {
+            children_by_parent.entry(parent_id).or_default().push(task);
+        } else {
+            top_level.push(task);
+        }
+    }
 
     let mut out = String::new();
-    let _hdr = writeln!(out, "Open goals for {} ({}):", project.name, open.len());
-    for goal in &open {
-        let mut line = format!("- G{}", goal.number.as_u32());
-        if let Some(prio) = goal.priority {
-            let _p = write!(line, " [{prio}]");
+    let _hdr = writeln!(out, "Board for {}:", project.name);
+
+    for milestone in &board.milestones {
+        let _m = writeln!(
+            out,
+            "\n{} — {}",
+            milestone.id.display_key(),
+            milestone.title
+        );
+        if !milestone.description.is_empty() {
+            let _d = writeln!(out, "  {}", milestone.description);
         }
-        if let Some(dep_id) = goal.depends_on_id
-            && let Some(dep_num) = number_by_id.get(&dep_id)
-        {
-            let _d = write!(line, " [after G{dep_num}]");
-        }
-        if let Some(ev) = goal.done_evidence.as_deref() {
-            let _e = write!(line, " [done: {ev}]");
-        }
-        let _t = write!(line, ": {}", goal.text);
-        let _nl = writeln!(out, "{line}");
-        for todo in &goal.todos {
-            let _td = writeln!(out, "    * {} - {}", todo.entry_number, todo.title);
+        let lane_tasks: Vec<&Task> = top_level
+            .iter()
+            .copied()
+            .filter(|task| task.milestone_id == Some(milestone.id))
+            .collect();
+        if lane_tasks.is_empty() {
+            let _empty = writeln!(out, "  (no tasks)");
+        } else {
+            write_task_list(&mut out, &lane_tasks, &children_by_parent);
         }
     }
+
+    let unassigned: Vec<&Task> = top_level
+        .iter()
+        .copied()
+        .filter(|task| task.milestone_id.is_none())
+        .collect();
+    if !unassigned.is_empty() {
+        let _u = writeln!(out, "\nUnassigned:");
+        write_task_list(&mut out, &unassigned, &children_by_parent);
+    }
+
     Ok(out.trim_end().to_owned())
 }
 
-fn tool_attach_todo<S, E>(store: &S, project: &Project, args: &Value) -> Result<String, String>
-where
-    E: Error + Send + Sync + 'static,
-    S: GoalStore<Error = E>,
-{
-    let goal_num = read_positive_goal_number(args, "goal")?;
-    let raw_todo = read_required_str(args, "todo")?;
-    let (entry_number, title) = parse_todo_heading(raw_todo)?;
-    let goal = resolve_open_goal_by_number(store, project, goal_num)?;
-
-    let _updated = store
-        .attach_todo(
-            goal.id,
-            &TodoAttachment {
-                entry_number: entry_number.clone(),
-                title: title.clone(),
-            },
-        )
-        .map_err(|err| err.to_string())?;
-    Ok(format!("Attached {entry_number} - {title} to G{goal_num}."))
-}
-
-fn tool_detach_todo<S, E>(store: &S, project: &Project, args: &Value) -> Result<String, String>
-where
-    E: Error + Send + Sync + 'static,
-    S: GoalStore<Error = E>,
-{
-    let goal_num = read_positive_goal_number(args, "goal")?;
-    let raw_todo = read_required_str(args, "todo")?;
-    let entry_number = normalize_entry_number(raw_todo)?;
-    let goal = resolve_open_goal_by_number(store, project, goal_num)?;
-
-    let _updated = store
-        .detach_todo(goal.id, &entry_number)
-        .map_err(|err| err.to_string())?;
-    Ok(format!("Detached {entry_number} from G{goal_num}."))
-}
-
-fn tool_mark_goal_done<S, E>(store: &S, project: &Project, args: &Value) -> Result<String, String>
-where
-    E: Error + Send + Sync + 'static,
-    S: GoalStore<Error = E>,
-{
-    let goal_num = read_positive_goal_number(args, "goal")?;
-    let raw_ev = read_required_str(args, "evidence")?;
-    let evidence = validate_evidence(raw_ev).map_err(|err| err.to_string())?;
-    let goal = resolve_open_goal_by_number(store, project, goal_num)?;
-
-    let _updated = store
-        .mark_done(goal.id, &evidence)
-        .map_err(|err| err.to_string())?;
-    Ok(format!("Marked G{goal_num} done with evidence: {evidence}"))
-}
-
-fn tool_unmark_goal_done<S, E>(store: &S, project: &Project, args: &Value) -> Result<String, String>
-where
-    E: Error + Send + Sync + 'static,
-    S: GoalStore<Error = E>,
-{
-    let goal_num = read_positive_goal_number(args, "goal")?;
-    let goal = resolve_open_goal_by_number(store, project, goal_num)?;
-
-    let _updated = store.unmark_done(goal.id).map_err(|err| err.to_string())?;
-    Ok(format!("Removed done mark from G{goal_num}."))
-}
-
-fn tool_record_idea<S, E>(store: &S, project: &Project, args: &Value) -> Result<String, String>
-where
-    E: Error + Send + Sync + 'static,
-    S: GoalStore<Error = E> + IdeaStore<Error = E>,
-{
-    let words = read_required_str(args, "words")?.trim().to_owned();
-    if words.is_empty() {
-        return Err(String::from("Idea words cannot be blank."));
+fn write_task_list(
+    out: &mut String,
+    tasks: &[&Task],
+    children_by_parent: &HashMap<TaskId, Vec<&Task>>,
+) {
+    for task in tasks {
+        let _t = writeln!(
+            out,
+            "  - {} [{}] {}",
+            task.id.display_key(),
+            task.status.as_str(),
+            task.title
+        );
+        if let Some(children) = children_by_parent.get(&task.id) {
+            for (idx, child) in children.iter().enumerate() {
+                let key = TaskId::subtask_key(task.id, idx + 1);
+                let _c = writeln!(
+                    out,
+                    "      * {key} (id {}) [{}] {}",
+                    child.id.as_i64(),
+                    child.status.as_str(),
+                    child.title
+                );
+            }
+        }
     }
-    if words.chars().count() > MAX_IDEA_WORDS_CHARS {
-        return Err(format!(
-            "Idea words must be at most {MAX_IDEA_WORDS_CHARS} characters."
-        ));
-    }
+}
 
-    let entry_opt = args.get("entry").filter(|val| !val.is_null());
-    let goal_opt = args.get("goal").filter(|val| !val.is_null());
-    if entry_opt.is_some() && goal_opt.is_some() {
-        return Err(String::from("Pass either 'entry' or 'goal', not both."));
-    }
-
-    let (link, label) = if let Some(entry_val) = entry_opt {
-        let raw = entry_val
-            .as_str()
-            .ok_or_else(|| String::from("'entry' must be a string like '#351.6'."))?;
-        let normalized = normalize_entry_number(raw)?;
-        (
-            NewIdeaLink::Entry {
-                entry_number: normalized.clone(),
-            },
-            normalized,
-        )
-    } else if goal_opt.is_some() {
-        let goal_num = read_positive_goal_number(args, "goal")?;
-        let goal = resolve_open_goal_by_number(store, project, goal_num)?;
-        (
-            NewIdeaLink::Goal { goal_id: goal.id },
-            format!("G{goal_num}"),
-        )
-    } else {
-        (NewIdeaLink::Project, String::from("project"))
+fn tool_create_milestone<S, E>(store: &S, project: &Project, args: &Value) -> Result<String, String>
+where
+    E: Error + Send + Sync + 'static,
+    S: BoardStore<Error = E>,
+{
+    let title = validate_title(read_required_str(args, "title")?)?;
+    let description = match args.get("description") {
+        None | Some(Value::Null) => String::new(),
+        Some(val) => validate_description(
+            val.as_str()
+                .ok_or_else(|| String::from("'description' must be a string."))?,
+        )?,
     };
 
-    let _created = store
-        .create_idea(&NewIdea {
+    let created = store
+        .create_milestone(&NewMilestone {
             project_id: project.id.clone(),
-            link,
-            words,
+            title,
+            description,
         })
         .map_err(|err| err.to_string())?;
-    Ok(format!("Recorded verbatim idea for {label}."))
+
+    Ok(format!(
+        "Created milestone {} — {}.",
+        created.id.display_key(),
+        created.title
+    ))
 }
 
-fn tool_get_ideas<S, E>(store: &S, project: &Project, args: &Value) -> Result<String, String>
+fn tool_update_milestone<S, E>(store: &S, project: &Project, args: &Value) -> Result<String, String>
 where
     E: Error + Send + Sync + 'static,
-    S: GoalStore<Error = E> + IdeaStore<Error = E>,
+    S: BoardStore<Error = E>,
 {
-    let entry_opt = args.get("entry").filter(|val| !val.is_null());
-    let goal_opt = args.get("goal").filter(|val| !val.is_null());
-    if entry_opt.is_some() && goal_opt.is_some() {
-        return Err(String::from("Pass either 'entry' or 'goal', not both."));
-    }
+    let id = MilestoneId::new(read_positive_i64(args, "milestone_id")?);
+    ensure_milestone_belongs_to_project(store, project, id)?;
 
-    let all_ideas = store
-        .list_ideas(&project.id)
-        .map_err(|err| format!("Failed to read ideas: {err}"))?;
-
-    let (scope_label, filtered): (String, Vec<Idea>) = if let Some(entry_val) = entry_opt {
-        let raw = entry_val
-            .as_str()
-            .ok_or_else(|| String::from("'entry' must be a string like '#351.6'."))?;
-        let entry = normalize_entry_number(raw)?;
-        let open_goals = store
-            .list_goals(&project.id)
-            .map_err(|err| format!("Failed to read goals: {err}"))?;
-        let matching_goal_ids: HashSet<GoalId> = open_goals
-            .into_iter()
-            .filter(|goal| {
-                goal.cleared_at.is_none()
-                    && goal
-                        .todos
-                        .iter()
-                        .any(|todo| is_entry_at_or_under(&entry, &todo.entry_number))
-            })
-            .map(|goal| goal.id)
-            .collect();
-        let kept = all_ideas
-            .into_iter()
-            .filter(|idea| match &idea.link {
-                IdeaLink::Entry { entry_number } => is_entry_at_or_under(&entry, entry_number),
-                IdeaLink::Goal { goal_id, .. } => matching_goal_ids.contains(goal_id),
-                IdeaLink::Project { .. } => true,
-            })
-            .collect();
-        (entry, kept)
-    } else if goal_opt.is_some() {
-        let goal_num = read_positive_goal_number(args, "goal")?;
-        let goal = resolve_open_goal_by_number(store, project, goal_num)?;
-        let kept = all_ideas
-            .into_iter()
-            .filter(|idea| match &idea.link {
-                IdeaLink::Goal { goal_id, .. } => *goal_id == goal.id,
-                IdeaLink::Project { .. } => true,
-                IdeaLink::Entry { .. } => false,
-            })
-            .collect();
-        (format!("G{goal_num}"), kept)
-    } else {
-        (project.name.clone(), all_ideas)
+    let title = match args.get("title") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(validate_title(
+            val.as_str()
+                .ok_or_else(|| String::from("'title' must be a string."))?,
+        )?),
+    };
+    let description = match args.get("description") {
+        None | Some(Value::Null) => None,
+        Some(val) => {
+            Some(validate_description(val.as_str().ok_or_else(|| {
+                String::from("'description' must be a string.")
+            })?)?)
+        }
     };
 
-    if filtered.is_empty() {
-        return Ok(format!("No recorded ideas for {scope_label}."));
-    }
+    let updated = store
+        .update_milestone(id, &MilestonePatch { title, description })
+        .map_err(|err| err.to_string())?;
 
-    let mut out = String::new();
-    let _hdr = writeln!(out, "Ideas for {scope_label} ({}):", filtered.len());
-    for idea in &filtered {
-        let badge = format_idea_link(&idea.link);
-        let _row = writeln!(out, "- [{badge}] {}", idea.words);
-    }
-    Ok(out.trim_end().to_owned())
+    Ok(format!(
+        "Updated milestone {} — {}.",
+        updated.id.display_key(),
+        updated.title
+    ))
 }
 
-fn tool_unlink_ideas<S, E>(store: &S, project: &Project, args: &Value) -> Result<String, String>
+fn tool_delete_milestone<S, E>(store: &S, project: &Project, args: &Value) -> Result<String, String>
 where
     E: Error + Send + Sync + 'static,
-    S: IdeaStore<Error = E>,
+    S: BoardStore<Error = E>,
 {
-    let raw_entry = read_required_str(args, "entry")?;
-    let entry = normalize_entry_number(raw_entry)?;
-    let count = store
-        .unlink_entry_ideas(&project.id, &entry)
-        .map_err(|err| err.to_string())?;
-    Ok(format!("Relinked {count} idea(s) from {entry} to project."))
+    let id = MilestoneId::new(read_positive_i64(args, "milestone_id")?);
+    ensure_milestone_belongs_to_project(store, project, id)?;
+
+    let _deleted = store.delete_milestone(id).map_err(|err| err.to_string())?;
+    Ok(format!("Deleted milestone {}.", id.display_key()))
 }
 
-fn format_idea_link(link: &IdeaLink) -> String {
-    match link {
-        IdeaLink::Entry { entry_number } => entry_number.clone(),
-        IdeaLink::Goal {
-            goal_id,
-            goal_number,
-            ..
-        } => goal_number.map_or_else(|| format!("goal {}", goal_id.as_i64()), |n| format!("G{n}")),
-        IdeaLink::Project {
-            was_for_label: Some(label),
-            ..
-        } => format!("Project (was {label})"),
-        IdeaLink::Project {
-            was_for_label: None,
-            ..
-        } => String::from("Project"),
+fn tool_create_task<S, E>(store: &S, project: &Project, args: &Value) -> Result<String, String>
+where
+    E: Error + Send + Sync + 'static,
+    S: BoardStore<Error = E>,
+{
+    let title = validate_title(read_required_str(args, "title")?)?;
+    let description = match args.get("description") {
+        None | Some(Value::Null) => String::new(),
+        Some(val) => validate_description(
+            val.as_str()
+                .ok_or_else(|| String::from("'description' must be a string."))?,
+        )?,
+    };
+    let status = match args.get("status") {
+        None | Some(Value::Null) => TaskStatus::Recorded,
+        Some(val) => parse_status(
+            val.as_str()
+                .ok_or_else(|| String::from("'status' must be a string."))?,
+        )?,
+    };
+    let milestone_id = match read_field_patch_id(args, "milestone_id")? {
+        FieldPatch::Set(id) => Some(MilestoneId::new(id)),
+        FieldPatch::Unchanged | FieldPatch::Clear => None,
+    };
+    let parent_task_id = match read_field_patch_id(args, "parent_task_id")? {
+        FieldPatch::Set(id) => Some(TaskId::new(id)),
+        FieldPatch::Unchanged | FieldPatch::Clear => None,
+    };
+
+    let created = store
+        .create_task(&NewTask {
+            project_id: project.id.clone(),
+            parent_task_id,
+            milestone_id,
+            title,
+            description,
+            status,
+        })
+        .map_err(|err| err.to_string())?;
+
+    let key = format_task_key(store, &created)?;
+    Ok(format!(
+        "Created task {key} (id {}) [{}] — {}.",
+        created.id.as_i64(),
+        created.status.as_str(),
+        created.title
+    ))
+}
+
+fn tool_update_task<S, E>(store: &S, project: &Project, args: &Value) -> Result<String, String>
+where
+    E: Error + Send + Sync + 'static,
+    S: BoardStore<Error = E>,
+{
+    let id = TaskId::new(read_positive_i64(args, "task_id")?);
+    ensure_task_belongs_to_project(store, project, id)?;
+
+    let title = match args.get("title") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(validate_title(
+            val.as_str()
+                .ok_or_else(|| String::from("'title' must be a string."))?,
+        )?),
+    };
+    let description = match args.get("description") {
+        None | Some(Value::Null) => None,
+        Some(val) => {
+            Some(validate_description(val.as_str().ok_or_else(|| {
+                String::from("'description' must be a string.")
+            })?)?)
+        }
+    };
+    let status = match args.get("status") {
+        None | Some(Value::Null) => None,
+        Some(val) => {
+            Some(parse_status(val.as_str().ok_or_else(|| {
+                String::from("'status' must be a string.")
+            })?)?)
+        }
+    };
+    let milestone_id = read_field_patch_id(args, "milestone_id")?.map(MilestoneId::new);
+    let parent_task_id = read_field_patch_id(args, "parent_task_id")?.map(TaskId::new);
+
+    let updated = store
+        .update_task(
+            id,
+            &TaskPatch {
+                title,
+                description,
+                status,
+                milestone_id,
+                parent_task_id,
+            },
+        )
+        .map_err(|err| err.to_string())?;
+
+    let key = format_task_key(store, &updated)?;
+    Ok(format!(
+        "Updated task {key} (id {}) [{}] — {}.",
+        updated.id.as_i64(),
+        updated.status.as_str(),
+        updated.title
+    ))
+}
+
+fn tool_delete_task<S, E>(store: &S, project: &Project, args: &Value) -> Result<String, String>
+where
+    E: Error + Send + Sync + 'static,
+    S: BoardStore<Error = E>,
+{
+    let id = TaskId::new(read_positive_i64(args, "task_id")?);
+    ensure_task_belongs_to_project(store, project, id)?;
+
+    let _deleted = store.delete_task(id).map_err(|err| err.to_string())?;
+    Ok(format!("Deleted task #{}.", id.as_i64()))
+}
+
+fn ensure_milestone_belongs_to_project<S, E>(
+    store: &S,
+    project: &Project,
+    id: MilestoneId,
+) -> Result<(), String>
+where
+    E: Error + Send + Sync + 'static,
+    S: BoardStore<Error = E>,
+{
+    let board = store
+        .load_board(&project.id)
+        .map_err(|err| format!("Failed to load board: {err}"))?;
+    if board.milestones.iter().any(|milestone| milestone.id == id) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Milestone {} was not found in {}.",
+            id.display_key(),
+            project.name
+        ))
     }
+}
+
+fn ensure_task_belongs_to_project<S, E>(
+    store: &S,
+    project: &Project,
+    id: TaskId,
+) -> Result<(), String>
+where
+    E: Error + Send + Sync + 'static,
+    S: BoardStore<Error = E>,
+{
+    let board = store
+        .load_board(&project.id)
+        .map_err(|err| format!("Failed to load board: {err}"))?;
+    if board.tasks.iter().any(|task| task.id == id) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Task #{} was not found in {}.",
+            id.as_i64(),
+            project.name
+        ))
+    }
+}
+
+fn format_task_key<S, E>(store: &S, task: &Task) -> Result<String, String>
+where
+    E: Error + Send + Sync + 'static,
+    S: BoardStore<Error = E>,
+{
+    if let Some(parent_id) = task.parent_task_id
+        && let Some(rank) = store
+            .subtask_rank(parent_id, task.id)
+            .map_err(|err| err.to_string())?
+    {
+        return Ok(TaskId::subtask_key(parent_id, rank));
+    }
+    Ok(task.id.display_key())
+}
+
+fn validate_title(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("Title cannot be empty."));
+    }
+    if trimmed.chars().count() > MAX_TITLE_CHARS {
+        return Err(format!(
+            "Title must be at most {MAX_TITLE_CHARS} characters."
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_description(raw: &str) -> Result<String, String> {
+    if raw.chars().count() > MAX_DESCRIPTION_CHARS {
+        return Err(format!(
+            "Description must be at most {MAX_DESCRIPTION_CHARS} characters."
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn parse_status(raw: &str) -> Result<TaskStatus, String> {
+    TaskStatus::from_str(raw)
+        .map_err(|_| String::from("Status must be one of: recorded, ready, in_progress, done."))
 }
 
 fn read_required_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, String> {
@@ -485,59 +582,24 @@ fn read_required_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, String
         .ok_or_else(|| format!("Missing required string argument '{field}'."))
 }
 
-fn read_positive_goal_number(args: &Value, field: &str) -> Result<u32, String> {
-    let raw = args
-        .get(field)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| format!("'{field}' must be a positive integer goal number (e.g. 1)."))?;
-    let num = u32::try_from(raw)
-        .ok()
+fn read_positive_i64(args: &Value, field: &str) -> Result<i64, String> {
+    args.get(field)
+        .and_then(Value::as_i64)
         .filter(|value| *value > 0)
-        .ok_or_else(|| format!("'{field}' must be a positive integer goal number."))?;
-    Ok(num)
+        .ok_or_else(|| format!("'{field}' must be a positive integer."))
 }
 
-fn parse_todo_heading(raw: &str) -> Result<(String, String), String> {
-    let trimmed = raw.trim();
-    let Some((raw_num, raw_title)) = trimmed.split_once(" - ") else {
-        return Err(String::from(
-            "Give the TODO entry as '#<number> - <title>'.",
-        ));
+fn read_field_patch_id(args: &Value, field: &str) -> Result<FieldPatch<i64>, String> {
+    let Some(raw) = args.get(field) else {
+        return Ok(FieldPatch::Unchanged);
     };
-    let entry_number = normalize_entry_number(raw_num)?;
-    let title = raw_title.trim();
-    if title.is_empty() {
-        return Err(String::from("TODO entry title cannot be empty."));
+    if raw.is_null() {
+        return Ok(FieldPatch::Clear);
     }
-    if title.chars().count() > MAX_TODO_TITLE_CHARS {
-        return Err(format!(
-            "TODO entry title must be at most {MAX_TODO_TITLE_CHARS} characters."
-        ));
-    }
-    Ok((entry_number, title.to_owned()))
-}
-
-fn normalize_entry_number(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    let valid = !digits.is_empty()
-        && digits.len() <= MAX_ENTRY_NUMBER_CHARS
-        && digits
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
-    if !valid {
-        return Err(String::from(
-            "Entry number must look like '#351' or '#351.6'.",
-        ));
-    }
-    Ok(format!("#{digits}"))
-}
-
-fn is_entry_at_or_under(entry: &str, ancestor: &str) -> bool {
-    entry == ancestor
-        || entry
-            .strip_prefix(ancestor)
-            .is_some_and(|rest| rest.starts_with('.'))
+    raw.as_i64()
+        .filter(|value| *value > 0)
+        .map(FieldPatch::Set)
+        .ok_or_else(|| format!("'{field}' must be a positive integer or null."))
 }
 
 fn non_empty(value: Option<&str>) -> Option<&str> {

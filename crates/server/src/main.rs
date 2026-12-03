@@ -3,14 +3,13 @@
 
 mod api;
 mod assets;
+mod board_api;
 mod bus;
 mod change_bridge;
 mod clipboard;
 mod error;
 mod files_api;
 mod fs_browse;
-mod goals_api;
-mod ideas_api;
 mod mcp_api;
 mod routes;
 mod term_ws;

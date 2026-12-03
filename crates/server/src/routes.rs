@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use beamshift_contracts::{HealthStatus, PROTOCOL_VERSION};
 use beamshift_core::store::Database;
@@ -17,11 +17,10 @@ use tracing::error;
 
 use crate::api;
 use crate::assets;
+use crate::board_api;
 use crate::bus::ChangeHub;
 use crate::clipboard::{self, ClipboardBroker};
 use crate::files_api;
-use crate::goals_api;
-use crate::ideas_api;
 use crate::mcp_api;
 use crate::term_ws;
 use crate::ws;
@@ -74,36 +73,20 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
             get(files_api::serve_project_file),
         )
         .route("/api/files/open", get(files_api::open_project_file))
+        .route("/api/projects/{id}/board", get(board_api::get_board))
         .route(
-            "/api/projects/{id}/goals",
-            get(goals_api::list_goals).post(goals_api::create_goal),
-        )
-        .route("/api/goals/{id}", patch(goals_api::edit_goal_text))
-        .route("/api/goals/{id}/priority", put(goals_api::set_priority))
-        .route("/api/goals/{id}/dependency", put(goals_api::set_dependency))
-        .route(
-            "/api/goals/{id}/done",
-            put(goals_api::mark_done).delete(goals_api::unmark_done),
-        )
-        .route("/api/goals/{id}/clear", post(goals_api::clear_goal))
-        .route("/api/goals/{id}/todos", post(goals_api::attach_todo))
-        .route(
-            "/api/goals/{id}/todos/{entry}",
-            delete(goals_api::detach_todo),
+            "/api/projects/{id}/milestones",
+            post(board_api::create_milestone),
         )
         .route(
-            "/api/projects/{id}/ideas",
-            get(ideas_api::list_ideas).post(ideas_api::create_idea),
+            "/api/milestones/{id}",
+            patch(board_api::update_milestone).delete(board_api::delete_milestone),
         )
+        .route("/api/projects/{id}/tasks", post(board_api::create_task))
         .route(
-            "/api/projects/{id}/ideas/unlink-entry",
-            post(ideas_api::unlink_entry_ideas),
+            "/api/tasks/{id}",
+            patch(board_api::update_task).delete(board_api::delete_task),
         )
-        .route(
-            "/api/ideas/{id}/relink-project",
-            post(ideas_api::relink_to_project),
-        )
-        .route("/api/ideas/{id}", delete(ideas_api::delete_idea))
         .route("/api/tabs", get(api::list_tabs))
         .route("/api/tabs/{id}", delete(api::close_tab))
         .route("/api/fs/browse", get(api::browse_fs))

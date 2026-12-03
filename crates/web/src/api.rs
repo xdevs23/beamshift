@@ -4,10 +4,8 @@ use std::error::Error;
 use std::fmt;
 
 use beamshift_contracts::{
-    ApiErrorResponse, AttachTodoRequest, CreateGoalRequest, CreateProjectRequest, EditGoalRequest,
-    FsBrowseResponse, GoalRecord, MarkGoalDoneRequest, OpenTabRequest, OpenTabResponse,
-    ProjectRecord, SetDependencyRequest, SetPriorityRequest, TabSummary, UpdateProjectRequest,
-    VmCatalogResponse,
+    ApiErrorResponse, BoardSnapshot, CreateProjectRequest, FsBrowseResponse, OpenTabRequest,
+    OpenTabResponse, ProjectRecord, TabSummary, UpdateProjectRequest, VmCatalogResponse,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -128,72 +126,10 @@ pub async fn stop_vm(vm_id: &str) -> Result<(), ClientApiError> {
     send_json::<()>("POST", &url, None).await
 }
 
-pub async fn fetch_goals(project_id: &str) -> Result<Vec<GoalRecord>, ClientApiError> {
+pub async fn fetch_board(project_id: &str) -> Result<BoardSnapshot, ClientApiError> {
     let encoded_id = encode_path_segment(project_id);
-    let url = format!("/api/projects/{encoded_id}/goals");
+    let url = format!("/api/projects/{encoded_id}/board");
     get_json(&url).await
-}
-
-pub async fn create_goal(
-    project_id: &str,
-    payload: &CreateGoalRequest,
-) -> Result<GoalRecord, ClientApiError> {
-    let encoded_id = encode_path_segment(project_id);
-    let url = format!("/api/projects/{encoded_id}/goals");
-    post_json(&url, payload).await
-}
-
-pub async fn edit_goal_text(goal_id: i64, payload: &EditGoalRequest) -> Result<(), ClientApiError> {
-    let url = format!("/api/goals/{goal_id}");
-    send_json("PATCH", &url, Some(payload)).await
-}
-
-pub async fn set_goal_priority(
-    goal_id: i64,
-    payload: &SetPriorityRequest,
-) -> Result<(), ClientApiError> {
-    let url = format!("/api/goals/{goal_id}/priority");
-    send_json("PUT", &url, Some(payload)).await
-}
-
-pub async fn set_goal_dependency(
-    goal_id: i64,
-    payload: &SetDependencyRequest,
-) -> Result<(), ClientApiError> {
-    let url = format!("/api/goals/{goal_id}/dependency");
-    send_json("PUT", &url, Some(payload)).await
-}
-
-pub async fn mark_goal_done(
-    goal_id: i64,
-    payload: &MarkGoalDoneRequest,
-) -> Result<(), ClientApiError> {
-    let url = format!("/api/goals/{goal_id}/done");
-    send_json("PUT", &url, Some(payload)).await
-}
-
-pub async fn unmark_goal_done(goal_id: i64) -> Result<(), ClientApiError> {
-    let url = format!("/api/goals/{goal_id}/done");
-    send_json::<()>("DELETE", &url, None).await
-}
-
-pub async fn clear_goal(goal_id: i64) -> Result<(), ClientApiError> {
-    let url = format!("/api/goals/{goal_id}/clear");
-    send_json::<()>("POST", &url, None).await
-}
-
-pub async fn attach_goal_todo(
-    goal_id: i64,
-    payload: &AttachTodoRequest,
-) -> Result<(), ClientApiError> {
-    let url = format!("/api/goals/{goal_id}/todos");
-    send_json("POST", &url, Some(payload)).await
-}
-
-pub async fn detach_goal_todo(goal_id: i64, entry_number: &str) -> Result<(), ClientApiError> {
-    let encoded_entry = encode_path_segment(entry_number);
-    let url = format!("/api/goals/{goal_id}/todos/{encoded_entry}");
-    send_json::<()>("DELETE", &url, None).await
 }
 
 async fn post_json<B: Serialize, R: DeserializeOwned>(

@@ -5,8 +5,7 @@ pub enum ChangeTopic {
     System,
     Projects,
     Tabs,
-    Goals,
-    Ideas,
+    Board,
     Ledger,
 }
 

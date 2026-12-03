@@ -58,47 +58,25 @@ pub enum StoreError {
     ProjectNotFound {
         id: String,
     },
-    GoalNotFound {
+    MilestoneNotFound {
         id: i64,
     },
-    GoalNotOpen {
-        number: u32,
-    },
-    DependencyNotFound {
+    TaskNotFound {
         id: i64,
     },
-    DependencyNotOpen {
-        number: u32,
-    },
-    DependencyCycle {
-        goal_number: u32,
-        dep_number: u32,
-    },
-    DependencyNotDone {
-        goal_number: u32,
-        dep_number: u32,
-    },
-    TextChangedElsewhere {
-        number: u32,
-        current_text: String,
-    },
-    NotMarkedDone {
-        number: u32,
-    },
-    TodoNotAttached {
-        number: u32,
-        entry_number: String,
-    },
-    InvalidStoredGoalNumber {
-        raw: i64,
-    },
-    InvalidStoredPriority {
-        raw: i64,
-    },
-    IdeaNotFound {
+    ParentTaskNotFound {
         id: i64,
     },
-    InvalidStoredIdeaLink {
+    CannotNestSelf {
+        id: i64,
+    },
+    CannotNestUnderSubtask {
+        parent_id: i64,
+    },
+    CannotNestTaskWithChildren {
+        id: i64,
+    },
+    InvalidStoredTaskStatus {
         raw: String,
     },
     Writer(WriterError),
@@ -156,50 +134,28 @@ impl fmt::Display for StoreError {
                 write!(formatter, "a project already exists for {root_path}")
             }
             Self::ProjectNotFound { id } => write!(formatter, "project {id} not found"),
-            Self::GoalNotFound { id } => write!(formatter, "goal {id} not found"),
-            Self::GoalNotOpen { number } => write!(formatter, "goal G{number} is already cleared"),
-            Self::DependencyNotFound { id } => {
-                write!(formatter, "dependency goal {id} not found in this project")
+            Self::MilestoneNotFound { id } => write!(formatter, "milestone M{id} not found"),
+            Self::TaskNotFound { id } => write!(formatter, "task #{id} not found"),
+            Self::ParentTaskNotFound { id } => {
+                write!(formatter, "parent task #{id} not found in this project")
             }
-            Self::DependencyNotOpen { number } => {
-                write!(formatter, "cannot depend on cleared goal G{number}")
+            Self::CannotNestSelf { id } => {
+                write!(formatter, "task #{id} cannot be nested under itself")
             }
-            Self::DependencyCycle {
-                goal_number,
-                dep_number,
-            } => write!(
-                formatter,
-                "G{goal_number} cannot depend on G{dep_number} because that forms a cycle"
-            ),
-            Self::DependencyNotDone {
-                goal_number,
-                dep_number,
-            } => write!(
-                formatter,
-                "G{goal_number} cannot be marked done while G{dep_number} is still open and unmarked"
-            ),
-            Self::TextChangedElsewhere { number, .. } => {
+            Self::CannotNestUnderSubtask { parent_id } => {
                 write!(
                     formatter,
-                    "G{number} was edited elsewhere — reload to see the latest text"
+                    "cannot nest under sub-task #{parent_id}; nesting is one level deep"
                 )
             }
-            Self::NotMarkedDone { number } => {
-                write!(formatter, "G{number} is not currently marked done")
+            Self::CannotNestTaskWithChildren { id } => {
+                write!(
+                    formatter,
+                    "task #{id} already has sub-tasks and cannot be nested"
+                )
             }
-            Self::TodoNotAttached {
-                number,
-                entry_number,
-            } => write!(formatter, "{entry_number} is not attached to G{number}"),
-            Self::InvalidStoredGoalNumber { raw } => {
-                write!(formatter, "stored goal number {raw} is out of valid range")
-            }
-            Self::InvalidStoredPriority { raw } => {
-                write!(formatter, "stored priority {raw} is out of 0..=9 range")
-            }
-            Self::IdeaNotFound { id } => write!(formatter, "idea {id} not found"),
-            Self::InvalidStoredIdeaLink { raw } => {
-                write!(formatter, "stored idea link kind is invalid: {raw}")
+            Self::InvalidStoredTaskStatus { raw } => {
+                write!(formatter, "stored task status is invalid: {raw}")
             }
             Self::Writer(_) => write!(formatter, "SQLite writer failed"),
             Self::Ledger(_) => write!(formatter, "ledger operation failed"),
@@ -225,19 +181,13 @@ impl Error for StoreError {
             | Self::InvalidTimestamp { .. }
             | Self::DuplicateRootPath { .. }
             | Self::ProjectNotFound { .. }
-            | Self::GoalNotFound { .. }
-            | Self::GoalNotOpen { .. }
-            | Self::DependencyNotFound { .. }
-            | Self::DependencyNotOpen { .. }
-            | Self::DependencyCycle { .. }
-            | Self::DependencyNotDone { .. }
-            | Self::TextChangedElsewhere { .. }
-            | Self::NotMarkedDone { .. }
-            | Self::TodoNotAttached { .. }
-            | Self::InvalidStoredGoalNumber { .. }
-            | Self::InvalidStoredPriority { .. }
-            | Self::IdeaNotFound { .. }
-            | Self::InvalidStoredIdeaLink { .. } => None,
+            | Self::MilestoneNotFound { .. }
+            | Self::TaskNotFound { .. }
+            | Self::ParentTaskNotFound { .. }
+            | Self::CannotNestSelf { .. }
+            | Self::CannotNestUnderSubtask { .. }
+            | Self::CannotNestTaskWithChildren { .. }
+            | Self::InvalidStoredTaskStatus { .. } => None,
         }
     }
 }

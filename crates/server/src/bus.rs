@@ -49,8 +49,7 @@ impl ChangeBus for ChangeHub {
             ChangeTopic::Tabs => self.tabs_changed.trigger(),
             ChangeTopic::System
             | ChangeTopic::Projects
-            | ChangeTopic::Goals
-            | ChangeTopic::Ideas
+            | ChangeTopic::Board
             | ChangeTopic::Ledger => self.push(signal.topic),
         }
     }

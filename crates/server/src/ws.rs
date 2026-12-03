@@ -128,8 +128,7 @@ const fn map_topic(topic: ChangeTopic) -> WireTopic {
         ChangeTopic::System => WireTopic::System,
         ChangeTopic::Projects => WireTopic::Projects,
         ChangeTopic::Tabs => WireTopic::Tabs,
-        ChangeTopic::Goals => WireTopic::Goals,
-        ChangeTopic::Ideas => WireTopic::Ideas,
+        ChangeTopic::Board => WireTopic::Board,
         ChangeTopic::Ledger => WireTopic::Ledger,
     }
 }

@@ -20,8 +20,7 @@ pub enum ChangeTopic {
     System,
     Projects,
     Tabs,
-    Goals,
-    Ideas,
+    Board,
     Ledger,
     #[serde(other)]
     Unknown,
@@ -372,113 +371,153 @@ pub enum TermServerMessage {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttachedTodoRecord {
-    pub entry_number: String,
-    pub title: String,
-    pub attached_at: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalRecord {
-    pub id: i64,
-    pub project_id: String,
-    pub number: u32,
-    pub text: String,
-    pub priority: Option<u8>,
-    pub depends_on_id: Option<i64>,
-    pub done_evidence: Option<String>,
-    pub done_at: Option<i64>,
-    pub cleared_at: Option<i64>,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub todos: Vec<AttachedTodoRecord>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateGoalRequest {
-    pub text: String,
-    pub priority: Option<u8>,
-    pub depends_on_id: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EditGoalRequest {
-    pub text: String,
-    pub edited_from: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetPriorityRequest {
-    pub priority: Option<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetDependencyRequest {
-    pub depends_on_id: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarkGoalDoneRequest {
-    pub evidence: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttachTodoRequest {
-    pub entry_number: String,
-    pub title: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
-pub enum IdeaLinkWire {
-    Entry {
-        entry_number: String,
-    },
-    Goal {
-        goal_id: i64,
-        goal_number: Option<u32>,
-        goal_text: Option<String>,
-    },
-    Project {
-        was_for_kind: Option<String>,
-        was_for_label: Option<String>,
-    },
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatusWire {
+    #[default]
+    Recorded,
+    Ready,
+    InProgress,
+    Done,
     #[serde(other)]
     Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdeaRecord {
+pub struct MilestoneRecord {
     pub id: i64,
+    pub key: String,
     pub project_id: String,
-    pub link: IdeaLinkWire,
-    pub words: String,
-    pub recorded_at: i64,
+    pub title: String,
+    pub description: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
-pub enum CreateIdeaLinkRequest {
-    Entry { entry_number: String },
-    Goal { goal_id: i64 },
-    Project,
+pub struct SubTaskRecord {
+    pub id: i64,
+    pub key: String,
+    pub parent_task_id: i64,
+    pub project_id: String,
+    pub milestone_id: Option<i64>,
+    pub title: String,
+    pub description: String,
+    pub status: TaskStatusWire,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateIdeaRequest {
-    pub link: CreateIdeaLinkRequest,
-    pub words: String,
+pub struct TaskRecord {
+    pub id: i64,
+    pub key: String,
+    pub project_id: String,
+    pub parent_task_id: Option<i64>,
+    pub milestone_id: Option<i64>,
+    pub title: String,
+    pub description: String,
+    pub status: TaskStatusWire,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub subtasks: Vec<SubTaskRecord>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusBuckets {
+    pub recorded: Vec<TaskRecord>,
+    pub ready: Vec<TaskRecord>,
+    pub in_progress: Vec<TaskRecord>,
+    pub done: Vec<TaskRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnlinkEntryIdeasRequest {
-    pub entry_number: String,
+pub struct MilestoneLane {
+    pub milestone: MilestoneRecord,
+    pub buckets: StatusBuckets,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnlinkEntryIdeasResponse {
-    pub relinked: usize,
+pub struct BoardSnapshot {
+    pub project_id: String,
+    pub milestones: Vec<MilestoneLane>,
+    pub unassigned: StatusBuckets,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateMilestoneRequest {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMilestoneRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTaskRequest {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub status: Option<TaskStatusWire>,
+    #[serde(default)]
+    pub milestone_id: Option<i64>,
+    #[serde(default)]
+    pub parent_task_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PatchField<T> {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(T),
+}
+
+impl<T> PatchField<T> {
+    #[must_use]
+    pub const fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Unchanged)
+    }
+}
+
+impl<T: Serialize> Serialize for PatchField<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Unchanged | Self::Clear => serializer.serialize_none(),
+            Self::Set(value) => serializer.serialize_some(value),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Option::<T>::deserialize(deserializer).map(|opt| match opt {
+            Some(value) => Self::Set(value),
+            None => Self::Clear,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateTaskRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub status: Option<TaskStatusWire>,
+    #[serde(default, skip_serializing_if = "PatchField::is_unchanged")]
+    pub milestone_id: PatchField<i64>,
+    #[serde(default, skip_serializing_if = "PatchField::is_unchanged")]
+    pub parent_task_id: PatchField<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

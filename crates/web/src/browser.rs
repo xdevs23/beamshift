@@ -670,7 +670,7 @@ fn setup_reset_effects(st: BrowserState) {
         let next_key = match state.view {
             SheetView::AddProject => Some(String::from("add")),
             SheetView::EditProject => state.edit_project.as_ref().map(|id| format!("edit:{id}")),
-            SheetView::None | SheetView::Goals => None,
+            SheetView::None => None,
         };
         if next_key == st.initialized_key.get_untracked() {
             return;
@@ -700,7 +700,7 @@ fn setup_reset_effects(st: BrowserState) {
                     st.dir.set(None);
                 }
             }
-            SheetView::None | SheetView::Goals => {
+            SheetView::None => {
                 st.dir.set(None);
             }
         }

@@ -7,7 +7,6 @@ use crate::icons::{
     IconArrowUp, IconColumns, IconMessageSquare, IconPencil, IconPlus, IconRadar, IconTerminal,
 };
 use crate::styles::{BTN, BTN_PRIMARY, STAGE_CARD, STAGE_ICON_BOX};
-use crate::url_state::{SheetView, UrlState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SupervisionFilter {
@@ -99,7 +98,7 @@ fn ManagerProjectView(
                 </div>
             </div>
             <p class="text-[13.5px] text-text-muted max-w-[44ch] leading-relaxed">
-                "Plan goals, review drafts, and delegate worktree tasks with the Project Manager. Chat orchestration is not connected yet."
+                "Plan milestones, review drafts, and delegate worktree tasks with the Project Manager. Chat orchestration is not connected yet."
             </p>
             <div class="pt-1 flex items-center justify-center gap-2 flex-wrap">
                 <button
@@ -138,8 +137,8 @@ fn ManagerProjectView(
 
 #[component]
 pub fn BoardStage(
-    open_goal_count: Memo<usize>,
-    set_url_state: WriteSignal<UrlState>,
+    milestone_count: Memo<usize>,
+    open_task_count: Memo<usize>,
     on_backdrop_click: Callback<()>,
 ) -> impl IntoView {
     view! {
@@ -152,31 +151,20 @@ pub fn BoardStage(
                     <IconColumns />
                 </div>
                 <h1 class="text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"Board"</h1>
-                <span class="px-2.5 py-1 rounded-[7px] bg-brand-bg text-brand-text text-xs font-medium">
+                <span class="px-2.5 py-1 rounded-[7px] bg-active text-text text-xs font-medium">
                     {move || {
-                        let count = open_goal_count.get();
-                        match count {
-                            0 => String::from("No open goals"),
-                            1 => String::from("1 open goal"),
-                            n => format!("{n} open goals"),
-                        }
+                        let milestones = milestone_count.get();
+                        let tasks = open_task_count.get();
+                        format!(
+                            "{milestones} {} · {tasks} open {}",
+                            if milestones == 1 { "milestone" } else { "milestones" },
+                            if tasks == 1 { "task" } else { "tasks" }
+                        )
                     }}
                 </span>
                 <p class="text-[13.5px] text-text-muted max-w-[36ch] leading-relaxed">
-                    "Manage project goals in the drawer while swimlane columns and unit drafts are added next."
+                    "Milestones and tasks are stored in SQLite and synced live. Swimlane board views arrive next."
                 </p>
-                <div class="mt-2">
-                    <button
-                        type="button"
-                        class=BTN_PRIMARY
-                        on:click=move |event| {
-                            event.stop_propagation();
-                            set_url_state.update(|current| current.view = SheetView::Goals);
-                        }
-                    >
-                        "Open goals"
-                    </button>
-                </div>
             </div>
         </main>
     }

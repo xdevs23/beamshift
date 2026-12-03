@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 pub use error::LedgerError;
 
-use crate::goals::ensure_project_exists;
+use crate::board::ensure_project_exists;
 use crate::ledger::rows::{execute, query_rows};
 use crate::ledger::spelling::StoredSpelling;
 use crate::{SqliteStore, StoreError, unix_millis_now};

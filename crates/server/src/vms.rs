@@ -43,6 +43,11 @@ fn pinned_entrypoints() -> Vec<VmEntrypoint> {
             flag: String::from("--entrypoint cc"),
         },
         VmEntrypoint {
+            id: String::from("10x"),
+            label: String::from("Claude Code 10x"),
+            flag: String::from("--entrypoint 10x"),
+        },
+        VmEntrypoint {
             id: String::from("pi"),
             label: String::from("Pi"),
             flag: String::from("--entrypoint pi"),

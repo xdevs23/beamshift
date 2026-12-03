@@ -19,6 +19,29 @@
         "type": "github"
       }
     },
+    "claude-code-10x": {
+      "inputs": {
+        "agentic-vm": [
+          "agentic-vm"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796202734,
+        "narHash": "sha256-iWVkBfYAyksdvPxeSBOGxf9vA3/mskfyBaqDVVWgbpw=",
+        "owner": "xdevs23",
+        "repo": "claude-code-10x",
+        "rev": "503a00163585d0a68306817185a5101a55138a24",
+        "type": "gitlab"
+      },
+      "original": {
+        "owner": "xdevs23",
+        "repo": "claude-code-10x",
+        "type": "gitlab"
+      }
+    },
     "foundrix": {
       "inputs": {
         "home-manager": "home-manager",
@@ -213,6 +236,7 @@
     "root": {
       "inputs": {
         "agentic-vm": "agentic-vm",
+        "claude-code-10x": "claude-code-10x",
         "nixpkgs": "nixpkgs_2"
       }
     },

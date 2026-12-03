@@ -415,6 +415,7 @@ fn normalize_entrypoint(raw: Option<&str>) -> Result<(Option<String>, String), A
         None | Some("" | "shell") => Ok((None, String::from("shell"))),
         Some("agy") => Ok((Some(String::from("agy")), String::from("agy"))),
         Some("cc") => Ok((Some(String::from("cc")), String::from("cc"))),
+        Some("10x") => Ok((Some(String::from("10x")), String::from("10x"))),
         Some("pi") => Ok((Some(String::from("pi")), String::from("pi"))),
         Some(other) => Err(ApiError::bad_request(
             "unknown_entrypoint",

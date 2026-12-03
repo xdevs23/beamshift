@@ -3,8 +3,13 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     agentic-vm.url = "github:xdevs23/agentic-vm";
+    claude-code-10x = {
+      url = "gitlab:xdevs23/claude-code-10x";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.agentic-vm.follows = "agentic-vm";
+    };
   };
-  outputs = { self, nixpkgs, agentic-vm, ... }:
+  outputs = { self, nixpkgs, agentic-vm, claude-code-10x, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       workspaceSrcFor = pkgs:
@@ -117,6 +122,7 @@
         let
           shim = beamshiftClipboardShimFor pkgs;
           vmLib = agentic-vm.lib.perSystem.${system};
+          cc10xBase = (claude-code-10x.packages.${system} or { }).claude-base or null;
           clipboardLaunchExt = pkgs.writeShellApplication {
             name = "beamshift-clipboard-launch";
             runtimeInputs = [ pkgs.coreutils ];
@@ -134,11 +140,55 @@
               WAYLAND_DISPLAY = "beamshift";
             };
           };
+          cc10xGuestModule = { config, lib, pkgs, ... }:
+            let
+              cc10xPkg = import "${claude-code-10x}/nix/wrap-claude.nix" {
+                inherit pkgs;
+                base = cc10xBase;
+                tools = [ ];
+              };
+              vmHostPlugin = pkgs.runCommand "beamshift-10x-vm-host-plugin" { } ''
+                cp -r ${agentic-vm}/harnesses/cc/vm-host $out
+                chmod -R u+w $out
+                cp -r ${config.isolatedVm.reportLibrary} $out/hooks/report
+              '';
+              entrypoint = pkgs.writeShellApplication {
+                name = "beamshift-10x-entrypoint";
+                runtimeInputs = [ pkgs.coreutils ];
+                text = builtins.readFile "${agentic-vm}/harnesses/cc/entrypoint.sh";
+              };
+              start = pkgs.writeShellScript "beamshift-10x" ''
+                export CLAUDE_CODE_PLUGIN_DIRS="${vmHostPlugin}''${CLAUDE_CODE_PLUGIN_DIRS:+:$CLAUDE_CODE_PLUGIN_DIRS}"
+                exec ${lib.getExe entrypoint} ${lib.getExe cc10xPkg} ${config.agenticVm.promptFile} \
+                  --dangerously-skip-permissions "$@"
+              '';
+              runningExecutable = pkgs.runCommand "beamshift-10x-executable" { } ''
+                bin=${cc10xPkg}/bin
+                if [ -e "$bin/.claude-wrapped" ]; then
+                  ln -s "$bin/.claude-wrapped" $out
+                else
+                  ln -s "$bin/claude" $out
+                fi
+              '';
+              binAlias = pkgs.runCommand "claude-10x-bin" { } ''
+                mkdir -p "$out/bin"
+                ln -s "${lib.getExe cc10xPkg}" "$out/bin/claude-10x"
+              '';
+            in
+            {
+              agenticVm.harnesses."10x" = {
+                name = "10x";
+                command = start;
+                program = "${runningExecutable}";
+              };
+              environment.systemPackages = [ binAlias ];
+            };
         in
         (vmLib.agentVm {
           name = "beamshift-agentic-vm";
           harnesses = builtins.attrNames vmLib.harnesses;
-          guestModules = [ clipboardGuestModule ];
+          guestModules = [ clipboardGuestModule ]
+            ++ pkgs.lib.optional (cc10xBase != null) cc10xGuestModule;
           launchExtensions = [ clipboardLaunchExt ];
         }).launcher;
       beamshiftCheckFor = pkgs:

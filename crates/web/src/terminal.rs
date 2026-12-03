@@ -716,7 +716,7 @@ fn schedule_canvas_resync(
         }
     });
     let _timer =
-        window.set_timeout_with_callback_and_timeout_and_arguments_0(settled.unchecked_ref(), 230);
+        window.set_timeout_with_callback_and_timeout_and_arguments_0(settled.unchecked_ref(), 300);
 }
 
 fn handle_input_event(

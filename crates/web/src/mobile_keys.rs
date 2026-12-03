@@ -10,8 +10,13 @@ use web_sys::PointerEvent;
 use crate::icons::{IconArrowDown, IconArrowLeft, IconArrowRight, IconArrowUp, IconKeyboard};
 
 const SWIPE_ACTIVATE_PX: f64 = 10.0;
-const SWIPE_COLLAPSE_PX: f64 = 56.0;
-const SWIPE_FADE_SPAN_PX: f64 = 240.0;
+const SWIPE_SPAN_PX: f64 = 220.0;
+const SWIPE_COLLAPSE_PROGRESS: f64 = 0.24;
+const SWIPE_EXPAND_PROGRESS: f64 = 0.76;
+
+const MORPH_SLOT_TRANSITION: &str = "transition-[height] duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none";
+const MORPH_SHELL_TRANSITION: &str = "transition-[width,height,left,bottom,border-radius,background-color,box-shadow] duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none";
+const MORPH_LAYER_TRANSITION: &str = "transition-[opacity,scale,background-color] duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MobileExtraKey {
@@ -141,13 +146,14 @@ impl MobileModifiers {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct SwipeTrack {
+struct MorphDrag {
     pointer_id: Option<i32>,
     start_x: f64,
     start_y: f64,
-    drag_x: f64,
+    start_collapsed: bool,
+    progress: f64,
     dragging: bool,
-    suppress_click: bool,
+    suppress_for_collapsed: Option<bool>,
 }
 
 const KEY_BASE_CLS: &str = "relative h-[44px] bg-surface hover:bg-surface-hi active:bg-active text-text hover:text-text-strong text-xs font-medium grid place-items-center cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:-outline-offset-2";
@@ -176,23 +182,45 @@ pub fn MobileKeysBar(
     set_collapsed: WriteSignal<bool>,
     on_key: Callback<MobileExtraKey>,
 ) -> impl IntoView {
-    let rail_ref = NodeRef::<html::Div>::new();
-    let swipe = StoredValue::new_local(Rc::new(Cell::new(SwipeTrack::default())));
+    let slot_ref = NodeRef::<html::Div>::new();
+    let shell_ref = NodeRef::<html::Div>::new();
+    let drag = StoredValue::new_local(Rc::new(Cell::new(MorphDrag::default())));
     let (dragging, set_dragging) = signal(false);
 
-    let press_key = move |key: MobileExtraKey| {
-        if consume_suppressed_click(swipe) {
+    let _sync_morph = Effect::new(move |_| {
+        let is_collapsed = collapsed.get();
+        if !dragging.get_untracked()
+            && let Some(el) = slot_ref.get()
+        {
+            set_morph_var(&el, if is_collapsed { 1.0 } else { 0.0 });
+        }
+    });
+
+    let press_key = Callback::new(move |key: MobileExtraKey| {
+        if consume_suppressed_click(drag, false) || collapsed.get_untracked() {
             return;
         }
         on_key.run(key);
-    };
+    });
+
+    let restore_expand = Callback::new(move |()| {
+        if consume_suppressed_click(drag, true) {
+            return;
+        }
+        reset_drag_state(drag);
+        if let Some(el) = slot_ref.get_untracked() {
+            set_morph_var(&el, 0.0);
+        }
+        set_collapsed.set(false);
+    });
 
     view! {
         <div
+            node_ref=slot_ref
             class=move || {
-                let height = if collapsed.get() { "h-[54px]" } else { "h-[90px]" };
+                let motion = if dragging.get() { "" } else { MORPH_SLOT_TRANSITION };
                 format!(
-                    "hidden max-md:block [@media(pointer:coarse)]:block flex-none relative overflow-hidden bg-term-bg transition-[height] duration-200 ease-out motion-reduce:transition-none {height}"
+                    "hidden max-md:block [@media(pointer:coarse)]:block flex-none relative bg-term-bg h-[calc(90px_-_36px_*_var(--morph,0))] {motion}"
                 )
             }
             on:mousedown=move |event| {
@@ -202,61 +230,120 @@ pub fn MobileKeysBar(
             on:click=move |event| event.stop_propagation()
         >
             <div
-                node_ref=rail_ref
+                node_ref=shell_ref
                 role="toolbar"
                 aria-label="Terminal extra keys"
                 class=move || {
-                    let motion = if dragging.get() {
-                        "translate-x-[var(--rail-x,0px)] opacity-[var(--rail-opacity,1)]"
-                    } else if collapsed.get() {
-                        "-translate-x-full opacity-0 pointer-events-none transition-[transform,opacity] duration-200 ease-out motion-reduce:transition-none"
+                    let motion = if dragging.get() { "" } else { MORPH_SHELL_TRANSITION };
+                    let surface = if collapsed.get() {
+                        "bg-glass-fill shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_14px_32px_-12px_var(--shade)]"
                     } else {
-                        "translate-x-0 opacity-100 transition-[transform,opacity] duration-200 ease-out motion-reduce:transition-none"
+                        "bg-surface shadow-[inset_0_1px_0_0_var(--border-strong)]"
                     };
                     format!(
-                        "absolute inset-x-0 bottom-0 h-[90px] bg-border-strong border-t border-border-strong grid grid-cols-6 gap-px select-none touch-pan-y will-change-transform {motion}"
+                        "absolute overflow-hidden backdrop-blur-2xl select-none touch-pan-y w-[calc(44px_+_(100%_-_44px)_*_(1_-_var(--morph,0)))] h-[calc(90px_-_46px_*_var(--morph,0))] left-[calc(10px_*_var(--morph,0))] bottom-[calc(5px_*_var(--morph,0))] rounded-[calc(11px_*_var(--morph,0))] {surface} {motion}"
                     )
                 }
-                on:pointerdown=move |event| handle_swipe_down(&event, swipe)
-                on:pointermove=move |event| handle_swipe_move(&event, rail_ref, swipe, set_dragging)
+                on:pointerdown=move |event| handle_drag_down(&event, drag, collapsed.get_untracked())
+                on:pointermove=move |event| {
+                    handle_drag_move(&event, slot_ref, shell_ref, drag, set_dragging);
+                }
                 on:pointerup=move |event| {
-                    handle_swipe_finish(&event, rail_ref, swipe, set_dragging, set_collapsed);
+                    handle_drag_finish(&event, slot_ref, shell_ref, drag, set_dragging, set_collapsed);
                 }
                 on:pointercancel=move |event| {
-                    handle_swipe_finish(&event, rail_ref, swipe, set_dragging, set_collapsed);
+                    handle_drag_finish(&event, slot_ref, shell_ref, drag, set_dragging, set_collapsed);
                 }
             >
-                {ROW_KEYS
-                    .into_iter()
-                    .map(|key| {
-                        view! {
-                            <ExtraKeyButton
-                                key=key
-                                modifiers=modifiers
-                                on_press=Callback::new(move |()| press_key(key))
-                            />
-                        }
-                    })
-                    .collect_view()}
+                <ExtraKeysGrid
+                    modifiers=modifiers
+                    collapsed=collapsed
+                    dragging=dragging
+                    on_press=press_key
+                />
+                <RestoreOverlayButton
+                    collapsed=collapsed
+                    dragging=dragging
+                    on_expand=restore_expand
+                />
             </div>
 
-            <RestoreKeysButton
-                modifiers=modifiers
-                collapsed=collapsed
-                on_expand=Callback::new(move |()| {
-                    reset_swipe_state(swipe);
-                    set_collapsed.set(false);
-                })
-            />
+            <CollapsedModifierBadge modifiers=modifiers collapsed=collapsed />
         </div>
     }
 }
 
 #[component]
-fn RestoreKeysButton(
+fn ExtraKeysGrid(
     modifiers: MobileModifiers,
     collapsed: ReadSignal<bool>,
+    dragging: ReadSignal<bool>,
+    on_press: Callback<MobileExtraKey>,
+) -> impl IntoView {
+    view! {
+        <div
+            class=move || {
+                let motion = if dragging.get() { "" } else { MORPH_LAYER_TRANSITION };
+                let interact = if collapsed.get() {
+                    "pointer-events-none"
+                } else {
+                    "pointer-events-auto"
+                };
+                format!(
+                    "absolute left-0 bottom-0 w-screen h-[90px] pt-px bg-border-strong grid grid-cols-6 gap-px origin-left opacity-[clamp(0,calc(1_-_var(--morph,0)_*_1.65),1)] scale-[calc(1_-_0.1_*_var(--morph,0))] {interact} {motion}"
+                )
+            }
+        >
+            {ROW_KEYS
+                .into_iter()
+                .map(|key| {
+                    view! {
+                        <ExtraKeyButton
+                            key=key
+                            modifiers=modifiers
+                            collapsed=collapsed
+                            on_press=Callback::new(move |()| on_press.run(key))
+                        />
+                    }
+                })
+                .collect_view()}
+        </div>
+    }
+}
+
+#[component]
+fn RestoreOverlayButton(
+    collapsed: ReadSignal<bool>,
+    dragging: ReadSignal<bool>,
     on_expand: Callback<()>,
+) -> impl IntoView {
+    view! {
+        <button
+            type="button"
+            aria-label="Show terminal keys"
+            tabindex=move || if collapsed.get() { "0" } else { "-1" }
+            class=move || {
+                let motion = if dragging.get() { "" } else { MORPH_LAYER_TRANSITION };
+                let interact = if collapsed.get() {
+                    "pointer-events-auto"
+                } else {
+                    "pointer-events-none"
+                };
+                format!(
+                    "absolute inset-0 w-full h-full grid place-items-center text-text-strong hover:bg-surface-hi active:bg-active cursor-pointer opacity-[clamp(0,calc((var(--morph,0)_-_0.42)_*_1.8),1)] scale-[calc(0.65_+_0.35_*_var(--morph,0))] focus-visible:outline-2 focus-visible:outline-focus focus-visible:-outline-offset-2 {interact} {motion}"
+                )
+            }
+            on:click=move |_| on_expand.run(())
+        >
+            <IconKeyboard />
+        </button>
+    }
+}
+
+#[component]
+fn CollapsedModifierBadge(
+    modifiers: MobileModifiers,
+    collapsed: ReadSignal<bool>,
 ) -> impl IntoView {
     let badge_text = move || match (modifiers.ctrl(), modifiers.alt()) {
         (true, true) => Some("C·M"),
@@ -266,57 +353,46 @@ fn RestoreKeysButton(
     };
 
     view! {
-        <button
-            type="button"
-            aria-label="Show terminal keys"
-            class=move || {
-                let visibility = if collapsed.get() {
-                    "opacity-100 translate-x-0 scale-100 pointer-events-auto"
-                } else {
-                    "opacity-0 -translate-x-2 scale-90 pointer-events-none"
-                };
-                format!(
-                    "absolute left-2.5 bottom-[5px] z-10 w-[44px] h-[44px] rounded-[11px] bg-glass-fill backdrop-blur-2xl text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_14px_32px_-12px_var(--shade)] hover:bg-surface-hi active:bg-active grid place-items-center cursor-pointer transition-[transform,opacity,background-color] duration-200 ease-out motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 {visibility}"
-                )
-            }
-            on:click=move |_| on_expand.run(())
-        >
-            <IconKeyboard />
-            <Show when=move || badge_text().is_some()>
-                <span
-                    class="absolute -top-1 -right-1 min-w-4 h-4 px-1 rounded-[5px] bg-brand text-on-brand font-mono text-[10px] font-bold grid place-items-center"
-                    aria-hidden="true"
-                >
-                    {move || badge_text().unwrap_or_default()}
-                </span>
-            </Show>
-        </button>
+        <Show when=move || collapsed.get() && badge_text().is_some()>
+            <span
+                class="absolute left-[42px] bottom-[37px] z-10 min-w-4 h-4 px-1 rounded-[5px] bg-brand text-on-brand font-mono text-[10px] font-bold grid place-items-center pointer-events-none"
+                aria-hidden="true"
+            >
+                {move || badge_text().unwrap_or_default()}
+            </span>
+        </Show>
     }
 }
 
-fn handle_swipe_down(event: &PointerEvent, swipe: StoredValue<Rc<Cell<SwipeTrack>>, LocalStorage>) {
+fn handle_drag_down(
+    event: &PointerEvent,
+    drag: StoredValue<Rc<Cell<MorphDrag>>, LocalStorage>,
+    is_collapsed: bool,
+) {
     if event.pointer_type() == "mouse" && event.button() != 0 {
         return;
     }
-    swipe.with_value(|slot| {
-        slot.set(SwipeTrack {
+    drag.with_value(|slot| {
+        slot.set(MorphDrag {
             pointer_id: Some(event.pointer_id()),
             start_x: f64::from(event.client_x()),
             start_y: f64::from(event.client_y()),
-            drag_x: 0.0,
+            start_collapsed: is_collapsed,
+            progress: if is_collapsed { 1.0 } else { 0.0 },
             dragging: false,
-            suppress_click: false,
+            suppress_for_collapsed: None,
         });
     });
 }
 
-fn handle_swipe_move(
+fn handle_drag_move(
     event: &PointerEvent,
-    rail_ref: NodeRef<html::Div>,
-    swipe: StoredValue<Rc<Cell<SwipeTrack>>, LocalStorage>,
+    slot_ref: NodeRef<html::Div>,
+    shell_ref: NodeRef<html::Div>,
+    drag: StoredValue<Rc<Cell<MorphDrag>>, LocalStorage>,
     set_dragging: WriteSignal<bool>,
 ) {
-    let Some((drag_x, started_now)) = swipe.with_value(|slot| {
+    let Some((progress, started_now)) = drag.with_value(|slot| {
         let mut state = slot.get();
         if state.pointer_id != Some(event.pointer_id()) {
             return None;
@@ -325,77 +401,92 @@ fn handle_swipe_move(
         let dy = f64::from(event.client_y()) - state.start_y;
         let mut started_now = false;
         if !state.dragging {
-            if dx < -SWIPE_ACTIVATE_PX && dx.abs() > dy.abs() * 1.25 {
+            let valid_dir = if state.start_collapsed {
+                dx > SWIPE_ACTIVATE_PX
+            } else {
+                dx < -SWIPE_ACTIVATE_PX
+            };
+            if valid_dir && dx.abs() > dy.abs() * 1.25 {
                 state.dragging = true;
-                state.suppress_click = true;
+                state.suppress_for_collapsed = Some(state.start_collapsed);
                 started_now = true;
             } else {
                 return None;
             }
         }
-        state.drag_x = dx.min(0.0);
+        let base = if state.start_collapsed { 1.0 } else { 0.0 };
+        state.progress = (base - dx / SWIPE_SPAN_PX).clamp(0.0, 1.0);
         slot.set(state);
-        Some((state.drag_x, started_now))
+        Some((state.progress, started_now))
     }) else {
         return;
     };
 
     if started_now {
         set_dragging.set(true);
-        if let Some(el) = rail_ref.get_untracked() {
+        if let Some(el) = shell_ref.get_untracked() {
             let _captured = el.set_pointer_capture(event.pointer_id());
         }
     }
-    if let Some(el) = rail_ref.get_untracked() {
-        set_drag_vars(&el, drag_x);
+    if let Some(el) = slot_ref.get_untracked() {
+        set_morph_var(&el, progress);
     }
 }
 
-fn handle_swipe_finish(
+fn handle_drag_finish(
     event: &PointerEvent,
-    rail_ref: NodeRef<html::Div>,
-    swipe: StoredValue<Rc<Cell<SwipeTrack>>, LocalStorage>,
+    slot_ref: NodeRef<html::Div>,
+    shell_ref: NodeRef<html::Div>,
+    drag: StoredValue<Rc<Cell<MorphDrag>>, LocalStorage>,
     set_dragging: WriteSignal<bool>,
     set_collapsed: WriteSignal<bool>,
 ) {
-    let should_collapse = swipe.with_value(|slot| {
+    let outcome = drag.with_value(|slot| {
         let mut state = slot.get();
         if state.pointer_id != Some(event.pointer_id()) {
             return None;
         }
         state.pointer_id = None;
         let was_dragging = state.dragging;
-        let collapse = was_dragging && state.drag_x < -SWIPE_COLLAPSE_PX;
+        let next_collapsed = if state.start_collapsed {
+            state.progress >= SWIPE_EXPAND_PROGRESS
+        } else {
+            state.progress > SWIPE_COLLAPSE_PROGRESS
+        };
         state.dragging = false;
-        state.drag_x = 0.0;
         slot.set(state);
-        was_dragging.then_some(collapse)
+        was_dragging.then_some(next_collapsed)
     });
 
-    let Some(collapse) = should_collapse else {
+    let Some(next_collapsed) = outcome else {
         return;
     };
     set_dragging.set(false);
-    if let Some(el) = rail_ref.get_untracked() {
-        clear_drag_vars(&el);
+    if let Some(el) = shell_ref.get_untracked() {
         let _released = el.release_pointer_capture(event.pointer_id());
     }
-    if collapse {
-        set_collapsed.set(true);
+    if let Some(el) = slot_ref.get_untracked() {
+        set_morph_var(&el, if next_collapsed { 1.0 } else { 0.0 });
     }
+    set_collapsed.set(next_collapsed);
 }
 
-fn reset_swipe_state(swipe: StoredValue<Rc<Cell<SwipeTrack>>, LocalStorage>) {
-    swipe.with_value(|slot| slot.set(SwipeTrack::default()));
+fn reset_drag_state(drag: StoredValue<Rc<Cell<MorphDrag>>, LocalStorage>) {
+    drag.with_value(|slot| slot.set(MorphDrag::default()));
 }
 
-fn consume_suppressed_click(swipe: StoredValue<Rc<Cell<SwipeTrack>>, LocalStorage>) -> bool {
-    swipe.with_value(|slot| {
+fn consume_suppressed_click(
+    drag: StoredValue<Rc<Cell<MorphDrag>>, LocalStorage>,
+    is_collapsed_target: bool,
+) -> bool {
+    drag.with_value(|slot| {
         let mut state = slot.get();
-        let was = state.suppress_click;
-        state.suppress_click = false;
-        slot.set(state);
-        was
+        let matched = state.suppress_for_collapsed == Some(is_collapsed_target);
+        if matched {
+            state.suppress_for_collapsed = None;
+            slot.set(state);
+        }
+        matched
     })
 }
 
@@ -403,6 +494,7 @@ fn consume_suppressed_click(swipe: StoredValue<Rc<Cell<SwipeTrack>>, LocalStorag
 fn ExtraKeyButton(
     key: MobileExtraKey,
     modifiers: MobileModifiers,
+    collapsed: ReadSignal<bool>,
     on_press: Callback<()>,
 ) -> impl IntoView {
     let is_mod = matches!(key, MobileExtraKey::Ctrl | MobileExtraKey::Alt);
@@ -417,6 +509,7 @@ fn ExtraKeyButton(
             type="button"
             aria-label=key.aria_label()
             aria-pressed=move || is_mod.then_some(if is_active() { "true" } else { "false" })
+            tabindex=move || if collapsed.get() { "-1" } else { "0" }
             class=move || {
                 if !is_mod {
                     KEY_BASE_CLS
@@ -457,15 +550,7 @@ fn KeyFace(key: MobileExtraKey) -> impl IntoView {
     }
 }
 
-fn set_drag_vars(el: &web_sys::HtmlElement, drag_x: f64) {
+fn set_morph_var(el: &web_sys::HtmlElement, progress: f64) {
     let style = el.style();
-    let opacity = (1.0 + drag_x / SWIPE_FADE_SPAN_PX).clamp(0.25, 1.0);
-    let _x = style.set_property("--rail-x", &format!("{drag_x:.0}px"));
-    let _o = style.set_property("--rail-opacity", &format!("{opacity:.2}"));
-}
-
-fn clear_drag_vars(el: &web_sys::HtmlElement) {
-    let style = el.style();
-    let _x = style.remove_property("--rail-x");
-    let _o = style.remove_property("--rail-opacity");
+    let _set = style.set_property("--morph", &format!("{progress:.4}"));
 }

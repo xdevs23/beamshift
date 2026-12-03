@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+mod auth;
 mod board;
 mod change_feed;
 mod error;

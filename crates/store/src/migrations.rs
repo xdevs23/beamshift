@@ -270,4 +270,25 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX idx_tasks_milestone ON tasks(milestone_id);
         CREATE INDEX idx_tasks_parent ON tasks(parent_task_id);",
     },
+    Migration {
+        version: SchemaVersion::new(7),
+        name: "create_auth_tables",
+        sql: "CREATE TABLE auth_tokens (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            token_hash TEXT NOT NULL UNIQUE,
+            expires_at INTEGER NOT NULL,
+            used_at INTEGER,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_auth_tokens_expires ON auth_tokens(expires_at);
+        CREATE TABLE auth_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            token_hash TEXT NOT NULL UNIQUE,
+            expires_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_auth_sessions_expires ON auth_sessions(expires_at);",
+    },
 ];

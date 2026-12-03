@@ -79,6 +79,9 @@ pub enum StoreError {
     InvalidStoredTaskStatus {
         raw: String,
     },
+    RandomSource {
+        code: u32,
+    },
     Writer(WriterError),
     Ledger(LedgerError),
 }
@@ -157,6 +160,9 @@ impl fmt::Display for StoreError {
             Self::InvalidStoredTaskStatus { raw } => {
                 write!(formatter, "stored task status is invalid: {raw}")
             }
+            Self::RandomSource { code } => {
+                write!(formatter, "OS random number generator failed (code {code})")
+            }
             Self::Writer(_) => write!(formatter, "SQLite writer failed"),
             Self::Ledger(_) => write!(formatter, "ledger operation failed"),
         }
@@ -187,7 +193,8 @@ impl Error for StoreError {
             | Self::CannotNestSelf { .. }
             | Self::CannotNestUnderSubtask { .. }
             | Self::CannotNestTaskWithChildren { .. }
-            | Self::InvalidStoredTaskStatus { .. } => None,
+            | Self::InvalidStoredTaskStatus { .. }
+            | Self::RandomSource { .. } => None,
         }
     }
 }

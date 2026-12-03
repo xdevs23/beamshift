@@ -3,6 +3,7 @@
 
 mod api;
 mod assets;
+mod auth;
 mod board_api;
 mod bus;
 mod change_bridge;

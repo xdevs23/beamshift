@@ -174,6 +174,13 @@
         {
           default = server;
           beamshift-server = server;
+          beamshift-authorize = pkgs.runCommand "beamshift-authorize"
+            {
+              meta.mainProgram = "beamshift-authorize";
+            } ''
+            mkdir -p "$out/bin"
+            ln -s "${server}/bin/beamshift-authorize" "$out/bin/beamshift-authorize"
+          '';
           beamshift-web = beamshiftWebFor pkgs;
           beamshift-clipboard-shim = beamshiftClipboardShimFor pkgs;
         } // nixpkgs.lib.optionalAttrs (builtins.hasAttr system agentic-vm.lib.perSystem) {
@@ -189,6 +196,11 @@
             type = "app";
             program = "${server}/bin/beamshift-server";
             meta.description = "Beamshift";
+          };
+          beamshift-authorize = {
+            type = "app";
+            program = "${server}/bin/beamshift-authorize";
+            meta.description = "Generate a one-time Beamshift browser access link";
           };
         });
       checks = nixpkgs.lib.genAttrs systems (system:

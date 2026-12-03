@@ -9,6 +9,10 @@ license.workspace = true
 name = "beamshift-server"
 path = "src/main.rs"
 
+[[bin]]
+name = "beamshift-authorize"
+path = "src/bin/beamshift_authorize.rs"
+
 [dependencies]
 axum = { workspace = true, features = ["ws"] }
 clap = { workspace = true, features = ["derive"] }

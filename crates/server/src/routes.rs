@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::middleware;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use beamshift_contracts::{HealthStatus, PROTOCOL_VERSION};
@@ -17,6 +18,7 @@ use tracing::error;
 
 use crate::api;
 use crate::assets;
+use crate::auth;
 use crate::board_api;
 use crate::bus::ChangeHub;
 use crate::clipboard::{self, ClipboardBroker};
@@ -44,6 +46,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/assets/beamshift_web_bg.wasm", get(assets::wasm_binary))
         .route("/assets/fonts/{file_name}", get(assets::font))
         .route("/health", get(health))
+        .route("/auth/redeem", get(auth::redeem))
         .route("/ws", get(ws::upgrade))
         .route("/ws/terminal/{tab_id}", get(term_ws::upgrade))
         .route("/mcp", post(mcp_api::handle))
@@ -92,6 +95,10 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/api/fs/browse", get(api::browse_fs))
         .route("/api/vms", get(api::list_vms))
         .route("/api/vms/{vm_id}/stop", post(api::stop_vm))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&context),
+            auth::require_browser_auth,
+        ))
         .with_state(context)
 }
 

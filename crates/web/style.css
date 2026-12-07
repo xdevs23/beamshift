@@ -338,6 +338,10 @@
   --color-bar-track: var(--bar-track);
   --color-divider: var(--divider);
 
+  --container-top-islands: 64rem;
+  --container-top-islands-label: 70rem;
+  --container-compact-bar: 42rem;
+
   --animate-rise: rise 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
 
   @keyframes rise {

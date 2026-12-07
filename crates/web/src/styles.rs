@@ -10,9 +10,9 @@ pub const STAGE_CARD: &str = "w-[min(460px,100%)] p-7 max-md:p-5 rounded-2xl bg-
 
 pub const STAGE_ICON_BOX: &str = "w-10 h-10 rounded-[10px] bg-surface-hi shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] grid place-items-center text-brand-text mb-0.5";
 
-pub const NAV_PILL_ACTIVE: &str = "h-9 px-3 max-md:px-2.5 rounded-[9px] inline-flex items-center gap-1.5 max-md:gap-1 text-[13px] max-md:text-[12.5px] whitespace-nowrap transition-colors cursor-pointer flex-none bg-active text-text-strong font-semibold shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+pub const NAV_PILL_ACTIVE: &str = "h-9 px-3 @max-top-islands:px-2.5 rounded-[9px] inline-flex items-center gap-1.5 @max-top-islands:gap-1 text-[13px] @max-top-islands:text-[12.5px] whitespace-nowrap transition-colors cursor-pointer flex-none bg-active text-text-strong font-semibold shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
 
-pub const NAV_PILL_IDLE: &str = "h-9 px-3 max-md:px-2.5 rounded-[9px] inline-flex items-center gap-1.5 max-md:gap-1 text-[13px] max-md:text-[12.5px] whitespace-nowrap transition-colors cursor-pointer flex-none text-text-muted hover:bg-hover hover:text-text-strong font-medium disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+pub const NAV_PILL_IDLE: &str = "h-9 px-3 @max-top-islands:px-2.5 rounded-[9px] inline-flex items-center gap-1.5 @max-top-islands:gap-1 text-[13px] @max-top-islands:text-[12.5px] whitespace-nowrap transition-colors cursor-pointer flex-none text-text-muted hover:bg-hover hover:text-text-strong font-medium disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
 
 pub const RISE: &str = "motion-safe:animate-rise";
 

@@ -31,6 +31,15 @@ pub enum PopoverKind {
     StopVm,
 }
 
+impl PopoverKind {
+    fn top_bar_layer(self) -> &'static str {
+        match self {
+            Self::Projects | Self::Connection | Self::StopVm => "z-[60]",
+            Self::None | Self::NewTab => "z-40",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum OpenTabAction {
     Launch {
@@ -89,7 +98,7 @@ pub struct TerminalBarCtx {
 pub fn WorkspaceSplit(host_commands: HostCommandsCtx, children: Children) -> impl IntoView {
     view! {
         <div class="fixed inset-0 flex">
-            <div class="relative flex-1 min-w-0 min-h-0 flex [contain:layout]">
+            <div class="relative flex-1 min-w-0 min-h-0 flex @container [contain:layout]">
                 {children()}
             </div>
             <HostCommandRail ctx=host_commands />
@@ -106,7 +115,10 @@ pub fn TopIslands(ctx: TopIslandsCtx) -> impl IntoView {
     });
 
     view! {
-        <div class="max-md:hidden fixed inset-x-4 top-3.5 z-40 pointer-events-none flex items-center justify-center gap-2.5">
+        <div class=move || {
+            let layer = ctx.open_popover.get().top_bar_layer();
+            format!("hidden @top-islands:flex fixed inset-x-4 top-3.5 {layer} pointer-events-none items-center justify-center gap-2.5")
+        }>
             <ProjectIsland ctx=ctx />
             <nav
                 aria-label="Workspace views"
@@ -173,16 +185,12 @@ fn SystemIsland(ctx: TopIslandsCtx, active_vm_id: Memo<Option<String>>) -> impl 
         <div class="relative pointer-events-auto flex-none">
             <div class=format!("flex items-center gap-1 p-[5px] {ISLAND}")>
                 <Show when=move || active_vm_id.get().is_some()>
-                    <button
-                        type="button"
-                        class="h-9 px-2.5 rounded-[9px] inline-flex items-center gap-1.5 text-xs font-medium text-danger-text hover:bg-danger-bg transition-colors cursor-pointer"
-                        title="Stop running VM"
-                        aria-expanded=move || if ctx.open_popover.get() == PopoverKind::StopVm { "true" } else { "false" }
-                        on:click=move |_| toggle_popover(ctx.set_open_popover, PopoverKind::StopVm)
-                    >
-                        <IconStop class="!w-3.5 !h-3.5" />
-                        <span>"Stop VM"</span>
-                    </button>
+                    <StopVmTrigger
+                        open_popover=ctx.open_popover
+                        set_open_popover=ctx.set_open_popover
+                        compact=false
+                        class=""
+                    />
                 </Show>
 
                 <HostCommandsTrigger host_commands=ctx.host_commands compact=false />
@@ -221,7 +229,10 @@ fn SystemIsland(ctx: TopIslandsCtx, active_vm_id: Memo<Option<String>>) -> impl 
 #[component]
 fn MobileTopIsland(ctx: TopIslandsCtx, active_vm_id: Memo<Option<String>>) -> impl IntoView {
     view! {
-        <div class="hidden max-md:flex fixed inset-x-2.5 top-2.5 z-40 items-center gap-1 p-1">
+        <div class=move || {
+            let layer = ctx.open_popover.get().top_bar_layer();
+            format!("flex @top-islands:hidden fixed inset-x-2.5 @compact-bar:mx-auto @compact-bar:w-max top-2.5 {layer} items-center gap-1 p-1")
+        }>
             <div class=format!("w-full flex items-center gap-1 p-1 {ISLAND}")>
                 <button
                     type="button"
@@ -241,10 +252,19 @@ fn MobileTopIsland(ctx: TopIslandsCtx, active_vm_id: Memo<Option<String>>) -> im
 
                 <nav
                     aria-label="Workspace views"
-                    class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] pr-2 [mask-image:linear-gradient(to_right,#000_86%,transparent_100%)]"
+                    class="flex-1 @compact-bar:flex-initial min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] pr-2 [mask-image:linear-gradient(to_right,#000_86%,transparent_100%)] @compact-bar:[mask-image:none]"
                 >
                     <StageNavButtons ctx=ctx />
                 </nav>
+
+                <Show when=move || active_vm_id.get().is_some()>
+                    <StopVmTrigger
+                        open_popover=ctx.open_popover
+                        set_open_popover=ctx.set_open_popover
+                        compact=true
+                        class="max-md:hidden"
+                    />
+                </Show>
 
                 <HostCommandsTrigger host_commands=ctx.host_commands compact=true />
 
@@ -257,32 +277,32 @@ fn MobileTopIsland(ctx: TopIslandsCtx, active_vm_id: Memo<Option<String>>) -> im
 
                 <ThemeToggleButton theme=ctx.theme set_theme=ctx.set_theme compact=true />
             </div>
+
+            <Show when=move || ctx.open_popover.get() == PopoverKind::Projects>
+                <ProjectsPopover
+                    ctx=ctx
+                    placement="absolute left-0 top-[calc(100%-2px)] w-[min(320px,calc(100cqw-20px))] z-50"
+                />
+            </Show>
+
+            <Show when=move || ctx.open_popover.get() == PopoverKind::Connection>
+                <ConnectionPopover
+                    connection=ctx.connection
+                    socket=ctx.socket
+                    placement="absolute right-0 top-[calc(100%-2px)] w-[min(300px,calc(100cqw-20px))] z-[60]"
+                />
+            </Show>
+
+            <Show when=move || ctx.open_popover.get() == PopoverKind::StopVm>
+                <StopVmPopover
+                    active_vm_id=active_vm_id
+                    stopping_vm=ctx.stopping_vm
+                    set_open_popover=ctx.set_open_popover
+                    on_stop_vm=ctx.stop_vm
+                    placement="absolute right-0 top-[calc(100%-2px)] max-md:fixed max-md:right-2.5 max-md:top-auto max-md:bottom-[64px] w-[min(300px,calc(100cqw-20px))] z-[60]"
+                />
+            </Show>
         </div>
-
-        <Show when=move || ctx.open_popover.get() == PopoverKind::Projects>
-            <ProjectsPopover
-                ctx=ctx
-                placement="md:hidden fixed left-2.5 top-[64px] w-[min(320px,calc(100vw-20px))] z-50"
-            />
-        </Show>
-
-        <Show when=move || ctx.open_popover.get() == PopoverKind::Connection>
-            <ConnectionPopover
-                connection=ctx.connection
-                socket=ctx.socket
-                placement="md:hidden fixed right-2.5 top-[64px] w-[min(300px,calc(100vw-20px))] z-[60]"
-            />
-        </Show>
-
-        <Show when=move || ctx.open_popover.get() == PopoverKind::StopVm>
-            <StopVmPopover
-                active_vm_id=active_vm_id
-                stopping_vm=ctx.stopping_vm
-                set_open_popover=ctx.set_open_popover
-                on_stop_vm=ctx.stop_vm
-                placement="md:hidden fixed right-2.5 bottom-[64px] w-[min(300px,calc(100vw-20px))] z-[60]"
-            />
-        </Show>
     }
 }
 
@@ -330,7 +350,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
             aria-current=move || current_attr(Stage::Manager)
             on:click=move |_| pick_stage(Stage::Manager)
         >
-            <IconMessageSquare class="!w-3.5 !h-3.5 max-md:hidden" />
+            <IconMessageSquare class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
             <span>"Manager"</span>
         </button>
 
@@ -341,7 +361,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
             aria-current=move || current_attr(Stage::Board)
             on:click=move |_| pick_stage(Stage::Board)
         >
-            <IconColumns class="!w-3.5 !h-3.5 max-md:hidden" />
+            <IconColumns class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
             <span>"Board"</span>
             <Show when=move || ctx.open_task_count.get() != 0>
                 <span class="min-w-[18px] h-[18px] px-1 rounded-md bg-active text-text text-[11px] font-semibold font-mono grid place-items-center">
@@ -357,7 +377,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
             aria-current=move || current_attr(Stage::Terminal)
             on:click=move |_| pick_stage(Stage::Terminal)
         >
-            <IconTerminal class="!w-3.5 !h-3.5 max-md:hidden" />
+            <IconTerminal class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
             <span>"Terminal"</span>
             <Show when=move || terminal_count.get() != 0>
                 <span class="min-w-[18px] h-[18px] px-1 rounded-md bg-active text-text text-[11px] font-semibold font-mono grid place-items-center">
@@ -375,7 +395,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
             aria-current=move || current_attr(Stage::Supervision)
             on:click=move |_| pick_stage(Stage::Supervision)
         >
-            <IconRadar class="!w-3.5 !h-3.5 max-md:hidden" />
+            <IconRadar class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
             <span>"Supervision"</span>
         </button>
     }
@@ -392,7 +412,7 @@ pub fn TerminalTabsBar(
 
     view! {
         <Show when=move || ctx.url_state.get().stage == Stage::Terminal>
-            <div class="max-md:hidden fixed left-1/2 bottom-4 -translate-x-1/2 z-40 max-w-[min(max(50vw,440px),100vw)] [[data-kb=open]_&]:hidden flex items-center gap-2">
+            <div class="max-md:hidden fixed left-1/2 bottom-4 -translate-x-1/2 z-40 max-w-[min(max(50vw,440px),calc(100cqw-24px))] [[data-kb=open]_&]:hidden flex items-center gap-2">
                 <div class="relative min-w-0 flex-1">
                     <Show when=move || ctx.open_popover.get() == PopoverKind::NewTab>
                         <VmPickerPopover
@@ -469,15 +489,12 @@ pub fn TerminalTabsBar(
                     </div>
 
                     <Show when=move || active_vm_id.get().is_some()>
-                        <button
-                            type="button"
-                            title="Stop running VM"
-                            aria-label="Stop running VM"
-                            class="h-10 px-2 rounded-[9px] inline-flex items-center text-danger-text hover:bg-danger-bg flex-none cursor-pointer"
-                            on:click=move |_| toggle_popover(ctx.set_open_popover, PopoverKind::StopVm)
-                        >
-                            <IconStop class="!w-3.5 !h-3.5" />
-                        </button>
+                        <StopVmTrigger
+                            open_popover=ctx.open_popover
+                            set_open_popover=ctx.set_open_popover
+                            compact=true
+                            class=""
+                        />
                     </Show>
 
                     <button
@@ -687,9 +704,36 @@ fn ConnectionTrigger(
                 on:click=move |_| toggle_popover(set_open_popover, PopoverKind::Connection)
             >
                 <span class=dot_cls aria-hidden="true"></span>
-                {(!compact).then(|| view! { <span class="max-lg:hidden">{label}</span> })}
+                {(!compact).then(|| view! { <span class="@max-top-islands-label:hidden">{label}</span> })}
             </button>
         }
+    }
+}
+
+#[component]
+fn StopVmTrigger(
+    open_popover: ReadSignal<PopoverKind>,
+    set_open_popover: WriteSignal<PopoverKind>,
+    compact: bool,
+    class: &'static str,
+) -> impl IntoView {
+    let size = if compact {
+        "relative w-11 h-10 grid place-items-center flex-none after:absolute after:-inset-y-0.5 after:inset-x-0"
+    } else {
+        "h-9 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium transition-colors"
+    };
+    view! {
+        <button
+            type="button"
+            title="Stop running VM"
+            aria-label=compact.then_some("Stop running VM")
+            aria-expanded=move || if open_popover.get() == PopoverKind::StopVm { "true" } else { "false" }
+            class=format!("{size} rounded-[9px] text-danger-text hover:bg-danger-bg cursor-pointer {class}")
+            on:click=move |_| toggle_popover(set_open_popover, PopoverKind::StopVm)
+        >
+            <IconStop class="!w-3.5 !h-3.5" />
+            {(!compact).then(|| view! { <span>"Stop VM"</span> })}
+        </button>
     }
 }
 

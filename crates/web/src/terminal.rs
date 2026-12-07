@@ -25,7 +25,9 @@ use crate::attachments::AttachmentController;
 use crate::clipboard::{self, BrowserClipboard, PasteMode};
 use crate::float_convert::{float_to_u16, float_to_u32};
 use crate::links::{self, LinkHit, LinkTarget};
-use crate::mobile_keys::{MobileExtraKey, MobileKeysBar, MobileModifiers, ModifierFlags};
+use crate::mobile_keys::{
+    MobileExtraKey, MobileKeyAction, MobileKeysBar, MobileModifiers, ModifierFlags,
+};
 use crate::theme::ThemeMode;
 use crate::voice::VoiceController;
 
@@ -463,8 +465,8 @@ pub fn TerminalStage(
 
     let on_focus_change = Callback::new(build_focus_handler(canvas_ref, grid));
 
-    let on_mobile_key = Callback::new(move |key: MobileExtraKey| {
-        handle_mobile_extra_key(key, modifiers, canvas_ref, grid, conn);
+    let on_mobile_key = Callback::new(move |action: MobileKeyAction| {
+        handle_mobile_extra_key(action, modifiers, canvas_ref, grid, conn);
     });
 
     let file_drop =
@@ -848,46 +850,36 @@ fn place_caret_at_end(sink: &HtmlElement) {
 }
 
 fn handle_mobile_extra_key(
-    key: MobileExtraKey,
+    action: MobileKeyAction,
     modifiers: MobileModifiers,
     canvas_ref: NodeRef<html::Canvas>,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
-    match key {
-        MobileExtraKey::Ctrl => {
+    let (key, mods) = match action {
+        MobileKeyAction::Tap(MobileExtraKey::Ctrl) => {
             modifiers.toggle_ctrl();
             return;
         }
-        MobileExtraKey::Alt => {
+        MobileKeyAction::Tap(MobileExtraKey::Alt) => {
             modifiers.toggle_alt();
             return;
         }
-        MobileExtraKey::Escape => {
-            modifiers.clear();
-            clear_selection_if_present(canvas_ref, grid);
-            send_terminal_message(
-                conn,
-                &TermClientMessage::Input {
-                    data: String::from("\x1b"),
-                },
-            );
-            return;
-        }
-        _ => {}
-    }
-
-    let Some(dom_key) = key.dom_key() else {
-        return;
+        MobileKeyAction::Tap(key) => (key, modifiers.take()),
+        MobileKeyAction::Repeat { key, modifiers } => (key, modifiers),
     };
-    let mods = modifiers.take();
-    let xterm_mod = 1_u8 + (u8::from(mods.alt) << 1) + (u8::from(mods.ctrl) << 2);
-    let term_modes = grid.with_value(|state| state.borrow().modes);
-    if let Some(encoded) =
-        encode_special_key(dom_key, xterm_mod, false, mods.ctrl, mods.alt, term_modes)
-    {
+    let encoded = if key == MobileExtraKey::Escape {
+        Some(String::from("\x1b"))
+    } else {
+        key.dom_key().and_then(|dom_key| {
+            let xterm_mod = 1_u8 + (u8::from(mods.alt) << 1) + (u8::from(mods.ctrl) << 2);
+            let term_modes = grid.with_value(|state| state.borrow().modes);
+            encode_special_key(dom_key, xterm_mod, false, mods.ctrl, mods.alt, term_modes)
+        })
+    };
+    if let Some(data) = encoded {
         clear_selection_if_present(canvas_ref, grid);
-        send_terminal_message(conn, &TermClientMessage::Input { data: encoded });
+        send_terminal_message(conn, &TermClientMessage::Input { data });
     }
 }
 

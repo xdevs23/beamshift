@@ -6,14 +6,18 @@ use std::rc::Rc;
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
-use web_sys::{Event, MediaQueryList, PointerEvent};
+use web_sys::{Event, MediaQueryList, MouseEvent, PointerEvent};
+
+mod key_repeat;
+
+use key_repeat::KeyRepeat;
 
 use crate::attachments::AttachmentController;
 use crate::attachments_ui::AttachFilesMobile;
 use crate::icons::{IconArrowDown, IconArrowLeft, IconArrowRight, IconArrowUp, IconKeyboard};
 use crate::voice::VoiceController;
-use crate::voice_capture::warn_browser_failure;
 use crate::voice_ui::VoiceCompanionMobile;
 
 // Matches the Tailwind variants that show this bar (`max-md:` and `[@media(pointer:coarse)]:`) and
@@ -62,6 +66,10 @@ impl MobileExtraKey {
         }
     }
 
+    const fn is_modifier(self) -> bool {
+        self.dom_key().is_none()
+    }
+
     const fn aria_label(self) -> &'static str {
         match self {
             Self::Escape => "Escape",
@@ -90,6 +98,15 @@ impl ModifierFlags {
     pub const fn any(self) -> bool {
         self.ctrl || self.alt
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobileKeyAction {
+    Tap(MobileExtraKey),
+    Repeat {
+        key: MobileExtraKey,
+        modifiers: ModifierFlags,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -135,12 +152,16 @@ impl MobileModifiers {
 
     /// Returns `None` instead of panicking once the owner has disposed the modifier signals.
     pub fn try_take(self) -> Option<ModifierFlags> {
-        let flags = ModifierFlags {
-            ctrl: self.ctrl.try_get_untracked()?,
-            alt: self.alt.try_get_untracked()?,
-        };
+        let flags = self.try_peek()?;
         self.release(flags);
         Some(flags)
+    }
+
+    fn try_peek(self) -> Option<ModifierFlags> {
+        Some(ModifierFlags {
+            ctrl: self.ctrl.try_get_untracked()?,
+            alt: self.alt.try_get_untracked()?,
+        })
     }
 
     pub fn toggle_ctrl(self) {
@@ -200,7 +221,7 @@ pub fn MobileKeysBar(
     modifiers: MobileModifiers,
     collapsed: ReadSignal<bool>,
     set_collapsed: WriteSignal<bool>,
-    on_key: Callback<MobileExtraKey>,
+    on_key: Callback<MobileKeyAction>,
     voice: VoiceController,
     attachments: AttachmentController,
     active_tab_id: Memo<Option<String>>,
@@ -210,6 +231,7 @@ pub fn MobileKeysBar(
     let drag = StoredValue::new_local(Rc::new(Cell::new(MorphDrag::default())));
     let (dragging, set_dragging) = signal(false);
     let mobile_layout = watch_media_query(MOBILE_LAYOUT_QUERY);
+    let key_repeat = KeyRepeat::new(on_key, modifiers, collapsed, dragging);
 
     // The expanded bar covers the dictation control, so expanding it, or the window entering the
     // mobile layout while it is expanded, stops dictation instead of leaving the microphone
@@ -231,12 +253,7 @@ pub fn MobileKeysBar(
         }
     });
 
-    let press_key = Callback::new(move |key: MobileExtraKey| {
-        if consume_suppressed_click(drag, false) || collapsed.get_untracked() {
-            return;
-        }
-        on_key.run(key);
-    });
+    let press_key = build_key_click_handler(on_key, key_repeat, drag, collapsed);
 
     let restore_expand = Callback::new(move |()| {
         if consume_suppressed_click(drag, true) {
@@ -294,6 +311,7 @@ pub fn MobileKeysBar(
                     modifiers=modifiers
                     collapsed=collapsed
                     dragging=dragging
+                    key_repeat=key_repeat
                     on_press=press_key
                 />
                 <RestoreOverlayButton
@@ -322,7 +340,7 @@ fn watch_media_query(query: &'static str) -> ReadSignal<bool> {
         Some(Ok(Some(list))) => list,
         Some(Ok(None)) | None => return matches,
         Some(Err(cause)) => {
-            warn_browser_failure("layout media query", &cause);
+            warn_mobile_keys_failure("layout media query", &cause);
             return matches;
         }
     };
@@ -334,7 +352,7 @@ fn watch_media_query(query: &'static str) -> ReadSignal<bool> {
     if let Err(cause) =
         list.add_event_listener_with_callback("change", on_change.as_ref().unchecked_ref())
     {
-        warn_browser_failure("layout media query listener", &cause);
+        warn_mobile_keys_failure("layout media query listener", &cause);
         return matches;
     }
     let watch = StoredValue::new_local(Some(MediaQueryWatch { list, on_change }));
@@ -353,7 +371,7 @@ impl Drop for MediaQueryWatch {
             .list
             .remove_event_listener_with_callback("change", self.on_change.as_ref().unchecked_ref())
         {
-            warn_browser_failure("layout media query listener removal", &cause);
+            warn_mobile_keys_failure("layout media query listener removal", &cause);
         }
     }
 }
@@ -363,7 +381,8 @@ fn ExtraKeysGrid(
     modifiers: MobileModifiers,
     collapsed: ReadSignal<bool>,
     dragging: ReadSignal<bool>,
-    on_press: Callback<MobileExtraKey>,
+    key_repeat: KeyRepeat,
+    on_press: Callback<(MobileExtraKey, MouseEvent)>,
 ) -> impl IntoView {
     view! {
         <div
@@ -375,9 +394,11 @@ fn ExtraKeysGrid(
                     "pointer-events-auto"
                 };
                 format!(
-                    "absolute left-0 bottom-0 w-screen h-[90px] pt-px bg-border-strong grid grid-cols-6 gap-px origin-left opacity-[clamp(0,calc(1_-_var(--morph,0)_*_1.65),1)] scale-[calc(1_-_0.1_*_var(--morph,0))] {interact} {motion}"
+                    "absolute left-0 bottom-0 w-screen h-[90px] pt-px bg-border-strong grid grid-cols-6 gap-px origin-left [-webkit-touch-callout:none] opacity-[clamp(0,calc(1_-_var(--morph,0)_*_1.65),1)] scale-[calc(1_-_0.1_*_var(--morph,0))] {interact} {motion}"
                 )
             }
+            on:pointerdown:capture=move |_| key_repeat.stop_for_new_press()
+            on:contextmenu=|event| event.prevent_default()
         >
             {ROW_KEYS
                 .into_iter()
@@ -387,7 +408,8 @@ fn ExtraKeysGrid(
                             key=key
                             modifiers=modifiers
                             collapsed=collapsed
-                            on_press=Callback::new(move |()| on_press.run(key))
+                            key_repeat=key_repeat
+                            on_press=Callback::new(move |click| on_press.run((key, click)))
                         />
                     }
                 })
@@ -454,7 +476,7 @@ fn handle_drag_down(
     drag: StoredValue<Rc<Cell<MorphDrag>>, LocalStorage>,
     is_collapsed: bool,
 ) {
-    if event.pointer_type() == "mouse" && event.button() != 0 {
+    if !is_main_button_or_contact(event) {
         return;
     }
     drag.with_value(|slot| {
@@ -556,6 +578,34 @@ fn handle_drag_finish(
     set_collapsed.set(next_collapsed);
 }
 
+fn build_key_click_handler(
+    on_key: Callback<MobileKeyAction>,
+    key_repeat: KeyRepeat,
+    drag: StoredValue<Rc<Cell<MorphDrag>>, LocalStorage>,
+    collapsed: ReadSignal<bool>,
+) -> Callback<(MobileExtraKey, MouseEvent)> {
+    Callback::new(move |(key, click): (MobileExtraKey, MouseEvent)| {
+        if key_repeat.consume_click_after_hold(&click)
+            || consume_suppressed_click(drag, false)
+            || collapsed.get_untracked()
+        {
+            return;
+        }
+        on_key.run(MobileKeyAction::Tap(key));
+    })
+}
+
+fn warn_mobile_keys_failure(step: &str, cause: &JsValue) {
+    web_sys::console::warn_2(
+        &JsValue::from_str(&format!("mobile keys: {step} failed")),
+        cause,
+    );
+}
+
+fn is_main_button_or_contact(event: &PointerEvent) -> bool {
+    event.pointer_type() != "mouse" || event.button() == 0
+}
+
 fn reset_drag_state(drag: StoredValue<Rc<Cell<MorphDrag>>, LocalStorage>) {
     drag.with_value(|slot| slot.set(MorphDrag::default()));
 }
@@ -580,9 +630,10 @@ fn ExtraKeyButton(
     key: MobileExtraKey,
     modifiers: MobileModifiers,
     collapsed: ReadSignal<bool>,
-    on_press: Callback<()>,
+    key_repeat: KeyRepeat,
+    on_press: Callback<MouseEvent>,
 ) -> impl IntoView {
-    let is_mod = matches!(key, MobileExtraKey::Ctrl | MobileExtraKey::Alt);
+    let is_mod = key.is_modifier();
     let is_active = move || match key {
         MobileExtraKey::Ctrl => modifiers.ctrl(),
         MobileExtraKey::Alt => modifiers.alt(),
@@ -604,7 +655,11 @@ fn ExtraKeyButton(
                     MOD_IDLE_CLS
                 }
             }
-            on:click=move |_| on_press.run(())
+            on:pointerdown=move |event| key_repeat.hold(&event, key)
+            on:pointerup=move |event| key_repeat.release(&event)
+            on:pointercancel=move |event| key_repeat.release(&event)
+            on:pointerleave=move |event| key_repeat.release(&event)
+            on:click=move |event| on_press.run(event)
         >
             <KeyFace key=key />
             <Show when=move || is_mod && is_active()>

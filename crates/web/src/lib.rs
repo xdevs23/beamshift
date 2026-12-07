@@ -48,8 +48,8 @@ mod voice_model_status;
 mod voice_ui;
 
 use beamshift_contracts::{
-    BoardSnapshot, HostCommandSnapshotRecord, OpenTabRequest, ProjectRecord, RunningVmSummary,
-    StatusBuckets, TabSummary, VmCatalogResponse,
+    BoardSnapshot, OpenTabRequest, ProjectRecord, RunningVmSummary, StatusBuckets, TabSummary,
+    VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -128,11 +128,7 @@ fn App() -> impl IntoView {
     ));
 
     let show_toast = build_toast_callback(toast, toast_seq, set_toast, set_toast_seq);
-    let host_commands = HostCommandsCtx {
-        snapshot: RwSignal::new(HostCommandSnapshotRecord::default()),
-        rail_open: RwSignal::new(false),
-        show_toast,
-    };
+    let host_commands = HostCommandsCtx::new(show_toast);
     setup_host_commands_loader(hostdo_rev, host_commands);
 
     let _url_sync = Effect::new(move |_| url_state.get().write_replace());

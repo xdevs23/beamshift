@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashSet;
+
 use beamshift_contracts::{HostCommandRecord, HostCommandSnapshotRecord};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -9,16 +11,69 @@ use crate::host_command_card::{OpenRequestCard, RecentRequestCard};
 use crate::icons::{IconClose, IconShield};
 use crate::styles::{ICON_BTN, SEGMENT_GROUP, SEGMENT_OPTION, STAGE_ICON_BOX};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RailTab {
+    #[default]
+    Open,
+    Recent,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RailState {
+    open: bool,
+    tab: RailTab,
+}
+
 #[derive(Clone, Copy)]
 pub struct HostCommandsCtx {
-    pub snapshot: RwSignal<HostCommandSnapshotRecord>,
-    pub rail_open: RwSignal<bool>,
+    snapshot: RwSignal<HostCommandSnapshotRecord>,
+    rail: RwSignal<RailState>,
     pub show_toast: Callback<(String, bool)>,
 }
 
 impl HostCommandsCtx {
+    pub fn new(show_toast: Callback<(String, bool)>) -> Self {
+        Self {
+            snapshot: RwSignal::new(HostCommandSnapshotRecord::default()),
+            rail: RwSignal::new(RailState::default()),
+            show_toast,
+        }
+    }
+
     pub fn open_count(self) -> usize {
         self.snapshot.with(|snapshot| snapshot.open.len())
+    }
+
+    pub fn is_rail_open(self) -> bool {
+        self.rail.with(|rail| rail.open)
+    }
+
+    pub fn toggle_rail(self) {
+        if self.rail.with_untracked(|rail| rail.open) {
+            self.close_rail();
+        } else {
+            self.show_rail();
+        }
+    }
+
+    fn close_rail(self) {
+        self.rail.update(|rail| rail.open = false);
+    }
+
+    fn select_rail_tab(self, tab: RailTab) {
+        self.rail.update(|rail| rail.tab = tab);
+    }
+
+    fn show_rail(self) {
+        let has_open = self
+            .snapshot
+            .try_with_untracked(|snapshot| !snapshot.open.is_empty());
+        self.rail.update(|rail| {
+            rail.open = true;
+            if has_open == Some(true) {
+                rail.tab = RailTab::Open;
+            }
+        });
     }
 
     pub fn apply_decided(self, decided: HostCommandRecord) {
@@ -31,34 +86,43 @@ impl HostCommandsCtx {
 }
 
 pub fn setup_host_commands_loader(hostdo_rev: ReadSignal<u64>, ctx: HostCommandsCtx) {
+    let seen_open = StoredValue::new_local(HashSet::new());
     let _loader = Effect::new(move |_| {
         let requested_rev = hostdo_rev.get();
         spawn_local(async move {
             let fetched = api::list_host_commands().await;
-            if hostdo_rev.get_untracked() != requested_rev {
+            if hostdo_rev.try_get_untracked() != Some(requested_rev) {
                 return;
             }
             match fetched {
-                Ok(snapshot) => ctx.snapshot.set(snapshot),
+                Ok(snapshot) => {
+                    let arrived = seen_open
+                        .try_update_value(|seen| remember_open_requests(seen, &snapshot.open));
+                    ctx.snapshot.set(snapshot);
+                    if arrived == Some(true) {
+                        ctx.show_rail();
+                    }
+                }
                 Err(err) => ctx.show_toast.run((err.to_string(), true)),
             }
         });
     });
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RailTab {
-    Open,
-    Recent,
+fn remember_open_requests(seen: &mut HashSet<String>, open: &[HostCommandRecord]) -> bool {
+    let current: HashSet<String> = open.iter().map(|request| request.id.clone()).collect();
+    let arrived = !current.is_subset(seen);
+    *seen = current;
+    arrived
 }
 
 #[component]
 pub fn HostCommandRail(ctx: HostCommandsCtx) -> impl IntoView {
-    let tab = RwSignal::new(RailTab::Open);
+    let tab = Memo::new(move |_| ctx.rail.with(|rail| rail.tab));
     let recent_count = Memo::new(move |_| ctx.snapshot.with(|snapshot| snapshot.recent.len()));
 
     view! {
-        <Show when=move || ctx.rail_open.get()>
+        <Show when=move || ctx.is_rail_open()>
             <aside
                 aria-label="Host command requests"
                 class="fixed inset-0 z-[72] flex flex-col min-h-0 bg-surface md:static md:z-auto md:flex-none md:w-[380px] md:max-xl:w-[340px] md:border-l md:border-border"
@@ -71,7 +135,7 @@ pub fn HostCommandRail(ctx: HostCommandsCtx) -> impl IntoView {
                         type="button"
                         class=format!("{ICON_BTN} max-md:w-11 max-md:h-11")
                         aria-label="Close host command requests"
-                        on:click=move |_| ctx.rail_open.set(false)
+                        on:click=move |_| ctx.close_rail()
                     >
                         <IconClose />
                     </button>
@@ -79,10 +143,10 @@ pub fn HostCommandRail(ctx: HostCommandsCtx) -> impl IntoView {
 
                 <div class="flex-none px-3 pt-3">
                     <div class=SEGMENT_GROUP role="radiogroup" aria-label="Request list">
-                        <RailTabOption tab=tab option=RailTab::Open>
+                        <RailTabOption ctx=ctx tab=tab option=RailTab::Open>
                             {move || format!("Open ({})", ctx.open_count())}
                         </RailTabOption>
-                        <RailTabOption tab=tab option=RailTab::Recent>
+                        <RailTabOption ctx=ctx tab=tab option=RailTab::Recent>
                             {move || format!("Recent ({})", recent_count.get())}
                         </RailTabOption>
                     </div>
@@ -100,14 +164,19 @@ pub fn HostCommandRail(ctx: HostCommandsCtx) -> impl IntoView {
 }
 
 #[component]
-fn RailTabOption(tab: RwSignal<RailTab>, option: RailTab, children: Children) -> impl IntoView {
+fn RailTabOption(
+    ctx: HostCommandsCtx,
+    tab: Memo<RailTab>,
+    option: RailTab,
+    children: Children,
+) -> impl IntoView {
     view! {
         <button
             type="button"
             role="radio"
             class=SEGMENT_OPTION
             aria-checked=move || if tab.get() == option { "true" } else { "false" }
-            on:click=move |_| tab.set(option)
+            on:click=move |_| ctx.select_rail_tab(option)
         >
             {children()}
         </button>

@@ -714,8 +714,8 @@ fn HostCommandsTrigger(host_commands: HostCommandsCtx, compact: bool) -> impl In
             }
             title="Host command requests"
             aria-label=move || format!("Host command requests, {} open", open_count.get())
-            aria-pressed=move || if host_commands.rail_open.get() { "true" } else { "false" }
-            on:click=move |_| host_commands.rail_open.update(|open| *open = !*open)
+            aria-pressed=move || if host_commands.is_rail_open() { "true" } else { "false" }
+            on:click=move |_| host_commands.toggle_rail()
         >
             <IconShield />
             <span class=move || {

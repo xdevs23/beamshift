@@ -161,14 +161,14 @@ pub(super) fn select_range(state: &mut TermGridState, start: CellPos, end: CellP
         origin: SelectionOrigin::Touch,
     };
     let changed = state.selection != Some(next);
-    state.selection = Some(next);
+    state.set_selection(Some(next));
     state.links.pending_click = None;
     changed
 }
 
 pub(super) fn release(state: &mut TermGridState) {
     if is_held(state) {
-        state.selection = None;
+        state.set_selection(None);
     }
 }
 
@@ -192,7 +192,7 @@ pub(super) fn dismiss_highlight(canvas: &HtmlCanvasElement, grid: &RefCell<TermG
         .selection
         .is_some_and(|selection| selection.has_range && !selection.dragging);
     if shown {
-        state.selection = None;
+        state.set_selection(None);
         paint_canvas(canvas, &state);
     }
     shown

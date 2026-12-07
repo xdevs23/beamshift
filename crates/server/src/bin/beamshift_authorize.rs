@@ -9,6 +9,8 @@ use beamshift_core::auth::{AuthStore, DEFAULT_TOKEN_TTL_SECS};
 use beamshift_store::SqliteStore;
 use clap::Parser;
 
+const URL_ENV_VAR: &str = "BEAMSHIFT_URL";
+
 #[derive(Debug, Parser)]
 #[command(name = "beamshift-authorize", version)]
 struct Args {
@@ -18,15 +20,27 @@ struct Args {
     url: Option<String>,
     #[arg(long, default_value_t = 10)]
     ttl_mins: i64,
+    #[arg(long, conflicts_with = "url")]
+    tls: bool,
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
-    let base_url = args
-        .url
-        .or_else(|| env_non_empty("BEAMSHIFT_URL"))
-        .unwrap_or_else(|| String::from("http://127.0.0.1:8787"));
+    let base_url = match (args.url, env_non_empty(URL_ENV_VAR), args.tls) {
+        (Some(url), _, _) | (None, Some(url), false) => url,
+        (None, Some(_), true) => {
+            eprintln!(
+                "beamshift-authorize: --tls cannot be combined with {URL_ENV_VAR}. \
+                 Put the https:// address in {URL_ENV_VAR} or unset it."
+            );
+            return ExitCode::FAILURE;
+        }
+        (None, None, tls) => {
+            let scheme = if tls { "https" } else { "http" };
+            format!("{scheme}://127.0.0.1:8787")
+        }
+    };
     let base_url = base_url.trim_end_matches('/');
     let ttl_mins = args.ttl_mins.clamp(1, 1_440);
     let ttl_secs = ttl_mins.checked_mul(60).unwrap_or(DEFAULT_TOKEN_TTL_SECS);

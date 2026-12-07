@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,6 +23,7 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::private_files::{create_private_dir, write_private_file};
 use crate::routes::ServerContext;
 
 const STREAM_PIPE_CAPACITY: usize = 4;
@@ -611,28 +612,9 @@ fn load_vm_clipboard_token(vm_id: &str) -> Option<String> {
 }
 
 fn ensure_private_dir(dir: &Path) {
-    if let Err(err) = fs::create_dir_all(dir) {
+    if let Err(err) = create_private_dir(dir) {
         warn!(path = %dir.display(), %err, "failed to create clipboard runtime dir");
-        return;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _perm = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    }
-}
-
-fn write_private_file(path: &Path, content: &[u8]) -> io::Result<()> {
-    let mut opts = OpenOptions::new();
-    let _cfg = opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let _mode = opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(content)?;
-    file.flush()
 }
 
 fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

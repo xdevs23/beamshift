@@ -23,13 +23,21 @@ beamshift-pty.workspace = true
 beamshift-store.workspace = true
 beamshift-voice.workspace = true
 futures-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["service", "tokio"] }
+nix = { workspace = true, features = ["hostname", "net"] }
+rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12", "logging"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["ring", "tls12", "logging"] }
 tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid = { workspace = true, features = ["v4"] }
+x509-parser.workspace = true
 
 [lints]
 workspace = true

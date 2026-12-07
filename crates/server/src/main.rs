@@ -18,14 +18,19 @@ mod hostdo_api;
 mod hostdo_hub;
 mod hostdo_listener;
 mod hostdo_wire;
+mod private_files;
 mod routes;
+mod tcp_listener;
 mod term_ws;
+mod tls;
+mod vm_bridge;
 mod vm_files;
 mod vms;
 mod voice_ws;
 mod ws;
 
 use std::env;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -38,7 +43,6 @@ use beamshift_pty::{ClipboardLifecycle, PtyRuntime, VmToolchain};
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
 use clap::Parser;
-use tokio::net::TcpListener;
 use tokio::signal;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -50,6 +54,8 @@ use error::ServerError;
 use hostdo_hub::HostdoHub;
 use hostdo_listener::ApprovalSocket;
 use routes::{ServerContext, build_router};
+use tcp_listener::bind_tcp_listener;
+use vm_bridge::VmBridgeListener;
 use vm_files::VmFileBroker;
 
 #[derive(Debug, Parser)]
@@ -73,6 +79,8 @@ struct Args {
     vm_manager: Option<PathBuf>,
     #[arg(long)]
     nix_bin: Option<PathBuf>,
+    #[arg(long)]
+    tls: bool,
 }
 
 #[tokio::main]
@@ -93,16 +101,12 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     let fonts_dir = args.fonts_dir.or_else(default_fonts_dir);
 
-    let listener = TcpListener::bind(args.bind)
-        .await
-        .map_err(|source| ServerError::Bind {
-            address: args.bind,
-            source,
-        })?;
-    let local_addr = listener.local_addr().map_err(|source| ServerError::Bind {
-        address: args.bind,
-        source,
-    })?;
+    let (listener, local_addr) = bind_tcp_listener(args.bind).await?;
+    let tls_config = if args.tls {
+        Some(tls::prepare_server_config(&data_dir, args.bind.ip()).map_err(ServerError::Tls)?)
+    } else {
+        None
+    };
 
     let store = Arc::new(SqliteStore::open(&data_dir).map_err(ServerError::Store)?);
     let status = store.status().map_err(ServerError::Store)?;
@@ -112,8 +116,8 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let approval_socket = open_approval_socket(&store, &data_dir)?;
     toolchain.approval_socket = Some(approval_socket.path().to_path_buf());
 
-    let clipboard_base_url = env_non_empty("BEAMSHIFT_CLIPBOARD_BASE_URL")
-        .unwrap_or_else(|| format!("http://host.internal:{}/api/clipboard", local_addr.port()));
+    let (clipboard_base_url, vm_bridge_listener) =
+        resolve_clipboard_base_url(local_addr, tls_config.is_some()).await?;
     let clipboard = Arc::new(ClipboardBroker::new(
         clipboard_base_url,
         data_dir.join("clipboard-runtime"),
@@ -125,6 +129,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
         Some(clipboard_lifecycle),
     ));
     let shutdown = CancellationToken::new();
+    let shutdown_watcher = tokio::spawn(watch_shutdown_signal(shutdown.clone())?);
     let change_bridge = tokio::spawn({
         let committed = store.change_log().consumer();
         let bus = Arc::clone(&bus);
@@ -145,23 +150,33 @@ async fn run(args: Args) -> Result<(), ServerError> {
         hostdo,
         voice,
         fonts_dir,
+        tls_enabled: tls_config.is_some(),
         shutdown: shutdown.clone(),
     });
+    let vm_bridge_server =
+        vm_bridge_listener.map(|bridge| bridge.spawn(Arc::clone(&context), shutdown.clone()));
     let router = build_router(context);
 
     info!(
         %local_addr,
+        scheme = if tls_config.is_some() { "https" } else { "http" },
         store = %store.path().display(),
         schema_version = status.schema_version.as_u32(),
         wal = status.wal_enabled,
         "beamshift-server listening"
     );
 
-    let shutdown_signal = wait_for_shutdown_signal(shutdown)?;
-    let serve_result = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal)
-        .await
-        .map_err(|source| ServerError::Serve { source });
+    let serve_result = match tls_config {
+        Some(config) => {
+            tls::serve(listener, config, router, shutdown.clone()).await;
+            Ok(())
+        }
+        None => axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+            .await
+            .map_err(|source| ServerError::Serve { source }),
+    };
+    shutdown.cancel();
 
     pty.shutdown_all();
     clipboard.cleanup_all();
@@ -174,7 +189,36 @@ async fn run(args: Args) -> Result<(), ServerError> {
     if let Err(err) = voice_reaper.await {
         error!(%err, "voice recognizer reaper task ended abnormally");
     }
+    if let Some(vm_bridge_server) = vm_bridge_server
+        && let Err(err) = vm_bridge_server.await
+    {
+        error!(%err, "VM bridge server task ended abnormally");
+    }
+    if let Err(err) = shutdown_watcher.await {
+        error!(%err, "shutdown signal watcher task ended abnormally");
+    }
     serve_result
+}
+
+async fn resolve_clipboard_base_url(
+    local_addr: SocketAddr,
+    tls_enabled: bool,
+) -> Result<(String, Option<VmBridgeListener>), ServerError> {
+    if let Some(base_url) = env_non_empty("BEAMSHIFT_CLIPBOARD_BASE_URL") {
+        return Ok((base_url, None));
+    }
+    let vm_bridge_listener = if tls_enabled {
+        Some(VmBridgeListener::bind().await?)
+    } else {
+        None
+    };
+    let port = vm_bridge_listener
+        .as_ref()
+        .map_or(local_addr.port(), VmBridgeListener::port);
+    Ok((
+        format!("http://host.internal:{port}/api/clipboard"),
+        vm_bridge_listener,
+    ))
 }
 
 /// Expires requests whose connections ended with the previous run, then binds the approval socket.
@@ -226,14 +270,14 @@ fn resolve_toolchain(args: &Args) -> VmToolchain {
     toolchain
 }
 
-fn wait_for_shutdown_signal(
+fn watch_shutdown_signal(
     shutdown: CancellationToken,
-) -> Result<impl std::future::Future<Output = ()>, ServerError> {
+) -> Result<impl Future<Output = ()>, ServerError> {
     #[cfg(unix)]
     let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
         .map_err(|source| ServerError::SignalHandler { source })?;
 
-    Ok(async move {
+    let received = async move {
         #[cfg(unix)]
         {
             tokio::select! {
@@ -251,8 +295,15 @@ fn wait_for_shutdown_signal(
                 error!(%err, "ctrl-c handler failed");
             }
         }
-        info!("shutdown signal received");
-        shutdown.cancel();
+    };
+    Ok(async move {
+        tokio::select! {
+            () = received => {
+                info!("shutdown signal received");
+                shutdown.cancel();
+            }
+            () = shutdown.cancelled() => {}
+        }
     })
 }
 

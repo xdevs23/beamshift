@@ -30,11 +30,6 @@ pub async fn require_browser_auth(
     request: Request,
     next: Next,
 ) -> Response {
-    let path = request.uri().path();
-    if is_public_path(path) {
-        return next.run(request).await;
-    }
-
     let cookie_token = extract_session_cookie(request.headers());
     let authenticated = if let Some(token) = cookie_token {
         let store = Arc::clone(&context.store);
@@ -57,8 +52,8 @@ pub async fn require_browser_auth(
         return next.run(request).await;
     }
 
-    if is_browser_page_path(path) {
-        locked_page_response(false)
+    if is_browser_page_path(request.uri().path()) {
+        locked_page_response(&context, false)
     } else {
         unauthorized_json_response()
     }
@@ -70,7 +65,7 @@ pub async fn redeem(
     Query(query): Query<RedeemQuery>,
 ) -> Response {
     let Some(raw_token) = query.token.filter(|value| !value.is_empty()) else {
-        return locked_page_response(true);
+        return locked_page_response(&context, true);
     };
 
     let token = SecretToken::new(raw_token);
@@ -80,18 +75,18 @@ pub async fn redeem(
 
     let grant = match outcome {
         Ok(Ok(Some(grant))) => grant,
-        Ok(Ok(None)) => return locked_page_response(true),
+        Ok(Ok(None)) => return locked_page_response(&context, true),
         Ok(Err(err)) => {
             error!(%err, "failed to redeem authorization token");
-            return locked_page_response(true);
+            return locked_page_response(&context, true);
         }
         Err(_) => {
             error!("authorization redeem task failed");
-            return locked_page_response(true);
+            return locked_page_response(&context, true);
         }
     };
 
-    let secure_attr = if is_https_request(&headers) {
+    let secure_attr = if context.tls_enabled || is_https_request(&headers) {
         "; Secure"
     } else {
         ""
@@ -110,19 +105,6 @@ pub async fn redeem(
         let _sc = hdrs.insert(SET_COOKIE, cookie_val);
     }
     response
-}
-
-fn is_public_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/health"
-            | "/auth/redeem"
-            | "/api/clipboard/types"
-            | "/api/clipboard/paste"
-            | "/api/clipboard/copy"
-            | "/api/clipboard/clear"
-            | "/api/vm-files/poll"
-    ) || path.starts_with("/api/vm-files/stream/")
 }
 
 fn is_browser_page_path(path: &str) -> bool {
@@ -292,7 +274,16 @@ const LOCKED_PAGE_STYLE: &str = r#"
   }
 "#;
 
-fn locked_page_response(invalid_link: bool) -> Response {
+fn authorize_command(tls_enabled: bool) -> &'static str {
+    if tls_enabled {
+        "nix run github:xdevs23/beamshift#beamshift-authorize -- --tls"
+    } else {
+        "nix run github:xdevs23/beamshift#beamshift-authorize"
+    }
+}
+
+fn locked_page_response(context: &ServerContext, invalid_link: bool) -> Response {
+    let authorize_command = authorize_command(context.tls_enabled);
     let notice = if invalid_link {
         r#"<div class="notice">That sign-in link is invalid, expired, or was already used. Generate a fresh link and open it again.</div>"#
     } else {
@@ -314,7 +305,7 @@ fn locked_page_response(invalid_link: bool) -> Response {
     {notice}
     <p>This browser isn't authorized yet.</p>
     <ol>
-      <li>Run this command on the host machine to generate a one-time access link:<pre>nix run github:xdevs23/beamshift#beamshift-authorize</pre></li>
+      <li>Run this command on the host machine to generate a one-time access link:<pre>{authorize_command}</pre></li>
       <li>Open the printed link in this browser to sign in.</li>
     </ol>
     <p class="meta">Each link works once and expires in 10 minutes.</p>

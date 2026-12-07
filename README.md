@@ -34,6 +34,13 @@ To bind to another address or store the SQLite database in a specific directory:
 nix run github:xdevs23/beamshift -- --bind 0.0.0.0:8787 --data-dir ./beamshift-data
 ```
 
+To serve HTTPS with a persisted self-signed certificate (for mobile browsers and microphone access on a local network), pass `--tls`:
+
+```bash
+nix run github:xdevs23/beamshift -- --tls --bind 0.0.0.0:8787
+nix run github:xdevs23/beamshift#beamshift-authorize -- --url https://<host>:8787
+```
+
 From a local checkout, build the release binary or run formatting and clippy checks:
 
 ```bash

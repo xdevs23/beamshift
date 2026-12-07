@@ -8,11 +8,13 @@ use std::net::SocketAddr;
 use beamshift_store::StoreError;
 
 use crate::hostdo_listener::ApprovalSocketError;
+use crate::tls::TlsSetupError;
 
 #[derive(Debug)]
 pub enum ServerError {
     Store(StoreError),
     ApprovalSocket(ApprovalSocketError),
+    Tls(TlsSetupError),
     Bind {
         address: SocketAddr,
         source: io::Error,
@@ -32,6 +34,7 @@ impl fmt::Display for ServerError {
             Self::ApprovalSocket(error) => {
                 write!(formatter, "host command socket setup failed: {error}")
             }
+            Self::Tls(error) => write!(formatter, "TLS setup failed: {error}"),
             Self::Bind { address, .. } => {
                 write!(formatter, "failed to bind HTTP listener on {address}")
             }
@@ -48,6 +51,7 @@ impl Error for ServerError {
         match self {
             Self::Store(source) => Some(source),
             Self::ApprovalSocket(source) => Some(source),
+            Self::Tls(source) => Some(source),
             Self::Bind { source, .. } | Self::Serve { source } | Self::SignalHandler { source } => {
                 Some(source)
             }

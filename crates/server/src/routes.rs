@@ -43,6 +43,7 @@ pub struct ServerContext {
     pub hostdo: Arc<HostdoHub>,
     pub voice: Arc<VoiceRuntime>,
     pub fonts_dir: Option<PathBuf>,
+    pub tls_enabled: bool,
     pub shutdown: CancellationToken,
 }
 
@@ -58,20 +59,9 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/assets/lucide-LICENSE", get(assets::lucide_license))
         .route("/assets/voice-worklet.js", get(assets::voice_worklet))
         .route("/assets/fonts/{file_name}", get(assets::font))
-        .route("/health", get(health))
-        .route("/auth/redeem", get(auth::redeem))
         .route("/ws", get(ws::upgrade))
         .route("/ws/terminal/{tab_id}", get(term_ws::upgrade))
         .route("/ws/voice/{tab_id}", get(voice_ws::upgrade))
-        .route("/api/clipboard/types", get(clipboard::list_types))
-        .route("/api/clipboard/paste", get(clipboard::paste))
-        .route("/api/clipboard/copy", post(clipboard::copy_from_vm))
-        .route("/api/clipboard/clear", post(clipboard::clear_from_vm))
-        .route("/api/vm-files/poll", get(vm_files::poll_requests))
-        .route(
-            "/api/vm-files/stream/{request_id}",
-            post(vm_files::upload_stream),
-        )
         .route(
             "/api/clipboard/stream/{request_id}",
             post(clipboard::browser_upload_stream).get(clipboard::browser_download_stream),
@@ -109,7 +99,33 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
             Arc::clone(&context),
             auth::require_browser_auth,
         ))
+        .merge(public_routes())
         .with_state(context)
+}
+
+fn public_routes() -> Router<Arc<ServerContext>> {
+    Router::new()
+        .route("/health", get(health))
+        .route("/auth/redeem", get(auth::redeem))
+        .merge(vm_bridge_routes())
+}
+
+/// Serves only the routes guest shims call, each authenticated by its per-tab VM token.
+pub fn build_vm_bridge_router(context: Arc<ServerContext>) -> Router {
+    vm_bridge_routes().with_state(context)
+}
+
+fn vm_bridge_routes() -> Router<Arc<ServerContext>> {
+    Router::new()
+        .route("/api/clipboard/types", get(clipboard::list_types))
+        .route("/api/clipboard/paste", get(clipboard::paste))
+        .route("/api/clipboard/copy", post(clipboard::copy_from_vm))
+        .route("/api/clipboard/clear", post(clipboard::clear_from_vm))
+        .route("/api/vm-files/poll", get(vm_files::poll_requests))
+        .route(
+            "/api/vm-files/stream/{request_id}",
+            post(vm_files::upload_stream),
+        )
 }
 
 fn board_routes() -> Router<Arc<ServerContext>> {

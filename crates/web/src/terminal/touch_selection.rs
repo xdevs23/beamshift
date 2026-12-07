@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::cell::RefCell;
+use std::mem;
 use std::rc::Rc;
 
 use leptos::html;
@@ -10,12 +11,12 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlCanvasElement, MouseEvent, PointerEvent};
 
 use super::{
-    CELL_HEIGHT_PX, CellPos, SelectionOrigin, SelectionState, TermGridState, clear_grid_selection,
-    extract_selection_text, float_to_u16, paint_canvas, warn_terminal_failure,
-    widen_to_whole_glyphs,
+    CELL_HEIGHT_PX, CellPos, LiveTermConn, SelectionOrigin, SelectionState, TermGridState,
+    clear_grid_selection, extract_selection_text, float_to_u16, paint_canvas, send_pasted_text,
+    warn_terminal_failure, widen_to_whole_glyphs,
 };
-use crate::clipboard;
-use crate::icons::{IconClose, IconCopy};
+use crate::clipboard::{self, ClipboardReadError};
+use crate::icons::{IconClipboardPaste, IconClose, IconCopy};
 use crate::styles::POP_SHEET;
 
 // Product choice: the visible teardrop of a selection handle.
@@ -28,7 +29,7 @@ const ACTION_BAR_PADDING_PX: f64 = 4.0;
 const ACTION_BAR_HEIGHT_PX: f64 = HANDLE_HIT_PX + 2.0 * ACTION_BAR_PADDING_PX;
 const ACTION_BAR_GAP_PX: f64 = 8.0;
 
-const COPY_BUTTON: &str = "h-full px-3.5 inline-flex items-center gap-2 rounded-[10px] text-[13.5px] font-medium text-text-strong hover:bg-hover active:bg-active transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus";
+const ACTION_BUTTON: &str = "h-full px-3.5 inline-flex items-center gap-2 whitespace-nowrap rounded-[10px] text-[13.5px] font-medium text-text-strong hover:bg-hover active:bg-active transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus";
 const CLOSE_BUTTON: &str = "h-full aspect-square grid place-items-center rounded-[10px] text-text-muted hover:bg-hover hover:text-text-strong active:bg-active transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -259,7 +260,25 @@ struct HandleDrag {
 struct SelectionTarget {
     canvas_ref: NodeRef<html::Canvas>,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    tab_id: Memo<Option<String>>,
     drag: StoredValue<Option<HandleDrag>, LocalStorage>,
+    pasting: StoredValue<bool, LocalStorage>,
+}
+
+struct PasteInFlight(StoredValue<bool, LocalStorage>);
+
+impl PasteInFlight {
+    fn begin(pasting: StoredValue<bool, LocalStorage>) -> Option<Self> {
+        let was_pasting = pasting.try_update_value(|in_flight| mem::replace(in_flight, true))?;
+        (!was_pasting).then_some(Self(pasting))
+    }
+}
+
+impl Drop for PasteInFlight {
+    fn drop(&mut self) {
+        self.0.set_value(false);
+    }
 }
 
 impl SelectionTarget {
@@ -374,10 +393,7 @@ impl SelectionTarget {
             };
             match clipboard::write_text_to_clipboard(&window, &text).await {
                 Ok(()) => {
-                    let unchanged = grid.borrow().selection == copied_selection;
-                    if unchanged {
-                        clear_grid_selection(canvas_ref, &grid);
-                    }
+                    clear_selection_if_unchanged(canvas_ref, &grid, copied_selection);
                     show_toast_while_mounted(on_toast, "Copied", false);
                 }
                 Err(failure) => {
@@ -387,6 +403,74 @@ impl SelectionTarget {
             }
         });
     }
+
+    fn paste(self, on_toast: Callback<(String, bool)>) {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let Some((grid, conn)) = self.grid.try_get_value().zip(self.conn.try_get_value()) else {
+            return;
+        };
+        let Some(pasting_tab) = self.tab_id.try_get_untracked() else {
+            return;
+        };
+        let Some(in_flight) = PasteInFlight::begin(self.pasting) else {
+            return;
+        };
+        let pasted_selection = grid.borrow().selection;
+        let pending = match clipboard::start_clipboard_text_read(&window) {
+            Ok(pending) => pending,
+            Err(failure) => {
+                show_paste_failure(on_toast, &failure);
+                return;
+            }
+        };
+        let canvas_ref = self.canvas_ref;
+        let tab_id = self.tab_id;
+        spawn_local(async move {
+            match pending.finish().await {
+                Ok(text) if text.is_empty() => {
+                    clear_selection_if_unchanged(canvas_ref, &grid, pasted_selection);
+                    show_toast_while_mounted(on_toast, "Clipboard is empty", false);
+                }
+                Ok(text) => {
+                    if tab_id.try_get_untracked().as_ref() != Some(&pasting_tab) {
+                        web_sys::console::debug_1(&JsValue::from_str(
+                            "terminal: dropped a paste because the active tab changed",
+                        ));
+                    } else if send_pasted_text(&grid, &conn, text) {
+                        clear_selection_if_unchanged(canvas_ref, &grid, pasted_selection);
+                    } else {
+                        show_toast_while_mounted(on_toast, "Terminal disconnected", true);
+                    }
+                }
+                Err(failure) => show_paste_failure(on_toast, &failure),
+            }
+            drop(in_flight);
+        });
+    }
+}
+
+fn clear_selection_if_unchanged(
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: &RefCell<TermGridState>,
+    expected: Option<SelectionState>,
+) {
+    let unchanged = grid.borrow().selection == expected;
+    if unchanged {
+        clear_grid_selection(canvas_ref, grid);
+    }
+}
+
+fn show_paste_failure(on_toast: Callback<(String, bool)>, failure: &ClipboardReadError) {
+    failure.report();
+    let message = match failure {
+        ClipboardReadError::Unavailable => "Paste needs HTTPS",
+        ClipboardReadError::Unsupported(_) => "Paste not supported by this browser",
+        ClipboardReadError::Rejected(_) => "Paste blocked by browser",
+        ClipboardReadError::NonString => "Paste failed",
+    };
+    show_toast_while_mounted(on_toast, message, true);
 }
 
 fn show_toast_while_mounted(on_toast: Callback<(String, bool)>, message: &str, is_error: bool) {
@@ -419,12 +503,17 @@ pub(super) fn TouchSelectionOverlay(
     layout: RwSignal<Option<TouchSelectionLayout>>,
     canvas_ref: NodeRef<html::Canvas>,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    tab_id: Memo<Option<String>>,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
     let target = SelectionTarget {
         canvas_ref,
         grid,
+        conn,
+        tab_id,
         drag: StoredValue::new_local(None),
+        pasting: StoredValue::new_local(false),
     };
     view! {
         <Show when=move || layout.with(Option::is_some)>
@@ -488,9 +577,13 @@ fn SelectionActionBar(
             on:pointerdown=|event: PointerEvent| event.prevent_default()
             on:mousedown=|event: MouseEvent| event.prevent_default()
         >
-            <button type="button" class=COPY_BUTTON on:click=move |_| target.copy(on_toast)>
+            <button type="button" class=ACTION_BUTTON on:click=move |_| target.copy(on_toast)>
                 <IconCopy />
                 <span>"Copy"</span>
+            </button>
+            <button type="button" class=ACTION_BUTTON on:click=move |_| target.paste(on_toast)>
+                <IconClipboardPaste />
+                <span>"Paste"</span>
             </button>
             <button
                 type="button"

@@ -3,35 +3,16 @@
 use std::error::Error;
 use std::fmt;
 
-use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Clipboard, HtmlDocument, HtmlTextAreaElement, Window};
+use web_sys::{HtmlDocument, HtmlTextAreaElement, Window};
 
+use super::optional_navigator::NavigatorOptionalApis;
 use super::saved_focus::{SavedFocus, focus_options_without_scrolling};
 use super::{js_err_string, page_has_focus};
 
 const HIDDEN_TEXT_AREA_CLASSES: &str =
     "fixed top-0 left-0 w-px h-px opacity-0 pointer-events-none text-[16px]";
-
-#[wasm_bindgen]
-extern "C" {
-    /// `navigator` with the members browsers omit in some contexts typed as optional, such as
-    /// `clipboard` outside secure contexts.
-    #[wasm_bindgen(js_name = Navigator)]
-    type NavigatorOptionalApis;
-
-    #[wasm_bindgen(method, getter)]
-    fn clipboard(this: &NavigatorOptionalApis) -> Option<Clipboard>;
-
-    #[wasm_bindgen(method, getter, js_name = userActivation)]
-    fn user_activation(this: &NavigatorOptionalApis) -> Option<UserActivation>;
-
-    type UserActivation;
-
-    #[wasm_bindgen(method, getter, js_name = isActive)]
-    fn is_active(this: &UserActivation) -> bool;
-}
 
 /// Why `navigator.clipboard.writeText` did not store the text.
 #[derive(Debug)]

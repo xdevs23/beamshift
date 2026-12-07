@@ -507,6 +507,8 @@ pub fn TerminalStage(
                         layout=touch_selection_layout
                         canvas_ref=canvas_ref
                         grid=grid
+                        conn=conn
+                        tab_id=tab_id
                         on_toast=on_toast
                     />
                 </div>
@@ -1165,14 +1167,21 @@ fn read_clipboard_fallback(
     let Some(window) = web_sys::window() else {
         return;
     };
-    let promise = window.navigator().clipboard().read_text();
+    let pending = match clipboard::start_clipboard_text_read(&window) {
+        Ok(pending) => pending,
+        Err(failure) => {
+            failure.report();
+            return;
+        }
+    };
     spawn_local(async move {
-        if let Ok(value) = JsFuture::from(promise).await
-            && let Some(text) = value.as_string()
-            && !text.is_empty()
-            && !send_pasted_text(&grid, &conn, text)
-        {
-            report_dropped_message();
+        match pending.finish().await {
+            Ok(text) => {
+                if !text.is_empty() && !send_pasted_text(&grid, &conn, text) {
+                    report_dropped_message();
+                }
+            }
+            Err(failure) => failure.report(),
         }
     });
 }

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod optional_navigator;
 mod saved_focus;
 mod stream_write;
+mod text_read;
 mod text_write;
 
 use std::cell::RefCell;
@@ -17,6 +19,7 @@ use web_sys::{
 };
 
 use stream_write::{serve_clear, serve_write};
+pub use text_read::{ClipboardReadError, start_clipboard_text_read};
 pub use text_write::write_text_to_clipboard;
 
 const CAPTURE_TTL_MS: f64 = 10_000.0;

@@ -31,11 +31,13 @@ use crate::voice::VoiceController;
 
 mod canvas_cursor;
 mod osc52_copy;
+mod pending_pastes;
 mod touch_gesture;
 mod touch_selection;
 
 use canvas_cursor::CanvasCursorState;
 use osc52_copy::Osc52ClipboardWriter;
+use pending_pastes::{PendingPastes, flush_pending_pastes, queue_or_send_pasted_text};
 use touch_gesture::TouchGestureState;
 use touch_selection::{TouchSelectionLayout, TouchSelectionOverlay};
 
@@ -216,9 +218,7 @@ struct LiveTermConn {
 
 impl LiveTermConn {
     fn send(&self, msg: &TermClientMessage) -> bool {
-        self.socket.ready_state() == WebSocket::OPEN
-            && serde_json::to_string(msg)
-                .is_ok_and(|encoded| self.socket.send_with_str(&encoded).is_ok())
+        send_on_socket(&self.socket, msg)
     }
 
     fn close(self) {
@@ -227,6 +227,11 @@ impl LiveTermConn {
         self.socket.set_onclose(None);
         let _closed = self.socket.close();
     }
+}
+
+fn send_on_socket(socket: &WebSocket, msg: &TermClientMessage) -> bool {
+    socket.ready_state() == WebSocket::OPEN
+        && serde_json::to_string(msg).is_ok_and(|encoded| socket.send_with_str(&encoded).is_ok())
 }
 
 #[derive(Clone, Copy)]
@@ -362,6 +367,7 @@ struct TermReconnectState {
     retry_timer: Option<TermTimerHandle>,
     connect_timer: Option<TermTimerHandle>,
     listeners: Vec<AttachedEventListener>,
+    pending_pastes: PendingPastes,
 }
 
 impl TermReconnectState {
@@ -373,6 +379,7 @@ impl TermReconnectState {
             retry_timer: None,
             connect_timer: None,
             listeners: Vec::new(),
+            pending_pastes: PendingPastes::new(),
         }
     }
 
@@ -392,12 +399,14 @@ impl TermReconnectState {
     fn reset_for_tab(&mut self) {
         self.clear_timers();
         self.attempts = 0;
+        self.pending_pastes.clear();
     }
 
     fn teardown(&mut self) {
         self.alive = false;
         self.clear_timers();
         self.listeners.clear();
+        self.pending_pastes.clear();
     }
 }
 
@@ -440,7 +449,7 @@ pub fn TerminalStage(
         retry_rev: set_term_retry_rev,
     };
 
-    setup_terminal_effects(
+    let reconnect = setup_terminal_effects(
         tab_id,
         theme,
         (reconnect_rev, term_retry_rev),
@@ -458,7 +467,8 @@ pub fn TerminalStage(
         handle_mobile_extra_key(key, modifiers, canvas_ref, grid, conn);
     });
 
-    let file_drop = connect_attachment_input(attachments, tab_id, grid, conn);
+    let file_drop =
+        connect_attachment_input(attachments, tab_id, grid, conn, reconnect, ui.retry_rev);
 
     view! {
         <main
@@ -551,11 +561,18 @@ fn connect_attachment_input(
     tab_id: Memo<Option<String>>,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    reconnect: StoredValue<Rc<RefCell<TermReconnectState>>, LocalStorage>,
+    retry_rev: WriteSignal<u64>,
 ) -> FileDropZone {
     attachments.connect_terminal(Callback::new(move |paths: String| {
-        grid.try_get_value()
-            .zip(conn.try_get_value())
-            .is_some_and(|(grid, conn)| send_pasted_text(&grid, &conn, paths))
+        tab_id.with_untracked(Option::is_some)
+            && grid
+                .try_get_value()
+                .zip(conn.try_get_value())
+                .zip(reconnect.try_get_value())
+                .is_some_and(|((grid, conn), reconnect)| {
+                    queue_or_send_pasted_text(&reconnect, &grid, &conn, retry_rev, paths)
+                })
     }));
     FileDropZone::new(attachments, tab_id)
 }
@@ -683,7 +700,7 @@ fn setup_terminal_effects(
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
     ui: TermUiSignals,
-) {
+) -> StoredValue<Rc<RefCell<TermReconnectState>>, LocalStorage> {
     let (reconnect_rev, term_retry_rev) = sync_revs;
     let canvas_ref = paste_ctx.canvas_ref;
     let browser_clipboard = paste_ctx.clipboard;
@@ -770,6 +787,8 @@ fn setup_terminal_effects(
             }
         });
     });
+
+    reconnect
 }
 
 fn focus_terminal_input(paste_ref: NodeRef<html::Div>) {
@@ -1214,13 +1233,19 @@ fn send_pasted_text(
     conn: &RefCell<Option<LiveTermConn>>,
     text: String,
 ) -> bool {
-    let bracketed = grid.borrow().modes.bracketed_paste();
-    let payload = if bracketed {
+    send_to_live_conn(conn, &pasted_text_input(&grid.borrow(), text))
+}
+
+fn pasted_text_input(
+    grid: &TermGridState,
+    text: impl Into<String> + std::fmt::Display,
+) -> TermClientMessage {
+    let data = if grid.modes.bracketed_paste() {
         format!("\x1b[200~{text}\x1b[201~")
     } else {
-        text
+        text.into()
     };
-    send_to_live_conn(conn, &TermClientMessage::Input { data: payload })
+    TermClientMessage::Input { data }
 }
 
 fn handle_stage_click(
@@ -1939,10 +1964,12 @@ fn connect_terminal_socket(
                 focus_terminal_input(paste_ref);
             }
         }
+        flush_pending_pastes(&open_reconnect, &open_grid, &open_sock);
     });
 
     let msg_grid = Rc::clone(grid_rc);
     let msg_clipboard = Rc::clone(clipboard_rc);
+    let msg_reconnect = Rc::clone(reconnect_rc);
     let osc52_copies = options.osc52_copies;
     let ui = options.ui;
     let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
@@ -1958,6 +1985,9 @@ fn connect_terminal_socket(
             }
             TermServerMessage::ClipboardCopy { text } => osc52_copies.write_latest(text),
             message => {
+                if matches!(message, TermServerMessage::Exited { .. }) {
+                    msg_reconnect.borrow_mut().pending_pastes.clear();
+                }
                 apply_server_message(&msg_grid, message, ui);
                 if let Some(canvas) = canvas_ref.try_get_untracked().flatten() {
                     paint_canvas(&canvas, &msg_grid.borrow());

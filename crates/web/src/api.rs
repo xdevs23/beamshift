@@ -46,8 +46,10 @@ pub async fn fetch_projects() -> Result<Vec<ProjectRecord>, ClientApiError> {
     get_json("/api/projects").await
 }
 
-pub async fn create_project(payload: &CreateProjectRequest) -> Result<(), ClientApiError> {
-    send_json("POST", "/api/projects", Some(payload)).await
+pub async fn create_project(
+    payload: &CreateProjectRequest,
+) -> Result<ProjectRecord, ClientApiError> {
+    receive_json("POST", "/api/projects", payload).await
 }
 
 pub async fn update_project(

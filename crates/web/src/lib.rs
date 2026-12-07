@@ -142,6 +142,8 @@ fn App() -> impl IntoView {
         set_projects_loaded,
         show_toast,
     );
+    let on_project_created =
+        build_project_created_callback(set_projects, set_projects_rev, set_url_state);
 
     let active_project = Memo::new(move |_| {
         let list = projects.get();
@@ -381,6 +383,7 @@ fn App() -> impl IntoView {
             url_state=url_state
             set_url_state=set_url_state
             projects=projects
+            on_project_created=on_project_created
             on_toast=show_toast
         />
 
@@ -421,6 +424,27 @@ fn ToastBanner(
     }
 }
 
+fn build_project_created_callback(
+    set_projects: WriteSignal<Vec<ProjectRecord>>,
+    set_projects_rev: WriteSignal<u64>,
+    set_url_state: WriteSignal<UrlState>,
+) -> Callback<ProjectRecord> {
+    Callback::new(move |created: ProjectRecord| {
+        let id = created.id.clone();
+        set_projects.update(|list| {
+            match list.iter_mut().find(|project| project.id == created.id) {
+                Some(existing) => *existing = created,
+                None => list.push(created),
+            }
+        });
+        set_projects_rev.update(|rev| *rev = rev.wrapping_add(1));
+        set_url_state.update(|state| {
+            state.switch_project(Some(id));
+            state.tab = None;
+        });
+    })
+}
+
 fn build_toast_callback(
     toast: ReadSignal<Option<ToastMessage>>,
     toast_seq: ReadSignal<u64>,
@@ -458,9 +482,13 @@ fn setup_projects_loader(
     show_toast: Callback<(String, bool)>,
 ) {
     let _loader = Effect::new(move |_| {
-        let _rev = projects_rev.get();
+        let rev = projects_rev.get();
         spawn_local(async move {
-            match api::fetch_projects().await {
+            let fetched = api::fetch_projects().await;
+            if projects_rev.get_untracked() != rev {
+                return;
+            }
+            match fetched {
                 Ok(list) => {
                     let selected_valid = url_state
                         .get_untracked()

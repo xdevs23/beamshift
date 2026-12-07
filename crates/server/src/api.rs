@@ -186,12 +186,12 @@ pub async fn list_projects(
 pub async fn create_project(
     State(context): State<Arc<ServerContext>>,
     Json(payload): Json<CreateProjectRequest>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, Json<ProjectRecord>), ApiError> {
     let name = validate_project_name(&payload.name)?;
     let raw_path = payload.root_path;
     let store = Arc::clone(&context.store);
 
-    let _created = task::spawn_blocking(move || -> Result<Project, ApiError> {
+    let created = task::spawn_blocking(move || -> Result<Project, ApiError> {
         let canonical = fs_browse::validate_project_directory(&raw_path)
             .map_err(|err| ApiError::from_fs(&err))?;
         let input = NewProject {
@@ -204,7 +204,7 @@ pub async fn create_project(
     .await
     .map_err(|_| ApiError::internal("storage task failed"))??;
 
-    Ok(StatusCode::CREATED)
+    Ok((StatusCode::CREATED, Json(project_to_record(created))))
 }
 
 pub async fn update_project(

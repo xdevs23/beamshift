@@ -99,6 +99,7 @@ pub fn ProjectFormSheet(
     url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
     projects: ReadSignal<Vec<ProjectRecord>>,
+    on_project_created: Callback<ProjectRecord>,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
     let st = BrowserState::new(url_state, set_url_state, projects);
@@ -153,7 +154,9 @@ pub fn ProjectFormSheet(
         }
     });
 
-    let on_submit = Callback::new(move |()| submit_project_form(st, close_sheet, on_toast));
+    let on_submit = Callback::new(move |()| {
+        submit_project_form(st, close_sheet, on_project_created, on_toast);
+    });
     let on_delete = Callback::new(move |()| delete_editing_project(st, on_toast));
 
     let is_open = Memo::new(move |_| {
@@ -795,9 +798,15 @@ fn setup_browse_effect(st: BrowserState) {
     });
 }
 
+enum SubmittedProject {
+    Saved,
+    Added(ProjectRecord),
+}
+
 fn submit_project_form(
     st: BrowserState,
     close_sheet: Callback<()>,
+    on_project_created: Callback<ProjectRecord>,
     on_toast: Callback<(String, bool)>,
 ) {
     if st.submitting.get_untracked() {
@@ -828,34 +837,33 @@ fn submit_project_form(
 
     spawn_local(async move {
         let result = match (view, edit_id) {
-            (SheetView::EditProject, Some(id)) => {
-                api::update_project(
-                    &id,
-                    &UpdateProjectRequest {
-                        name: trimmed_name.clone(),
-                        root_path: current_dir,
-                    },
-                )
-                .await
-            }
-            _ => {
-                api::create_project(&CreateProjectRequest {
+            (SheetView::EditProject, Some(id)) => api::update_project(
+                &id,
+                &UpdateProjectRequest {
                     name: trimmed_name.clone(),
                     root_path: current_dir,
-                })
-                .await
-            }
+                },
+            )
+            .await
+            .map(|()| SubmittedProject::Saved),
+            _ => api::create_project(&CreateProjectRequest {
+                name: trimmed_name.clone(),
+                root_path: current_dir,
+            })
+            .await
+            .map(SubmittedProject::Added),
         };
 
         st.submitting.set(false);
         match result {
-            Ok(()) => {
-                let message = if view == SheetView::EditProject {
-                    format!("Saved {trimmed_name}")
-                } else {
-                    format!("Added {trimmed_name}")
-                };
+            Ok(SubmittedProject::Saved) => {
                 close_sheet.run(());
+                on_toast.run((format!("Saved {trimmed_name}"), false));
+            }
+            Ok(SubmittedProject::Added(created)) => {
+                let message = format!("Added {}", created.name);
+                close_sheet.run(());
+                on_project_created.run(created);
                 on_toast.run((message, false));
             }
             Err(err) => {

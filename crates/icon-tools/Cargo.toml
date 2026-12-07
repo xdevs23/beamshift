@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "beamshift-icon-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap = { workspace = true, features = ["derive"] }
+quick-xml.workspace = true
+regex.workspace = true
+roxmltree.workspace = true
+walkdir.workspace = true
+
+[lints]
+workspace = true

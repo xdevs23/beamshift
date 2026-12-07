@@ -25,6 +25,7 @@
         "clipboard-shim"
         "contracts"
         "core"
+        "icon-tools"
         "ledger"
         "pty"
         "server"
@@ -44,6 +45,7 @@
           beamshift_server beamshift-server \
           beamshift_web beamshift-web \
           beamshift_clipboard_shim beamshift-clipboard-shim \
+          beamshift_icon_tools beamshift-icon-tools \
           beamshift_authorize beamshift-authorize \
           beamshift_vm_filesd beamshift-vm-filesd \
           wl_copy wl-copy wl_paste wl-paste; do
@@ -70,6 +72,8 @@
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/wl_paste.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/wl_copy.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_vm_filesd.rs"
+        '' else if name == "icon-tools" then ''
+          printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
         '' else ''
           : > "$out/crates/${name}/src/lib.rs"
         ''}
@@ -146,21 +150,14 @@
       nativeSrcFor = pkgs:
         let
           fs = pkgs.lib.fileset;
+          nativeCrates = builtins.filter (c: c != "web") workspaceCrates;
           realNativeCrates = fs.toSource {
             root = ./.;
-            fileset = fs.unions [
+            fileset = fs.unions ([
               ./Cargo.toml
               ./Cargo.lock
               ./LICENSE
-              ./crates/clipboard-shim
-              ./crates/contracts
-              ./crates/core
-              ./crates/ledger
-              ./crates/pty
-              ./crates/server
-              ./crates/store
-              ./crates/voice
-            ];
+            ] ++ map (c: ./crates + "/${c}") nativeCrates);
           };
         in
         pkgs.runCommand "beamshift-native-src" { } (''
@@ -168,10 +165,21 @@
           cp ${realNativeCrates}/Cargo.toml "$out/Cargo.toml"
           cp ${realNativeCrates}/Cargo.lock "$out/Cargo.lock"
           cp ${realNativeCrates}/LICENSE "$out/LICENSE"
-          for c in clipboard-shim contracts core ledger pty server store voice; do
+          for c in ${pkgs.lib.escapeShellArgs nativeCrates}; do
             cp -r "${realNativeCrates}/crates/$c" "$out/crates/$c"
           done
         '' + writeStubCrate "web");
+
+      iconToolsSrcFor = pkgs:
+        let
+          stubMembers = builtins.filter (c: c != "icon-tools") workspaceCrates;
+        in
+        pkgs.runCommand "beamshift-icon-tools-src" { } (''
+          mkdir -p "$out/crates"
+          cp ${./Cargo.toml} "$out/Cargo.toml"
+          cp ${./Cargo.lock} "$out/Cargo.lock"
+          cp -r ${./crates/icon-tools} "$out/crates/icon-tools"
+        '' + pkgs.lib.concatMapStrings writeStubCrate stubMembers);
 
       cratesWithoutWebDistFor = pkgs:
         let
@@ -201,14 +209,42 @@
       lucideIconNames = nixpkgs.lib.unique (map (icon: icon.lucide_name)
         (builtins.fromJSON (builtins.readFile ./crates/web/lucide-icons.json)).icons);
 
+      beamshiftIconToolsFor = pkgs:
+        let
+          iconToolsSrc = iconToolsSrcFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "beamshift-icon-tools";
+          version = "0.1.0";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+          ];
+          configurePhase = setupCargoEnv pkgs iconToolsSrc;
+          buildPhase = ''
+            runHook preBuild
+            cargo build --offline --frozen --release -p beamshift-icon-tools
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            install -Dm 755 /build/target/release/beamshift-icon-tools "$out/bin/beamshift-icon-tools"
+            runHook postInstall
+          '';
+          meta.mainProgram = "beamshift-icon-tools";
+        };
+
       lucideSpriteFor = pkgs: pkgs.runCommand "beamshift-lucide-sprite" {
-        nativeBuildInputs = [ pkgs.python3 ];
+        nativeBuildInputs = [ (beamshiftIconToolsFor pkgs) ];
       } ''
         mkdir -p "$out"
-        python3 -I ${./nix/lucide-sprite.py} \
+        beamshift-icon-tools build-sprite \
           --lucide-source ${lucide-src} \
           --output "$out/lucide-sprite.svg" \
-          ${pkgs.lib.escapeShellArgs lucideIconNames}
+          -- ${pkgs.lib.escapeShellArgs lucideIconNames}
         cp ${lucide-src}/LICENSE "$out/lucide-LICENSE"
       '';
 
@@ -633,9 +669,9 @@
           };
         in
         pkgs.runCommand "beamshift-check-no-hand-drawn-svg-icons" {
-          nativeBuildInputs = [ pkgs.python3 ];
+          nativeBuildInputs = [ (beamshiftIconToolsFor pkgs) ];
         } ''
-          python3 -I ${./nix/check-no-hand-drawn-svg-icons.py} ${crates}/crates
+          beamshift-icon-tools check-no-hand-drawn-svg-icons ${crates}/crates
           mkdir -p "$out"
         '';
 

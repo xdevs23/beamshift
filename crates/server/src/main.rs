@@ -130,7 +130,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
     toolchain.approval_socket = Some(approval_socket.path().to_path_buf());
 
     let (clipboard_base_url, vm_bridge_listener) =
-        resolve_clipboard_base_url(local_addr, tls_config.is_some()).await?;
+        resolve_clipboard_base_url(local_addr, tls_config.is_some(), &data_dir).await?;
     let clipboard = Arc::new(ClipboardBroker::new(
         clipboard_base_url,
         data_dir.join("clipboard-runtime"),
@@ -245,12 +245,13 @@ async fn serve_router(
 async fn resolve_clipboard_base_url(
     local_addr: SocketAddr,
     tls_enabled: bool,
+    data_dir: &Path,
 ) -> Result<(String, Option<VmBridgeListener>), ServerError> {
     if let Some(base_url) = env_non_empty("BEAMSHIFT_CLIPBOARD_BASE_URL") {
         return Ok((base_url, None));
     }
     let vm_bridge_listener = if tls_enabled {
-        Some(VmBridgeListener::bind().await?)
+        Some(VmBridgeListener::bind(data_dir).await?)
     } else {
         None
     };

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::warn;
 
-const RUN_DIRECTORY: &str = "run";
+pub const RUN_DIRECTORY: &str = "run";
 const SOCKET_FILE_NAME: &str = "hostdo-approvals.sock";
 const RUN_DIRECTORY_MODE: u32 = 0o700;
 const SOCKET_MODE: u32 = 0o600;

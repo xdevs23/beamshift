@@ -21,7 +21,10 @@ pub enum FsBrowseError {
     NotFound { path: String },
     NotDirectory { path: String },
     PermissionDenied { path: String },
+    InvalidName,
+    AlreadyExists,
     Io { path: String, source: io::Error },
+    CreateFailed { path: String, source: io::Error },
 }
 
 impl fmt::Display for FsBrowseError {
@@ -34,9 +37,14 @@ impl fmt::Display for FsBrowseError {
             Self::NotFound { path } => write!(formatter, "folder does not exist: {path}"),
             Self::NotDirectory { path } => write!(formatter, "path is not a folder: {path}"),
             Self::PermissionDenied { path } => {
-                write!(formatter, "permission denied reading folder: {path}")
+                write!(formatter, "permission denied accessing folder: {path}")
             }
+            Self::InvalidName => write!(formatter, "Invalid folder name"),
+            Self::AlreadyExists => write!(formatter, "An item with that name already exists"),
             Self::Io { path, .. } => write!(formatter, "failed to read folder: {path}"),
+            Self::CreateFailed { path, .. } => {
+                write!(formatter, "failed to create folder: {path}")
+            }
         }
     }
 }
@@ -44,12 +52,14 @@ impl fmt::Display for FsBrowseError {
 impl Error for FsBrowseError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
+            Self::Io { source, .. } | Self::CreateFailed { source, .. } => Some(source),
             Self::EmptyPath
             | Self::NotAbsolute { .. }
             | Self::NotFound { .. }
             | Self::NotDirectory { .. }
-            | Self::PermissionDenied { .. } => None,
+            | Self::PermissionDenied { .. }
+            | Self::InvalidName
+            | Self::AlreadyExists => None,
         }
     }
 }
@@ -75,15 +85,7 @@ pub fn browse(
 ) -> Result<FsBrowseResponse, FsBrowseError> {
     let home = resolve_home_dir();
     let target = match requested.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(raw) => {
-            let expanded = expand_tilde(raw, &home);
-            if !expanded.is_absolute() {
-                return Err(FsBrowseError::NotAbsolute {
-                    path: raw.to_owned(),
-                });
-            }
-            canonicalize_dir(&expanded)?
-        }
+        Some(raw) => resolve_requested_dir(raw, &home)?,
         None => home.clone(),
     };
 
@@ -102,6 +104,46 @@ pub fn browse(
         entries,
         truncated,
     })
+}
+
+pub fn create_directory(parent_raw: &str, name_raw: &str) -> Result<String, FsBrowseError> {
+    let parent_trimmed = parent_raw.trim();
+    if parent_trimmed.is_empty() {
+        return Err(FsBrowseError::EmptyPath);
+    }
+    let parent = resolve_requested_dir(parent_trimmed, &resolve_home_dir())?;
+    let name = validate_directory_name(name_raw)?;
+    let target = parent.join(name);
+    if target.parent() != Some(parent.as_path()) || target.file_name().is_none() {
+        return Err(FsBrowseError::InvalidName);
+    }
+    fs::create_dir(&target).map_err(|source| map_create_error(&parent, &target, source))?;
+    let canonical = canonicalize_dir(&target)?;
+    Ok(path_to_string(&canonical))
+}
+
+fn validate_directory_name(raw: &str) -> Result<&str, FsBrowseError> {
+    let trimmed = raw.trim();
+    let malformed = trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed
+            .chars()
+            .any(|character| matches!(character, '/' | '\\') || character.is_control());
+    if malformed {
+        return Err(FsBrowseError::InvalidName);
+    }
+    Ok(trimmed)
+}
+
+fn resolve_requested_dir(raw: &str, home: &Path) -> Result<PathBuf, FsBrowseError> {
+    let expanded = expand_tilde(raw, home);
+    if !expanded.is_absolute() {
+        return Err(FsBrowseError::NotAbsolute {
+            path: raw.to_owned(),
+        });
+    }
+    canonicalize_dir(&expanded)
 }
 
 fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
@@ -284,9 +326,26 @@ fn map_io_error(path: &Path, source: io::Error) -> FsBrowseError {
         io::ErrorKind::NotFound => FsBrowseError::NotFound { path: display },
         io::ErrorKind::PermissionDenied => FsBrowseError::PermissionDenied { path: display },
         io::ErrorKind::NotADirectory => FsBrowseError::NotDirectory { path: display },
+        io::ErrorKind::AlreadyExists => FsBrowseError::AlreadyExists,
         _ => FsBrowseError::Io {
             path: display,
             source,
+        },
+    }
+}
+
+fn map_create_error(parent: &Path, target: &Path, source: io::Error) -> FsBrowseError {
+    match source.kind() {
+        io::ErrorKind::InvalidFilename => FsBrowseError::InvalidName,
+        io::ErrorKind::ReadOnlyFilesystem => FsBrowseError::PermissionDenied {
+            path: path_to_string(parent),
+        },
+        _ => match map_io_error(parent, source) {
+            FsBrowseError::Io { source, .. } => FsBrowseError::CreateFailed {
+                path: path_to_string(target),
+                source,
+            },
+            mapped => mapped,
         },
     }
 }

@@ -7,8 +7,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
-    ApiErrorResponse, CreateProjectRequest, FsBrowseResponse, OpenTabRequest, OpenTabResponse,
-    ProjectRecord, TabKindWire, TabStateWire, TabSummary, UpdateProjectRequest, VmCatalogResponse,
+    ApiErrorResponse, CreateDirectoryRequest, CreateDirectoryResponse, CreateProjectRequest,
+    FsBrowseResponse, OpenTabRequest, OpenTabResponse, ProjectRecord, TabKindWire, TabStateWire,
+    TabSummary, UpdateProjectRequest, VmCatalogResponse,
 };
 use beamshift_core::project::{NewProject, Project, ProjectId, ProjectStore, ProjectUpdate};
 use beamshift_core::terminal::{
@@ -114,9 +115,15 @@ impl ApiError {
             FsBrowseError::PermissionDenied { .. } => {
                 Self::forbidden("permission_denied", err.to_string())
             }
+            FsBrowseError::InvalidName => Self::bad_request("invalid_name", err.to_string()),
+            FsBrowseError::AlreadyExists => Self::conflict("already_exists", err.to_string()),
             FsBrowseError::Io { .. } => {
                 error!(%err, "filesystem browse failed");
                 Self::internal("failed to read server directory")
+            }
+            FsBrowseError::CreateFailed { .. } => {
+                error!(%err, "filesystem directory creation failed");
+                Self::internal("failed to create server directory")
             }
         }
     }
@@ -268,6 +275,18 @@ pub async fn browse_fs(
             .map_err(|err| ApiError::from_fs(&err))?;
 
     Ok(Json(listing))
+}
+
+pub async fn create_fs_directory(
+    Json(request): Json<CreateDirectoryRequest>,
+) -> Result<(StatusCode, Json<CreateDirectoryResponse>), ApiError> {
+    let path =
+        task::spawn_blocking(move || fs_browse::create_directory(&request.parent, &request.name))
+            .await
+            .map_err(|_| ApiError::internal("filesystem directory creation task failed"))?
+            .map_err(|err| ApiError::from_fs(&err))?;
+
+    Ok((StatusCode::CREATED, Json(CreateDirectoryResponse { path })))
 }
 
 pub async fn list_vms(

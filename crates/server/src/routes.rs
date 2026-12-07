@@ -97,6 +97,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         )
         .route("/api/voice/status", get(voice_api::voice_status))
         .route("/api/fs/browse", get(api::browse_fs))
+        .route("/api/fs/mkdir", post(api::create_fs_directory))
         .route("/api/vms", get(api::list_vms))
         .route("/api/vms/{vm_id}/stop", post(api::stop_vm))
         .route("/api/host-commands", get(hostdo_api::list_host_commands))

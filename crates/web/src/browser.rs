@@ -9,11 +9,18 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api;
 use crate::icons::{
-    IconArrowLeft, IconArrowUp, IconChevronRight, IconClose, IconFile, IconFolder, IconGitBranch,
-    IconHome, IconPencil, IconSearch, IconServer,
+    IconArrowLeft, IconArrowUp, IconChevronRight, IconClose, IconFile, IconFolder, IconFolderPlus,
+    IconGitBranch, IconHome, IconPencil, IconSearch, IconServer,
 };
 use crate::styles::{BTN, BTN_DANGER, BTN_DANGER_GHOST, BTN_PRIMARY, GLASS_SHEET, ICON_BTN, RISE};
 use crate::url_state::{SheetView, UrlState};
+
+mod new_folder;
+
+use new_folder::{NewFolderForm, NewFolderRow};
+
+const NAV_BTN: &str = "w-[34px] h-[34px] flex-none grid place-items-center rounded-md text-text-muted hover:enabled:bg-glass-hover hover:enabled:text-text disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default";
+const COARSE_TOUCH_TARGET: &str = "[@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:h-11";
 
 #[derive(Clone, Copy)]
 struct BrowserState {
@@ -36,6 +43,7 @@ struct BrowserState {
     submitting: RwSignal<bool>,
     confirm_delete: RwSignal<bool>,
     initialized_key: RwSignal<Option<String>>,
+    new_folder: RwSignal<NewFolderForm>,
 }
 
 impl BrowserState {
@@ -75,6 +83,13 @@ impl BrowserState {
             submitting: RwSignal::new(false),
             confirm_delete: RwSignal::new(false),
             initialized_key: RwSignal::new(None),
+            new_folder: RwSignal::new(NewFolderForm::default()),
+        }
+    }
+
+    fn discard_new_folder_draft(self) {
+        if self.new_folder.with_untracked(NewFolderForm::is_open) {
+            self.new_folder.update(NewFolderForm::discard);
         }
     }
 }
@@ -91,6 +106,7 @@ pub fn ProjectFormSheet(
     setup_browse_effect(st);
 
     let close_sheet = Callback::new(move |()| {
+        st.discard_new_folder_draft();
         st.dir.set(None);
         st.show_hidden.set(false);
         set_url_state.update(|state| {
@@ -121,6 +137,7 @@ pub fn ProjectFormSheet(
         if st.browse_error.get_untracked().is_some() {
             st.browse_error.set(None);
         }
+        st.discard_new_folder_draft();
         st.dir.set(Some(target));
     });
 
@@ -131,6 +148,7 @@ pub fn ProjectFormSheet(
             st.filter.set(String::new());
             st.editing_path.set(false);
             st.browse_error.set(None);
+            st.discard_new_folder_draft();
             st.dir.set(Some(target));
         }
     });
@@ -230,7 +248,6 @@ fn BrowserToolbar(
 ) -> impl IntoView {
     let can_go_back = move || !st.history.get().is_empty();
     let parent_path = move || st.listing.get().and_then(|data| data.parent_path);
-    let nav_btn = "w-[34px] h-[34px] flex-none grid place-items-center rounded-md text-text-muted hover:enabled:bg-glass-hover hover:enabled:text-text disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default";
 
     let start_edit_path = move |_| {
         let current = st
@@ -248,7 +265,7 @@ fn BrowserToolbar(
             <div class="flex items-center gap-0.5 flex-none">
                 <button
                     type="button"
-                    class=nav_btn
+                    class=NAV_BTN
                     title="Back"
                     aria-label="Back"
                     disabled=move || !can_go_back()
@@ -258,7 +275,7 @@ fn BrowserToolbar(
                 </button>
                 <button
                     type="button"
-                    class=nav_btn
+                    class=NAV_BTN
                     title="Parent folder"
                     aria-label="Parent folder"
                     disabled=move || parent_path().is_none()
@@ -269,6 +286,19 @@ fn BrowserToolbar(
                     }
                 >
                     <IconArrowUp />
+                </button>
+                <button
+                    type="button"
+                    class=format!("{NAV_BTN} {COARSE_TOUCH_TARGET}")
+                    title="New folder"
+                    aria-label="New folder"
+                    aria-expanded=move || if st.new_folder.with(NewFolderForm::is_open) { "true" } else { "false" }
+                    disabled=move || {
+                        st.listing.with(Option::is_none) || st.new_folder.with(NewFolderForm::is_creating)
+                    }
+                    on:click=move |_| st.new_folder.update(NewFolderForm::toggle)
+                >
+                    <IconFolderPlus />
                 </button>
             </div>
 
@@ -300,7 +330,7 @@ fn BrowserToolbar(
                         <button type="submit" class=format!("{BTN} !min-h-[34px] !px-3")>"Go"</button>
                         <button
                             type="button"
-                            class=nav_btn
+                            class=NAV_BTN
                             aria-label="Cancel path edit"
                             on:click=move |_| st.editing_path.set(false)
                         >
@@ -316,7 +346,7 @@ fn BrowserToolbar(
                         </nav>
                         <button
                             type="button"
-                            class=nav_btn
+                            class=NAV_BTN
                             title="Type or paste server path"
                             aria-label="Edit path"
                             on:click=start_edit_path
@@ -447,6 +477,10 @@ fn BrowserBody(st: BrowserState, on_navigate: Callback<String>) -> impl IntoView
                             <IconClose class="!w-[13px] !h-[13px]" />
                         </button>
                     </div>
+                </Show>
+
+                <Show when=move || st.new_folder.with(NewFolderForm::is_open)>
+                    <NewFolderRow st=st on_navigate=on_navigate />
                 </Show>
 
                 <div class="flex-1 min-w-0 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y p-1.5" role="list">
@@ -682,6 +716,7 @@ fn setup_reset_effects(st: BrowserState) {
         st.submitting.set(false);
         st.filter.set(String::new());
         st.editing_path.set(false);
+        st.discard_new_folder_draft();
         st.history.set(Vec::new());
         st.show_hidden.set(false);
 

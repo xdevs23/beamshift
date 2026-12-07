@@ -5,13 +5,13 @@ use std::fmt;
 
 use beamshift_contracts::{
     ApiErrorResponse, BoardDraftRecord, BoardSnapshot, CreateBoardDraftRequest,
-    CreateMilestoneDependencyRequest, CreateMilestoneRequest, CreateProjectRequest,
-    CreateTaskRelationRequest, CreateTaskRequest, CreateTaskSnippetRequest,
-    DecideBoardDraftRequest, DecideHostCommandRequest, FsBrowseResponse, HostCommandRecord,
-    HostCommandSnapshotRecord, MilestoneDependencyRecord, MilestoneRecord, OpenTabRequest,
-    OpenTabResponse, ProjectRecord, TabSummary, TaskRecord, TaskRelationRecord, TaskSnippetRecord,
-    UpdateMilestoneRequest, UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse,
-    VoiceStatusResponse,
+    CreateDirectoryRequest, CreateDirectoryResponse, CreateMilestoneDependencyRequest,
+    CreateMilestoneRequest, CreateProjectRequest, CreateTaskRelationRequest, CreateTaskRequest,
+    CreateTaskSnippetRequest, DecideBoardDraftRequest, DecideHostCommandRequest, FsBrowseResponse,
+    HostCommandRecord, HostCommandSnapshotRecord, MilestoneDependencyRecord, MilestoneRecord,
+    OpenTabRequest, OpenTabResponse, ProjectRecord, TabSummary, TaskRecord, TaskRelationRecord,
+    TaskSnippetRecord, UpdateMilestoneRequest, UpdateProjectRequest, UpdateTaskRequest,
+    VmCatalogResponse, VoiceStatusResponse,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -83,6 +83,17 @@ pub async fn browse_fs(
         format!("/api/fs/browse?{query}")
     };
     get_json(&url).await
+}
+
+pub async fn create_fs_directory(
+    parent: &str,
+    name: &str,
+) -> Result<CreateDirectoryResponse, ClientApiError> {
+    let payload = CreateDirectoryRequest {
+        parent: parent.to_owned(),
+        name: name.to_owned(),
+    };
+    receive_json("POST", "/api/fs/mkdir", &payload).await
 }
 
 pub async fn fetch_vms(project_id: Option<&str>) -> Result<VmCatalogResponse, ClientApiError> {

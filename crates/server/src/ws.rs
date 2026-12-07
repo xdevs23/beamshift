@@ -39,6 +39,7 @@ async fn serve_socket(socket: WebSocket, context: Arc<ServerContext>) {
         server_version: env!("CARGO_PKG_VERSION").to_owned(),
         protocol_version: PROTOCOL_VERSION,
         schema_version,
+        boot_id: Some(context.boot_id.clone()),
     };
     if send_message(&mut sink, &hello).await.is_err() {
         return;

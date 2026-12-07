@@ -43,6 +43,8 @@ pub enum ServerMessage {
         server_version: String,
         protocol_version: u32,
         schema_version: u32,
+        #[serde(default)]
+        boot_id: Option<String>,
     },
     Pong {
         seq: u64,
@@ -61,6 +63,8 @@ pub struct HealthStatus {
     pub schema_version: u32,
     pub wal_enabled: bool,
     pub foreign_keys_enabled: bool,
+    #[serde(default)]
+    pub boot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

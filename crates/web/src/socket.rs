@@ -3,14 +3,17 @@
 use std::cell::RefCell;
 use std::error::Error;
 use std::fmt;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use beamshift_contracts::{ChangeTopic, ClientMessage, ServerMessage};
 use js_sys::Reflect;
 use leptos::prelude::{Set, Update, WriteSignal};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::spawn_local;
 use web_sys::{CloseEvent, Event, EventTarget, MessageEvent, WebSocket, Window};
+
+use crate::server_identity::{check_server_identity, is_same_server};
 
 // Product decision: interactive browser reconnect waits start at 500 ms and cap at 15 s.
 const INITIAL_RETRY_MS: u32 = 500;
@@ -82,21 +85,42 @@ impl SocketHandle {
     ) -> Result<Self, SocketInitError> {
         let window = web_sys::window().ok_or(SocketInitError::MissingWindow)?;
         let url = same_origin_websocket_url(&window, "/ws")?;
-        let controller = Rc::new(RefCell::new(SocketController {
-            window,
-            url,
-            set_state,
-            revs,
-            attempts: 0,
-            ping_seq: 0,
-            has_connected_once: false,
-            paused: false,
-            active: None,
-            reconnect_timer: None,
-            heartbeat_timer: None,
-            pong_timer: None,
-            lifecycle: Vec::new(),
-        }));
+        let controller = Rc::new_cyclic(|weak| {
+            RefCell::new(SocketController {
+                reconnect_timer: SocketTimer::new(
+                    &window,
+                    weak,
+                    |ctrl| &mut ctrl.reconnect_timer,
+                    Self::open_now,
+                ),
+                heartbeat_timer: SocketTimer::new(
+                    &window,
+                    weak,
+                    |ctrl| &mut ctrl.heartbeat_timer,
+                    |handle| handle.probe_liveness(PONG_DEADLINE_MS),
+                ),
+                pong_timer: SocketTimer::new(
+                    &window,
+                    weak,
+                    |ctrl| &mut ctrl.pong_timer,
+                    Self::handle_pong_timeout,
+                ),
+                window,
+                url,
+                set_state,
+                revs,
+                attempts: 0,
+                ping_seq: 0,
+                socket_gen: 0,
+                has_connected_once: false,
+                initial_boot_id: None,
+                identity_check_in_flight: false,
+                paused: false,
+                active: None,
+                retired_sockets: Vec::new(),
+                lifecycle: Vec::new(),
+            })
+        });
         let handle = Self { controller };
         handle.install_lifecycle_listeners();
         handle.open_now();
@@ -108,8 +132,6 @@ impl SocketHandle {
             let mut ctrl = self.controller.borrow_mut();
             ctrl.paused = false;
             ctrl.attempts = 0;
-            ctrl.clear_all_timers();
-            ctrl.close_active();
         }
         self.open_now();
     }
@@ -118,7 +140,7 @@ impl SocketHandle {
         let mut ctrl = self.controller.borrow_mut();
         ctrl.paused = true;
         ctrl.clear_all_timers();
-        ctrl.close_active();
+        ctrl.retire_active();
         let url = ctrl.url.clone();
         let attempts = ctrl.attempts;
         ctrl.set_state
@@ -139,20 +161,11 @@ impl SocketHandle {
                     vis_handle.on_browser_resume();
                 }
             });
-            let target: EventTarget = document.into();
-            if target
-                .add_event_listener_with_callback(
-                    "visibilitychange",
-                    on_vis.as_ref().unchecked_ref(),
-                )
-                .is_ok()
-            {
-                listeners.push(LifecycleListener {
-                    target,
-                    event_name: "visibilitychange",
-                    callback: on_vis,
-                });
-            }
+            listeners.extend(LifecycleListener::attach(
+                document.into(),
+                "visibilitychange",
+                on_vis,
+            ));
         }
 
         let win_target: EventTarget = window.into();
@@ -166,31 +179,27 @@ impl SocketHandle {
                 pageshow_handle.on_browser_resume();
             }
         });
-        if win_target
-            .add_event_listener_with_callback("pageshow", on_pageshow.as_ref().unchecked_ref())
-            .is_ok()
-        {
-            listeners.push(LifecycleListener {
-                target: win_target.clone(),
-                event_name: "pageshow",
-                callback: on_pageshow,
-            });
-        }
+        listeners.extend(LifecycleListener::attach(
+            win_target.clone(),
+            "pageshow",
+            on_pageshow,
+        ));
 
         let online_handle = self.clone();
         let on_online = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
             online_handle.on_browser_resume();
         });
-        if win_target
-            .add_event_listener_with_callback("online", on_online.as_ref().unchecked_ref())
-            .is_ok()
-        {
-            listeners.push(LifecycleListener {
-                target: win_target,
-                event_name: "online",
-                callback: on_online,
-            });
-        }
+        listeners.extend(LifecycleListener::attach(
+            win_target.clone(),
+            "online",
+            on_online,
+        ));
+
+        let focus_handle = self.clone();
+        let on_focus = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+            focus_handle.on_window_focus();
+        });
+        listeners.extend(LifecycleListener::attach(win_target, "focus", on_focus));
 
         self.controller.borrow_mut().lifecycle = listeners;
     }
@@ -213,12 +222,29 @@ impl SocketHandle {
         }
     }
 
+    fn on_window_focus(&self) {
+        let reconnect_pending = {
+            let ctrl = self.controller.borrow();
+            !ctrl.paused && ctrl.reconnect_timer.is_pending()
+        };
+        if reconnect_pending {
+            self.reconnect_now();
+        }
+    }
+
     fn open_now(&self) {
-        let (url, set_state, attempts) = {
+        let (url, set_state, attempts, socket_gen) = {
             let mut ctrl = self.controller.borrow_mut();
             ctrl.clear_all_timers();
-            ctrl.close_active();
-            (ctrl.url.clone(), ctrl.set_state, ctrl.attempts)
+            ctrl.retired_sockets.clear();
+            ctrl.retire_active();
+            ctrl.socket_gen = ctrl.socket_gen.wrapping_add(1);
+            (
+                ctrl.url.clone(),
+                ctrl.set_state,
+                ctrl.attempts,
+                ctrl.socket_gen,
+            )
         };
 
         if attempts == 0 {
@@ -237,17 +263,23 @@ impl SocketHandle {
 
         let on_open_handle = self.clone();
         let on_open = Closure::<dyn FnMut()>::new(move || {
-            on_open_handle.probe_liveness(PONG_DEADLINE_MS);
+            if on_open_handle.is_current_socket(socket_gen) {
+                on_open_handle.probe_liveness(PONG_DEADLINE_MS);
+            }
         });
 
         let msg_handle = self.clone();
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
-            handle_server_event(&msg_handle, &event);
+            if msg_handle.is_current_socket(socket_gen) {
+                handle_server_event(&msg_handle, &event);
+            }
         });
 
         let close_handle = self.clone();
         let on_close = Closure::<dyn FnMut(CloseEvent)>::new(move |_event: CloseEvent| {
-            close_handle.schedule_reconnect();
+            if close_handle.is_current_socket(socket_gen) {
+                close_handle.handle_socket_closed();
+            }
         });
 
         socket.set_onopen(Some(on_open.as_ref().unchecked_ref()));
@@ -257,6 +289,7 @@ impl SocketHandle {
         let mut ctrl = self.controller.borrow_mut();
         ctrl.active = Some(LiveSocket {
             socket,
+            greeted: false,
             _on_open: on_open,
             _on_message: on_message,
             _on_close: on_close,
@@ -265,28 +298,26 @@ impl SocketHandle {
         self.arm_pong_deadline(CONNECT_DEADLINE_MS);
     }
 
+    fn is_current_socket(&self, socket_gen: u64) -> bool {
+        let ctrl = self.controller.borrow();
+        ctrl.socket_gen == socket_gen && ctrl.active.is_some()
+    }
+
+    fn handle_socket_closed(&self) {
+        let greeted = self.controller.borrow().active_socket_greeted();
+        self.schedule_reconnect();
+        if !greeted {
+            self.verify_server_identity();
+        }
+    }
+
     fn schedule_heartbeat(&self) {
         let mut ctrl = self.controller.borrow_mut();
-        ctrl.clear_heartbeat_timer();
         if ctrl.paused || ctrl.active.is_none() {
+            ctrl.heartbeat_timer.cancel();
             return;
         }
-        let hb_handle = self.clone();
-        let callback = Closure::<dyn FnMut()>::new(move || {
-            hb_handle.probe_liveness(PONG_DEADLINE_MS);
-        });
-        if let Ok(id) = ctrl
-            .window
-            .set_timeout_with_callback_and_timeout_and_arguments_0(
-                callback.as_ref().unchecked_ref(),
-                HEARTBEAT_INTERVAL_MS,
-            )
-        {
-            ctrl.heartbeat_timer = Some(TimerHandle {
-                id,
-                _callback: callback,
-            });
-        }
+        ctrl.heartbeat_timer.arm(HEARTBEAT_INTERVAL_MS);
     }
 
     fn probe_liveness(&self, deadline_ms: i32) {
@@ -295,7 +326,7 @@ impl SocketHandle {
             if ctrl.paused {
                 return;
             }
-            ctrl.clear_pong_timer();
+            ctrl.pong_timer.cancel();
             let Some(socket) = ctrl.active.as_ref().map(|live| live.socket.clone()) else {
                 return;
             };
@@ -319,55 +350,43 @@ impl SocketHandle {
 
     fn arm_pong_deadline(&self, deadline_ms: i32) {
         let mut ctrl = self.controller.borrow_mut();
-        ctrl.clear_pong_timer();
         if ctrl.paused || ctrl.active.is_none() {
+            ctrl.pong_timer.cancel();
             return;
         }
-        let timeout_handle = self.clone();
-        let callback = Closure::<dyn FnMut()>::new(move || {
-            timeout_handle.handle_pong_timeout();
-        });
-        if let Ok(id) = ctrl
-            .window
-            .set_timeout_with_callback_and_timeout_and_arguments_0(
-                callback.as_ref().unchecked_ref(),
-                deadline_ms,
-            )
-        {
-            ctrl.pong_timer = Some(TimerHandle {
-                id,
-                _callback: callback,
-            });
-        }
+        ctrl.pong_timer.arm(deadline_ms);
     }
 
     fn handle_pong_timeout(&self) {
-        let immediate_retry = {
+        let (immediate_retry, greeted) = {
             let mut ctrl = self.controller.borrow_mut();
+            let greeted = ctrl.active_socket_greeted();
             ctrl.clear_all_timers();
-            ctrl.close_active();
+            ctrl.retire_active();
             if ctrl.paused {
                 return;
             }
-            if ctrl.attempts == 0 {
+            let immediate_retry = ctrl.attempts == 0;
+            if immediate_retry {
                 ctrl.attempts = 1;
-                true
-            } else {
-                false
             }
+            (immediate_retry, greeted)
         };
         if immediate_retry {
             self.open_now();
         } else {
             self.schedule_reconnect();
         }
+        if !greeted {
+            self.verify_server_identity();
+        }
     }
 
     fn schedule_reconnect(&self) {
         let mut ctrl = self.controller.borrow_mut();
         ctrl.clear_liveness_timers();
-        ctrl.close_active();
-        if ctrl.paused || ctrl.reconnect_timer.is_some() {
+        ctrl.retire_active();
+        if ctrl.paused || ctrl.reconnect_timer.is_pending() {
             return;
         }
         ctrl.attempts = ctrl.attempts.saturating_add(1);
@@ -377,25 +396,48 @@ impl SocketHandle {
             .set(ConnectionState::Reconnecting { url, attempts });
 
         let delay_ms = randomized_backoff_ms(&ctrl.window, attempts);
-        let retry_handle = self.clone();
-        let callback = Closure::<dyn FnMut()>::new(move || {
-            retry_handle.open_now();
-        });
-
         let delay_i32 = i32::try_from(delay_ms).unwrap_or(i32::MAX);
-        if let Ok(id) = ctrl
-            .window
-            .set_timeout_with_callback_and_timeout_and_arguments_0(
-                callback.as_ref().unchecked_ref(),
-                delay_i32,
-            )
-        {
-            ctrl.reconnect_timer = Some(TimerHandle {
-                id,
-                _callback: callback,
-            });
+        ctrl.reconnect_timer.arm(delay_i32);
+    }
+
+    fn verify_server_identity(&self) {
+        let expected_boot_id = {
+            let mut ctrl = self.controller.borrow_mut();
+            if !ctrl.has_connected_once || ctrl.identity_check_in_flight {
+                return;
+            }
+            ctrl.identity_check_in_flight = true;
+            ctrl.initial_boot_id.clone()
+        };
+        let handle = self.clone();
+        spawn_local(async move {
+            let check = check_server_identity(expected_boot_id).await;
+            handle.controller.borrow_mut().identity_check_in_flight = false;
+            if check.requires_page_reload() {
+                handle.reload_page();
+            }
+        });
+    }
+
+    fn reload_page(&self) {
+        let window = {
+            let mut ctrl = self.controller.borrow_mut();
+            ctrl.clear_all_timers();
+            ctrl.retire_active();
+            ctrl.window.clone()
+        };
+        if let Err(error) = window.location().reload() {
+            web_sys::console::warn_2(&JsValue::from_str("page reload failed"), &error);
+            self.schedule_reconnect();
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerGreeting {
+    FirstConnection,
+    Reconnected,
+    ServerRestarted,
 }
 
 struct SocketController {
@@ -405,52 +447,69 @@ struct SocketController {
     revs: RevSignals,
     attempts: u32,
     ping_seq: u64,
+    socket_gen: u64,
     has_connected_once: bool,
+    initial_boot_id: Option<String>,
+    identity_check_in_flight: bool,
     paused: bool,
     active: Option<LiveSocket>,
-    reconnect_timer: Option<TimerHandle>,
-    heartbeat_timer: Option<TimerHandle>,
-    pong_timer: Option<TimerHandle>,
+    retired_sockets: Vec<LiveSocket>,
+    reconnect_timer: SocketTimer,
+    heartbeat_timer: SocketTimer,
+    pong_timer: SocketTimer,
     lifecycle: Vec<LifecycleListener>,
 }
 
 impl SocketController {
-    fn close_active(&mut self) {
+    fn retire_active(&mut self) {
         if let Some(live) = self.active.take() {
             live.socket.set_onopen(None);
             live.socket.set_onmessage(None);
             live.socket.set_onclose(None);
-            match live.socket.close() {
-                Ok(()) | Err(_) => {}
+            if let Err(error) = live.socket.close() {
+                web_sys::console::warn_2(&JsValue::from_str("socket close failed"), &error);
             }
+            self.retired_sockets.push(live);
         }
     }
 
-    fn clear_reconnect_timer(&mut self) {
-        if let Some(timer) = self.reconnect_timer.take() {
-            self.window.clear_timeout_with_handle(timer.id);
-        }
+    fn active_socket_greeted(&self) -> bool {
+        self.active.as_ref().is_some_and(|live| live.greeted)
     }
 
-    fn clear_heartbeat_timer(&mut self) {
-        if let Some(timer) = self.heartbeat_timer.take() {
-            self.window.clear_timeout_with_handle(timer.id);
+    fn accept_greeting(
+        &mut self,
+        boot_id: Option<String>,
+        protocol_version: u32,
+    ) -> ServerGreeting {
+        if self.has_connected_once
+            && !is_same_server(
+                self.initial_boot_id.as_deref(),
+                boot_id.as_deref(),
+                protocol_version,
+            )
+        {
+            return ServerGreeting::ServerRestarted;
         }
-    }
-
-    fn clear_pong_timer(&mut self) {
-        if let Some(timer) = self.pong_timer.take() {
-            self.window.clear_timeout_with_handle(timer.id);
+        if let Some(live) = self.active.as_mut() {
+            live.greeted = true;
         }
+        self.attempts = 0;
+        if self.has_connected_once {
+            return ServerGreeting::Reconnected;
+        }
+        self.has_connected_once = true;
+        self.initial_boot_id = boot_id;
+        ServerGreeting::FirstConnection
     }
 
     fn clear_liveness_timers(&mut self) {
-        self.clear_heartbeat_timer();
-        self.clear_pong_timer();
+        self.heartbeat_timer.cancel();
+        self.pong_timer.cancel();
     }
 
     fn clear_all_timers(&mut self) {
-        self.clear_reconnect_timer();
+        self.reconnect_timer.cancel();
         self.clear_liveness_timers();
     }
 }
@@ -459,26 +518,105 @@ impl Drop for SocketController {
     fn drop(&mut self) {
         self.lifecycle.clear();
         self.clear_all_timers();
-        self.close_active();
+        self.retire_active();
     }
 }
 
 struct LiveSocket {
     socket: WebSocket,
+    greeted: bool,
     _on_open: Closure<dyn FnMut()>,
     _on_message: Closure<dyn FnMut(MessageEvent)>,
     _on_close: Closure<dyn FnMut(CloseEvent)>,
 }
 
-struct TimerHandle {
-    id: i32,
-    _callback: Closure<dyn FnMut()>,
+struct SocketTimer {
+    window: Window,
+    callback: Closure<dyn FnMut()>,
+    pending_id: Option<i32>,
+}
+
+impl SocketTimer {
+    fn new(
+        window: &Window,
+        controller: &Weak<RefCell<SocketController>>,
+        slot: fn(&mut SocketController) -> &mut Self,
+        on_fire: fn(&SocketHandle),
+    ) -> Self {
+        let controller = controller.clone();
+        let callback = Closure::<dyn FnMut()>::new(move || {
+            let Some(controller) = controller.upgrade() else {
+                return;
+            };
+            let fired = slot(&mut controller.borrow_mut())
+                .pending_id
+                .take()
+                .is_some();
+            if fired {
+                on_fire(&SocketHandle { controller });
+            }
+        });
+        Self {
+            window: window.clone(),
+            callback,
+            pending_id: None,
+        }
+    }
+
+    const fn is_pending(&self) -> bool {
+        self.pending_id.is_some()
+    }
+
+    fn arm(&mut self, delay_ms: i32) {
+        self.cancel();
+        match self
+            .window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                self.callback.as_ref().unchecked_ref(),
+                delay_ms,
+            ) {
+            Ok(id) => self.pending_id = Some(id),
+            Err(error) => {
+                web_sys::console::warn_2(&JsValue::from_str("timer arm failed"), &error);
+            }
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(id) = self.pending_id.take() {
+            self.window.clear_timeout_with_handle(id);
+        }
+    }
 }
 
 struct LifecycleListener {
     target: EventTarget,
     event_name: &'static str,
     callback: Closure<dyn FnMut(Event)>,
+}
+
+impl LifecycleListener {
+    fn attach(
+        target: EventTarget,
+        event_name: &'static str,
+        callback: Closure<dyn FnMut(Event)>,
+    ) -> Option<Self> {
+        match target.add_event_listener_with_callback(event_name, callback.as_ref().unchecked_ref())
+        {
+            Ok(()) => Some(Self {
+                target,
+                event_name,
+                callback,
+            }),
+            Err(error) => {
+                web_sys::console::warn_2(
+                    &JsValue::from_str("event listener attach failed"),
+                    &error,
+                );
+                None
+            }
+        }
+    }
 }
 
 impl Drop for LifecycleListener {
@@ -494,11 +632,17 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
     let Some(text) = event.data().as_string() else {
         return;
     };
-    let Ok(message) = serde_json::from_str::<ServerMessage>(&text) else {
+    let parsed = serde_json::from_str::<ServerMessage>(&text);
+    let greeted = handle.controller.borrow().active_socket_greeted();
+    if !greeted && !matches!(parsed, Ok(ServerMessage::Hello { .. })) {
+        handle.verify_server_identity();
+        return;
+    }
+    let Ok(message) = parsed else {
         return;
     };
     // Any valid frame proves the socket is alive; cancel pending pong deadline and push heartbeat out.
-    handle.controller.borrow_mut().clear_pong_timer();
+    handle.controller.borrow_mut().pong_timer.cancel();
     handle.schedule_heartbeat();
 
     match message {
@@ -506,14 +650,17 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             server_version,
             protocol_version,
             schema_version,
+            boot_id,
         } => {
-            let (current_url, set_state, revs, is_reconnect) = {
+            let (greeting, current_url, set_state, revs) = {
                 let mut ctrl = handle.controller.borrow_mut();
-                ctrl.attempts = 0;
-                let reconnected = ctrl.has_connected_once;
-                ctrl.has_connected_once = true;
-                (ctrl.url.clone(), ctrl.set_state, ctrl.revs, reconnected)
+                let greeting = ctrl.accept_greeting(boot_id, protocol_version);
+                (greeting, ctrl.url.clone(), ctrl.set_state, ctrl.revs)
             };
+            if greeting == ServerGreeting::ServerRestarted {
+                handle.reload_page();
+                return;
+            }
             set_state.set(ConnectionState::Connected {
                 url: current_url,
                 server_version,
@@ -525,7 +672,7 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             revs.board.update(|rev| *rev = rev.wrapping_add(1));
             revs.hostdo.update(|rev| *rev = rev.wrapping_add(1));
             revs.voice.update(|rev| *rev = rev.wrapping_add(1));
-            if is_reconnect {
+            if greeting == ServerGreeting::Reconnected {
                 revs.terminal_sync.update(|rev| *rev = rev.wrapping_add(1));
             }
         }

@@ -50,6 +50,7 @@ pub struct ServerContext {
     pub voice: Arc<VoiceRuntime>,
     pub fonts_dir: Option<PathBuf>,
     pub tls_enabled: bool,
+    pub boot_id: String,
     pub shutdown: CancellationToken,
 }
 
@@ -239,5 +240,6 @@ async fn health(
         schema_version: status.schema_version.as_u32(),
         wal_enabled: status.wal_enabled,
         foreign_keys_enabled: status.foreign_keys_enabled,
+        boot_id: Some(context.boot_id.clone()),
     }))
 }

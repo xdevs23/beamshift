@@ -46,6 +46,7 @@ use axum::Router;
 use beamshift_core::change::ChangeBus;
 use beamshift_core::host_command::HostCommandStore;
 use beamshift_core::store::Database;
+use beamshift_ledger::reactivity::DeferSignal;
 use beamshift_pty::{ClipboardLifecycle, PtyRuntime, TabExitHook, VmToolchain};
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
@@ -57,6 +58,7 @@ use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
 use bus::ChangeHub;
 use clipboard::ClipboardBroker;
@@ -147,15 +149,13 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let shutdown = CancellationToken::new();
     let shutdown_watcher = tokio::spawn(watch_shutdown_signal(shutdown.clone())?);
     let voice = Arc::new(VoiceRuntime::new(&data_dir));
-    let change_bridge = tokio::spawn({
-        let committed = store.change_log().consumer();
-        let voice_model_changes = voice.subscribe_model_install_changes();
-        let bus = Arc::clone(&bus);
-        let shutdown = shutdown.clone();
-        async move {
-            change_bridge::run(committed, tabs_changed, voice_model_changes, &bus, shutdown).await;
-        }
-    });
+    let change_bridge = spawn_change_bridge(
+        &store,
+        tabs_changed,
+        &voice,
+        Arc::clone(&bus),
+        shutdown.clone(),
+    );
     let hostdo = Arc::new(HostdoHub::new(Arc::clone(&store)));
     let hostdo_server = tokio::spawn(Arc::clone(&hostdo).serve(approval_socket, shutdown.clone()));
     let local_attachments = Arc::new(
@@ -175,6 +175,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
         voice,
         fonts_dir,
         tls_enabled: tls_config.is_some(),
+        boot_id: Uuid::new_v4().to_string(),
         shutdown: shutdown.clone(),
     });
     let vm_bridge_server =
@@ -214,6 +215,20 @@ async fn run(args: Args) -> Result<(), ServerError> {
         error!(%err, "shutdown signal watcher task ended abnormally");
     }
     serve_result
+}
+
+fn spawn_change_bridge(
+    store: &SqliteStore,
+    tabs_changed: DeferSignal,
+    voice: &VoiceRuntime,
+    bus: Arc<ChangeHub>,
+    shutdown: CancellationToken,
+) -> task::JoinHandle<()> {
+    let committed = store.change_log().consumer();
+    let voice_model_changes = voice.subscribe_model_install_changes();
+    tokio::spawn(async move {
+        change_bridge::run(committed, tabs_changed, voice_model_changes, &bus, shutdown).await;
+    })
 }
 
 async fn sweep_inactive_scratch_dirs(store: Arc<SqliteStore>) {

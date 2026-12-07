@@ -8,10 +8,11 @@ use beamshift_contracts::{
     CreateDirectoryRequest, CreateDirectoryResponse, CreateMilestoneDependencyRequest,
     CreateMilestoneRequest, CreateProjectRequest, CreateTaskRelationRequest, CreateTaskRequest,
     CreateTaskSnippetRequest, DecideBoardDraftRequest, DecideHostCommandRequest, FsBrowseResponse,
-    HostCommandRecord, HostCommandSnapshotRecord, MilestoneDependencyRecord, MilestoneRecord,
-    OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, StopVmResponse,
-    TabSummary, TaskRecord, TaskRelationRecord, TaskSnippetRecord, UpdateMilestoneRequest,
-    UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
+    HealthStatus, HostCommandRecord, HostCommandSnapshotRecord, MilestoneDependencyRecord,
+    MilestoneRecord, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
+    StopVmResponse, TabSummary, TaskRecord, TaskRelationRecord, TaskSnippetRecord,
+    UpdateMilestoneRequest, UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse,
+    VoiceStatusResponse,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -269,6 +270,10 @@ pub async fn decide_draft(
 pub async fn delete_draft(id: i64) -> Result<(), ClientApiError> {
     let url = format!("/api/drafts/{id}");
     send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn fetch_health() -> Result<HealthStatus, ClientApiError> {
+    get_json("/health").await
 }
 
 pub async fn fetch_voice_status() -> Result<VoiceStatusResponse, ClientApiError> {

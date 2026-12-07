@@ -34,6 +34,7 @@ mod host_commands;
 mod icons;
 mod links;
 mod mobile_keys;
+mod server_identity;
 mod session_actions;
 mod sessions;
 mod shell;

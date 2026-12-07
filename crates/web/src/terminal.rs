@@ -29,10 +29,11 @@ use crate::mobile_keys::{MobileExtraKey, MobileKeysBar, MobileModifiers, Modifie
 use crate::theme::ThemeMode;
 use crate::voice::VoiceController;
 
-mod clipboard_write;
+mod osc52_copy;
 mod touch_gesture;
 mod touch_selection;
 
+use osc52_copy::Osc52ClipboardWriter;
 use touch_gesture::TouchGestureState;
 use touch_selection::{TouchSelectionLayout, TouchSelectionOverlay};
 
@@ -660,6 +661,7 @@ fn setup_terminal_effects(
     let canvas_ref = paste_ctx.canvas_ref;
     let browser_clipboard = paste_ctx.clipboard;
     let reconnect = StoredValue::new_local(Rc::new(RefCell::new(TermReconnectState::new())));
+    let osc52_copies = StoredValue::new_local(Osc52ClipboardWriter::default());
 
     let _theme_paint = Effect::new(move |_| {
         let mode = theme.get();
@@ -711,6 +713,7 @@ fn setup_terminal_effects(
                     theme_mode: theme.get_untracked(),
                     is_reconnect: same_tab,
                     ui,
+                    osc52_copies: osc52_copies.get_value(),
                 },
             );
             if live.is_none() {
@@ -1673,8 +1676,11 @@ fn encode_mouse_seq(code: u8, col: u16, row: u16, release: bool, sgr: bool) -> O
 }
 
 fn write_clipboard_text(text: String) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
     spawn_local(async move {
-        if let Err(failure) = clipboard_write::write_text_to_clipboard(&text).await {
+        if let Err(failure) = clipboard::write_text_to_clipboard(&window, &text).await {
             failure.report();
         }
     });
@@ -1838,11 +1844,11 @@ fn send_to_live_conn(conn: &RefCell<Option<LiveTermConn>>, message: &TermClientM
         .is_some_and(|live| live.send(message))
 }
 
-#[derive(Clone, Copy)]
 struct TermConnectOptions {
     theme_mode: ThemeMode,
     is_reconnect: bool,
     ui: TermUiSignals,
+    osc52_copies: Osc52ClipboardWriter,
 }
 
 fn connect_terminal_socket(
@@ -1899,6 +1905,7 @@ fn connect_terminal_socket(
 
     let msg_grid = Rc::clone(grid_rc);
     let msg_clipboard = Rc::clone(clipboard_rc);
+    let osc52_copies = options.osc52_copies;
     let ui = options.ui;
     let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
         let Some(text) = event.data().as_string() else {
@@ -1907,13 +1914,17 @@ fn connect_terminal_socket(
         let Ok(message) = serde_json::from_str::<TermServerMessage>(&text) else {
             return;
         };
-        if let TermServerMessage::ClipboardRequest { request_id, op } = message {
-            clipboard::handle_clipboard_request(request_id, op, &msg_clipboard);
-            return;
-        }
-        apply_server_message(&msg_grid, message, ui);
-        if let Some(canvas) = canvas_ref.try_get_untracked().flatten() {
-            paint_canvas(&canvas, &msg_grid.borrow());
+        match message {
+            TermServerMessage::ClipboardRequest { request_id, op } => {
+                clipboard::handle_clipboard_request(request_id, op, &msg_clipboard);
+            }
+            TermServerMessage::ClipboardCopy { text } => osc52_copies.write_latest(text),
+            message => {
+                apply_server_message(&msg_grid, message, ui);
+                if let Some(canvas) = canvas_ref.try_get_untracked().flatten() {
+                    paint_canvas(&canvas, &msg_grid.borrow());
+                }
+            }
         }
     });
 
@@ -2296,7 +2307,9 @@ fn apply_server_message(
             state.exited = Some(code);
             ui.exited_code.set(Some(code));
         }
-        TermServerMessage::ClipboardRequest { .. } | TermServerMessage::Unknown => {}
+        TermServerMessage::ClipboardRequest { .. }
+        | TermServerMessage::ClipboardCopy { .. }
+        | TermServerMessage::Unknown => {}
     }
 }
 

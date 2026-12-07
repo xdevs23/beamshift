@@ -370,6 +370,9 @@ pub enum TermServerMessage {
         request_id: String,
         op: ClipboardOp,
     },
+    ClipboardCopy {
+        text: String,
+    },
     #[serde(other)]
     Unknown,
 }

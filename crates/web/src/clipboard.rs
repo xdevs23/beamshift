@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod saved_focus;
+mod stream_write;
+mod text_write;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use beamshift_contracts::ClipboardOp;
-use js_sys::{Array, Date, Function, Object, Promise, Reflect};
+use js_sys::{Array, Date, Function, Promise, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    Blob, BlobPropertyBag, ClipboardEvent, Headers, Request, RequestInit, RequestMode, Response,
-    Window,
+    Blob, BlobPropertyBag, ClipboardEvent, Headers, Request, RequestInit, RequestMode,
+    VisibilityState, Window,
 };
+
+use stream_write::{serve_clear, serve_write};
+pub use text_write::write_text_to_clipboard;
 
 const CAPTURE_TTL_MS: f64 = 10_000.0;
 const UNFOCUSED_YIELD_MS: i32 = 60;
@@ -183,11 +190,13 @@ pub fn handle_clipboard_request(
             return;
         };
         let fresh = clipboard.fresh_snapshot();
-        let has_focus = window
-            .document()
-            .and_then(|doc| doc.has_focus().ok())
-            .unwrap_or(false);
-        if fresh.is_none() && !has_focus {
+        if matches!(op, ClipboardOp::Write { .. } | ClipboardOp::Clear) {
+            clipboard.clear_capture();
+            if is_page_hidden(&window) {
+                return;
+            }
+        }
+        if fresh.is_none() && !page_has_focus(&window) {
             sleep_ms(&window, UNFOCUSED_YIELD_MS).await;
         }
 
@@ -198,17 +207,24 @@ pub fn handle_clipboard_request(
             ClipboardOp::Read { mime } => {
                 serve_read(&window, &request_id, mime.as_deref(), fresh.as_ref()).await;
             }
-            ClipboardOp::Write { mime } => {
-                clipboard.clear_capture();
-                serve_write(&window, &request_id, &mime).await;
-            }
-            ClipboardOp::Clear => {
-                clipboard.clear_capture();
-                serve_clear(&window, &request_id).await;
-            }
+            ClipboardOp::Write { mime } => serve_write(&window, &request_id, &mime).await,
+            ClipboardOp::Clear => serve_clear(&window, &request_id).await,
             ClipboardOp::Unknown => {}
         }
     });
+}
+
+/// Whether the page holds focus, which browsers require before they let it write the clipboard.
+pub fn page_has_focus(window: &Window) -> bool {
+    window
+        .document()
+        .is_some_and(|document| document.has_focus().unwrap_or(false))
+}
+
+fn is_page_hidden(window: &Window) -> bool {
+    window
+        .document()
+        .is_none_or(|document| document.visibility_state() == VisibilityState::Hidden)
 }
 
 async fn serve_list_types(window: &Window, request_id: &str, fresh: Option<&CapturedClipboard>) {
@@ -259,82 +275,6 @@ async fn serve_read(
         Err(reason) => {
             post_error_status(window, request_id, &reason).await;
         }
-    }
-}
-
-async fn serve_write(window: &Window, request_id: &str, mime: &str) {
-    let url = format!("/api/clipboard/stream/{request_id}");
-    let init = RequestInit::new();
-    init.set_method("GET");
-    init.set_mode(RequestMode::SameOrigin);
-    let Ok(request) = Request::new_with_str_and_init(&url, &init) else {
-        return;
-    };
-    let Ok(resp_val) = JsFuture::from(window.fetch_with_request(&request)).await else {
-        post_done(window, request_id, Some("Failed to fetch clipboard stream")).await;
-        return;
-    };
-    let Ok(resp) = resp_val.dyn_into::<Response>() else {
-        post_done(
-            window,
-            request_id,
-            Some("Invalid clipboard stream response"),
-        )
-        .await;
-        return;
-    };
-    if resp.status() == 409 {
-        return;
-    }
-    if !resp.ok() {
-        post_done(
-            window,
-            request_id,
-            Some(&format!("Stream download failed ({})", resp.status())),
-        )
-        .await;
-        return;
-    }
-
-    let write_outcome = if base_mime(mime).to_ascii_lowercase().starts_with("text/") {
-        match resp.text().ok() {
-            Some(promise) => match JsFuture::from(promise).await {
-                Ok(val) => {
-                    let text = val.as_string().unwrap_or_default();
-                    let write_promise = window.navigator().clipboard().write_text(&text);
-                    JsFuture::from(write_promise)
-                        .await
-                        .map(|_| ())
-                        .map_err(|err| js_err_string(&err))
-                }
-                Err(err) => Err(js_err_string(&err)),
-            },
-            None => Err(String::from("Failed to read streamed clipboard text")),
-        }
-    } else {
-        match resp.blob().ok() {
-            Some(promise) => match JsFuture::from(promise).await {
-                Ok(val) => match val.dyn_into::<Blob>() {
-                    Ok(blob) => write_blob_via_api(window, base_mime(mime), &blob).await,
-                    Err(_) => Err(String::from("Stream did not produce a Blob")),
-                },
-                Err(err) => Err(js_err_string(&err)),
-            },
-            None => Err(String::from("Failed to read streamed clipboard blob")),
-        }
-    };
-
-    match write_outcome {
-        Ok(()) => post_done(window, request_id, None).await,
-        Err(reason) => post_done(window, request_id, Some(&reason)).await,
-    }
-}
-
-async fn serve_clear(window: &Window, request_id: &str) {
-    let promise = window.navigator().clipboard().write_text("");
-    match JsFuture::from(promise).await {
-        Ok(_) => post_done(window, request_id, None).await,
-        Err(err) => post_done(window, request_id, Some(&js_err_string(&err))).await,
     }
 }
 
@@ -479,35 +419,6 @@ async fn read_clipboard_items(window: &Window) -> Result<Array, String> {
         .await
         .map_err(|err| js_err_string(&err))?;
     Ok(Array::from(&items_val))
-}
-
-async fn write_blob_via_api(window: &Window, mime: &str, blob: &Blob) -> Result<(), String> {
-    let ctor = Reflect::get(window, &JsValue::from_str("ClipboardItem"))
-        .ok()
-        .and_then(|val| val.dyn_into::<Function>().ok())
-        .ok_or_else(|| String::from("ClipboardItem constructor unavailable"))?;
-    let entry_map = Object::new();
-    let _set = Reflect::set(&entry_map, &JsValue::from_str(mime), blob)
-        .map_err(|err| js_err_string(&err))?;
-    let ctor_args = Array::of1(&entry_map);
-    let item = Reflect::construct(&ctor, &ctor_args).map_err(|err| js_err_string(&err))?;
-
-    let clipboard = window.navigator().clipboard();
-    let write_fn = Reflect::get(&clipboard, &JsValue::from_str("write"))
-        .ok()
-        .and_then(|val| val.dyn_into::<Function>().ok())
-        .ok_or_else(|| String::from("navigator.clipboard.write unavailable"))?;
-    let items = Array::of1(&item);
-    let promise_val = write_fn
-        .call1(&clipboard, &items)
-        .map_err(|err| js_err_string(&err))?;
-    let promise: Promise = promise_val
-        .dyn_into()
-        .map_err(|_| String::from("navigator.clipboard.write did not return a Promise"))?;
-    let _resolved = JsFuture::from(promise)
-        .await
-        .map_err(|err| js_err_string(&err))?;
-    Ok(())
 }
 
 async fn post_blob_stream(window: &Window, request_id: &str, content_type: &str, blob: &Blob) {

@@ -3,6 +3,7 @@
 
 mod error;
 mod grid;
+mod osc52;
 mod registry;
 
 use std::collections::{HashMap, HashSet};
@@ -17,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Scroll;
-use alacritty_terminal::term::{Config as TermConfig, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config as TermConfig, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use beamshift_contracts::{ClipboardOp, TermRow, TermServerMessage};
 use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
@@ -26,12 +27,13 @@ use beamshift_core::terminal::{
     LaunchSpec, TabId, TabKind, TabMeta, TabState, TerminalBackend, TerminalSize,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 pub use error::PtyError;
 use grid::{GridDimensions, capture_frame};
+pub use osc52::ClipboardStoreUpdate;
 pub use registry::vm_data_dir;
 
 // Product decision: coalesce terminal bursts into ~60 Hz viewport diffs.
@@ -105,23 +107,25 @@ impl PtyRuntime {
         }
     }
 
-    /// Subscribes a WebSocket client to a live terminal tab, returning its current snapshot and
-    /// subsequent row-diff stream.
+    /// Subscribes a WebSocket client to a live terminal tab, returning its current snapshot, the
+    /// subsequent row-diff stream and the OSC 52 clipboard text stored after this call.
     ///
     /// # Errors
     /// Returns [`PtyError::TabNotFound`] if the tab does not exist.
-    pub fn subscribe(
-        &self,
-        id: &TabId,
-    ) -> Result<(TermServerMessage, broadcast::Receiver<TermServerMessage>), PtyError> {
+    pub fn subscribe(&self, id: &TabId) -> Result<TermSubscription, PtyError> {
         let session = self.get_session(id)?;
-        let rx = session.tx.subscribe();
+        let updates = session.tx.subscribe();
+        let clipboard_stores = session.clipboard_stores.subscribe();
         let snapshot = {
             let guard = lock_unpoison(&session.inner);
             let frame = capture_frame(&guard.term);
             frame.into_snapshot(guard.meta.title.clone())
         };
-        Ok((snapshot, rx))
+        Ok(TermSubscription {
+            snapshot,
+            updates,
+            clipboard_stores,
+        })
     }
 
     /// Dispatches an on-demand clipboard request to every browser connected to this tab.
@@ -361,6 +365,7 @@ impl TerminalBackend for PtyRuntime {
 
         let is_launch = watch_project_path.is_some();
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
+        let clipboard_stores = watch::Sender::new(None);
         let notify = Arc::new(Notify::new());
         let handle = Arc::new(SessionHandle {
             inner: Mutex::new(SessionInner {
@@ -381,6 +386,7 @@ impl TerminalBackend for PtyRuntime {
                 closed: false,
             }),
             tx,
+            clipboard_stores,
             notify: Arc::clone(&notify),
         });
 
@@ -579,9 +585,20 @@ impl TerminalBackend for PtyRuntime {
     }
 }
 
+/// A browser's view of one live terminal tab.
+pub struct TermSubscription {
+    /// The screen at subscription time.
+    pub snapshot: TermServerMessage,
+    /// Screen changes and other terminal messages after the snapshot.
+    pub updates: broadcast::Receiver<TermServerMessage>,
+    /// OSC 52 clipboard text stored after the subscription, with any earlier text marked seen.
+    pub clipboard_stores: watch::Receiver<Option<ClipboardStoreUpdate>>,
+}
+
 struct SessionHandle {
     inner: Mutex<SessionInner>,
     tx: broadcast::Sender<TermServerMessage>,
+    clipboard_stores: watch::Sender<Option<ClipboardStoreUpdate>>,
     notify: Arc<Notify>,
 }
 
@@ -650,6 +667,7 @@ enum TermSideEffect {
     Title(String),
     ResetTitle,
     PtyWrite(String),
+    ClipboardStore(String),
 }
 
 #[derive(Clone)]
@@ -663,6 +681,9 @@ impl EventListener for TermEventProxy {
             Event::Title(title) => TermSideEffect::Title(title),
             Event::ResetTitle => TermSideEffect::ResetTitle,
             Event::PtyWrite(text) => TermSideEffect::PtyWrite(text),
+            Event::ClipboardStore(ClipboardType::Clipboard, text) => {
+                TermSideEffect::ClipboardStore(text)
+            }
             _ => return,
         };
         lock_unpoison(&self.queue).push(effect);
@@ -805,6 +826,13 @@ fn spawn_reader_thread(mut ctx: ReaderContext) {
                                     TermSideEffect::PtyWrite(reply) => {
                                         let _written = guard.writer.write_all(reply.as_bytes());
                                         let _flushed = guard.writer.flush();
+                                    }
+                                    TermSideEffect::ClipboardStore(text) => {
+                                        osc52::publish_clipboard_store(
+                                            &ctx.tab_id,
+                                            &ctx.handle.clipboard_stores,
+                                            text,
+                                        );
                                     }
                                 }
                             }

@@ -9,12 +9,12 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlCanvasElement, MouseEvent, PointerEvent};
 
-use super::clipboard_write::write_text_to_clipboard;
 use super::{
     CELL_HEIGHT_PX, CellPos, SelectionOrigin, SelectionState, TermGridState, clear_grid_selection,
     extract_selection_text, float_to_u16, paint_canvas, warn_terminal_failure,
     widen_to_whole_glyphs,
 };
+use crate::clipboard;
 use crate::icons::{IconClose, IconCopy};
 use crate::styles::POP_SHEET;
 
@@ -369,7 +369,10 @@ impl SelectionTarget {
         };
         let canvas_ref = self.canvas_ref;
         spawn_local(async move {
-            match write_text_to_clipboard(&text).await {
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            match clipboard::write_text_to_clipboard(&window, &text).await {
                 Ok(()) => {
                     let unchanged = grid.borrow().selection == copied_selection;
                     if unchanged {

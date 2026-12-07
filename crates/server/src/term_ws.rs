@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{TermClientMessage, TermServerMessage};
 use beamshift_core::terminal::{TabId, TerminalBackend, TerminalSize};
+use beamshift_pty::{ClipboardStoreUpdate, TermSubscription};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, warn};
@@ -20,25 +21,26 @@ pub async fn upgrade(
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
     let id = TabId::new(tab_id);
-    let Ok((snapshot, rx)) = context.pty.subscribe(&id) else {
+    let Ok(subscription) = context.pty.subscribe(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    upgrade.on_upgrade(move |socket| serve_terminal(socket, id, snapshot, rx, context))
+    upgrade.on_upgrade(move |socket| serve_terminal(socket, id, subscription, context))
 }
 
 async fn serve_terminal(
     socket: WebSocket,
     tab_id: TabId,
-    initial_snapshot: TermServerMessage,
-    mut rx: tokio::sync::broadcast::Receiver<TermServerMessage>,
+    subscription: TermSubscription,
     context: Arc<ServerContext>,
 ) {
+    let TermSubscription {
+        snapshot,
+        updates: mut rx,
+        clipboard_stores: mut clipboard_rx,
+    } = subscription;
     let (mut sink, mut stream) = socket.split();
 
-    if send_term_message(&mut sink, &initial_snapshot)
-        .await
-        .is_err()
-    {
+    if send_term_message(&mut sink, &snapshot).await.is_err() {
         return;
     }
 
@@ -79,9 +81,9 @@ async fn serve_terminal(
                     }
                     Err(RecvError::Lagged(_)) => {
                         match context.pty.subscribe(&tab_id) {
-                            Ok((fresh_snapshot, fresh_rx)) => {
-                                rx = fresh_rx;
-                                if send_term_message(&mut sink, &fresh_snapshot).await.is_err() {
+                            Ok(fresh) => {
+                                rx = fresh.updates;
+                                if send_term_message(&mut sink, &fresh.snapshot).await.is_err() {
                                     break;
                                 }
                             }
@@ -89,6 +91,17 @@ async fn serve_terminal(
                         }
                     }
                     Err(RecvError::Closed) => break,
+                }
+            }
+            stored = clipboard_rx.changed() => {
+                if stored.is_err() {
+                    break;
+                }
+                let latest = clipboard_rx.borrow_and_update().clone();
+                if let Some(update) = latest
+                    && send_clipboard_store(&mut sink, &tab_id, &update).await.is_err()
+                {
+                    break;
                 }
             }
         }
@@ -120,6 +133,18 @@ fn handle_client_message(context: &ServerContext, tab_id: &TabId, text: &str) {
             }
         }
     }
+}
+
+async fn send_clipboard_store(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    tab_id: &TabId,
+    update: &ClipboardStoreUpdate,
+) -> Result<(), ()> {
+    debug!(tab = %tab_id, seq = update.seq, "forwarding OSC 52 clipboard text");
+    let message = TermServerMessage::ClipboardCopy {
+        text: String::from(&*update.text),
+    };
+    send_term_message(sink, &message).await
 }
 
 async fn send_term_message(

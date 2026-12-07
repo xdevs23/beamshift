@@ -7,7 +7,14 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Duration;
+
+mod vm_file_receive;
+
+pub use vm_file_receive::{
+    UploadFileName, VmFileWriteRequest, receive_file_from_bridge, remove_leftover_partial_uploads,
+};
 
 const DEFAULT_CONFIG_PATH: &str = "/run/isolated-vm-host/beamshift-clipboard.json";
 const CONFIG_ENV_VAR: &str = "BEAMSHIFT_CLIPBOARD_CONFIG";
@@ -46,6 +53,32 @@ pub struct VmFileRequest {
     pub max_bytes: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VmFileCommand {
+    Read(VmFileRequest),
+    Write(VmFileWriteRequest),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmFileAction {
+    Read,
+    Write,
+}
+
+impl FromStr for VmFileAction {
+    type Err = ShimError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "read" => Ok(Self::Read),
+            "write" => Ok(Self::Write),
+            other => Err(ShimError::Protocol {
+                detail: format!("poll response has unknown action {other:?}"),
+            }),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ShimError {
     ConfigMissing { path: PathBuf },
@@ -55,6 +88,9 @@ pub enum ShimError {
     Protocol { detail: String },
     Empty,
     Server { status: u16, detail: String },
+    UploadDirectory { path: PathBuf, source: io::Error },
+    UploadDirectoryNotPrivate { path: PathBuf },
+    SaveUpload { path: PathBuf, source: io::Error },
 }
 
 impl fmt::Display for ShimError {
@@ -79,11 +115,41 @@ impl fmt::Display for ShimError {
                     write!(f, "{detail}")
                 }
             }
+            Self::UploadDirectory { path, source } => {
+                write!(
+                    f,
+                    "failed to prepare upload directory {}: {source}",
+                    path.display()
+                )
+            }
+            Self::UploadDirectoryNotPrivate { path } => write!(
+                f,
+                "upload directory {} is not a directory owned by this user",
+                path.display()
+            ),
+            Self::SaveUpload { path, source } => {
+                write!(f, "failed to save upload {}: {source}", path.display())
+            }
         }
     }
 }
 
-impl std::error::Error for ShimError {}
+impl std::error::Error for ShimError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Connect { source, .. }
+            | Self::Io { source }
+            | Self::UploadDirectory { source, .. }
+            | Self::SaveUpload { source, .. } => Some(source),
+            Self::ConfigMissing { .. }
+            | Self::ConfigInvalid { .. }
+            | Self::Protocol { .. }
+            | Self::Empty
+            | Self::Server { .. }
+            | Self::UploadDirectoryNotPrivate { .. } => None,
+        }
+    }
+}
 
 /// Loads the clipboard bridge endpoint URL and bearer token from the protected runtime JSON file.
 ///
@@ -250,11 +316,11 @@ pub fn post_empty(config: &ClipboardConfig, sub_path: &str) -> Result<(), ShimEr
     Ok(())
 }
 
-/// Polls the Beamshift server for the next pending VM file stream request.
+/// Polls the Beamshift server for the next pending VM file command.
 ///
 /// # Errors
 /// Returns [`ShimError`] on transport, protocol, or server errors.
-pub fn poll_vm_file_request(config: &ClipboardConfig) -> Result<Option<VmFileRequest>, ShimError> {
+pub fn poll_vm_file_command(config: &ClipboardConfig) -> Result<Option<VmFileCommand>, ShimError> {
     let mut stream = connect_bridge_with_timeout(&config.url, POLL_READ_TIMEOUT, IO_TIMEOUT)?;
     let full_path = join_vm_files_path(&config.url.base_path, "/poll");
     let host_header = format_host_header(&config.url);
@@ -287,21 +353,37 @@ pub fn poll_vm_file_request(config: &ClipboardConfig) -> Result<Option<VmFileReq
     let text = String::from_utf8(body).map_err(|_| ShimError::Protocol {
         detail: String::from("poll response was not valid UTF-8"),
     })?;
-    let request_id =
-        extract_json_string_field(&text, "request_id").ok_or_else(|| ShimError::Protocol {
-            detail: String::from("poll response missing request_id"),
-        })?;
-    let path = extract_json_string_field(&text, "path").ok_or_else(|| ShimError::Protocol {
-        detail: String::from("poll response missing path"),
-    })?;
-    let max_bytes =
-        extract_json_string_field(&text, "max_bytes").and_then(|value| value.parse::<u64>().ok());
+    parse_vm_file_command(&text).map(Some)
+}
 
-    Ok(Some(VmFileRequest {
-        request_id,
-        path,
-        max_bytes,
-    }))
+fn parse_vm_file_command(text: &str) -> Result<VmFileCommand, ShimError> {
+    let action = require_poll_field(text, "action")?.parse::<VmFileAction>()?;
+    let request_id = require_poll_field(text, "request_id")?;
+    match action {
+        VmFileAction::Read => {
+            let path = require_poll_field(text, "path")?;
+            let max_bytes = extract_json_string_field(text, "max_bytes")
+                .and_then(|value| value.parse::<u64>().ok());
+            Ok(VmFileCommand::Read(VmFileRequest {
+                request_id,
+                path,
+                max_bytes,
+            }))
+        }
+        VmFileAction::Write => {
+            let filename = require_poll_field(text, "filename")?.parse::<UploadFileName>()?;
+            Ok(VmFileCommand::Write(VmFileWriteRequest {
+                request_id,
+                filename,
+            }))
+        }
+    }
+}
+
+fn require_poll_field(text: &str, key: &str) -> Result<String, ShimError> {
+    extract_json_string_field(text, key).ok_or_else(|| ShimError::Protocol {
+        detail: format!("poll response missing {key}"),
+    })
 }
 
 /// Streams a local file directly from disk to the Beamshift bridge in bounded chunks.

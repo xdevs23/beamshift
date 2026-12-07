@@ -3,6 +3,8 @@
 
 mod api;
 mod assets;
+mod attachment_name;
+mod attachments_api;
 mod auth;
 mod board_api;
 mod board_drafts_api;
@@ -18,6 +20,7 @@ mod hostdo_api;
 mod hostdo_hub;
 mod hostdo_listener;
 mod hostdo_wire;
+mod local_attachments;
 mod private_files;
 mod routes;
 mod tcp_listener;
@@ -36,6 +39,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use axum::Router;
 use beamshift_core::change::ChangeBus;
 use beamshift_core::host_command::HostCommandStore;
 use beamshift_core::store::Database;
@@ -43,6 +47,8 @@ use beamshift_pty::{ClipboardLifecycle, PtyRuntime, VmToolchain};
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
 use clap::Parser;
+use rustls::ServerConfig;
+use tokio::net::TcpListener;
 use tokio::signal;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -53,6 +59,7 @@ use clipboard::ClipboardBroker;
 use error::ServerError;
 use hostdo_hub::HostdoHub;
 use hostdo_listener::ApprovalSocket;
+use local_attachments::LocalAttachmentStore;
 use routes::{ServerContext, build_router};
 use tcp_listener::bind_tcp_listener;
 use vm_bridge::VmBridgeListener;
@@ -138,6 +145,9 @@ async fn run(args: Args) -> Result<(), ServerError> {
     });
     let hostdo = Arc::new(HostdoHub::new(Arc::clone(&store)));
     let hostdo_server = tokio::spawn(Arc::clone(&hostdo).serve(approval_socket, shutdown.clone()));
+    let local_attachments = Arc::new(
+        LocalAttachmentStore::open(data_dir.join("uploads")).map_err(ServerError::Attachments)?,
+    );
     let voice = Arc::new(VoiceRuntime::new(&data_dir));
     let voice_reaper = voice.spawn_idle_reaper(shutdown.clone());
 
@@ -147,6 +157,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
         bus,
         clipboard: Arc::clone(&clipboard),
         vm_files: Arc::new(VmFileBroker::new()),
+        local_attachments: Arc::clone(&local_attachments),
         hostdo,
         voice,
         fonts_dir,
@@ -166,20 +177,12 @@ async fn run(args: Args) -> Result<(), ServerError> {
         "beamshift-server listening"
     );
 
-    let serve_result = match tls_config {
-        Some(config) => {
-            tls::serve(listener, config, router, shutdown.clone()).await;
-            Ok(())
-        }
-        None => axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown.clone().cancelled_owned())
-            .await
-            .map_err(|source| ServerError::Serve { source }),
-    };
+    let serve_result = serve_router(listener, tls_config, router, shutdown.clone()).await;
     shutdown.cancel();
 
     pty.shutdown_all();
     clipboard.cleanup_all();
+    local_attachments.remove_all().await;
     if let Err(err) = change_bridge.await {
         error!(%err, "change bridge task ended abnormally");
     }
@@ -198,6 +201,24 @@ async fn run(args: Args) -> Result<(), ServerError> {
         error!(%err, "shutdown signal watcher task ended abnormally");
     }
     serve_result
+}
+
+async fn serve_router(
+    listener: TcpListener,
+    tls_config: Option<Arc<ServerConfig>>,
+    router: Router,
+    shutdown: CancellationToken,
+) -> Result<(), ServerError> {
+    match tls_config {
+        Some(config) => {
+            tls::serve(listener, config, router, shutdown).await;
+            Ok(())
+        }
+        None => axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+            .map_err(|source| ServerError::Serve { source }),
+    }
 }
 
 async fn resolve_clipboard_base_url(

@@ -387,13 +387,15 @@ pub async fn close_tab(
     State(context): State<Arc<ServerContext>>,
     Path(tab_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    let tab_id = TabId::new(tab_id);
     let closed = context
         .pty
-        .close_tab(&TabId::new(tab_id))
+        .close_tab(&tab_id)
         .map_err(|err| ApiError::from_pty(&err))?;
     if !closed {
         return Err(ApiError::not_found("tab_not_found", "Tab not found."));
     }
+    context.local_attachments.release_tab(&tab_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -273,7 +273,7 @@
       } ''
         mkdir -p "$out/bin" build
         rustc --edition 2024 -O --crate-type lib --crate-name beamshift_clipboard_shim \
-          ${./crates/clipboard-shim/src/lib.rs} --out-dir build
+          ${./crates/clipboard-shim/src}/lib.rs --out-dir build
         rustc --edition 2024 -O --crate-name wl_paste \
           ${./crates/clipboard-shim/src/bin/wl_paste.rs} \
           --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \

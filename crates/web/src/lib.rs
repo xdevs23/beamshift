@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 
 mod api;
+mod attachment_drop;
+mod attachments;
+mod attachments_ui;
 mod board;
 mod board_blocked_filter;
 mod board_card_meta;
@@ -25,6 +28,7 @@ mod board_state;
 mod board_subtasks;
 mod browser;
 mod clipboard;
+mod float_convert;
 mod host_command_card;
 mod host_commands;
 mod icons;
@@ -53,6 +57,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
+use attachments::AttachmentController;
 use board::BoardStage;
 use browser::ProjectFormSheet;
 use host_commands::{HostCommandsCtx, setup_host_commands_loader};
@@ -223,6 +228,7 @@ fn App() -> impl IntoView {
     let has_detached_vms = Memo::new(move |_| !detached_vms.get().is_empty());
 
     let voice = VoiceController::new(current_stage, active_tab_id);
+    let attachments = AttachmentController::new(current_stage, active_tab_id, show_toast);
     install_voice_hotkey(voice, url_state, active_tab_id);
 
     setup_title_sync(active_project);
@@ -362,6 +368,7 @@ fn App() -> impl IntoView {
                             on_backdrop_click=close_popovers
                             on_toast=show_toast
                             voice=voice
+                            attachments=attachments
                         />
                     </Show>
                 }
@@ -369,7 +376,7 @@ fn App() -> impl IntoView {
             }}
 
             <TopIslands ctx=top_ctx />
-            <TerminalTabsBar ctx=term_bar_ctx />
+            <TerminalTabsBar ctx=term_bar_ctx attachments=attachments />
         </WorkspaceSplit>
 
         <ProjectFormSheet

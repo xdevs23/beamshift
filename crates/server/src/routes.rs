@@ -19,6 +19,7 @@ use tracing::error;
 
 use crate::api;
 use crate::assets;
+use crate::attachments_api;
 use crate::auth;
 use crate::board_api;
 use crate::board_drafts_api;
@@ -29,6 +30,7 @@ use crate::clipboard::{self, ClipboardBroker};
 use crate::files_api;
 use crate::hostdo_api;
 use crate::hostdo_hub::HostdoHub;
+use crate::local_attachments::LocalAttachmentStore;
 use crate::term_ws;
 use crate::vm_files::{self, VmFileBroker};
 use crate::voice_ws;
@@ -40,6 +42,7 @@ pub struct ServerContext {
     pub bus: Arc<ChangeHub>,
     pub clipboard: Arc<ClipboardBroker>,
     pub vm_files: Arc<VmFileBroker>,
+    pub local_attachments: Arc<LocalAttachmentStore>,
     pub hostdo: Arc<HostdoHub>,
     pub voice: Arc<VoiceRuntime>,
     pub fonts_dir: Option<PathBuf>,
@@ -87,6 +90,10 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .merge(board_routes())
         .route("/api/tabs", get(api::list_tabs))
         .route("/api/tabs/{id}", delete(api::close_tab))
+        .route(
+            "/api/tabs/{id}/attachments",
+            post(attachments_api::upload_attachment),
+        )
         .route("/api/fs/browse", get(api::browse_fs))
         .route("/api/vms", get(api::list_vms))
         .route("/api/vms/{vm_id}/stop", post(api::stop_vm))
@@ -125,6 +132,14 @@ fn vm_bridge_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/vm-files/stream/{request_id}",
             post(vm_files::upload_stream),
+        )
+        .route(
+            "/api/vm-files/receive/{request_id}",
+            get(vm_files::receive_upload_stream),
+        )
+        .route(
+            "/api/vm-files/done/{request_id}",
+            post(vm_files::receive_upload_done),
         )
 }
 

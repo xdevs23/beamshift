@@ -9,6 +9,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{Event, MediaQueryList, PointerEvent};
 
+use crate::attachments::AttachmentController;
+use crate::attachments_ui::AttachFilesMobile;
 use crate::icons::{IconArrowDown, IconArrowLeft, IconArrowRight, IconArrowUp, IconKeyboard};
 use crate::voice::VoiceController;
 use crate::voice_capture::warn_browser_failure;
@@ -200,6 +202,7 @@ pub fn MobileKeysBar(
     set_collapsed: WriteSignal<bool>,
     on_key: Callback<MobileExtraKey>,
     voice: VoiceController,
+    attachments: AttachmentController,
     active_tab_id: Memo<Option<String>>,
 ) -> impl IntoView {
     let slot_ref = NodeRef::<html::Div>::new();
@@ -303,8 +306,9 @@ pub fn MobileKeysBar(
             <CollapsedModifierBadge modifiers=modifiers collapsed=collapsed />
 
             <Show when=move || collapsed.get() && !dragging.get() && active_tab_id.get().is_some()>
-                <div class="absolute left-[66px] bottom-[5px] z-20">
+                <div class="absolute left-[66px] bottom-[5px] z-20 flex items-center gap-2">
                     <VoiceCompanionMobile voice=voice active_tab_id=active_tab_id />
+                    <AttachFilesMobile attachments=attachments active_tab_id=active_tab_id />
                 </div>
             </Show>
         </div>

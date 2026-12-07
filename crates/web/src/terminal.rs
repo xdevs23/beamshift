@@ -20,7 +20,10 @@ use web_sys::{
     ResizeObserver, WebSocket, WheelEvent, Window,
 };
 
+use crate::attachment_drop::{FileDropOverlay, FileDropZone};
+use crate::attachments::AttachmentController;
 use crate::clipboard::{self, BrowserClipboard, PasteMode};
+use crate::float_convert::{float_to_u16, float_to_u32};
 use crate::links::{self, LinkHit, LinkTarget};
 use crate::mobile_keys::{MobileExtraKey, MobileKeysBar, MobileModifiers, ModifierFlags};
 use crate::theme::ThemeMode;
@@ -187,12 +190,10 @@ struct LiveTermConn {
 }
 
 impl LiveTermConn {
-    fn send(&self, msg: &TermClientMessage) {
-        if self.socket.ready_state() == WebSocket::OPEN
-            && let Ok(encoded) = serde_json::to_string(msg)
-        {
-            let _sent = self.socket.send_with_str(&encoded);
-        }
+    fn send(&self, msg: &TermClientMessage) -> bool {
+        self.socket.ready_state() == WebSocket::OPEN
+            && serde_json::to_string(msg)
+                .is_ok_and(|encoded| self.socket.send_with_str(&encoded).is_ok())
     }
 
     fn close(self) {
@@ -390,6 +391,7 @@ pub fn TerminalStage(
     on_backdrop_click: Callback<()>,
     on_toast: Callback<(String, bool)>,
     voice: VoiceController,
+    attachments: AttachmentController,
 ) -> impl IntoView {
     let canvas_ref = NodeRef::<html::Canvas>::new();
     let paste_ref = NodeRef::<html::Div>::new();
@@ -420,27 +422,15 @@ pub fn TerminalStage(
         ui,
     );
 
-    let _rail_resize = Effect::new(move |prev: Option<bool>| {
-        let now = keys_collapsed.get();
-        if prev.is_some() {
-            schedule_canvas_resync(canvas_ref, grid, conn);
-        }
-        now
-    });
+    resync_canvas_when_keys_toggle(keys_collapsed, canvas_ref, grid, conn);
 
-    let on_focus_change = Callback::new(move |focused: bool| {
-        let Some(state) = grid.try_get_value() else {
-            return;
-        };
-        state.borrow_mut().focused = focused;
-        if let Some(canvas) = canvas_ref.try_get_untracked().flatten() {
-            paint_canvas(&canvas, &state.borrow());
-        }
-    });
+    let on_focus_change = Callback::new(build_focus_handler(canvas_ref, grid));
 
     let on_mobile_key = Callback::new(move |key: MobileExtraKey| {
         handle_mobile_extra_key(key, modifiers, canvas_ref, grid, conn);
     });
+
+    let file_drop = connect_attachment_input(attachments, tab_id, grid, conn);
 
     view! {
         <main
@@ -450,6 +440,10 @@ pub fn TerminalStage(
                 handle_stage_click(canvas_ref, paste_ref, grid);
             }
             on:mouseup=move |event| handle_mouse_up(&event, canvas_ref, grid, conn)
+            on:dragenter=move |event| file_drop.handle_drag_enter(&event)
+            on:dragover=move |event| FileDropZone::handle_drag_over(&event)
+            on:dragleave=move |event| file_drop.handle_drag_leave(&event)
+            on:drop=move |event| file_drop.handle_drop(&event)
         >
             <TerminalInputSink
                 paste_ctx=paste_ctx
@@ -485,11 +479,57 @@ pub fn TerminalStage(
                 set_collapsed=set_keys_collapsed
                 on_key=on_mobile_key
                 voice=voice
+                attachments=attachments
                 active_tab_id=tab_id
             />
             <TerminalOverlays hovered_url=hovered_url exited_code=exited_code />
+            <FileDropOverlay active=file_drop.active />
         </main>
     }
+}
+
+fn build_focus_handler(
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+) -> impl Fn(bool) + Copy + 'static {
+    move |focused: bool| {
+        let Some(state) = grid.try_get_value() else {
+            return;
+        };
+        state.borrow_mut().focused = focused;
+        if let Some(canvas) = canvas_ref.try_get_untracked().flatten() {
+            paint_canvas(&canvas, &state.borrow());
+        }
+    }
+}
+
+fn resync_canvas_when_keys_toggle(
+    keys_collapsed: ReadSignal<bool>,
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    let _rail_resize = Effect::new(move |prev: Option<bool>| {
+        let now = keys_collapsed.get();
+        if prev.is_some() {
+            schedule_canvas_resync(canvas_ref, grid, conn);
+        }
+        now
+    });
+}
+
+fn connect_attachment_input(
+    attachments: AttachmentController,
+    tab_id: Memo<Option<String>>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) -> FileDropZone {
+    attachments.connect_terminal(Callback::new(move |paths: String| {
+        grid.try_get_value()
+            .zip(conn.try_get_value())
+            .is_some_and(|(grid, conn)| send_pasted_text(&grid, &conn, paths))
+    }));
+    FileDropZone::new(attachments, tab_id)
 }
 
 #[component]
@@ -943,7 +983,7 @@ fn send_sink_input(
     };
     let data = encode(mods);
     clear_grid_selection(canvas_ref, &grid);
-    send_to_live_conn(&conn, &TermClientMessage::Input { data });
+    send_or_report_dropped(&conn, &TermClientMessage::Input { data });
 }
 
 fn handle_keydown_event(
@@ -1030,7 +1070,7 @@ fn trigger_agent_paste_capture(
             paste_mode.set(PasteMode::DirectPtyText);
             focus_terminal_input(paste_ctx.paste_ref);
             if paste_seq.get() == before {
-                send_to_live_conn(
+                send_or_report_dropped(
                     &conn_rc,
                     &TermClientMessage::Input {
                         data: String::from("\x16"),
@@ -1081,8 +1121,9 @@ fn read_clipboard_fallback(
         if let Ok(value) = JsFuture::from(promise).await
             && let Some(text) = value.as_string()
             && !text.is_empty()
+            && !send_pasted_text(&grid, &conn, text)
         {
-            send_pasted_text(&grid, &conn, text);
+            report_dropped_message();
         }
     });
 }
@@ -1133,21 +1174,23 @@ fn handle_paste_event(
     else {
         return;
     };
-    send_pasted_text(&grid.get_value(), &conn.get_value(), text);
+    if !send_pasted_text(&grid.get_value(), &conn.get_value(), text) {
+        report_dropped_message();
+    }
 }
 
 fn send_pasted_text(
     grid: &RefCell<TermGridState>,
     conn: &RefCell<Option<LiveTermConn>>,
     text: String,
-) {
+) -> bool {
     let bracketed = grid.borrow().modes.bracketed_paste();
     let payload = if bracketed {
         format!("\x1b[200~{text}\x1b[201~")
     } else {
         text
     };
-    send_to_live_conn(conn, &TermClientMessage::Input { data: payload });
+    send_to_live_conn(conn, &TermClientMessage::Input { data: payload })
 }
 
 fn handle_stage_click(
@@ -1224,9 +1267,7 @@ fn send_scroll_steps(
         TermClientMessage::Scroll { delta: steps }
     };
 
-    if let Some(live) = conn.borrow().as_ref() {
-        live.send(&msg);
-    }
+    send_or_report_dropped(conn, &msg);
 }
 
 fn handle_mouse_down(
@@ -1776,13 +1817,25 @@ fn send_terminal_message(
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
     message: &TermClientMessage,
 ) {
-    conn.with_value(|slot| send_to_live_conn(slot, message));
+    conn.with_value(|slot| send_or_report_dropped(slot, message));
 }
 
-fn send_to_live_conn(conn: &RefCell<Option<LiveTermConn>>, message: &TermClientMessage) {
-    if let Some(live) = conn.borrow().as_ref() {
-        live.send(message);
+fn send_or_report_dropped(conn: &RefCell<Option<LiveTermConn>>, message: &TermClientMessage) {
+    if !send_to_live_conn(conn, message) {
+        report_dropped_message();
     }
+}
+
+fn report_dropped_message() {
+    web_sys::console::warn_1(&JsValue::from_str(
+        "terminal: message dropped because the terminal is not connected",
+    ));
+}
+
+fn send_to_live_conn(conn: &RefCell<Option<LiveTermConn>>, message: &TermClientMessage) -> bool {
+    conn.borrow()
+        .as_ref()
+        .is_some_and(|live| live.send(message))
 }
 
 #[derive(Clone, Copy)]
@@ -2119,7 +2172,7 @@ fn refit_terminal_canvas(
         return;
     };
     let (cols, rows) = fit_canvas_and_measure(&canvas, grid);
-    send_to_live_conn(conn, &TermClientMessage::Resize { cols, rows });
+    send_or_report_dropped(conn, &TermClientMessage::Resize { cols, rows });
     paint_canvas(&canvas, &grid.borrow());
 }
 
@@ -2710,16 +2763,4 @@ fn get_ctx(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
         .ok()
         .flatten()
         .and_then(|obj| obj.dyn_into::<CanvasRenderingContext2d>().ok())
-}
-
-fn float_to_u32(value: f64) -> u32 {
-    if !value.is_finite() || value <= 0.0 {
-        return 0;
-    }
-    let clamped = value.min(f64::from(u32::MAX)).trunc();
-    format!("{clamped:.0}").parse::<u32>().unwrap_or(u32::MAX)
-}
-
-fn float_to_u16(value: f64) -> u16 {
-    u16::try_from(float_to_u32(value)).unwrap_or(u16::MAX)
 }

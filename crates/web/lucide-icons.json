@@ -20,6 +20,8 @@
     {"component": "IconMonitor", "lucide_name": "monitor"},
     {"component": "IconStop", "lucide_name": "square"},
     {"component": "IconMic", "lucide_name": "mic"},
+    {"component": "IconPaperclip", "lucide_name": "paperclip"},
+    {"component": "IconUpload", "lucide_name": "upload"},
     {"component": "IconAlertCircle", "lucide_name": "circle-exclamation-point"},
     {"component": "IconArrowLeft", "lucide_name": "arrow-left"},
     {"component": "IconArrowUp", "lucide_name": "arrow-up"},

@@ -358,7 +358,7 @@ async fn read_text(response: &Response) -> Result<String, ClientApiError> {
     value.as_string().ok_or(ClientApiError::InvalidResponse)
 }
 
-fn parse_server_error(status: u16, body: &str) -> ClientApiError {
+pub(crate) fn parse_server_error(status: u16, body: &str) -> ClientApiError {
     let message = serde_json::from_str::<ApiErrorResponse>(body).map_or_else(
         |_| format!("Request failed with status {status}."),
         |err| err.message,
@@ -366,7 +366,7 @@ fn parse_server_error(status: u16, body: &str) -> ClientApiError {
     ClientApiError::Server { status, message }
 }
 
-fn encode_path_segment(value: &str) -> String {
+pub(crate) fn encode_path_segment(value: &str) -> String {
     js_sys::encode_uri_component(value)
         .as_string()
         .unwrap_or_else(|| value.to_owned())

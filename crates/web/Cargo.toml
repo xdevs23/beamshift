@@ -48,6 +48,7 @@ web-sys = { workspace = true, features = [
     "EventTarget",
     "File",
     "FileList",
+    "FileSystemEntry",
     "GainNode",
     "Headers",
     "History",
@@ -72,6 +73,7 @@ web-sys = { workspace = true, features = [
     "Navigator",
     "Node",
     "PointerEvent",
+    "ProgressEvent",
     "Request",
     "RequestInit",
     "RequestMode",
@@ -88,6 +90,9 @@ web-sys = { workspace = true, features = [
     "WheelEvent",
     "Window",
     "Worklet",
+    "XmlHttpRequest",
+    "XmlHttpRequestEventTarget",
+    "XmlHttpRequestUpload",
 ] }
 
 [build-dependencies]

@@ -58,3 +58,20 @@ pub const FIELD: &str = "bg-field text-[13.5px] max-md:text-[15px] leading-[1.5]
 pub const MENU_SEPARATOR: &str = "h-px mx-1.5 my-1 bg-border";
 
 pub const FILTER_TOGGLE: &str = "inline-flex items-center gap-[7px] min-h-9 pl-3 pr-2.5 rounded-[9px] text-[13px] font-medium whitespace-nowrap text-text-muted shadow-[inset_0_0_0_1px_var(--border)] hover:bg-hover hover:text-text-strong aria-pressed:bg-active aria-pressed:text-text-strong aria-pressed:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+pub const COMPANION_MOTION: &str = "[interpolate-size:allow-keywords] motion-safe:transition-[width,padding,background-color,color,box-shadow] motion-safe:duration-300 motion-safe:ease-out";
+
+pub const COMPANION_FOCUS: &str =
+    "focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+pub const COMPANION_DESKTOP_BASE: &str = "h-9 rounded-[9px] inline-flex items-center justify-center gap-2 overflow-hidden whitespace-nowrap text-[13px] font-medium select-none";
+
+pub const COMPANION_DESKTOP_IDLE: &str =
+    "w-9 text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer";
+
+pub const COMPANION_DESKTOP_BUSY: &str =
+    "w-auto px-2.5 bg-active text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)]";
+
+pub const COMPANION_MOBILE_BASE: &str = "h-11 min-w-[44px] rounded-[11px] inline-flex items-center justify-center gap-2 overflow-hidden whitespace-nowrap text-[13px] font-medium backdrop-blur-2xl select-none cursor-pointer";
+
+pub const COMPANION_MOBILE_GLASS: &str = "bg-glass-fill text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_14px_32px_-12px_var(--shade)]";

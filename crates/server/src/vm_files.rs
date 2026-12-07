@@ -20,6 +20,10 @@ use uuid::Uuid;
 use crate::clipboard::ClipboardBroker;
 use crate::routes::ServerContext;
 
+mod upload;
+
+pub use upload::{VmUploadFailure, receive_upload_done, receive_upload_stream};
+
 const POLL_HOLD_TIMEOUT: Duration = Duration::from_secs(25);
 const STREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const VM_QUEUE_CAPACITY: usize = 16;
@@ -30,11 +34,18 @@ const HEADER_FILE_SIZE: &str = "x-beamshift-file-size";
 const HEADER_FILE_NAME: &str = "x-beamshift-file-name";
 
 #[derive(Debug, Clone, Serialize)]
-struct VmFileCommand {
-    request_id: String,
-    path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_bytes: Option<String>,
+#[serde(tag = "action", rename_all = "snake_case")]
+enum VmFileCommand {
+    Read {
+        request_id: String,
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<String>,
+    },
+    Write {
+        request_id: String,
+        filename: String,
+    },
 }
 
 struct VmQueue {
@@ -89,6 +100,7 @@ struct PendingVmFile {
 pub struct VmFileBroker {
     queues: Mutex<HashMap<String, VmQueue>>,
     pending: Mutex<HashMap<String, PendingVmFile>>,
+    uploads: Mutex<HashMap<String, upload::PendingVmUpload>>,
 }
 
 impl Default for VmFileBroker {
@@ -103,6 +115,7 @@ impl VmFileBroker {
         Self {
             queues: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            uploads: Mutex::new(HashMap::new()),
         }
     }
 
@@ -168,7 +181,7 @@ impl VmFileBroker {
             },
         );
 
-        let command = VmFileCommand {
+        let command = VmFileCommand::Read {
             request_id: request_id.clone(),
             path: path.to_owned(),
             max_bytes: preview_max_bytes.map(|limit| limit.to_string()),
@@ -306,7 +319,7 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     (!token.is_empty()).then_some(token)
 }
 
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get(name)
         .and_then(|val| val.to_str().ok())
@@ -314,7 +327,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|val| !val.is_empty())
 }
 
-fn percent_decode_utf8(input: &str) -> Option<String> {
+pub(crate) fn percent_decode_utf8(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;

@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use leptos::prelude::*;
+use wasm_bindgen::JsValue;
+use web_sys::{DataTransferItem, DataTransferItemList, DragEvent, File};
+
+use crate::attachments::AttachmentController;
+use crate::icons::IconUpload;
+use crate::styles::ISLAND;
+
+// https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-types (checked 2026-12-07)
+const FILES_DRAG_TYPE: &str = "Files";
+// https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-dropeffect (checked 2026-12-07)
+const COPY_DROP_EFFECT: &str = "copy";
+// https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransferitem-kind (checked 2026-12-07)
+const FILE_ITEM_KIND: &str = "file";
+
+#[derive(Clone, Copy)]
+pub struct FileDropZone {
+    pub active: ReadSignal<bool>,
+    set_active: WriteSignal<bool>,
+    entered_depth: StoredValue<u32>,
+    attachments: AttachmentController,
+    tab_id: Memo<Option<String>>,
+}
+
+impl FileDropZone {
+    pub fn new(attachments: AttachmentController, tab_id: Memo<Option<String>>) -> Self {
+        let (active, set_active) = signal(false);
+        Self {
+            active,
+            set_active,
+            entered_depth: StoredValue::new(0),
+            attachments,
+            tab_id,
+        }
+    }
+
+    pub fn handle_drag_enter(self, event: &DragEvent) {
+        if !carries_files(event) {
+            return;
+        }
+        event.prevent_default();
+        self.entered_depth
+            .update_value(|depth| *depth = depth.saturating_add(1));
+        if !self.active.get_untracked() {
+            self.set_active.set(true);
+        }
+    }
+
+    pub fn handle_drag_over(event: &DragEvent) {
+        if !carries_files(event) {
+            return;
+        }
+        event.prevent_default();
+        if let Some(transfer) = event.data_transfer() {
+            transfer.set_drop_effect(COPY_DROP_EFFECT);
+        }
+    }
+
+    pub fn handle_drag_leave(self, event: &DragEvent) {
+        if !carries_files(event) {
+            return;
+        }
+        self.entered_depth
+            .update_value(|depth| *depth = depth.saturating_sub(1));
+        if self.entered_depth.get_value() == 0 {
+            self.set_active.set(false);
+        }
+    }
+
+    pub fn handle_drop(self, event: &DragEvent) {
+        if !carries_files(event) {
+            return;
+        }
+        event.prevent_default();
+        self.entered_depth.set_value(0);
+        self.set_active.set(false);
+        let Some(tab_id) = self.tab_id.get_untracked() else {
+            return;
+        };
+        let dropped = event
+            .data_transfer()
+            .map(|transfer| DroppedItems::read(&transfer.items()))
+            .unwrap_or_default();
+        if dropped.has_folders {
+            self.attachments.report_folders_skipped();
+        }
+        self.attachments.attach_files(&tab_id, dropped.files);
+    }
+}
+
+#[derive(Default)]
+struct DroppedItems {
+    files: Vec<File>,
+    has_folders: bool,
+}
+
+impl DroppedItems {
+    fn read(list: &DataTransferItemList) -> Self {
+        let mut dropped = Self::default();
+        let file_items = (0..list.length())
+            .filter_map(|index| list.get(index))
+            .filter(|item| item.kind() == FILE_ITEM_KIND);
+        for item in file_items {
+            if is_folder(&item) {
+                dropped.has_folders = true;
+            } else if let Some(file) = read_dropped_file(&item) {
+                dropped.files.push(file);
+            }
+        }
+        dropped
+    }
+}
+
+fn is_folder(item: &DataTransferItem) -> bool {
+    match item.webkit_get_as_entry() {
+        Ok(entry) => entry.is_some_and(|entry| entry.is_directory()),
+        Err(cause) => {
+            warn_drop_failure("folder check", &cause);
+            false
+        }
+    }
+}
+
+fn read_dropped_file(item: &DataTransferItem) -> Option<File> {
+    item.get_as_file().unwrap_or_else(|cause| {
+        warn_drop_failure("reading a dropped file", &cause);
+        None
+    })
+}
+
+fn warn_drop_failure(step: &'static str, cause: &JsValue) {
+    web_sys::console::warn_2(
+        &JsValue::from_str(&format!("file drop: {step} failed")),
+        cause,
+    );
+}
+
+fn carries_files(event: &DragEvent) -> bool {
+    event.data_transfer().is_some_and(|transfer| {
+        transfer
+            .types()
+            .includes(&JsValue::from_str(FILES_DRAG_TYPE), 0)
+    })
+}
+
+#[component]
+pub fn FileDropOverlay(active: ReadSignal<bool>) -> impl IntoView {
+    view! {
+        <Show when=move || active.get()>
+            <div
+                class="absolute inset-0 z-30 pointer-events-none p-4 bg-canvas/70 backdrop-blur-sm max-md:p-2.5"
+                aria-hidden="true"
+            >
+                <div class="w-full h-full grid place-items-center rounded-[14px] border-2 border-dashed border-border-strong">
+                    <div class=format!("{ISLAND} px-5 py-3.5 inline-flex items-center gap-3 text-[14px] font-medium text-text-strong motion-safe:animate-rise")>
+                        <IconUpload />
+                        <span>"Drop files to attach"</span>
+                    </div>
+                </div>
+            </div>
+        </Show>
+    }
+}

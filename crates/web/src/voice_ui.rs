@@ -3,26 +3,19 @@
 use leptos::prelude::*;
 
 use crate::icons::{IconAlertCircle, IconDownload, IconLoaderCircle, IconMic, IconStop};
-use crate::styles::{BTN, BTN_PRIMARY, ISLAND, POP_SHEET};
+use crate::styles::{
+    BTN, BTN_PRIMARY, COMPANION_DESKTOP_BASE, COMPANION_DESKTOP_BUSY, COMPANION_DESKTOP_IDLE,
+    COMPANION_FOCUS, COMPANION_MOBILE_BASE, COMPANION_MOBILE_GLASS, COMPANION_MOTION, ISLAND,
+    POP_SHEET,
+};
 use crate::voice::{VoiceController, VoiceFailure, VoicePhase, VoiceTrigger};
 
 const DICTATION_TITLE: &str = "Dictate (click to toggle, or hold Ctrl+Space)";
 
-const CONTROL_MOTION: &str = "[interpolate-size:allow-keywords] motion-safe:transition-[width,padding,background-color,color,box-shadow] motion-safe:duration-300 motion-safe:ease-out";
-const CONTROL_FOCUS: &str =
-    "focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
-
-const DESKTOP_BASE: &str = "h-9 rounded-[9px] inline-flex items-center justify-center gap-2 overflow-hidden whitespace-nowrap text-[13px] font-medium select-none";
-const DESKTOP_IDLE: &str =
-    "w-9 text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer";
-const DESKTOP_BUSY: &str =
-    "w-auto px-2.5 bg-active text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)]";
 const DESKTOP_LISTENING: &str = "w-auto px-2.5 bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] cursor-pointer";
 const DESKTOP_FAILED: &str =
     "w-9 bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] cursor-pointer";
 
-const MOBILE_BASE: &str = "h-11 min-w-[44px] rounded-[11px] inline-flex items-center justify-center gap-2 overflow-hidden whitespace-nowrap text-[13px] font-medium backdrop-blur-2xl select-none cursor-pointer";
-const MOBILE_GLASS: &str = "bg-glass-fill text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_14px_32px_-12px_var(--shade)]";
 const MOBILE_DANGER: &str = "bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring),0_14px_32px_-12px_var(--shade)]";
 
 const METER_BAR: &str = "w-[3px] h-3.5 rounded-[1.5px] bg-current origin-center transition-transform duration-150 ease-out motion-reduce:transition-none";
@@ -70,12 +63,12 @@ pub fn VoiceCompanionDesktop(
     let look = Memo::new(move |_| voice.phase.with(IslandLook::of));
     let button_class = move || {
         let state = match look.get() {
-            IslandLook::Idle => DESKTOP_IDLE,
-            IslandLook::Busy | IslandLook::Downloading => DESKTOP_BUSY,
+            IslandLook::Idle => COMPANION_DESKTOP_IDLE,
+            IslandLook::Busy | IslandLook::Downloading => COMPANION_DESKTOP_BUSY,
             IslandLook::Listening => DESKTOP_LISTENING,
             IslandLook::Failed => DESKTOP_FAILED,
         };
-        format!("{DESKTOP_BASE} {state} {CONTROL_MOTION} {CONTROL_FOCUS}")
+        format!("{COMPANION_DESKTOP_BASE} {state} {COMPANION_MOTION} {COMPANION_FOCUS}")
     };
 
     // Coarse-pointer tablets at desktop width show the extra-keys bar, which carries the mobile
@@ -104,12 +97,14 @@ pub fn VoiceCompanionMobile(
     let look = Memo::new(move |_| voice.phase.with(IslandLook::of));
     let button_class = move || {
         let state = match look.get() {
-            IslandLook::Idle => format!("w-11 {MOBILE_GLASS}"),
-            IslandLook::Busy | IslandLook::Downloading => format!("w-auto px-3 {MOBILE_GLASS}"),
+            IslandLook::Idle => format!("w-11 {COMPANION_MOBILE_GLASS}"),
+            IslandLook::Busy | IslandLook::Downloading => {
+                format!("w-auto px-3 {COMPANION_MOBILE_GLASS}")
+            }
             IslandLook::Listening => format!("w-auto px-3 {MOBILE_DANGER}"),
             IslandLook::Failed => format!("w-11 {MOBILE_DANGER}"),
         };
-        format!("{MOBILE_BASE} {state} {CONTROL_MOTION} {CONTROL_FOCUS}")
+        format!("{COMPANION_MOBILE_BASE} {state} {COMPANION_MOTION} {COMPANION_FOCUS}")
     };
 
     view! {

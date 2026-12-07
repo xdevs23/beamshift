@@ -15,9 +15,9 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    CanvasRenderingContext2d, ClipboardEvent, CloseEvent, Event, EventTarget, HtmlCanvasElement,
-    HtmlElement, KeyboardEvent, MessageEvent, MouseEvent, ResizeObserver, WebSocket, WheelEvent,
-    Window,
+    AddEventListenerOptions, CanvasRenderingContext2d, ClipboardEvent, CloseEvent, Event,
+    EventTarget, HtmlCanvasElement, HtmlElement, KeyboardEvent, MessageEvent, MouseEvent,
+    ResizeObserver, WebSocket, WheelEvent, Window,
 };
 
 use crate::clipboard::{self, BrowserClipboard, PasteMode};
@@ -227,19 +227,76 @@ struct TermTimerHandle {
     _callback: Closure<dyn FnMut()>,
 }
 
-struct TermLifecycleListener {
+struct AttachedEventListener {
     target: EventTarget,
     event_name: &'static str,
-    callback: Closure<dyn FnMut(Event)>,
+    callback: Rc<Closure<dyn FnMut(Event)>>,
 }
 
-impl Drop for TermLifecycleListener {
-    fn drop(&mut self) {
-        let _removed = self.target.remove_event_listener_with_callback(
-            self.event_name,
-            self.callback.as_ref().unchecked_ref(),
-        );
+impl AttachedEventListener {
+    fn attach(
+        target: EventTarget,
+        event_name: &'static str,
+        callback: &Rc<Closure<dyn FnMut(Event)>>,
+    ) -> Option<Self> {
+        Self::attach_with_options(
+            target,
+            event_name,
+            callback,
+            &AddEventListenerOptions::new(),
+        )
     }
+
+    /// Browsers ignore `preventDefault` in passive listeners, so touch handlers that take over
+    /// scrolling must opt out of the passive default.
+    fn attach_non_passive(
+        target: EventTarget,
+        event_name: &'static str,
+        callback: &Rc<Closure<dyn FnMut(Event)>>,
+    ) -> Option<Self> {
+        let options = AddEventListenerOptions::new();
+        options.set_passive(false);
+        Self::attach_with_options(target, event_name, callback, &options)
+    }
+
+    fn attach_with_options(
+        target: EventTarget,
+        event_name: &'static str,
+        callback: &Rc<Closure<dyn FnMut(Event)>>,
+        options: &AddEventListenerOptions,
+    ) -> Option<Self> {
+        if let Err(cause) = target.add_event_listener_with_callback_and_add_event_listener_options(
+            event_name,
+            (**callback).as_ref().unchecked_ref(),
+            options,
+        ) {
+            warn_terminal_failure(&format!("adding {event_name} listener"), &cause);
+            return None;
+        }
+        Some(Self {
+            target,
+            event_name,
+            callback: Rc::clone(callback),
+        })
+    }
+}
+
+impl Drop for AttachedEventListener {
+    fn drop(&mut self) {
+        if let Err(cause) = self.target.remove_event_listener_with_callback(
+            self.event_name,
+            (*self.callback).as_ref().unchecked_ref(),
+        ) {
+            warn_terminal_failure(&format!("removing {} listener", self.event_name), &cause);
+        }
+    }
+}
+
+fn warn_terminal_failure(step: &str, cause: &JsValue) {
+    web_sys::console::warn_2(
+        &JsValue::from_str(&format!("terminal: {step} failed")),
+        cause,
+    );
 }
 
 struct TermReconnectState {
@@ -248,7 +305,7 @@ struct TermReconnectState {
     attempts: u32,
     retry_timer: Option<TermTimerHandle>,
     connect_timer: Option<TermTimerHandle>,
-    listeners: Vec<TermLifecycleListener>,
+    listeners: Vec<AttachedEventListener>,
 }
 
 impl TermReconnectState {
@@ -346,12 +403,13 @@ pub fn TerminalStage(
     });
 
     let set_focus = move |focused: bool| {
-        grid.with_value(|state| {
-            state.borrow_mut().focused = focused;
-            if let Some(canvas) = canvas_ref.get_untracked() {
-                paint_canvas(&canvas, &state.borrow());
-            }
-        });
+        let Some(state) = grid.try_get_value() else {
+            return;
+        };
+        state.borrow_mut().focused = focused;
+        if let Some(canvas) = canvas_ref.try_get_untracked().flatten() {
+            paint_canvas(&canvas, &state.borrow());
+        }
     };
 
     let on_mobile_key = Callback::new(move |key: MobileExtraKey| {
@@ -443,10 +501,16 @@ fn TerminalInputSink(
             on:compositionend=move |_| handle_composition_end(paste_ctx, modifiers, grid, conn)
             on:copy=move |event| handle_copy_event(&event, grid)
             on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
-            on:focus=move |_| on_focus_change.run(true)
-            on:blur=move |_| on_focus_change.run(false)
+            on:focus=move |_| notify_focus_change(on_focus_change, true)
+            on:blur=move |_| notify_focus_change(on_focus_change, false)
         />
     }
+}
+
+/// Removing the focused sink makes the browser fire `blur` synchronously, possibly after the stage
+/// owner is disposed. A disposed callback has nobody left to notify.
+fn notify_focus_change(on_focus_change: Callback<bool>, focused: bool) {
+    on_focus_change.try_run(focused).unwrap_or_default();
 }
 
 #[component]
@@ -572,7 +636,7 @@ fn setup_terminal_effects(
 }
 
 fn focus_terminal_input(paste_ref: NodeRef<html::Div>) {
-    let Some(sink) = paste_ref.get_untracked() else {
+    let Some(sink) = paste_ref.try_get_untracked().flatten() else {
         return;
     };
     reset_input_sink(&sink);
@@ -581,7 +645,7 @@ fn focus_terminal_input(paste_ref: NodeRef<html::Div>) {
 }
 
 fn blur_terminal_input(paste_ref: NodeRef<html::Div>) {
-    if let Some(sink) = paste_ref.get_untracked() {
+    if let Some(sink) = paste_ref.try_get_untracked().flatten() {
         let _blurred = sink.blur();
     }
 }
@@ -701,31 +765,21 @@ fn schedule_canvas_resync(
     let grid_rc = grid.get_value();
     let conn_rc = conn.get_value();
     let immediate = Closure::once_into_js(move || {
-        if let Some(canvas) = canvas_ref.get_untracked() {
-            let (cols, rows) = fit_canvas_and_measure(&canvas, &grid_rc);
-            if let Some(live) = conn_rc.borrow().as_ref() {
-                live.send(&TermClientMessage::Resize { cols, rows });
-            }
-            paint_canvas(&canvas, &grid_rc.borrow());
-        }
+        refit_terminal_canvas(canvas_ref, &grid_rc, &conn_rc);
     });
     let _raf = window.request_animation_frame(immediate.unchecked_ref());
 
     let settled_grid = grid.get_value();
     let settled_conn = conn.get_value();
     let settled = Closure::once_into_js(move || {
-        if let Some(canvas) = canvas_ref.get_untracked() {
-            let (cols, rows) = fit_canvas_and_measure(&canvas, &settled_grid);
-            if let Some(live) = settled_conn.borrow().as_ref() {
-                live.send(&TermClientMessage::Resize { cols, rows });
-            }
-            paint_canvas(&canvas, &settled_grid.borrow());
-        }
+        refit_terminal_canvas(canvas_ref, &settled_grid, &settled_conn);
     });
     let _timer =
         window.set_timeout_with_callback_and_timeout_and_arguments_0(settled.unchecked_ref(), 300);
 }
 
+/// The browser also fires input and composition events while removing the sink mid-composition,
+/// possibly after the stage owner is disposed, so these handlers read every owned handle fallibly.
 fn handle_input_event(
     event: &Event,
     paste_ctx: PasteCtx,
@@ -733,7 +787,10 @@ fn handle_input_event(
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
-    if paste_ctx.composing.with_value(|flag| flag.get()) {
+    let Some(composing) = paste_ctx.composing.try_with_value(|flag| flag.get()) else {
+        return;
+    };
+    if composing {
         return;
     }
     let input_type = Reflect::get(event, &JsValue::from_str("inputType"))
@@ -744,47 +801,22 @@ fn handle_input_event(
         return;
     }
 
-    let Some(sink) = paste_ctx.paste_ref.get_untracked() else {
+    let Some(raw) = drain_input_sink(paste_ctx.paste_ref) else {
         return;
     };
-    let raw = sink.text_content().unwrap_or_default();
-    reset_input_sink(&sink);
-    place_caret_at_end(&sink);
-
     if input_type == "deleteContentBackward" || raw.is_empty() {
-        let mods = modifiers.take();
-        let seq = if mods.alt { "\x1b\x7f" } else { "\x7f" };
-        clear_selection_if_present(paste_ctx.canvas_ref, grid);
-        send_terminal_message(
-            conn,
-            &TermClientMessage::Input {
-                data: String::from(seq),
-            },
-        );
+        send_sink_input(paste_ctx.canvas_ref, modifiers, grid, conn, |mods| {
+            String::from(if mods.alt { "\x1b\x7f" } else { "\x7f" })
+        });
         return;
     }
     if matches!(input_type.as_str(), "insertLineBreak" | "insertParagraph") {
-        let mods = modifiers.take();
-        let seq = if mods.alt { "\x1b\r" } else { "\r" };
-        clear_selection_if_present(paste_ctx.canvas_ref, grid);
-        send_terminal_message(
-            conn,
-            &TermClientMessage::Input {
-                data: String::from(seq),
-            },
-        );
+        send_sink_input(paste_ctx.canvas_ref, modifiers, grid, conn, |mods| {
+            String::from(if mods.alt { "\x1b\r" } else { "\r" })
+        });
         return;
     }
-
-    let cleaned = raw
-        .replace(INPUT_SENTINEL, "")
-        .replace("\r\n", "\r")
-        .replace('\n', "\r");
-    if !cleaned.is_empty() {
-        let payload = apply_mobile_modifiers(cleaned, modifiers.take());
-        clear_selection_if_present(paste_ctx.canvas_ref, grid);
-        send_terminal_message(conn, &TermClientMessage::Input { data: payload });
-    }
+    send_sink_text(paste_ctx.canvas_ref, modifiers, grid, conn, &raw);
 }
 
 fn handle_composition_end(
@@ -793,23 +825,58 @@ fn handle_composition_end(
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
-    paste_ctx.composing.with_value(|flag| flag.set(false));
-    let Some(sink) = paste_ctx.paste_ref.get_untracked() else {
+    let Some(()) = paste_ctx.composing.try_with_value(|flag| flag.set(false)) else {
         return;
     };
+    let Some(raw) = drain_input_sink(paste_ctx.paste_ref) else {
+        return;
+    };
+    send_sink_text(paste_ctx.canvas_ref, modifiers, grid, conn, &raw);
+}
+
+/// Returns the text typed into the sink and restores the sentinel the next keystroke edits.
+fn drain_input_sink(paste_ref: NodeRef<html::Div>) -> Option<String> {
+    let sink = paste_ref.try_get_untracked().flatten()?;
     let raw = sink.text_content().unwrap_or_default();
     reset_input_sink(&sink);
     place_caret_at_end(&sink);
+    Some(raw)
+}
 
+fn send_sink_text(
+    canvas_ref: NodeRef<html::Canvas>,
+    modifiers: MobileModifiers,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    raw: &str,
+) {
     let cleaned = raw
         .replace(INPUT_SENTINEL, "")
         .replace("\r\n", "\r")
         .replace('\n', "\r");
     if !cleaned.is_empty() {
-        let payload = apply_mobile_modifiers(cleaned, modifiers.take());
-        clear_selection_if_present(paste_ctx.canvas_ref, grid);
-        send_terminal_message(conn, &TermClientMessage::Input { data: payload });
+        send_sink_input(canvas_ref, modifiers, grid, conn, |mods| {
+            apply_mobile_modifiers(cleaned, mods)
+        });
     }
+}
+
+fn send_sink_input(
+    canvas_ref: NodeRef<html::Canvas>,
+    modifiers: MobileModifiers,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    encode: impl FnOnce(ModifierFlags) -> String,
+) {
+    let (Some(grid), Some(conn)) = (grid.try_get_value(), conn.try_get_value()) else {
+        return;
+    };
+    let Some(mods) = modifiers.try_take() else {
+        return;
+    };
+    let data = encode(mods);
+    clear_grid_selection(canvas_ref, &grid);
+    send_to_live_conn(&conn, &TermClientMessage::Input { data });
 }
 
 fn handle_keydown_event(
@@ -871,12 +938,13 @@ fn clear_selection_if_present(
     canvas_ref: NodeRef<html::Canvas>,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
 ) {
-    let cleared = grid.with_value(|state| {
-        let mut guard = state.borrow_mut();
-        guard.selection.take().is_some()
-    });
-    if cleared && let Some(canvas) = canvas_ref.get_untracked() {
-        grid.with_value(|state| paint_canvas(&canvas, &state.borrow()));
+    grid.with_value(|state| clear_grid_selection(canvas_ref, state));
+}
+
+fn clear_grid_selection(canvas_ref: NodeRef<html::Canvas>, grid: &RefCell<TermGridState>) {
+    let cleared = grid.borrow_mut().selection.take().is_some();
+    if cleared && let Some(canvas) = canvas_ref.try_get_untracked().flatten() {
+        paint_canvas(&canvas, &grid.borrow());
     }
 }
 
@@ -884,20 +952,19 @@ fn trigger_agent_paste_capture(
     paste_ctx: PasteCtx,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
-    let before = paste_ctx.paste_seq.with_value(|seq| seq.get());
-    paste_ctx
-        .paste_mode
-        .with_value(|mode| mode.set(PasteMode::CaptureForAgent));
+    let paste_seq = paste_ctx.paste_seq.get_value();
+    let paste_mode = paste_ctx.paste_mode.get_value();
+    let conn_rc = conn.get_value();
+    let before = paste_seq.get();
+    paste_mode.set(PasteMode::CaptureForAgent);
     focus_terminal_input(paste_ctx.paste_ref);
     if let Some(window) = web_sys::window() {
         let fallback = Closure::once_into_js(move || {
-            paste_ctx
-                .paste_mode
-                .with_value(|mode| mode.set(PasteMode::DirectPtyText));
+            paste_mode.set(PasteMode::DirectPtyText);
             focus_terminal_input(paste_ctx.paste_ref);
-            if paste_ctx.paste_seq.with_value(|seq| seq.get()) == before {
-                send_terminal_message(
-                    conn,
+            if paste_seq.get() == before {
+                send_to_live_conn(
+                    &conn_rc,
                     &TermClientMessage::Input {
                         data: String::from("\x16"),
                     },
@@ -917,14 +984,17 @@ fn trigger_terminal_paste(
     paste_ctx
         .paste_mode
         .with_value(|mode| mode.set(PasteMode::DirectPtyText));
-    let before = paste_ctx.paste_seq.with_value(|seq| seq.get());
+    let paste_seq = paste_ctx.paste_seq.get_value();
+    let grid_rc = grid.get_value();
+    let conn_rc = conn.get_value();
+    let before = paste_seq.get();
     focus_terminal_input(paste_ctx.paste_ref);
 
     if let Some(window) = web_sys::window() {
         let fallback = Closure::once_into_js(move || {
             focus_terminal_input(paste_ctx.paste_ref);
-            if paste_ctx.paste_seq.with_value(|seq| seq.get()) == before {
-                read_clipboard_fallback(grid, conn);
+            if paste_seq.get() == before {
+                read_clipboard_fallback(grid_rc, conn_rc);
             }
         });
         let _timer = window
@@ -933,8 +1003,8 @@ fn trigger_terminal_paste(
 }
 
 fn read_clipboard_fallback(
-    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
-    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    grid: Rc<RefCell<TermGridState>>,
+    conn: Rc<RefCell<Option<LiveTermConn>>>,
 ) {
     let Some(window) = web_sys::window() else {
         return;
@@ -945,7 +1015,7 @@ fn read_clipboard_fallback(
             && let Some(text) = value.as_string()
             && !text.is_empty()
         {
-            send_pasted_text(grid, conn, text);
+            send_pasted_text(&grid, &conn, text);
         }
     });
 }
@@ -996,21 +1066,21 @@ fn handle_paste_event(
     else {
         return;
     };
-    send_pasted_text(grid, conn, text);
+    send_pasted_text(&grid.get_value(), &conn.get_value(), text);
 }
 
 fn send_pasted_text(
-    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
-    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    grid: &RefCell<TermGridState>,
+    conn: &RefCell<Option<LiveTermConn>>,
     text: String,
 ) {
-    let bracketed = grid.with_value(|state| state.borrow().modes.bracketed_paste());
+    let bracketed = grid.borrow().modes.bracketed_paste();
     let payload = if bracketed {
         format!("\x1b[200~{text}\x1b[201~")
     } else {
         text
     };
-    send_terminal_message(conn, &TermClientMessage::Input { data: payload });
+    send_to_live_conn(conn, &TermClientMessage::Input { data: payload });
 }
 
 fn handle_stage_click(
@@ -1099,71 +1169,76 @@ fn install_touch_scroll_listeners(
     grid: Rc<RefCell<TermGridState>>,
     conn: Rc<RefCell<Option<LiveTermConn>>>,
 ) {
-    let attached = Rc::new(Cell::new(false));
-    let _attach = Effect::new(move |_| {
-        let Some(canvas) = canvas_ref.get() else {
+    canvas_ref.on_load(move |canvas| {
+        let touch_listeners =
+            StoredValue::new_local(attach_touch_scroll_listeners(&canvas, &grid, &conn));
+        on_cleanup(move || touch_listeners.dispose());
+    });
+}
+
+fn attach_touch_scroll_listeners(
+    canvas: &HtmlCanvasElement,
+    grid: &Rc<RefCell<TermGridState>>,
+    conn: &Rc<RefCell<Option<LiveTermConn>>>,
+) -> Vec<AttachedEventListener> {
+    let start_grid = Rc::clone(grid);
+    let on_start = Rc::new(Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+        let Some((_, client_y)) = single_touch_point(&event) else {
+            start_grid.borrow_mut().touch.active = false;
             return;
         };
-        if attached.replace(true) {
-            return;
-        }
-        let non_passive = js_sys::Object::new();
-        let _set = Reflect::set(
-            &non_passive,
-            &JsValue::from_str("passive"),
-            &JsValue::from_bool(false),
-        );
+        let mut guard = start_grid.borrow_mut();
+        guard.touch.active = true;
+        guard.touch.start_y = client_y;
+        guard.touch.last_y = client_y;
+        guard.touch.accum_y = 0.0;
+        guard.touch.scrolled = false;
+        guard.touch.suppress_next_click = false;
+    }));
 
-        let start_grid = Rc::clone(&grid);
-        let on_start = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
-            let Some((_, client_y)) = single_touch_point(&event) else {
-                start_grid.borrow_mut().touch.active = false;
-                return;
-            };
-            let mut guard = start_grid.borrow_mut();
-            guard.touch.active = true;
-            guard.touch.start_y = client_y;
-            guard.touch.last_y = client_y;
+    let move_grid = Rc::clone(grid);
+    let move_conn = Rc::clone(conn);
+    let move_canvas = canvas.clone();
+    let on_move = Rc::new(Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+        handle_touch_move_event(&event, &move_canvas, &move_grid, &move_conn);
+    }));
+
+    let end_grid = Rc::clone(grid);
+    let on_end = Rc::new(Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+        let was_scrolled = {
+            let mut guard = end_grid.borrow_mut();
+            guard.touch.active = false;
             guard.touch.accum_y = 0.0;
-            guard.touch.scrolled = false;
-            guard.touch.suppress_next_click = false;
-        });
-
-        let move_grid = Rc::clone(&grid);
-        let move_conn = Rc::clone(&conn);
-        let move_canvas = canvas.clone();
-        let on_move = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
-            handle_touch_move_event(&event, &move_canvas, &move_grid, &move_conn);
-        });
-
-        let end_grid = Rc::clone(&grid);
-        let on_end = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
-            let was_scrolled = {
-                let mut guard = end_grid.borrow_mut();
-                guard.touch.active = false;
-                guard.touch.accum_y = 0.0;
-                guard.touch.scrolled
-            };
-            if was_scrolled && let Some(window) = web_sys::window() {
-                let clear_grid = Rc::clone(&end_grid);
-                let clear = Closure::once_into_js(move || {
-                    clear_grid.borrow_mut().touch.suppress_next_click = false;
-                });
-                let _timer = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                    clear.unchecked_ref(),
-                    400,
-                );
+            guard.touch.scrolled
+        };
+        if was_scrolled && let Some(window) = web_sys::window() {
+            let clear_grid = Rc::clone(&end_grid);
+            let clear = Closure::<dyn FnMut()>::once(move || {
+                clear_grid.borrow_mut().touch.suppress_next_click = false;
+            });
+            if let Err(cause) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                clear.as_ref().unchecked_ref(),
+                400,
+            ) {
+                end_grid.borrow_mut().touch.suppress_next_click = false;
+                warn_terminal_failure("scheduling touch click release", &cause);
+                return;
             }
-        });
+            clear.forget();
+        }
+    }));
 
-        add_touch_listener(&canvas, "touchstart", &on_start, &non_passive);
-        add_touch_listener(&canvas, "touchmove", &on_move, &non_passive);
-        add_touch_listener(&canvas, "touchend", &on_end, &non_passive);
-        add_touch_listener(&canvas, "touchcancel", &on_end, &non_passive);
-        on_start.forget();
-        on_move.forget();
-        on_end.forget();
-    });
+    [
+        ("touchstart", &on_start),
+        ("touchmove", &on_move),
+        ("touchend", &on_end),
+        ("touchcancel", &on_end),
+    ]
+    .into_iter()
+    .filter_map(|(event_name, callback)| {
+        AttachedEventListener::attach_non_passive(canvas.clone().into(), event_name, callback)
+    })
+    .collect()
 }
 
 fn handle_touch_move_event(
@@ -1222,24 +1297,6 @@ fn handle_touch_move_event(
         if steps != 0 {
             send_scroll_steps(modes, steps, cell, 0, conn);
         }
-    }
-}
-
-fn add_touch_listener(
-    canvas: &HtmlCanvasElement,
-    event_name: &str,
-    handler: &Closure<dyn FnMut(Event)>,
-    options: &js_sys::Object,
-) {
-    if let Ok(add_fn) = Reflect::get(canvas, &JsValue::from_str("addEventListener"))
-        .and_then(JsCast::dyn_into::<Function>)
-    {
-        let _added = add_fn.call3(
-            canvas,
-            &JsValue::from_str(event_name),
-            handler.as_ref().unchecked_ref(),
-            options,
-        );
     }
 }
 
@@ -1745,11 +1802,13 @@ fn send_terminal_message(
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
     message: &TermClientMessage,
 ) {
-    conn.with_value(|slot| {
-        if let Some(live) = slot.borrow().as_ref() {
-            live.send(message);
-        }
-    });
+    conn.with_value(|slot| send_to_live_conn(slot, message));
+}
+
+fn send_to_live_conn(conn: &RefCell<Option<LiveTermConn>>, message: &TermClientMessage) {
+    if let Some(live) = conn.borrow().as_ref() {
+        live.send(message);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1799,7 +1858,7 @@ fn connect_terminal_socket(
             state.clear_timers();
             state.attempts = 0;
         }
-        if let Some(canvas) = canvas_ref.get_untracked() {
+        if let Some(canvas) = canvas_ref.try_get_untracked().flatten() {
             let (cols, rows) = fit_canvas_and_measure(&canvas, &open_grid);
             if let Ok(payload) = serde_json::to_string(&TermClientMessage::Resize { cols, rows }) {
                 let _sent = open_sock.send_with_str(&payload);
@@ -1825,7 +1884,7 @@ fn connect_terminal_socket(
             return;
         }
         apply_server_message(&msg_grid, message, ui);
-        if let Some(canvas) = canvas_ref.get_untracked() {
+        if let Some(canvas) = canvas_ref.try_get_untracked().flatten() {
             paint_canvas(&canvas, &msg_grid.borrow());
         }
     });
@@ -1970,7 +2029,7 @@ fn install_term_lifecycle_listeners(
         let vis_reconnect = Rc::clone(reconnect_rc);
         let vis_grid = Rc::clone(grid_rc);
         let vis_conn = Rc::clone(conn_rc);
-        let on_vis = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+        let on_vis = Rc::new(Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
             if vis_doc.hidden() {
                 let mut state = vis_reconnect.borrow_mut();
                 state.was_hidden = true;
@@ -1990,24 +2049,18 @@ fn install_term_lifecycle_listeners(
             if was_hidden || socket_not_open {
                 request_term_resync(&vis_reconnect, &vis_grid, set_retry_rev);
             }
-        });
-        let doc_target: EventTarget = document.into();
-        if doc_target
-            .add_event_listener_with_callback("visibilitychange", on_vis.as_ref().unchecked_ref())
-            .is_ok()
-        {
-            listeners.push(TermLifecycleListener {
-                target: doc_target,
-                event_name: "visibilitychange",
-                callback: on_vis,
-            });
-        }
+        }));
+        listeners.extend(AttachedEventListener::attach(
+            document.into(),
+            "visibilitychange",
+            &on_vis,
+        ));
     }
 
     let win_target: EventTarget = window.into();
     let ps_reconnect = Rc::clone(reconnect_rc);
     let ps_grid = Rc::clone(grid_rc);
-    let on_pageshow = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+    let on_pageshow = Rc::new(Closure::<dyn FnMut(Event)>::new(move |event: Event| {
         let persisted = Reflect::get(&event, &JsValue::from_str("persisted"))
             .ok()
             .and_then(|val| val.as_bool())
@@ -2015,33 +2068,21 @@ fn install_term_lifecycle_listeners(
         if persisted {
             request_term_resync(&ps_reconnect, &ps_grid, set_retry_rev);
         }
-    });
-    if win_target
-        .add_event_listener_with_callback("pageshow", on_pageshow.as_ref().unchecked_ref())
-        .is_ok()
-    {
-        listeners.push(TermLifecycleListener {
-            target: win_target.clone(),
-            event_name: "pageshow",
-            callback: on_pageshow,
-        });
-    }
+    }));
+    listeners.extend(AttachedEventListener::attach(
+        win_target.clone(),
+        "pageshow",
+        &on_pageshow,
+    ));
 
     let online_reconnect = Rc::clone(reconnect_rc);
     let online_grid = Rc::clone(grid_rc);
-    let on_online = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+    let on_online = Rc::new(Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
         request_term_resync(&online_reconnect, &online_grid, set_retry_rev);
-    });
-    if win_target
-        .add_event_listener_with_callback("online", on_online.as_ref().unchecked_ref())
-        .is_ok()
-    {
-        listeners.push(TermLifecycleListener {
-            target: win_target,
-            event_name: "online",
-            callback: on_online,
-        });
-    }
+    }));
+    listeners.extend(AttachedEventListener::attach(
+        win_target, "online", &on_online,
+    ));
 
     reconnect_rc.borrow_mut().listeners = listeners;
 }
@@ -2078,31 +2119,18 @@ fn install_resize_listener(
     };
     let font_grid = Rc::clone(&grid);
     let font_conn = Rc::clone(&conn);
-    let on_resize = Closure::<dyn FnMut()>::new(move || {
+    let on_resize = Rc::new(Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
         sync_keyboard_inset();
-        if let Some(canvas) = canvas_ref.get_untracked() {
-            let (cols, rows) = fit_canvas_and_measure(&canvas, &grid);
-            if let Some(live) = conn.borrow().as_ref() {
-                live.send(&TermClientMessage::Resize { cols, rows });
-            }
-            paint_canvas(&canvas, &grid.borrow());
-        }
-    });
-    let _listener =
-        window.add_event_listener_with_callback("resize", on_resize.as_ref().unchecked_ref());
-    if let Ok(vv) = Reflect::get(&window, &JsValue::from_str("visualViewport"))
-        && !vv.is_null()
-        && !vv.is_undefined()
-        && let Ok(add_fn) = Reflect::get(&vv, &JsValue::from_str("addEventListener"))
-            .and_then(JsCast::dyn_into::<Function>)
-    {
-        let _vv_listener = add_fn.call2(
-            &vv,
-            &JsValue::from_str("resize"),
-            on_resize.as_ref().unchecked_ref(),
-        );
-    }
-    on_resize.forget();
+        refit_terminal_canvas(canvas_ref, &grid, &conn);
+    }));
+    let window_target: EventTarget = window.clone().into();
+    let resize_listeners = StoredValue::new_local(
+        std::iter::once(window_target)
+            .chain(window.visual_viewport().map(EventTarget::from))
+            .filter_map(|target| AttachedEventListener::attach(target, "resize", &on_resize))
+            .collect::<Vec<_>>(),
+    );
+    on_cleanup(move || resize_listeners.dispose());
 
     // Re-measure cell_width once self-hosted web fonts finish loading so click/hover hit-testing
     // matches the rendered glyph advance instead of an initial fallback monospace width.
@@ -2112,17 +2140,24 @@ fn install_resize_listener(
         && let Ok(promise) = ready.dyn_into::<js_sys::Promise>()
     {
         spawn_local(async move {
-            if JsFuture::from(promise).await.is_ok()
-                && let Some(canvas) = canvas_ref.get_untracked()
-            {
-                let (cols, rows) = fit_canvas_and_measure(&canvas, &font_grid);
-                if let Some(live) = font_conn.borrow().as_ref() {
-                    live.send(&TermClientMessage::Resize { cols, rows });
-                }
-                paint_canvas(&canvas, &font_grid.borrow());
+            if JsFuture::from(promise).await.is_ok() {
+                refit_terminal_canvas(canvas_ref, &font_grid, &font_conn);
             }
         });
     }
+}
+
+fn refit_terminal_canvas(
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: &Rc<RefCell<TermGridState>>,
+    conn: &Rc<RefCell<Option<LiveTermConn>>>,
+) {
+    let Some(canvas) = canvas_ref.try_get_untracked().flatten() else {
+        return;
+    };
+    let (cols, rows) = fit_canvas_and_measure(&canvas, grid);
+    send_to_live_conn(conn, &TermClientMessage::Resize { cols, rows });
+    paint_canvas(&canvas, &grid.borrow());
 }
 
 fn observe_canvas_size(
@@ -2131,13 +2166,7 @@ fn observe_canvas_size(
     conn: Rc<RefCell<Option<LiveTermConn>>>,
 ) {
     let on_resize = Closure::<dyn FnMut()>::new(move || {
-        if let Some(canvas) = canvas_ref.get_untracked() {
-            let (cols, rows) = fit_canvas_and_measure(&canvas, &grid);
-            if let Some(live) = conn.borrow().as_ref() {
-                live.send(&TermClientMessage::Resize { cols, rows });
-            }
-            paint_canvas(&canvas, &grid.borrow());
-        }
+        refit_terminal_canvas(canvas_ref, &grid, &conn);
     });
     let Ok(observer) = ResizeObserver::new(on_resize.as_ref().unchecked_ref()) else {
         return;
@@ -2161,20 +2190,9 @@ fn sync_keyboard_inset() {
         .ok()
         .and_then(|val| val.as_f64())
         .unwrap_or(0.0);
-    let inset = Reflect::get(&window, &JsValue::from_str("visualViewport"))
-        .ok()
-        .filter(|vv| !vv.is_null() && !vv.is_undefined())
-        .map_or(0.0, |vv| {
-            let vv_h = Reflect::get(&vv, &JsValue::from_str("height"))
-                .ok()
-                .and_then(|val| val.as_f64())
-                .unwrap_or(inner_h);
-            let vv_top = Reflect::get(&vv, &JsValue::from_str("offsetTop"))
-                .ok()
-                .and_then(|val| val.as_f64())
-                .unwrap_or(0.0);
-            (inner_h - vv_h - vv_top).max(0.0)
-        });
+    let inset = window.visual_viewport().map_or(0.0, |viewport| {
+        (inner_h - viewport.height() - viewport.offset_top()).max(0.0)
+    });
 
     if let Some(root) = document.document_element()
         && let Ok(style) = Reflect::get(&root, &JsValue::from_str("style"))

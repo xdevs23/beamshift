@@ -127,13 +127,18 @@ impl MobileModifiers {
 
     pub fn take(self) -> ModifierFlags {
         let flags = self.peek();
-        if flags.ctrl {
-            self.set_ctrl.set(false);
-        }
-        if flags.alt {
-            self.set_alt.set(false);
-        }
+        self.release(flags);
         flags
+    }
+
+    /// Returns `None` instead of panicking once the owner has disposed the modifier signals.
+    pub fn try_take(self) -> Option<ModifierFlags> {
+        let flags = ModifierFlags {
+            ctrl: self.ctrl.try_get_untracked()?,
+            alt: self.alt.try_get_untracked()?,
+        };
+        self.release(flags);
+        Some(flags)
     }
 
     pub fn toggle_ctrl(self) {
@@ -145,10 +150,14 @@ impl MobileModifiers {
     }
 
     pub fn clear(self) {
-        if self.ctrl.get_untracked() {
+        self.release(self.peek());
+    }
+
+    fn release(self, latched: ModifierFlags) {
+        if latched.ctrl {
             self.set_ctrl.set(false);
         }
-        if self.alt.get_untracked() {
+        if latched.alt {
             self.set_alt.set(false);
         }
     }

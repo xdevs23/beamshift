@@ -360,6 +360,7 @@ fn App() -> impl IntoView {
                             theme=theme
                             reconnect_rev=terminal_sync_rev
                             on_backdrop_click=close_popovers
+                            on_toast=show_toast
                             voice=voice
                         />
                     </Show>

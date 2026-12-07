@@ -5,6 +5,7 @@
     {"component": "IconPlus", "lucide_name": "plus"},
     {"component": "IconClose", "lucide_name": "x"},
     {"component": "IconCheck", "lucide_name": "check"},
+    {"component": "IconCopy", "lucide_name": "copy"},
     {"component": "IconPencil", "lucide_name": "pencil"},
     {"component": "IconServer", "lucide_name": "server"},
     {"component": "IconFolder", "lucide_name": "folder"},

@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::HashMap;
+
+use beamshift_contracts::{BoardSnapshot, CreateTaskSnippetRequest, TaskRecord, TaskSnippetRecord};
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+use web_sys::KeyboardEvent;
+
+use crate::api;
+use crate::board_fields::{SaveError, SaveFailure, SaveIndicator, SaveState, run_save};
+use crate::board_state::{BoardCtx, BoardMenu};
+use crate::icons::{IconCheck, IconChevronDown, IconPlus, IconQuote, IconTrash};
+use crate::styles::{BTN, BTN_PRIMARY, FIELD, MENU_OPTION, PICKER, POP_SHEET, ROW_ACTION};
+
+pub struct TaskSnippetIndex<'a> {
+    by_task: HashMap<i64, Vec<&'a TaskSnippetRecord>>,
+}
+
+impl<'a> TaskSnippetIndex<'a> {
+    pub fn new(snapshot: &'a BoardSnapshot) -> Self {
+        let mut by_task: HashMap<i64, Vec<&'a TaskSnippetRecord>> = HashMap::new();
+        for snippet in &snapshot.task_snippets {
+            by_task.entry(snippet.task_id).or_default().push(snippet);
+        }
+        Self { by_task }
+    }
+
+    pub fn for_card<'s>(
+        &'s self,
+        task: &'s TaskRecord,
+    ) -> impl Iterator<Item = &'a TaskSnippetRecord> + 's {
+        std::iter::once(task.id)
+            .chain(task.subtasks.iter().map(|subtask| subtask.id))
+            .filter_map(|id| self.by_task.get(&id))
+            .flatten()
+            .copied()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QuoteTarget {
+    task_id: i64,
+    key: String,
+    title: String,
+}
+
+fn quote_targets(task: &TaskRecord) -> Vec<QuoteTarget> {
+    std::iter::once(QuoteTarget {
+        task_id: task.id,
+        key: task.key.clone(),
+        title: task.title.clone(),
+    })
+    .chain(task.subtasks.iter().map(|subtask| QuoteTarget {
+        task_id: subtask.id,
+        key: subtask.key.clone(),
+        title: subtask.title.clone(),
+    }))
+    .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QuoteRow {
+    snippet_id: i64,
+    content: String,
+    source: String,
+    subtask_key: Option<String>,
+}
+
+fn quote_rows(snapshot: &BoardSnapshot, task: &TaskRecord) -> Vec<QuoteRow> {
+    let subtask_keys: HashMap<i64, &str> = task
+        .subtasks
+        .iter()
+        .map(|subtask| (subtask.id, subtask.key.as_str()))
+        .collect();
+    TaskSnippetIndex::new(snapshot)
+        .for_card(task)
+        .map(|snippet| QuoteRow {
+            snippet_id: snippet.id,
+            content: snippet.content.clone(),
+            source: snippet.source.clone(),
+            subtask_key: subtask_keys
+                .get(&snippet.task_id)
+                .map(|key| (*key).to_owned()),
+        })
+        .collect()
+}
+
+#[component]
+pub fn TaskQuoteSection(ctx: BoardCtx, task: Memo<Option<TaskRecord>>) -> impl IntoView {
+    let removal = RwSignal::new(SaveState::Idle);
+    let adding = RwSignal::new(false);
+    let rows = Memo::new(move |_| {
+        ctx.snapshot.with(|current| {
+            task.with(|task| match (current, task) {
+                (Some(snapshot), Some(task)) => quote_rows(snapshot, task),
+                _ => Vec::new(),
+            })
+        })
+    });
+    let targets =
+        Memo::new(move |_| task.with(|task| task.as_ref().map_or_else(Vec::new, quote_targets)));
+
+    view! {
+        <section class="flex flex-col gap-2">
+            <div class="flex items-center gap-2 min-h-[22px]">
+                <h3 class="text-[13px] font-semibold text-text-strong">"Verbatim quotes"</h3>
+                <span class="ml-auto"><SaveIndicator state=removal /></span>
+            </div>
+            <Show when=move || rows.with(|rows| !rows.is_empty())>
+                <ul class="flex flex-col gap-2">
+                    <For
+                        each=move || rows.get()
+                        key=|row| row.snippet_id
+                        children=move |row| view! { <QuoteCard row=row removal=removal /> }
+                    />
+                </ul>
+            </Show>
+            <SaveError state=removal />
+            <Show
+                when=move || adding.get()
+                fallback=move || view! {
+                    <button
+                        type="button"
+                        class="self-start inline-flex items-center gap-2 min-h-9 max-md:min-h-11 px-1.5 rounded-lg text-[13px] text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                        on:click=move |_| adding.set(true)
+                    >
+                        <IconPlus class="!w-3.5 !h-3.5" />
+                        "Add quote"
+                    </button>
+                }
+            >
+                <QuoteForm ctx=ctx targets=targets adding=adding />
+            </Show>
+        </section>
+    }
+}
+
+#[component]
+fn QuoteCard(row: QuoteRow, removal: RwSignal<SaveState>) -> impl IntoView {
+    let QuoteRow {
+        snippet_id,
+        content,
+        source,
+        subtask_key,
+    } = row;
+    let has_meta = subtask_key.is_some() || !source.is_empty();
+    let remove_label = match &subtask_key {
+        Some(key) => format!("Delete quote on {key}"),
+        None => String::from("Delete quote"),
+    };
+
+    view! {
+        <li class="group flex items-start gap-2 pl-3 pr-1 py-1 border-l-2 border-border-strong">
+            <div class="flex-1 min-w-0 flex flex-col gap-1 py-0.5">
+                <p class="whitespace-pre-wrap break-words text-[13.5px] max-md:text-[15px] leading-[1.5] text-text-strong">{content}</p>
+                {has_meta.then(|| view! {
+                    <p class="flex items-center gap-2 min-w-0 text-[12px] text-text-muted">
+                        {subtask_key.map(|key| view! { <span class="font-mono flex-none">{key}</span> })}
+                        {(!source.is_empty()).then(|| view! { <span class="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{source}</span> })}
+                    </p>
+                })}
+            </div>
+            <button
+                type="button"
+                class=ROW_ACTION
+                aria-label=remove_label.clone()
+                title=remove_label
+                on:click=move |_| run_save(removal, api::delete_task_snippet(snippet_id))
+            >
+                <IconTrash class="!w-3.5 !h-3.5" />
+            </button>
+        </li>
+    }
+}
+
+#[component]
+fn QuoteForm(
+    ctx: BoardCtx,
+    targets: Memo<Vec<QuoteTarget>>,
+    adding: RwSignal<bool>,
+) -> impl IntoView {
+    let content = RwSignal::new(String::new());
+    let source = RwSignal::new(String::new());
+    let picked = RwSignal::new(Option::<i64>::None);
+    let state = RwSignal::new(SaveState::Idle);
+    let target = Memo::new(move |_| {
+        targets.with(|targets| {
+            picked
+                .get()
+                .and_then(|wanted| targets.iter().find(|target| target.task_id == wanted))
+                .or_else(|| targets.first())
+                .cloned()
+        })
+    });
+    let is_blank = Memo::new(move |_| content.with(|text| text.trim().is_empty()));
+
+    let close = move || {
+        content.set(String::new());
+        source.set(String::new());
+        state.set(SaveState::Idle);
+        adding.set(false);
+    };
+    let submit = move || {
+        if is_blank.get_untracked() || state.with_untracked(SaveState::is_saving) {
+            return;
+        }
+        let Some(task_id) =
+            target.with_untracked(|target| target.as_ref().map(|target| target.task_id))
+        else {
+            return;
+        };
+        let request = CreateTaskSnippetRequest {
+            content: content.get_untracked(),
+            source: source.get_untracked(),
+        };
+        state.set(SaveState::Saving);
+        spawn_local(async move {
+            let outcome = api::create_task_snippet(task_id, &request).await;
+            if state.is_disposed() {
+                return;
+            }
+            match outcome {
+                Ok(_) => close(),
+                Err(err) => state.set(SaveState::Failed(SaveFailure::Request(err))),
+            }
+        });
+    };
+    let clear_failure = move || {
+        if state.with_untracked(|current| matches!(current, SaveState::Failed(_))) {
+            state.set(SaveState::Idle);
+        }
+    };
+
+    view! {
+        <div class="flex flex-col gap-2">
+            <Show when=move || targets.with(|targets| targets.len() > 1)>
+                <QuoteTargetPicker ctx=ctx targets=targets target=target picked=picked />
+            </Show>
+            <textarea
+                class=format!("block w-full min-h-[84px] max-h-[50vh] px-[11px] py-2 rounded-[9px] resize-none field-sizing-content overflow-y-auto {FIELD}")
+                rows="3"
+                aria-label="Verbatim quote"
+                placeholder="Paste exact wording"
+                prop:value=move || content.get()
+                on:input=move |event| {
+                    clear_failure();
+                    content.set(event_target_value(&event));
+                }
+                on:keydown=move |event: KeyboardEvent| match event.key().as_str() {
+                    "Enter" if event.ctrl_key() || event.meta_key() => {
+                        event.prevent_default();
+                        submit();
+                    }
+                    "Escape" => {
+                        event.stop_propagation();
+                        if is_blank.get_untracked() {
+                            close();
+                        }
+                    }
+                    _ => {}
+                }
+            ></textarea>
+            <input
+                type="text"
+                class=format!("w-full h-9 max-md:h-11 px-[11px] rounded-[9px] {FIELD}")
+                aria-label="Source"
+                placeholder="Source (optional)"
+                maxlength="160"
+                prop:value=move || source.get()
+                on:input=move |event| {
+                    clear_failure();
+                    source.set(event_target_value(&event));
+                }
+                on:keydown=move |event: KeyboardEvent| {
+                    if event.key() == "Enter" {
+                        event.prevent_default();
+                        submit();
+                    }
+                }
+            />
+            <SaveError state=state />
+            <div class="flex items-center justify-end gap-2">
+                <button
+                    type="button"
+                    class=format!("{BTN} max-md:min-h-11")
+                    disabled=move || state.with(SaveState::is_saving)
+                    on:click=move |_| close()
+                >
+                    "Cancel"
+                </button>
+                <button
+                    type="button"
+                    class=format!("{BTN_PRIMARY} max-md:min-h-11")
+                    disabled=move || is_blank.get() || state.with(SaveState::is_saving)
+                    on:click=move |_| submit()
+                >
+                    {move || if state.with(SaveState::is_saving) { "Saving…" } else { "Save" }}
+                </button>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn QuoteTargetPicker(
+    ctx: BoardCtx,
+    targets: Memo<Vec<QuoteTarget>>,
+    target: Memo<Option<QuoteTarget>>,
+    picked: RwSignal<Option<i64>>,
+) -> impl IntoView {
+    let is_open = Memo::new(move |_| ctx.menu.get() == BoardMenu::InspectorQuoteTarget);
+
+    view! {
+        <div class="relative">
+            <button
+                type="button"
+                class=format!("{PICKER} w-full")
+                aria-haspopup="listbox"
+                aria-expanded=move || if is_open.get() { "true" } else { "false" }
+                aria-label=move || target.with(|target| target.as_ref().map_or_else(String::new, |target| format!("Quote for {} {}", target.key, target.title)))
+                on:click=move |event| {
+                    event.stop_propagation();
+                    ctx.toggle_menu(BoardMenu::InspectorQuoteTarget);
+                }
+            >
+                <IconQuote class="!w-3.5 !h-3.5 text-text-muted" />
+                {move || target.get().map(|target| view! {
+                    <span class="font-mono text-[12.5px] text-text-muted flex-none">{target.key}</span>
+                    <span class="flex-1 min-w-0 text-left overflow-hidden text-ellipsis">{target.title}</span>
+                })}
+                <IconChevronDown class="!w-3.5 !h-3.5 text-text-muted" />
+            </button>
+            <Show when=move || is_open.get()>
+                <div
+                    class=format!("{POP_SHEET} absolute left-0 right-0 top-[calc(100%+6px)] z-10 p-1.5 max-h-[300px] overflow-y-auto flex flex-col")
+                    role="listbox"
+                    aria-label="Attach quote to"
+                    on:click=move |event| event.stop_propagation()
+                >
+                    {move || targets.get().into_iter().map(|option| {
+                        let selected = target.with(|target| target.as_ref().is_some_and(|target| target.task_id == option.task_id));
+                        let task_id = option.task_id;
+                        view! {
+                            <button
+                                type="button"
+                                role="option"
+                                class=MENU_OPTION
+                                aria-selected=if selected { "true" } else { "false" }
+                                on:click=move |_| {
+                                    picked.set(Some(task_id));
+                                    ctx.close_menu();
+                                }
+                            >
+                                <span class="font-mono text-[12px] text-text-muted flex-none">{option.key}</span>
+                                <span class="flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{option.title}</span>
+                                {selected.then(|| view! { <IconCheck class="!w-3.5 !h-3.5" /> })}
+                            </button>
+                        }
+                    }).collect_view()}
+                </div>
+            </Show>
+        </div>
+    }
+}

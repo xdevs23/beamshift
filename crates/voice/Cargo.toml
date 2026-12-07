@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "beamshift-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bzip2.workspace = true
+rustls = { workspace = true, default-features = false, features = ["ring", "std", "tls12"] }
+sha2.workspace = true
+sherpa-onnx = { workspace = true, default-features = false, features = ["shared"] }
+tar.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+ureq = { workspace = true, default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[lints]
+workspace = true

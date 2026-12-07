@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::error::Error;
+use std::fmt;
+
+use beamshift_contracts::{
+    ApiErrorResponse, BoardDraftRecord, BoardSnapshot, CreateBoardDraftRequest,
+    CreateMilestoneDependencyRequest, CreateMilestoneRequest, CreateProjectRequest,
+    CreateTaskRelationRequest, CreateTaskRequest, CreateTaskSnippetRequest,
+    DecideBoardDraftRequest, DecideHostCommandRequest, FsBrowseResponse, HostCommandRecord,
+    HostCommandSnapshotRecord, MilestoneDependencyRecord, MilestoneRecord, OpenTabRequest,
+    OpenTabResponse, ProjectRecord, TabSummary, TaskRecord, TaskRelationRecord, TaskSnippetRecord,
+    UpdateMilestoneRequest, UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{Headers, Request, RequestInit, RequestMode, Response, UrlSearchParams};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientApiError {
+    NoWindow,
+    RequestBuild,
+    Network,
+    InvalidResponse,
+    Server { status: u16, message: String },
+}
+
+impl fmt::Display for ClientApiError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoWindow => write!(formatter, "browser window is unavailable"),
+            Self::RequestBuild => write!(formatter, "failed to prepare request"),
+            Self::Network => write!(formatter, "cannot reach beamshift-server"),
+            Self::InvalidResponse => write!(formatter, "server returned an unreadable response"),
+            Self::Server { message, .. } => formatter.write_str(message),
+        }
+    }
+}
+
+impl Error for ClientApiError {}
+
+pub async fn fetch_projects() -> Result<Vec<ProjectRecord>, ClientApiError> {
+    get_json("/api/projects").await
+}
+
+pub async fn create_project(payload: &CreateProjectRequest) -> Result<(), ClientApiError> {
+    send_json("POST", "/api/projects", Some(payload)).await
+}
+
+pub async fn update_project(
+    id: &str,
+    payload: &UpdateProjectRequest,
+) -> Result<(), ClientApiError> {
+    let encoded_id = encode_path_segment(id);
+    let url = format!("/api/projects/{encoded_id}");
+    send_json("PATCH", &url, Some(payload)).await
+}
+
+pub async fn delete_project(id: &str) -> Result<(), ClientApiError> {
+    let encoded_id = encode_path_segment(id);
+    let url = format!("/api/projects/{encoded_id}");
+    send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn browse_fs(
+    path: Option<&str>,
+    show_hidden: bool,
+) -> Result<FsBrowseResponse, ClientApiError> {
+    let params = UrlSearchParams::new().map_err(|_| ClientApiError::RequestBuild)?;
+    if let Some(dir) = path.filter(|value| !value.is_empty()) {
+        params.set("path", dir);
+    }
+    if show_hidden {
+        params.set("hidden", "true");
+    }
+    let query = params.to_string().as_string().unwrap_or_default();
+    let url = if query.is_empty() {
+        String::from("/api/fs/browse")
+    } else {
+        format!("/api/fs/browse?{query}")
+    };
+    get_json(&url).await
+}
+
+pub async fn fetch_vms(project_id: Option<&str>) -> Result<VmCatalogResponse, ClientApiError> {
+    let url = match project_id.filter(|value| !value.is_empty()) {
+        Some(id) => {
+            let params = UrlSearchParams::new().map_err(|_| ClientApiError::RequestBuild)?;
+            params.set("project_id", id);
+            let query = params.to_string().as_string().unwrap_or_default();
+            format!("/api/vms?{query}")
+        }
+        None => String::from("/api/vms"),
+    };
+    get_json(&url).await
+}
+
+pub async fn fetch_tabs(project_id: Option<&str>) -> Result<Vec<TabSummary>, ClientApiError> {
+    let url = match project_id.filter(|value| !value.is_empty()) {
+        Some(id) => {
+            let params = UrlSearchParams::new().map_err(|_| ClientApiError::RequestBuild)?;
+            params.set("project_id", id);
+            let query = params.to_string().as_string().unwrap_or_default();
+            format!("/api/tabs?{query}")
+        }
+        None => String::from("/api/tabs"),
+    };
+    get_json(&url).await
+}
+
+pub async fn open_tab(
+    project_id: &str,
+    payload: &OpenTabRequest,
+) -> Result<OpenTabResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/tabs");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn close_tab(tab_id: &str) -> Result<(), ClientApiError> {
+    let encoded_id = encode_path_segment(tab_id);
+    let url = format!("/api/tabs/{encoded_id}");
+    send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn stop_vm(vm_id: &str) -> Result<(), ClientApiError> {
+    let encoded_id = encode_path_segment(vm_id);
+    let url = format!("/api/vms/{encoded_id}/stop");
+    send_json::<()>("POST", &url, None).await
+}
+
+pub async fn fetch_board(project_id: &str) -> Result<BoardSnapshot, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/board");
+    get_json(&url).await
+}
+
+pub async fn create_milestone(
+    project_id: &str,
+    payload: &CreateMilestoneRequest,
+) -> Result<MilestoneRecord, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/milestones");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn update_milestone(
+    id: i64,
+    payload: &UpdateMilestoneRequest,
+) -> Result<MilestoneRecord, ClientApiError> {
+    let url = format!("/api/milestones/{id}");
+    receive_json("PATCH", &url, payload).await
+}
+
+pub async fn delete_milestone(id: i64) -> Result<(), ClientApiError> {
+    let url = format!("/api/milestones/{id}");
+    send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn create_task(
+    project_id: &str,
+    payload: &CreateTaskRequest,
+) -> Result<TaskRecord, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/tasks");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn update_task(
+    id: i64,
+    payload: &UpdateTaskRequest,
+) -> Result<TaskRecord, ClientApiError> {
+    let url = format!("/api/tasks/{id}");
+    receive_json("PATCH", &url, payload).await
+}
+
+pub async fn delete_task(id: i64) -> Result<(), ClientApiError> {
+    let url = format!("/api/tasks/{id}");
+    send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn create_task_relation(
+    project_id: &str,
+    payload: &CreateTaskRelationRequest,
+) -> Result<TaskRelationRecord, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/task-relations");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn delete_task_relation(id: i64) -> Result<(), ClientApiError> {
+    let url = format!("/api/task-relations/{id}");
+    send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn create_milestone_dependency(
+    project_id: &str,
+    payload: &CreateMilestoneDependencyRequest,
+) -> Result<MilestoneDependencyRecord, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/milestone-dependencies");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn delete_milestone_dependency(id: i64) -> Result<(), ClientApiError> {
+    let url = format!("/api/milestone-dependencies/{id}");
+    send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn create_task_snippet(
+    task_id: i64,
+    payload: &CreateTaskSnippetRequest,
+) -> Result<TaskSnippetRecord, ClientApiError> {
+    let url = format!("/api/tasks/{task_id}/snippets");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn delete_task_snippet(id: i64) -> Result<(), ClientApiError> {
+    let url = format!("/api/task-snippets/{id}");
+    send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn create_task_draft(
+    task_id: i64,
+    payload: &CreateBoardDraftRequest,
+) -> Result<BoardDraftRecord, ClientApiError> {
+    let url = format!("/api/tasks/{task_id}/drafts");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn create_milestone_draft(
+    milestone_id: i64,
+    payload: &CreateBoardDraftRequest,
+) -> Result<BoardDraftRecord, ClientApiError> {
+    let url = format!("/api/milestones/{milestone_id}/drafts");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn decide_draft(
+    id: i64,
+    payload: &DecideBoardDraftRequest,
+) -> Result<BoardDraftRecord, ClientApiError> {
+    let url = format!("/api/drafts/{id}/decide");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn delete_draft(id: i64) -> Result<(), ClientApiError> {
+    let url = format!("/api/drafts/{id}");
+    send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn list_host_commands() -> Result<HostCommandSnapshotRecord, ClientApiError> {
+    get_json("/api/host-commands").await
+}
+
+pub async fn decide_host_command(
+    id: &str,
+    payload: &DecideHostCommandRequest,
+) -> Result<HostCommandRecord, ClientApiError> {
+    let encoded_id = encode_path_segment(id);
+    let url = format!("/api/host-commands/{encoded_id}/decide");
+    receive_json("POST", &url, payload).await
+}
+
+pub fn project_file_url(project_id: &str, relative_path: &str) -> String {
+    let encoded_id = encode_path_segment(project_id);
+    let encoded_path = relative_path
+        .split('/')
+        .map(encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("/api/projects/{encoded_id}/files/{encoded_path}")
+}
+
+async fn receive_json<B: Serialize, R: DeserializeOwned>(
+    method: &str,
+    url: &str,
+    body: &B,
+) -> Result<R, ClientApiError> {
+    let encoded = serde_json::to_string(body).map_err(|_| ClientApiError::RequestBuild)?;
+    let response = execute_request(method, url, Some(&encoded)).await?;
+    let text = read_text(&response).await?;
+    if !response.ok() {
+        return Err(parse_server_error(response.status(), &text));
+    }
+    serde_json::from_str(&text).map_err(|_| ClientApiError::InvalidResponse)
+}
+
+async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, ClientApiError> {
+    let response = execute_request("GET", url, None).await?;
+    let body = read_text(&response).await?;
+    if !response.ok() {
+        return Err(parse_server_error(response.status(), &body));
+    }
+    serde_json::from_str(&body).map_err(|_| ClientApiError::InvalidResponse)
+}
+
+async fn send_json<B: Serialize>(
+    method: &str,
+    url: &str,
+    body: Option<&B>,
+) -> Result<(), ClientApiError> {
+    let encoded = match body {
+        Some(value) => {
+            Some(serde_json::to_string(value).map_err(|_| ClientApiError::RequestBuild)?)
+        }
+        None => None,
+    };
+    let response = execute_request(method, url, encoded.as_deref()).await?;
+    if response.ok() {
+        return Ok(());
+    }
+    let text = read_text(&response).await.unwrap_or_default();
+    Err(parse_server_error(response.status(), &text))
+}
+
+async fn execute_request(
+    method: &str,
+    url: &str,
+    json_body: Option<&str>,
+) -> Result<Response, ClientApiError> {
+    let window = web_sys::window().ok_or(ClientApiError::NoWindow)?;
+    let init = RequestInit::new();
+    init.set_method(method);
+    init.set_mode(RequestMode::SameOrigin);
+
+    let headers = Headers::new().map_err(|_| ClientApiError::RequestBuild)?;
+    headers
+        .set("Accept", "application/json")
+        .map_err(|_| ClientApiError::RequestBuild)?;
+    if let Some(body) = json_body {
+        headers
+            .set("Content-Type", "application/json")
+            .map_err(|_| ClientApiError::RequestBuild)?;
+        init.set_body(&JsValue::from_str(body));
+    }
+    init.set_headers(&headers);
+
+    let request =
+        Request::new_with_str_and_init(url, &init).map_err(|_| ClientApiError::RequestBuild)?;
+    let promise = window.fetch_with_request(&request);
+    let raw = JsFuture::from(promise)
+        .await
+        .map_err(|_| ClientApiError::Network)?;
+    raw.dyn_into::<Response>()
+        .map_err(|_| ClientApiError::InvalidResponse)
+}
+
+async fn read_text(response: &Response) -> Result<String, ClientApiError> {
+    let promise = response
+        .text()
+        .map_err(|_| ClientApiError::InvalidResponse)?;
+    let value = JsFuture::from(promise)
+        .await
+        .map_err(|_| ClientApiError::InvalidResponse)?;
+    value.as_string().ok_or(ClientApiError::InvalidResponse)
+}
+
+fn parse_server_error(status: u16, body: &str) -> ClientApiError {
+    let message = serde_json::from_str::<ApiErrorResponse>(body).map_or_else(
+        |_| format!("Request failed with status {status}."),
+        |err| err.message,
+    );
+    ClientApiError::Server { status, message }
+}
+
+fn encode_path_segment(value: &str) -> String {
+    js_sys::encode_uri_component(value)
+        .as_string()
+        .unwrap_or_else(|| value.to_owned())
+}

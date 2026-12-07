@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use beamshift_contracts::{HealthStatus, PROTOCOL_VERSION};
+use beamshift_core::store::Database;
+use beamshift_core::terminal::TerminalBackend;
+use beamshift_pty::PtyRuntime;
+use beamshift_store::SqliteStore;
+use beamshift_voice::VoiceRuntime;
+use tokio_util::sync::CancellationToken;
+use tracing::error;
+
+use crate::api;
+use crate::assets;
+use crate::auth;
+use crate::board_api;
+use crate::board_drafts_api;
+use crate::board_relations_api;
+use crate::board_snippets_api;
+use crate::bus::ChangeHub;
+use crate::clipboard::{self, ClipboardBroker};
+use crate::files_api;
+use crate::hostdo_api;
+use crate::hostdo_hub::HostdoHub;
+use crate::term_ws;
+use crate::vm_files::{self, VmFileBroker};
+use crate::voice_ws;
+use crate::ws;
+
+pub struct ServerContext {
+    pub store: Arc<SqliteStore>,
+    pub pty: Arc<PtyRuntime>,
+    pub bus: Arc<ChangeHub>,
+    pub clipboard: Arc<ClipboardBroker>,
+    pub vm_files: Arc<VmFileBroker>,
+    pub hostdo: Arc<HostdoHub>,
+    pub voice: Arc<VoiceRuntime>,
+    pub fonts_dir: Option<PathBuf>,
+    pub shutdown: CancellationToken,
+}
+
+pub fn build_router(context: Arc<ServerContext>) -> Router {
+    Router::new()
+        .route("/", get(assets::index))
+        .route("/p/{*rest}", get(assets::index))
+        .route("/projects/{*rest}", get(assets::index))
+        .route("/assets/style.css", get(assets::style))
+        .route("/assets/beamshift_web.js", get(assets::wasm_js))
+        .route("/assets/beamshift_web_bg.wasm", get(assets::wasm_binary))
+        .route("/assets/lucide-sprite.svg", get(assets::lucide_sprite))
+        .route("/assets/lucide-LICENSE", get(assets::lucide_license))
+        .route("/assets/voice-worklet.js", get(assets::voice_worklet))
+        .route("/assets/fonts/{file_name}", get(assets::font))
+        .route("/health", get(health))
+        .route("/auth/redeem", get(auth::redeem))
+        .route("/ws", get(ws::upgrade))
+        .route("/ws/terminal/{tab_id}", get(term_ws::upgrade))
+        .route("/ws/voice/{tab_id}", get(voice_ws::upgrade))
+        .route("/api/clipboard/types", get(clipboard::list_types))
+        .route("/api/clipboard/paste", get(clipboard::paste))
+        .route("/api/clipboard/copy", post(clipboard::copy_from_vm))
+        .route("/api/clipboard/clear", post(clipboard::clear_from_vm))
+        .route("/api/vm-files/poll", get(vm_files::poll_requests))
+        .route(
+            "/api/vm-files/stream/{request_id}",
+            post(vm_files::upload_stream),
+        )
+        .route(
+            "/api/clipboard/stream/{request_id}",
+            post(clipboard::browser_upload_stream).get(clipboard::browser_download_stream),
+        )
+        .route(
+            "/api/clipboard/stream/{request_id}/done",
+            post(clipboard::browser_stream_done),
+        )
+        .route(
+            "/api/projects",
+            get(api::list_projects).post(api::create_project),
+        )
+        .route(
+            "/api/projects/{id}",
+            patch(api::update_project).delete(api::delete_project),
+        )
+        .route("/api/projects/{id}/tabs", post(api::open_tab))
+        .route(
+            "/api/projects/{id}/files/{*rel_path}",
+            get(files_api::serve_project_file),
+        )
+        .route("/api/files/open", get(files_api::open_project_file))
+        .merge(board_routes())
+        .route("/api/tabs", get(api::list_tabs))
+        .route("/api/tabs/{id}", delete(api::close_tab))
+        .route("/api/fs/browse", get(api::browse_fs))
+        .route("/api/vms", get(api::list_vms))
+        .route("/api/vms/{vm_id}/stop", post(api::stop_vm))
+        .route("/api/host-commands", get(hostdo_api::list_host_commands))
+        .route(
+            "/api/host-commands/{id}/decide",
+            post(hostdo_api::decide_host_command),
+        )
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&context),
+            auth::require_browser_auth,
+        ))
+        .with_state(context)
+}
+
+fn board_routes() -> Router<Arc<ServerContext>> {
+    Router::new()
+        .route("/api/projects/{id}/board", get(board_api::get_board))
+        .route(
+            "/api/projects/{id}/milestones",
+            post(board_api::create_milestone),
+        )
+        .route(
+            "/api/milestones/{id}",
+            patch(board_api::update_milestone).delete(board_api::delete_milestone),
+        )
+        .route("/api/projects/{id}/tasks", post(board_api::create_task))
+        .route(
+            "/api/tasks/{id}",
+            patch(board_api::update_task).delete(board_api::delete_task),
+        )
+        .route(
+            "/api/projects/{id}/task-relations",
+            post(board_relations_api::create_task_relation),
+        )
+        .route(
+            "/api/task-relations/{id}",
+            delete(board_relations_api::delete_task_relation),
+        )
+        .route(
+            "/api/tasks/{id}/snippets",
+            post(board_snippets_api::create_task_snippet),
+        )
+        .route(
+            "/api/task-snippets/{id}",
+            delete(board_snippets_api::delete_task_snippet),
+        )
+        .route(
+            "/api/tasks/{id}/drafts",
+            post(board_drafts_api::create_task_draft),
+        )
+        .route(
+            "/api/milestones/{id}/drafts",
+            post(board_drafts_api::create_milestone_draft),
+        )
+        .route(
+            "/api/drafts/{id}/decide",
+            post(board_drafts_api::decide_draft),
+        )
+        .route("/api/drafts/{id}", delete(board_drafts_api::delete_draft))
+        .route(
+            "/api/projects/{id}/milestone-dependencies",
+            post(board_relations_api::create_milestone_dependency),
+        )
+        .route(
+            "/api/milestone-dependencies/{id}",
+            delete(board_relations_api::delete_milestone_dependency),
+        )
+}
+
+async fn health(
+    State(context): State<Arc<ServerContext>>,
+) -> Result<Json<HealthStatus>, StatusCode> {
+    let status = context.store.status().map_err(|err| {
+        error!(%err, "failed to read store health status");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let pty_ready = context.pty.is_ready().map_err(|err| {
+        error!(%err, "failed to read terminal backend status");
+        StatusCode::SERVICE_UNAVAILABLE
+    })?;
+    if !pty_ready {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    Ok(Json(HealthStatus {
+        server_version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        schema_version: status.schema_version.as_u32(),
+        wal_enabled: status.wal_enabled,
+        foreign_keys_enabled: status.foreign_keys_enabled,
+    }))
+}

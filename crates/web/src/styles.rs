@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+pub const ISLAND: &str = "rounded-[14px] bg-glass-fill backdrop-blur-2xl shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_20px_50px_-18px_var(--shade)]";
+
+pub const POP_SHEET: &str = "rounded-[14px] bg-glass-sheet backdrop-blur-2xl shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_22px_54px_-18px_var(--shade)] motion-safe:animate-rise";
+
+pub const GLASS_SHEET: &str = "bg-glass-sheet backdrop-blur-2xl rounded-[14px] shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_22px_54px_-18px_var(--shade)]";
+
+pub const STAGE_CARD: &str = "w-[min(460px,100%)] p-7 max-md:p-5 rounded-2xl bg-surface/80 shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_12px_36px_-20px_var(--shade)] flex flex-col items-center text-center gap-2.5";
+
+pub const STAGE_ICON_BOX: &str = "w-10 h-10 rounded-[10px] bg-surface-hi shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] grid place-items-center text-brand-text mb-0.5";
+
+pub const NAV_PILL_ACTIVE: &str = "h-9 px-3 max-md:px-2.5 rounded-[9px] inline-flex items-center gap-1.5 max-md:gap-1 text-[13px] max-md:text-[12.5px] whitespace-nowrap transition-colors cursor-pointer flex-none bg-active text-text-strong font-semibold shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+pub const NAV_PILL_IDLE: &str = "h-9 px-3 max-md:px-2.5 rounded-[9px] inline-flex items-center gap-1.5 max-md:gap-1 text-[13px] max-md:text-[12.5px] whitespace-nowrap transition-colors cursor-pointer flex-none text-text-muted hover:bg-hover hover:text-text-strong font-medium disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+pub const RISE: &str = "motion-safe:animate-rise";
+
+pub const BTN: &str = "inline-flex items-center justify-center gap-2 min-h-9 px-3.5 rounded-[9px] font-medium text-[13px] whitespace-nowrap text-text bg-surface-hi hover:bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors cursor-pointer disabled:cursor-default disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+pub const BTN_PRIMARY: &str = "inline-flex items-center justify-center gap-2 min-h-9 px-3.5 rounded-[9px] font-medium text-[13.5px] whitespace-nowrap bg-brand text-on-brand hover:opacity-90 disabled:bg-hover disabled:text-text-faint transition-opacity cursor-pointer disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+pub const BTN_DANGER: &str = "inline-flex items-center justify-center gap-2 min-h-9 px-3.5 rounded-[9px] font-medium text-[13px] whitespace-nowrap bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] hover:opacity-90 transition-opacity cursor-pointer disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+pub const BTN_DANGER_GHOST: &str = "inline-flex items-center justify-center gap-2 min-h-9 px-3.5 rounded-[9px] font-medium text-[13px] whitespace-nowrap text-danger-text bg-transparent hover:bg-danger-bg transition-colors cursor-pointer disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+pub const ICON_BTN: &str = "w-9 h-9 grid place-items-center rounded-[9px] text-text-muted hover:bg-hover hover:text-text-strong transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+pub const ICON_SVG: &str = "w-4 h-4 flex-none fill-none stroke-current [stroke-width:1.75] [stroke-linecap:round] [stroke-linejoin:round] pointer-events-none";
+
+pub const DOT_LIVE: &str = "w-[7px] h-[7px] rounded-full flex-none bg-live";
+
+pub const DOT_WARN: &str = "w-[7px] h-[7px] rounded-full flex-none bg-warn";
+
+pub const DOT_OFF: &str = "w-[7px] h-[7px] rounded-full flex-none bg-text-faint";
+
+pub const TILE_BASE: &str = "w-[26px] h-[26px] flex-none rounded-[7px] grid place-items-center font-bold text-xs text-on-tile";
+
+pub const ROW_BTN: &str = "w-full flex-1 min-w-0 min-h-[42px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[9px] text-left hover:bg-hover focus-visible:bg-hover aria-[current=true]:bg-active transition-colors cursor-pointer";
+
+pub const PICKER: &str = "inline-flex items-center gap-2 min-h-9 max-md:min-h-11 max-w-full min-w-0 pl-3 pr-2.5 rounded-[9px] bg-surface-hi hover:bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] text-[13px] font-medium text-text whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+pub const MENU_OPTION: &str = "w-full min-h-[38px] max-md:min-h-11 px-2.5 py-1.5 rounded-[9px] flex items-center gap-2.5 text-left text-[13px] text-text hover:bg-hover hover:text-text-strong focus-visible:bg-hover focus-visible:outline-none aria-selected:bg-active aria-selected:text-text-strong aria-selected:font-semibold cursor-pointer";
+
+pub const ROW_ACTION: &str = "w-7 h-7 max-md:w-11 max-md:h-11 grid place-items-center rounded-[7px] flex-none text-text-muted hover:bg-active hover:text-text-strong opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 max-md:opacity-100 transition-opacity cursor-pointer focus-visible:outline-2 focus-visible:outline-focus";
+
+pub const SEGMENT_GROUP: &str =
+    "flex w-full p-[3px] gap-0.5 rounded-[11px] bg-well shadow-[inset_0_0_0_1px_var(--border)]";
+
+pub const SEGMENT_OPTION: &str = "flex-1 min-w-0 h-[30px] max-md:h-11 px-1 rounded-lg text-[12.5px] max-md:text-[12px] font-medium whitespace-nowrap text-text-muted hover:text-text-strong cursor-pointer aria-checked:bg-surface-hi aria-checked:text-text-strong aria-checked:font-semibold aria-checked:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] focus-visible:outline-2 focus-visible:outline-focus";
+
+pub const TEXT_LINK: &str = "rounded font-medium text-text-strong underline decoration-border-strong underline-offset-[3px] hover:decoration-text-muted cursor-pointer focus-visible:outline-2 focus-visible:outline-focus";
+
+pub const MENU_HEADING: &str = "px-2.5 pt-2 pb-1 text-[12px] font-semibold text-text-muted";
+
+pub const FIELD: &str = "bg-field text-[13.5px] max-md:text-[15px] leading-[1.5] text-text-strong placeholder:text-text-muted shadow-[inset_0_0_0_1px_var(--border)] hover:shadow-[inset_0_0_0_1px_var(--border-strong)] focus:outline-none focus:shadow-[inset_0_0_0_1px_var(--focus)] transition-shadow";
+
+pub const MENU_SEPARATOR: &str = "h-px mx-1.5 my-1 bg-border";
+
+pub const FILTER_TOGGLE: &str = "inline-flex items-center gap-[7px] min-h-9 pl-3 pr-2.5 rounded-[9px] text-[13px] font-medium whitespace-nowrap text-text-muted shadow-[inset_0_0_0_1px_var(--border)] hover:bg-hover hover:text-text-strong aria-pressed:bg-active aria-pressed:text-text-strong aria-pressed:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";

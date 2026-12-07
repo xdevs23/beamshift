@@ -1,0 +1,786 @@
+{
+  description = "Beamshift";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    agentic-vm.url = "github:xdevs23/agentic-vm";
+    claude-code-10x = {
+      url = "gitlab:xdevs23/claude-code-10x";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.agentic-vm.follows = "agentic-vm";
+    };
+    sherpa-onnx-src = {
+      url = "github:xdevs23/sherpa-onnx/v1.13.8-nemo";
+      flake = false;
+    };
+    lucide-src = {
+      url = "github:lucide-icons/lucide/1.88.0";
+      flake = false;
+    };
+  };
+  outputs = { self, nixpkgs, agentic-vm, claude-code-10x, sherpa-onnx-src, lucide-src, ... }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+
+      workspaceCrates = [
+        "clipboard-shim"
+        "contracts"
+        "core"
+        "ledger"
+        "pty"
+        "server"
+        "store"
+        "voice"
+        "web"
+      ];
+
+      cleanWorkspaceArtifacts = ''
+        for pkg in \
+          beamshift_core beamshift-core \
+          beamshift_contracts beamshift-contracts \
+          beamshift_ledger beamshift-ledger \
+          beamshift_store beamshift-store \
+          beamshift_pty beamshift-pty \
+          beamshift_voice beamshift-voice \
+          beamshift_server beamshift-server \
+          beamshift_web beamshift-web \
+          beamshift_clipboard_shim beamshift-clipboard-shim \
+          beamshift_authorize beamshift-authorize \
+          beamshift_vm_filesd beamshift-vm-filesd \
+          wl_copy wl-copy wl_paste wl-paste; do
+          find /build/target -maxdepth 5 \
+            \( -name "''${pkg}-*" -o -name "lib''${pkg}-*" -o -name "''${pkg}" -o -name "''${pkg}.*" \) \
+            -exec rm -rf {} +
+        done
+      '';
+
+      writeStubCrate = name: ''
+        mkdir -p "$out/crates/${name}/src"
+        cp ${./crates + "/${name}/Cargo.toml"} "$out/crates/${name}/Cargo.toml"
+        ${if name == "server" then ''
+          printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
+          mkdir -p "$out/crates/${name}/src/bin"
+          printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_authorize.rs"
+          printf 'fn main() {}\n' > "$out/crates/${name}/build.rs"
+        '' else if name == "web" then ''
+          : > "$out/crates/${name}/src/lib.rs"
+          printf 'fn main() {}\n' > "$out/crates/${name}/build.rs"
+        '' else if name == "clipboard-shim" then ''
+          : > "$out/crates/${name}/src/lib.rs"
+          mkdir -p "$out/crates/${name}/src/bin"
+          printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/wl_paste.rs"
+          printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/wl_copy.rs"
+          printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_vm_filesd.rs"
+        '' else ''
+          : > "$out/crates/${name}/src/lib.rs"
+        ''}
+      '';
+
+      cargoVendorFor = pkgs: pkgs.rustPlatform.importCargoLock {
+        lockFile = ./Cargo.lock;
+      };
+
+      cargoConfigFor = pkgs: (pkgs.formats.toml { }).generate "beamshift-cargo-config.toml" {
+        source.crates-io.replace-with = "vendored-sources";
+        source.vendored-sources.directory = "${cargoVendorFor pkgs}";
+      };
+
+      setupCargoEnv = pkgs: src: ''
+        mkdir -p /build/cargo-home /build/src
+        cp "${cargoConfigFor pkgs}" /build/cargo-home/config.toml
+        cp -r --no-preserve=mode "${src}/." /build/src/
+        cd /build/src
+      '';
+
+      packTargetCache = ''
+        mkdir -p "$out"
+        tar --format=posix -C /build -cf - target | zstd -T0 -1 -q -o "$out/target.tar.zst"
+      '';
+
+      unpackTargetCache = deps: ''
+        zstd -dc "${deps}/target.tar.zst" | tar -xf - -C /build
+      '';
+
+      depsSrcFor = pkgs: pkgs.runCommand "beamshift-deps-src" { } (''
+        mkdir -p "$out/crates"
+        cp ${./Cargo.toml} "$out/Cargo.toml"
+        cp ${./Cargo.lock} "$out/Cargo.lock"
+      '' + pkgs.lib.concatMapStrings writeStubCrate workspaceCrates);
+
+      webWasmSrcFor = pkgs:
+        let
+          fs = pkgs.lib.fileset;
+          realWebCrates = fs.toSource {
+            root = ./.;
+            fileset = fs.unions [
+              ./crates/contracts
+              ./crates/web/Cargo.toml
+              ./crates/web/build.rs
+              ./crates/web/lucide-icons.json
+              ./crates/web/src
+            ];
+          };
+          stubMembers = builtins.filter (c: c != "contracts" && c != "web") workspaceCrates;
+        in
+        pkgs.runCommand "beamshift-web-wasm-src" { } (''
+          mkdir -p "$out/crates"
+          cp ${./Cargo.toml} "$out/Cargo.toml"
+          cp ${./Cargo.lock} "$out/Cargo.lock"
+          cp -r ${realWebCrates}/crates/contracts "$out/crates/contracts"
+          cp -r ${realWebCrates}/crates/web "$out/crates/web"
+        '' + pkgs.lib.concatMapStrings writeStubCrate stubMembers);
+
+      webCssSrcFor = pkgs:
+        let
+          fs = pkgs.lib.fileset;
+        in
+        fs.toSource {
+          root = ./.;
+          fileset = fs.unions [
+            ./crates/web/index.html
+            ./crates/web/style.css
+            ./crates/web/lucide-icons.json
+            ./crates/web/src
+          ];
+        };
+
+      nativeSrcFor = pkgs:
+        let
+          fs = pkgs.lib.fileset;
+          realNativeCrates = fs.toSource {
+            root = ./.;
+            fileset = fs.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./LICENSE
+              ./crates/clipboard-shim
+              ./crates/contracts
+              ./crates/core
+              ./crates/ledger
+              ./crates/pty
+              ./crates/server
+              ./crates/store
+              ./crates/voice
+            ];
+          };
+        in
+        pkgs.runCommand "beamshift-native-src" { } (''
+          mkdir -p "$out/crates"
+          cp ${realNativeCrates}/Cargo.toml "$out/Cargo.toml"
+          cp ${realNativeCrates}/Cargo.lock "$out/Cargo.lock"
+          cp ${realNativeCrates}/LICENSE "$out/LICENSE"
+          for c in clipboard-shim contracts core ledger pty server store voice; do
+            cp -r "${realNativeCrates}/crates/$c" "$out/crates/$c"
+          done
+        '' + writeStubCrate "web");
+
+      cratesWithoutWebDistFor = pkgs:
+        let
+          fs = pkgs.lib.fileset;
+        in
+        fs.difference ./crates (fs.maybeMissing ./crates/web/dist);
+
+      fmtSrcFor = pkgs:
+        let
+          fs = pkgs.lib.fileset;
+        in
+        fs.toSource {
+          root = ./.;
+          fileset = fs.unions [ ./Cargo.toml ./Cargo.lock (cratesWithoutWebDistFor pkgs) ];
+        };
+
+      dummyWebDistFor = pkgs: pkgs.runCommand "beamshift-dummy-web-dist" { } ''
+        mkdir -p "$out"
+        : > "$out/index.html"
+        : > "$out/style.css"
+        : > "$out/beamshift_web.js"
+        : > "$out/beamshift_web_bg.wasm"
+        : > "$out/lucide-sprite.svg"
+        : > "$out/lucide-LICENSE"
+      '';
+
+      lucideIconNames = nixpkgs.lib.unique (map (icon: icon.lucide_name)
+        (builtins.fromJSON (builtins.readFile ./crates/web/lucide-icons.json)).icons);
+
+      lucideSpriteFor = pkgs: pkgs.runCommand "beamshift-lucide-sprite" {
+        nativeBuildInputs = [ pkgs.python3 ];
+      } ''
+        mkdir -p "$out"
+        python3 -I ${./nix/lucide-sprite.py} \
+          --lucide-source ${lucide-src} \
+          --output "$out/lucide-sprite.svg" \
+          ${pkgs.lib.escapeShellArgs lucideIconNames}
+        cp ${lucide-src}/LICENSE "$out/lucide-LICENSE"
+      '';
+
+      beamshiftToolsFor = pkgs: [
+        pkgs.rustc
+        pkgs.cargo
+        pkgs.clippy
+        pkgs.rustfmt
+        pkgs.gcc
+        pkgs.lld
+        pkgs.wasm-bindgen-cli
+        pkgs.tailwindcss_4
+      ];
+
+      beamshiftFontsFor = pkgs: pkgs.runCommand "beamshift-fonts" { } ''
+        mkdir -p "$out"
+        ln -s "${pkgs.mona-sans}/share/fonts/truetype/MonaSansVF[wdth,opsz,wght].ttf" "$out/MonaSans.ttf"
+        ln -s "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Regular.ttf" "$out/"
+        ln -s "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Medium.ttf" "$out/"
+        ln -s "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-SemiBold.ttf" "$out/"
+        ln -s "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Bold.ttf" "$out/"
+      '';
+
+      beamshiftClipboardShimFor = pkgs: pkgs.runCommandCC "beamshift-clipboard-shim" {
+        nativeBuildInputs = [ pkgs.rustc ];
+      } ''
+        mkdir -p "$out/bin" build
+        rustc --edition 2024 -O --crate-type lib --crate-name beamshift_clipboard_shim \
+          ${./crates/clipboard-shim/src/lib.rs} --out-dir build
+        rustc --edition 2024 -O --crate-name wl_paste \
+          ${./crates/clipboard-shim/src/bin/wl_paste.rs} \
+          --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
+          -o "$out/bin/wl-paste"
+        rustc --edition 2024 -O --crate-name wl_copy \
+          ${./crates/clipboard-shim/src/bin/wl_copy.rs} \
+          --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
+          -o "$out/bin/wl-copy"
+        rustc --edition 2024 -O --crate-name beamshift_vm_filesd \
+          ${./crates/clipboard-shim/src/bin/beamshift_vm_filesd.rs} \
+          --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
+          -o "$out/bin/beamshift-vm-filesd"
+      '';
+
+      beamshiftWebDepsFor = pkgs:
+        let
+          depsSrc = depsSrcFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "beamshift-web-deps";
+          version = "0.1.0";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.lld
+            pkgs.zstd
+          ];
+          configurePhase = setupCargoEnv pkgs depsSrc;
+          buildPhase = ''
+            runHook preBuild
+            cargo build --offline --frozen --release --target wasm32-unknown-unknown -p beamshift-web
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            ${cleanWorkspaceArtifacts}
+            ${packTargetCache}
+            runHook postInstall
+          '';
+        };
+
+      beamshiftWebCssFor = pkgs: pkgs.stdenv.mkDerivation {
+        pname = "beamshift-web-css";
+        version = "0.1.0";
+        src = webCssSrcFor pkgs;
+        nativeBuildInputs = [ pkgs.tailwindcss_4 ];
+        buildPhase = ''
+          runHook preBuild
+          tailwindcss --cwd crates/web -i style.css -o "$PWD/out.css" --minify
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out"
+          cp "$PWD/out.css" "$out/style.css"
+          cp crates/web/index.html "$out/index.html"
+          runHook postInstall
+        '';
+      };
+
+      beamshiftWebWasmFor = pkgs:
+        let
+          webDeps = beamshiftWebDepsFor pkgs;
+          webSrc = webWasmSrcFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "beamshift-web-wasm";
+          version = "0.1.0";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.lld
+            pkgs.wasm-bindgen-cli
+            pkgs.zstd
+          ];
+          configurePhase = ''
+            ${setupCargoEnv pkgs webSrc}
+            ${unpackTargetCache webDeps}
+          '';
+          buildPhase = ''
+            runHook preBuild
+            cargo build --offline --frozen --release --target wasm32-unknown-unknown -p beamshift-web
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out"
+            wasm-bindgen --target web --no-typescript \
+              --out-dir "$out" \
+              /build/target/wasm32-unknown-unknown/release/beamshift_web.wasm
+            runHook postInstall
+          '';
+        };
+
+      beamshiftWebFor = pkgs:
+        let
+          css = beamshiftWebCssFor pkgs;
+          wasm = beamshiftWebWasmFor pkgs;
+          lucideSprite = lucideSpriteFor pkgs;
+        in
+        pkgs.runCommand "beamshift-web-0.1.0" { } ''
+          mkdir -p "$out"
+          cp "${css}/index.html" "$out/"
+          cp "${css}/style.css" "$out/"
+          cp "${wasm}/beamshift_web.js" "$out/"
+          cp "${wasm}/beamshift_web_bg.wasm" "$out/"
+          cp "${lucideSprite}/lucide-sprite.svg" "$out/"
+          cp "${lucideSprite}/lucide-LICENSE" "$out/"
+        '';
+
+      sherpaOnnxFor = pkgs:
+        (pkgs.sherpa-onnx.override {
+          pythonSupport = false;
+          websocketSupport = false;
+        }).overrideAttrs {
+          pname = "sherpa-onnx-beamshift";
+          src = sherpa-onnx-src;
+        };
+
+      sherpaOnnxLibDirFor = pkgs:
+        let
+          sherpa = sherpaOnnxFor pkgs;
+        in
+        pkgs.runCommand "beamshift-sherpa-onnx-libs" { } ''
+          mkdir -p "$out/lib"
+          ln -s "${sherpa}/lib/"* "$out/lib/"
+          ln -s "${pkgs.onnxruntime}/lib/"libonnxruntime* "$out/lib/"
+        '';
+
+      beamshiftServerDepsFor = pkgs:
+        let
+          depsSrc = depsSrcFor pkgs;
+          sherpaLibDir = sherpaOnnxLibDirFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "beamshift-server-deps";
+          version = "0.1.0";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          SHERPA_ONNX_LIB_DIR = "${sherpaLibDir}/lib";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.zstd
+          ];
+          buildInputs = [ sherpaLibDir ];
+          configurePhase = setupCargoEnv pkgs depsSrc;
+          buildPhase = ''
+            runHook preBuild
+            cargo build --offline --frozen --release -p beamshift-server
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            ${cleanWorkspaceArtifacts}
+            ${packTargetCache}
+            runHook postInstall
+          '';
+        };
+
+      beamshiftServerFor = system: pkgs:
+        let
+          serverDeps = beamshiftServerDepsFor pkgs;
+          nativeSrc = nativeSrcFor pkgs;
+          beamshiftWeb = beamshiftWebFor pkgs;
+          beamshiftFonts = beamshiftFontsFor pkgs;
+          sherpaLibDir = sherpaOnnxLibDirFor pkgs;
+          hasVmLib = builtins.hasAttr system agentic-vm.lib.perSystem;
+          hasVmPkgs = builtins.hasAttr system agentic-vm.packages;
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "beamshift-server";
+          version = "0.1.0";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          BEAMSHIFT_WEB_DIST = "${beamshiftWeb}";
+          SHERPA_ONNX_LIB_DIR = "${sherpaLibDir}/lib";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.makeWrapper
+            pkgs.zstd
+          ];
+          buildInputs = [ sherpaLibDir ];
+          configurePhase = ''
+            ${setupCargoEnv pkgs nativeSrc}
+            ${unpackTargetCache serverDeps}
+          '';
+          buildPhase = ''
+            runHook preBuild
+            cargo build --offline --frozen --release -p beamshift-server
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out/bin"
+            install -m 755 /build/target/release/beamshift-server "$out/bin/beamshift-server"
+            install -m 755 /build/target/release/beamshift-authorize "$out/bin/beamshift-authorize"
+            install -Dm 644 ${lucide-src}/LICENSE "$out/share/licenses/lucide/LICENSE"
+            wrapProgram "$out/bin/beamshift-server" \
+              --set-default BEAMSHIFT_FONTS_DIR "${beamshiftFonts}" \
+              ${if hasVmLib then ''
+              --set-default BEAMSHIFT_AGENTIC_VM_FLAKE "${self}" \
+              --set-default BEAMSHIFT_VM_FLAKE_ATTR "beamshift-vm" \
+              '' else ''
+              --set-default BEAMSHIFT_AGENTIC_VM_FLAKE "${agentic-vm}" \
+              ''} \
+              ${pkgs.lib.optionalString hasVmPkgs ''
+              --set-default BEAMSHIFT_VM_ATTACH "${agentic-vm.packages.${system}.isolated-vm-attach}/bin/isolated-vm-attach" \
+              --set-default BEAMSHIFT_VM_MANAGER "${agentic-vm.packages.${system}.isolated-vm-manager}/bin/isolated-vm-manager" \
+              ''}
+            runHook postInstall
+          '';
+          meta.mainProgram = "beamshift-server";
+        };
+
+      beamshiftVmFor = system: pkgs:
+        let
+          shim = beamshiftClipboardShimFor pkgs;
+          vmLib = agentic-vm.lib.perSystem.${system};
+          cc10xBase = (claude-code-10x.packages.${system} or { }).claude-base or null;
+          clipboardLaunchExt = pkgs.writeShellApplication {
+            name = "beamshift-clipboard-launch";
+            runtimeInputs = [ pkgs.coreutils ];
+            text = ''
+              DATA_DIR="$3"
+              if [ -n "''${BEAMSHIFT_CLIPBOARD_HOST_FILE-}" ] && [ -r "$BEAMSHIFT_CLIPBOARD_HOST_FILE" ]; then
+                cp "$BEAMSHIFT_CLIPBOARD_HOST_FILE" "$DATA_DIR/beamshift-clipboard.json"
+                chmod 600 "$DATA_DIR/beamshift-clipboard.json"
+              fi
+            '';
+          };
+          clipboardGuestModule = { ... }: {
+            environment.systemPackages = [ shim ];
+            environment.variables = {
+              WAYLAND_DISPLAY = "beamshift";
+              CLAUDE_CODE_NO_FLICKER = "1";
+            };
+            systemd.services.beamshift-vm-filesd = {
+              description = "Beamshift VM file streaming daemon";
+              wantedBy = [ "multi-user.target" ];
+              after = [ "isolated-vm-setup.service" "network.target" ];
+              unitConfig.ConditionPathExists = "/run/isolated-vm-host/beamshift-clipboard.json";
+              serviceConfig = {
+                ExecStart = "${shim}/bin/beamshift-vm-filesd";
+                Restart = "always";
+                RestartSec = "2s";
+              };
+            };
+          };
+          cc10xGuestModule = { config, lib, pkgs, ... }:
+            let
+              cc10xPkg = import "${claude-code-10x}/nix/wrap-claude.nix" {
+                inherit pkgs;
+                base = cc10xBase;
+                tools = [ ];
+              };
+              vmHostPlugin = pkgs.runCommand "beamshift-10x-vm-host-plugin" { } ''
+                cp -r ${agentic-vm}/harnesses/cc/vm-host $out
+                chmod -R u+w $out
+                cp -r ${config.isolatedVm.reportLibrary} $out/hooks/report
+              '';
+              entrypoint = pkgs.writeShellApplication {
+                name = "beamshift-10x-entrypoint";
+                runtimeInputs = [ pkgs.coreutils ];
+                text = builtins.readFile "${agentic-vm}/harnesses/cc/entrypoint.sh";
+              };
+              start = pkgs.writeShellScript "beamshift-10x" ''
+                export CLAUDE_CODE_PLUGIN_DIRS="${vmHostPlugin}''${CLAUDE_CODE_PLUGIN_DIRS:+:$CLAUDE_CODE_PLUGIN_DIRS}"
+                exec ${lib.getExe entrypoint} ${lib.getExe cc10xPkg} ${config.agenticVm.promptFile} \
+                  --dangerously-skip-permissions "$@"
+              '';
+              runningExecutable = pkgs.runCommand "beamshift-10x-executable" { } ''
+                bin=${cc10xPkg}/bin
+                if [ -e "$bin/.claude-wrapped" ]; then
+                  ln -s "$bin/.claude-wrapped" $out
+                else
+                  ln -s "$bin/claude" $out
+                fi
+              '';
+              binAlias = pkgs.runCommand "claude-10x-bin" { } ''
+                mkdir -p "$out/bin"
+                ln -s "${lib.getExe cc10xPkg}" "$out/bin/claude-10x"
+              '';
+            in
+            {
+              agenticVm.harnesses."10x" = {
+                name = "10x";
+                command = start;
+                program = "${runningExecutable}";
+              };
+              environment.systemPackages = [ binAlias ];
+            };
+        in
+        (vmLib.agentVm {
+          name = "beamshift-agentic-vm";
+          harnesses = builtins.attrNames vmLib.harnesses;
+          guestModules = [ clipboardGuestModule ]
+            ++ pkgs.lib.optional (cc10xBase != null) cc10xGuestModule;
+          launchExtensions = [ clipboardLaunchExt ];
+        }).launcher;
+
+      beamshiftCheckWebDepsFor = pkgs:
+        let
+          depsSrc = depsSrcFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          name = "beamshift-check-web-deps";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.clippy
+            pkgs.lld
+            pkgs.zstd
+          ];
+          configurePhase = setupCargoEnv pkgs depsSrc;
+          buildPhase = ''
+            runHook preBuild
+            cargo clippy --offline --frozen --target wasm32-unknown-unknown -p beamshift-web -p beamshift-contracts -- -D warnings
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            ${cleanWorkspaceArtifacts}
+            ${packTargetCache}
+            runHook postInstall
+          '';
+        };
+
+      beamshiftCheckWorkspaceDepsFor = pkgs:
+        let
+          depsSrc = depsSrcFor pkgs;
+          sherpaLibDir = sherpaOnnxLibDirFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          name = "beamshift-check-workspace-deps";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          SHERPA_ONNX_LIB_DIR = "${sherpaLibDir}/lib";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.clippy
+            pkgs.zstd
+          ];
+          buildInputs = [ sherpaLibDir ];
+          configurePhase = setupCargoEnv pkgs depsSrc;
+          buildPhase = ''
+            runHook preBuild
+            cargo clippy --offline --frozen --workspace --exclude beamshift-web --all-targets -- -D warnings
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            ${cleanWorkspaceArtifacts}
+            ${packTargetCache}
+            runHook postInstall
+          '';
+        };
+
+      beamshiftFmtCheckFor = pkgs: pkgs.stdenv.mkDerivation {
+        name = "beamshift-check-fmt";
+        src = fmtSrcFor pkgs;
+        nativeBuildInputs = [ pkgs.cargo pkgs.rustfmt ];
+        buildPhase = ''
+          runHook preBuild
+          cargo fmt --all --check
+          runHook postBuild
+        '';
+        installPhase = ''
+          mkdir -p "$out"
+        '';
+      };
+
+      noHandDrawnSvgIconsCheckFor = pkgs:
+        let
+          fs = pkgs.lib.fileset;
+          crates = fs.toSource {
+            root = ./.;
+            fileset = cratesWithoutWebDistFor pkgs;
+          };
+        in
+        pkgs.runCommand "beamshift-check-no-hand-drawn-svg-icons" {
+          nativeBuildInputs = [ pkgs.python3 ];
+        } ''
+          python3 -I ${./nix/check-no-hand-drawn-svg-icons.py} ${crates}/crates
+          mkdir -p "$out"
+        '';
+
+      beamshiftClippyWebCheckFor = pkgs:
+        let
+          deps = beamshiftCheckWebDepsFor pkgs;
+          webSrc = webWasmSrcFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          name = "beamshift-check-clippy-web";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.clippy
+            pkgs.lld
+            pkgs.zstd
+          ];
+          configurePhase = ''
+            ${setupCargoEnv pkgs webSrc}
+            ${unpackTargetCache deps}
+          '';
+          buildPhase = ''
+            runHook preBuild
+            cargo clippy --offline --frozen --target wasm32-unknown-unknown -p beamshift-web -p beamshift-contracts -- -D warnings
+            runHook postBuild
+          '';
+          installPhase = ''
+            mkdir -p "$out"
+          '';
+        };
+
+      beamshiftClippyWorkspaceCheckFor = pkgs:
+        let
+          deps = beamshiftCheckWorkspaceDepsFor pkgs;
+          nativeSrc = nativeSrcFor pkgs;
+          sherpaLibDir = sherpaOnnxLibDirFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          name = "beamshift-check-clippy-workspace";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          BEAMSHIFT_WEB_DIST = "${dummyWebDistFor pkgs}";
+          SHERPA_ONNX_LIB_DIR = "${sherpaLibDir}/lib";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.clippy
+            pkgs.zstd
+          ];
+          buildInputs = [ sherpaLibDir ];
+          configurePhase = ''
+            ${setupCargoEnv pkgs nativeSrc}
+            ${unpackTargetCache deps}
+          '';
+          buildPhase = ''
+            runHook preBuild
+            cargo clippy --offline --frozen --workspace --exclude beamshift-web --all-targets -- -D warnings
+            runHook postBuild
+          '';
+          installPhase = ''
+            mkdir -p "$out"
+          '';
+        };
+    in
+    {
+      packages = nixpkgs.lib.genAttrs systems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          server = beamshiftServerFor system pkgs;
+        in
+        {
+          default = server;
+          beamshift-server = server;
+          beamshift-authorize = pkgs.runCommand "beamshift-authorize"
+            {
+              meta.mainProgram = "beamshift-authorize";
+            } ''
+            mkdir -p "$out/bin"
+            ln -s "${server}/bin/beamshift-authorize" "$out/bin/beamshift-authorize"
+          '';
+          beamshift-web = beamshiftWebFor pkgs;
+          beamshift-clipboard-shim = beamshiftClipboardShimFor pkgs;
+        } // nixpkgs.lib.optionalAttrs (builtins.hasAttr system agentic-vm.lib.perSystem) {
+          beamshift-vm = beamshiftVmFor system pkgs;
+        });
+      apps = nixpkgs.lib.genAttrs systems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          server = self.packages.${system}.default;
+        in
+        {
+          default = {
+            type = "app";
+            program = "${server}/bin/beamshift-server";
+            meta.description = "Beamshift";
+          };
+          beamshift-authorize = {
+            type = "app";
+            program = "${server}/bin/beamshift-authorize";
+            meta.description = "Generate a one-time Beamshift browser access link";
+          };
+        });
+      checks = nixpkgs.lib.genAttrs systems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          fmt = beamshiftFmtCheckFor pkgs;
+          clippyWeb = beamshiftClippyWebCheckFor pkgs;
+          clippyWorkspace = beamshiftClippyWorkspaceCheckFor pkgs;
+          noHandDrawnSvgIcons = noHandDrawnSvgIconsCheckFor pkgs;
+        in
+        {
+          inherit fmt;
+          clippy-web = clippyWeb;
+          clippy-workspace = clippyWorkspace;
+          no-hand-drawn-svg-icons = noHandDrawnSvgIcons;
+          default = pkgs.runCommand "beamshift-check" { } ''
+            mkdir -p "$out"
+            ln -s "${fmt}" "$out/fmt"
+            ln -s "${clippyWeb}" "$out/clippy-web"
+            ln -s "${clippyWorkspace}" "$out/clippy-workspace"
+            ln -s "${noHandDrawnSvgIcons}" "$out/no-hand-drawn-svg-icons"
+          '';
+        });
+      devShells = nixpkgs.lib.genAttrs systems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          vmEnv = nixpkgs.lib.optionalAttrs (builtins.hasAttr system agentic-vm.packages) {
+            BEAMSHIFT_VM_ATTACH = "${agentic-vm.packages.${system}.isolated-vm-attach}/bin/isolated-vm-attach";
+            BEAMSHIFT_VM_MANAGER = "${agentic-vm.packages.${system}.isolated-vm-manager}/bin/isolated-vm-manager";
+          } // nixpkgs.lib.optionalAttrs (builtins.hasAttr system agentic-vm.lib.perSystem) {
+            BEAMSHIFT_AGENTIC_VM_FLAKE = "${self}";
+            BEAMSHIFT_VM_FLAKE_ATTR = "beamshift-vm";
+          };
+        in
+        {
+          default = pkgs.mkShell ({
+            packages = beamshiftToolsFor pkgs;
+            BEAMSHIFT_FONTS_DIR = "${beamshiftFontsFor pkgs}";
+            BEAMSHIFT_AGENTIC_VM_FLAKE = "${agentic-vm}";
+            SHERPA_ONNX_LIB_DIR = "${sherpaOnnxLibDirFor pkgs}/lib";
+          } // vmEnv);
+        });
+    };
+}

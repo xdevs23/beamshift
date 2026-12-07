@@ -1,0 +1,2736 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use beamshift_contracts::{
+    CursorShapeWire, SPAN_BOLD, SPAN_DIM, SPAN_INVERSE, SPAN_ITALIC, SPAN_STRIKE, SPAN_UNDERLINE,
+    SPAN_WIDE, TermClientMessage, TermColor, TermCursor, TermModes, TermRow, TermServerMessage,
+    TermSpan,
+};
+use js_sys::{Function, Reflect};
+use leptos::html;
+use leptos::prelude::*;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+use web_sys::{
+    CanvasRenderingContext2d, ClipboardEvent, CloseEvent, Event, EventTarget, HtmlCanvasElement,
+    HtmlElement, KeyboardEvent, MessageEvent, MouseEvent, ResizeObserver, WebSocket, WheelEvent,
+    Window,
+};
+
+use crate::clipboard::{self, BrowserClipboard, PasteMode};
+use crate::links::{self, LinkHit, LinkTarget};
+use crate::mobile_keys::{MobileExtraKey, MobileKeysBar, MobileModifiers, ModifierFlags};
+use crate::theme::ThemeMode;
+use crate::voice::VoiceController;
+
+// Matches Alacritty IosevkaTerm Nerd Font Mono 10.5pt (14px at 96 CSS dpi) with 1.25 natural cell height.
+const FONT_SIZE_PT: &str = "10.5pt";
+const FONT_FAMILY: &str = "\"IosevkaTerm Nerd Font Mono\", ui-monospace, monospace";
+const CELL_HEIGHT_PX: f64 = 18.0;
+const BASELINE_OFFSET_PX: f64 = 14.0;
+const FALLBACK_CELL_WIDTH_PX: f64 = 7.0;
+const WHEEL_PIXELS_PER_STEP: f64 = 36.0;
+const TOUCH_PIXELS_PER_STEP: f64 = 20.0;
+const TOUCH_SCROLL_SLOP_PX: f64 = 8.0;
+// Zero-width space sentinel keeps mobile soft keyboards able to emit Backspace on empty input.
+const INPUT_SENTINEL: &str = "\u{200b}";
+const TERM_INITIAL_RETRY_MS: u32 = 300;
+const TERM_MAX_RETRY_MS: u32 = 5_000;
+const TERM_CONNECT_DEADLINE_MS: i32 = 8_000;
+
+struct FontSet {
+    regular: String,
+    bold: String,
+    italic: String,
+    bold_italic: String,
+}
+
+impl FontSet {
+    fn new() -> Self {
+        Self {
+            regular: format!("400 {FONT_SIZE_PT} {FONT_FAMILY}"),
+            bold: format!("700 {FONT_SIZE_PT} {FONT_FAMILY}"),
+            italic: format!("italic 400 {FONT_SIZE_PT} {FONT_FAMILY}"),
+            bold_italic: format!("italic 700 {FONT_SIZE_PT} {FONT_FAMILY}"),
+        }
+    }
+}
+
+struct Palette {
+    bg: &'static str,
+    fg: &'static str,
+    cursor: &'static str,
+    ansi: [&'static str; 16],
+}
+
+// Exact foundrix Alacritty dark palette.
+const DARK_PALETTE: Palette = Palette {
+    bg: "#000000",
+    fg: "#fafafa",
+    cursor: "#9ca1aa",
+    ansi: [
+        "#121212", "#ff4053", "#00E676", "#FDD835", "#448AFF", "#9854ff", "#00a5ab", "#ffffff",
+        "#212121", "#ff4053", "#11ab00", "#bf8c00", "#0099ff", "#9854ff", "#00a5ab", "#ffffff",
+    ],
+};
+
+const LIGHT_PALETTE: Palette = Palette {
+    bg: "#f4f4f4",
+    fg: "#1a1a1a",
+    cursor: "#585858",
+    ansi: [
+        "#1a1a1a", "#c62828", "#1b7a3d", "#9a6700", "#1565c0", "#6a1b9a", "#006978", "#d8d8d8",
+        "#585858", "#d32f2f", "#2e7d32", "#b26a00", "#1976d2", "#7b1fa2", "#00838f", "#ffffff",
+    ],
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CellPos {
+    col: u16,
+    row: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SelectionState {
+    anchor: CellPos,
+    active: CellPos,
+    dragging: bool,
+    has_range: bool,
+}
+
+impl SelectionState {
+    fn ordered(self) -> (CellPos, CellPos) {
+        if (self.anchor.row, self.anchor.col) <= (self.active.row, self.active.col) {
+            (self.anchor, self.active)
+        } else {
+            (self.active, self.anchor)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TouchScrollState {
+    active: bool,
+    start_y: f64,
+    last_y: f64,
+    accum_y: f64,
+    scrolled: bool,
+    suppress_next_click: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LinkInteractionState {
+    hovered: Option<LinkHit>,
+    pending_click: Option<(CellPos, LinkTarget)>,
+    suppress_click: bool,
+}
+
+struct TermGridState {
+    cols: u16,
+    rows: u16,
+    display_offset: usize,
+    cursor: TermCursor,
+    modes: TermModes,
+    lines: Vec<TermRow>,
+    exited: Option<i32>,
+    focused: bool,
+    cell_width: f64,
+    dark: bool,
+    wheel_accum_y: f64,
+    touch: TouchScrollState,
+    mouse_button_down: Option<u8>,
+    last_mouse_cell: Option<CellPos>,
+    selection: Option<SelectionState>,
+    links: LinkInteractionState,
+}
+
+impl Default for TermGridState {
+    fn default() -> Self {
+        Self {
+            cols: 80,
+            rows: 24,
+            display_offset: 0,
+            cursor: TermCursor {
+                col: 0,
+                row: 0,
+                shape: CursorShapeWire::Block,
+                visible: true,
+            },
+            modes: TermModes::default(),
+            lines: Vec::new(),
+            exited: None,
+            focused: true,
+            cell_width: FALLBACK_CELL_WIDTH_PX,
+            dark: true,
+            wheel_accum_y: 0.0,
+            touch: TouchScrollState::default(),
+            mouse_button_down: None,
+            last_mouse_cell: None,
+            selection: None,
+            links: LinkInteractionState::default(),
+        }
+    }
+}
+
+struct LiveTermConn {
+    socket: WebSocket,
+    _on_open: Closure<dyn FnMut()>,
+    _on_message: Closure<dyn FnMut(MessageEvent)>,
+    _on_close: Closure<dyn FnMut(CloseEvent)>,
+}
+
+impl LiveTermConn {
+    fn send(&self, msg: &TermClientMessage) {
+        if self.socket.ready_state() == WebSocket::OPEN
+            && let Ok(encoded) = serde_json::to_string(msg)
+        {
+            let _sent = self.socket.send_with_str(&encoded);
+        }
+    }
+
+    fn close(self) {
+        self.socket.set_onopen(None);
+        self.socket.set_onmessage(None);
+        self.socket.set_onclose(None);
+        let _closed = self.socket.close();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PasteCtx {
+    canvas_ref: NodeRef<html::Canvas>,
+    paste_ref: NodeRef<html::Div>,
+    paste_seq: StoredValue<Rc<Cell<u64>>, LocalStorage>,
+    paste_mode: StoredValue<Rc<Cell<PasteMode>>, LocalStorage>,
+    composing: StoredValue<Rc<Cell<bool>>, LocalStorage>,
+    clipboard: StoredValue<Rc<BrowserClipboard>, LocalStorage>,
+}
+
+impl PasteCtx {
+    fn new(canvas_ref: NodeRef<html::Canvas>, paste_ref: NodeRef<html::Div>) -> Self {
+        Self {
+            canvas_ref,
+            paste_ref,
+            paste_seq: StoredValue::new_local(Rc::new(Cell::new(0_u64))),
+            paste_mode: StoredValue::new_local(Rc::new(Cell::new(PasteMode::DirectPtyText))),
+            composing: StoredValue::new_local(Rc::new(Cell::new(false))),
+            clipboard: StoredValue::new_local(Rc::new(BrowserClipboard::default())),
+        }
+    }
+}
+
+struct TermTimerHandle {
+    id: i32,
+    _callback: Closure<dyn FnMut()>,
+}
+
+struct TermLifecycleListener {
+    target: EventTarget,
+    event_name: &'static str,
+    callback: Closure<dyn FnMut(Event)>,
+}
+
+impl Drop for TermLifecycleListener {
+    fn drop(&mut self) {
+        let _removed = self.target.remove_event_listener_with_callback(
+            self.event_name,
+            self.callback.as_ref().unchecked_ref(),
+        );
+    }
+}
+
+struct TermReconnectState {
+    alive: bool,
+    was_hidden: bool,
+    attempts: u32,
+    retry_timer: Option<TermTimerHandle>,
+    connect_timer: Option<TermTimerHandle>,
+    listeners: Vec<TermLifecycleListener>,
+}
+
+impl TermReconnectState {
+    const fn new() -> Self {
+        Self {
+            alive: true,
+            was_hidden: false,
+            attempts: 0,
+            retry_timer: None,
+            connect_timer: None,
+            listeners: Vec::new(),
+        }
+    }
+
+    fn clear_retry_timer(&mut self) {
+        if let Some(timer) = self.retry_timer.take()
+            && let Some(window) = web_sys::window()
+        {
+            window.clear_timeout_with_handle(timer.id);
+        }
+    }
+
+    fn clear_connect_timer(&mut self) {
+        if let Some(timer) = self.connect_timer.take()
+            && let Some(window) = web_sys::window()
+        {
+            window.clear_timeout_with_handle(timer.id);
+        }
+    }
+
+    fn clear_timers(&mut self) {
+        self.clear_retry_timer();
+        self.clear_connect_timer();
+    }
+
+    fn reset_for_tab(&mut self) {
+        self.clear_timers();
+        self.attempts = 0;
+    }
+
+    fn teardown(&mut self) {
+        self.alive = false;
+        self.clear_timers();
+        self.listeners.clear();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TermUiSignals {
+    exited_code: WriteSignal<Option<i32>>,
+    hovered_url: WriteSignal<Option<String>>,
+    retry_rev: WriteSignal<u64>,
+}
+
+#[component]
+pub fn TerminalStage(
+    tab_id: Memo<Option<String>>,
+    theme: ReadSignal<ThemeMode>,
+    reconnect_rev: ReadSignal<u64>,
+    on_backdrop_click: Callback<()>,
+    voice: VoiceController,
+) -> impl IntoView {
+    let canvas_ref = NodeRef::<html::Canvas>::new();
+    let paste_ref = NodeRef::<html::Div>::new();
+    let paste_ctx = PasteCtx::new(canvas_ref, paste_ref);
+    let modifiers = MobileModifiers::new();
+    let (keys_collapsed, set_keys_collapsed) = signal(false);
+    let grid = StoredValue::new_local(Rc::new(RefCell::new(TermGridState::default())));
+    let conn = StoredValue::new_local(Rc::new(RefCell::new(Option::<LiveTermConn>::None)));
+    let (exited_code, set_exited_code) = signal(Option::<i32>::None);
+    let (hovered_url, set_hovered_url) = signal(Option::<String>::None);
+    let (term_retry_rev, set_term_retry_rev) = signal(0_u64);
+    let ui = TermUiSignals {
+        exited_code: set_exited_code,
+        hovered_url: set_hovered_url,
+        retry_rev: set_term_retry_rev,
+    };
+
+    setup_terminal_effects(
+        tab_id,
+        theme,
+        (reconnect_rev, term_retry_rev),
+        paste_ctx,
+        grid,
+        conn,
+        ui,
+    );
+
+    let _rail_resize = Effect::new(move |prev: Option<bool>| {
+        let now = keys_collapsed.get();
+        if prev.is_some() {
+            schedule_canvas_resync(canvas_ref, grid, conn);
+        }
+        now
+    });
+
+    let set_focus = move |focused: bool| {
+        grid.with_value(|state| {
+            state.borrow_mut().focused = focused;
+            if let Some(canvas) = canvas_ref.get_untracked() {
+                paint_canvas(&canvas, &state.borrow());
+            }
+        });
+    };
+
+    let on_mobile_key = Callback::new(move |key: MobileExtraKey| {
+        handle_mobile_extra_key(key, modifiers, canvas_ref, grid, conn);
+    });
+
+    view! {
+        <main
+            class="fixed top-0 left-0 right-0 bottom-[var(--kb-inset,0px)] z-[1] flex flex-col bg-term-bg overscroll-contain max-md:pb-[64px] [@media(pointer:coarse)]:pb-[64px] [[data-kb=open]_&]:pb-0"
+            on:click=move |_| {
+                on_backdrop_click.run(());
+                handle_stage_click(paste_ref, grid);
+            }
+            on:mouseup=move |event| handle_mouse_up(&event, canvas_ref, grid, conn)
+        >
+            <TerminalInputSink
+                paste_ctx=paste_ctx
+                modifiers=modifiers
+                grid=grid
+                conn=conn
+                on_focus_change=Callback::new(set_focus)
+            />
+            <div class="flex-1 min-h-0 min-w-0 pt-[72px] px-6 pb-[86px] max-md:pt-[68px] max-md:px-2.5 max-md:pb-1 [@media(pointer:coarse)]:pt-[68px] [@media(pointer:coarse)]:px-2.5 [@media(pointer:coarse)]:pb-1">
+                <canvas
+                    node_ref=canvas_ref
+                    class=move || {
+                        if hovered_url.get().is_some() {
+                            "w-full h-full block outline-none cursor-pointer touch-none select-none"
+                        } else {
+                            "w-full h-full block outline-none cursor-text touch-none select-none"
+                        }
+                    }
+                    tabindex="-1"
+                    aria-label="Live VM terminal"
+                    on:keydown=move |event| handle_keydown_event(&event, paste_ctx, modifiers, grid, conn)
+                    on:copy=move |event| handle_copy_event(&event, grid)
+                    on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
+                    on:wheel=move |event| handle_wheel_event(&event, canvas_ref, grid, conn)
+                    on:mousedown=move |event| handle_mouse_down(&event, canvas_ref, paste_ref, grid, conn)
+                    on:mousemove=move |event| handle_mouse_move(&event, canvas_ref, grid, conn, set_hovered_url)
+                    on:mouseleave=move |_| handle_mouse_leave(canvas_ref, grid, set_hovered_url)
+                    on:click=move |event| handle_canvas_click(&event, canvas_ref, grid, tab_id, on_backdrop_click)
+                    on:dblclick=move |event| handle_dblclick(&event, canvas_ref, grid)
+                    on:contextmenu=move |event| {
+                        if grid.with_value(|state| state.borrow().modes.mouse_reporting()) {
+                            event.prevent_default();
+                        }
+                    }
+                    on:focus=move |_| set_focus(true)
+                    on:blur=move |_| set_focus(false)
+                />
+            </div>
+            <MobileKeysBar
+                modifiers=modifiers
+                collapsed=keys_collapsed
+                set_collapsed=set_keys_collapsed
+                on_key=on_mobile_key
+                voice=voice
+                active_tab_id=tab_id
+            />
+            <TerminalOverlays hovered_url=hovered_url exited_code=exited_code />
+        </main>
+    }
+}
+
+#[component]
+fn TerminalInputSink(
+    paste_ctx: PasteCtx,
+    modifiers: MobileModifiers,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    on_focus_change: Callback<bool>,
+) -> impl IntoView {
+    view! {
+        <div
+            node_ref=paste_ctx.paste_ref
+            class="fixed top-1/2 left-0 w-px h-px text-[16px] leading-none opacity-0 overflow-hidden pointer-events-none whitespace-pre caret-transparent select-text"
+            contenteditable="true"
+            data-terminal-input="true"
+            inputmode="text"
+            enterkeyhint="send"
+            autocapitalize="off"
+            spellcheck="false"
+            aria-label="Live VM terminal input"
+            tabindex="0"
+            on:keydown=move |event| handle_keydown_event(&event, paste_ctx, modifiers, grid, conn)
+            on:input=move |event| handle_input_event(&event, paste_ctx, modifiers, grid, conn)
+            on:compositionstart=move |_| paste_ctx.composing.with_value(|flag| flag.set(true))
+            on:compositionend=move |_| handle_composition_end(paste_ctx, modifiers, grid, conn)
+            on:copy=move |event| handle_copy_event(&event, grid)
+            on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
+            on:focus=move |_| on_focus_change.run(true)
+            on:blur=move |_| on_focus_change.run(false)
+        />
+    }
+}
+
+#[component]
+fn TerminalOverlays(
+    hovered_url: ReadSignal<Option<String>>,
+    exited_code: ReadSignal<Option<i32>>,
+) -> impl IntoView {
+    let link_cls = format!(
+        "{} fixed z-20 left-[18px] bottom-[18px] max-w-[min(460px,calc(50vw-40px))] px-2.5 py-[5px] text-xs font-mono [font-variant-ligatures:none] text-text-muted whitespace-nowrap overflow-hidden text-ellipsis pointer-events-none max-[900px]:hidden [@media(hover:none)]:hidden",
+        crate::styles::GLASS_SHEET,
+    );
+    let exit_cls = format!(
+        "{} fixed z-[15] top-5 left-1/2 -translate-x-1/2 px-3 py-1.5 text-[12.5px] font-mono [font-variant-ligatures:none] text-text-muted",
+        crate::styles::GLASS_SHEET,
+    );
+    view! {
+        <Show when=move || hovered_url.get().is_some()>
+            <div class=link_cls.clone()>
+                {move || hovered_url.get().unwrap_or_default()}
+            </div>
+        </Show>
+        <Show when=move || exited_code.get().is_some()>
+            <div class=exit_cls.clone()>
+                {move || format!("Session exited ({})", exited_code.get().unwrap_or(0))}
+            </div>
+        </Show>
+    }
+}
+
+fn setup_terminal_effects(
+    tab_id: Memo<Option<String>>,
+    theme: ReadSignal<ThemeMode>,
+    sync_revs: (ReadSignal<u64>, ReadSignal<u64>),
+    paste_ctx: PasteCtx,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    ui: TermUiSignals,
+) {
+    let (reconnect_rev, term_retry_rev) = sync_revs;
+    let canvas_ref = paste_ctx.canvas_ref;
+    let browser_clipboard = paste_ctx.clipboard;
+    let reconnect = StoredValue::new_local(Rc::new(RefCell::new(TermReconnectState::new())));
+
+    let _theme_paint = Effect::new(move |_| {
+        let mode = theme.get();
+        let dark = is_dark_theme(mode);
+        grid.with_value(|state| {
+            state.borrow_mut().dark = dark;
+            if let Some(canvas) = canvas_ref.get() {
+                paint_canvas(&canvas, &state.borrow());
+            }
+        });
+    });
+
+    let _tab_connect = Effect::new(move |prev_tab: Option<Option<String>>| {
+        let current_tab = tab_id.get();
+        let _retry = term_retry_rev.get();
+        let _sync = reconnect_rev.get();
+        let same_tab = prev_tab.as_ref().is_some_and(|prev| *prev == current_tab);
+
+        if same_tab && grid.with_value(|state| state.borrow().exited.is_some()) {
+            return current_tab;
+        }
+
+        if same_tab {
+            reconnect.with_value(|state| state.borrow_mut().clear_timers());
+        } else {
+            ui.exited_code.set(None);
+            ui.hovered_url.set(None);
+            reconnect.with_value(|state| state.borrow_mut().reset_for_tab());
+            if is_touch_primary() {
+                blur_terminal_input(paste_ctx.paste_ref);
+            }
+        }
+
+        conn.with_value(|slot| {
+            if let Some(old) = slot.borrow_mut().take() {
+                old.close();
+            }
+        });
+
+        if let Some(id) = current_tab.as_deref() {
+            let reconnect_rc = reconnect.get_value();
+            let live = connect_terminal_socket(
+                id,
+                paste_ctx,
+                &grid.get_value(),
+                &browser_clipboard.get_value(),
+                &reconnect_rc,
+                TermConnectOptions {
+                    theme_mode: theme.get_untracked(),
+                    is_reconnect: same_tab,
+                    ui,
+                },
+            );
+            if live.is_none() {
+                schedule_term_retry(&reconnect_rc, ui.retry_rev);
+            }
+            conn.with_value(|slot| *slot.borrow_mut() = live);
+        }
+
+        current_tab
+    });
+
+    install_resize_listener(canvas_ref, grid.get_value(), conn.get_value());
+    observe_canvas_size(canvas_ref, grid.get_value(), conn.get_value());
+    install_touch_scroll_listeners(canvas_ref, grid.get_value(), conn.get_value());
+    install_term_lifecycle_listeners(
+        &reconnect.get_value(),
+        &grid.get_value(),
+        &conn.get_value(),
+        ui.retry_rev,
+    );
+
+    on_cleanup(move || {
+        reconnect.with_value(|state| state.borrow_mut().teardown());
+        conn.with_value(|slot| {
+            if let Some(old) = slot.borrow_mut().take() {
+                old.close();
+            }
+        });
+    });
+}
+
+fn focus_terminal_input(paste_ref: NodeRef<html::Div>) {
+    let Some(sink) = paste_ref.get_untracked() else {
+        return;
+    };
+    reset_input_sink(&sink);
+    let _focused = sink.focus();
+    place_caret_at_end(&sink);
+}
+
+fn blur_terminal_input(paste_ref: NodeRef<html::Div>) {
+    if let Some(sink) = paste_ref.get_untracked() {
+        let _blurred = sink.blur();
+    }
+}
+
+fn is_touch_primary() -> bool {
+    web_sys::window()
+        .and_then(|window| window.match_media("(pointer: coarse)").ok().flatten())
+        .is_some_and(|query| query.matches())
+}
+
+fn reset_input_sink(sink: &HtmlElement) {
+    if sink.get_attribute("autocorrect").is_none() {
+        let _ac = sink.set_attribute("autocorrect", "off");
+        let _am = sink.set_attribute("autocomplete", "off");
+    }
+    if sink.text_content().as_deref() != Some(INPUT_SENTINEL) {
+        sink.set_text_content(Some(INPUT_SENTINEL));
+    }
+}
+
+fn place_caret_at_end(sink: &HtmlElement) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(sel_val) = Reflect::get(&window, &JsValue::from_str("getSelection"))
+        .and_then(JsCast::dyn_into::<Function>)
+        .and_then(|func| func.call0(&window))
+    else {
+        return;
+    };
+    if sel_val.is_null() || sel_val.is_undefined() {
+        return;
+    }
+    let Some(text_node) = sink.first_child() else {
+        return;
+    };
+    if let Ok(collapse_fn) = Reflect::get(&sel_val, &JsValue::from_str("collapse"))
+        .and_then(JsCast::dyn_into::<Function>)
+    {
+        let _collapsed = collapse_fn.call2(&sel_val, &text_node, &JsValue::from_f64(1.0));
+    }
+}
+
+fn handle_mobile_extra_key(
+    key: MobileExtraKey,
+    modifiers: MobileModifiers,
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    match key {
+        MobileExtraKey::Ctrl => {
+            modifiers.toggle_ctrl();
+            return;
+        }
+        MobileExtraKey::Alt => {
+            modifiers.toggle_alt();
+            return;
+        }
+        MobileExtraKey::Escape => {
+            modifiers.clear();
+            clear_selection_if_present(canvas_ref, grid);
+            send_terminal_message(
+                conn,
+                &TermClientMessage::Input {
+                    data: String::from("\x1b"),
+                },
+            );
+            return;
+        }
+        _ => {}
+    }
+
+    let Some(dom_key) = key.dom_key() else {
+        return;
+    };
+    let mods = modifiers.take();
+    let xterm_mod = 1_u8 + (u8::from(mods.alt) << 1) + (u8::from(mods.ctrl) << 2);
+    let term_modes = grid.with_value(|state| state.borrow().modes);
+    if let Some(encoded) =
+        encode_special_key(dom_key, xterm_mod, false, mods.ctrl, mods.alt, term_modes)
+    {
+        clear_selection_if_present(canvas_ref, grid);
+        send_terminal_message(conn, &TermClientMessage::Input { data: encoded });
+    }
+}
+
+fn apply_mobile_modifiers(text: String, mods: ModifierFlags) -> String {
+    if !mods.any() {
+        return text;
+    }
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return text;
+    };
+    let mut out = String::with_capacity(text.len().saturating_add(1));
+    if mods.alt {
+        out.push('\x1b');
+    }
+    if mods.ctrl {
+        out.push(ctrl_char_code(first).unwrap_or(first));
+    } else {
+        out.push(first);
+    }
+    out.push_str(chars.as_str());
+    out
+}
+
+fn schedule_canvas_resync(
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let grid_rc = grid.get_value();
+    let conn_rc = conn.get_value();
+    let immediate = Closure::once_into_js(move || {
+        if let Some(canvas) = canvas_ref.get_untracked() {
+            let (cols, rows) = fit_canvas_and_measure(&canvas, &grid_rc);
+            if let Some(live) = conn_rc.borrow().as_ref() {
+                live.send(&TermClientMessage::Resize { cols, rows });
+            }
+            paint_canvas(&canvas, &grid_rc.borrow());
+        }
+    });
+    let _raf = window.request_animation_frame(immediate.unchecked_ref());
+
+    let settled_grid = grid.get_value();
+    let settled_conn = conn.get_value();
+    let settled = Closure::once_into_js(move || {
+        if let Some(canvas) = canvas_ref.get_untracked() {
+            let (cols, rows) = fit_canvas_and_measure(&canvas, &settled_grid);
+            if let Some(live) = settled_conn.borrow().as_ref() {
+                live.send(&TermClientMessage::Resize { cols, rows });
+            }
+            paint_canvas(&canvas, &settled_grid.borrow());
+        }
+    });
+    let _timer =
+        window.set_timeout_with_callback_and_timeout_and_arguments_0(settled.unchecked_ref(), 300);
+}
+
+fn handle_input_event(
+    event: &Event,
+    paste_ctx: PasteCtx,
+    modifiers: MobileModifiers,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    if paste_ctx.composing.with_value(|flag| flag.get()) {
+        return;
+    }
+    let input_type = Reflect::get(event, &JsValue::from_str("inputType"))
+        .ok()
+        .and_then(|val| val.as_string())
+        .unwrap_or_default();
+    if input_type == "insertFromPaste" {
+        return;
+    }
+
+    let Some(sink) = paste_ctx.paste_ref.get_untracked() else {
+        return;
+    };
+    let raw = sink.text_content().unwrap_or_default();
+    reset_input_sink(&sink);
+    place_caret_at_end(&sink);
+
+    if input_type == "deleteContentBackward" || raw.is_empty() {
+        let mods = modifiers.take();
+        let seq = if mods.alt { "\x1b\x7f" } else { "\x7f" };
+        clear_selection_if_present(paste_ctx.canvas_ref, grid);
+        send_terminal_message(
+            conn,
+            &TermClientMessage::Input {
+                data: String::from(seq),
+            },
+        );
+        return;
+    }
+    if matches!(input_type.as_str(), "insertLineBreak" | "insertParagraph") {
+        let mods = modifiers.take();
+        let seq = if mods.alt { "\x1b\r" } else { "\r" };
+        clear_selection_if_present(paste_ctx.canvas_ref, grid);
+        send_terminal_message(
+            conn,
+            &TermClientMessage::Input {
+                data: String::from(seq),
+            },
+        );
+        return;
+    }
+
+    let cleaned = raw
+        .replace(INPUT_SENTINEL, "")
+        .replace("\r\n", "\r")
+        .replace('\n', "\r");
+    if !cleaned.is_empty() {
+        let payload = apply_mobile_modifiers(cleaned, modifiers.take());
+        clear_selection_if_present(paste_ctx.canvas_ref, grid);
+        send_terminal_message(conn, &TermClientMessage::Input { data: payload });
+    }
+}
+
+fn handle_composition_end(
+    paste_ctx: PasteCtx,
+    modifiers: MobileModifiers,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    paste_ctx.composing.with_value(|flag| flag.set(false));
+    let Some(sink) = paste_ctx.paste_ref.get_untracked() else {
+        return;
+    };
+    let raw = sink.text_content().unwrap_or_default();
+    reset_input_sink(&sink);
+    place_caret_at_end(&sink);
+
+    let cleaned = raw
+        .replace(INPUT_SENTINEL, "")
+        .replace("\r\n", "\r")
+        .replace('\n', "\r");
+    if !cleaned.is_empty() {
+        let payload = apply_mobile_modifiers(cleaned, modifiers.take());
+        clear_selection_if_present(paste_ctx.canvas_ref, grid);
+        send_terminal_message(conn, &TermClientMessage::Input { data: payload });
+    }
+}
+
+fn handle_keydown_event(
+    event: &KeyboardEvent,
+    paste_ctx: PasteCtx,
+    modifiers: MobileModifiers,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    let key = event.key();
+    if event.is_composing() || matches!(key.as_str(), "Unidentified" | "Process" | "Dead") {
+        return;
+    }
+    let is_copy_shortcut = ((event.ctrl_key() && event.shift_key()) || event.meta_key())
+        && matches!(key.as_str(), "C" | "c");
+    if is_copy_shortcut {
+        let selected = grid.with_value(|state| extract_selection_text(&state.borrow()));
+        if let Some(text) = selected {
+            event.prevent_default();
+            event.stop_propagation();
+            write_clipboard_text(&text);
+            return;
+        }
+    }
+
+    let is_paste_shortcut = ((event.ctrl_key() && event.shift_key())
+        || (event.meta_key() && !event.ctrl_key()))
+        && matches!(key.as_str(), "V" | "v");
+    if is_paste_shortcut {
+        trigger_terminal_paste(paste_ctx, grid, conn);
+        return;
+    }
+
+    let is_agent_paste = event.ctrl_key()
+        && !event.shift_key()
+        && !event.alt_key()
+        && !event.meta_key()
+        && matches!(key.as_str(), "v" | "V");
+    if is_agent_paste {
+        clear_selection_if_present(paste_ctx.canvas_ref, grid);
+        trigger_agent_paste_capture(paste_ctx, conn);
+        return;
+    }
+
+    let latched = modifiers.peek();
+    let modes = grid.with_value(|state| state.borrow().modes);
+    if let Some(encoded) = encode_key_event(event, modes, latched) {
+        if latched.any() {
+            modifiers.clear();
+        }
+        event.prevent_default();
+        event.stop_propagation();
+        clear_selection_if_present(paste_ctx.canvas_ref, grid);
+        send_terminal_message(conn, &TermClientMessage::Input { data: encoded });
+    }
+}
+
+fn clear_selection_if_present(
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+) {
+    let cleared = grid.with_value(|state| {
+        let mut guard = state.borrow_mut();
+        guard.selection.take().is_some()
+    });
+    if cleared && let Some(canvas) = canvas_ref.get_untracked() {
+        grid.with_value(|state| paint_canvas(&canvas, &state.borrow()));
+    }
+}
+
+fn trigger_agent_paste_capture(
+    paste_ctx: PasteCtx,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    let before = paste_ctx.paste_seq.with_value(|seq| seq.get());
+    paste_ctx
+        .paste_mode
+        .with_value(|mode| mode.set(PasteMode::CaptureForAgent));
+    focus_terminal_input(paste_ctx.paste_ref);
+    if let Some(window) = web_sys::window() {
+        let fallback = Closure::once_into_js(move || {
+            paste_ctx
+                .paste_mode
+                .with_value(|mode| mode.set(PasteMode::DirectPtyText));
+            focus_terminal_input(paste_ctx.paste_ref);
+            if paste_ctx.paste_seq.with_value(|seq| seq.get()) == before {
+                send_terminal_message(
+                    conn,
+                    &TermClientMessage::Input {
+                        data: String::from("\x16"),
+                    },
+                );
+            }
+        });
+        let _timer = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(fallback.unchecked_ref(), 60);
+    }
+}
+
+fn trigger_terminal_paste(
+    paste_ctx: PasteCtx,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    paste_ctx
+        .paste_mode
+        .with_value(|mode| mode.set(PasteMode::DirectPtyText));
+    let before = paste_ctx.paste_seq.with_value(|seq| seq.get());
+    focus_terminal_input(paste_ctx.paste_ref);
+
+    if let Some(window) = web_sys::window() {
+        let fallback = Closure::once_into_js(move || {
+            focus_terminal_input(paste_ctx.paste_ref);
+            if paste_ctx.paste_seq.with_value(|seq| seq.get()) == before {
+                read_clipboard_fallback(grid, conn);
+            }
+        });
+        let _timer = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(fallback.unchecked_ref(), 40);
+    }
+}
+
+fn read_clipboard_fallback(
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let promise = window.navigator().clipboard().read_text();
+    spawn_local(async move {
+        if let Ok(value) = JsFuture::from(promise).await
+            && let Some(text) = value.as_string()
+            && !text.is_empty()
+        {
+            send_pasted_text(grid, conn, text);
+        }
+    });
+}
+
+fn handle_copy_event(
+    event: &ClipboardEvent,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+) {
+    let selected = grid.with_value(|state| extract_selection_text(&state.borrow()));
+    if let Some(text) = selected
+        && let Some(data) = event.clipboard_data()
+    {
+        event.prevent_default();
+        let _written = data.set_data("text/plain", &text);
+    }
+}
+
+fn handle_paste_event(
+    event: &ClipboardEvent,
+    paste_ctx: PasteCtx,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    paste_ctx
+        .paste_seq
+        .with_value(|seq| seq.set(seq.get().wrapping_add(1)));
+    let mode = paste_ctx
+        .paste_mode
+        .with_value(|slot| slot.replace(PasteMode::DirectPtyText));
+    event.prevent_default();
+    focus_terminal_input(paste_ctx.paste_ref);
+    if mode == PasteMode::CaptureForAgent {
+        paste_ctx
+            .clipboard
+            .with_value(|cb| cb.capture_from_paste_event(event));
+        send_terminal_message(
+            conn,
+            &TermClientMessage::Input {
+                data: String::from("\x16"),
+            },
+        );
+        return;
+    }
+    let Some(text) = event
+        .clipboard_data()
+        .and_then(|data| data.get_data("text/plain").ok())
+        .filter(|text| !text.is_empty())
+    else {
+        return;
+    };
+    send_pasted_text(grid, conn, text);
+}
+
+fn send_pasted_text(
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    text: String,
+) {
+    let bracketed = grid.with_value(|state| state.borrow().modes.bracketed_paste());
+    let payload = if bracketed {
+        format!("\x1b[200~{text}\x1b[201~")
+    } else {
+        text
+    };
+    send_terminal_message(conn, &TermClientMessage::Input { data: payload });
+}
+
+fn handle_stage_click(
+    paste_ref: NodeRef<html::Div>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+) {
+    let suppress = grid.with_value(|state| {
+        let mut guard = state.borrow_mut();
+        let was = guard.touch.suppress_next_click;
+        guard.touch.suppress_next_click = false;
+        was
+    });
+    if !suppress {
+        focus_terminal_input(paste_ref);
+    }
+}
+
+fn handle_wheel_event(
+    event: &WheelEvent,
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    event.prevent_default();
+    event.stop_propagation();
+
+    let (modes, steps, cell) = grid.with_value(|state| {
+        let mut guard = state.borrow_mut();
+        let steps = consume_wheel_steps(event, &mut guard.wheel_accum_y);
+        let pos = canvas_ref
+            .get_untracked()
+            .map_or(CellPos { col: 0, row: 0 }, |canvas| {
+                event_to_cell(&canvas, &guard, event.client_x(), event.client_y())
+            });
+        (guard.modes, steps, pos)
+    });
+
+    if steps == 0 {
+        return;
+    }
+
+    let mod_bits = mouse_mod_bits(event.shift_key(), event.alt_key(), event.ctrl_key());
+    send_scroll_steps(modes, steps, cell, mod_bits, &conn.get_value());
+}
+
+fn send_scroll_steps(
+    modes: TermModes,
+    steps: i32,
+    cell: CellPos,
+    mod_bits: u8,
+    conn: &Rc<RefCell<Option<LiveTermConn>>>,
+) {
+    let count = usize::try_from(steps.unsigned_abs()).unwrap_or(1);
+    let msg = if modes.mouse_reporting() {
+        let base_btn = if steps > 0 { 64_u8 } else { 65_u8 };
+        let code = base_btn | mod_bits;
+        let Some(seq) = encode_mouse_seq(
+            code,
+            cell.col.saturating_add(1),
+            cell.row.saturating_add(1),
+            false,
+            modes.sgr_mouse(),
+        ) else {
+            return;
+        };
+        TermClientMessage::Input {
+            data: seq.repeat(count),
+        }
+    } else if modes.alt_screen() {
+        let letter = if steps > 0 { 'A' } else { 'B' };
+        let seq = arrow_seq(letter, modes.app_cursor());
+        TermClientMessage::Input {
+            data: seq.repeat(count),
+        }
+    } else {
+        TermClientMessage::Scroll { delta: steps }
+    };
+
+    if let Some(live) = conn.borrow().as_ref() {
+        live.send(&msg);
+    }
+}
+
+fn install_touch_scroll_listeners(
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: Rc<RefCell<TermGridState>>,
+    conn: Rc<RefCell<Option<LiveTermConn>>>,
+) {
+    let attached = Rc::new(Cell::new(false));
+    let _attach = Effect::new(move |_| {
+        let Some(canvas) = canvas_ref.get() else {
+            return;
+        };
+        if attached.replace(true) {
+            return;
+        }
+        let non_passive = js_sys::Object::new();
+        let _set = Reflect::set(
+            &non_passive,
+            &JsValue::from_str("passive"),
+            &JsValue::from_bool(false),
+        );
+
+        let start_grid = Rc::clone(&grid);
+        let on_start = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+            let Some((_, client_y)) = single_touch_point(&event) else {
+                start_grid.borrow_mut().touch.active = false;
+                return;
+            };
+            let mut guard = start_grid.borrow_mut();
+            guard.touch.active = true;
+            guard.touch.start_y = client_y;
+            guard.touch.last_y = client_y;
+            guard.touch.accum_y = 0.0;
+            guard.touch.scrolled = false;
+            guard.touch.suppress_next_click = false;
+        });
+
+        let move_grid = Rc::clone(&grid);
+        let move_conn = Rc::clone(&conn);
+        let move_canvas = canvas.clone();
+        let on_move = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+            handle_touch_move_event(&event, &move_canvas, &move_grid, &move_conn);
+        });
+
+        let end_grid = Rc::clone(&grid);
+        let on_end = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+            let was_scrolled = {
+                let mut guard = end_grid.borrow_mut();
+                guard.touch.active = false;
+                guard.touch.accum_y = 0.0;
+                guard.touch.scrolled
+            };
+            if was_scrolled && let Some(window) = web_sys::window() {
+                let clear_grid = Rc::clone(&end_grid);
+                let clear = Closure::once_into_js(move || {
+                    clear_grid.borrow_mut().touch.suppress_next_click = false;
+                });
+                let _timer = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    clear.unchecked_ref(),
+                    400,
+                );
+            }
+        });
+
+        add_touch_listener(&canvas, "touchstart", &on_start, &non_passive);
+        add_touch_listener(&canvas, "touchmove", &on_move, &non_passive);
+        add_touch_listener(&canvas, "touchend", &on_end, &non_passive);
+        add_touch_listener(&canvas, "touchcancel", &on_end, &non_passive);
+        on_start.forget();
+        on_move.forget();
+        on_end.forget();
+    });
+}
+
+fn handle_touch_move_event(
+    event: &Event,
+    canvas: &HtmlCanvasElement,
+    grid: &Rc<RefCell<TermGridState>>,
+    conn: &Rc<RefCell<Option<LiveTermConn>>>,
+) {
+    let Some((client_x, client_y)) = single_touch_point(event) else {
+        grid.borrow_mut().touch.active = false;
+        return;
+    };
+    let outcome = {
+        let mut guard = grid.borrow_mut();
+        if guard.touch.active {
+            let dy = client_y - guard.touch.last_y;
+            guard.touch.last_y = client_y;
+            if !guard.touch.scrolled
+                && (client_y - guard.touch.start_y).abs() >= TOUCH_SCROLL_SLOP_PX
+            {
+                guard.touch.scrolled = true;
+                guard.touch.suppress_next_click = true;
+            }
+            if guard.touch.scrolled {
+                guard.touch.accum_y += dy;
+                let raw_steps =
+                    float_to_u32((guard.touch.accum_y / TOUCH_PIXELS_PER_STEP).abs().floor());
+                if raw_steps > 0 {
+                    let clamped = raw_steps.min(5);
+                    let direction = if guard.touch.accum_y > 0.0 { 1 } else { -1 };
+                    guard.touch.accum_y -=
+                        f64::from(raw_steps) * TOUCH_PIXELS_PER_STEP * f64::from(direction);
+                    let steps = direction * i32::try_from(clamped).unwrap_or(1);
+                    let cell = event_to_cell(
+                        canvas,
+                        &guard,
+                        float_to_i32(client_x),
+                        float_to_i32(client_y),
+                    );
+                    Some((true, guard.modes, steps, cell))
+                } else {
+                    Some((true, guard.modes, 0, CellPos { col: 0, row: 0 }))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((scrolled, modes, steps, cell)) = outcome {
+        if scrolled {
+            event.prevent_default();
+            event.stop_propagation();
+        }
+        if steps != 0 {
+            send_scroll_steps(modes, steps, cell, 0, conn);
+        }
+    }
+}
+
+fn add_touch_listener(
+    canvas: &HtmlCanvasElement,
+    event_name: &str,
+    handler: &Closure<dyn FnMut(Event)>,
+    options: &js_sys::Object,
+) {
+    if let Ok(add_fn) = Reflect::get(canvas, &JsValue::from_str("addEventListener"))
+        .and_then(JsCast::dyn_into::<Function>)
+    {
+        let _added = add_fn.call3(
+            canvas,
+            &JsValue::from_str(event_name),
+            handler.as_ref().unchecked_ref(),
+            options,
+        );
+    }
+}
+
+fn single_touch_point(event: &Event) -> Option<(f64, f64)> {
+    let touches = Reflect::get(event, &JsValue::from_str("touches")).ok()?;
+    let len = Reflect::get(&touches, &JsValue::from_str("length"))
+        .ok()
+        .and_then(|val| val.as_f64())?;
+    if (len - 1.0).abs() > f64::EPSILON {
+        return None;
+    }
+    let first = Reflect::get(&touches, &JsValue::from_f64(0.0)).ok()?;
+    let x = Reflect::get(&first, &JsValue::from_str("clientX"))
+        .ok()
+        .and_then(|val| val.as_f64())?;
+    let y = Reflect::get(&first, &JsValue::from_str("clientY"))
+        .ok()
+        .and_then(|val| val.as_f64())?;
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
+fn float_to_i32(value: f64) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let clamped = value
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX))
+        .round();
+    format!("{clamped:.0}").parse::<i32>().unwrap_or(0)
+}
+
+fn handle_mouse_down(
+    event: &MouseEvent,
+    canvas_ref: NodeRef<html::Canvas>,
+    paste_ref: NodeRef<html::Div>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    let Some(canvas) = canvas_ref.get_untracked() else {
+        return;
+    };
+    let Some(btn) = map_mouse_button(event.button()) else {
+        return;
+    };
+
+    let (modes, pos, suppress_focus, hit_link) = grid.with_value(|state| {
+        let guard = state.borrow();
+        let pos = event_to_cell(&canvas, &guard, event.client_x(), event.client_y());
+        let hit = if btn == 0 && !event.shift_key() {
+            links::find_link_at(&guard.lines, guard.cols, pos.row, pos.col).map(|item| item.target)
+        } else {
+            None
+        };
+        (guard.modes, pos, guard.touch.suppress_next_click, hit)
+    });
+
+    if !suppress_focus && hit_link.is_none() {
+        focus_terminal_input(paste_ref);
+    }
+
+    if let Some(target) = hit_link {
+        grid.with_value(|state| {
+            let mut guard = state.borrow_mut();
+            guard.links.pending_click = Some((pos, target));
+            guard.links.suppress_click = false;
+            if !modes.mouse_reporting() {
+                guard.selection = Some(SelectionState {
+                    anchor: pos,
+                    active: pos,
+                    dragging: true,
+                    has_range: false,
+                });
+                paint_canvas(&canvas, &guard);
+            }
+        });
+        return;
+    }
+
+    grid.with_value(|state| {
+        let mut guard = state.borrow_mut();
+        guard.links.pending_click = None;
+        guard.links.suppress_click = false;
+    });
+
+    if modes.mouse_reporting() && !event.shift_key() {
+        event.prevent_default();
+        grid.with_value(|state| {
+            let mut guard = state.borrow_mut();
+            guard.mouse_button_down = Some(btn);
+            guard.last_mouse_cell = Some(pos);
+            guard.selection = None;
+        });
+        let code = btn | mouse_mod_bits(event.shift_key(), event.alt_key(), event.ctrl_key());
+        if let Some(seq) = encode_mouse_seq(
+            code,
+            pos.col.saturating_add(1),
+            pos.row.saturating_add(1),
+            false,
+            modes.sgr_mouse(),
+        ) {
+            send_terminal_message(conn, &TermClientMessage::Input { data: seq });
+        }
+        return;
+    }
+
+    if btn == 0 {
+        grid.with_value(|state| {
+            let mut guard = state.borrow_mut();
+            guard.selection = Some(SelectionState {
+                anchor: pos,
+                active: pos,
+                dragging: true,
+                has_range: false,
+            });
+            paint_canvas(&canvas, &guard);
+        });
+    }
+}
+
+fn handle_mouse_up(
+    event: &MouseEvent,
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
+    let Some(canvas) = canvas_ref.get_untracked() else {
+        return;
+    };
+    let (modes, pos, down_btn, finish_select) = grid.with_value(|state| {
+        let mut guard = state.borrow_mut();
+        let pos = event_to_cell(&canvas, &guard, event.client_x(), event.client_y());
+        let down = guard.mouse_button_down.take();
+        let mut finished = false;
+        if let Some(mut sel) = guard.selection
+            && sel.dragging
+        {
+            sel.active = pos;
+            sel.dragging = false;
+            if sel.anchor == sel.active {
+                guard.selection = None;
+            } else {
+                sel.has_range = true;
+                guard.selection = Some(sel);
+                guard.links.pending_click = None;
+                guard.links.suppress_click = true;
+            }
+            finished = true;
+        }
+        (guard.modes, pos, down, finished)
+    });
+
+    if finish_select {
+        grid.with_value(|state| paint_canvas(&canvas, &state.borrow()));
+        return;
+    }
+
+    if let Some(btn) = down_btn
+        && modes.mouse_reporting()
+    {
+        let code = btn | mouse_mod_bits(event.shift_key(), event.alt_key(), event.ctrl_key());
+        if let Some(seq) = encode_mouse_seq(
+            code,
+            pos.col.saturating_add(1),
+            pos.row.saturating_add(1),
+            true,
+            modes.sgr_mouse(),
+        ) {
+            send_terminal_message(conn, &TermClientMessage::Input { data: seq });
+        }
+    }
+}
+
+fn handle_mouse_move(
+    event: &MouseEvent,
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    set_hovered_url: WriteSignal<Option<String>>,
+) {
+    let Some(canvas) = canvas_ref.get_untracked() else {
+        return;
+    };
+    let (modes, pos, needs_paint, next_hover_url, motion_btn) = grid.with_value(|state| {
+        let mut guard = state.borrow_mut();
+        let pos = event_to_cell(&canvas, &guard, event.client_x(), event.client_y());
+        if let Some(mut sel) = guard.selection
+            && sel.dragging
+        {
+            if sel.active != pos {
+                sel.active = pos;
+                sel.has_range = sel.anchor != sel.active;
+                guard.selection = Some(sel);
+                guard.links.pending_click = None;
+                let hover_cleared = guard.links.hovered.take().is_some();
+                return (guard.modes, pos, true, hover_cleared.then_some(None), None);
+            }
+            return (guard.modes, pos, false, None, None);
+        }
+
+        let next_link = if event.shift_key() {
+            None
+        } else {
+            links::find_link_at(&guard.lines, guard.cols, pos.row, pos.col)
+        };
+        let (hover_changed, hover_update) = if guard.links.hovered == next_link {
+            (false, None)
+        } else {
+            let label = next_link.as_ref().map(|item| item.target.display_label());
+            guard.links.hovered = next_link;
+            (true, Some(label))
+        };
+
+        let wants_motion = guard.modes.mouse_reporting()
+            && (guard.modes.mouse_motion()
+                || (guard.modes.mouse_drag() && guard.mouse_button_down.is_some()));
+        if wants_motion && guard.last_mouse_cell != Some(pos) {
+            guard.last_mouse_cell = Some(pos);
+            let btn = guard.mouse_button_down.unwrap_or(3);
+            return (guard.modes, pos, hover_changed, hover_update, Some(btn));
+        }
+        (guard.modes, pos, hover_changed, hover_update, None)
+    });
+
+    if let Some(url_opt) = next_hover_url {
+        set_hovered_url.set(url_opt);
+    }
+
+    if needs_paint {
+        grid.with_value(|state| paint_canvas(&canvas, &state.borrow()));
+    }
+
+    if let Some(btn) = motion_btn {
+        let code =
+            (32 + btn) | mouse_mod_bits(event.shift_key(), event.alt_key(), event.ctrl_key());
+        if let Some(seq) = encode_mouse_seq(
+            code,
+            pos.col.saturating_add(1),
+            pos.row.saturating_add(1),
+            false,
+            modes.sgr_mouse(),
+        ) {
+            send_terminal_message(conn, &TermClientMessage::Input { data: seq });
+        }
+    }
+}
+
+fn handle_mouse_leave(
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    set_hovered_url: WriteSignal<Option<String>>,
+) {
+    let cleared = grid.with_value(|state| state.borrow_mut().links.hovered.take().is_some());
+    if cleared {
+        set_hovered_url.set(None);
+        if let Some(canvas) = canvas_ref.get_untracked() {
+            grid.with_value(|state| paint_canvas(&canvas, &state.borrow()));
+        }
+    }
+}
+
+fn handle_canvas_click(
+    event: &MouseEvent,
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    tab_id: Memo<Option<String>>,
+    on_backdrop_click: Callback<()>,
+) {
+    let Some(canvas) = canvas_ref.get_untracked() else {
+        return;
+    };
+    let target_link = grid.with_value(|state| {
+        let mut guard = state.borrow_mut();
+        if guard.touch.suppress_next_click {
+            guard.links.pending_click = None;
+            guard.links.suppress_click = false;
+            return None;
+        }
+        if guard.links.suppress_click {
+            guard.links.suppress_click = false;
+            guard.links.pending_click = None;
+            return None;
+        }
+        if event.shift_key() {
+            guard.links.pending_click = None;
+            return None;
+        }
+        let pos = event_to_cell(&canvas, &guard, event.client_x(), event.client_y());
+        let pending = guard.links.pending_click.take();
+        if let Some((down_pos, target)) = pending
+            && down_pos == pos
+        {
+            return Some(target);
+        }
+        if guard.selection.is_some_and(|sel| sel.has_range) {
+            return None;
+        }
+        links::find_link_at(&guard.lines, guard.cols, pos.row, pos.col).map(|item| item.target)
+    });
+
+    if let Some(target) = target_link {
+        event.prevent_default();
+        event.stop_propagation();
+        on_backdrop_click.run(());
+        let active_tab = tab_id.get_untracked();
+        open_link_target(&target, active_tab.as_deref());
+    }
+}
+
+fn open_link_target(target: &LinkTarget, tab_id: Option<&str>) {
+    let url = target.browser_open_url(tab_id);
+    if let Some(window) = web_sys::window() {
+        let _opened =
+            window.open_with_url_and_target_and_features(&url, "_blank", "noopener,noreferrer");
+    }
+}
+
+fn handle_dblclick(
+    event: &MouseEvent,
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+) {
+    let Some(canvas) = canvas_ref.get_untracked() else {
+        return;
+    };
+    grid.with_value(|state| {
+        let mut guard = state.borrow_mut();
+        if guard.modes.mouse_reporting() && !event.shift_key() {
+            return;
+        }
+        let pos = event_to_cell(&canvas, &guard, event.client_x(), event.client_y());
+        let chars = row_chars(&guard.lines, pos.row, guard.cols);
+        let idx = usize::from(pos.col);
+        if let Some((start, end)) = word_bounds_at(&chars, idx) {
+            guard.selection = Some(SelectionState {
+                anchor: CellPos {
+                    col: u16::try_from(start).unwrap_or(0),
+                    row: pos.row,
+                },
+                active: CellPos {
+                    col: u16::try_from(end).unwrap_or(0),
+                    row: pos.row,
+                },
+                dragging: false,
+                has_range: true,
+            });
+            paint_canvas(&canvas, &guard);
+        }
+    });
+}
+
+fn consume_wheel_steps(event: &WheelEvent, accum_y: &mut f64) -> i32 {
+    let dy = event.delta_y();
+    if !dy.is_finite() || dy == 0.0 {
+        return 0;
+    }
+    match event.delta_mode() {
+        WheelEvent::DOM_DELTA_LINE => {
+            *accum_y = 0.0;
+            let mag = float_to_u32(dy.abs().round()).clamp(1, 5);
+            let signed = i32::try_from(mag).unwrap_or(1);
+            if dy < 0.0 { signed } else { -signed }
+        }
+        WheelEvent::DOM_DELTA_PAGE => {
+            *accum_y = 0.0;
+            if dy < 0.0 { 5 } else { -5 }
+        }
+        _ => {
+            if (*accum_y > 0.0 && dy < 0.0) || (*accum_y < 0.0 && dy > 0.0) {
+                *accum_y = 0.0;
+            }
+            *accum_y += dy;
+            let raw_steps = float_to_u32((*accum_y / WHEEL_PIXELS_PER_STEP).abs().floor());
+            if raw_steps == 0 {
+                return 0;
+            }
+            let clamped = raw_steps.min(3);
+            let direction = if *accum_y < 0.0 { 1 } else { -1 };
+            *accum_y -= f64::from(raw_steps) * WHEEL_PIXELS_PER_STEP * f64::from(-direction);
+            direction * i32::try_from(clamped).unwrap_or(1)
+        }
+    }
+}
+
+fn event_to_cell(
+    canvas: &HtmlCanvasElement,
+    state: &TermGridState,
+    client_x: i32,
+    client_y: i32,
+) -> CellPos {
+    let rect = canvas.get_bounding_client_rect();
+    let rel_x = (f64::from(client_x) - rect.left()).max(0.0);
+    let rel_y = (f64::from(client_y) - rect.top()).max(0.0);
+    let max_col = state.cols.saturating_sub(1);
+    let max_row = state.rows.saturating_sub(1);
+    let col = float_to_u16((rel_x / state.cell_width).floor()).min(max_col);
+    let row = float_to_u16((rel_y / CELL_HEIGHT_PX).floor()).min(max_row);
+    CellPos { col, row }
+}
+
+const fn map_mouse_button(button: i16) -> Option<u8> {
+    match button {
+        0 => Some(0),
+        1 => Some(1),
+        2 => Some(2),
+        _ => None,
+    }
+}
+
+const fn mouse_mod_bits(shift: bool, alt: bool, ctrl: bool) -> u8 {
+    (if shift { 4 } else { 0 }) | (if alt { 8 } else { 0 }) | (if ctrl { 16 } else { 0 })
+}
+
+fn encode_mouse_seq(code: u8, col: u16, row: u16, release: bool, sgr: bool) -> Option<String> {
+    if sgr {
+        let suffix = if release { 'm' } else { 'M' };
+        return Some(format!("\x1b[<{code};{col};{row}{suffix}"));
+    }
+    if col > 223 || row > 223 {
+        return None;
+    }
+    let btn_byte = 32_u8.saturating_add(if release { 3 } else { code });
+    let col_byte = 32_u8.saturating_add(u8::try_from(col).ok()?);
+    let row_byte = 32_u8.saturating_add(u8::try_from(row).ok()?);
+    Some(format!(
+        "\x1b[M{}{}{}",
+        char::from(btn_byte),
+        char::from(col_byte),
+        char::from(row_byte),
+    ))
+}
+
+fn write_clipboard_text(text: &str) {
+    if let Some(window) = web_sys::window() {
+        let clipboard = window.navigator().clipboard();
+        let _promise = clipboard.write_text(text);
+    }
+}
+
+fn row_chars(lines: &[TermRow], row_idx: u16, cols: u16) -> Vec<char> {
+    let width = usize::from(cols);
+    let mut buf = vec![' '; width];
+    let Some(row) = lines.get(usize::from(row_idx)) else {
+        return buf;
+    };
+    for span in &row.spans {
+        let mut col = usize::from(span.col);
+        let step = if (span.flags & SPAN_WIDE) != 0 { 2 } else { 1 };
+        for ch in span.text.chars() {
+            if col < buf.len() {
+                buf[col] = ch;
+            }
+            col += step;
+        }
+    }
+    buf
+}
+
+fn word_bounds_at(chars: &[char], idx: usize) -> Option<(usize, usize)> {
+    let ch = *chars.get(idx)?;
+    if ch.is_whitespace() {
+        return None;
+    }
+    let is_word = |c: char| !c.is_whitespace();
+    let mut start = idx;
+    while start > 0 && is_word(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end + 1 < chars.len() && is_word(chars[end + 1]) {
+        end += 1;
+    }
+    Some((start, end))
+}
+
+fn extract_selection_text(state: &TermGridState) -> Option<String> {
+    let sel = state.selection.filter(|item| item.has_range)?;
+    let (start, end) = sel.ordered();
+    let mut out = Vec::new();
+    for row_num in start.row..=end.row {
+        let chars = row_chars(&state.lines, row_num, state.cols);
+        let col_start = if row_num == start.row {
+            usize::from(start.col)
+        } else {
+            0
+        };
+        let col_end = if row_num == end.row {
+            usize::from(end.col).min(chars.len().saturating_sub(1))
+        } else {
+            chars.len().saturating_sub(1)
+        };
+        if col_start <= col_end && col_end < chars.len() {
+            let line: String = chars[col_start..=col_end].iter().collect();
+            out.push(line.trim_end().to_owned());
+        } else {
+            out.push(String::new());
+        }
+    }
+    let joined = out.join("\n");
+    (!joined.is_empty()).then_some(joined)
+}
+
+fn send_terminal_message(
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    message: &TermClientMessage,
+) {
+    conn.with_value(|slot| {
+        if let Some(live) = slot.borrow().as_ref() {
+            live.send(message);
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+struct TermConnectOptions {
+    theme_mode: ThemeMode,
+    is_reconnect: bool,
+    ui: TermUiSignals,
+}
+
+fn connect_terminal_socket(
+    tab_id: &str,
+    paste_ctx: PasteCtx,
+    grid_rc: &Rc<RefCell<TermGridState>>,
+    clipboard_rc: &Rc<BrowserClipboard>,
+    reconnect_rc: &Rc<RefCell<TermReconnectState>>,
+    options: TermConnectOptions,
+) -> Option<LiveTermConn> {
+    let canvas_ref = paste_ctx.canvas_ref;
+    let paste_ref = paste_ctx.paste_ref;
+    let window = web_sys::window()?;
+    let url = terminal_ws_url(&window, tab_id)?;
+    let socket = WebSocket::new(&url).ok()?;
+
+    {
+        let mut guard = grid_rc.borrow_mut();
+        guard.dark = is_dark_theme(options.theme_mode);
+        if !options.is_reconnect {
+            guard.exited = None;
+            guard.selection = None;
+            guard.links = LinkInteractionState::default();
+            if is_touch_primary() {
+                guard.focused = false;
+            }
+        }
+        guard.mouse_button_down = None;
+        guard.last_mouse_cell = None;
+        guard.wheel_accum_y = 0.0;
+    }
+
+    let open_grid = Rc::clone(grid_rc);
+    let open_reconnect = Rc::clone(reconnect_rc);
+    let open_sock = socket.clone();
+    let is_reconnect = options.is_reconnect;
+    let on_open = Closure::<dyn FnMut()>::new(move || {
+        {
+            let mut state = open_reconnect.borrow_mut();
+            state.clear_timers();
+            state.attempts = 0;
+        }
+        if let Some(canvas) = canvas_ref.get_untracked() {
+            let (cols, rows) = fit_canvas_and_measure(&canvas, &open_grid);
+            if let Ok(payload) = serde_json::to_string(&TermClientMessage::Resize { cols, rows }) {
+                let _sent = open_sock.send_with_str(&payload);
+            }
+            if !is_reconnect && !is_touch_primary() {
+                focus_terminal_input(paste_ref);
+            }
+        }
+    });
+
+    let msg_grid = Rc::clone(grid_rc);
+    let msg_clipboard = Rc::clone(clipboard_rc);
+    let ui = options.ui;
+    let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
+        let Some(text) = event.data().as_string() else {
+            return;
+        };
+        let Ok(message) = serde_json::from_str::<TermServerMessage>(&text) else {
+            return;
+        };
+        if let TermServerMessage::ClipboardRequest { request_id, op } = message {
+            clipboard::handle_clipboard_request(request_id, op, &msg_clipboard);
+            return;
+        }
+        apply_server_message(&msg_grid, message, ui);
+        if let Some(canvas) = canvas_ref.get_untracked() {
+            paint_canvas(&canvas, &msg_grid.borrow());
+        }
+    });
+
+    let close_grid = Rc::clone(grid_rc);
+    let close_reconnect = Rc::clone(reconnect_rc);
+    let set_retry_rev = options.ui.retry_rev;
+    let on_close = Closure::<dyn FnMut(CloseEvent)>::new(move |_event: CloseEvent| {
+        close_reconnect.borrow_mut().clear_connect_timer();
+        if close_grid.borrow().exited.is_some() {
+            return;
+        }
+        schedule_term_retry(&close_reconnect, set_retry_rev);
+    });
+
+    socket.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+    socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+    socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+
+    arm_term_connect_deadline(reconnect_rc, grid_rc, set_retry_rev);
+
+    Some(LiveTermConn {
+        socket,
+        _on_open: on_open,
+        _on_message: on_message,
+        _on_close: on_close,
+    })
+}
+
+fn arm_term_connect_deadline(
+    reconnect_rc: &Rc<RefCell<TermReconnectState>>,
+    grid_rc: &Rc<RefCell<TermGridState>>,
+    set_retry_rev: WriteSignal<u64>,
+) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let mut state = reconnect_rc.borrow_mut();
+    state.clear_connect_timer();
+    if !state.alive {
+        return;
+    }
+
+    let timer_reconnect = Rc::clone(reconnect_rc);
+    let timer_grid = Rc::clone(grid_rc);
+    let callback = Closure::<dyn FnMut()>::new(move || {
+        let alive = {
+            let mut guard = timer_reconnect.borrow_mut();
+            guard.connect_timer = None;
+            guard.alive
+        };
+        if alive && timer_grid.borrow().exited.is_none() {
+            schedule_term_retry(&timer_reconnect, set_retry_rev);
+        }
+    });
+
+    if let Ok(id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.as_ref().unchecked_ref(),
+        TERM_CONNECT_DEADLINE_MS,
+    ) {
+        state.connect_timer = Some(TermTimerHandle {
+            id,
+            _callback: callback,
+        });
+    }
+}
+
+fn schedule_term_retry(
+    reconnect_rc: &Rc<RefCell<TermReconnectState>>,
+    set_retry_rev: WriteSignal<u64>,
+) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let mut state = reconnect_rc.borrow_mut();
+    if !state.alive || state.retry_timer.is_some() {
+        return;
+    }
+    state.attempts = state.attempts.saturating_add(1);
+    let delay_ms = term_backoff_ms(&window, state.attempts);
+    let delay_i32 = i32::try_from(delay_ms).unwrap_or(i32::MAX);
+
+    let timer_reconnect = Rc::clone(reconnect_rc);
+    let callback = Closure::<dyn FnMut()>::new(move || {
+        let should_fire = {
+            let mut guard = timer_reconnect.borrow_mut();
+            guard.retry_timer = None;
+            guard.alive
+        };
+        if should_fire {
+            set_retry_rev.update(|rev| *rev = rev.wrapping_add(1));
+        }
+    });
+
+    if let Ok(id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.as_ref().unchecked_ref(),
+        delay_i32,
+    ) {
+        state.retry_timer = Some(TermTimerHandle {
+            id,
+            _callback: callback,
+        });
+    }
+}
+
+fn request_term_resync(
+    reconnect_rc: &Rc<RefCell<TermReconnectState>>,
+    grid_rc: &Rc<RefCell<TermGridState>>,
+    set_retry_rev: WriteSignal<u64>,
+) {
+    if grid_rc.borrow().exited.is_some() {
+        return;
+    }
+    let should_fire = {
+        let mut state = reconnect_rc.borrow_mut();
+        if state.alive {
+            state.clear_timers();
+            state.attempts = 0;
+            true
+        } else {
+            false
+        }
+    };
+    if should_fire {
+        set_retry_rev.update(|rev| *rev = rev.wrapping_add(1));
+    }
+}
+
+fn install_term_lifecycle_listeners(
+    reconnect_rc: &Rc<RefCell<TermReconnectState>>,
+    grid_rc: &Rc<RefCell<TermGridState>>,
+    conn_rc: &Rc<RefCell<Option<LiveTermConn>>>,
+    set_retry_rev: WriteSignal<u64>,
+) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let mut listeners = Vec::new();
+
+    if let Some(document) = window.document() {
+        let vis_doc = document.clone();
+        let vis_reconnect = Rc::clone(reconnect_rc);
+        let vis_grid = Rc::clone(grid_rc);
+        let vis_conn = Rc::clone(conn_rc);
+        let on_vis = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+            if vis_doc.hidden() {
+                let mut state = vis_reconnect.borrow_mut();
+                state.was_hidden = true;
+                state.clear_timers();
+                return;
+            }
+            let was_hidden = {
+                let mut state = vis_reconnect.borrow_mut();
+                let prev = state.was_hidden;
+                state.was_hidden = false;
+                prev
+            };
+            let socket_not_open = vis_conn
+                .borrow()
+                .as_ref()
+                .is_none_or(|live| live.socket.ready_state() != WebSocket::OPEN);
+            if was_hidden || socket_not_open {
+                request_term_resync(&vis_reconnect, &vis_grid, set_retry_rev);
+            }
+        });
+        let doc_target: EventTarget = document.into();
+        if doc_target
+            .add_event_listener_with_callback("visibilitychange", on_vis.as_ref().unchecked_ref())
+            .is_ok()
+        {
+            listeners.push(TermLifecycleListener {
+                target: doc_target,
+                event_name: "visibilitychange",
+                callback: on_vis,
+            });
+        }
+    }
+
+    let win_target: EventTarget = window.into();
+    let ps_reconnect = Rc::clone(reconnect_rc);
+    let ps_grid = Rc::clone(grid_rc);
+    let on_pageshow = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+        let persisted = Reflect::get(&event, &JsValue::from_str("persisted"))
+            .ok()
+            .and_then(|val| val.as_bool())
+            .unwrap_or(false);
+        if persisted {
+            request_term_resync(&ps_reconnect, &ps_grid, set_retry_rev);
+        }
+    });
+    if win_target
+        .add_event_listener_with_callback("pageshow", on_pageshow.as_ref().unchecked_ref())
+        .is_ok()
+    {
+        listeners.push(TermLifecycleListener {
+            target: win_target.clone(),
+            event_name: "pageshow",
+            callback: on_pageshow,
+        });
+    }
+
+    let online_reconnect = Rc::clone(reconnect_rc);
+    let online_grid = Rc::clone(grid_rc);
+    let on_online = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+        request_term_resync(&online_reconnect, &online_grid, set_retry_rev);
+    });
+    if win_target
+        .add_event_listener_with_callback("online", on_online.as_ref().unchecked_ref())
+        .is_ok()
+    {
+        listeners.push(TermLifecycleListener {
+            target: win_target,
+            event_name: "online",
+            callback: on_online,
+        });
+    }
+
+    reconnect_rc.borrow_mut().listeners = listeners;
+}
+
+fn term_backoff_ms(window: &Window, attempts: u32) -> u32 {
+    let shift = attempts.saturating_sub(1).min(5);
+    let base = TERM_INITIAL_RETRY_MS
+        .saturating_mul(1_u32.checked_shl(shift).unwrap_or(u32::MAX))
+        .min(TERM_MAX_RETRY_MS);
+    let half = base / 2;
+    let byte = term_random_byte(window);
+    let jitter = (half.saturating_mul(u32::from(byte))) / u32::from(u8::MAX);
+    half.saturating_add(jitter)
+        .clamp(TERM_INITIAL_RETRY_MS, TERM_MAX_RETRY_MS)
+}
+
+fn term_random_byte(window: &Window) -> u8 {
+    let mut buf = [0_u8; 1];
+    if let Ok(crypto) = window.crypto()
+        && crypto.get_random_values_with_u8_array(&mut buf).is_ok()
+    {
+        return buf[0];
+    }
+    u8::MAX / 2
+}
+
+fn install_resize_listener(
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: Rc<RefCell<TermGridState>>,
+    conn: Rc<RefCell<Option<LiveTermConn>>>,
+) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let font_grid = Rc::clone(&grid);
+    let font_conn = Rc::clone(&conn);
+    let on_resize = Closure::<dyn FnMut()>::new(move || {
+        sync_keyboard_inset();
+        if let Some(canvas) = canvas_ref.get_untracked() {
+            let (cols, rows) = fit_canvas_and_measure(&canvas, &grid);
+            if let Some(live) = conn.borrow().as_ref() {
+                live.send(&TermClientMessage::Resize { cols, rows });
+            }
+            paint_canvas(&canvas, &grid.borrow());
+        }
+    });
+    let _listener =
+        window.add_event_listener_with_callback("resize", on_resize.as_ref().unchecked_ref());
+    if let Ok(vv) = Reflect::get(&window, &JsValue::from_str("visualViewport"))
+        && !vv.is_null()
+        && !vv.is_undefined()
+        && let Ok(add_fn) = Reflect::get(&vv, &JsValue::from_str("addEventListener"))
+            .and_then(JsCast::dyn_into::<Function>)
+    {
+        let _vv_listener = add_fn.call2(
+            &vv,
+            &JsValue::from_str("resize"),
+            on_resize.as_ref().unchecked_ref(),
+        );
+    }
+    on_resize.forget();
+
+    // Re-measure cell_width once self-hosted web fonts finish loading so click/hover hit-testing
+    // matches the rendered glyph advance instead of an initial fallback monospace width.
+    if let Some(document) = window.document()
+        && let Ok(fonts) = Reflect::get(&document, &JsValue::from_str("fonts"))
+        && let Ok(ready) = Reflect::get(&fonts, &JsValue::from_str("ready"))
+        && let Ok(promise) = ready.dyn_into::<js_sys::Promise>()
+    {
+        spawn_local(async move {
+            if JsFuture::from(promise).await.is_ok()
+                && let Some(canvas) = canvas_ref.get_untracked()
+            {
+                let (cols, rows) = fit_canvas_and_measure(&canvas, &font_grid);
+                if let Some(live) = font_conn.borrow().as_ref() {
+                    live.send(&TermClientMessage::Resize { cols, rows });
+                }
+                paint_canvas(&canvas, &font_grid.borrow());
+            }
+        });
+    }
+}
+
+fn observe_canvas_size(
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: Rc<RefCell<TermGridState>>,
+    conn: Rc<RefCell<Option<LiveTermConn>>>,
+) {
+    let on_resize = Closure::<dyn FnMut()>::new(move || {
+        if let Some(canvas) = canvas_ref.get_untracked() {
+            let (cols, rows) = fit_canvas_and_measure(&canvas, &grid);
+            if let Some(live) = conn.borrow().as_ref() {
+                live.send(&TermClientMessage::Resize { cols, rows });
+            }
+            paint_canvas(&canvas, &grid.borrow());
+        }
+    });
+    let Ok(observer) = ResizeObserver::new(on_resize.as_ref().unchecked_ref()) else {
+        return;
+    };
+    let size_watch = StoredValue::new_local((observer, on_resize));
+    canvas_ref.on_load(move |canvas| {
+        size_watch.with_value(|(observer, _)| observer.observe(&canvas));
+    });
+    on_cleanup(move || size_watch.with_value(|(observer, _)| observer.disconnect()));
+}
+
+fn sync_keyboard_inset() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Some(document) = window.document() else {
+        return;
+    };
+    let inner_h = window
+        .inner_height()
+        .ok()
+        .and_then(|val| val.as_f64())
+        .unwrap_or(0.0);
+    let inset = Reflect::get(&window, &JsValue::from_str("visualViewport"))
+        .ok()
+        .filter(|vv| !vv.is_null() && !vv.is_undefined())
+        .map_or(0.0, |vv| {
+            let vv_h = Reflect::get(&vv, &JsValue::from_str("height"))
+                .ok()
+                .and_then(|val| val.as_f64())
+                .unwrap_or(inner_h);
+            let vv_top = Reflect::get(&vv, &JsValue::from_str("offsetTop"))
+                .ok()
+                .and_then(|val| val.as_f64())
+                .unwrap_or(0.0);
+            (inner_h - vv_h - vv_top).max(0.0)
+        });
+
+    if let Some(root) = document.document_element()
+        && let Ok(style) = Reflect::get(&root, &JsValue::from_str("style"))
+        && let Ok(set_prop) = Reflect::get(&style, &JsValue::from_str("setProperty"))
+            .and_then(JsCast::dyn_into::<Function>)
+    {
+        let _set = set_prop.call2(
+            &style,
+            &JsValue::from_str("--kb-inset"),
+            &JsValue::from_str(&format!("{inset:.0}px")),
+        );
+    }
+    if let Some(body) = document.body() {
+        if inset > 120.0 {
+            let _set = body.set_attribute("data-kb", "open");
+        } else {
+            let _removed = body.remove_attribute("data-kb");
+        }
+    }
+}
+
+fn apply_server_message(
+    grid: &Rc<RefCell<TermGridState>>,
+    message: TermServerMessage,
+    ui: TermUiSignals,
+) {
+    let mut state = grid.borrow_mut();
+    match message {
+        TermServerMessage::Snapshot {
+            cols,
+            rows,
+            display_offset,
+            cursor,
+            modes,
+            lines,
+            ..
+        } => {
+            state.cols = cols;
+            state.rows = rows;
+            state.display_offset = display_offset;
+            state.cursor = cursor;
+            state.modes = modes;
+            state.lines = lines;
+            refresh_hovered_link(&mut state, ui.hovered_url);
+        }
+        TermServerMessage::Update {
+            cols,
+            rows,
+            display_offset,
+            cursor,
+            modes,
+            rows_changed,
+            ..
+        } => {
+            state.cols = cols;
+            state.rows = rows;
+            state.display_offset = display_offset;
+            state.cursor = cursor;
+            state.modes = modes;
+            let expected = usize::from(rows);
+            if state.lines.len() < expected {
+                state.lines.resize_with(expected, || TermRow {
+                    row: 0,
+                    wrapped: false,
+                    spans: Vec::new(),
+                });
+            } else if state.lines.len() > expected {
+                state.lines.truncate(expected);
+            }
+            for changed in rows_changed {
+                let idx = usize::from(changed.row);
+                if let Some(slot) = state.lines.get_mut(idx) {
+                    *slot = changed;
+                }
+            }
+            refresh_hovered_link(&mut state, ui.hovered_url);
+        }
+        TermServerMessage::Exited { code } => {
+            state.exited = Some(code);
+            ui.exited_code.set(Some(code));
+        }
+        TermServerMessage::ClipboardRequest { .. } | TermServerMessage::Unknown => {}
+    }
+}
+
+fn refresh_hovered_link(state: &mut TermGridState, set_hovered_url: WriteSignal<Option<String>>) {
+    let Some(first) = state
+        .links
+        .hovered
+        .as_ref()
+        .and_then(|hit| hit.segments.first())
+    else {
+        return;
+    };
+    let updated = links::find_link_at(&state.lines, state.cols, first.row, first.col_start);
+    if state.links.hovered != updated {
+        set_hovered_url.set(updated.as_ref().map(|item| item.target.display_label()));
+        state.links.hovered = updated;
+    }
+}
+
+fn fit_canvas_and_measure(
+    canvas: &HtmlCanvasElement,
+    grid: &Rc<RefCell<TermGridState>>,
+) -> (u16, u16) {
+    let rect = canvas.get_bounding_client_rect();
+    let css_w = rect.width().max(320.0);
+    let css_h = rect.height().max(180.0);
+    let dpr = web_sys::window().map_or(1.0, |window| window.device_pixel_ratio().max(1.0));
+
+    let phys_w = float_to_u32((css_w * dpr).round()).max(1);
+    let phys_h = float_to_u32((css_h * dpr).round()).max(1);
+    if canvas.width() != phys_w {
+        canvas.set_width(phys_w);
+    }
+    if canvas.height() != phys_h {
+        canvas.set_height(phys_h);
+    }
+
+    let cell_w = get_ctx(canvas)
+        .and_then(|ctx| {
+            ctx.set_font(&format!("400 {FONT_SIZE_PT} {FONT_FAMILY}"));
+            ctx.measure_text("MMMMMMMMMM").ok()
+        })
+        .map_or(FALLBACK_CELL_WIDTH_PX, |metrics| {
+            let measured = metrics.width() / 10.0;
+            if measured.is_finite() && measured > 2.0 {
+                measured
+            } else {
+                FALLBACK_CELL_WIDTH_PX
+            }
+        });
+
+    grid.borrow_mut().cell_width = cell_w;
+
+    let cols = float_to_u16((css_w / cell_w).floor()).clamp(20, 400);
+    let rows = float_to_u16((css_h / CELL_HEIGHT_PX).floor()).clamp(6, 160);
+    (cols, rows)
+}
+
+fn paint_canvas(canvas: &HtmlCanvasElement, state: &TermGridState) {
+    let Some(ctx) = get_ctx(canvas) else {
+        return;
+    };
+    let rect = canvas.get_bounding_client_rect();
+    let css_w = rect.width().max(1.0);
+    let css_h = rect.height().max(1.0);
+    let dpr = web_sys::window().map_or(1.0, |window| window.device_pixel_ratio().max(1.0));
+
+    let phys_w = float_to_u32((css_w * dpr).round()).max(1);
+    let phys_h = float_to_u32((css_h * dpr).round()).max(1);
+    if canvas.width() != phys_w {
+        canvas.set_width(phys_w);
+    }
+    if canvas.height() != phys_h {
+        canvas.set_height(phys_h);
+    }
+
+    let _reset = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    let palette = if state.dark {
+        &DARK_PALETTE
+    } else {
+        &LIGHT_PALETTE
+    };
+
+    ctx.set_fill_style_str(palette.bg);
+    ctx.fill_rect(0.0, 0.0, css_w, css_h);
+
+    let cell_w = state.cell_width;
+    let fonts = FontSet::new();
+
+    for row in &state.lines {
+        let y = f64::from(row.row) * CELL_HEIGHT_PX;
+        if y > css_h {
+            break;
+        }
+        for span in &row.spans {
+            paint_span(&ctx, span, y, cell_w, palette, &fonts);
+        }
+    }
+
+    if let Some(link) = &state.links.hovered {
+        paint_link_hover(&ctx, link, cell_w, palette.ansi[4]);
+    }
+
+    if let Some(sel) = state.selection.filter(|item| item.has_range) {
+        paint_selection(&ctx, sel, state.cols, cell_w, state.dark);
+    }
+
+    if state.cursor.visible && state.exited.is_none() {
+        paint_cursor(&ctx, state.cursor, cell_w, palette.cursor, state.focused);
+    }
+}
+
+fn paint_link_hover(ctx: &CanvasRenderingContext2d, link: &LinkHit, cell_w: f64, color: &str) {
+    ctx.set_fill_style_str(color);
+    for seg in &link.segments {
+        let x = f64::from(seg.col_start) * cell_w;
+        let y = f64::from(seg.row) * CELL_HEIGHT_PX + BASELINE_OFFSET_PX + 2.0;
+        let width = f64::from(seg.col_end.saturating_sub(seg.col_start) + 1) * cell_w;
+        ctx.fill_rect(x, y, width, 1.5);
+    }
+}
+
+fn paint_selection(
+    ctx: &CanvasRenderingContext2d,
+    sel: SelectionState,
+    cols: u16,
+    cell_w: f64,
+    dark: bool,
+) {
+    let (start, end) = sel.ordered();
+    let max_col = cols.saturating_sub(1);
+    let fill = if dark {
+        "rgba(68, 138, 255, 0.34)"
+    } else {
+        "rgba(21, 101, 192, 0.22)"
+    };
+    ctx.set_fill_style_str(fill);
+    for row_num in start.row..=end.row {
+        let c0 = if row_num == start.row { start.col } else { 0 };
+        let c1 = if row_num == end.row {
+            end.col.min(max_col)
+        } else {
+            max_col
+        };
+        if c0 <= c1 {
+            let x = f64::from(c0) * cell_w;
+            let y = f64::from(row_num) * CELL_HEIGHT_PX;
+            let w = f64::from(c1 - c0 + 1) * cell_w;
+            ctx.fill_rect(x, y, w, CELL_HEIGHT_PX);
+        }
+    }
+}
+
+fn paint_span(
+    ctx: &CanvasRenderingContext2d,
+    span: &TermSpan,
+    y: f64,
+    cell_w: f64,
+    palette: &Palette,
+    fonts: &FontSet,
+) {
+    let x = f64::from(span.col) * cell_w;
+    let is_wide = (span.flags & SPAN_WIDE) != 0;
+    let char_count = u32::try_from(span.text.chars().count()).unwrap_or(1).max(1);
+    let cells = if is_wide { 2 } else { char_count };
+    let width = f64::from(cells) * cell_w;
+
+    let is_bold = (span.flags & SPAN_BOLD) != 0;
+    let is_italic = (span.flags & SPAN_ITALIC) != 0;
+    let is_inverse = (span.flags & SPAN_INVERSE) != 0;
+    let is_dim = (span.flags & SPAN_DIM) != 0;
+
+    let (ink_color, fill_color) = if is_inverse {
+        (span.bg, span.fg)
+    } else {
+        (span.fg, span.bg)
+    };
+
+    let bg_color = resolve_color(fill_color, palette, false);
+    if is_inverse || fill_color != TermColor::DefaultBg {
+        ctx.set_fill_style_str(&bg_color);
+        ctx.fill_rect(x, y, width, CELL_HEIGHT_PX);
+    }
+
+    let fg_color = resolve_color(ink_color, palette, is_bold);
+    ctx.set_font(match (is_bold, is_italic) {
+        (true, true) => &fonts.bold_italic,
+        (true, false) => &fonts.bold,
+        (false, true) => &fonts.italic,
+        (false, false) => &fonts.regular,
+    });
+    if is_dim {
+        ctx.set_global_alpha(0.62);
+    }
+    ctx.set_fill_style_str(&fg_color);
+    let _drawn = ctx.fill_text(&span.text, x, y + BASELINE_OFFSET_PX);
+
+    if (span.flags & SPAN_UNDERLINE) != 0 {
+        ctx.fill_rect(x, y + BASELINE_OFFSET_PX + 2.0, width, 1.0);
+    }
+    if (span.flags & SPAN_STRIKE) != 0 {
+        ctx.fill_rect(x, y + (CELL_HEIGHT_PX * 0.5), width, 1.0);
+    }
+    if is_dim {
+        ctx.set_global_alpha(1.0);
+    }
+}
+
+fn paint_cursor(
+    ctx: &CanvasRenderingContext2d,
+    cursor: TermCursor,
+    cell_w: f64,
+    color: &str,
+    focused: bool,
+) {
+    let x = f64::from(cursor.col) * cell_w;
+    let y = f64::from(cursor.row) * CELL_HEIGHT_PX;
+    ctx.set_fill_style_str(color);
+    ctx.set_stroke_style_str(color);
+
+    match cursor.shape {
+        CursorShapeWire::Beam => {
+            ctx.fill_rect(x, y + 1.0, 2.0, CELL_HEIGHT_PX - 2.0);
+        }
+        CursorShapeWire::Underline => {
+            ctx.fill_rect(x, y + CELL_HEIGHT_PX - 2.0, cell_w, 2.0);
+        }
+        CursorShapeWire::Hollow => {
+            ctx.set_line_width(1.0);
+            ctx.stroke_rect(x + 0.5, y + 0.5, cell_w - 1.0, CELL_HEIGHT_PX - 1.0);
+        }
+        CursorShapeWire::Block | CursorShapeWire::Unknown => {
+            if focused {
+                ctx.set_global_alpha(0.75);
+                ctx.fill_rect(x, y, cell_w, CELL_HEIGHT_PX);
+                ctx.set_global_alpha(1.0);
+            } else {
+                ctx.set_line_width(1.0);
+                ctx.stroke_rect(x + 0.5, y + 0.5, cell_w - 1.0, CELL_HEIGHT_PX - 1.0);
+            }
+        }
+        CursorShapeWire::Hidden => {}
+    }
+}
+
+fn resolve_color(color: TermColor, palette: &Palette, bright_bold: bool) -> String {
+    match color {
+        TermColor::DefaultFg => palette.fg.to_owned(),
+        TermColor::DefaultBg => palette.bg.to_owned(),
+        TermColor::Indexed { i } => {
+            let idx = if bright_bold && i < 8 { i + 8 } else { i };
+            if let Some(hex) = palette.ansi.get(usize::from(idx)) {
+                (*hex).to_owned()
+            } else if idx < 232 {
+                let offset = idx - 16;
+                let r = xterm_cube_channel(offset / 36);
+                let g = xterm_cube_channel((offset / 6) % 6);
+                let b = xterm_cube_channel(offset % 6);
+                format!("rgb({r},{g},{b})")
+            } else {
+                let gray = 8_u8.saturating_add((idx - 232).saturating_mul(10));
+                format!("rgb({gray},{gray},{gray})")
+            }
+        }
+        TermColor::Rgb { r, g, b } => format!("rgb({r},{g},{b})"),
+    }
+}
+
+const fn xterm_cube_channel(step: u8) -> u8 {
+    match step {
+        0 => 0,
+        1 => 95,
+        2 => 135,
+        3 => 175,
+        4 => 215,
+        _ => 255,
+    }
+}
+
+fn encode_key_event(
+    event: &KeyboardEvent,
+    modes: TermModes,
+    latched: ModifierFlags,
+) -> Option<String> {
+    if event.meta_key() {
+        return None;
+    }
+    let key = event.key();
+    let ctrl = event.ctrl_key() || latched.ctrl;
+    let alt = event.alt_key() || latched.alt;
+    let shift = event.shift_key();
+
+    // Let browser handle Ctrl+Shift+C / Ctrl+Shift+V copy/paste.
+    if ctrl && shift && matches!(key.as_str(), "C" | "c" | "V" | "v") {
+        return None;
+    }
+
+    let xterm_mod = 1_u8 + u8::from(shift) + (u8::from(alt) << 1) + (u8::from(ctrl) << 2);
+
+    if let Some(special) = encode_special_key(key.as_str(), xterm_mod, shift, ctrl, alt, modes) {
+        return Some(special);
+    }
+
+    let mut chars = key.chars();
+    let first = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    let base = if ctrl {
+        String::from(ctrl_char_code(first)?)
+    } else {
+        key
+    };
+
+    if alt {
+        Some(format!("\x1b{base}"))
+    } else {
+        Some(base)
+    }
+}
+
+fn encode_special_key(
+    key: &str,
+    xterm_mod: u8,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    modes: TermModes,
+) -> Option<String> {
+    let seq = match key {
+        "Enter" => {
+            if shift && !ctrl && !alt {
+                String::from("\x1b[13;2u")
+            } else if alt {
+                String::from("\x1b\r")
+            } else {
+                String::from("\r")
+            }
+        }
+        "Backspace" => {
+            if alt {
+                String::from("\x1b\x7f")
+            } else {
+                String::from("\x7f")
+            }
+        }
+        "Tab" => {
+            if shift {
+                String::from("\x1b[Z")
+            } else if alt {
+                String::from("\x1b\t")
+            } else {
+                String::from("\t")
+            }
+        }
+        "Escape" => String::from("\x1b"),
+        "ArrowUp" => modified_cursor_key('A', xterm_mod, modes.app_cursor()),
+        "ArrowDown" => modified_cursor_key('B', xterm_mod, modes.app_cursor()),
+        "ArrowRight" => modified_cursor_key('C', xterm_mod, modes.app_cursor()),
+        "ArrowLeft" => modified_cursor_key('D', xterm_mod, modes.app_cursor()),
+        "Home" => modified_cursor_key('H', xterm_mod, modes.app_cursor()),
+        "End" => modified_cursor_key('F', xterm_mod, modes.app_cursor()),
+        "Insert" => modified_tilde_key(2, xterm_mod),
+        "Delete" => modified_tilde_key(3, xterm_mod),
+        "PageUp" => modified_tilde_key(5, xterm_mod),
+        "PageDown" => modified_tilde_key(6, xterm_mod),
+        "F1" => modified_ss3_key('P', xterm_mod),
+        "F2" => modified_ss3_key('Q', xterm_mod),
+        "F3" => modified_ss3_key('R', xterm_mod),
+        "F4" => modified_ss3_key('S', xterm_mod),
+        "F5" => modified_tilde_key(15, xterm_mod),
+        "F6" => modified_tilde_key(17, xterm_mod),
+        "F7" => modified_tilde_key(18, xterm_mod),
+        "F8" => modified_tilde_key(19, xterm_mod),
+        "F9" => modified_tilde_key(20, xterm_mod),
+        "F10" => modified_tilde_key(21, xterm_mod),
+        "F11" => modified_tilde_key(23, xterm_mod),
+        "F12" => modified_tilde_key(24, xterm_mod),
+        _ => return None,
+    };
+    Some(seq)
+}
+
+fn modified_cursor_key(code: char, xterm_mod: u8, app_cursor: bool) -> String {
+    if xterm_mod > 1 {
+        format!("\x1b[1;{xterm_mod}{code}")
+    } else {
+        arrow_seq(code, app_cursor)
+    }
+}
+
+fn modified_ss3_key(code: char, xterm_mod: u8) -> String {
+    if xterm_mod > 1 {
+        format!("\x1b[1;{xterm_mod}{code}")
+    } else {
+        format!("\x1bO{code}")
+    }
+}
+
+fn modified_tilde_key(num: u8, xterm_mod: u8) -> String {
+    if xterm_mod > 1 {
+        format!("\x1b[{num};{xterm_mod}~")
+    } else {
+        format!("\x1b[{num}~")
+    }
+}
+
+fn arrow_seq(code: char, app_cursor: bool) -> String {
+    if app_cursor {
+        format!("\x1bO{code}")
+    } else {
+        format!("\x1b[{code}")
+    }
+}
+
+fn ctrl_char_code(ch: char) -> Option<char> {
+    let upper = ch.to_ascii_uppercase();
+    match upper {
+        '@' | ' ' => Some('\x00'),
+        'A'..='Z' => {
+            let byte = (upper as u8).checked_sub(b'@')?;
+            Some(char::from(byte))
+        }
+        '[' => Some('\x1b'),
+        '\\' => Some('\x1c'),
+        ']' => Some('\x1d'),
+        '^' => Some('\x1e'),
+        '_' => Some('\x1f'),
+        _ => None,
+    }
+}
+
+fn terminal_ws_url(window: &Window, tab_id: &str) -> Option<String> {
+    let location = window.location();
+    let protocol = location.protocol().ok()?;
+    let host = location.host().ok()?;
+    let scheme = if protocol == "https:" { "wss" } else { "ws" };
+    let encoded = js_sys::encode_uri_component(tab_id)
+        .as_string()
+        .unwrap_or_else(|| tab_id.to_owned());
+    Some(format!("{scheme}://{host}/ws/terminal/{encoded}"))
+}
+
+fn is_dark_theme(mode: ThemeMode) -> bool {
+    match mode {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::System => web_sys::window()
+            .and_then(|window| {
+                window
+                    .match_media("(prefers-color-scheme: light)")
+                    .ok()
+                    .flatten()
+            })
+            .is_none_or(|mql| !mql.matches()),
+    }
+}
+
+fn get_ctx(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
+    canvas
+        .get_context("2d")
+        .ok()
+        .flatten()
+        .and_then(|obj| obj.dyn_into::<CanvasRenderingContext2d>().ok())
+}
+
+fn float_to_u32(value: f64) -> u32 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    let clamped = value.min(f64::from(u32::MAX)).trunc();
+    format!("{clamped:.0}").parse::<u32>().unwrap_or(u32::MAX)
+}
+
+fn float_to_u16(value: f64) -> u16 {
+    u16::try_from(float_to_u32(value)).unwrap_or(u16::MAX)
+}

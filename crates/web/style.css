@@ -1,0 +1,349 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+@import "tailwindcss";
+@source "./src";
+@source "./index.html";
+@source "./lucide-icons.json";
+
+@font-face {
+  font-family: "Mona Sans";
+  src: local("Mona Sans"), url("/assets/fonts/MonaSans.ttf") format("truetype");
+  font-weight: 200 900;
+  font-stretch: 75% 125%;
+  font-display: swap;
+}
+@font-face {
+  font-family: "IosevkaTerm Nerd Font Mono";
+  src: local("IosevkaTerm Nerd Font Mono"), local("IosevkaTerm NFM"),
+    url("/assets/fonts/IosevkaTermNerdFontMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "IosevkaTerm Nerd Font Mono";
+  src: local("IosevkaTerm Nerd Font Mono Medium"), local("IosevkaTerm NFM Medium"),
+    url("/assets/fonts/IosevkaTermNerdFontMono-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-display: swap;
+}
+@font-face {
+  font-family: "IosevkaTerm Nerd Font Mono";
+  src: local("IosevkaTerm Nerd Font Mono SemiBold"), local("IosevkaTerm NFM SemiBold"),
+    url("/assets/fonts/IosevkaTermNerdFontMono-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-display: swap;
+}
+@font-face {
+  font-family: "IosevkaTerm Nerd Font Mono";
+  src: local("IosevkaTerm Nerd Font Mono Bold"), local("IosevkaTerm NFM Bold"),
+    url("/assets/fonts/IosevkaTermNerdFontMono-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: dark light;
+
+  --base-000: oklch(0% 0 0);
+  --base-070: oklch(7.0% 0 0);
+  --base-085: oklch(9.5% 0 0);
+  --base-110: oklch(11.5% 0 0);
+  --base-118: oklch(11.8% 0 0);
+  --base-145: oklch(15.0% 0 0);
+  --base-182: oklch(18.2% 0 0);
+  --base-185: oklch(19.0% 0 0);
+  --base-214: oklch(21.4% 0 0);
+  --base-230: oklch(24.0% 0 0);
+  --base-280: oklch(28.0% 0 0);
+  --base-320: oklch(34.0% 0 0);
+  --base-460: oklch(46.0% 0 0);
+  --base-560: oklch(54.0% 0 0);
+  --base-600: oklch(62.0% 0 0);
+  --base-840: oklch(84.0% 0 0);
+  --base-890: oklch(88.0% 0 0);
+  --base-918: oklch(91.8% 0 0);
+  --base-945: oklch(94.5% 0 0);
+  --base-950: oklch(95.4% 0 0);
+  --base-955: oklch(96.0% 0 0);
+  --base-956: oklch(95.6% 0 0);
+  --base-967: oklch(96.7% 0 0);
+  --base-975: oklch(97.5% 0 0);
+  --base-978: oklch(97.8% 0 0);
+  --base-994: oklch(99.2% 0 0);
+  --base-996: oklch(99.6% 0 0);
+  --sage-450: oklch(48.0% 0.110 152);
+  --sage-560: oklch(56.0% 0.130 152);
+  --sage-740: oklch(79.0% 0.150 152);
+  --honey-520: oklch(56.0% 0.140 78);
+  --honey-780: oklch(78.0% 0.140 82);
+  --coral-500: oklch(50.0% 0.160 30);
+  --coral-560: oklch(56.0% 0.170 30);
+  --coral-700: oklch(74.0% 0.130 30);
+  --iris-540: oklch(62.0% 0.120 300);
+  --violet-500: oklch(50.0% 0.145 296);
+  --violet-720: oklch(72.0% 0.140 296);
+  --glacier-440: oklch(44.0% 0.120 232);
+  --glacier-540: oklch(54.0% 0.130 232);
+
+  --canvas: var(--base-000);
+  --canvas-deep: var(--base-085);
+  --surface: var(--base-145);
+  --surface-hi: var(--base-185);
+  --well: var(--base-085);
+  --field: color-mix(in oklch, var(--base-000) 64%, transparent);
+  --trail: color-mix(in oklch, var(--base-994) 7%, transparent);
+  --hover: color-mix(in oklch, var(--base-994) 5%, transparent);
+  --active: color-mix(in oklch, var(--base-994) 9.5%, transparent);
+  --border: color-mix(in oklch, var(--base-994) 7%, transparent);
+  --border-strong: color-mix(in oklch, var(--base-994) 14%, transparent);
+  --specular: color-mix(in oklch, var(--base-994) 6%, transparent);
+  --glass-fill: color-mix(in oklch, var(--base-230) 76%, transparent);
+  --glass-sheet: color-mix(in oklch, var(--base-145) 95%, transparent);
+  --glass-raised: var(--active);
+  --glass-hover: var(--hover);
+  --rim: var(--specular);
+  --edge: var(--border);
+  --shade: color-mix(in oklch, var(--base-000) 86%, transparent);
+  --text: var(--base-890);
+  --text-strong: var(--base-994);
+  --text-muted: var(--base-600);
+  --text-faint: var(--base-460);
+  --brand: var(--base-890);
+  --brand-text: var(--base-890);
+  --brand-bg: var(--active);
+  --brand-ring: var(--border-strong);
+  --on-brand: var(--base-110);
+  --accent: var(--brand);
+  --on-accent: var(--on-brand);
+  --accent-text: var(--brand-text);
+  --live: var(--sage-740);
+  --live-bg: color-mix(in oklch, var(--sage-740) 13%, transparent);
+  --warn: var(--honey-780);
+  --warn-bg: color-mix(in oklch, var(--honey-780) 12%, transparent);
+  --done: var(--sage-740);
+  --danger: var(--coral-560);
+  --on-danger: var(--base-994);
+  --danger-text: var(--coral-700);
+  --danger-bg: color-mix(in oklch, var(--coral-700) 13%, transparent);
+  --danger-ring: color-mix(in oklch, var(--coral-700) 32%, transparent);
+  --review: var(--violet-720);
+  --review-bg: color-mix(in oklch, var(--violet-720) 13%, transparent);
+  --review-ring: color-mix(in oklch, var(--violet-720) 32%, transparent);
+  --info: var(--glacier-540);
+  --focus: var(--base-600);
+  --term-bg: var(--base-000);
+  --tile-1: var(--coral-560);
+  --tile-2: var(--base-320);
+  --tile-3: var(--sage-450);
+  --tile-4: var(--iris-540);
+  --on-tile: var(--base-994);
+  --board-canvas: var(--base-070);
+  --lane-cell: var(--base-118);
+  --lane-cell-border: color-mix(in oklch, var(--base-994) 6.5%, transparent);
+  --card-bg: var(--base-182);
+  --card-bg-hover: var(--base-214);
+  --card-border: color-mix(in oklch, var(--base-994) 12.5%, transparent);
+  --card-specular: color-mix(in oklch, var(--base-994) 10%, transparent);
+  --bar-track: var(--base-280);
+  --divider: color-mix(in oklch, var(--base-994) 9%, transparent);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --canvas: var(--base-967);
+    --canvas-deep: var(--base-950);
+    --surface: var(--base-994);
+    --surface-hi: var(--base-945);
+    --well: var(--base-945);
+    --field: color-mix(in oklch, var(--base-994) 90%, transparent);
+    --trail: color-mix(in oklch, var(--base-000) 8%, transparent);
+    --hover: color-mix(in oklch, var(--base-000) 5%, transparent);
+    --active: color-mix(in oklch, var(--base-000) 8.5%, transparent);
+    --border: color-mix(in oklch, var(--base-000) 9%, transparent);
+    --border-strong: color-mix(in oklch, var(--base-000) 16%, transparent);
+    --specular: color-mix(in oklch, var(--base-994) 75%, transparent);
+    --glass-fill: color-mix(in oklch, var(--base-994) 82%, transparent);
+    --glass-sheet: color-mix(in oklch, var(--base-994) 94%, transparent);
+    --glass-raised: var(--active);
+    --glass-hover: var(--hover);
+    --rim: var(--specular);
+    --edge: var(--border);
+    --shade: color-mix(in oklch, var(--base-460) 24%, transparent);
+    --text: var(--base-185);
+    --text-strong: var(--base-085);
+    --text-muted: var(--base-460);
+    --text-faint: var(--base-560);
+    --brand: var(--base-230);
+    --brand-text: var(--base-185);
+    --brand-bg: var(--active);
+    --brand-ring: var(--border-strong);
+    --on-brand: var(--base-994);
+    --accent: var(--brand);
+    --on-accent: var(--on-brand);
+    --accent-text: var(--brand-text);
+    --live: var(--sage-560);
+    --live-bg: color-mix(in oklch, var(--sage-560) 11%, transparent);
+    --warn: var(--honey-520);
+    --warn-bg: color-mix(in oklch, var(--honey-520) 11%, transparent);
+    --done: var(--sage-450);
+    --danger: var(--coral-500);
+    --on-danger: var(--base-994);
+    --danger-text: var(--coral-500);
+    --danger-bg: color-mix(in oklch, var(--coral-500) 11%, transparent);
+    --danger-ring: color-mix(in oklch, var(--coral-500) 28%, transparent);
+    --review: var(--violet-500);
+    --review-bg: color-mix(in oklch, var(--violet-500) 11%, transparent);
+    --review-ring: color-mix(in oklch, var(--violet-500) 28%, transparent);
+    --info: var(--glacier-440);
+    --focus: var(--base-320);
+    --term-bg: var(--base-967);
+    --tile-1: var(--coral-500);
+    --board-canvas: var(--base-956);
+    --lane-cell: var(--base-918);
+    --lane-cell-border: color-mix(in oklch, var(--base-000) 8%, transparent);
+    --card-bg: var(--base-996);
+    --card-bg-hover: var(--base-978);
+    --card-border: color-mix(in oklch, var(--base-000) 11%, transparent);
+    --card-specular: color-mix(in oklch, var(--base-994) 90%, transparent);
+    --bar-track: var(--base-840);
+    --divider: color-mix(in oklch, var(--base-000) 9%, transparent);
+  }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --canvas: var(--base-967);
+  --canvas-deep: var(--base-950);
+  --surface: var(--base-994);
+  --surface-hi: var(--base-945);
+  --well: var(--base-945);
+  --field: color-mix(in oklch, var(--base-994) 90%, transparent);
+  --trail: color-mix(in oklch, var(--base-000) 8%, transparent);
+  --hover: color-mix(in oklch, var(--base-000) 5%, transparent);
+  --active: color-mix(in oklch, var(--base-000) 8.5%, transparent);
+  --border: color-mix(in oklch, var(--base-000) 9%, transparent);
+  --border-strong: color-mix(in oklch, var(--base-000) 16%, transparent);
+  --specular: color-mix(in oklch, var(--base-994) 75%, transparent);
+  --glass-fill: color-mix(in oklch, var(--base-994) 82%, transparent);
+  --glass-sheet: color-mix(in oklch, var(--base-994) 94%, transparent);
+  --glass-raised: var(--active);
+  --glass-hover: var(--hover);
+  --rim: var(--specular);
+  --edge: var(--border);
+  --shade: color-mix(in oklch, var(--base-460) 24%, transparent);
+  --text: var(--base-185);
+  --text-strong: var(--base-085);
+  --text-muted: var(--base-460);
+  --text-faint: var(--base-560);
+  --brand: var(--base-230);
+  --brand-text: var(--base-185);
+  --brand-bg: var(--active);
+  --brand-ring: var(--border-strong);
+  --on-brand: var(--base-994);
+  --accent: var(--brand);
+  --on-accent: var(--on-brand);
+  --accent-text: var(--brand-text);
+  --live: var(--sage-560);
+  --live-bg: color-mix(in oklch, var(--sage-560) 11%, transparent);
+  --warn: var(--honey-520);
+  --warn-bg: color-mix(in oklch, var(--honey-520) 11%, transparent);
+  --done: var(--sage-450);
+  --danger: var(--coral-500);
+  --on-danger: var(--base-994);
+  --danger-text: var(--coral-500);
+  --danger-bg: color-mix(in oklch, var(--coral-500) 11%, transparent);
+  --danger-ring: color-mix(in oklch, var(--coral-500) 28%, transparent);
+  --review: var(--violet-500);
+  --review-bg: color-mix(in oklch, var(--violet-500) 11%, transparent);
+  --review-ring: color-mix(in oklch, var(--violet-500) 28%, transparent);
+  --info: var(--glacier-440);
+  --focus: var(--base-320);
+  --term-bg: var(--base-967);
+  --tile-1: var(--coral-500);
+  --board-canvas: var(--base-956);
+  --lane-cell: var(--base-918);
+  --lane-cell-border: color-mix(in oklch, var(--base-000) 8%, transparent);
+  --card-bg: var(--base-996);
+  --card-bg-hover: var(--base-978);
+  --card-border: color-mix(in oklch, var(--base-000) 11%, transparent);
+  --card-specular: color-mix(in oklch, var(--base-994) 90%, transparent);
+  --bar-track: var(--base-840);
+  --divider: color-mix(in oklch, var(--base-000) 9%, transparent);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+@theme {
+  --font-sans: "Mona Sans", system-ui, sans-serif;
+  --font-mono: "IosevkaTerm Nerd Font Mono", ui-monospace, monospace;
+
+  --color-canvas: var(--canvas);
+  --color-canvas-deep: var(--canvas-deep);
+  --color-surface: var(--surface);
+  --color-surface-hi: var(--surface-hi);
+  --color-well: var(--well);
+  --color-field: var(--field);
+  --color-trail: var(--trail);
+  --color-hover: var(--hover);
+  --color-active: var(--active);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-glass-fill: var(--glass-fill);
+  --color-glass-sheet: var(--glass-sheet);
+  --color-glass-raised: var(--glass-raised);
+  --color-glass-hover: var(--glass-hover);
+  --color-rim: var(--rim);
+  --color-edge: var(--edge);
+  --color-shade: var(--shade);
+  --color-text: var(--text);
+  --color-text-strong: var(--text-strong);
+  --color-text-muted: var(--text-muted);
+  --color-text-faint: var(--text-faint);
+  --color-brand: var(--brand);
+  --color-brand-text: var(--brand-text);
+  --color-brand-bg: var(--brand-bg);
+  --color-on-brand: var(--on-brand);
+  --color-accent: var(--accent);
+  --color-on-accent: var(--on-accent);
+  --color-accent-text: var(--accent-text);
+  --color-live: var(--live);
+  --color-live-bg: var(--live-bg);
+  --color-warn: var(--warn);
+  --color-warn-bg: var(--warn-bg);
+  --color-done: var(--done);
+  --color-danger: var(--danger);
+  --color-on-danger: var(--on-danger);
+  --color-danger-text: var(--danger-text);
+  --color-danger-bg: var(--danger-bg);
+  --color-review: var(--review);
+  --color-review-bg: var(--review-bg);
+  --color-review-ring: var(--review-ring);
+  --color-info: var(--info);
+  --color-focus: var(--focus);
+  --color-term-bg: var(--term-bg);
+  --color-tile-1: var(--tile-1);
+  --color-tile-2: var(--tile-2);
+  --color-tile-3: var(--tile-3);
+  --color-tile-4: var(--tile-4);
+  --color-on-tile: var(--on-tile);
+  --color-board-canvas: var(--board-canvas);
+  --color-lane-cell: var(--lane-cell);
+  --color-lane-cell-border: var(--lane-cell-border);
+  --color-card-bg: var(--card-bg);
+  --color-card-bg-hover: var(--card-bg-hover);
+  --color-card-border: var(--card-border);
+  --color-card-specular: var(--card-specular);
+  --color-bar-track: var(--bar-track);
+  --color-divider: var(--divider);
+
+  --animate-rise: rise 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  @keyframes rise {
+    from {
+      opacity: 0;
+      transform: translateY(8px) scale(0.985);
+    }
+  }
+}

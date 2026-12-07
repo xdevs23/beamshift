@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use beamshift_contracts::{
+    BoardDraftRecord, DecideBoardDraftRequest, DraftDecisionActionWire, DraftStatusWire,
+};
+use leptos::html;
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+use web_sys::KeyboardEvent;
+
+use crate::api;
+use crate::board_draft_index::status_tone;
+use crate::board_draft_modal::focus_element;
+use crate::board_fields::{SaveError, SaveFailure, SaveState};
+use crate::board_state::BoardCtx;
+use crate::icons::{IconCheck, IconClose};
+use crate::styles::{BTN, BTN_DANGER, BTN_PRIMARY, FIELD};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FooterStep {
+    FollowStatus,
+    Choosing,
+    Rejecting,
+}
+
+const fn decided_heading(status: DraftStatusWire) -> &'static str {
+    match status {
+        DraftStatusWire::Approved => "Approved",
+        DraftStatusWire::Rejected => "Rejected",
+        DraftStatusWire::Dismissed => "Dismissed",
+        DraftStatusWire::Waiting | DraftStatusWire::Unknown => "Not decided",
+    }
+}
+
+fn decision_toast(draft: &BoardDraftRecord) -> String {
+    match draft.status {
+        DraftStatusWire::Approved => format!("Approved \"{}\"", draft.title),
+        DraftStatusWire::Rejected => format!("Rejected \"{}\"", draft.title),
+        DraftStatusWire::Dismissed => format!("Dismissed \"{}\"", draft.title),
+        DraftStatusWire::Waiting | DraftStatusWire::Unknown => {
+            format!("Updated \"{}\"", draft.title)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DecisionFlow {
+    ctx: BoardCtx,
+    draft_id: i64,
+    step: RwSignal<FooterStep>,
+    feedback: RwSignal<String>,
+    state: RwSignal<SaveState>,
+}
+
+impl DecisionFlow {
+    fn send(self, action: DraftDecisionActionWire) {
+        if self.state.with_untracked(SaveState::is_saving) {
+            return;
+        }
+        let feedback = match action {
+            DraftDecisionActionWire::Reject => self.feedback.get_untracked(),
+            DraftDecisionActionWire::Approve | DraftDecisionActionWire::Dismiss => String::new(),
+        };
+        let request = DecideBoardDraftRequest { action, feedback };
+        let Self {
+            ctx,
+            draft_id,
+            state,
+            ..
+        } = self;
+        state.set(SaveState::Saving);
+        spawn_local(async move {
+            match api::decide_draft(draft_id, &request).await {
+                Ok(decided) => {
+                    if ctx.active_draft.get_untracked() == Some(draft_id) {
+                        ctx.close_draft();
+                    }
+                    ctx.show_toast.run((decision_toast(&decided), false));
+                }
+                Err(err) if !state.is_disposed() => {
+                    state.set(SaveState::Failed(SaveFailure::Request(err)));
+                }
+                Err(err) => ctx.show_toast.run((err.to_string(), true)),
+            }
+        });
+    }
+
+    fn go_to(self, step: FooterStep) {
+        if matches!(self.state.get_untracked(), SaveState::Failed(_)) {
+            self.state.set(SaveState::Idle);
+        }
+        self.step.set(step);
+    }
+
+    fn is_saving(self) -> bool {
+        self.state.with(SaveState::is_saving)
+    }
+}
+
+#[component]
+pub fn DraftDecisionFooter(ctx: BoardCtx, draft: Memo<Option<BoardDraftRecord>>) -> impl IntoView {
+    let Some((draft_id, initial_feedback)) = draft.with_untracked(|current| {
+        current
+            .as_ref()
+            .map(|draft| (draft.id, draft.feedback.clone()))
+    }) else {
+        return ().into_any();
+    };
+    let flow = DecisionFlow {
+        ctx,
+        draft_id,
+        step: RwSignal::new(FooterStep::FollowStatus),
+        feedback: RwSignal::new(initial_feedback),
+        state: RwSignal::new(SaveState::Idle),
+    };
+    let status = Memo::new(move |_| {
+        draft.with(|current| {
+            current
+                .as_ref()
+                .map_or(DraftStatusWire::Unknown, |draft| draft.status)
+        })
+    });
+
+    view! {
+        <footer class="flex-none sticky bottom-0 flex flex-col gap-2 p-4 bg-surface shadow-[inset_0_1px_0_0_var(--border)]">
+            {move || match (flow.step.get(), status.get()) {
+                (FooterStep::Rejecting, _) => view! { <RejectionForm flow=flow /> }.into_any(),
+                (FooterStep::Choosing, current) => view! { <DecisionChoices flow=flow current=current /> }.into_any(),
+                (FooterStep::FollowStatus, DraftStatusWire::Waiting) => {
+                    view! { <DecisionChoices flow=flow current=DraftStatusWire::Waiting /> }.into_any()
+                }
+                (FooterStep::FollowStatus, decided) => view! { <DecidedSummary flow=flow status=decided /> }.into_any(),
+            }}
+            <SaveError state=flow.state />
+        </footer>
+    }
+    .into_any()
+}
+
+#[component]
+fn DecisionChoices(flow: DecisionFlow, current: DraftStatusWire) -> impl IntoView {
+    let is_changing = current != DraftStatusWire::Waiting;
+    view! {
+        <button
+            type="button"
+            class=format!("{BTN_PRIMARY} w-full min-h-10 max-md:min-h-11")
+            disabled=move || flow.is_saving() || current == DraftStatusWire::Approved
+            on:click=move |_| flow.send(DraftDecisionActionWire::Approve)
+        >
+            <IconCheck class="!w-3.5 !h-3.5 [stroke-width:2]" />
+            {move || if flow.is_saving() { "Saving…" } else { "Approve" }}
+        </button>
+        <div class="grid grid-cols-2 gap-2">
+            <button
+                type="button"
+                class=format!("{BTN_DANGER} max-md:min-h-11")
+                disabled=move || flow.is_saving()
+                on:click=move |_| flow.go_to(FooterStep::Rejecting)
+            >
+                "Reject"
+            </button>
+            <button
+                type="button"
+                class=format!("{BTN} max-md:min-h-11")
+                disabled=move || flow.is_saving() || current == DraftStatusWire::Dismissed
+                on:click=move |_| flow.send(DraftDecisionActionWire::Dismiss)
+            >
+                "Dismiss"
+            </button>
+        </div>
+        {is_changing.then(|| view! {
+            <button
+                type="button"
+                class="self-center min-h-9 px-2 rounded-lg text-[12.5px] text-text-muted hover:text-text-strong cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                disabled=move || flow.is_saving()
+                on:click=move |_| flow.go_to(FooterStep::FollowStatus)
+            >
+                "Cancel"
+            </button>
+        })}
+    }
+}
+
+#[component]
+fn RejectionForm(flow: DecisionFlow) -> impl IntoView {
+    let textarea = NodeRef::<html::Textarea>::new();
+    let _focus = Effect::new(move |_| {
+        if let Some(element) = textarea.get() {
+            focus_element(&element);
+        }
+    });
+    let is_blank = Memo::new(move |_| flow.feedback.with(|text| text.trim().is_empty()));
+    let send = move || {
+        if !is_blank.get_untracked() {
+            flow.send(DraftDecisionActionWire::Reject);
+        }
+    };
+
+    view! {
+        <label for="draft-rejection-feedback" class="text-[13px] font-semibold text-text-strong">"What should change?"</label>
+        <textarea
+            id="draft-rejection-feedback"
+            node_ref=textarea
+            class=format!("block w-full min-h-[96px] max-h-[32dvh] px-[11px] py-2 rounded-[9px] resize-none field-sizing-content overflow-y-auto {FIELD}")
+            rows="4"
+            maxlength="8000"
+            prop:value=move || flow.feedback.get()
+            on:input=move |event| flow.feedback.set(event_target_value(&event))
+            on:keydown=move |event: KeyboardEvent| {
+                if event.key() == "Enter" && (event.ctrl_key() || event.meta_key()) {
+                    event.prevent_default();
+                    send();
+                }
+            }
+        ></textarea>
+        <div class="grid grid-cols-2 gap-2">
+            <button
+                type="button"
+                class=format!("{BTN} max-md:min-h-11")
+                disabled=move || flow.is_saving()
+                on:click=move |_| flow.go_to(FooterStep::Choosing)
+            >
+                "Back"
+            </button>
+            <button
+                type="button"
+                class=format!("{BTN_DANGER} max-md:min-h-11")
+                disabled=move || is_blank.get() || flow.is_saving()
+                on:click=move |_| send()
+            >
+                {move || if flow.is_saving() { "Saving…" } else { "Reject draft" }}
+            </button>
+        </div>
+    }
+}
+
+#[component]
+fn DecidedSummary(flow: DecisionFlow, status: DraftStatusWire) -> impl IntoView {
+    let tone = status_tone(status);
+    let icon = match status {
+        DraftStatusWire::Approved => {
+            view! { <IconCheck class="!w-4 !h-4 [stroke-width:2]" /> }.into_any()
+        }
+        DraftStatusWire::Rejected => {
+            view! { <IconClose class="!w-4 !h-4 [stroke-width:2]" /> }.into_any()
+        }
+        DraftStatusWire::Dismissed | DraftStatusWire::Waiting | DraftStatusWire::Unknown => {
+            ().into_any()
+        }
+    };
+    view! {
+        <div class=format!("flex items-center gap-2 min-h-10 px-3 rounded-[10px] text-[13.5px] font-semibold {tone}") role="status">
+            {icon}
+            <span>{decided_heading(status)}</span>
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+            <button
+                type="button"
+                class=format!("{BTN} max-md:min-h-11")
+                on:click=move |_| flow.go_to(FooterStep::Choosing)
+            >
+                "Change decision"
+            </button>
+            <button
+                type="button"
+                class=format!("{BTN} max-md:min-h-11")
+                on:click=move |_| flow.ctx.close_draft()
+            >
+                "Close"
+            </button>
+        </div>
+    }
+}

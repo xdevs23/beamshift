@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use beamshift_contracts::ClipboardOp;
+use beamshift_core::terminal::TabId;
+use beamshift_pty::ClipboardLifecycle;
+use futures_util::{StreamExt, stream};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::routes::ServerContext;
+
+const STREAM_PIPE_CAPACITY: usize = 4;
+const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(12);
+const HEADER_CLIPBOARD_STATUS: &str = "x-beamshift-clipboard-status";
+const HEADER_CLIPBOARD_ERROR: &str = "x-beamshift-clipboard-error";
+
+#[derive(Debug, Deserialize)]
+pub struct PasteQuery {
+    #[serde(rename = "type")]
+    pub mime_type: Option<String>,
+}
+
+struct TokenBinding {
+    active_tab: TabId,
+    vm_id: Option<String>,
+    host_file: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct TokenRegistry {
+    by_token: HashMap<String, TokenBinding>,
+    token_by_tab: HashMap<TabId, String>,
+    token_by_vm: HashMap<String, String>,
+}
+
+struct StreamHead {
+    content_type: String,
+    chunks: mpsc::Receiver<Result<Bytes, io::Error>>,
+}
+
+enum ClipboardFailure {
+    Empty,
+    Message(String),
+}
+
+enum PendingRendezvous {
+    BrowserToVm {
+        head_tx: oneshot::Sender<Result<StreamHead, ClipboardFailure>>,
+    },
+    VmToBrowser {
+        head: Option<StreamHead>,
+        done_tx: Option<oneshot::Sender<Result<(), ClipboardFailure>>>,
+    },
+    ClearOnly {
+        done_tx: oneshot::Sender<Result<(), ClipboardFailure>>,
+    },
+}
+
+pub struct ClipboardBroker {
+    base_url: String,
+    runtime_dir: PathBuf,
+    tokens: Mutex<TokenRegistry>,
+    pending: Mutex<HashMap<String, PendingRendezvous>>,
+}
+
+impl ClipboardBroker {
+    #[must_use]
+    pub fn new(base_url: String, runtime_dir: PathBuf) -> Self {
+        ensure_private_dir(&runtime_dir);
+        Self {
+            base_url,
+            runtime_dir,
+            tokens: Mutex::new(TokenRegistry::default()),
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn cleanup_all(&self) {
+        let files: Vec<PathBuf> = {
+            let mut reg = lock_unpoison(&self.tokens);
+            let paths = reg
+                .by_token
+                .values_mut()
+                .filter_map(|binding| binding.host_file.take())
+                .collect();
+            reg.by_token.clear();
+            reg.token_by_tab.clear();
+            reg.token_by_vm.clear();
+            paths
+        };
+        for path in files {
+            let _removed = fs::remove_file(path);
+        }
+        lock_unpoison(&self.pending).clear();
+    }
+
+    pub fn token_for_tab(&self, tab_id: &TabId) -> Option<String> {
+        let reg = lock_unpoison(&self.tokens);
+        reg.token_by_tab.get(tab_id).cloned()
+    }
+
+    pub fn is_valid_token(&self, token: &str) -> bool {
+        let reg = lock_unpoison(&self.tokens);
+        reg.by_token
+            .keys()
+            .any(|stored| constant_time_eq(stored.as_bytes(), token.as_bytes()))
+    }
+
+    #[must_use]
+    pub fn tokens_equal(left: &str, right: &str) -> bool {
+        constant_time_eq(left.as_bytes(), right.as_bytes())
+    }
+
+    fn resolve_token(&self, token: &str) -> Option<TabId> {
+        let reg = lock_unpoison(&self.tokens);
+        reg.by_token.iter().find_map(|(stored, binding)| {
+            constant_time_eq(stored.as_bytes(), token.as_bytes())
+                .then(|| binding.active_tab.clone())
+        })
+    }
+
+    fn insert_pending(&self, request_id: String, entry: PendingRendezvous) {
+        let _prev = lock_unpoison(&self.pending).insert(request_id, entry);
+    }
+
+    fn remove_pending(&self, request_id: &str) -> Option<PendingRendezvous> {
+        lock_unpoison(&self.pending).remove(request_id)
+    }
+
+    fn take_vm_stream_head(&self, request_id: &str) -> Option<StreamHead> {
+        let mut map = lock_unpoison(&self.pending);
+        match map.get_mut(request_id) {
+            Some(PendingRendezvous::VmToBrowser { head, .. }) => head.take(),
+            _ => None,
+        }
+    }
+
+    fn finish_pending_ack(&self, request_id: &str, outcome: Result<(), ClipboardFailure>) -> bool {
+        let mut map = lock_unpoison(&self.pending);
+        let done_tx = match map.remove(request_id) {
+            Some(PendingRendezvous::VmToBrowser { done_tx, .. }) => done_tx,
+            Some(PendingRendezvous::ClearOnly { done_tx }) => Some(done_tx),
+            Some(other) => {
+                let _restored = map.insert(request_id.to_owned(), other);
+                return false;
+            }
+            None => return false,
+        };
+        if let Some(tx) = done_tx {
+            let _sent = tx.send(outcome);
+            return true;
+        }
+        false
+    }
+}
+
+impl ClipboardLifecycle for ClipboardBroker {
+    fn provision_tab(&self, tab_id: &TabId) -> Option<PathBuf> {
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let file_path = self
+            .runtime_dir
+            .join(format!("tab-{}.json", tab_id.as_str()));
+        let payload = json!({
+            "url": self.base_url,
+            "token": token,
+        })
+        .to_string();
+
+        if let Err(err) = write_private_file(&file_path, payload.as_bytes()) {
+            warn!(tab = %tab_id, %err, "failed to write clipboard credential file");
+            return None;
+        }
+
+        let mut reg = lock_unpoison(&self.tokens);
+        let _prev_tab = reg.token_by_tab.insert(tab_id.clone(), token.clone());
+        let _prev_tok = reg.by_token.insert(
+            token,
+            TokenBinding {
+                active_tab: tab_id.clone(),
+                vm_id: None,
+                host_file: Some(file_path.clone()),
+            },
+        );
+        Some(file_path)
+    }
+
+    fn bind_vm(&self, tab_id: &TabId, vm_id: &str) {
+        let mut reg = lock_unpoison(&self.tokens);
+        if let Some(token) = reg.token_by_tab.get(tab_id).cloned() {
+            if let Some(binding) = reg.by_token.get_mut(&token) {
+                binding.vm_id = Some(vm_id.to_owned());
+            }
+            let _prev = reg.token_by_vm.insert(vm_id.to_owned(), token);
+            return;
+        }
+        if let Some(token) = reg.token_by_vm.get(vm_id).cloned() {
+            if let Some(binding) = reg.by_token.get_mut(&token) {
+                binding.active_tab = tab_id.clone();
+            }
+            let _prev = reg.token_by_tab.insert(tab_id.clone(), token);
+            return;
+        }
+        drop(reg);
+
+        if let Some(token) = load_vm_clipboard_token(vm_id) {
+            let mut reg = lock_unpoison(&self.tokens);
+            let _prev_tab = reg.token_by_tab.insert(tab_id.clone(), token.clone());
+            let _prev_vm = reg.token_by_vm.insert(vm_id.to_owned(), token.clone());
+            let _prev_tok = reg.by_token.insert(
+                token,
+                TokenBinding {
+                    active_tab: tab_id.clone(),
+                    vm_id: Some(vm_id.to_owned()),
+                    host_file: None,
+                },
+            );
+            debug!(tab = %tab_id, %vm_id, "reloaded clipboard token from VM runtime directory");
+        }
+    }
+
+    fn release_tab(&self, tab_id: &TabId) {
+        let file_to_remove = {
+            let mut reg = lock_unpoison(&self.tokens);
+            let Some(token) = reg.token_by_tab.remove(tab_id) else {
+                return;
+            };
+            let keep_for_vm = reg
+                .by_token
+                .get(&token)
+                .is_some_and(|binding| binding.vm_id.is_some());
+            if keep_for_vm {
+                reg.by_token
+                    .get_mut(&token)
+                    .and_then(|binding| binding.host_file.take())
+            } else {
+                reg.by_token
+                    .remove(&token)
+                    .and_then(|mut binding| binding.host_file.take())
+            }
+        };
+        if let Some(path) = file_to_remove {
+            let _removed = fs::remove_file(path);
+        }
+    }
+}
+
+struct PendingGuard {
+    broker: Arc<ClipboardBroker>,
+    request_id: String,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        let _removed = self.broker.remove_pending(&self.request_id);
+    }
+}
+
+pub async fn list_types(headers: HeaderMap, State(context): State<Arc<ServerContext>>) -> Response {
+    handle_browser_to_vm(headers, context, ClipboardOp::ListTypes).await
+}
+
+pub async fn paste(
+    headers: HeaderMap,
+    Query(query): Query<PasteQuery>,
+    State(context): State<Arc<ServerContext>>,
+) -> Response {
+    let mime = query
+        .mime_type
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    handle_browser_to_vm(headers, context, ClipboardOp::Read { mime }).await
+}
+
+async fn handle_browser_to_vm(
+    headers: HeaderMap,
+    context: Arc<ServerContext>,
+    op: ClipboardOp,
+) -> Response {
+    let Some(tab_id) = authenticate_vm_request(&headers, &context.clipboard) else {
+        return text_error(StatusCode::UNAUTHORIZED, "Invalid clipboard token");
+    };
+
+    let request_id = Uuid::new_v4().to_string();
+    let (head_tx, head_rx) = oneshot::channel();
+    context.clipboard.insert_pending(
+        request_id.clone(),
+        PendingRendezvous::BrowserToVm { head_tx },
+    );
+    let _guard = PendingGuard {
+        broker: Arc::clone(&context.clipboard),
+        request_id: request_id.clone(),
+    };
+
+    match context.pty.send_clipboard_request(&tab_id, request_id, op) {
+        Ok(0) => {
+            return text_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No browser connected to this terminal tab",
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            debug!(tab = %tab_id, %err, "clipboard request failed because tab is unavailable");
+            return text_error(StatusCode::GONE, "Terminal tab is no longer active");
+        }
+    }
+
+    match timeout(RENDEZVOUS_TIMEOUT, head_rx).await {
+        Ok(Ok(Ok(head))) => {
+            let body_stream = stream::unfold(head.chunks, |mut rx| async move {
+                rx.recv().await.map(|chunk| (chunk, rx))
+            });
+            let mut builder = Response::builder().status(StatusCode::OK);
+            if let Ok(ct) = HeaderValue::from_str(&head.content_type) {
+                builder = builder.header(CONTENT_TYPE, ct);
+            }
+            builder
+                .body(Body::from_stream(body_stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Ok(Ok(Err(ClipboardFailure::Empty))) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(Err(ClipboardFailure::Message(msg)))) => text_error(StatusCode::BAD_GATEWAY, &msg),
+        Ok(Err(_)) => text_error(
+            StatusCode::BAD_GATEWAY,
+            "Browser disconnected before streaming clipboard data",
+        ),
+        Err(_) => text_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "Timed out waiting for browser clipboard stream",
+        ),
+    }
+}
+
+pub async fn browser_upload_stream(
+    AxumPath(request_id): AxumPath<String>,
+    State(context): State<Arc<ServerContext>>,
+    request: Request,
+) -> Response {
+    let headers = request.headers();
+    let status_hint = header_str(headers, HEADER_CLIPBOARD_STATUS);
+    let error_hint = header_str(headers, HEADER_CLIPBOARD_ERROR);
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|val| val.to_str().ok())
+        .map_or_else(|| String::from("application/octet-stream"), str::to_owned);
+
+    let Some(PendingRendezvous::BrowserToVm { head_tx }) =
+        context.clipboard.remove_pending(&request_id)
+    else {
+        return StatusCode::CONFLICT.into_response();
+    };
+
+    if status_hint.as_deref() == Some("empty") {
+        let _sent = head_tx.send(Err(ClipboardFailure::Empty));
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if let Some(msg) = error_hint {
+        let _sent = head_tx.send(Err(ClipboardFailure::Message(msg)));
+        return StatusCode::NO_CONTENT.into_response();
+    }
+
+    let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, io::Error>>(STREAM_PIPE_CAPACITY);
+    if head_tx
+        .send(Ok(StreamHead {
+            content_type,
+            chunks: chunk_rx,
+        }))
+        .is_err()
+    {
+        return StatusCode::GONE.into_response();
+    }
+
+    let mut incoming = request.into_body().into_data_stream();
+    while let Some(next_chunk) = incoming.next().await {
+        match next_chunk {
+            Ok(bytes) => {
+                if !bytes.is_empty() && chunk_tx.send(Ok(bytes)).await.is_err() {
+                    break;
+                }
+            }
+            Err(err) => {
+                let _sent = chunk_tx.send(Err(io::Error::other(err.to_string()))).await;
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+        }
+    }
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
+pub async fn copy_from_vm(State(context): State<Arc<ServerContext>>, request: Request) -> Response {
+    let Some(tab_id) = authenticate_vm_request(request.headers(), &context.clipboard) else {
+        return text_error(StatusCode::UNAUTHORIZED, "Invalid clipboard token");
+    };
+
+    let content_type = request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|val| val.to_str().ok())
+        .map_or_else(|| String::from("text/plain; charset=utf-8"), str::to_owned);
+
+    let request_id = Uuid::new_v4().to_string();
+    let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, io::Error>>(STREAM_PIPE_CAPACITY);
+    let (done_tx, done_rx) = oneshot::channel();
+    context.clipboard.insert_pending(
+        request_id.clone(),
+        PendingRendezvous::VmToBrowser {
+            head: Some(StreamHead {
+                content_type: content_type.clone(),
+                chunks: chunk_rx,
+            }),
+            done_tx: Some(done_tx),
+        },
+    );
+    let _guard = PendingGuard {
+        broker: Arc::clone(&context.clipboard),
+        request_id: request_id.clone(),
+    };
+
+    match context.pty.send_clipboard_request(
+        &tab_id,
+        request_id,
+        ClipboardOp::Write { mime: content_type },
+    ) {
+        Ok(0) => {
+            return text_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No browser connected to this terminal tab",
+            );
+        }
+        Ok(_) => {}
+        Err(_) => return text_error(StatusCode::GONE, "Terminal tab is no longer active"),
+    }
+
+    let pump_future = async move {
+        let mut incoming = request.into_body().into_data_stream();
+        while let Some(next_chunk) = incoming.next().await {
+            match next_chunk {
+                Ok(bytes) => {
+                    if !bytes.is_empty() && chunk_tx.send(Ok(bytes)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _sent = chunk_tx.send(Err(io::Error::other(err.to_string()))).await;
+                    break;
+                }
+            }
+        }
+        drop(chunk_tx);
+    };
+
+    let wait_future = timeout(RENDEZVOUS_TIMEOUT, done_rx);
+    let ((), ack_result) = tokio::join!(pump_future, wait_future);
+
+    match ack_result {
+        Ok(Ok(Ok(()) | Err(ClipboardFailure::Empty))) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(Err(ClipboardFailure::Message(msg)))) => text_error(StatusCode::BAD_GATEWAY, &msg),
+        Ok(Err(_)) => text_error(
+            StatusCode::BAD_GATEWAY,
+            "Browser disconnected before completing clipboard write",
+        ),
+        Err(_) => text_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "Timed out waiting for browser clipboard write",
+        ),
+    }
+}
+
+pub async fn clear_from_vm(
+    headers: HeaderMap,
+    State(context): State<Arc<ServerContext>>,
+) -> Response {
+    let Some(tab_id) = authenticate_vm_request(&headers, &context.clipboard) else {
+        return text_error(StatusCode::UNAUTHORIZED, "Invalid clipboard token");
+    };
+
+    let request_id = Uuid::new_v4().to_string();
+    let (done_tx, done_rx) = oneshot::channel();
+    context
+        .clipboard
+        .insert_pending(request_id.clone(), PendingRendezvous::ClearOnly { done_tx });
+    let _guard = PendingGuard {
+        broker: Arc::clone(&context.clipboard),
+        request_id: request_id.clone(),
+    };
+
+    match context
+        .pty
+        .send_clipboard_request(&tab_id, request_id, ClipboardOp::Clear)
+    {
+        Ok(0) => {
+            return text_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No browser connected to this terminal tab",
+            );
+        }
+        Ok(_) => {}
+        Err(_) => return text_error(StatusCode::GONE, "Terminal tab is no longer active"),
+    }
+
+    match timeout(RENDEZVOUS_TIMEOUT, done_rx).await {
+        Ok(Ok(Ok(()) | Err(ClipboardFailure::Empty))) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(Err(ClipboardFailure::Message(msg)))) => text_error(StatusCode::BAD_GATEWAY, &msg),
+        Ok(Err(_)) => text_error(
+            StatusCode::BAD_GATEWAY,
+            "Browser disconnected before clearing clipboard",
+        ),
+        Err(_) => text_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "Timed out waiting for browser clipboard clear",
+        ),
+    }
+}
+
+pub async fn browser_download_stream(
+    AxumPath(request_id): AxumPath<String>,
+    State(context): State<Arc<ServerContext>>,
+) -> Response {
+    let Some(head) = context.clipboard.take_vm_stream_head(&request_id) else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    let body_stream = stream::unfold(head.chunks, |mut rx| async move {
+        rx.recv().await.map(|chunk| (chunk, rx))
+    });
+    let mut builder = Response::builder().status(StatusCode::OK);
+    if let Ok(ct) = HeaderValue::from_str(&head.content_type) {
+        builder = builder.header(CONTENT_TYPE, ct);
+    }
+    builder
+        .body(Body::from_stream(body_stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub async fn browser_stream_done(
+    AxumPath(request_id): AxumPath<String>,
+    headers: HeaderMap,
+    State(context): State<Arc<ServerContext>>,
+) -> Response {
+    let outcome = match header_str(&headers, HEADER_CLIPBOARD_ERROR) {
+        Some(msg) => Err(ClipboardFailure::Message(msg)),
+        None => Ok(()),
+    };
+    if context.clipboard.finish_pending_ack(&request_id, outcome) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::CONFLICT.into_response()
+    }
+}
+
+fn authenticate_vm_request(headers: &HeaderMap, broker: &ClipboardBroker) -> Option<TabId> {
+    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let token = raw.strip_prefix("Bearer ")?;
+    if token.is_empty() {
+        return None;
+    }
+    broker.resolve_token(token)
+}
+
+fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|val| val.to_str().ok())
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+        .map(str::to_owned)
+}
+
+fn text_error(status: StatusCode, message: &str) -> Response {
+    (status, message.to_owned()).into_response()
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+#[derive(Deserialize)]
+struct PersistedClipboardConfig {
+    token: String,
+}
+
+fn load_vm_clipboard_token(vm_id: &str) -> Option<String> {
+    let config_path = beamshift_pty::vm_data_dir(vm_id)?.join("beamshift-clipboard.json");
+    let raw = fs::read_to_string(config_path).ok()?;
+    let parsed = serde_json::from_str::<PersistedClipboardConfig>(&raw).ok()?;
+    let token = parsed.token.trim();
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+fn ensure_private_dir(dir: &Path) {
+    if let Err(err) = fs::create_dir_all(dir) {
+        warn!(path = %dir.display(), %err, "failed to create clipboard runtime dir");
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _perm = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+}
+
+fn write_private_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    let _cfg = opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _mode = opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(content)?;
+    file.flush()
+}
+
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}

@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::error::Error;
+use std::fmt;
+
+#[derive(Debug)]
+pub enum LedgerError {
+    ConversationNotFound { id: i64 },
+    InvalidStoredValue { column: &'static str, raw: String },
+    InvalidRenderVersion { raw: i64 },
+    MissingBlockContent { block_id: i64 },
+    ForwardBatchReference { index: usize },
+    ReferenceOutsideConversation { conversation_id: i64, block_id: i64 },
+    BlockAlreadyAnswered { conversation_id: i64 },
+    BlockNotStreamable { block_type: &'static str },
+}
+
+impl fmt::Display for LedgerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConversationNotFound { id } => write!(formatter, "conversation {id} not found"),
+            Self::InvalidStoredValue { column, raw } => {
+                write!(formatter, "stored {column} is invalid: {raw}")
+            }
+            Self::InvalidRenderVersion { raw } => {
+                write!(formatter, "stored render version {raw} is out of u32 range")
+            }
+            Self::MissingBlockContent { block_id } => {
+                write!(formatter, "block {block_id} has no stored content")
+            }
+            Self::ForwardBatchReference { index } => write!(
+                formatter,
+                "a block references batch position {index}, which is not placed before it"
+            ),
+            Self::ReferenceOutsideConversation {
+                conversation_id,
+                block_id,
+            } => write!(
+                formatter,
+                "block {block_id} is not part of conversation {conversation_id}"
+            ),
+            Self::BlockAlreadyAnswered { conversation_id } => write!(
+                formatter,
+                "conversation {conversation_id} already holds an answer to that block"
+            ),
+            Self::BlockNotStreamable { block_type } => {
+                write!(formatter, "{block_type} blocks are not streamed")
+            }
+        }
+    }
+}
+
+impl Error for LedgerError {}

@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#![forbid(unsafe_code)]
+
+use std::env;
+use std::io::{self, Cursor, Write};
+use std::process::ExitCode;
+
+use beamshift_clipboard_shim::{load_config, post_empty, stream_post};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyAction {
+    Copy,
+    Clear,
+    Version,
+    Help,
+}
+
+struct CopyArgs {
+    action: CopyAction,
+    mime_type: String,
+    trim_newline: bool,
+    positional: Vec<String>,
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            let _err = writeln!(io::stderr(), "wl-copy: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if args.action == CopyAction::Version {
+        let _out = writeln!(
+            io::stdout(),
+            "wl-copy {} (beamshift-clipboard-shim)",
+            option_env!("CARGO_PKG_VERSION").unwrap_or("0.1.0")
+        );
+        return ExitCode::SUCCESS;
+    }
+    if args.action == CopyAction::Help {
+        let _out = writeln!(
+            io::stdout(),
+            "Usage: wl-copy [-t|--type MIME] [-n|--trim-newline] [-c|--clear] [TEXT...]"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let config = match load_config() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let _err = writeln!(io::stderr(), "wl-copy: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let result = if args.action == CopyAction::Clear {
+        post_empty(&config, "/clear")
+    } else if !args.positional.is_empty() {
+        let joined = args.positional.join(" ");
+        let mut cursor = Cursor::new(joined.into_bytes());
+        stream_post(
+            &config,
+            "/copy",
+            &args.mime_type,
+            &mut cursor,
+            args.trim_newline,
+        )
+    } else {
+        let mut stdin = io::stdin().lock();
+        stream_post(
+            &config,
+            "/copy",
+            &args.mime_type,
+            &mut stdin,
+            args.trim_newline,
+        )
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let _err = writeln!(io::stderr(), "wl-copy: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_args() -> Result<CopyArgs, String> {
+    let mut parsed = CopyArgs {
+        action: CopyAction::Copy,
+        mime_type: String::from("text/plain; charset=utf-8"),
+        trim_newline: false,
+        positional: Vec::new(),
+    };
+    let mut iter = env::args().skip(1);
+    let mut positional_only = false;
+    while let Some(arg) = iter.next() {
+        if positional_only {
+            parsed.positional.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--type=") {
+            val.clone_into(&mut parsed.mime_type);
+            continue;
+        }
+        match arg.as_str() {
+            "-t" | "--type" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| String::from("option --type requires a MIME type"))?;
+                parsed.mime_type = value;
+            }
+            "-n" | "--trim-newline" => parsed.trim_newline = true,
+            "-c" | "--clear" => parsed.action = CopyAction::Clear,
+            "-p" | "--primary" | "-f" | "--foreground" | "-o" | "--paste-once" => {}
+            "-v" | "--version" => parsed.action = CopyAction::Version,
+            "-h" | "--help" => parsed.action = CopyAction::Help,
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized option: {other}"));
+            }
+            other => parsed.positional.push(other.to_owned()),
+        }
+    }
+    Ok(parsed)
+}

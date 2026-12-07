@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::error::Error;
+use std::fmt;
+use std::io;
+use std::time::SystemTimeError;
+
+#[derive(Debug)]
+pub enum PtyError {
+    ToolchainNotConfigured { tool: &'static str },
+    OpenPty { detail: String },
+    SpawnCommand { command: String, detail: String },
+    CloneReader { detail: String },
+    TakeWriter { detail: String },
+    TabNotFound { id: String },
+    WriteInput { id: String, source: io::Error },
+    Resize { id: String, detail: String },
+    StopVm { vm_id: String, detail: String },
+    Clock { source: SystemTimeError },
+    InvalidTimestamp { raw: u128 },
+}
+
+impl fmt::Display for PtyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ToolchainNotConfigured { tool } => {
+                write!(formatter, "{tool} is not configured for this server")
+            }
+            Self::OpenPty { detail } => write!(formatter, "failed to open PTY: {detail}"),
+            Self::SpawnCommand { command, detail } => {
+                write!(formatter, "failed to start {command}: {detail}")
+            }
+            Self::CloneReader { detail } => {
+                write!(formatter, "failed to clone PTY reader: {detail}")
+            }
+            Self::TakeWriter { detail } => {
+                write!(formatter, "failed to take PTY writer: {detail}")
+            }
+            Self::TabNotFound { id } => write!(formatter, "terminal tab not found: {id}"),
+            Self::WriteInput { id, .. } => {
+                write!(formatter, "failed to write input to terminal tab {id}")
+            }
+            Self::Resize { id, detail } => {
+                write!(formatter, "failed to resize terminal tab {id}: {detail}")
+            }
+            Self::StopVm { vm_id, detail } => {
+                write!(formatter, "failed to stop VM {vm_id}: {detail}")
+            }
+            Self::Clock { .. } => write!(formatter, "system clock is before Unix epoch"),
+            Self::InvalidTimestamp { raw } => {
+                write!(formatter, "timestamp {raw} ms exceeds integer range")
+            }
+        }
+    }
+}
+
+impl Error for PtyError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::WriteInput { source, .. } => Some(source),
+            Self::Clock { source } => Some(source),
+            Self::ToolchainNotConfigured { .. }
+            | Self::OpenPty { .. }
+            | Self::SpawnCommand { .. }
+            | Self::CloneReader { .. }
+            | Self::TakeWriter { .. }
+            | Self::TabNotFound { .. }
+            | Self::Resize { .. }
+            | Self::StopVm { .. }
+            | Self::InvalidTimestamp { .. } => None,
+        }
+    }
+}

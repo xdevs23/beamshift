@@ -1,0 +1,9 @@
+.cache/
+.claude/
+.DS_Store
+.local/
+TODO.md
+target/
+crates/web/dist/
+result
+result-*

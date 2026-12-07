@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{HashMap, HashSet};
+
+use beamshift_contracts::{BoardSnapshot, ProjectRecord, TaskStatusWire};
+use leptos::prelude::*;
+use web_sys::KeyboardEvent;
+
+use crate::board_blocked_filter::{BlockedMenuOption, BlockedToggle, blocked_filter};
+use crate::board_draft_modal::DraftReviewModal;
+use crate::board_inspector::BoardInspector;
+use crate::board_lane::{DragState, LaneSection};
+use crate::board_review_filter::{ReviewMenuOption, ReviewToggle, review_filter};
+use crate::board_show_only::ShowOnlyFilter;
+use crate::board_state::{
+    BOARD_COLUMNS, BoardCtx, BoardLayout, BoardMenu, CardView, CreateKind, LaneKey,
+    MilestoneFilter, StatusIcon, build_cards, build_layout, effective_filter, find_milestone,
+    status_label,
+};
+use crate::icons::{
+    IconCheck, IconChevronDown, IconColumns, IconFilter, IconFlag, IconPlus, IconSearch,
+};
+use crate::styles::{
+    BTN, BTN_PRIMARY, ICON_BTN, MENU_HEADING, MENU_OPTION, PICKER, POP_SHEET, STAGE_CARD,
+    STAGE_ICON_BOX,
+};
+use crate::url_state::UrlState;
+
+const FIELD: &str = "w-full min-h-9 max-md:min-h-11 px-[11px] py-2 rounded-[9px] bg-field text-text-strong text-[13.5px] max-md:text-[16px] shadow-[inset_0_0_0_1px_var(--border)] hover:shadow-[inset_0_0_0_1px_var(--border-strong)] focus:outline-none focus:shadow-[inset_0_0_0_1px_var(--focus)] placeholder:text-text-muted transition-shadow";
+
+#[component]
+pub fn BoardStage(
+    board: ReadSignal<Option<BoardSnapshot>>,
+    projects_loaded: ReadSignal<bool>,
+    active_project: Memo<Option<ProjectRecord>>,
+    url_state: ReadSignal<UrlState>,
+    set_url_state: WriteSignal<UrlState>,
+    on_backdrop_click: Callback<()>,
+    show_toast: Callback<(String, bool)>,
+) -> impl IntoView {
+    let project_id = Memo::new(move |_| {
+        active_project.with(|project| project.as_ref().map(|record| record.id.clone()))
+    });
+    let snapshot = Memo::new(move |_| {
+        let wanted = project_id.get()?;
+        board.get().filter(|snapshot| snapshot.project_id == wanted)
+    });
+    let ctx = BoardCtx::new(snapshot, project_id, url_state, set_url_state, show_toast);
+
+    let query = RwSignal::new(String::new());
+    let filter = RwSignal::new(MilestoneFilter::All);
+    let phone_status = RwSignal::new(TaskStatusWire::Recorded);
+    let collapsed = RwSignal::new(HashSet::<LaneKey>::new());
+    let drag = DragState::new();
+
+    let active_filter = Memo::new(move |_| {
+        snapshot.with(|current| effective_filter(current.as_ref(), filter.get()))
+    });
+    let cards = Memo::new(move |_| snapshot.with(|current| build_cards(current.as_ref())));
+    let blocked = blocked_filter(cards);
+    let review = review_filter(ctx, cards);
+    let layout = Memo::new(move |_| {
+        snapshot.with(|current| {
+            current.as_ref().map(|snapshot| {
+                blocked.with_admitted(|blocked_ids| {
+                    review.with_admitted(|review_ids| {
+                        let required: Vec<&HashSet<i64>> =
+                            blocked_ids.into_iter().chain(review_ids).collect();
+                        query
+                            .with(|raw| build_layout(snapshot, raw, active_filter.get(), &required))
+                    })
+                })
+            })
+        })
+    });
+    let inspector_open = Memo::new(move |_| ctx.mode.get().is_some());
+
+    let start_create = Callback::new(move |kind: CreateKind| {
+        if let CreateKind::Task { milestone_id } = kind {
+            phone_status.set(TaskStatusWire::Recorded);
+            let lane = LaneKey::from_milestone_id(milestone_id);
+            collapsed.update(|set| set.retain(|key| *key != lane));
+        }
+        ctx.open_create(kind);
+    });
+    let has_project = Memo::new(move |_| active_project.with(Option::is_some));
+    let layout_ready = Memo::new(move |_| layout.with(Option::is_some));
+
+    view! {
+        <main
+            class=move || {
+                let docked = if inspector_open.get() { "lg:pr-[404px]" } else { "" };
+                format!("fixed inset-0 z-[1] flex flex-col bg-board-canvas pt-[76px] px-[22px] max-md:pt-[68px] max-md:px-3 {docked}")
+            }
+            on:click=move |_| {
+                ctx.close_menu();
+                on_backdrop_click.run(());
+            }
+            on:keydown=move |event: KeyboardEvent| {
+                if event.key() == "Escape" {
+                    ctx.close_menu();
+                }
+            }
+        >
+            {move || {
+                if !has_project.get() {
+                    let heading = if projects_loaded.get() { "No projects yet" } else { "Loading workspace…" };
+                    return view! { <BoardNotice heading=heading /> }.into_any();
+                }
+                if !layout_ready.get() {
+                    return view! { <BoardNotice heading="Loading board…" /> }.into_any();
+                }
+                view! {
+                    <BoardToolbar
+                        ctx=ctx
+                        query=query
+                        filter=filter
+                        active_filter=active_filter
+                        blocked=blocked
+                        review=review
+                        start_create=start_create
+                    />
+                    <PhoneStatusTabs layout=layout phone_status=phone_status />
+                    <BoardBody
+                        ctx=ctx
+                        layout=layout
+                        cards=cards
+                        query=query
+                        filter=filter
+                        blocked=blocked
+                        review=review
+                        phone_status=phone_status
+                        collapsed=collapsed
+                        drag=drag
+                        start_create=start_create
+                    />
+                }
+                .into_any()
+            }}
+        </main>
+        <BoardInspector ctx=ctx />
+        <DraftReviewModal ctx=ctx />
+    }
+}
+
+#[component]
+fn BoardNotice(heading: &'static str) -> impl IntoView {
+    view! {
+        <div class="flex-1 grid place-items-center pb-10">
+            <div class=STAGE_CARD>
+                <div class=STAGE_ICON_BOX aria-hidden="true">
+                    <IconColumns />
+                </div>
+                <h1 class="text-[18px] font-semibold tracking-[-0.015em] text-text-strong">{heading}</h1>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn BoardToolbar(
+    ctx: BoardCtx,
+    query: RwSignal<String>,
+    filter: RwSignal<MilestoneFilter>,
+    active_filter: Memo<MilestoneFilter>,
+    blocked: ShowOnlyFilter,
+    review: ShowOnlyFilter,
+    start_create: Callback<CreateKind>,
+) -> impl IntoView {
+    let filter_label = Memo::new(move |_| {
+        ctx.snapshot.with(|current| match active_filter.get() {
+            MilestoneFilter::All => String::from("All milestones"),
+            MilestoneFilter::Lane(LaneKey::Unassigned) => String::from("Unassigned"),
+            MilestoneFilter::Lane(LaneKey::Milestone(id)) => current
+                .as_ref()
+                .and_then(|snapshot| find_milestone(snapshot, id))
+                .map_or_else(
+                    || String::from("All milestones"),
+                    |milestone| format!("{} {}", milestone.key, milestone.title),
+                ),
+        })
+    });
+    let new_task = move || {
+        let milestone_id = match active_filter.get_untracked() {
+            MilestoneFilter::Lane(lane) => lane.milestone_id(),
+            MilestoneFilter::All => None,
+        };
+        start_create.run(CreateKind::Task { milestone_id });
+    };
+
+    view! {
+        <div class="flex items-center gap-2 pt-1.5 pb-3 max-md:pt-1 max-md:pb-2.5 max-md:gap-1.5 flex-none">
+            <label class="relative w-[300px] max-xl:w-[220px] max-md:flex-1 max-md:w-auto flex-none">
+                <IconSearch class="absolute left-[11px] top-1/2 -translate-y-1/2 text-text-muted" />
+                <span class="sr-only">"Search tasks"</span>
+                <input
+                    type="search"
+                    class=format!("{FIELD} pl-[34px]")
+                    placeholder="Search tasks"
+                    autocomplete="off"
+                    prop:value=move || query.get()
+                    on:input=move |event| query.set(event_target_value(&event))
+                />
+            </label>
+
+            <div class="relative max-md:hidden min-w-0">
+                <button
+                    type="button"
+                    class=PICKER
+                    aria-haspopup="listbox"
+                    aria-expanded=move || if ctx.menu.get() == BoardMenu::MilestoneFilter { "true" } else { "false" }
+                    aria-label=move || format!("Milestone filter: {}", filter_label.get())
+                    on:click=move |event| {
+                        event.stop_propagation();
+                        ctx.toggle_menu(BoardMenu::MilestoneFilter);
+                    }
+                >
+                    <IconFlag class="!w-3.5 !h-3.5 text-text-muted" />
+                    <span class="max-w-[220px] overflow-hidden text-ellipsis">{move || filter_label.get()}</span>
+                    <IconChevronDown class="!w-3.5 !h-3.5 text-text-muted" />
+                </button>
+                <Show when=move || ctx.menu.get() == BoardMenu::MilestoneFilter>
+                    <MilestoneFilterMenu ctx=ctx filter=filter active_filter=active_filter placement="absolute left-0 top-[calc(100%+8px)] w-[300px]" />
+                </Show>
+            </div>
+
+            <BlockedToggle blocked=blocked />
+            <ReviewToggle review=review />
+
+            <span class="flex-1 max-md:hidden"></span>
+
+            <button
+                type="button"
+                class=format!("{BTN} max-md:hidden")
+                aria-label="New milestone"
+                title="New milestone"
+                on:click=move |_| start_create.run(CreateKind::Milestone)
+            >
+                <IconFlag class="!w-3.5 !h-3.5" />
+                <span class="max-lg:hidden">"New milestone"</span>
+            </button>
+            <button
+                type="button"
+                class=format!("{BTN_PRIMARY} max-md:hidden")
+                on:click=move |_| new_task()
+            >
+                <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
+                <span>"New task"</span>
+            </button>
+
+            <div class="relative md:hidden flex-none">
+                <button
+                    type="button"
+                    class=move || {
+                        let narrowed = if active_filter.get() == MilestoneFilter::All && !blocked.only.get() && !review.only.get() { "" } else { "!bg-active !text-text-strong" };
+                        format!("{ICON_BTN} !w-11 !h-11 shadow-[inset_0_0_0_1px_var(--border)] {narrowed}")
+                    }
+                    aria-label="Filter tasks"
+                    aria-haspopup="listbox"
+                    aria-expanded=move || if ctx.menu.get() == BoardMenu::PhoneFilter { "true" } else { "false" }
+                    on:click=move |event| {
+                        event.stop_propagation();
+                        ctx.toggle_menu(BoardMenu::PhoneFilter);
+                    }
+                >
+                    <IconFilter />
+                </button>
+                <Show when=move || ctx.menu.get() == BoardMenu::PhoneFilter>
+                    <MilestoneFilterMenu
+                        ctx=ctx
+                        filter=filter
+                        active_filter=active_filter
+                        placement="absolute right-0 top-[calc(100%+8px)] w-[min(300px,calc(100vw-24px))]"
+                        blocked=blocked
+                        review=review
+                    />
+                </Show>
+            </div>
+            <div class="relative md:hidden flex-none">
+                <button
+                    type="button"
+                    class="w-11 h-11 grid place-items-center rounded-[9px] bg-brand text-on-brand hover:opacity-90 cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                    aria-label="Create"
+                    aria-haspopup="menu"
+                    aria-expanded=move || if ctx.menu.get() == BoardMenu::PhoneCreate { "true" } else { "false" }
+                    on:click=move |event| {
+                        event.stop_propagation();
+                        ctx.toggle_menu(BoardMenu::PhoneCreate);
+                    }
+                >
+                    <IconPlus class="[stroke-width:2]" />
+                </button>
+                <Show when=move || ctx.menu.get() == BoardMenu::PhoneCreate>
+                    <div
+                        class=format!("{POP_SHEET} absolute right-0 top-[calc(100%+8px)] w-[220px] z-50 p-1.5 flex flex-col")
+                        role="menu"
+                        on:click=move |event| event.stop_propagation()
+                    >
+                        <button type="button" role="menuitem" class=MENU_OPTION on:click=move |_| new_task()>
+                            <IconPlus class="!w-3.5 !h-3.5 text-text-muted" />
+                            <span>"New task"</span>
+                        </button>
+                        <button type="button" role="menuitem" class=MENU_OPTION on:click=move |_| start_create.run(CreateKind::Milestone)>
+                            <IconFlag class="!w-3.5 !h-3.5 text-text-muted" />
+                            <span>"New milestone"</span>
+                        </button>
+                    </div>
+                </Show>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn MilestoneFilterMenu(
+    ctx: BoardCtx,
+    filter: RwSignal<MilestoneFilter>,
+    active_filter: Memo<MilestoneFilter>,
+    placement: &'static str,
+    #[prop(optional)] blocked: Option<ShowOnlyFilter>,
+    #[prop(optional)] review: Option<ShowOnlyFilter>,
+) -> impl IntoView {
+    let options = Memo::new(move |_| {
+        ctx.snapshot.with(|current| {
+            let milestones = current.as_ref().map_or_else(Vec::new, |snapshot| {
+                snapshot
+                    .milestones
+                    .iter()
+                    .map(|lane| {
+                        (
+                            MilestoneFilter::Lane(LaneKey::Milestone(lane.milestone.id)),
+                            Some(lane.milestone.key.clone()),
+                            lane.milestone.title.clone(),
+                        )
+                    })
+                    .collect()
+            });
+            std::iter::once((MilestoneFilter::All, None, String::from("All milestones")))
+                .chain(milestones)
+                .chain(std::iter::once((
+                    MilestoneFilter::Lane(LaneKey::Unassigned),
+                    None,
+                    String::from("Unassigned"),
+                )))
+                .collect::<Vec<_>>()
+        })
+    });
+
+    view! {
+        <div
+            class=format!("{POP_SHEET} {placement} z-50 p-1.5 max-h-[min(420px,calc(100vh-160px))] overflow-y-auto flex flex-col")
+            on:click=move |event| event.stop_propagation()
+        >
+            {blocked.is_some().then(|| view! { <div class=MENU_HEADING>"Milestone"</div> })}
+            <div class="flex flex-col" role="listbox" aria-label="Milestone filter">
+            {move || options.get().into_iter().map(|(value, key, title)| {
+                let selected = active_filter.get() == value;
+                view! {
+                    <button
+                        type="button"
+                        role="option"
+                        class=MENU_OPTION
+                        aria-selected=if selected { "true" } else { "false" }
+                        on:click=move |_| {
+                            filter.set(value);
+                            ctx.close_menu();
+                        }
+                    >
+                        {key.map(|badge| view! { <span class="font-mono text-[12px] text-text-muted flex-none">{badge}</span> })}
+                        <span class="flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{title}</span>
+                        {selected.then(|| view! { <IconCheck class="!w-3.5 !h-3.5" /> })}
+                    </button>
+                }
+            }).collect_view()}
+            </div>
+            {blocked.map(|blocked| view! { <BlockedMenuOption blocked=blocked /> })}
+            {review.map(|review| view! { <ReviewMenuOption review=review /> })}
+        </div>
+    }
+}
+
+#[component]
+fn PhoneStatusTabs(
+    layout: Memo<Option<BoardLayout>>,
+    phone_status: RwSignal<TaskStatusWire>,
+) -> impl IntoView {
+    view! {
+        <div
+            class="md:hidden grid grid-cols-4 gap-0.5 p-[3px] mb-2.5 rounded-xl bg-well shadow-[inset_0_0_0_1px_var(--border)] flex-none"
+            role="tablist"
+            aria-label="Status"
+        >
+            {BOARD_COLUMNS.into_iter().enumerate().map(|(index, status)| {
+                let count = move || layout.with(|current| current.as_ref().map_or(0, |layout| layout.column_counts[index]));
+                view! {
+                    <button
+                        type="button"
+                        role="tab"
+                        aria-selected=move || if phone_status.get() == status { "true" } else { "false" }
+                        class="min-h-12 rounded-[9px] flex flex-col items-center justify-center gap-px text-[12.5px] font-medium text-text-muted cursor-pointer aria-selected:bg-surface-hi aria-selected:text-text-strong aria-selected:font-semibold aria-selected:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)]"
+                        on:click=move |_| phone_status.set(status)
+                    >
+                        <span>{status_label(status)}</span>
+                        <span class="inline-flex items-center gap-[5px] text-[11.5px] text-text-muted font-medium tabular-nums">
+                            <StatusIcon status=status />
+                            {count}
+                        </span>
+                    </button>
+                }
+            }).collect_view()}
+        </div>
+    }
+}
+
+#[component]
+fn BoardBody(
+    ctx: BoardCtx,
+    layout: Memo<Option<BoardLayout>>,
+    cards: Memo<HashMap<i64, CardView>>,
+    query: RwSignal<String>,
+    filter: RwSignal<MilestoneFilter>,
+    blocked: ShowOnlyFilter,
+    review: ShowOnlyFilter,
+    phone_status: RwSignal<TaskStatusWire>,
+    collapsed: RwSignal<HashSet<LaneKey>>,
+    drag: DragState,
+    start_create: Callback<CreateKind>,
+) -> impl IntoView {
+    let is_empty = Memo::new(move |_| {
+        layout.with(|current| current.as_ref().is_some_and(|layout| layout.is_empty))
+    });
+    let nothing_matches = Memo::new(move |_| {
+        layout.with(|current| {
+            current
+                .as_ref()
+                .is_some_and(|layout| layout.is_narrowed && layout.visible_count() == 0)
+        })
+    });
+    let lane_keys = Memo::new(move |_| {
+        layout.with(|current| {
+            current.as_ref().map_or_else(Vec::new, |layout| {
+                layout
+                    .lanes
+                    .iter()
+                    .map(|lane| lane.lane)
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+
+    view! {
+        <div class="flex-1 min-h-0 overflow-y-auto pb-7 [scrollbar-width:thin]">
+            {move || {
+                if is_empty.get() {
+                    return view! { <EmptyBoard start_create=start_create /> }.into_any();
+                }
+                view! {
+                    <div class="max-md:hidden sticky top-0 z-[5] grid grid-cols-4 gap-2.5 pt-1 pb-2.5 bg-board-canvas border-b border-divider">
+                        {BOARD_COLUMNS.into_iter().enumerate().map(|(index, status)| view! {
+                            <div class="flex items-center gap-2 h-8 px-2.5 text-[13px] font-semibold text-text-strong">
+                                <StatusIcon status=status />
+                                <span>{status_label(status)}</span>
+                                <span class="ml-0.5 min-w-[18px] h-[18px] px-[5px] rounded-md inline-grid place-items-center bg-surface-hi text-text text-[11px] font-semibold tabular-nums shadow-[inset_0_0_0_1px_var(--border)]">
+                                    {move || layout.with(|current| current.as_ref().map_or(0, |layout| layout.column_counts[index]))}
+                                </span>
+                            </div>
+                        }).collect_view()}
+                    </div>
+                    <Show when=move || nothing_matches.get()>
+                        <div class="mt-3 flex items-center gap-3 min-h-[46px] px-3.5 py-1.5 rounded-xl bg-lane-cell shadow-[inset_0_0_0_1px_var(--lane-cell-border)] text-[13px] text-text-muted">
+                            <span class="flex-1">"No matching tasks"</span>
+                            <button
+                                type="button"
+                                class=BTN
+                                on:click=move |_| {
+                                    query.set(String::new());
+                                    filter.set(MilestoneFilter::All);
+                                    blocked.only.set(false);
+                                    review.only.set(false);
+                                }
+                            >
+                                "Clear filters"
+                            </button>
+                        </div>
+                    </Show>
+                    <Show when=move || !nothing_matches.get()>
+                        <div>
+                            <For
+                                each=move || lane_keys.get()
+                                key=|lane| *lane
+                                children=move |lane| view! {
+                                    <LaneSection
+                                        ctx=ctx
+                                        lane=lane
+                                        layout=layout
+                                        cards=cards
+                                        phone_status=phone_status
+                                        collapsed=collapsed
+                                        drag=drag
+                                        start_create=start_create
+                                    />
+                                }
+                            />
+                        </div>
+                    </Show>
+                }
+                .into_any()
+            }}
+        </div>
+    }
+}
+
+#[component]
+fn EmptyBoard(start_create: Callback<CreateKind>) -> impl IntoView {
+    view! {
+        <div class="h-full min-h-[280px] grid place-items-center pb-10">
+            <div class=STAGE_CARD>
+                <div class=STAGE_ICON_BOX aria-hidden="true">
+                    <IconColumns />
+                </div>
+                <h1 class="text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No milestones or tasks yet"</h1>
+                <div class="mt-2 flex items-center justify-center gap-2 flex-wrap">
+                    <button
+                        type="button"
+                        class=BTN
+                        on:click=move |_| start_create.run(CreateKind::Milestone)
+                    >
+                        <IconFlag class="!w-3.5 !h-3.5" />
+                        <span>"New milestone"</span>
+                    </button>
+                    <button
+                        type="button"
+                        class=BTN_PRIMARY
+                        on:click=move |_| start_create.run(CreateKind::Task { milestone_id: None })
+                    >
+                        <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
+                        <span>"New task"</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    }
+}

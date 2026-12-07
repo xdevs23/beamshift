@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "beamshift-clipboard-shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wl-paste"
+path = "src/bin/wl_paste.rs"
+
+[[bin]]
+name = "wl-copy"
+path = "src/bin/wl_copy.rs"
+
+[[bin]]
+name = "beamshift-vm-filesd"
+path = "src/bin/beamshift_vm_filesd.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

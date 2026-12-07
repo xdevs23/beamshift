@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use beamshift_core::ledger::{
+    ApprovalDecisionKind, BlockKind, GateOutcome, Role, StandingMode, StatusKind,
+};
+
+use crate::ledger::LedgerError;
+
+/// Spelling of a closed set in the columns that store it.
+pub trait StoredSpelling: Copy + PartialEq + 'static {
+    const COLUMN: &'static str;
+    const ALL: &'static [Self];
+
+    fn spelling(self) -> &'static str;
+
+    fn parse_stored(raw: &str) -> Result<Self, LedgerError> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|value| value.spelling() == raw)
+            .ok_or_else(|| LedgerError::InvalidStoredValue {
+                column: Self::COLUMN,
+                raw: raw.to_owned(),
+            })
+    }
+}
+
+impl StoredSpelling for BlockKind {
+    const COLUMN: &'static str = "blocks.block_type";
+    const ALL: &'static [Self] = &[
+        Self::Text,
+        Self::Thinking,
+        Self::ToolCall,
+        Self::ToolResult,
+        Self::ToolError,
+        Self::GateResponse,
+        Self::ApprovalRequest,
+        Self::ApprovalDecision,
+        Self::QueuedUserMessage,
+        Self::QueuedRemoved,
+        Self::Status,
+        Self::TurnError,
+        Self::TurnRetry,
+    ];
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Thinking => "thinking",
+            Self::ToolCall => "tool_call",
+            Self::ToolResult => "tool_result",
+            Self::ToolError => "tool_error",
+            Self::GateResponse => "gate_response",
+            Self::ApprovalRequest => "approval_request",
+            Self::ApprovalDecision => "approval_decision",
+            Self::QueuedUserMessage => "queued_user",
+            Self::QueuedRemoved => "queued_removed",
+            Self::Status => "status",
+            Self::TurnError => "turn_error",
+            Self::TurnRetry => "turn_retry",
+        }
+    }
+}
+
+impl StoredSpelling for Role {
+    const COLUMN: &'static str = "block_text.role";
+    const ALL: &'static [Self] = &[Self::System, Self::User, Self::Assistant, Self::Tool];
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+impl StoredSpelling for GateOutcome {
+    const COLUMN: &'static str = "block_gate_response.outcome";
+    const ALL: &'static [Self] = &[Self::Proceed, Self::Defer, Self::Refuse];
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Proceed => "proceed",
+            Self::Defer => "defer",
+            Self::Refuse => "refuse",
+        }
+    }
+}
+
+impl StoredSpelling for ApprovalDecisionKind {
+    const COLUMN: &'static str = "block_approval_decision.decision";
+    const ALL: &'static [Self] = &[Self::Approved, Self::Denied];
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+        }
+    }
+}
+
+impl StoredSpelling for StatusKind {
+    const COLUMN: &'static str = "block_status.kind";
+    const ALL: &'static [Self] = &[Self::Interrupted];
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+impl StoredSpelling for StandingMode {
+    const COLUMN: &'static str = "standing_grants.mode";
+    const ALL: &'static [Self] = &[Self::Manual, Self::Auto];
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        }
+    }
+}

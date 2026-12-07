@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
+use beamshift_contracts::{
+    BoardDraftRecord, BoardSnapshot, CreateBoardDraftRequest, DraftKindWire, TaskRecord,
+};
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+use web_sys::{Event, KeyboardEvent};
+
+use crate::api::{self, ClientApiError};
+use crate::board_draft_badge::{DraftKindIcon, DraftStatusButton, PILL_COMPACT};
+use crate::board_draft_index::{DraftIndex, describe_draft, kind_label};
+use crate::board_fields::{SaveError, SaveFailure, SaveIndicator, SaveState, run_save};
+use crate::board_state::BoardCtx;
+use crate::icons::{IconPlus, IconTrash};
+use crate::styles::{BTN, BTN_PRIMARY, FIELD, ROW_ACTION, SEGMENT_GROUP, SEGMENT_OPTION};
+
+const DRAFT_KINDS: [DraftKindWire; 2] = [DraftKindWire::Design, DraftKindWire::Technical];
+
+const INPUT: &str = "w-full h-9 max-md:h-11 px-[11px] rounded-[9px]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftUnit {
+    Task(i64),
+    Milestone(i64),
+}
+
+impl DraftUnit {
+    async fn attach(
+        self,
+        request: CreateBoardDraftRequest,
+    ) -> Result<BoardDraftRecord, ClientApiError> {
+        match self {
+            Self::Task(id) => api::create_task_draft(id, &request).await,
+            Self::Milestone(id) => api::create_milestone_draft(id, &request).await,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DraftRow {
+    draft: BoardDraftRecord,
+    subtask_key: Option<String>,
+}
+
+fn task_draft_rows(snapshot: &BoardSnapshot, task: &TaskRecord) -> Vec<DraftRow> {
+    let subtask_keys: HashMap<i64, &str> = task
+        .subtasks
+        .iter()
+        .map(|subtask| (subtask.id, subtask.key.as_str()))
+        .collect();
+    let mut rows: Vec<DraftRow> = DraftIndex::new(snapshot)
+        .for_card(task)
+        .map(|draft| DraftRow {
+            draft: draft.clone(),
+            subtask_key: draft
+                .task_id
+                .and_then(|id| subtask_keys.get(&id))
+                .map(|key| (*key).to_owned()),
+        })
+        .collect();
+    rows.sort_by_key(|row| Reverse(row.draft.id));
+    rows
+}
+
+fn milestone_draft_rows(snapshot: &BoardSnapshot, milestone_id: i64) -> Vec<DraftRow> {
+    DraftIndex::new(snapshot)
+        .for_milestone(milestone_id)
+        .map(|draft| DraftRow {
+            draft: draft.clone(),
+            subtask_key: None,
+        })
+        .collect()
+}
+
+#[component]
+pub fn TaskDraftSection(ctx: BoardCtx, task: Memo<Option<TaskRecord>>) -> impl IntoView {
+    let rows = Memo::new(move |_| {
+        ctx.snapshot.with(|current| {
+            task.with(|task| match (current, task) {
+                (Some(snapshot), Some(task)) => task_draft_rows(snapshot, task),
+                _ => Vec::new(),
+            })
+        })
+    });
+    let unit = Signal::derive(move || {
+        task.with(|task| task.as_ref().map(|task| DraftUnit::Task(task.id)))
+    });
+    view! { <DraftSection ctx=ctx rows=rows unit=unit /> }
+}
+
+#[component]
+pub fn MilestoneDraftSection(ctx: BoardCtx, milestone_id: i64) -> impl IntoView {
+    let rows = Memo::new(move |_| {
+        ctx.snapshot.with(|current| {
+            current.as_ref().map_or_else(Vec::new, |snapshot| {
+                milestone_draft_rows(snapshot, milestone_id)
+            })
+        })
+    });
+    let unit = Signal::derive(move || Some(DraftUnit::Milestone(milestone_id)));
+    view! { <DraftSection ctx=ctx rows=rows unit=unit /> }
+}
+
+#[component]
+fn DraftSection(
+    ctx: BoardCtx,
+    rows: Memo<Vec<DraftRow>>,
+    unit: Signal<Option<DraftUnit>>,
+) -> impl IntoView {
+    let removal = RwSignal::new(SaveState::Idle);
+    let attaching = RwSignal::new(false);
+
+    view! {
+        <section class="flex flex-col gap-2">
+            <div class="flex items-center gap-2 min-h-[22px]">
+                <h3 class="text-[13px] font-semibold text-text-strong">"Drafts"</h3>
+                <span class="ml-auto"><SaveIndicator state=removal /></span>
+            </div>
+            <Show when=move || rows.with(|rows| !rows.is_empty())>
+                <ul class="flex flex-col gap-0.5 -mx-1">
+                    <For
+                        each=move || rows.get()
+                        key=|row| (row.draft.id, row.draft.status, row.draft.updated_at)
+                        children=move |row| view! { <DraftRowItem ctx=ctx row=row removal=removal /> }
+                    />
+                </ul>
+            </Show>
+            <SaveError state=removal />
+            <Show
+                when=move || attaching.get()
+                fallback=move || view! {
+                    <button
+                        type="button"
+                        class="self-start inline-flex items-center gap-2 min-h-9 max-md:min-h-11 px-1.5 rounded-lg text-[13px] text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                        on:click=move |_| attaching.set(true)
+                    >
+                        <IconPlus class="!w-3.5 !h-3.5" />
+                        "Attach draft"
+                    </button>
+                }
+            >
+                <AttachDraftForm unit=unit attaching=attaching />
+            </Show>
+        </section>
+    }
+}
+
+#[component]
+fn DraftRowItem(ctx: BoardCtx, row: DraftRow, removal: RwSignal<SaveState>) -> impl IntoView {
+    let DraftRow { draft, subtask_key } = row;
+    let draft_id = draft.id;
+    let description = describe_draft(&draft);
+    let remove_label = match &subtask_key {
+        Some(key) => format!("Remove draft {} on {key}", draft.title),
+        None => format!("Remove draft {}", draft.title),
+    };
+    let author = (!draft.author.is_empty()).then(|| draft.author.clone());
+
+    view! {
+        <li class="group flex items-center gap-2.5 min-h-[52px] pl-1 pr-0.5 py-1 rounded-[9px]">
+            <span class="w-8 h-8 grid place-items-center flex-none rounded-lg bg-surface-hi text-text-muted shadow-[inset_0_0_0_1px_var(--border)]" aria-hidden="true">
+                <DraftKindIcon kind=draft.kind class="!w-[15px] !h-[15px]" />
+            </span>
+            <div class="flex-1 min-w-0 flex flex-col gap-0.5">
+                <p class="flex items-center gap-2 min-w-0">
+                    {subtask_key.map(|key| view! { <span class="font-mono text-[12px] text-text-muted flex-none">{key}</span> })}
+                    <span class="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-[13.5px] font-medium text-text-strong" title=draft.title.clone()>{draft.title.clone()}</span>
+                </p>
+                <p class="flex items-center gap-1.5 min-w-0 text-[12px] text-text-muted whitespace-nowrap">
+                    <span class="flex-none">{kind_label(draft.kind)}</span>
+                    {author.map(|author| view! {
+                        <span class="flex-none" aria-hidden="true">"·"</span>
+                        <span class="flex-none max-w-[40%] overflow-hidden text-ellipsis">{author}</span>
+                    })}
+                    <span class="flex-none" aria-hidden="true">"·"</span>
+                    <span class="min-w-0 overflow-hidden text-ellipsis font-mono text-[11.5px]" title=draft.file_path.clone()>{draft.file_path.clone()}</span>
+                </p>
+            </div>
+            <DraftStatusButton
+                status=draft.status
+                description=description
+                size=PILL_COMPACT
+                on_open=Callback::new(move |()| ctx.open_draft(draft_id))
+            />
+            <button
+                type="button"
+                class=ROW_ACTION
+                aria-label=remove_label.clone()
+                title=remove_label
+                on:click=move |_| run_save(removal, api::delete_draft(draft_id))
+            >
+                <IconTrash class="!w-3.5 !h-3.5" />
+            </button>
+        </li>
+    }
+}
+
+#[component]
+fn AttachDraftForm(unit: Signal<Option<DraftUnit>>, attaching: RwSignal<bool>) -> impl IntoView {
+    let kind = RwSignal::new(DraftKindWire::Design);
+    let title = RwSignal::new(String::new());
+    let file_path = RwSignal::new(String::new());
+    let author = RwSignal::new(String::new());
+    let state = RwSignal::new(SaveState::Idle);
+    let is_incomplete = Memo::new(move |_| {
+        title.with(|text| text.trim().is_empty()) || file_path.with(|text| text.trim().is_empty())
+    });
+    let is_untouched = move || {
+        title.with_untracked(String::is_empty)
+            && file_path.with_untracked(String::is_empty)
+            && author.with_untracked(String::is_empty)
+    };
+
+    let close = move || {
+        title.set(String::new());
+        file_path.set(String::new());
+        author.set(String::new());
+        state.set(SaveState::Idle);
+        attaching.set(false);
+    };
+    let submit = move || {
+        if is_incomplete.get_untracked() || state.with_untracked(SaveState::is_saving) {
+            return;
+        }
+        let Some(unit) = unit.get_untracked() else {
+            return;
+        };
+        let request = CreateBoardDraftRequest {
+            kind: kind.get_untracked(),
+            title: title.get_untracked(),
+            file_path: file_path.get_untracked(),
+            author: author.get_untracked(),
+        };
+        state.set(SaveState::Saving);
+        spawn_local(async move {
+            let outcome = unit.attach(request).await;
+            if state.is_disposed() {
+                return;
+            }
+            match outcome {
+                Ok(_) => close(),
+                Err(err) => state.set(SaveState::Failed(SaveFailure::Request(err))),
+            }
+        });
+    };
+    let clear_failure = move || {
+        if state.with_untracked(|current| matches!(current, SaveState::Failed(_))) {
+            state.set(SaveState::Idle);
+        }
+    };
+    let on_field_keydown = move |event: KeyboardEvent| match event.key().as_str() {
+        "Enter" => {
+            event.prevent_default();
+            submit();
+        }
+        "Escape" if is_untouched() => {
+            event.stop_propagation();
+            close();
+        }
+        _ => {}
+    };
+    let text_input = move |value: RwSignal<String>| {
+        move |event: Event| {
+            clear_failure();
+            value.set(event_target_value(&event));
+        }
+    };
+
+    view! {
+        <div class="flex flex-col gap-2">
+            <div class=SEGMENT_GROUP role="radiogroup" aria-label="Draft kind">
+                {DRAFT_KINDS.into_iter().map(|option| view! {
+                    <button
+                        type="button"
+                        role="radio"
+                        class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5")
+                        aria-checked=move || if kind.get() == option { "true" } else { "false" }
+                        on:click=move |_| kind.set(option)
+                    >
+                        <DraftKindIcon kind=option class="!w-3.5 !h-3.5" />
+                        {kind_label(option)}
+                    </button>
+                }).collect_view()}
+            </div>
+            <input
+                type="text"
+                class=format!("{INPUT} {FIELD}")
+                aria-label="Draft title"
+                placeholder="Draft title"
+                maxlength="240"
+                prop:value=move || title.get()
+                on:input=text_input(title)
+                on:keydown=on_field_keydown
+            />
+            <input
+                type="text"
+                class=format!("{INPUT} {FIELD} font-mono !text-[12.5px] max-md:!text-[15px]")
+                aria-label="Project-relative file path"
+                placeholder=".cache/specs/draft.html"
+                maxlength="512"
+                autocomplete="off"
+                spellcheck="false"
+                prop:value=move || file_path.get()
+                on:input=text_input(file_path)
+                on:keydown=on_field_keydown
+            />
+            <input
+                type="text"
+                class=format!("{INPUT} {FIELD}")
+                aria-label="Author"
+                placeholder="Author (optional)"
+                maxlength="120"
+                prop:value=move || author.get()
+                on:input=text_input(author)
+                on:keydown=on_field_keydown
+            />
+            <SaveError state=state />
+            <div class="flex items-center justify-end gap-2">
+                <button
+                    type="button"
+                    class=format!("{BTN} max-md:min-h-11")
+                    disabled=move || state.with(SaveState::is_saving)
+                    on:click=move |_| close()
+                >
+                    "Cancel"
+                </button>
+                <button
+                    type="button"
+                    class=format!("{BTN_PRIMARY} max-md:min-h-11")
+                    disabled=move || is_incomplete.get() || state.with(SaveState::is_saving)
+                    on:click=move |_| submit()
+                >
+                    {move || if state.with(SaveState::is_saving) { "Attaching…" } else { "Attach" }}
+                </button>
+            </div>
+        </div>
+    }
+}

@@ -1,0 +1,516 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{HashMap, HashSet};
+
+use beamshift_contracts::{DraftStatusWire, TaskStatusWire};
+use leptos::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
+use web_sys::{DragEvent, KeyboardEvent, Node};
+
+use crate::api;
+use crate::board_card_meta::CardMeta;
+use crate::board_draft_badge::{DraftStatusButton, PILL_ROOMY};
+use crate::board_links::LaneDependency;
+use crate::board_state::{
+    BOARD_COLUMNS, BoardCtx, BoardLayout, CardView, CreateKind, InspectorMode, LaneKey, LaneView,
+    StatusIcon, plan_card_move, status_label, status_noun,
+};
+use crate::icons::{
+    IconArrowRight, IconCheck, IconChevronDown, IconChevronRight, IconLock, IconPlus,
+};
+use crate::url_state::BoardItem;
+
+const LANE_ICON_BTN: &str = "w-9 h-9 max-md:w-11 max-md:h-11 grid place-items-center rounded-[9px] flex-none text-text-muted hover:bg-hover hover:text-text-strong transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+type DropTarget = (LaneKey, TaskStatusWire);
+
+#[derive(Clone, Copy)]
+pub struct DragState {
+    dragging: RwSignal<Option<i64>>,
+    target: RwSignal<Option<DropTarget>>,
+}
+
+impl DragState {
+    pub fn new() -> Self {
+        Self {
+            dragging: RwSignal::new(None),
+            target: RwSignal::new(None),
+        }
+    }
+
+    fn start(self, task_id: i64) {
+        self.dragging.set(Some(task_id));
+    }
+
+    fn hover(self, target: DropTarget) {
+        if self.target.get_untracked() != Some(target) {
+            self.target.set(Some(target));
+        }
+    }
+
+    fn leave(self, target: DropTarget) {
+        if self.target.get_untracked() == Some(target) {
+            self.target.set(None);
+        }
+    }
+
+    fn finish(self) -> Option<i64> {
+        self.target.set(None);
+        self.dragging.try_update(Option::take).flatten()
+    }
+
+    fn cancel(self) {
+        self.target.set(None);
+        self.dragging.set(None);
+    }
+}
+
+#[component]
+pub fn LaneSection(
+    ctx: BoardCtx,
+    lane: LaneKey,
+    layout: Memo<Option<BoardLayout>>,
+    cards: Memo<HashMap<i64, CardView>>,
+    phone_status: RwSignal<TaskStatusWire>,
+    collapsed: RwSignal<HashSet<LaneKey>>,
+    drag: DragState,
+    start_create: Callback<CreateKind>,
+) -> impl IntoView {
+    let view_of_lane = Memo::new(move |_| {
+        layout.with(|current| {
+            current
+                .as_ref()
+                .and_then(|layout| layout.lane(lane).cloned())
+        })
+    });
+    let is_collapsed = Memo::new(move |_| collapsed.with(|set| set.contains(&lane)));
+    let no_matches = Memo::new(move |_| {
+        let filtering =
+            layout.with(|current| current.as_ref().is_some_and(|layout| layout.filters_tasks));
+        filtering
+            && view_of_lane.with(|current| {
+                current
+                    .as_ref()
+                    .is_some_and(|view| view.visible_count() == 0)
+            })
+    });
+    let lane_name = move || {
+        view_of_lane.with(|current| {
+            current
+                .as_ref()
+                .and_then(|view| view.header.as_ref())
+                .map_or_else(|| String::from("Unassigned"), |header| header.key.clone())
+        })
+    };
+
+    view! {
+        <section
+            class="mt-5 pt-3.5 border-t border-divider first:mt-3 first:pt-0 first:border-t-0"
+            aria-label=lane_name
+        >
+            <div class="flex items-center gap-2.5 min-h-11 pb-1.5 pr-1 max-md:flex-wrap max-md:gap-x-2 max-md:gap-y-1 max-md:py-1 max-md:pr-0">
+                <button
+                    type="button"
+                    class=LANE_ICON_BTN
+                    aria-expanded=move || if is_collapsed.get() { "false" } else { "true" }
+                    aria-label=move || format!("{} {}", if is_collapsed.get() { "Expand" } else { "Collapse" }, lane_name())
+                    on:click=move |_| {
+                        collapsed.update(|set| {
+                            if !set.remove(&lane) {
+                                set.extend([lane]);
+                            }
+                        });
+                    }
+                >
+                    {move || if is_collapsed.get() {
+                        view! { <IconChevronRight /> }.into_any()
+                    } else {
+                        view! { <IconChevronDown /> }.into_any()
+                    }}
+                </button>
+                <LaneTitle ctx=ctx lane=lane view_of_lane=view_of_lane />
+                <LaneDependencyBadge view_of_lane=view_of_lane />
+                <LaneReviewButton ctx=ctx view_of_lane=view_of_lane />
+                <span class="flex-1 max-md:hidden"></span>
+                <LaneProgress view_of_lane=view_of_lane />
+                <button
+                    type="button"
+                    class=format!("{LANE_ICON_BTN} max-md:order-3 !w-7 !h-7 max-md:!w-11 max-md:!h-11 !rounded-[7px] text-text bg-surface shadow-[inset_0_0_0_1px_var(--border)] hover:bg-surface-hi")
+                    aria-label=move || format!("Add task to {}", lane_name())
+                    title="Add task"
+                    on:click=move |_| start_create.run(CreateKind::Task { milestone_id: lane.milestone_id() })
+                >
+                    <IconPlus class="!w-3.5 !h-3.5 max-md:!w-4 max-md:!h-4" />
+                </button>
+            </div>
+            {move || {
+                if is_collapsed.get() {
+                    view! { <CollapsedCells view_of_lane=view_of_lane phone_status=phone_status /> }.into_any()
+                } else if no_matches.get() {
+                    view! {
+                        <div class="h-[46px] flex items-center px-3.5 rounded-xl bg-lane-cell shadow-[inset_0_0_0_1px_var(--lane-cell-border)] text-[13px] text-text-muted">
+                            "No matching tasks"
+                        </div>
+                    }
+                    .into_any()
+                } else {
+                    view! {
+                        <div class="grid grid-cols-4 max-md:grid-cols-1 gap-2.5">
+                            {BOARD_COLUMNS.into_iter().enumerate().map(|(index, status)| view! {
+                                <LaneCell
+                                    ctx=ctx
+                                    lane=lane
+                                    status=status
+                                    index=index
+                                    view_of_lane=view_of_lane
+                                    cards=cards
+                                    phone_status=phone_status
+                                    drag=drag
+                                />
+                            }).collect_view()}
+                        </div>
+                    }
+                    .into_any()
+                }
+            }}
+        </section>
+    }
+}
+
+#[component]
+fn LaneTitle(ctx: BoardCtx, lane: LaneKey, view_of_lane: Memo<Option<LaneView>>) -> impl IntoView {
+    let header = Memo::new(move |_| {
+        view_of_lane.with(|current| current.as_ref().and_then(|view| view.header.clone()))
+    });
+    let base = "flex items-center gap-[9px] min-w-0 px-2 py-1 -ml-1 rounded-lg text-left max-md:order-2 max-md:flex-[1_1_calc(100%-112px)]";
+    match lane {
+        LaneKey::Unassigned => view! {
+            <div class=base>
+                <span class="text-[15.5px] max-md:text-[15px] font-[640] [font-stretch:110%] tracking-[-0.012em] text-text-strong whitespace-nowrap overflow-hidden text-ellipsis">"Unassigned"</span>
+            </div>
+        }
+        .into_any(),
+        LaneKey::Milestone(id) => {
+            let is_selected = Memo::new(move |_| ctx.mode.get() == Some(InspectorMode::EditMilestone(id)));
+            view! {
+                <button
+                    type="button"
+                    class=move || {
+                        let state = if is_selected.get() { "bg-active" } else { "hover:bg-hover" };
+                        format!("{base} {state} cursor-pointer focus-visible:outline-2 focus-visible:outline-focus")
+                    }
+                    on:click=move |_| ctx.open_item(BoardItem::Milestone(id))
+                >
+                    <span class="font-mono text-[11.5px] font-semibold text-text-strong bg-surface-hi shadow-[inset_0_0_0_1px_var(--border-strong)] px-[7px] py-0.5 rounded-md flex-none">
+                        {move || header.with(|current| current.as_ref().map(|header| header.key.clone()))}
+                    </span>
+                    <span class="text-[15.5px] max-md:text-[15px] font-[640] [font-stretch:110%] tracking-[-0.012em] text-text-strong whitespace-nowrap overflow-hidden text-ellipsis">
+                        {move || header.with(|current| current.as_ref().map(|header| header.title.clone()))}
+                    </span>
+                </button>
+            }
+            .into_any()
+        }
+    }
+}
+
+#[component]
+fn LaneDependencyBadge(view_of_lane: Memo<Option<LaneView>>) -> impl IntoView {
+    let dependency = Memo::new(move |_| {
+        view_of_lane.with(|current| current.as_ref().and_then(|view| view.dependency.clone()))
+    });
+    move || {
+        dependency.get().map(|dependency| {
+            let description = dependency.description();
+            let keys = dependency.keys();
+            let (tone, icon, text) = match dependency {
+                LaneDependency::WaitsOn(_) => (
+                    "bg-warn-bg text-warn shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--warn)_36%,transparent)]",
+                    view! { <IconLock class="!w-3.5 !h-3.5" /> }.into_any(),
+                    view! { <span class="max-xl:hidden">"Waits on "</span>{keys} }.into_any(),
+                ),
+                LaneDependency::UpstreamDone(_) => (
+                    "bg-live-bg text-done shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--done)_34%,transparent)]",
+                    view! { <IconCheck class="!w-3.5 !h-3.5" /> }.into_any(),
+                    view! { {keys}" done" }.into_any(),
+                ),
+                LaneDependency::Blocks(_) => (
+                    "bg-surface text-text shadow-[inset_0_0_0_1px_var(--border-strong)]",
+                    view! { <IconArrowRight class="!w-3.5 !h-3.5" /> }.into_any(),
+                    view! { <span class="max-xl:hidden">"Blocks "</span>{keys} }.into_any(),
+                ),
+            };
+            view! {
+                <span
+                    class=format!("inline-flex items-center gap-1.5 flex-none px-[9px] py-[3px] rounded-[7px] text-[12px] font-[550] whitespace-nowrap max-md:order-4 max-md:ml-[52px] {tone}")
+                    title=description.clone()
+                    aria-label=description
+                >
+                    {icon}
+                    <span aria-hidden="true">{text}</span>
+                </span>
+            }
+        })
+    }
+}
+
+#[component]
+fn LaneReviewButton(ctx: BoardCtx, view_of_lane: Memo<Option<LaneView>>) -> impl IntoView {
+    let review = Memo::new(move |_| {
+        view_of_lane.with(|current| {
+            current
+                .as_ref()
+                .and_then(|view| view.header.as_ref())
+                .and_then(|header| header.review)
+        })
+    });
+    move || {
+        review.get().map(|review| {
+            let noun = if review.waiting_draft_count == 1 {
+                "draft"
+            } else {
+                "drafts"
+            };
+            let description = format!(
+                "Review milestone {noun}, {} waiting",
+                review.waiting_draft_count
+            );
+            view! {
+                <span class="flex-none max-md:order-4">
+                    <DraftStatusButton
+                        status=DraftStatusWire::Waiting
+                        description=description
+                        size=PILL_ROOMY
+                        count=review.waiting_draft_count
+                        on_open=Callback::new(move |()| ctx.open_draft(review.draft_id))
+                    />
+                </span>
+            }
+        })
+    }
+}
+
+#[component]
+fn LaneProgress(view_of_lane: Memo<Option<LaneView>>) -> impl IntoView {
+    let counts = Memo::new(move |_| {
+        view_of_lane.with(|current| {
+            current
+                .as_ref()
+                .map(|view| (view.header.is_some(), view.done, view.total))
+        })
+    });
+    let follows_badge = Memo::new(move |_| {
+        view_of_lane.with(|current| {
+            current
+                .as_ref()
+                .is_some_and(|view| view.dependency.is_some())
+        })
+    });
+    view! {
+        <span class=move || {
+            let indent = if follows_badge.get() { "" } else { "max-md:pl-[52px]" };
+            format!("inline-flex items-center gap-2.5 flex-none text-[12.5px] font-medium text-text-muted tabular-nums max-md:order-5 max-md:flex-1 max-md:min-w-[140px] max-md:pr-1.5 {indent}")
+        }>
+            {move || counts.get().map(|(is_milestone, done, total)| {
+                if is_milestone {
+                    let percent = (done * 100).checked_div(total).unwrap_or(0);
+                    view! {
+                        <span
+                            class="block w-[124px] max-xl:w-20 max-lg:hidden max-md:block max-md:flex-1 max-md:w-auto h-1.5 rounded-[3px] bg-bar-track overflow-hidden"
+                            role="img"
+                            aria-label=format!("{percent}% done")
+                            style=("--lane-progress", format!("{percent}%"))
+                        >
+                            <span class="block h-full w-[var(--lane-progress)] rounded-[3px] bg-done transition-[width] duration-300"></span>
+                        </span>
+                        <span class="min-w-[7.2em] max-lg:min-w-0">{format!("{done} of {total} done")}</span>
+                    }
+                    .into_any()
+                } else {
+                    let noun = if total == 1 { "task" } else { "tasks" };
+                    view! { <span>{format!("{total} {noun}")}</span> }.into_any()
+                }
+            })}
+        </span>
+    }
+}
+
+#[component]
+fn CollapsedCells(
+    view_of_lane: Memo<Option<LaneView>>,
+    phone_status: RwSignal<TaskStatusWire>,
+) -> impl IntoView {
+    view! {
+        <div class="grid grid-cols-4 max-md:grid-cols-1 gap-2.5">
+            {BOARD_COLUMNS.into_iter().enumerate().map(|(index, status)| {
+                let count = move || view_of_lane.with(|current| current.as_ref().map_or(0, |view| view.cells[index].len()));
+                view! {
+                    <div class=move || {
+                        let phone = if phone_status.get() == status { "" } else { "max-md:hidden" };
+                        format!("h-9 px-3 rounded-xl flex items-center gap-2 bg-lane-cell shadow-[inset_0_0_0_1px_var(--lane-cell-border)] text-[12.5px] text-text-muted tabular-nums {phone}")
+                    }>
+                        <StatusIcon status=status />
+                        <span>{move || format!("{} {}", count(), status_noun(status))}</span>
+                    </div>
+                }
+            }).collect_view()}
+        </div>
+    }
+}
+
+#[component]
+fn LaneCell(
+    ctx: BoardCtx,
+    lane: LaneKey,
+    status: TaskStatusWire,
+    index: usize,
+    view_of_lane: Memo<Option<LaneView>>,
+    cards: Memo<HashMap<i64, CardView>>,
+    phone_status: RwSignal<TaskStatusWire>,
+    drag: DragState,
+) -> impl IntoView {
+    let target = (lane, status);
+    let ids = Memo::new(move |_| {
+        view_of_lane.with(|current| {
+            current
+                .as_ref()
+                .map_or_else(Vec::new, |view| view.cells[index].clone())
+        })
+    });
+    let is_target = Memo::new(move |_| drag.target.get() == Some(target));
+
+    let on_drop = move |event: DragEvent| {
+        event.prevent_default();
+        let Some(task_id) = drag.finish() else {
+            return;
+        };
+        let request = ctx.snapshot.with_untracked(|current| {
+            current
+                .as_ref()
+                .and_then(|snapshot| plan_card_move(snapshot, task_id, lane, status))
+        });
+        let Some(request) = request else {
+            return;
+        };
+        spawn_local(async move {
+            if let Err(err) = api::update_task(task_id, &request).await {
+                ctx.show_toast.run((err.to_string(), true));
+            }
+        });
+    };
+
+    view! {
+        <div
+            class=move || {
+                let surface = if is_target.get() {
+                    "bg-active shadow-[inset_0_0_0_1.5px_var(--border-strong)]"
+                } else {
+                    "bg-lane-cell shadow-[inset_0_0_0_1px_var(--lane-cell-border)]"
+                };
+                let phone = if phone_status.get() == status { "" } else { "max-md:hidden" };
+                format!("rounded-xl p-[9px] flex flex-col gap-[9px] min-h-[118px] max-md:min-h-0 transition-[background-color,box-shadow] duration-150 {surface} {phone}")
+            }
+            role="group"
+            aria-label=status_label(status)
+            on:dragover=move |event: DragEvent| {
+                if drag.dragging.get_untracked().is_none() {
+                    return;
+                }
+                event.prevent_default();
+                if let Some(transfer) = event.data_transfer() {
+                    transfer.set_drop_effect("move");
+                }
+                drag.hover(target);
+            }
+            on:dragleave=move |event: DragEvent| {
+                let still_inside = event
+                    .related_target()
+                    .and_then(|related| related.dyn_into::<Node>().ok())
+                    .zip(event.current_target().and_then(|cell| cell.dyn_into::<Node>().ok()))
+                    .is_some_and(|(related, cell)| cell.contains(Some(&related)));
+                if !still_inside {
+                    drag.leave(target);
+                }
+            }
+            on:drop=on_drop
+        >
+            <For
+                each=move || ids.get()
+                key=|id| *id
+                children=move |id| view! { <TaskCard ctx=ctx id=id cards=cards drag=drag /> }
+            />
+            <Show when=move || ids.with(Vec::is_empty)>
+                <p class="md:hidden px-1.5 py-2.5 text-[13px] text-text-muted">"No tasks"</p>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn TaskCard(
+    ctx: BoardCtx,
+    id: i64,
+    cards: Memo<HashMap<i64, CardView>>,
+    drag: DragState,
+) -> impl IntoView {
+    let card = Memo::new(move |_| cards.with(|map| map.get(&id).cloned()));
+    let is_selected = Memo::new(move |_| ctx.mode.get() == Some(InspectorMode::EditTask(id)));
+    let is_dragging = Memo::new(move |_| drag.dragging.get() == Some(id));
+    let open = move || ctx.open_item(BoardItem::Task(id));
+
+    view! {
+        <article
+            class=move || {
+                let surface = if is_selected.get() {
+                    "bg-card-bg-hover shadow-[inset_0_0_0_1.5px_var(--text),0_8px_22px_-12px_var(--shade)]"
+                } else {
+                    "bg-card-bg hover:bg-card-bg-hover shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border),0_4px_12px_-8px_var(--shade)] hover:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong),0_10px_24px_-14px_var(--shade)]"
+                };
+                let lifted = if is_dragging.get() { "opacity-35" } else { "" };
+                format!("@container relative rounded-[10px] px-[13px] py-[11px] max-md:px-3.5 max-md:py-3 flex flex-col gap-2 cursor-pointer transition-[background-color,box-shadow,opacity] duration-150 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 {surface} {lifted}")
+            }
+            role="button"
+            tabindex="0"
+            draggable="true"
+            aria-label=move || card.with(|current| current.as_ref().map(|card| format!("{} {}", card.key, card.title)))
+            on:click=move |_| open()
+            on:keydown=move |event: KeyboardEvent| {
+                if event.key() == "Enter" || event.key() == " " {
+                    event.prevent_default();
+                    open();
+                }
+            }
+            on:dragstart=move |event: DragEvent| {
+                let Some(transfer) = event.data_transfer() else {
+                    event.prevent_default();
+                    return;
+                };
+                if transfer.set_data("text/plain", &id.to_string()).is_err() {
+                    event.prevent_default();
+                    return;
+                }
+                transfer.set_effect_allowed("move");
+                drag.start(id);
+            }
+            on:dragend=move |_| drag.cancel()
+        >
+            {move || card.get().map(|card| {
+                let title_tone = if card.done { "text-text-muted" } else { "text-text-strong" };
+                view! {
+                    <div class="flex items-center justify-between gap-2 min-h-[22px]">
+                        <span class="font-mono text-[12px] font-semibold tracking-[0.01em] text-text-muted">{card.key}</span>
+                    </div>
+                    <h3 class=format!("text-[13.8px] leading-[19.5px] font-[540] line-clamp-2 min-h-[39px] break-words {title_tone}")>{card.title}</h3>
+                    <CardMeta
+                        subtasks_done=card.subtasks_done
+                        links=card.links
+                        quote_count=card.quote_count
+                        draft=card.primary_draft
+                        on_open_draft=Callback::new(move |draft_id| ctx.open_draft(draft_id))
+                    />
+                }
+            })}
+        </article>
+    }
+}

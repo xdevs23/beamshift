@@ -1,0 +1,777 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#![forbid(unsafe_code)]
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+// Product contract: bumped whenever wire messages change incompatibly between server and web client.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+pub const SPAN_BOLD: u8 = 1 << 0;
+pub const SPAN_ITALIC: u8 = 1 << 1;
+pub const SPAN_UNDERLINE: u8 = 1 << 2;
+pub const SPAN_DIM: u8 = 1 << 3;
+pub const SPAN_INVERSE: u8 = 1 << 4;
+pub const SPAN_STRIKE: u8 = 1 << 5;
+pub const SPAN_WIDE: u8 = 1 << 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChangeTopic {
+    System,
+    Projects,
+    Tabs,
+    Board,
+    Ledger,
+    Hostdo,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ClientMessage {
+    Ping { seq: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ServerMessage {
+    Hello {
+        server_version: String,
+        protocol_version: u32,
+        schema_version: u32,
+    },
+    Pong {
+        seq: u64,
+    },
+    Changed {
+        topic: ChangeTopic,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthStatus {
+    pub server_version: String,
+    pub protocol_version: u32,
+    pub schema_version: u32,
+    pub wal_enabled: bool,
+    pub foreign_keys_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRecord {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateProjectRequest {
+    pub name: String,
+    pub root_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProjectRequest {
+    pub name: String,
+    pub root_path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FsEntryKind {
+    Directory,
+    File,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: FsEntryKind,
+    pub hidden: bool,
+    pub is_git_repo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsBreadcrumb {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsPlace {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsBrowseResponse {
+    pub host_name: String,
+    pub home_path: String,
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub breadcrumbs: Vec<FsBreadcrumb>,
+    pub places: Vec<FsPlace>,
+    pub entries: Vec<FsEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmEntrypoint {
+    pub id: String,
+    pub label: String,
+    pub flag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningVmSummary {
+    pub id: String,
+    pub project_path: Option<String>,
+    pub entrypoint: Option<String>,
+    pub uptime_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmCatalogResponse {
+    pub running: Vec<RunningVmSummary>,
+    pub entrypoints: Vec<VmEntrypoint>,
+    #[serde(default)]
+    pub host_shell: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TabKindWire {
+    #[default]
+    Vm,
+    Local,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum TabStateWire {
+    Booting,
+    Running,
+    Exited {
+        code: i32,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabSummary {
+    pub id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub kind: TabKindWire,
+    pub label: String,
+    pub entrypoint: Option<String>,
+    pub vm_id: Option<String>,
+    pub title: Option<String>,
+    pub state: TabStateWire,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum OpenTabRequest {
+    Launch {
+        entrypoint: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
+    Attach {
+        vm_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    Local {
+        cols: u16,
+        rows: u16,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenTabResponse {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum TermClientMessage {
+    Input { data: String },
+    Resize { cols: u16, rows: u16 },
+    Scroll { delta: i32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "kebab-case")]
+pub enum TermColor {
+    DefaultFg,
+    DefaultBg,
+    Indexed { i: u8 },
+    Rgb { r: u8, g: u8, b: u8 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermSpan {
+    pub col: u16,
+    pub text: String,
+    pub fg: TermColor,
+    pub bg: TermColor,
+    pub flags: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermRow {
+    pub row: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wrapped: bool,
+    pub spans: Vec<TermSpan>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CursorShapeWire {
+    Block,
+    Underline,
+    Beam,
+    Hollow,
+    Hidden,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermCursor {
+    pub col: u16,
+    pub row: u16,
+    pub shape: CursorShapeWire,
+    pub visible: bool,
+}
+
+pub const MODE_APP_CURSOR: u8 = 1 << 0;
+pub const MODE_BRACKETED_PASTE: u8 = 1 << 1;
+pub const MODE_MOUSE_REPORTING: u8 = 1 << 2;
+pub const MODE_ALT_SCREEN: u8 = 1 << 3;
+pub const MODE_SGR_MOUSE: u8 = 1 << 4;
+pub const MODE_MOUSE_DRAG: u8 = 1 << 5;
+pub const MODE_MOUSE_MOTION: u8 = 1 << 6;
+pub const MODE_ALT_SCROLL: u8 = 1 << 7;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermModes {
+    pub bits: u8,
+}
+
+impl TermModes {
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self { bits }
+    }
+
+    #[must_use]
+    pub const fn app_cursor(self) -> bool {
+        (self.bits & MODE_APP_CURSOR) != 0
+    }
+
+    #[must_use]
+    pub const fn bracketed_paste(self) -> bool {
+        (self.bits & MODE_BRACKETED_PASTE) != 0
+    }
+
+    #[must_use]
+    pub const fn mouse_reporting(self) -> bool {
+        (self.bits & MODE_MOUSE_REPORTING) != 0
+    }
+
+    #[must_use]
+    pub const fn alt_screen(self) -> bool {
+        (self.bits & MODE_ALT_SCREEN) != 0
+    }
+
+    #[must_use]
+    pub const fn sgr_mouse(self) -> bool {
+        (self.bits & MODE_SGR_MOUSE) != 0
+    }
+
+    #[must_use]
+    pub const fn mouse_drag(self) -> bool {
+        (self.bits & MODE_MOUSE_DRAG) != 0
+    }
+
+    #[must_use]
+    pub const fn mouse_motion(self) -> bool {
+        (self.bits & MODE_MOUSE_MOTION) != 0
+    }
+
+    #[must_use]
+    pub const fn alt_scroll(self) -> bool {
+        (self.bits & MODE_ALT_SCROLL) != 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum ClipboardOp {
+    ListTypes,
+    Read {
+        mime: Option<String>,
+    },
+    Write {
+        mime: String,
+    },
+    Clear,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum TermServerMessage {
+    Snapshot {
+        cols: u16,
+        rows: u16,
+        display_offset: usize,
+        history_size: usize,
+        cursor: TermCursor,
+        modes: TermModes,
+        title: Option<String>,
+        lines: Vec<TermRow>,
+    },
+    Update {
+        cols: u16,
+        rows: u16,
+        display_offset: usize,
+        history_size: usize,
+        cursor: TermCursor,
+        modes: TermModes,
+        title: Option<String>,
+        rows_changed: Vec<TermRow>,
+    },
+    Exited {
+        code: i32,
+    },
+    ClipboardRequest {
+        request_id: String,
+        op: ClipboardOp,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum VoiceClientMessage {
+    Start { sample_rate: u32 },
+    Stop,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum VoiceServerMessage {
+    Downloading {
+        bytes_done: u64,
+        bytes_total: u64,
+    },
+    Loading,
+    Listening,
+    Done,
+    Error {
+        code: VoiceErrorCode,
+        message: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceErrorCode {
+    UnsupportedSampleRate,
+    DownloadFailed,
+    ModelCorrupt,
+    ModelLoadFailed,
+    TerminalClosed,
+    RecognizerOverloaded,
+    SessionFailed,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatusWire {
+    #[default]
+    Recorded,
+    Ready,
+    InProgress,
+    Done,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilestoneRecord {
+    pub id: i64,
+    pub key: String,
+    pub project_id: String,
+    pub title: String,
+    pub description: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubTaskRecord {
+    pub id: i64,
+    pub key: String,
+    pub parent_task_id: i64,
+    pub project_id: String,
+    pub milestone_id: Option<i64>,
+    pub title: String,
+    pub description: String,
+    pub status: TaskStatusWire,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: i64,
+    pub key: String,
+    pub project_id: String,
+    pub parent_task_id: Option<i64>,
+    pub milestone_id: Option<i64>,
+    pub title: String,
+    pub description: String,
+    pub status: TaskStatusWire,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub subtasks: Vec<SubTaskRecord>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusBuckets {
+    pub recorded: Vec<TaskRecord>,
+    pub ready: Vec<TaskRecord>,
+    pub in_progress: Vec<TaskRecord>,
+    pub done: Vec<TaskRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilestoneLane {
+    pub milestone: MilestoneRecord,
+    pub buckets: StatusBuckets,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskRelationKindWire {
+    DependsOn,
+    RelatedTo,
+    Duplicates,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRelationRecord {
+    pub id: i64,
+    pub project_id: String,
+    pub from_task_id: i64,
+    pub to_task_id: i64,
+    pub kind: TaskRelationKindWire,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTaskRelationRequest {
+    pub from_task_id: i64,
+    pub to_task_id: i64,
+    pub kind: TaskRelationKindWire,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilestoneDependencyRecord {
+    pub id: i64,
+    pub project_id: String,
+    pub milestone_id: i64,
+    pub depends_on_milestone_id: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateMilestoneDependencyRequest {
+    pub milestone_id: i64,
+    pub depends_on_milestone_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSnippetRecord {
+    pub id: i64,
+    pub project_id: String,
+    pub task_id: i64,
+    pub content: String,
+    pub source: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTaskSnippetRequest {
+    pub content: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftKindWire {
+    Design,
+    Technical,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftStatusWire {
+    Waiting,
+    Approved,
+    Rejected,
+    Dismissed,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftDecisionActionWire {
+    Approve,
+    Reject,
+    Dismiss,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardDraftRecord {
+    pub id: i64,
+    pub project_id: String,
+    pub task_id: Option<i64>,
+    pub milestone_id: Option<i64>,
+    pub kind: DraftKindWire,
+    pub title: String,
+    pub file_path: String,
+    pub author: String,
+    pub status: DraftStatusWire,
+    pub feedback: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub decided_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateBoardDraftRequest {
+    pub kind: DraftKindWire,
+    pub title: String,
+    pub file_path: String,
+    #[serde(default)]
+    pub author: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecideBoardDraftRequest {
+    pub action: DraftDecisionActionWire,
+    #[serde(default)]
+    pub feedback: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardSnapshot {
+    pub project_id: String,
+    pub milestones: Vec<MilestoneLane>,
+    pub unassigned: StatusBuckets,
+    #[serde(default)]
+    pub task_relations: Vec<TaskRelationRecord>,
+    #[serde(default)]
+    pub milestone_dependencies: Vec<MilestoneDependencyRecord>,
+    #[serde(default)]
+    pub task_snippets: Vec<TaskSnippetRecord>,
+    #[serde(default)]
+    pub drafts: Vec<BoardDraftRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateMilestoneRequest {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMilestoneRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTaskRequest {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub status: Option<TaskStatusWire>,
+    #[serde(default)]
+    pub milestone_id: Option<i64>,
+    #[serde(default)]
+    pub parent_task_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PatchField<T> {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(T),
+}
+
+impl<T> PatchField<T> {
+    #[must_use]
+    pub const fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Unchanged)
+    }
+}
+
+impl<T: Serialize> Serialize for PatchField<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Unchanged | Self::Clear => serializer.serialize_none(),
+            Self::Set(value) => serializer.serialize_some(value),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Option::<T>::deserialize(deserializer).map(|opt| match opt {
+            Some(value) => Self::Set(value),
+            None => Self::Clear,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateTaskRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub status: Option<TaskStatusWire>,
+    #[serde(default, skip_serializing_if = "PatchField::is_unchanged")]
+    pub milestone_id: PatchField<i64>,
+    #[serde(default, skip_serializing_if = "PatchField::is_unchanged")]
+    pub parent_task_id: PatchField<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiErrorResponse {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostCommandStatusWire {
+    Pending,
+    Approved,
+    Denied,
+    Answered,
+    Cancelled,
+    Expired,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostPromptKindWire {
+    Input,
+    Notification,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostCommandDecisionActionWire {
+    Approve,
+    Deny,
+    Answer,
+    Acknowledge,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCommandRecord {
+    pub id: String,
+    pub vm_id: String,
+    pub project: String,
+    pub cwd: String,
+    pub description: String,
+    pub reason: String,
+    pub command: String,
+    pub detached: bool,
+    pub prompt_kind: Option<HostPromptKindWire>,
+    pub prompt_text: String,
+    pub status: HostCommandStatusWire,
+    pub deny_reason: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub decided_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCommandSnapshotRecord {
+    pub open: Vec<HostCommandRecord>,
+    pub recent: Vec<HostCommandRecord>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecideHostCommandRequest {
+    pub action: HostCommandDecisionActionWire,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub answer: String,
+}
+
+impl fmt::Debug for DecideHostCommandRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DecideHostCommandRequest")
+            .field("action", &self.action)
+            .field("reason", &self.reason)
+            .field("answer", &"<redacted>")
+            .finish()
+    }
+}

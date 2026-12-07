@@ -1,0 +1,628 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use leptos::html;
+use leptos::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
+use web_sys::{Event, MediaQueryList, PointerEvent};
+
+use crate::icons::{IconArrowDown, IconArrowLeft, IconArrowRight, IconArrowUp, IconKeyboard};
+use crate::voice::VoiceController;
+use crate::voice_capture::warn_browser_failure;
+use crate::voice_ui::VoiceCompanionMobile;
+
+// Matches the Tailwind variants that show this bar (`max-md:` and `[@media(pointer:coarse)]:`) and
+// hide the desktop dictation control.
+const MOBILE_LAYOUT_QUERY: &str = "(width < 48rem), (pointer: coarse)";
+
+const SWIPE_ACTIVATE_PX: f64 = 10.0;
+const SWIPE_SPAN_PX: f64 = 220.0;
+const SWIPE_COLLAPSE_PROGRESS: f64 = 0.24;
+const SWIPE_EXPAND_PROGRESS: f64 = 0.76;
+
+const MORPH_SLOT_TRANSITION: &str = "transition-[height] duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none";
+const MORPH_SHELL_TRANSITION: &str = "transition-[width,height,left,bottom,border-radius,background-color,box-shadow] duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none";
+const MORPH_LAYER_TRANSITION: &str = "transition-[opacity,scale,background-color] duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobileExtraKey {
+    Escape,
+    Tab,
+    Home,
+    ArrowUp,
+    End,
+    PageUp,
+    Ctrl,
+    Alt,
+    ArrowLeft,
+    ArrowDown,
+    ArrowRight,
+    PageDown,
+}
+
+impl MobileExtraKey {
+    pub const fn dom_key(self) -> Option<&'static str> {
+        match self {
+            Self::Escape => Some("Escape"),
+            Self::Tab => Some("Tab"),
+            Self::Home => Some("Home"),
+            Self::ArrowUp => Some("ArrowUp"),
+            Self::End => Some("End"),
+            Self::PageUp => Some("PageUp"),
+            Self::ArrowLeft => Some("ArrowLeft"),
+            Self::ArrowDown => Some("ArrowDown"),
+            Self::ArrowRight => Some("ArrowRight"),
+            Self::PageDown => Some("PageDown"),
+            Self::Ctrl | Self::Alt => None,
+        }
+    }
+
+    const fn aria_label(self) -> &'static str {
+        match self {
+            Self::Escape => "Escape",
+            Self::Tab => "Tab",
+            Self::Home => "Home",
+            Self::ArrowUp => "Arrow Up",
+            Self::End => "End",
+            Self::PageUp => "Page Up",
+            Self::Ctrl => "Control modifier",
+            Self::Alt => "Alt modifier",
+            Self::ArrowLeft => "Arrow Left",
+            Self::ArrowDown => "Arrow Down",
+            Self::ArrowRight => "Arrow Right",
+            Self::PageDown => "Page Down",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModifierFlags {
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+impl ModifierFlags {
+    pub const fn any(self) -> bool {
+        self.ctrl || self.alt
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct MobileModifiers {
+    ctrl: ReadSignal<bool>,
+    set_ctrl: WriteSignal<bool>,
+    alt: ReadSignal<bool>,
+    set_alt: WriteSignal<bool>,
+}
+
+impl MobileModifiers {
+    pub fn new() -> Self {
+        let (ctrl, set_ctrl) = signal(false);
+        let (alt, set_alt) = signal(false);
+        Self {
+            ctrl,
+            set_ctrl,
+            alt,
+            set_alt,
+        }
+    }
+
+    pub fn ctrl(self) -> bool {
+        self.ctrl.get()
+    }
+
+    pub fn alt(self) -> bool {
+        self.alt.get()
+    }
+
+    pub fn peek(self) -> ModifierFlags {
+        ModifierFlags {
+            ctrl: self.ctrl.get_untracked(),
+            alt: self.alt.get_untracked(),
+        }
+    }
+
+    pub fn take(self) -> ModifierFlags {
+        let flags = self.peek();
+        if flags.ctrl {
+            self.set_ctrl.set(false);
+        }
+        if flags.alt {
+            self.set_alt.set(false);
+        }
+        flags
+    }
+
+    pub fn toggle_ctrl(self) {
+        self.set_ctrl.update(|active| *active = !*active);
+    }
+
+    pub fn toggle_alt(self) {
+        self.set_alt.update(|active| *active = !*active);
+    }
+
+    pub fn clear(self) {
+        if self.ctrl.get_untracked() {
+            self.set_ctrl.set(false);
+        }
+        if self.alt.get_untracked() {
+            self.set_alt.set(false);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct MorphDrag {
+    pointer_id: Option<i32>,
+    start_x: f64,
+    start_y: f64,
+    start_collapsed: bool,
+    progress: f64,
+    dragging: bool,
+    suppress_for_collapsed: Option<bool>,
+}
+
+const KEY_BASE_CLS: &str = "relative h-[44px] bg-surface hover:bg-surface-hi active:bg-active text-text hover:text-text-strong text-xs font-medium grid place-items-center cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:-outline-offset-2";
+const MOD_IDLE_CLS: &str = "relative h-[44px] bg-surface hover:bg-surface-hi active:bg-active text-text-strong text-xs font-semibold grid place-items-center cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:-outline-offset-2";
+const MOD_ACTIVE_CLS: &str = "relative h-[44px] bg-brand text-on-brand text-xs font-semibold grid place-items-center cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:-outline-offset-2";
+
+const ROW_KEYS: [MobileExtraKey; 12] = [
+    MobileExtraKey::Escape,
+    MobileExtraKey::Tab,
+    MobileExtraKey::Home,
+    MobileExtraKey::ArrowUp,
+    MobileExtraKey::End,
+    MobileExtraKey::PageUp,
+    MobileExtraKey::Ctrl,
+    MobileExtraKey::Alt,
+    MobileExtraKey::ArrowLeft,
+    MobileExtraKey::ArrowDown,
+    MobileExtraKey::ArrowRight,
+    MobileExtraKey::PageDown,
+];
+
+#[component]
+pub fn MobileKeysBar(
+    modifiers: MobileModifiers,
+    collapsed: ReadSignal<bool>,
+    set_collapsed: WriteSignal<bool>,
+    on_key: Callback<MobileExtraKey>,
+    voice: VoiceController,
+    active_tab_id: Memo<Option<String>>,
+) -> impl IntoView {
+    let slot_ref = NodeRef::<html::Div>::new();
+    let shell_ref = NodeRef::<html::Div>::new();
+    let drag = StoredValue::new_local(Rc::new(Cell::new(MorphDrag::default())));
+    let (dragging, set_dragging) = signal(false);
+    let mobile_layout = watch_media_query(MOBILE_LAYOUT_QUERY);
+
+    // The expanded bar covers the dictation control, so expanding it, or the window entering the
+    // mobile layout while it is expanded, stops dictation instead of leaving the microphone
+    // streaming without a visible stop control.
+    let _stops_dictation_without_control = Effect::new(move |previous: Option<bool>| {
+        let control_hidden = mobile_layout.get() && !collapsed.get();
+        if previous == Some(false) && control_hidden {
+            voice.stop();
+        }
+        control_hidden
+    });
+
+    let _sync_morph = Effect::new(move |_| {
+        let is_collapsed = collapsed.get();
+        if !dragging.get_untracked()
+            && let Some(el) = slot_ref.get()
+        {
+            set_morph_var(&el, if is_collapsed { 1.0 } else { 0.0 });
+        }
+    });
+
+    let press_key = Callback::new(move |key: MobileExtraKey| {
+        if consume_suppressed_click(drag, false) || collapsed.get_untracked() {
+            return;
+        }
+        on_key.run(key);
+    });
+
+    let restore_expand = Callback::new(move |()| {
+        if consume_suppressed_click(drag, true) {
+            return;
+        }
+        reset_drag_state(drag);
+        if let Some(el) = slot_ref.get_untracked() {
+            set_morph_var(&el, 0.0);
+        }
+        set_collapsed.set(false);
+    });
+
+    view! {
+        <div
+            node_ref=slot_ref
+            class=move || {
+                let motion = if dragging.get() { "" } else { MORPH_SLOT_TRANSITION };
+                format!(
+                    "hidden max-md:block [@media(pointer:coarse)]:block flex-none relative bg-term-bg h-[calc(90px_-_36px_*_var(--morph,0))] {motion}"
+                )
+            }
+            on:mousedown=move |event| {
+                event.prevent_default();
+                event.stop_propagation();
+            }
+            on:click=move |event| event.stop_propagation()
+        >
+            <div
+                node_ref=shell_ref
+                role="toolbar"
+                aria-label="Terminal extra keys"
+                class=move || {
+                    let motion = if dragging.get() { "" } else { MORPH_SHELL_TRANSITION };
+                    let surface = if collapsed.get() {
+                        "bg-glass-fill shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_14px_32px_-12px_var(--shade)]"
+                    } else {
+                        "bg-surface shadow-[inset_0_1px_0_0_var(--border-strong)]"
+                    };
+                    format!(
+                        "absolute overflow-hidden backdrop-blur-2xl select-none touch-pan-y w-[calc(44px_+_(100%_-_44px)_*_(1_-_var(--morph,0)))] h-[calc(90px_-_46px_*_var(--morph,0))] left-[calc(10px_*_var(--morph,0))] bottom-[calc(5px_*_var(--morph,0))] rounded-[calc(11px_*_var(--morph,0))] {surface} {motion}"
+                    )
+                }
+                on:pointerdown=move |event| handle_drag_down(&event, drag, collapsed.get_untracked())
+                on:pointermove=move |event| {
+                    handle_drag_move(&event, slot_ref, shell_ref, drag, set_dragging);
+                }
+                on:pointerup=move |event| {
+                    handle_drag_finish(&event, slot_ref, shell_ref, drag, set_dragging, set_collapsed);
+                }
+                on:pointercancel=move |event| {
+                    handle_drag_finish(&event, slot_ref, shell_ref, drag, set_dragging, set_collapsed);
+                }
+            >
+                <ExtraKeysGrid
+                    modifiers=modifiers
+                    collapsed=collapsed
+                    dragging=dragging
+                    on_press=press_key
+                />
+                <RestoreOverlayButton
+                    collapsed=collapsed
+                    dragging=dragging
+                    on_expand=restore_expand
+                />
+            </div>
+
+            <CollapsedModifierBadge modifiers=modifiers collapsed=collapsed />
+
+            <Show when=move || collapsed.get() && !dragging.get() && active_tab_id.get().is_some()>
+                <div class="absolute left-[66px] bottom-[5px] z-20">
+                    <VoiceCompanionMobile voice=voice active_tab_id=active_tab_id />
+                </div>
+            </Show>
+        </div>
+    }
+}
+
+/// Tracks whether `query` matches, updating as the window or input devices change.
+fn watch_media_query(query: &'static str) -> ReadSignal<bool> {
+    let (matches, set_matches) = signal(false);
+    let list = match web_sys::window().map(|window| window.match_media(query)) {
+        Some(Ok(Some(list))) => list,
+        Some(Ok(None)) | None => return matches,
+        Some(Err(cause)) => {
+            warn_browser_failure("layout media query", &cause);
+            return matches;
+        }
+    };
+    set_matches.set(list.matches());
+    let watched = list.clone();
+    let on_change = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+        set_matches.set(watched.matches());
+    });
+    if let Err(cause) =
+        list.add_event_listener_with_callback("change", on_change.as_ref().unchecked_ref())
+    {
+        warn_browser_failure("layout media query listener", &cause);
+        return matches;
+    }
+    let watch = StoredValue::new_local(Some(MediaQueryWatch { list, on_change }));
+    on_cleanup(move || watch.update_value(|slot| drop(slot.take())));
+    matches
+}
+
+struct MediaQueryWatch {
+    list: MediaQueryList,
+    on_change: Closure<dyn FnMut(Event)>,
+}
+
+impl Drop for MediaQueryWatch {
+    fn drop(&mut self) {
+        if let Err(cause) = self
+            .list
+            .remove_event_listener_with_callback("change", self.on_change.as_ref().unchecked_ref())
+        {
+            warn_browser_failure("layout media query listener removal", &cause);
+        }
+    }
+}
+
+#[component]
+fn ExtraKeysGrid(
+    modifiers: MobileModifiers,
+    collapsed: ReadSignal<bool>,
+    dragging: ReadSignal<bool>,
+    on_press: Callback<MobileExtraKey>,
+) -> impl IntoView {
+    view! {
+        <div
+            class=move || {
+                let motion = if dragging.get() { "" } else { MORPH_LAYER_TRANSITION };
+                let interact = if collapsed.get() {
+                    "pointer-events-none"
+                } else {
+                    "pointer-events-auto"
+                };
+                format!(
+                    "absolute left-0 bottom-0 w-screen h-[90px] pt-px bg-border-strong grid grid-cols-6 gap-px origin-left opacity-[clamp(0,calc(1_-_var(--morph,0)_*_1.65),1)] scale-[calc(1_-_0.1_*_var(--morph,0))] {interact} {motion}"
+                )
+            }
+        >
+            {ROW_KEYS
+                .into_iter()
+                .map(|key| {
+                    view! {
+                        <ExtraKeyButton
+                            key=key
+                            modifiers=modifiers
+                            collapsed=collapsed
+                            on_press=Callback::new(move |()| on_press.run(key))
+                        />
+                    }
+                })
+                .collect_view()}
+        </div>
+    }
+}
+
+#[component]
+fn RestoreOverlayButton(
+    collapsed: ReadSignal<bool>,
+    dragging: ReadSignal<bool>,
+    on_expand: Callback<()>,
+) -> impl IntoView {
+    view! {
+        <button
+            type="button"
+            aria-label="Show terminal keys"
+            tabindex=move || if collapsed.get() { "0" } else { "-1" }
+            class=move || {
+                let motion = if dragging.get() { "" } else { MORPH_LAYER_TRANSITION };
+                let interact = if collapsed.get() {
+                    "pointer-events-auto"
+                } else {
+                    "pointer-events-none"
+                };
+                format!(
+                    "absolute inset-0 w-full h-full grid place-items-center text-text-strong hover:bg-surface-hi active:bg-active cursor-pointer opacity-[clamp(0,calc((var(--morph,0)_-_0.42)_*_1.8),1)] scale-[calc(0.65_+_0.35_*_var(--morph,0))] focus-visible:outline-2 focus-visible:outline-focus focus-visible:-outline-offset-2 {interact} {motion}"
+                )
+            }
+            on:click=move |_| on_expand.run(())
+        >
+            <IconKeyboard />
+        </button>
+    }
+}
+
+#[component]
+fn CollapsedModifierBadge(
+    modifiers: MobileModifiers,
+    collapsed: ReadSignal<bool>,
+) -> impl IntoView {
+    let badge_text = move || match (modifiers.ctrl(), modifiers.alt()) {
+        (true, true) => Some("C·M"),
+        (true, false) => Some("^"),
+        (false, true) => Some("M"),
+        (false, false) => None,
+    };
+
+    view! {
+        <Show when=move || collapsed.get() && badge_text().is_some()>
+            <span
+                class="absolute left-[42px] bottom-[37px] z-10 min-w-4 h-4 px-1 rounded-[5px] bg-brand text-on-brand font-mono text-[10px] font-bold grid place-items-center pointer-events-none"
+                aria-hidden="true"
+            >
+                {move || badge_text().unwrap_or_default()}
+            </span>
+        </Show>
+    }
+}
+
+fn handle_drag_down(
+    event: &PointerEvent,
+    drag: StoredValue<Rc<Cell<MorphDrag>>, LocalStorage>,
+    is_collapsed: bool,
+) {
+    if event.pointer_type() == "mouse" && event.button() != 0 {
+        return;
+    }
+    drag.with_value(|slot| {
+        slot.set(MorphDrag {
+            pointer_id: Some(event.pointer_id()),
+            start_x: f64::from(event.client_x()),
+            start_y: f64::from(event.client_y()),
+            start_collapsed: is_collapsed,
+            progress: if is_collapsed { 1.0 } else { 0.0 },
+            dragging: false,
+            suppress_for_collapsed: None,
+        });
+    });
+}
+
+fn handle_drag_move(
+    event: &PointerEvent,
+    slot_ref: NodeRef<html::Div>,
+    shell_ref: NodeRef<html::Div>,
+    drag: StoredValue<Rc<Cell<MorphDrag>>, LocalStorage>,
+    set_dragging: WriteSignal<bool>,
+) {
+    let Some((progress, started_now)) = drag.with_value(|slot| {
+        let mut state = slot.get();
+        if state.pointer_id != Some(event.pointer_id()) {
+            return None;
+        }
+        let dx = f64::from(event.client_x()) - state.start_x;
+        let dy = f64::from(event.client_y()) - state.start_y;
+        let mut started_now = false;
+        if !state.dragging {
+            let valid_dir = if state.start_collapsed {
+                dx > SWIPE_ACTIVATE_PX
+            } else {
+                dx < -SWIPE_ACTIVATE_PX
+            };
+            if valid_dir && dx.abs() > dy.abs() * 1.25 {
+                state.dragging = true;
+                state.suppress_for_collapsed = Some(state.start_collapsed);
+                started_now = true;
+            } else {
+                return None;
+            }
+        }
+        let base = if state.start_collapsed { 1.0 } else { 0.0 };
+        state.progress = (base - dx / SWIPE_SPAN_PX).clamp(0.0, 1.0);
+        slot.set(state);
+        Some((state.progress, started_now))
+    }) else {
+        return;
+    };
+
+    if started_now {
+        set_dragging.set(true);
+        if let Some(el) = shell_ref.get_untracked() {
+            let _captured = el.set_pointer_capture(event.pointer_id());
+        }
+    }
+    if let Some(el) = slot_ref.get_untracked() {
+        set_morph_var(&el, progress);
+    }
+}
+
+fn handle_drag_finish(
+    event: &PointerEvent,
+    slot_ref: NodeRef<html::Div>,
+    shell_ref: NodeRef<html::Div>,
+    drag: StoredValue<Rc<Cell<MorphDrag>>, LocalStorage>,
+    set_dragging: WriteSignal<bool>,
+    set_collapsed: WriteSignal<bool>,
+) {
+    let outcome = drag.with_value(|slot| {
+        let mut state = slot.get();
+        if state.pointer_id != Some(event.pointer_id()) {
+            return None;
+        }
+        state.pointer_id = None;
+        let was_dragging = state.dragging;
+        let next_collapsed = if state.start_collapsed {
+            state.progress >= SWIPE_EXPAND_PROGRESS
+        } else {
+            state.progress > SWIPE_COLLAPSE_PROGRESS
+        };
+        state.dragging = false;
+        slot.set(state);
+        was_dragging.then_some(next_collapsed)
+    });
+
+    let Some(next_collapsed) = outcome else {
+        return;
+    };
+    set_dragging.set(false);
+    if let Some(el) = shell_ref.get_untracked() {
+        let _released = el.release_pointer_capture(event.pointer_id());
+    }
+    if let Some(el) = slot_ref.get_untracked() {
+        set_morph_var(&el, if next_collapsed { 1.0 } else { 0.0 });
+    }
+    set_collapsed.set(next_collapsed);
+}
+
+fn reset_drag_state(drag: StoredValue<Rc<Cell<MorphDrag>>, LocalStorage>) {
+    drag.with_value(|slot| slot.set(MorphDrag::default()));
+}
+
+fn consume_suppressed_click(
+    drag: StoredValue<Rc<Cell<MorphDrag>>, LocalStorage>,
+    is_collapsed_target: bool,
+) -> bool {
+    drag.with_value(|slot| {
+        let mut state = slot.get();
+        let matched = state.suppress_for_collapsed == Some(is_collapsed_target);
+        if matched {
+            state.suppress_for_collapsed = None;
+            slot.set(state);
+        }
+        matched
+    })
+}
+
+#[component]
+fn ExtraKeyButton(
+    key: MobileExtraKey,
+    modifiers: MobileModifiers,
+    collapsed: ReadSignal<bool>,
+    on_press: Callback<()>,
+) -> impl IntoView {
+    let is_mod = matches!(key, MobileExtraKey::Ctrl | MobileExtraKey::Alt);
+    let is_active = move || match key {
+        MobileExtraKey::Ctrl => modifiers.ctrl(),
+        MobileExtraKey::Alt => modifiers.alt(),
+        _ => false,
+    };
+
+    view! {
+        <button
+            type="button"
+            aria-label=key.aria_label()
+            aria-pressed=move || is_mod.then_some(if is_active() { "true" } else { "false" })
+            tabindex=move || if collapsed.get() { "-1" } else { "0" }
+            class=move || {
+                if !is_mod {
+                    KEY_BASE_CLS
+                } else if is_active() {
+                    MOD_ACTIVE_CLS
+                } else {
+                    MOD_IDLE_CLS
+                }
+            }
+            on:click=move |_| on_press.run(())
+        >
+            <KeyFace key=key />
+            <Show when=move || is_mod && is_active()>
+                <span
+                    class="absolute bottom-[5px] w-3.5 h-0.5 rounded-[1px] bg-current opacity-75"
+                    aria-hidden="true"
+                ></span>
+            </Show>
+        </button>
+    }
+}
+
+#[component]
+fn KeyFace(key: MobileExtraKey) -> impl IntoView {
+    match key {
+        MobileExtraKey::Escape => view! { <span>"Esc"</span> }.into_any(),
+        MobileExtraKey::Tab => view! { <span>"Tab"</span> }.into_any(),
+        MobileExtraKey::Home => view! { <span>"Home"</span> }.into_any(),
+        MobileExtraKey::ArrowUp => view! { <IconArrowUp /> }.into_any(),
+        MobileExtraKey::End => view! { <span>"End"</span> }.into_any(),
+        MobileExtraKey::PageUp => view! { <span>"PgUp"</span> }.into_any(),
+        MobileExtraKey::Ctrl => view! { <span>"Ctrl"</span> }.into_any(),
+        MobileExtraKey::Alt => view! { <span>"Alt"</span> }.into_any(),
+        MobileExtraKey::ArrowLeft => view! { <IconArrowLeft /> }.into_any(),
+        MobileExtraKey::ArrowDown => view! { <IconArrowDown /> }.into_any(),
+        MobileExtraKey::ArrowRight => view! { <IconArrowRight /> }.into_any(),
+        MobileExtraKey::PageDown => view! { <span>"PgDn"</span> }.into_any(),
+    }
+}
+
+fn set_morph_var(el: &web_sys::HtmlElement, progress: f64) {
+    let style = el.style();
+    let _set = style.set_property("--morph", &format!("{progress:.4}"));
+}

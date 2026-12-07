@@ -25,6 +25,7 @@ pub enum ChangeTopic {
     Board,
     Ledger,
     Hostdo,
+    Voice,
     #[serde(other)]
     Unknown,
 }
@@ -401,6 +402,11 @@ pub enum VoiceServerMessage {
     },
     #[serde(other)]
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceStatusResponse {
+    pub model_installed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -8,6 +8,7 @@ pub enum ChangeTopic {
     Board,
     Ledger,
     Hostdo,
+    Voice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

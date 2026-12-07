@@ -66,6 +66,7 @@ pub struct RevSignals {
     pub tabs: WriteSignal<u64>,
     pub board: WriteSignal<u64>,
     pub hostdo: WriteSignal<u64>,
+    pub voice: WriteSignal<u64>,
     pub terminal_sync: WriteSignal<u64>,
 }
 
@@ -523,6 +524,7 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             revs.tabs.update(|rev| *rev = rev.wrapping_add(1));
             revs.board.update(|rev| *rev = rev.wrapping_add(1));
             revs.hostdo.update(|rev| *rev = rev.wrapping_add(1));
+            revs.voice.update(|rev| *rev = rev.wrapping_add(1));
             if is_reconnect {
                 revs.terminal_sync.update(|rev| *rev = rev.wrapping_add(1));
             }
@@ -535,6 +537,7 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             revs.tabs.update(|rev| *rev = rev.wrapping_add(1));
             revs.board.update(|rev| *rev = rev.wrapping_add(1));
             revs.hostdo.update(|rev| *rev = rev.wrapping_add(1));
+            revs.voice.update(|rev| *rev = rev.wrapping_add(1));
         }
         ServerMessage::Changed {
             topic: ChangeTopic::Projects,
@@ -559,6 +562,12 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
         } => {
             let hostdo = handle.controller.borrow().revs.hostdo;
             hostdo.update(|rev| *rev = rev.wrapping_add(1));
+        }
+        ServerMessage::Changed {
+            topic: ChangeTopic::Voice,
+        } => {
+            let voice = handle.controller.borrow().revs.voice;
+            voice.update(|rev| *rev = rev.wrapping_add(1));
         }
         ServerMessage::Changed {
             topic: ChangeTopic::Ledger | ChangeTopic::Unknown,

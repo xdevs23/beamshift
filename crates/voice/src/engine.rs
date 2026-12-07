@@ -16,6 +16,7 @@ use sherpa_onnx::{
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -84,6 +85,16 @@ impl VoiceRuntime {
             })),
             loading: AsyncMutex::new(()),
         }
+    }
+
+    #[must_use]
+    pub fn is_model_installed(&self) -> bool {
+        self.models.installed().is_some()
+    }
+
+    #[must_use]
+    pub fn subscribe_model_install_changes(&self) -> watch::Receiver<()> {
+        self.models.subscribe_install_changes()
     }
 
     /// Drops the cached recognizer while no session uses it, it sat idle long enough and the host

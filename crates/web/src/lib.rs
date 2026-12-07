@@ -44,6 +44,7 @@ mod url_state;
 mod voice;
 mod voice_capture;
 mod voice_hotkey;
+mod voice_model_status;
 mod voice_ui;
 
 use beamshift_contracts::{
@@ -101,6 +102,7 @@ fn App() -> impl IntoView {
     let (tabs_rev, set_tabs_rev) = signal(1_u64);
     let (board_rev, set_board_rev) = signal(1_u64);
     let (hostdo_rev, set_hostdo_rev) = signal(1_u64);
+    let (voice_rev, set_voice_rev) = signal(1_u64);
     let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
     let (projects, set_projects) = signal(Vec::<ProjectRecord>::new());
     let (projects_loaded, set_projects_loaded) = signal(false);
@@ -120,6 +122,7 @@ fn App() -> impl IntoView {
             tabs: set_tabs_rev,
             board: set_board_rev,
             hostdo: set_hostdo_rev,
+            voice: set_voice_rev,
             terminal_sync: set_terminal_sync_rev,
         },
     ));
@@ -227,7 +230,7 @@ fn App() -> impl IntoView {
     });
     let has_detached_vms = Memo::new(move |_| !detached_vms.get().is_empty());
 
-    let voice = VoiceController::new(current_stage, active_tab_id);
+    let voice = VoiceController::new(current_stage, active_tab_id, voice_rev);
     let attachments = AttachmentController::new(current_stage, active_tab_id, show_toast);
     install_voice_hotkey(voice, url_state, active_tab_id);
 
@@ -315,7 +318,6 @@ fn App() -> impl IntoView {
         toggle_new_tab,
         open_tab: on_open_tab,
         close_tab: on_close_tab,
-        voice,
     };
 
     view! {
@@ -376,7 +378,7 @@ fn App() -> impl IntoView {
             }}
 
             <TopIslands ctx=top_ctx />
-            <TerminalTabsBar ctx=term_bar_ctx attachments=attachments />
+            <TerminalTabsBar ctx=term_bar_ctx attachments=attachments voice=voice />
         </WorkspaceSplit>
 
         <ProjectFormSheet

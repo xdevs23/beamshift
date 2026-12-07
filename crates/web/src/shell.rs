@@ -83,7 +83,6 @@ pub struct TerminalBarCtx {
     pub toggle_new_tab: Callback<()>,
     pub open_tab: Callback<OpenTabAction>,
     pub close_tab: Callback<String>,
-    pub voice: VoiceController,
 }
 
 #[component]
@@ -383,7 +382,11 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
 }
 
 #[component]
-pub fn TerminalTabsBar(ctx: TerminalBarCtx, attachments: AttachmentController) -> impl IntoView {
+pub fn TerminalTabsBar(
+    ctx: TerminalBarCtx,
+    attachments: AttachmentController,
+    voice: VoiceController,
+) -> impl IntoView {
     let active_tab_id = Memo::new(move |_| ctx.active_tab.get().map(|tab| tab.id));
     let active_vm_id = Memo::new(move |_| ctx.active_tab.get().and_then(|tab| tab.vm_id));
 
@@ -435,7 +438,7 @@ pub fn TerminalTabsBar(ctx: TerminalBarCtx, attachments: AttachmentController) -
 
                 <Show when=move || active_tab_id.get().is_some()>
                     <AttachFilesDesktop attachments=attachments active_tab_id=active_tab_id />
-                    <VoiceCompanionDesktop voice=ctx.voice active_tab_id=active_tab_id />
+                    <VoiceCompanionDesktop voice=voice active_tab_id=active_tab_id />
                 </Show>
             </div>
 

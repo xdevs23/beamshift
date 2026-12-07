@@ -29,6 +29,7 @@ mod tls;
 mod vm_bridge;
 mod vm_files;
 mod vms;
+mod voice_api;
 mod voice_ws;
 mod ws;
 
@@ -137,18 +138,21 @@ async fn run(args: Args) -> Result<(), ServerError> {
     ));
     let shutdown = CancellationToken::new();
     let shutdown_watcher = tokio::spawn(watch_shutdown_signal(shutdown.clone())?);
+    let voice = Arc::new(VoiceRuntime::new(&data_dir));
     let change_bridge = tokio::spawn({
         let committed = store.change_log().consumer();
+        let voice_model_changes = voice.subscribe_model_install_changes();
         let bus = Arc::clone(&bus);
         let shutdown = shutdown.clone();
-        async move { change_bridge::run(committed, tabs_changed, &bus, shutdown).await }
+        async move {
+            change_bridge::run(committed, tabs_changed, voice_model_changes, &bus, shutdown).await;
+        }
     });
     let hostdo = Arc::new(HostdoHub::new(Arc::clone(&store)));
     let hostdo_server = tokio::spawn(Arc::clone(&hostdo).serve(approval_socket, shutdown.clone()));
     let local_attachments = Arc::new(
         LocalAttachmentStore::open(data_dir.join("uploads")).map_err(ServerError::Attachments)?,
     );
-    let voice = Arc::new(VoiceRuntime::new(&data_dir));
     let voice_reaper = voice.spawn_idle_reaper(shutdown.clone());
 
     let context = Arc::new(ServerContext {

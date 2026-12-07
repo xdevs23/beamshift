@@ -124,6 +124,7 @@ pub(crate) struct ModelStore {
     spec: &'static ModelSpec,
     paths: ModelPaths,
     active_download: Mutex<Option<ActiveDownload>>,
+    install_changes: watch::Sender<()>,
 }
 
 impl ModelStore {
@@ -138,7 +139,12 @@ impl ModelStore {
                 models_dir,
             },
             active_download: Mutex::new(None),
+            install_changes: watch::Sender::new(()),
         }
+    }
+
+    pub(crate) fn subscribe_install_changes(&self) -> watch::Receiver<()> {
+        self.install_changes.subscribe()
     }
 
     pub(crate) fn spec(&self) -> &'static ModelSpec {
@@ -171,8 +177,12 @@ impl ModelStore {
             paths: self.paths.clone(),
             shutdown: server_shutdown.clone(),
         };
+        let install_changes = self.install_changes.clone();
         let task = tokio::task::spawn_blocking(move || {
             let outcome = job.run(&progress).map_err(Arc::new);
+            if outcome.is_ok() {
+                install_changes.send_replace(());
+            }
             progress.send_modify(|current| *current = DownloadState::Finished(outcome));
         });
         *active = Some(ActiveDownload {
@@ -241,7 +251,9 @@ impl ModelStore {
                 path: self.paths.install_dir.clone(),
                 source,
             }
-        })
+        })?;
+        self.install_changes.send_replace(());
+        Ok(())
     }
 }
 

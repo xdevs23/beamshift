@@ -42,6 +42,7 @@
     {"component": "IconTrash", "lucide_name": "trash"},
     {"component": "IconCornerUpLeft", "lucide_name": "corner-up-left"},
     {"component": "IconDownload", "lucide_name": "download"},
+    {"component": "IconArrowDownToLine", "lucide_name": "arrow-down-to-line"},
     {"component": "IconLoaderCircle", "lucide_name": "loader-circle"},
     {"component": "IconStatusRecorded", "lucide_name": "circle-dashed", "fixed_class": "!w-3.5 !h-3.5 text-text-muted"},
     {"component": "IconStatusReady", "lucide_name": "circle-dot", "fixed_class": "!w-3.5 !h-3.5 text-info"},

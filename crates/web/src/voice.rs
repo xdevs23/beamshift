@@ -15,6 +15,7 @@ use crate::url_state::Stage;
 use crate::voice_capture::{
     CaptureError, CaptureFrame, CaptureGuard, begin_capture, warn_browser_failure,
 };
+use crate::voice_model_status::VoiceModelStatus;
 
 // Matches TARGET_RATE in the voice-capture worklet served at /assets/voice-worklet.js.
 const WORKLET_OUTPUT_SAMPLE_RATE: u32 = 16_000;
@@ -90,6 +91,7 @@ pub struct VoiceController {
     pub phase: ReadSignal<VoicePhase>,
     pub trigger: ReadSignal<VoiceTrigger>,
     pub level: ReadSignal<f32>,
+    pub model: VoiceModelStatus,
     set_phase: WriteSignal<VoicePhase>,
     set_trigger: WriteSignal<VoiceTrigger>,
     set_level: WriteSignal<f32>,
@@ -98,7 +100,11 @@ pub struct VoiceController {
 }
 
 impl VoiceController {
-    pub fn new(stage: Memo<Stage>, active_tab_id: Memo<Option<String>>) -> Self {
+    pub fn new(
+        stage: Memo<Stage>,
+        active_tab_id: Memo<Option<String>>,
+        voice_rev: ReadSignal<u64>,
+    ) -> Self {
         let (phase, set_phase) = signal(VoicePhase::Idle);
         let (trigger, set_trigger) = signal(VoiceTrigger::Tap);
         let (level, set_level) = signal(0.0_f32);
@@ -106,6 +112,7 @@ impl VoiceController {
             phase,
             trigger,
             level,
+            model: VoiceModelStatus::new(voice_rev),
             set_phase,
             set_trigger,
             set_level,
@@ -288,6 +295,7 @@ impl VoiceController {
         if !self.is_current(id) {
             return;
         }
+        self.record_model_status(&message);
         let preparing = self.phase.with_untracked(VoicePhase::is_preparing);
         match message {
             VoiceServerMessage::Downloading {
@@ -310,6 +318,15 @@ impl VoiceController {
             | VoiceServerMessage::Loading
             | VoiceServerMessage::Listening
             | VoiceServerMessage::Unknown => {}
+        }
+    }
+
+    fn record_model_status(self, message: &VoiceServerMessage) {
+        match message {
+            VoiceServerMessage::Downloading { .. } => self.model.record(false),
+            VoiceServerMessage::Loading | VoiceServerMessage::Listening => self.model.record(true),
+            VoiceServerMessage::Error { .. } => self.model.refresh(),
+            VoiceServerMessage::Done | VoiceServerMessage::Unknown => {}
         }
     }
 

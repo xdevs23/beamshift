@@ -33,6 +33,7 @@ use crate::hostdo_hub::HostdoHub;
 use crate::local_attachments::LocalAttachmentStore;
 use crate::term_ws;
 use crate::vm_files::{self, VmFileBroker};
+use crate::voice_api;
 use crate::voice_ws;
 use crate::ws;
 
@@ -94,6 +95,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
             "/api/tabs/{id}/attachments",
             post(attachments_api::upload_attachment),
         )
+        .route("/api/voice/status", get(voice_api::voice_status))
         .route("/api/fs/browse", get(api::browse_fs))
         .route("/api/vms", get(api::list_vms))
         .route("/api/vms/{vm_id}/stop", post(api::stop_vm))

@@ -2,7 +2,9 @@
 
 use leptos::prelude::*;
 
-use crate::icons::{IconAlertCircle, IconDownload, IconLoaderCircle, IconMic, IconStop};
+use crate::icons::{
+    IconAlertCircle, IconArrowDownToLine, IconDownload, IconLoaderCircle, IconMic, IconStop,
+};
 use crate::styles::{
     BTN, BTN_PRIMARY, COMPANION_DESKTOP_BASE, COMPANION_DESKTOP_BUSY, COMPANION_DESKTOP_IDLE,
     COMPANION_FOCUS, COMPANION_MOBILE_BASE, COMPANION_MOBILE_GLASS, COMPANION_MOTION, ISLAND,
@@ -10,7 +12,10 @@ use crate::styles::{
 };
 use crate::voice::{VoiceController, VoiceFailure, VoicePhase, VoiceTrigger};
 
-const DICTATION_TITLE: &str = "Dictate (click to toggle, or hold Ctrl+Space)";
+const MIC_DOWNLOAD_NOTCH: &str =
+    "flex [clip-path:polygon(0_0,100%_0,100%_36%,70%_36%,70%_60%,54%_69%,54%_100%,0_100%)]";
+const MIC_DOWNLOAD_ARROW: &str =
+    "absolute -right-[3px] -bottom-[2px] !w-[11px] !h-[11px] ![stroke-width:2.55]";
 
 const DESKTOP_LISTENING: &str = "w-auto px-2.5 bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] cursor-pointer";
 const DESKTOP_FAILED: &str =
@@ -130,12 +135,18 @@ fn VoiceButton(
     button_class: Signal<String>,
     children: Children,
 ) -> impl IntoView {
+    let action = Memo::new(move |_| {
+        let needs_download = voice.model.needs_download();
+        voice
+            .phase
+            .with(|phase| VoiceButtonAction::of(phase, needs_download))
+    });
     view! {
         <button
             type="button"
             class=button_class
-            title=DICTATION_TITLE
-            aria-label=move || voice.phase.with(action_label)
+            title=move || action.get().title()
+            aria-label=move || action.get().label()
             on:mousedown=|event| event.prevent_default()
             on:click=move |_| {
                 if let Some(tab_id) = active_tab_id.get_untracked() {
@@ -157,7 +168,13 @@ fn IslandContent(
     let percent = Memo::new(move |_| voice.phase.with(download_percent));
     move || {
         match look.get() {
-        IslandLook::Idle | IslandLook::Failed => view! { <IconMic /> }.into_any(),
+        IslandLook::Idle | IslandLook::Failed => {
+            if voice.model.needs_download() {
+                view! { <MicDownloadIcon /> }.into_any()
+            } else {
+                view! { <IconMic /> }.into_any()
+            }
+        }
         IslandLook::Busy => view! {
             <IconLoaderCircle class="!w-3.5 !h-3.5 motion-safe:animate-[spin_2.4s_linear_infinite]" />
             <span>{move || voice.phase.with(busy_label)}</span>
@@ -191,6 +208,18 @@ fn IslandContent(
             .into_any(),
         },
     }
+    }
+}
+
+#[component]
+fn MicDownloadIcon() -> impl IntoView {
+    view! {
+        <span class="relative inline-flex flex-none w-4 h-4">
+            <span class=MIC_DOWNLOAD_NOTCH>
+                <IconMic />
+            </span>
+            <IconArrowDownToLine class=MIC_DOWNLOAD_ARROW />
+        </span>
     }
 }
 
@@ -275,14 +304,42 @@ fn failure_of(phase: &VoicePhase) -> Option<&VoiceFailure> {
     }
 }
 
-fn action_label(phase: &VoicePhase) -> &'static str {
-    match phase {
-        VoicePhase::Idle | VoicePhase::Error(_) => "Start dictation",
-        VoicePhase::Starting
-        | VoicePhase::Downloading { .. }
-        | VoicePhase::Loading
-        | VoicePhase::Finishing => "Cancel dictation",
-        VoicePhase::Listening => "Stop dictation",
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceButtonAction {
+    DownloadModel,
+    StartDictation,
+    Cancel,
+    Stop,
+}
+
+impl VoiceButtonAction {
+    const fn of(phase: &VoicePhase, needs_model_download: bool) -> Self {
+        match phase {
+            VoicePhase::Idle | VoicePhase::Error(_) if needs_model_download => Self::DownloadModel,
+            VoicePhase::Idle | VoicePhase::Error(_) => Self::StartDictation,
+            VoicePhase::Starting
+            | VoicePhase::Downloading { .. }
+            | VoicePhase::Loading
+            | VoicePhase::Finishing => Self::Cancel,
+            VoicePhase::Listening => Self::Stop,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::DownloadModel => "Download voice model",
+            Self::StartDictation => "Start dictation",
+            Self::Cancel => "Cancel dictation",
+            Self::Stop => "Stop dictation",
+        }
+    }
+
+    const fn title(self) -> &'static str {
+        match self {
+            Self::DownloadModel => "Download voice model to dictate (click or hold Ctrl+Space)",
+            Self::StartDictation => "Dictate (click to toggle, or hold Ctrl+Space)",
+            Self::Cancel | Self::Stop => self.label(),
+        }
     }
 }
 

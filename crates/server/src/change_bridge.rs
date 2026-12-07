@@ -4,15 +4,15 @@ use beamshift_core::change::ChangeTopic;
 use beamshift_ledger::reactive;
 use beamshift_ledger::reactivity::{Consumer, DeferSignal};
 use beamshift_store::TableChange;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::bus::ChangeHub;
 
-/// Pushes a change signal for each topic touched by a committed SQLite transaction and for each
-/// change of the terminal tabs, until `shutdown` is cancelled.
 pub async fn run(
     committed: Consumer<TableChange>,
     tabs_changed: DeferSignal,
+    voice_model_changes: watch::Receiver<()>,
     hub: &ChangeHub,
     shutdown: CancellationToken,
 ) {
@@ -20,6 +20,7 @@ pub async fn run(
         () = shutdown.cancelled() => {}
         () = push_committed_changes(&committed, hub) => {}
         () = push_tab_changes(&tabs_changed, hub) => {}
+        () = push_voice_model_changes(voice_model_changes, hub) => {}
     }
 }
 
@@ -41,5 +42,11 @@ async fn push_tab_changes(tabs_changed: &DeferSignal, hub: &ChangeHub) {
     reactive! {
         tabs_changed.react();
         hub.push(ChangeTopic::Tabs);
+    }
+}
+
+async fn push_voice_model_changes(mut voice_model_changes: watch::Receiver<()>, hub: &ChangeHub) {
+    while voice_model_changes.changed().await.is_ok() {
+        hub.push(ChangeTopic::Voice);
     }
 }

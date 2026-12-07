@@ -9,9 +9,9 @@ use beamshift_contracts::{
     CreateMilestoneRequest, CreateProjectRequest, CreateTaskRelationRequest, CreateTaskRequest,
     CreateTaskSnippetRequest, DecideBoardDraftRequest, DecideHostCommandRequest, FsBrowseResponse,
     HostCommandRecord, HostCommandSnapshotRecord, MilestoneDependencyRecord, MilestoneRecord,
-    OpenTabRequest, OpenTabResponse, ProjectRecord, TabSummary, TaskRecord, TaskRelationRecord,
-    TaskSnippetRecord, UpdateMilestoneRequest, UpdateProjectRequest, UpdateTaskRequest,
-    VmCatalogResponse, VoiceStatusResponse,
+    OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, StopVmResponse,
+    TabSummary, TaskRecord, TaskRelationRecord, TaskSnippetRecord, UpdateMilestoneRequest,
+    UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -133,16 +133,22 @@ pub async fn open_tab(
     receive_json("POST", &url, payload).await
 }
 
+pub async fn open_scratch_tab(
+    payload: &OpenScratchTabRequest,
+) -> Result<OpenTabResponse, ClientApiError> {
+    receive_json("POST", "/api/scratch/tabs", payload).await
+}
+
 pub async fn close_tab(tab_id: &str) -> Result<(), ClientApiError> {
     let encoded_id = encode_path_segment(tab_id);
     let url = format!("/api/tabs/{encoded_id}");
     send_json::<()>("DELETE", &url, None).await
 }
 
-pub async fn stop_vm(vm_id: &str) -> Result<(), ClientApiError> {
+pub async fn stop_vm(vm_id: &str) -> Result<StopVmResponse, ClientApiError> {
     let encoded_id = encode_path_segment(vm_id);
     let url = format!("/api/vms/{encoded_id}/stop");
-    send_json::<()>("POST", &url, None).await
+    request_json("POST", &url).await
 }
 
 pub async fn fetch_board(project_id: &str) -> Result<BoardSnapshot, ClientApiError> {
@@ -307,7 +313,11 @@ async fn receive_json<B: Serialize, R: DeserializeOwned>(
 }
 
 async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, ClientApiError> {
-    let response = execute_request("GET", url, None).await?;
+    request_json("GET", url).await
+}
+
+async fn request_json<T: DeserializeOwned>(method: &str, url: &str) -> Result<T, ClientApiError> {
+    let response = execute_request(method, url, None).await?;
     let body = read_text(&response).await?;
     if !response.ok() {
         return Err(parse_server_error(response.status(), &body));

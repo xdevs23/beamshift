@@ -34,12 +34,16 @@ mod host_commands;
 mod icons;
 mod links;
 mod mobile_keys;
+mod session_actions;
+mod sessions;
 mod shell;
 mod socket;
 mod stages;
 mod styles;
+mod switcher;
 mod terminal;
 mod theme;
+mod tiles;
 mod url_state;
 mod voice;
 mod voice_capture;
@@ -48,7 +52,7 @@ mod voice_model_status;
 mod voice_ui;
 
 use beamshift_contracts::{
-    BoardSnapshot, OpenTabRequest, ProjectRecord, RunningVmSummary, StatusBuckets, TabSummary,
+    BoardSnapshot, ProjectRecord, RunningVmSummary, ScratchSummary, StatusBuckets, TabSummary,
     VmCatalogResponse,
 };
 use leptos::prelude::*;
@@ -62,6 +66,13 @@ use attachments::AttachmentController;
 use board::BoardStage;
 use browser::ProjectFormSheet;
 use host_commands::{HostCommandsCtx, setup_host_commands_loader};
+use session_actions::{
+    SessionActionDeps, build_open_session_callback, build_select_project_callback,
+    build_select_session_callback, build_stop_vm_callback, reconcile_url_with_tabs,
+};
+use sessions::{
+    SessionEntry, SessionRequest, Workspace, collect_sessions, current_unix_secs, is_vm_detached,
+};
 use shell::{
     OpenTabAction, PopoverKind, TerminalBarCtx, TerminalTabsBar, TopIslands, TopIslandsCtx,
     WorkspaceSplit,
@@ -69,9 +80,15 @@ use shell::{
 use socket::{ConnectionState, RevSignals, SocketHandle};
 use stages::{ManagerStage, SupervisionStage, TerminalEmptyStage};
 use styles::POP_SHEET;
+use switcher::{
+    LaunchTarget, PaneView, RowBudget, SwitcherCtx, SwitcherDialog, SwitcherDialogs, SwitcherPane,
+};
 use terminal::TerminalStage;
 use theme::ThemeMode;
-use url_state::{SheetView, Stage, UrlState, recall_project_tab, remember_project_tab};
+use url_state::{
+    SheetView, Stage, UrlState, order_projects_by_recent, promote_recent_project,
+    recall_recent_projects, remember_project_tab, remember_recent_projects,
+};
 use voice::VoiceController;
 use voice_hotkey::install_voice_hotkey;
 
@@ -106,10 +123,11 @@ fn App() -> impl IntoView {
     let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
     let (projects, set_projects) = signal(Vec::<ProjectRecord>::new());
     let (projects_loaded, set_projects_loaded) = signal(false);
-    let (tabs, set_tabs) = signal(Vec::<TabSummary>::new());
+    let recent_project_ids = RwSignal::new(recall_recent_projects());
+    let (all_tabs, set_all_tabs) = signal(Vec::<TabSummary>::new());
     let (board, set_board) = signal(Option::<BoardSnapshot>::None);
     let (open_popover, set_open_popover) = signal(PopoverKind::None);
-    let (vm_catalog, set_vm_catalog) = signal(Option::<VmCatalogResponse>::None);
+    let (all_vms, set_all_vms) = signal(Option::<VmCatalogResponse>::None);
     let (vm_loading, set_vm_loading) = signal(false);
     let (stopping_vm, set_stopping_vm) = signal(false);
     let (toast, set_toast) = signal(Option::<ToastMessage>::None);
@@ -134,10 +152,16 @@ fn App() -> impl IntoView {
     let _url_sync = Effect::new(move |_| url_state.get().write_replace());
     let _theme_sync = Effect::new(move |_| theme.get().persist_and_apply());
 
+    let recent_projects = Memo::new(move |_| {
+        projects
+            .with(|list| recent_project_ids.with(|recent| order_projects_by_recent(list, recent)))
+    });
+
     setup_projects_loader(
         projects_rev,
         url_state,
         set_url_state,
+        recent_project_ids,
         set_projects,
         set_projects_loaded,
         show_toast,
@@ -146,8 +170,16 @@ fn App() -> impl IntoView {
         build_project_created_callback(set_projects, set_projects_rev, set_url_state);
 
     let active_project = Memo::new(move |_| {
-        let list = projects.get();
-        let wanted = url_state.get().project;
+        let (wanted, in_scratch) = url_state.with(|state| {
+            (
+                state.project_id().map(str::to_owned),
+                state.scratch_tab().is_some(),
+            )
+        });
+        if in_scratch {
+            return None;
+        }
+        let list = recent_projects.get();
         if let Some(id) = wanted
             && let Some(found) = list.iter().find(|project| project.id == id)
         {
@@ -156,22 +188,57 @@ fn App() -> impl IntoView {
         list.into_iter().next()
     });
 
-    setup_tabs_loader(
-        tabs_rev,
-        active_project,
+    let workspace = Memo::new(move |_| {
+        if url_state.with(|state| state.scratch_tab().is_some()) {
+            return Workspace::Scratch;
+        }
+        active_project
+            .get()
+            .map_or(Workspace::Empty, Workspace::Project)
+    });
+
+    let tabs = Memo::new(move |_| {
+        workspace.with(|current| {
+            all_tabs.with(|list| {
+                list.iter()
+                    .filter(|tab| current.owns_tab(tab))
+                    .cloned()
+                    .collect::<Vec<TabSummary>>()
+            })
+        })
+    });
+
+    let switcher_dialog = RwSignal::new(Option::<SwitcherDialog>::None);
+    let session_deps = SessionActionDeps {
         url_state,
         set_url_state,
-        set_tabs,
+        set_open_popover,
+        switcher_dialog,
+        all_tabs,
+        recent_projects,
+        set_tabs_rev,
+        show_toast,
+    };
+
+    setup_tabs_loader(
+        tabs_rev,
+        projects_loaded,
+        set_all_tabs,
+        active_project,
+        session_deps,
         show_toast,
     );
+    let current_stage = Memo::new(move |_| url_state.with(UrlState::stage));
     setup_vms_loader(
         tabs_rev,
-        active_project,
-        url_state,
-        set_vm_catalog,
+        current_stage,
+        open_popover,
+        set_all_vms,
         set_vm_loading,
+        show_toast,
     );
     setup_board_loader(board_rev, active_project, set_board, show_toast);
+    setup_recent_project_tracking(active_project, projects, recent_project_ids);
 
     let open_task_count = Memo::new(move |_| {
         board.get().map_or(0, |snapshot| {
@@ -185,55 +252,87 @@ fn App() -> impl IntoView {
     });
 
     let active_tab = Memo::new(move |_| {
-        let project_id = active_project.get().map(|project| project.id)?;
+        let (wanted_tab, wanted_scratch) = url_state.with(|state| {
+            (
+                state.project_tab().map(str::to_owned),
+                state.scratch_tab().map(str::to_owned),
+            )
+        });
+        if let Some(scratch_tab) = wanted_scratch {
+            return all_tabs.with(|list| {
+                list.iter()
+                    .find(|tab| tab.id == scratch_tab && tab.owner.scratch().is_some())
+                    .cloned()
+            });
+        }
         let list = tabs.get();
-        let wanted = url_state.get().tab;
-        if let Some(id) = wanted
-            && let Some(found) = list
-                .iter()
-                .find(|tab| tab.id == id && tab.project_id == project_id)
+        if let Some(id) = wanted_tab
+            && let Some(found) = list.iter().find(|tab| tab.id == id)
         {
             return Some(found.clone());
         }
-        list.into_iter()
-            .rev()
-            .find(|tab| tab.project_id == project_id)
+        list.into_iter().next_back()
     });
 
     let _remember_tab = Effect::new(move |_| {
-        let state = url_state.get();
-        if state.stage == Stage::Terminal
+        if current_stage.get() == Stage::Terminal
             && let Some(tab) = active_tab.get()
+            && let Some(project_id) = tab.owner.project_id()
         {
-            remember_project_tab(&tab.project_id, &tab.id);
+            remember_project_tab(project_id, &tab.id);
         }
     });
 
     let active_tab_id = Memo::new(move |_| active_tab.get().map(|tab| tab.id));
-    let current_stage = Memo::new(move |_| url_state.with(|state| state.stage));
+    let active_scratch = Memo::new(move |_| {
+        active_tab
+            .get()
+            .and_then(|tab| tab.owner.scratch().cloned())
+    });
     let has_project = Memo::new(move |_| active_project.get().is_some());
+    let can_open_session = Memo::new(move |_| workspace.get() != Workspace::Empty);
     let detached_vms = Memo::new(move |_| {
-        let open_tabs = tabs.get();
-        vm_catalog.get().map_or_else(Vec::new, |catalog| {
-            catalog
-                .running
-                .into_iter()
-                .filter(|vm| {
-                    !open_tabs
-                        .iter()
-                        .any(|tab| tab.vm_id.as_deref() == Some(vm.id.as_str()))
+        workspace.with(|current| {
+            all_tabs.with(|open_tabs| {
+                all_vms.with(|catalog| {
+                    catalog.as_ref().map_or_else(Vec::new, |catalog| {
+                        catalog
+                            .running
+                            .iter()
+                            .filter(|vm| current.owns_vm(vm) && is_vm_detached(vm, open_tabs))
+                            .cloned()
+                            .collect::<Vec<RunningVmSummary>>()
+                    })
                 })
-                .collect::<Vec<RunningVmSummary>>()
+            })
         })
     });
     let has_detached_vms = Memo::new(move |_| !detached_vms.get().is_empty());
+    let sessions = Memo::new(move |_| {
+        projects.with(|project_list| {
+            all_tabs.with(|tab_list| {
+                all_vms.with(|catalog| {
+                    let running = catalog
+                        .as_ref()
+                        .map_or(&[][..], |catalog| catalog.running.as_slice());
+                    collect_sessions(tab_list, running, project_list, current_unix_secs())
+                })
+            })
+        })
+    });
 
     let voice = VoiceController::new(current_stage, active_tab_id, voice_rev);
     let attachments = AttachmentController::new(current_stage, active_tab_id, show_toast);
     install_voice_hotkey(voice, url_state, active_tab_id);
 
-    setup_title_sync(active_project);
-    install_window_listeners(open_popover, set_open_popover, url_state, set_url_state);
+    setup_title_sync(workspace, active_scratch);
+    install_window_listeners(
+        open_popover,
+        set_open_popover,
+        switcher_dialog,
+        url_state,
+        set_url_state,
+    );
 
     let open_add_project = Callback::new(move |()| {
         set_open_popover.set(PopoverKind::None);
@@ -251,17 +350,37 @@ fn App() -> impl IntoView {
         });
     });
 
-    let toggle_new_tab = build_toggle_new_tab(
+    let open_session = build_open_session_callback(session_deps);
+    let select_session: Callback<SessionEntry> =
+        build_select_session_callback(session_deps, open_session);
+    let select_project = build_select_project_callback(session_deps);
+
+    let switcher = SwitcherCtx {
+        projects: recent_projects,
+        sessions,
+        active_project,
+        active_tab_id,
+        vm_catalog: all_vms,
+        vm_loading,
         open_popover,
         set_open_popover,
-        active_project,
-        set_vm_catalog,
-        set_vm_loading,
-        show_toast,
-    );
+        pane: RwSignal::new(PaneView::opened(SwitcherPane::Main)),
+        dialog: switcher_dialog,
+        budget: RwSignal::new(RowBudget::STARTING),
+        select_project,
+        select_session,
+        open_session,
+        add_project: open_add_project,
+        edit_project: open_edit_project,
+    };
 
-    let on_open_tab =
-        build_open_tab_callback(active_project, set_open_popover, set_url_state, show_toast);
+    let toggle_new_tab = build_toggle_new_tab(open_popover, set_open_popover, workspace, switcher);
+    let on_open_tab = build_open_tab_callback(active_project, set_open_popover, open_session);
+    let on_attach_vm = Callback::new(move |vm_id: String| {
+        if let Some(owner) = workspace.with_untracked(Workspace::session_owner) {
+            open_session.run(SessionRequest::AttachVm { owner, vm_id });
+        }
+    });
 
     let on_close_tab = Callback::new(move |tab_id: String| {
         spawn_local(async move {
@@ -271,8 +390,7 @@ fn App() -> impl IntoView {
         });
     });
 
-    let on_stop_vm =
-        build_stop_vm_callback(stopping_vm, set_stopping_vm, set_open_popover, show_toast);
+    let on_stop_vm = build_stop_vm_callback(session_deps, stopping_vm, set_stopping_vm);
 
     let close_popovers = Callback::new(move |()| {
         if open_popover.get_untracked() != PopoverKind::None {
@@ -281,8 +399,8 @@ fn App() -> impl IntoView {
     });
 
     let top_ctx = TopIslandsCtx {
-        projects,
-        active_project,
+        workspace,
+        active_scratch,
         tabs,
         active_tab,
         detached_vms,
@@ -297,13 +415,11 @@ fn App() -> impl IntoView {
         set_theme,
         host_commands,
         stopping_vm,
-        add_project: open_add_project,
-        edit_project: open_edit_project,
         stop_vm: on_stop_vm,
     };
 
     let term_bar_ctx = TerminalBarCtx {
-        active_project,
+        can_open_session,
         tabs,
         active_tab,
         detached_vms,
@@ -311,10 +427,11 @@ fn App() -> impl IntoView {
         set_url_state,
         open_popover,
         set_open_popover,
-        vm_catalog,
+        vm_catalog: all_vms,
         vm_loading,
         toggle_new_tab,
         open_tab: on_open_tab,
+        attach_vm: on_attach_vm,
         close_tab: on_close_tab,
     };
 
@@ -375,7 +492,7 @@ fn App() -> impl IntoView {
                 .into_any(),
             }}
 
-            <TopIslands ctx=top_ctx />
+            <TopIslands ctx=top_ctx switcher=switcher />
             <TerminalTabsBar ctx=term_bar_ctx attachments=attachments voice=voice />
         </WorkspaceSplit>
 
@@ -386,6 +503,8 @@ fn App() -> impl IntoView {
             on_project_created=on_project_created
             on_toast=show_toast
         />
+
+        <SwitcherDialogs ctx=switcher />
 
         <ToastBanner toast=toast url_state=url_state />
     }
@@ -399,7 +518,7 @@ fn ToastBanner(
     view! {
         <Show when=move || toast.get().is_some()>
             {move || {
-                let is_terminal = url_state.get().stage == Stage::Terminal;
+                let is_terminal = url_state.with(UrlState::stage) == Stage::Terminal;
                 toast.get().map(|item| {
                     let placement = if is_terminal {
                         "bottom-[72px] max-md:bottom-auto max-md:top-[66px]"
@@ -438,10 +557,7 @@ fn build_project_created_callback(
             }
         });
         set_projects_rev.update(|rev| *rev = rev.wrapping_add(1));
-        set_url_state.update(|state| {
-            state.switch_project(Some(id));
-            state.tab = None;
-        });
+        set_url_state.update(|state| state.switch_project(Some(id)));
     })
 }
 
@@ -477,6 +593,7 @@ fn setup_projects_loader(
     projects_rev: ReadSignal<u64>,
     url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
+    recent_project_ids: RwSignal<Vec<String>>,
     set_projects: WriteSignal<Vec<ProjectRecord>>,
     set_projects_loaded: WriteSignal<bool>,
     show_toast: Callback<(String, bool)>,
@@ -490,13 +607,20 @@ fn setup_projects_loader(
             }
             match fetched {
                 Ok(list) => {
-                    let selected_valid = url_state
-                        .get_untracked()
-                        .project
-                        .as_deref()
-                        .is_some_and(|wanted| list.iter().any(|item| item.id == wanted));
-                    if !selected_valid {
-                        let fallback = list.first().map(|item| item.id.clone());
+                    let (selected_valid, in_scratch) = url_state.with_untracked(|state| {
+                        (
+                            state
+                                .project_id()
+                                .is_some_and(|wanted| list.iter().any(|item| item.id == wanted)),
+                            state.scratch_tab().is_some(),
+                        )
+                    });
+                    if !selected_valid && !in_scratch {
+                        let fallback = recent_project_ids
+                            .with_untracked(|recent| order_projects_by_recent(&list, recent))
+                            .into_iter()
+                            .next()
+                            .map(|item| item.id);
                         set_url_state.update(|current| current.switch_project(fallback));
                     }
                     set_projects.set(list);
@@ -511,48 +635,57 @@ fn setup_projects_loader(
     });
 }
 
-fn setup_tabs_loader(
-    tabs_rev: ReadSignal<u64>,
+fn setup_recent_project_tracking(
     active_project: Memo<Option<ProjectRecord>>,
-    url_state: ReadSignal<UrlState>,
-    set_url_state: WriteSignal<UrlState>,
-    set_tabs: WriteSignal<Vec<TabSummary>>,
-    show_toast: Callback<(String, bool)>,
+    projects: ReadSignal<Vec<ProjectRecord>>,
+    recent_project_ids: RwSignal<Vec<String>>,
 ) {
-    let _loader = Effect::new(move |_| {
-        let _rev = tabs_rev.get();
-        let project_id = active_project.get().map(|project| project.id);
-        let Some(pid) = project_id else {
-            set_tabs.set(Vec::new());
+    let _tracking = Effect::new(move |_| {
+        let Some(project_id) =
+            active_project.with(|active| active.as_ref().map(|project| project.id.clone()))
+        else {
             return;
         };
+        let next: Vec<String> = projects.with(|known| {
+            recent_project_ids.with_untracked(|recent| {
+                promote_recent_project(recent, &project_id)
+                    .into_iter()
+                    .filter(|id| known.iter().any(|project| project.id == *id))
+                    .collect()
+            })
+        });
+        if recent_project_ids.with_untracked(|recent| *recent != next) {
+            remember_recent_projects(&next);
+            recent_project_ids.set(next);
+        }
+    });
+}
+
+fn setup_tabs_loader(
+    tabs_rev: ReadSignal<u64>,
+    projects_loaded: ReadSignal<bool>,
+    set_all_tabs: WriteSignal<Vec<TabSummary>>,
+    active_project: Memo<Option<ProjectRecord>>,
+    session_deps: SessionActionDeps,
+    show_toast: Callback<(String, bool)>,
+) {
+    let req_seq = RwSignal::new(0_u64);
+    let _loader = Effect::new(move |_| {
+        tabs_rev.track();
+        let reconcile = projects_loaded.get();
+        let request = req_seq.get_untracked().wrapping_add(1);
+        req_seq.set(request);
         spawn_local(async move {
-            match api::fetch_tabs(Some(&pid)).await {
+            let fetched = api::fetch_tabs(None).await;
+            if req_seq.get_untracked() != request {
+                return;
+            }
+            match fetched {
                 Ok(list) => {
-                    if active_project
-                        .get_untracked()
-                        .is_none_or(|project| project.id != pid)
-                    {
-                        return;
+                    set_all_tabs.set(list);
+                    if reconcile {
+                        reconcile_url_with_tabs(session_deps, active_project.get_untracked());
                     }
-                    let current = url_state.get_untracked();
-                    let tab_valid = current
-                        .tab
-                        .as_deref()
-                        .is_some_and(|wanted| list.iter().any(|item| item.id == wanted));
-                    if !tab_valid {
-                        let fallback = if current.stage == Stage::Terminal {
-                            recall_project_tab(&pid)
-                                .filter(|remembered| list.iter().any(|item| item.id == *remembered))
-                                .or_else(|| list.last().map(|item| item.id.clone()))
-                        } else {
-                            None
-                        };
-                        if current.tab != fallback {
-                            set_url_state.update(|state| state.tab = fallback);
-                        }
-                    }
-                    set_tabs.set(list);
                 }
                 Err(err) => show_toast.run((err.to_string(), true)),
             }
@@ -562,36 +695,50 @@ fn setup_tabs_loader(
 
 fn setup_vms_loader(
     tabs_rev: ReadSignal<u64>,
-    active_project: Memo<Option<ProjectRecord>>,
-    url_state: ReadSignal<UrlState>,
-    set_vm_catalog: WriteSignal<Option<VmCatalogResponse>>,
+    current_stage: Memo<Stage>,
+    open_popover: ReadSignal<PopoverKind>,
+    set_all_vms: WriteSignal<Option<VmCatalogResponse>>,
     set_vm_loading: WriteSignal<bool>,
+    show_toast: Callback<(String, bool)>,
 ) {
-    let _loader = Effect::new(move |_| {
-        let _rev = tabs_rev.get();
-        let _in_terminal = url_state.get().stage == Stage::Terminal;
-        let project_id = active_project.get().map(|project| project.id);
-        let Some(pid) = project_id else {
-            set_vm_catalog.set(None);
-            return;
-        };
+    let latest_request = StoredValue::new(0_u64);
+    let load = move |report_errors: bool| {
+        let request = latest_request.get_value().wrapping_add(1);
+        latest_request.set_value(request);
         set_vm_loading.set(true);
         spawn_local(async move {
-            match api::fetch_vms(Some(&pid)).await {
-                Ok(catalog) => {
-                    if active_project
-                        .get_untracked()
-                        .is_some_and(|project| project.id == pid)
-                    {
-                        set_vm_catalog.set(Some(catalog));
-                    }
-                    set_vm_loading.set(false);
-                }
-                Err(_) => {
-                    set_vm_loading.set(false);
-                }
+            let fetched = api::fetch_vms(None).await;
+            if latest_request.get_value() != request {
+                return;
+            }
+            set_vm_loading.set(false);
+            match fetched {
+                Ok(catalog) => set_all_vms.set(Some(catalog)),
+                Err(err) if report_errors => show_toast.run((err.to_string(), true)),
+                Err(err) => leptos::logging::warn!("could not refresh running VMs: {err}"),
             }
         });
+    };
+
+    let in_terminal = Memo::new(move |_| current_stage.get() == Stage::Terminal);
+    let _loader = Effect::new(move |_| {
+        tabs_rev.track();
+        in_terminal.track();
+        load(false);
+    });
+
+    let lists_vms = Memo::new(move |_| {
+        matches!(
+            open_popover.get(),
+            PopoverKind::Projects | PopoverKind::NewTab
+        )
+    });
+    let _refresh_on_open = Effect::new(move |previous: Option<bool>| {
+        let open = lists_vms.get();
+        if open && previous == Some(false) {
+            load(true);
+        }
+        open
     });
 }
 
@@ -621,14 +768,19 @@ fn count_open_tasks(buckets: &StatusBuckets) -> usize {
     buckets.recorded.len() + buckets.ready.len() + buckets.in_progress.len()
 }
 
-fn setup_title_sync(active_project: Memo<Option<ProjectRecord>>) {
+fn setup_title_sync(workspace: Memo<Workspace>, active_scratch: Memo<Option<ScratchSummary>>) {
     let _sync = Effect::new(move |_| {
         if let Some(window) = web_sys::window()
             && let Some(document) = window.document()
         {
-            let title = active_project.get().map_or_else(
+            let place = match workspace.get() {
+                Workspace::Project(project) => Some(project.name),
+                Workspace::Scratch => active_scratch.get().map(|scratch| scratch.name),
+                Workspace::Empty => None,
+            };
+            let title = place.map_or_else(
                 || String::from("Beamshift"),
-                |project| format!("{} · Beamshift", project.name),
+                |name| format!("{name} · Beamshift"),
             );
             document.set_title(&title);
         }
@@ -638,134 +790,52 @@ fn setup_title_sync(active_project: Memo<Option<ProjectRecord>>) {
 fn build_toggle_new_tab(
     open_popover: ReadSignal<PopoverKind>,
     set_open_popover: WriteSignal<PopoverKind>,
-    active_project: Memo<Option<ProjectRecord>>,
-    set_vm_catalog: WriteSignal<Option<VmCatalogResponse>>,
-    set_vm_loading: WriteSignal<bool>,
-    show_toast: Callback<(String, bool)>,
+    workspace: Memo<Workspace>,
+    switcher: SwitcherCtx,
 ) -> Callback<()> {
     Callback::new(move |()| {
-        if open_popover.get_untracked() == PopoverKind::NewTab {
-            set_open_popover.set(PopoverKind::None);
+        if workspace.with_untracked(|current| *current == Workspace::Scratch) {
+            switcher.open_at(SwitcherPane::ChooseHarness(LaunchTarget::Scratch));
             return;
         }
-        set_open_popover.set(PopoverKind::NewTab);
-        set_vm_loading.set(true);
-        let project_id = active_project.get_untracked().map(|project| project.id);
-        spawn_local(async move {
-            match api::fetch_vms(project_id.as_deref()).await {
-                Ok(catalog) => {
-                    set_vm_catalog.set(Some(catalog));
-                    set_vm_loading.set(false);
-                }
-                Err(err) => {
-                    set_vm_loading.set(false);
-                    show_toast.run((err.to_string(), true));
-                }
-            }
-        });
+        let next = if open_popover.get_untracked() == PopoverKind::NewTab {
+            PopoverKind::None
+        } else {
+            PopoverKind::NewTab
+        };
+        set_open_popover.set(next);
     })
 }
 
 fn build_open_tab_callback(
     active_project: Memo<Option<ProjectRecord>>,
     set_open_popover: WriteSignal<PopoverKind>,
-    set_url_state: WriteSignal<UrlState>,
-    show_toast: Callback<(String, bool)>,
+    open_session: Callback<SessionRequest>,
 ) -> Callback<OpenTabAction> {
     Callback::new(move |action: OpenTabAction| {
-        set_open_popover.set(PopoverKind::None);
         let Some(project) = active_project.get_untracked() else {
-            return;
-        };
-        let (cols, rows) = estimate_viewport_size();
-        let request = match &action {
-            OpenTabAction::Launch { entrypoint, .. } => OpenTabRequest::Launch {
-                entrypoint: entrypoint.clone(),
-                cols,
-                rows,
-            },
-            OpenTabAction::Attach { vm_id } => OpenTabRequest::Attach {
-                vm_id: vm_id.clone(),
-                cols,
-                rows,
-            },
-            OpenTabAction::Local { .. } => OpenTabRequest::Local { cols, rows },
-        };
-        let label = match action {
-            OpenTabAction::Launch { label, .. } => format!("Starting {label}…"),
-            OpenTabAction::Attach { vm_id } => format!("Attaching {vm_id}…"),
-            OpenTabAction::Local { label } => format!("Opening {label}…"),
-        };
-
-        spawn_local(async move {
-            match api::open_tab(&project.id, &request).await {
-                Ok(opened) => {
-                    set_url_state.update(|current| {
-                        current.enter_stage(Stage::Terminal);
-                        current.tab = Some(opened.id);
-                        current.view = SheetView::None;
-                    });
-                    show_toast.run((label, false));
-                }
-                Err(err) => show_toast.run((err.to_string(), true)),
-            }
-        });
-    })
-}
-
-fn build_stop_vm_callback(
-    stopping_vm: ReadSignal<bool>,
-    set_stopping_vm: WriteSignal<bool>,
-    set_open_popover: WriteSignal<PopoverKind>,
-    show_toast: Callback<(String, bool)>,
-) -> Callback<String> {
-    Callback::new(move |vm_id: String| {
-        if stopping_vm.get_untracked() {
-            return;
-        }
-        set_stopping_vm.set(true);
-        spawn_local(async move {
-            let result = api::stop_vm(&vm_id).await;
-            set_stopping_vm.set(false);
             set_open_popover.set(PopoverKind::None);
-            match result {
-                Ok(()) => show_toast.run((format!("Stopped VM {vm_id}"), false)),
-                Err(err) => show_toast.run((err.to_string(), true)),
-            }
-        });
+            return;
+        };
+        let request = match action {
+            OpenTabAction::Launch { entrypoint, label } => SessionRequest::LaunchVm {
+                owner: sessions::SessionOwner::Project(project.id),
+                entrypoint,
+                label,
+            },
+            OpenTabAction::Local { label } => SessionRequest::HostShell {
+                project_id: project.id,
+                label,
+            },
+        };
+        open_session.run(request);
     })
-}
-
-fn estimate_viewport_size() -> (u16, u16) {
-    let Some(window) = web_sys::window() else {
-        return (120, 34);
-    };
-    let width = window
-        .inner_width()
-        .ok()
-        .and_then(|val| val.as_f64())
-        .unwrap_or(1200.0);
-    let height = window
-        .inner_height()
-        .ok()
-        .and_then(|val| val.as_f64())
-        .unwrap_or(800.0);
-    let usable_w = (width - 48.0).max(320.0);
-    let usable_h = (height - 158.0).max(180.0);
-    let cols = format!("{:.0}", (usable_w / 7.0).floor())
-        .parse::<u16>()
-        .unwrap_or(120)
-        .clamp(40, 300);
-    let rows = format!("{:.0}", (usable_h / 18.0).floor())
-        .parse::<u16>()
-        .unwrap_or(34)
-        .clamp(12, 120);
-    (cols, rows)
 }
 
 fn install_window_listeners(
     open_popover: ReadSignal<PopoverKind>,
     set_open_popover: WriteSignal<PopoverKind>,
+    switcher_dialog: RwSignal<Option<SwitcherDialog>>,
     url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
 ) {
@@ -777,13 +847,12 @@ fn install_window_listeners(
         if event.key() != "Escape" {
             return;
         }
-        if open_popover.get_untracked() != PopoverKind::None {
+        if switcher_dialog.get_untracked().is_some() {
+            switcher_dialog.set(None);
+        } else if open_popover.get_untracked() != PopoverKind::None {
             set_open_popover.set(PopoverKind::None);
-        } else if url_state.get_untracked().view != SheetView::None {
-            set_url_state.update(|current| {
-                current.view = SheetView::None;
-                current.edit_project = None;
-            });
+        } else if url_state.with_untracked(|state| state.view != SheetView::None) {
+            set_url_state.update(UrlState::close_sheet);
         }
     });
     let _key_listener =

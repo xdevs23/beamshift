@@ -24,7 +24,7 @@ pub fn create_private_dir(dir: &Path) -> io::Result<PreviousAccess> {
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)?;
     }
-    if let Err(err) = DirBuilder::new().mode(OWNER_ONLY_DIR_MODE).create(dir)
+    if let Err(err) = create_new_private_dir(dir)
         && err.kind() != io::ErrorKind::AlreadyExists
     {
         return Err(err);
@@ -33,7 +33,15 @@ pub fn create_private_dir(dir: &Path) -> io::Result<PreviousAccess> {
     if !metadata.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
-    restrict_to_owner(dir, &metadata, OWNER_ONLY_DIR_MODE)
+    restrict_dir_to_owner(dir, &metadata)
+}
+
+pub fn create_new_private_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().mode(OWNER_ONLY_DIR_MODE).create(dir)
+}
+
+pub fn restrict_dir_to_owner(dir: &Path, metadata: &Metadata) -> io::Result<PreviousAccess> {
+    restrict_to_owner(dir, metadata, OWNER_ONLY_DIR_MODE)
 }
 
 pub fn read_private_file(path: &Path) -> io::Result<PrivateFileContent> {

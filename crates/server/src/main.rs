@@ -23,6 +23,8 @@ mod hostdo_wire;
 mod local_attachments;
 mod private_files;
 mod routes;
+mod scratch;
+mod scratch_cleanup;
 mod tcp_listener;
 mod term_ws;
 mod tls;
@@ -44,13 +46,14 @@ use axum::Router;
 use beamshift_core::change::ChangeBus;
 use beamshift_core::host_command::HostCommandStore;
 use beamshift_core::store::Database;
-use beamshift_pty::{ClipboardLifecycle, PtyRuntime, VmToolchain};
+use beamshift_pty::{ClipboardLifecycle, PtyRuntime, TabExitHook, VmToolchain};
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
 use clap::Parser;
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
 use tokio::signal;
+use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
@@ -62,6 +65,7 @@ use hostdo_hub::HostdoHub;
 use hostdo_listener::ApprovalSocket;
 use local_attachments::LocalAttachmentStore;
 use routes::{ServerContext, build_router};
+use scratch_cleanup::ScratchCleanup;
 use tcp_listener::bind_tcp_listener;
 use vm_bridge::VmBridgeListener;
 use vm_files::VmFileBroker;
@@ -118,6 +122,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
 
     let store = Arc::new(SqliteStore::open(&data_dir).map_err(ServerError::Store)?);
     let status = store.status().map_err(ServerError::Store)?;
+    sweep_inactive_scratch_dirs(Arc::clone(&store)).await;
     let (bus, tabs_changed) = ChangeHub::new();
     let bus = Arc::new(bus);
     let bus_trait: Arc<dyn ChangeBus> = bus.clone();
@@ -131,10 +136,13 @@ async fn run(args: Args) -> Result<(), ServerError> {
         data_dir.join("clipboard-runtime"),
     ));
     let clipboard_lifecycle: Arc<dyn ClipboardLifecycle> = clipboard.clone();
+    let scratch_cleanup = Arc::new(ScratchCleanup::new(Arc::clone(&store)));
+    let tab_exit_hook: Arc<dyn TabExitHook> = scratch_cleanup.clone();
     let pty = Arc::new(PtyRuntime::new(
         toolchain,
         bus_trait,
         Some(clipboard_lifecycle),
+        tab_exit_hook,
     ));
     let shutdown = CancellationToken::new();
     let shutdown_watcher = tokio::spawn(watch_shutdown_signal(shutdown.clone())?);
@@ -158,6 +166,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let context = Arc::new(ServerContext {
         store: Arc::clone(&store),
         pty: Arc::clone(&pty),
+        scratch_cleanup,
         bus,
         clipboard: Arc::clone(&clipboard),
         vm_files: Arc::new(VmFileBroker::new()),
@@ -205,6 +214,14 @@ async fn run(args: Args) -> Result<(), ServerError> {
         error!(%err, "shutdown signal watcher task ended abnormally");
     }
     serve_result
+}
+
+async fn sweep_inactive_scratch_dirs(store: Arc<SqliteStore>) {
+    if let Err(err) =
+        task::spawn_blocking(move || scratch_cleanup::sweep_inactive_scratch_dirs(&store)).await
+    {
+        error!(%err, "scratch folder cleanup task ended abnormally");
+    }
 }
 
 async fn serve_router(

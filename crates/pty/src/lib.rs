@@ -24,7 +24,7 @@ use beamshift_contracts::{ClipboardOp, TermRow, TermServerMessage};
 use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{
-    LaunchSpec, TabId, TabKind, TabMeta, TabState, TerminalBackend, TerminalSize,
+    LaunchSpec, TabId, TabKind, TabMeta, TabOwner, TabState, TerminalBackend, TerminalSize,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{Notify, broadcast, watch};
@@ -57,6 +57,10 @@ pub trait ClipboardLifecycle: Send + Sync {
     fn release_tab(&self, tab_id: &TabId);
 }
 
+pub trait TabExitHook: Send + Sync {
+    fn tab_exited(&self, meta: &TabMeta);
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct VmToolchain {
     pub agentic_vm_flake: Option<String>,
@@ -87,6 +91,7 @@ pub struct PtyRuntime {
     toolchain: VmToolchain,
     bus: Arc<dyn ChangeBus>,
     clipboard: Option<Arc<dyn ClipboardLifecycle>>,
+    exit_hook: Arc<dyn TabExitHook>,
     sessions: Arc<Mutex<HashMap<TabId, Arc<SessionHandle>>>>,
     background_boots: Arc<Mutex<HashMap<TabId, Arc<SessionHandle>>>>,
 }
@@ -97,11 +102,13 @@ impl PtyRuntime {
         toolchain: VmToolchain,
         bus: Arc<dyn ChangeBus>,
         clipboard: Option<Arc<dyn ClipboardLifecycle>>,
+        exit_hook: Arc<dyn TabExitHook>,
     ) -> Self {
         Self {
             toolchain,
             bus,
             clipboard,
+            exit_hook,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             background_boots: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -181,7 +188,7 @@ impl PtyRuntime {
     ) -> Result<(CommandBuilder, String), PtyError> {
         match spec {
             LaunchSpec::LaunchVm {
-                project_path,
+                workdir,
                 entrypoint,
                 ..
             } => {
@@ -207,7 +214,7 @@ impl PtyRuntime {
                     });
                 };
 
-                cmd.cwd(project_path);
+                cmd.cwd(workdir);
                 cmd.env("TERM", "xterm-256color");
                 cmd.env("COLORTERM", "truecolor");
                 if let Some(file_path) = clipboard_host_file {
@@ -287,7 +294,7 @@ impl TerminalBackend for PtyRuntime {
         let mut list = Vec::with_capacity(handles.len());
         for handle in handles {
             let meta = lock_unpoison(&handle.inner).meta.clone();
-            if project_id.is_none_or(|wanted| &meta.project_id == wanted) {
+            if project_id.is_none_or(|wanted| meta.owner.project_id() == Some(wanted)) {
                 list.push(meta);
             }
         }
@@ -311,9 +318,9 @@ impl TerminalBackend for PtyRuntime {
         let created_at = unix_millis_now()?;
         let tab_id = TabId::new(Uuid::new_v4().to_string());
         let (command, command_label) = self.prepare_clipboard_command(&tab_id, &spec)?;
-        let (meta, watch_project_path) = build_initial_meta(spec, tab_id.clone(), created_at);
+        let (meta, watch_workdir) = build_initial_meta(spec, tab_id.clone(), created_at);
 
-        let prior_vm_ids = watch_project_path
+        let prior_vm_ids = watch_workdir
             .as_deref()
             .map(registry::live_vm_ids_for_project)
             .unwrap_or_default();
@@ -363,7 +370,7 @@ impl TerminalBackend for PtyRuntime {
         let dims = GridDimensions::from_terminal_size(size);
         let term = Term::new(TermConfig::default(), &dims, event_proxy);
 
-        let is_launch = watch_project_path.is_some();
+        let is_launch = watch_workdir.is_some();
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
         let clipboard_stores = watch::Sender::new(None);
         let notify = Arc::new(Notify::new());
@@ -376,7 +383,7 @@ impl TerminalBackend for PtyRuntime {
                 killer,
                 last_size: size,
                 last_rows: Vec::new(),
-                watch_project_path,
+                watch_workdir,
                 prior_vm_ids,
                 boot_phase: if is_launch {
                     BootPhase::Booting
@@ -404,6 +411,7 @@ impl TerminalBackend for PtyRuntime {
             event_queue,
             bus: Arc::clone(&self.bus),
             clipboard: self.clipboard.clone(),
+            exit_hook: Arc::clone(&self.exit_hook),
             background_boots: Arc::clone(&self.background_boots),
         });
 
@@ -635,7 +643,7 @@ struct SessionInner {
     killer: Box<dyn ChildKiller + Send + Sync>,
     last_size: TerminalSize,
     last_rows: Vec<TermRow>,
-    watch_project_path: Option<String>,
+    watch_workdir: Option<String>,
     prior_vm_ids: HashSet<String>,
     boot_phase: BootPhase,
     closed: bool,
@@ -698,6 +706,7 @@ struct ReaderContext {
     event_queue: Arc<Mutex<Vec<TermSideEffect>>>,
     bus: Arc<dyn ChangeBus>,
     clipboard: Option<Arc<dyn ClipboardLifecycle>>,
+    exit_hook: Arc<dyn TabExitHook>,
     background_boots: Arc<Mutex<HashMap<TabId, Arc<SessionHandle>>>>,
 }
 
@@ -708,8 +717,8 @@ fn refresh_vm_boot_state(
 ) -> bool {
     let mut changed = false;
     if guard.meta.vm_id.is_none()
-        && let Some(project_path) = guard.watch_project_path.as_deref()
-        && let Some(new_vm_id) = registry::live_vm_ids_for_project(project_path)
+        && let Some(workdir) = guard.watch_workdir.as_deref()
+        && let Some(new_vm_id) = registry::live_vm_ids_for_project(workdir)
             .into_iter()
             .find(|candidate| !guard.prior_vm_ids.contains(candidate))
     {
@@ -870,24 +879,28 @@ fn spawn_reader_thread(mut ctx: ReaderContext) {
             let mut bg = lock_unpoison(&ctx.background_boots);
             bg.remove(&ctx.tab_id).is_some()
         };
-        {
+        let exited_meta = {
             let mut guard = lock_unpoison(&ctx.handle.inner);
             guard.meta.state = TabState::Exited { code: exit_code };
             guard.closed = true;
-        }
+            guard.meta.clone()
+        };
         if was_background {
             if let Some(cb) = ctx.clipboard.as_ref() {
                 cb.release_tab(&ctx.tab_id);
             }
-            return;
+        } else {
+            ctx.handle.notify.notify_one();
+            if let Err(err) = ctx
+                .handle
+                .tx
+                .send(TermServerMessage::Exited { code: exit_code })
+            {
+                debug!(tab = %ctx.tab_id, %err, "no terminal subscriber received the exit");
+            }
+            ctx.bus.publish(ChangeSignal::new(ChangeTopic::Tabs));
         }
-
-        ctx.handle.notify.notify_one();
-        let _sent = ctx
-            .handle
-            .tx
-            .send(TermServerMessage::Exited { code: exit_code });
-        ctx.bus.publish(ChangeSignal::new(ChangeTopic::Tabs));
+        ctx.exit_hook.tab_exited(&exited_meta);
     });
 
     if let Err(err) = spawn_result {
@@ -938,14 +951,14 @@ fn supports_login_flag(shell_name: &str) -> bool {
 fn build_initial_meta(spec: LaunchSpec, id: TabId, created_at: i64) -> (TabMeta, Option<String>) {
     match spec {
         LaunchSpec::LaunchVm {
-            project_id,
-            project_path,
+            owner,
+            workdir,
             entrypoint,
             label,
         } => (
             TabMeta {
                 id,
-                project_id,
+                owner,
                 kind: TabKind::Vm,
                 label,
                 entrypoint,
@@ -954,16 +967,16 @@ fn build_initial_meta(spec: LaunchSpec, id: TabId, created_at: i64) -> (TabMeta,
                 state: TabState::Booting,
                 created_at,
             },
-            Some(project_path),
+            Some(workdir),
         ),
         LaunchSpec::AttachVm {
-            project_id,
+            owner,
             vm_id,
             label,
         } => (
             TabMeta {
                 id,
-                project_id,
+                owner,
                 kind: TabKind::Vm,
                 label,
                 entrypoint: None,
@@ -979,7 +992,7 @@ fn build_initial_meta(spec: LaunchSpec, id: TabId, created_at: i64) -> (TabMeta,
         } => (
             TabMeta {
                 id,
-                project_id,
+                owner: TabOwner::Project(project_id),
                 kind: TabKind::Local,
                 label,
                 entrypoint: None,

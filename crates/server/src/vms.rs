@@ -8,6 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use beamshift_contracts::{RunningVmSummary, VmCatalogResponse, VmEntrypoint};
 use serde::Deserialize;
 
+use crate::scratch::{self, ProjectRoots};
+
 #[derive(Debug, Deserialize)]
 struct RawVmRecord {
     id: Option<String>,
@@ -22,9 +24,18 @@ struct RawVmRecord {
     started_at: Option<u64>,
 }
 
-pub fn discover_catalog(project_path: Option<&str>) -> VmCatalogResponse {
+impl RawVmRecord {
+    fn is_auxiliary_build(&self) -> bool {
+        self.name.as_deref().is_some_and(|name| !name.is_empty())
+    }
+}
+
+pub fn discover_catalog(
+    project_path: Option<&str>,
+    project_roots: &ProjectRoots,
+) -> VmCatalogResponse {
     VmCatalogResponse {
-        running: discover_running_vms(project_path),
+        running: discover_running_vms(project_path, project_roots),
         entrypoints: pinned_entrypoints(),
         host_shell: Some(beamshift_pty::host_shell_name()),
     }
@@ -60,7 +71,35 @@ fn pinned_entrypoints() -> Vec<VmEntrypoint> {
     ]
 }
 
-fn discover_running_vms(filter_project_path: Option<&str>) -> Vec<RunningVmSummary> {
+pub fn find_running_vm(vm_id: &str, project_roots: &ProjectRoots) -> Option<RunningVmSummary> {
+    let mut matches = read_running_vms(project_roots)
+        .into_iter()
+        .filter(|vm| vm.id == vm_id);
+    let found = matches.next()?;
+    matches.next().is_none().then_some(found)
+}
+
+pub fn discover_running_vms(
+    filter_project_path: Option<&str>,
+    project_roots: &ProjectRoots,
+) -> Vec<RunningVmSummary> {
+    let mut running: Vec<RunningVmSummary> = read_running_vms(project_roots)
+        .into_iter()
+        .filter(|vm| {
+            filter_project_path.is_none_or(|wanted| {
+                vm.scratch.is_none()
+                    && vm
+                        .project_path
+                        .as_deref()
+                        .is_none_or(|actual| actual == wanted)
+            })
+        })
+        .collect();
+    running.sort_by(|left, right| left.id.cmp(&right.id));
+    running
+}
+
+fn read_running_vms(project_roots: &ProjectRoots) -> Vec<RunningVmSummary> {
     let Some(registry_dir) = isolated_vm_registry_dir() else {
         return Vec::new();
     };
@@ -72,73 +111,71 @@ fn discover_running_vms(filter_project_path: Option<&str>) -> Vec<RunningVmSumma
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
 
-    let mut running = Vec::new();
-    for entry_result in entries {
-        let Ok(entry) = entry_result else {
-            continue;
-        };
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(raw_text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(record) = serde_json::from_str::<RawVmRecord>(&raw_text) else {
-            continue;
-        };
-        // Skip auxiliary build VMs (those carry a non-empty `name`).
-        if record.name.as_deref().is_some_and(|name| !name.is_empty()) {
-            continue;
-        }
-        if let Some(pid) = record.pid
-            && !is_process_alive(pid)
-        {
-            continue;
-        }
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| summarize_vm_record(&entry.path(), now_secs, project_roots))
+        .collect()
+}
 
-        let id = record.id.or_else(|| {
-            path.file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-        });
-        let Some(id) = id.filter(|value| !value.is_empty()) else {
-            continue;
-        };
-
-        let vm_project_path = record
-            .project_path
-            .or(record.project)
-            .or(record.workdir)
-            .or(record.cwd);
-
-        if let Some(wanted) = filter_project_path
-            && let Some(actual) = vm_project_path.as_deref()
-            && actual != wanted
-        {
-            continue;
-        }
-
-        let file_started_secs = fs::metadata(&path)
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs());
-
-        let uptime_secs = record
-            .started_at
-            .or(file_started_secs)
-            .map(|started| now_secs.saturating_sub(started));
-
-        running.push(RunningVmSummary {
-            id,
-            project_path: vm_project_path,
-            entrypoint: record.entrypoint.or(record.launcher),
-            uptime_secs,
-        });
+fn summarize_vm_record(
+    path: &Path,
+    now_secs: u64,
+    project_roots: &ProjectRoots,
+) -> Option<RunningVmSummary> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+        return None;
+    }
+    let raw_text = fs::read_to_string(path).ok()?;
+    let record = serde_json::from_str::<RawVmRecord>(&raw_text).ok()?;
+    if record.is_auxiliary_build() {
+        return None;
+    }
+    if let Some(pid) = record.pid
+        && !is_process_alive(pid)
+    {
+        return None;
     }
 
-    running.sort_by(|left, right| left.id.cmp(&right.id));
-    running
+    let id = record
+        .id
+        .or_else(|| {
+            path.file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        })
+        .filter(|value| !value.is_empty())?;
+
+    let vm_project_path = record
+        .project_path
+        .or(record.project)
+        .or(record.workdir)
+        .or(record.cwd);
+
+    let scratch = vm_project_path
+        .as_deref()
+        .and_then(|project_path| {
+            scratch::identify_scratch_dir(Path::new(project_path), project_roots)
+        })
+        .as_ref()
+        .and_then(scratch::summarize_scratch_session);
+
+    let file_started_secs = fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs());
+
+    let uptime_secs = record
+        .started_at
+        .or(file_started_secs)
+        .map(|started| now_secs.saturating_sub(started));
+
+    Some(RunningVmSummary {
+        id,
+        project_path: vm_project_path,
+        entrypoint: record.entrypoint.or(record.launcher),
+        uptime_secs,
+        scratch,
+    })
 }
 
 fn isolated_vm_registry_dir() -> Option<PathBuf> {

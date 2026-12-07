@@ -31,6 +31,7 @@ use crate::files_api;
 use crate::hostdo_api;
 use crate::hostdo_hub::HostdoHub;
 use crate::local_attachments::LocalAttachmentStore;
+use crate::scratch_cleanup::ScratchCleanup;
 use crate::term_ws;
 use crate::vm_files::{self, VmFileBroker};
 use crate::voice_api;
@@ -40,6 +41,7 @@ use crate::ws;
 pub struct ServerContext {
     pub store: Arc<SqliteStore>,
     pub pty: Arc<PtyRuntime>,
+    pub scratch_cleanup: Arc<ScratchCleanup>,
     pub bus: Arc<ChangeHub>,
     pub clipboard: Arc<ClipboardBroker>,
     pub vm_files: Arc<VmFileBroker>,
@@ -52,10 +54,7 @@ pub struct ServerContext {
 }
 
 pub fn build_router(context: Arc<ServerContext>) -> Router {
-    Router::new()
-        .route("/", get(assets::index))
-        .route("/p/{*rest}", get(assets::index))
-        .route("/projects/{*rest}", get(assets::index))
+    browser_page_routes()
         .route("/assets/style.css", get(assets::style))
         .route("/assets/beamshift_web.js", get(assets::wasm_js))
         .route("/assets/beamshift_web_bg.wasm", get(assets::wasm_binary))
@@ -83,6 +82,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
             patch(api::update_project).delete(api::delete_project),
         )
         .route("/api/projects/{id}/tabs", post(api::open_tab))
+        .route("/api/scratch/tabs", post(api::open_scratch_tab))
         .route(
             "/api/projects/{id}/files/{*rel_path}",
             get(files_api::serve_project_file),
@@ -111,6 +111,23 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         ))
         .merge(public_routes())
         .with_state(context)
+}
+
+const BROWSER_PAGE_ROOT: &str = "/";
+const BROWSER_PAGE_PREFIXES: [&str; 3] = ["/p/", "/projects/", "/scratch/"];
+
+pub fn is_browser_page_path(path: &str) -> bool {
+    path == BROWSER_PAGE_ROOT
+        || BROWSER_PAGE_PREFIXES
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+}
+
+fn browser_page_routes() -> Router<Arc<ServerContext>> {
+    BROWSER_PAGE_PREFIXES.iter().fold(
+        Router::new().route(BROWSER_PAGE_ROOT, get(assets::index)),
+        |router, prefix| router.route(&format!("{prefix}{{*rest}}"), get(assets::index)),
+    )
 }
 
 fn public_routes() -> Router<Arc<ServerContext>> {

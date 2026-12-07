@@ -36,7 +36,7 @@ pub const DOT_OFF: &str = "w-[7px] h-[7px] rounded-full flex-none bg-text-faint"
 
 pub const TILE_BASE: &str = "w-[26px] h-[26px] flex-none rounded-[7px] grid place-items-center font-bold text-xs text-on-tile";
 
-pub const ROW_BTN: &str = "w-full flex-1 min-w-0 min-h-[42px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[9px] text-left hover:bg-hover focus-visible:bg-hover aria-[current=true]:bg-active transition-colors cursor-pointer";
+pub const ROW_BTN: &str = "w-full flex-1 min-w-0 min-h-[43px] max-md:min-h-[46px] flex items-center gap-2.5 px-2.5 py-[5px] rounded-[9px] text-left hover:bg-hover focus-visible:bg-hover focus-visible:outline-none aria-[current=true]:bg-active transition-colors cursor-pointer";
 
 pub const PICKER: &str = "inline-flex items-center gap-2 min-h-9 max-md:min-h-11 max-w-full min-w-0 pl-3 pr-2.5 rounded-[9px] bg-surface-hi hover:bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] text-[13px] font-medium text-text whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
 

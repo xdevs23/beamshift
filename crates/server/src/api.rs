@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
@@ -8,22 +10,26 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
     ApiErrorResponse, CreateDirectoryRequest, CreateDirectoryResponse, CreateProjectRequest,
-    FsBrowseResponse, OpenTabRequest, OpenTabResponse, ProjectRecord, TabKindWire, TabStateWire,
-    TabSummary, UpdateProjectRequest, VmCatalogResponse,
+    FsBrowseResponse, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
+    ScratchSummary, StopVmResponse, TabKindWire, TabOwnerWire, TabStateWire, TabSummary,
+    UpdateProjectRequest, VmCatalogResponse,
 };
 use beamshift_core::project::{NewProject, Project, ProjectId, ProjectStore, ProjectUpdate};
 use beamshift_core::terminal::{
-    LaunchSpec, TabId, TabKind, TabMeta, TabState, TerminalBackend, TerminalSize,
+    LaunchSpec, ScratchSession, TabId, TabKind, TabMeta, TabOwner, TabState, TerminalBackend,
+    TerminalSize,
 };
-use beamshift_pty::PtyError;
-use beamshift_store::StoreError;
+use beamshift_pty::{PtyError, PtyRuntime};
+use beamshift_store::{SqliteStore, StoreError};
 use serde::Deserialize;
 use tokio::task;
-use tracing::error;
+use tracing::{error, warn};
 use uuid::Uuid;
 
 use crate::fs_browse::{self, FsBrowseError};
 use crate::routes::ServerContext;
+use crate::scratch::{self, ProjectRoots, ScratchError};
+use crate::scratch_cleanup::load_project_roots;
 use crate::vms;
 
 // Product decision: keep project display names short enough to fit cleanly in the floating dock.
@@ -155,6 +161,11 @@ impl ApiError {
             }
         }
     }
+
+    fn from_scratch(err: &ScratchError) -> Self {
+        error!(%err, "scratch session creation failed");
+        Self::internal("failed to create scratch session")
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -189,17 +200,19 @@ pub async fn create_project(
 ) -> Result<(StatusCode, Json<ProjectRecord>), ApiError> {
     let name = validate_project_name(&payload.name)?;
     let raw_path = payload.root_path;
-    let store = Arc::clone(&context.store);
+    let scratch_cleanup = Arc::clone(&context.scratch_cleanup);
 
     let created = task::spawn_blocking(move || -> Result<Project, ApiError> {
-        let canonical = fs_browse::validate_project_directory(&raw_path)
-            .map_err(|err| ApiError::from_fs(&err))?;
-        let input = NewProject {
-            id: ProjectId::new(Uuid::new_v4().to_string()),
-            name,
-            root_path: canonical,
-        };
-        store.create_project(&input).map_err(ApiError::from_store)
+        scratch_cleanup.update_project_roots(|store| {
+            let canonical = fs_browse::validate_project_directory(&raw_path)
+                .map_err(|err| ApiError::from_fs(&err))?;
+            let input = NewProject {
+                id: ProjectId::new(Uuid::new_v4().to_string()),
+                name,
+                root_path: canonical,
+            };
+            store.create_project(&input).map_err(ApiError::from_store)
+        })
     })
     .await
     .map_err(|_| ApiError::internal("storage task failed"))??;
@@ -214,18 +227,20 @@ pub async fn update_project(
 ) -> Result<StatusCode, ApiError> {
     let name = validate_project_name(&payload.name)?;
     let raw_path = payload.root_path;
-    let store = Arc::clone(&context.store);
+    let scratch_cleanup = Arc::clone(&context.scratch_cleanup);
     let project_id = ProjectId::new(id);
 
     let updated = task::spawn_blocking(move || -> Result<Option<Project>, ApiError> {
-        let canonical = fs_browse::validate_project_directory(&raw_path)
-            .map_err(|err| ApiError::from_fs(&err))?;
-        let input = ProjectUpdate {
-            id: project_id,
-            name,
-            root_path: canonical,
-        };
-        store.update_project(&input).map_err(ApiError::from_store)
+        scratch_cleanup.update_project_roots(|store| {
+            let canonical = fs_browse::validate_project_directory(&raw_path)
+                .map_err(|err| ApiError::from_fs(&err))?;
+            let input = ProjectUpdate {
+                id: project_id,
+                name,
+                root_path: canonical,
+            };
+            store.update_project(&input).map_err(ApiError::from_store)
+        })
     })
     .await
     .map_err(|_| ApiError::internal("storage task failed"))??;
@@ -304,7 +319,11 @@ pub async fn list_vms(
                 .map(|project| project.root_path),
             _ => None,
         };
-        Ok(vms::discover_catalog(project_path.as_deref()))
+        let project_roots = load_project_roots(&store).map_err(ApiError::from_store)?;
+        Ok(vms::discover_catalog(
+            project_path.as_deref(),
+            &project_roots,
+        ))
     })
     .await
     .map_err(|_| ApiError::internal("VM catalog task failed"))??;
@@ -351,8 +370,8 @@ pub async fn open_tab(
             let (normalized, label) = normalize_entrypoint(entrypoint.as_deref())?;
             (
                 LaunchSpec::LaunchVm {
-                    project_id: pid,
-                    project_path: project.root_path,
+                    owner: TabOwner::Project(pid),
+                    workdir: project.root_path,
                     entrypoint: normalized,
                     label,
                 },
@@ -365,7 +384,7 @@ pub async fn open_tab(
             let label = short_vm_label(&trimmed);
             (
                 LaunchSpec::AttachVm {
-                    project_id: pid,
+                    owner: TabOwner::Project(pid),
                     vm_id: trimmed,
                     label,
                 },
@@ -384,15 +403,45 @@ pub async fn open_tab(
         ),
     };
 
-    let size = TerminalSize::new(cols.clamp(2, 500), rows.clamp(2, 200))
-        .or_else(|| TerminalSize::new(DEFAULT_COLS, DEFAULT_ROWS))
-        .ok_or_else(|| ApiError::bad_request("invalid_size", "Invalid terminal dimensions."))?;
+    let size = clamp_terminal_size(cols, rows)?;
 
     let pty = Arc::clone(&context.pty);
     let opened = task::spawn_blocking(move || pty.open_tab(spec, size))
         .await
         .map_err(|_| ApiError::internal("terminal open task failed"))?
         .map_err(|err| ApiError::from_pty(&err))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(OpenTabResponse {
+            id: opened.id.into_inner(),
+        }),
+    ))
+}
+
+pub async fn open_scratch_tab(
+    State(context): State<Arc<ServerContext>>,
+    Json(payload): Json<OpenScratchTabRequest>,
+) -> Result<(StatusCode, Json<OpenTabResponse>), ApiError> {
+    let pty = Arc::clone(&context.pty);
+    let opened = match payload {
+        OpenScratchTabRequest::Launch {
+            entrypoint,
+            cols,
+            rows,
+        } => {
+            let (normalized, label) = normalize_entrypoint(entrypoint.as_deref())?;
+            let size = clamp_terminal_size(cols, rows)?;
+            task::spawn_blocking(move || launch_scratch_vm(&pty, normalized, label, size)).await
+        }
+        OpenScratchTabRequest::Attach { vm_id, cols, rows } => {
+            let valid_id = validate_vm_id(&vm_id)?;
+            let size = clamp_terminal_size(cols, rows)?;
+            let store = Arc::clone(&context.store);
+            task::spawn_blocking(move || attach_scratch_vm(&pty, &store, valid_id, size)).await
+        }
+    }
+    .map_err(|_| ApiError::internal("terminal open task failed"))??;
 
     Ok((
         StatusCode::CREATED,
@@ -421,14 +470,121 @@ pub async fn close_tab(
 pub async fn stop_vm(
     State(context): State<Arc<ServerContext>>,
     Path(vm_id): Path<String>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, Json<StopVmResponse>), ApiError> {
     let valid_id = validate_vm_id(&vm_id)?;
     let pty = Arc::clone(&context.pty);
-    task::spawn_blocking(move || pty.stop_vm(&valid_id))
+    let store = Arc::clone(&context.store);
+    let scratch_cleanup = Arc::clone(&context.scratch_cleanup);
+    let deleted_scratch =
+        task::spawn_blocking(move || -> Result<Option<ScratchSummary>, ApiError> {
+            let project_roots = load_project_roots(&store).map_err(ApiError::from_store)?;
+            let scratch_dir = find_vm_scratch_dir(&pty, &valid_id, &project_roots)?;
+            pty.stop_vm(&valid_id)
+                .map_err(|err| ApiError::from_pty(&err))?;
+            Ok(scratch_dir.and_then(|dir| scratch_cleanup.discard_stopped_vm_dir(&dir)))
+        })
         .await
-        .map_err(|_| ApiError::internal("VM stop task failed"))?
-        .map_err(|err| ApiError::from_pty(&err))?;
-    Ok(StatusCode::NO_CONTENT)
+        .map_err(|_| ApiError::internal("VM stop task failed"))??;
+    Ok((StatusCode::OK, Json(StopVmResponse { deleted_scratch })))
+}
+
+fn launch_scratch_vm(
+    pty: &PtyRuntime,
+    entrypoint: Option<String>,
+    label: String,
+    size: TerminalSize,
+) -> Result<TabMeta, ApiError> {
+    let session = scratch::create_scratch_session().map_err(|err| ApiError::from_scratch(&err))?;
+    let dir = session.dir.clone();
+    let opened = open_scratch_launch_tab(pty, session, entrypoint, label, size);
+    if opened.is_err()
+        && let Err(err) = fs::remove_dir(&dir)
+    {
+        warn!(path = %dir.display(), %err, "failed to remove unused scratch session folder");
+    }
+    opened
+}
+
+fn open_scratch_launch_tab(
+    pty: &PtyRuntime,
+    session: ScratchSession,
+    entrypoint: Option<String>,
+    label: String,
+    size: TerminalSize,
+) -> Result<TabMeta, ApiError> {
+    let workdir = session
+        .dir
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ApiError::internal("scratch folder path is not valid UTF-8"))?;
+    let spec = LaunchSpec::LaunchVm {
+        owner: TabOwner::Scratch(session),
+        workdir,
+        entrypoint,
+        label,
+    };
+    pty.open_tab(spec, size)
+        .map_err(|err| ApiError::from_pty(&err))
+}
+
+fn attach_scratch_vm(
+    pty: &PtyRuntime,
+    store: &SqliteStore,
+    vm_id: String,
+    size: TerminalSize,
+) -> Result<TabMeta, ApiError> {
+    let project_roots = load_project_roots(store).map_err(ApiError::from_store)?;
+    let vm = vms::find_running_vm(&vm_id, &project_roots)
+        .ok_or_else(|| ApiError::not_found("vm_not_found", "VM is not running."))?;
+    let scratch = vm.scratch.ok_or_else(|| {
+        ApiError::bad_request("not_scratch_vm", "VM does not belong to a scratch session.")
+    })?;
+    let label = short_vm_label(&vm_id);
+    let spec = LaunchSpec::AttachVm {
+        owner: TabOwner::Scratch(ScratchSession {
+            name: scratch.name,
+            dir: PathBuf::from(scratch.path),
+        }),
+        vm_id,
+        label,
+    };
+    pty.open_tab(spec, size)
+        .map_err(|err| ApiError::from_pty(&err))
+}
+
+fn find_vm_scratch_dir(
+    pty: &PtyRuntime,
+    vm_id: &str,
+    project_roots: &ProjectRoots,
+) -> Result<Option<PathBuf>, ApiError> {
+    let vm_owners: Vec<TabOwner> = pty
+        .list_tabs(None)
+        .map_err(|err| ApiError::from_pty(&err))?
+        .into_iter()
+        .filter(|tab| tab.vm_id.as_deref() == Some(vm_id))
+        .map(|tab| tab.owner)
+        .collect();
+    if vm_owners
+        .iter()
+        .any(|owner| matches!(owner, TabOwner::Project(_)))
+    {
+        return Ok(None);
+    }
+    let tab_scratch_dir = vm_owners.into_iter().find_map(|owner| match owner {
+        TabOwner::Scratch(session) => Some(session.dir),
+        TabOwner::Project(_) => None,
+    });
+    Ok(tab_scratch_dir.or_else(|| {
+        vms::find_running_vm(vm_id, project_roots)
+            .and_then(|vm| vm.scratch)
+            .map(|summary| PathBuf::from(summary.path))
+    }))
+}
+
+fn clamp_terminal_size(cols: u16, rows: u16) -> Result<TerminalSize, ApiError> {
+    TerminalSize::new(cols.clamp(2, 500), rows.clamp(2, 200))
+        .or_else(|| TerminalSize::new(DEFAULT_COLS, DEFAULT_ROWS))
+        .ok_or_else(|| ApiError::bad_request("invalid_size", "Invalid terminal dimensions."))
 }
 
 fn normalize_entrypoint(raw: Option<&str>) -> Result<(Option<String>, String), ApiError> {
@@ -503,9 +659,16 @@ fn tab_to_summary(tab: TabMeta) -> TabSummary {
         TabState::Running => TabStateWire::Running,
         TabState::Exited { code } => TabStateWire::Exited { code },
     };
+    let owner = match tab.owner {
+        TabOwner::Project(project_id) => TabOwnerWire::Project {
+            project_id: project_id.into_inner(),
+        },
+        TabOwner::Scratch(session) => scratch::summarize_scratch_session(&session)
+            .map_or(TabOwnerWire::Unknown, TabOwnerWire::Scratch),
+    };
     TabSummary {
         id: tab.id.into_inner(),
-        project_id: tab.project_id.into_inner(),
+        owner,
         kind,
         label: tab.label,
         entrypoint: tab.entrypoint,

@@ -123,7 +123,7 @@ fn hotkey_tab(
     document: &Document,
 ) -> Option<String> {
     let on_terminal = url_state
-        .with_untracked(|state| state.stage == Stage::Terminal && state.view == SheetView::None);
+        .with_untracked(|state| state.stage() == Stage::Terminal && state.view == SheetView::None);
     if !on_terminal
         || document
             .active_element()

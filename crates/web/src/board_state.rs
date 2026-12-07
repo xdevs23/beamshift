@@ -438,7 +438,7 @@ impl BoardCtx {
     ) -> Self {
         let create = RwSignal::new(Option::<CreateSession>::None);
         let mode = Memo::new(move |previous: Option<&Option<InspectorMode>>| {
-            let url_item = url_state.with(|state| state.board_item);
+            let url_item = url_state.with(UrlState::board_item);
             let current_project = project_id.get();
             let session = create
                 .get()
@@ -482,7 +482,7 @@ impl BoardCtx {
         self.menu.set(BoardMenu::None);
         self.create.set(None);
         self.set_url_state
-            .update(|state| state.board_item = Some(item));
+            .update(|state| state.set_board_item(Some(item)));
     }
 
     pub fn open_create(self, kind: CreateKind) {
@@ -495,7 +495,8 @@ impl BoardCtx {
             kind,
             created: None,
         }));
-        self.set_url_state.update(|state| state.board_item = None);
+        self.set_url_state
+            .update(|state| state.set_board_item(None));
     }
 
     pub fn finish_create(self, kind: CreateKind, item: BoardItem) {
@@ -516,13 +517,14 @@ impl BoardCtx {
             }
         });
         self.set_url_state
-            .update(|state| state.board_item = Some(item));
+            .update(|state| state.set_board_item(Some(item)));
     }
 
     pub fn close_inspector(self) {
         self.menu.set(BoardMenu::None);
         self.create.set(None);
-        self.set_url_state.update(|state| state.board_item = None);
+        self.set_url_state
+            .update(|state| state.set_board_item(None));
     }
 
     pub fn close_if_showing(self, item: BoardItem) {

@@ -145,11 +145,25 @@ pub struct VmEntrypoint {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchSummary {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunningVmSummary {
     pub id: String,
     pub project_path: Option<String>,
     pub entrypoint: Option<String>,
     pub uptime_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<ScratchSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopVmResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_scratch: Option<ScratchSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,9 +197,38 @@ pub enum TabStateWire {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum TabOwnerWire {
+    Project {
+        project_id: String,
+    },
+    Scratch(ScratchSummary),
+    #[serde(other)]
+    Unknown,
+}
+
+impl TabOwnerWire {
+    #[must_use]
+    pub fn project_id(&self) -> Option<&str> {
+        match self {
+            Self::Project { project_id } => Some(project_id),
+            Self::Scratch(_) | Self::Unknown => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn scratch(&self) -> Option<&ScratchSummary> {
+        match self {
+            Self::Scratch(summary) => Some(summary),
+            Self::Project { .. } | Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabSummary {
     pub id: String,
-    pub project_id: String,
+    pub owner: TabOwnerWire,
     #[serde(default)]
     pub kind: TabKindWire,
     pub label: String,
@@ -210,6 +253,21 @@ pub enum OpenTabRequest {
         rows: u16,
     },
     Local {
+        cols: u16,
+        rows: u16,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum OpenScratchTabRequest {
+    Launch {
+        entrypoint: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
+    Attach {
+        vm_id: String,
         cols: u16,
         rows: u16,
     },

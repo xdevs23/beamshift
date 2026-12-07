@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::path::PathBuf;
 
 use crate::project::ProjectId;
 
@@ -77,9 +78,39 @@ pub enum TabState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScratchSession {
+    pub name: String,
+    pub dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabOwner {
+    Project(ProjectId),
+    Scratch(ScratchSession),
+}
+
+impl TabOwner {
+    #[must_use]
+    pub const fn project_id(&self) -> Option<&ProjectId> {
+        match self {
+            Self::Project(project_id) => Some(project_id),
+            Self::Scratch(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn scratch(&self) -> Option<&ScratchSession> {
+        match self {
+            Self::Project(_) => None,
+            Self::Scratch(session) => Some(session),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabMeta {
     pub id: TabId,
-    pub project_id: ProjectId,
+    pub owner: TabOwner,
     pub kind: TabKind,
     pub label: String,
     pub entrypoint: Option<String>,
@@ -92,13 +123,13 @@ pub struct TabMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchSpec {
     LaunchVm {
-        project_id: ProjectId,
-        project_path: String,
+        owner: TabOwner,
+        workdir: String,
         entrypoint: Option<String>,
         label: String,
     },
     AttachVm {
-        project_id: ProjectId,
+        owner: TabOwner,
         vm_id: String,
         label: String,
     },

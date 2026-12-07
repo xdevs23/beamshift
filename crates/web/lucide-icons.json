@@ -21,6 +21,7 @@
     {"component": "IconMoon", "lucide_name": "moon"},
     {"component": "IconMonitor", "lucide_name": "monitor"},
     {"component": "IconStop", "lucide_name": "square"},
+    {"component": "IconSquareDashed", "lucide_name": "square-dashed"},
     {"component": "IconMic", "lucide_name": "mic"},
     {"component": "IconPaperclip", "lucide_name": "paperclip"},
     {"component": "IconUpload", "lucide_name": "upload"},

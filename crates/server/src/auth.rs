@@ -16,7 +16,7 @@ use serde::Deserialize;
 use tokio::task;
 use tracing::error;
 
-use crate::routes::ServerContext;
+use crate::routes::{self, ServerContext};
 
 const SESSION_COOKIE_NAME: &str = "beamshift_session";
 
@@ -52,7 +52,7 @@ pub async fn require_browser_auth(
         return next.run(request).await;
     }
 
-    if is_browser_page_path(request.uri().path()) {
+    if routes::is_browser_page_path(request.uri().path()) {
         locked_page_response(&context, false)
     } else {
         unauthorized_json_response()
@@ -105,10 +105,6 @@ pub async fn redeem(
         let _sc = hdrs.insert(SET_COOKIE, cookie_val);
     }
     response
-}
-
-fn is_browser_page_path(path: &str) -> bool {
-    path == "/" || path.starts_with("/p/") || path.starts_with("/projects/")
 }
 
 fn extract_session_cookie(headers: &HeaderMap) -> Option<SecretToken> {

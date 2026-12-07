@@ -895,8 +895,8 @@ fn delete_editing_project(st: BrowserState, on_toast: Callback<(String, bool)>) 
                 st.dir.set(None);
                 st.show_hidden.set(false);
                 st.set_url_state.update(|state| {
-                    if state.project.as_deref() == Some(id.as_str()) {
-                        state.project = None;
+                    if state.project_id() == Some(id.as_str()) {
+                        state.switch_project(None);
                     }
                     state.view = SheetView::None;
                     state.edit_project = None;

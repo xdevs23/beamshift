@@ -46,6 +46,7 @@ mod switcher;
 mod terminal;
 mod theme;
 mod tiles;
+mod timer;
 mod url_state;
 mod voice;
 mod voice_capture;

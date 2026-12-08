@@ -29,6 +29,7 @@ use crate::mobile_keys::{
     MobileExtraKey, MobileKeyAction, MobileKeysBar, MobileModifiers, ModifierFlags,
 };
 use crate::theme::ThemeMode;
+use crate::timer::BrowserTimer;
 use crate::voice::VoiceController;
 
 mod canvas_cursor;
@@ -259,37 +260,6 @@ impl PasteCtx {
     }
 }
 
-struct TermTimerHandle {
-    id: i32,
-    _callback: Closure<dyn FnMut()>,
-}
-
-impl TermTimerHandle {
-    fn schedule(
-        window: &Window,
-        delay_ms: i32,
-        callback: impl FnMut() + 'static,
-    ) -> Result<Self, JsValue> {
-        let callback = Closure::<dyn FnMut()>::new(callback);
-        let id = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-            callback.as_ref().unchecked_ref(),
-            delay_ms,
-        )?;
-        Ok(Self {
-            id,
-            _callback: callback,
-        })
-    }
-}
-
-impl Drop for TermTimerHandle {
-    fn drop(&mut self) {
-        if let Some(window) = web_sys::window() {
-            window.clear_timeout_with_handle(self.id);
-        }
-    }
-}
-
 struct AttachedEventListener {
     target: EventTarget,
     event_name: &'static str,
@@ -366,31 +336,69 @@ struct TermReconnectState {
     alive: bool,
     was_hidden: bool,
     attempts: u32,
-    retry_timer: Option<TermTimerHandle>,
-    connect_timer: Option<TermTimerHandle>,
+    retry_timer: Option<BrowserTimer>,
+    connect_timer: Option<BrowserTimer>,
     listeners: Vec<AttachedEventListener>,
     pending_pastes: PendingPastes,
 }
 
 impl TermReconnectState {
-    const fn new() -> Self {
-        Self {
-            alive: true,
-            was_hidden: false,
-            attempts: 0,
-            retry_timer: None,
-            connect_timer: None,
-            listeners: Vec::new(),
-            pending_pastes: PendingPastes::new(),
-        }
+    fn new_shared(
+        grid: Rc<RefCell<TermGridState>>,
+        set_retry_rev: WriteSignal<u64>,
+    ) -> Rc<RefCell<Self>> {
+        let window = web_sys::window();
+        Rc::new_cyclic(|reconnect| {
+            RefCell::new(Self {
+                alive: true,
+                was_hidden: false,
+                attempts: 0,
+                retry_timer: window.as_ref().map(|window| {
+                    BrowserTimer::new(
+                        window,
+                        reconnect,
+                        |state: &mut Self| state.retry_timer.as_mut(),
+                        move |reconnect| {
+                            if reconnect.borrow().alive {
+                                set_retry_rev.update(|rev| *rev = rev.wrapping_add(1));
+                            }
+                        },
+                    )
+                }),
+                connect_timer: window.as_ref().map(|window| {
+                    BrowserTimer::new(
+                        window,
+                        reconnect,
+                        |state: &mut Self| state.connect_timer.as_mut(),
+                        move |reconnect| {
+                            if grid.borrow().exited.is_none() {
+                                schedule_term_retry(reconnect);
+                            }
+                        },
+                    )
+                }),
+                listeners: Vec::new(),
+                pending_pastes: PendingPastes::new(),
+            })
+        })
+    }
+
+    fn retry_timer_pending(&self) -> bool {
+        self.retry_timer
+            .as_ref()
+            .is_some_and(BrowserTimer::is_pending)
     }
 
     fn clear_retry_timer(&mut self) {
-        self.retry_timer = None;
+        if let Some(timer) = self.retry_timer.as_mut() {
+            timer.cancel();
+        }
     }
 
     fn clear_connect_timer(&mut self) {
-        self.connect_timer = None;
+        if let Some(timer) = self.connect_timer.as_mut() {
+            timer.cancel();
+        }
     }
 
     fn clear_timers(&mut self) {
@@ -708,7 +716,10 @@ fn setup_terminal_effects(
     let (reconnect_rev, term_retry_rev) = sync_revs;
     let canvas_ref = paste_ctx.canvas_ref;
     let browser_clipboard = paste_ctx.clipboard;
-    let reconnect = StoredValue::new_local(Rc::new(RefCell::new(TermReconnectState::new())));
+    let reconnect = StoredValue::new_local(TermReconnectState::new_shared(
+        grid.get_value(),
+        ui.retry_rev,
+    ));
     let osc52_copies = StoredValue::new_local(Osc52ClipboardWriter::default());
 
     let _theme_paint = Effect::new(move |_| {
@@ -765,7 +776,7 @@ fn setup_terminal_effects(
                 },
             );
             if live.is_none() {
-                schedule_term_retry(&reconnect_rc, ui.retry_rev);
+                schedule_term_retry(&reconnect_rc);
             }
             conn.with_value(|slot| *slot.borrow_mut() = live);
         }
@@ -1999,20 +2010,19 @@ fn connect_terminal_socket(
 
     let close_grid = Rc::clone(grid_rc);
     let close_reconnect = Rc::clone(reconnect_rc);
-    let set_retry_rev = options.ui.retry_rev;
     let on_close = Closure::<dyn FnMut(CloseEvent)>::new(move |_event: CloseEvent| {
         close_reconnect.borrow_mut().clear_connect_timer();
         if close_grid.borrow().exited.is_some() {
             return;
         }
-        schedule_term_retry(&close_reconnect, set_retry_rev);
+        schedule_term_retry(&close_reconnect);
     });
 
     socket.set_onopen(Some(on_open.as_ref().unchecked_ref()));
     socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
     socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
 
-    arm_term_connect_deadline(reconnect_rc, grid_rc, set_retry_rev);
+    arm_term_connect_deadline(reconnect_rc);
 
     Some(LiveTermConn {
         socket,
@@ -2022,67 +2032,33 @@ fn connect_terminal_socket(
     })
 }
 
-fn arm_term_connect_deadline(
-    reconnect_rc: &Rc<RefCell<TermReconnectState>>,
-    grid_rc: &Rc<RefCell<TermGridState>>,
-    set_retry_rev: WriteSignal<u64>,
-) {
-    let Some(window) = web_sys::window() else {
-        return;
-    };
+fn arm_term_connect_deadline(reconnect_rc: &RefCell<TermReconnectState>) {
     let mut state = reconnect_rc.borrow_mut();
     state.clear_connect_timer();
     if !state.alive {
         return;
     }
-
-    let timer_reconnect = Rc::clone(reconnect_rc);
-    let timer_grid = Rc::clone(grid_rc);
-    let deadline = TermTimerHandle::schedule(&window, TERM_CONNECT_DEADLINE_MS, move || {
-        let alive = {
-            let mut guard = timer_reconnect.borrow_mut();
-            guard.connect_timer = None;
-            guard.alive
-        };
-        if alive && timer_grid.borrow().exited.is_none() {
-            schedule_term_retry(&timer_reconnect, set_retry_rev);
-        }
-    });
-    match deadline {
-        Ok(timer) => state.connect_timer = Some(timer),
-        Err(cause) => warn_terminal_failure("scheduling the terminal connect deadline", &cause),
+    if let Some(timer) = state.connect_timer.as_mut()
+        && let Err(cause) = timer.arm(TERM_CONNECT_DEADLINE_MS)
+    {
+        warn_terminal_failure("scheduling the terminal connect deadline", &cause);
     }
 }
 
-fn schedule_term_retry(
-    reconnect_rc: &Rc<RefCell<TermReconnectState>>,
-    set_retry_rev: WriteSignal<u64>,
-) {
-    let Some(window) = web_sys::window() else {
+fn schedule_term_retry(reconnect_rc: &RefCell<TermReconnectState>) {
+    let mut guard = reconnect_rc.borrow_mut();
+    let state = &mut *guard;
+    let Some(timer) = state.retry_timer.as_mut() else {
         return;
     };
-    let mut state = reconnect_rc.borrow_mut();
-    if !state.alive || state.retry_timer.is_some() {
+    if !state.alive || timer.is_pending() {
         return;
     }
     state.attempts = state.attempts.saturating_add(1);
-    let delay_ms = term_backoff_ms(&window, state.attempts);
+    let delay_ms = term_backoff_ms(timer.window(), state.attempts);
     let delay_i32 = i32::try_from(delay_ms).unwrap_or(i32::MAX);
-
-    let timer_reconnect = Rc::clone(reconnect_rc);
-    let retry = TermTimerHandle::schedule(&window, delay_i32, move || {
-        let should_fire = {
-            let mut guard = timer_reconnect.borrow_mut();
-            guard.retry_timer = None;
-            guard.alive
-        };
-        if should_fire {
-            set_retry_rev.update(|rev| *rev = rev.wrapping_add(1));
-        }
-    });
-    match retry {
-        Ok(timer) => state.retry_timer = Some(timer),
-        Err(cause) => warn_terminal_failure("scheduling the terminal reconnect", &cause),
+    if let Err(cause) = timer.arm(delay_i32) {
+        warn_terminal_failure("scheduling the terminal reconnect", &cause);
     }
 }
 

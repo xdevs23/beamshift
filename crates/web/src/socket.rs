@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::error::Error;
 use std::fmt;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use beamshift_contracts::{ChangeTopic, ClientMessage, ServerMessage};
 use js_sys::Reflect;
@@ -14,6 +14,7 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{CloseEvent, Event, EventTarget, MessageEvent, WebSocket, Window};
 
 use crate::server_identity::{check_server_identity, is_same_server};
+use crate::timer::BrowserTimer;
 
 // Product decision: interactive browser reconnect waits start at 500 ms and cap at 15 s.
 const INITIAL_RETRY_MS: u32 = 500;
@@ -87,23 +88,25 @@ impl SocketHandle {
         let url = same_origin_websocket_url(&window, "/ws")?;
         let controller = Rc::new_cyclic(|weak| {
             RefCell::new(SocketController {
-                reconnect_timer: SocketTimer::new(
+                reconnect_timer: BrowserTimer::new(
                     &window,
                     weak,
-                    |ctrl| &mut ctrl.reconnect_timer,
-                    Self::open_now,
+                    |ctrl: &mut SocketController| Some(&mut ctrl.reconnect_timer),
+                    |controller| Self::from_controller(controller).open_now(),
                 ),
-                heartbeat_timer: SocketTimer::new(
+                heartbeat_timer: BrowserTimer::new(
                     &window,
                     weak,
-                    |ctrl| &mut ctrl.heartbeat_timer,
-                    |handle| handle.probe_liveness(PONG_DEADLINE_MS),
+                    |ctrl: &mut SocketController| Some(&mut ctrl.heartbeat_timer),
+                    |controller| {
+                        Self::from_controller(controller).probe_liveness(PONG_DEADLINE_MS);
+                    },
                 ),
-                pong_timer: SocketTimer::new(
+                pong_timer: BrowserTimer::new(
                     &window,
                     weak,
-                    |ctrl| &mut ctrl.pong_timer,
-                    Self::handle_pong_timeout,
+                    |ctrl: &mut SocketController| Some(&mut ctrl.pong_timer),
+                    |controller| Self::from_controller(controller).handle_pong_timeout(),
                 ),
                 window,
                 url,
@@ -125,6 +128,12 @@ impl SocketHandle {
         handle.install_lifecycle_listeners();
         handle.open_now();
         Ok(handle)
+    }
+
+    fn from_controller(controller: &Rc<RefCell<SocketController>>) -> Self {
+        Self {
+            controller: Rc::clone(controller),
+        }
     }
 
     pub fn reconnect_now(&self) {
@@ -317,7 +326,7 @@ impl SocketHandle {
             ctrl.heartbeat_timer.cancel();
             return;
         }
-        ctrl.heartbeat_timer.arm(HEARTBEAT_INTERVAL_MS);
+        arm_socket_timer(&mut ctrl.heartbeat_timer, HEARTBEAT_INTERVAL_MS);
     }
 
     fn probe_liveness(&self, deadline_ms: i32) {
@@ -354,7 +363,7 @@ impl SocketHandle {
             ctrl.pong_timer.cancel();
             return;
         }
-        ctrl.pong_timer.arm(deadline_ms);
+        arm_socket_timer(&mut ctrl.pong_timer, deadline_ms);
     }
 
     fn handle_pong_timeout(&self) {
@@ -397,7 +406,7 @@ impl SocketHandle {
 
         let delay_ms = randomized_backoff_ms(&ctrl.window, attempts);
         let delay_i32 = i32::try_from(delay_ms).unwrap_or(i32::MAX);
-        ctrl.reconnect_timer.arm(delay_i32);
+        arm_socket_timer(&mut ctrl.reconnect_timer, delay_i32);
     }
 
     fn verify_server_identity(&self) {
@@ -454,9 +463,9 @@ struct SocketController {
     paused: bool,
     active: Option<LiveSocket>,
     retired_sockets: Vec<LiveSocket>,
-    reconnect_timer: SocketTimer,
-    heartbeat_timer: SocketTimer,
-    pong_timer: SocketTimer,
+    reconnect_timer: BrowserTimer,
+    heartbeat_timer: BrowserTimer,
+    pong_timer: BrowserTimer,
     lifecycle: Vec<LifecycleListener>,
 }
 
@@ -530,62 +539,9 @@ struct LiveSocket {
     _on_close: Closure<dyn FnMut(CloseEvent)>,
 }
 
-struct SocketTimer {
-    window: Window,
-    callback: Closure<dyn FnMut()>,
-    pending_id: Option<i32>,
-}
-
-impl SocketTimer {
-    fn new(
-        window: &Window,
-        controller: &Weak<RefCell<SocketController>>,
-        slot: fn(&mut SocketController) -> &mut Self,
-        on_fire: fn(&SocketHandle),
-    ) -> Self {
-        let controller = controller.clone();
-        let callback = Closure::<dyn FnMut()>::new(move || {
-            let Some(controller) = controller.upgrade() else {
-                return;
-            };
-            let fired = slot(&mut controller.borrow_mut())
-                .pending_id
-                .take()
-                .is_some();
-            if fired {
-                on_fire(&SocketHandle { controller });
-            }
-        });
-        Self {
-            window: window.clone(),
-            callback,
-            pending_id: None,
-        }
-    }
-
-    const fn is_pending(&self) -> bool {
-        self.pending_id.is_some()
-    }
-
-    fn arm(&mut self, delay_ms: i32) {
-        self.cancel();
-        match self
-            .window
-            .set_timeout_with_callback_and_timeout_and_arguments_0(
-                self.callback.as_ref().unchecked_ref(),
-                delay_ms,
-            ) {
-            Ok(id) => self.pending_id = Some(id),
-            Err(error) => {
-                web_sys::console::warn_2(&JsValue::from_str("timer arm failed"), &error);
-            }
-        }
-    }
-
-    fn cancel(&mut self) {
-        if let Some(id) = self.pending_id.take() {
-            self.window.clear_timeout_with_handle(id);
-        }
+fn arm_socket_timer(timer: &mut BrowserTimer, delay_ms: i32) {
+    if let Err(error) = timer.arm(delay_ms) {
+        web_sys::console::warn_2(&JsValue::from_str("timer arm failed"), &error);
     }
 }
 

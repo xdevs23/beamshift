@@ -11,10 +11,12 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Event, HtmlCanvasElement, TouchEvent};
 
+use crate::timer::BrowserTimer;
+
 use super::{
-    AttachedEventListener, CellPos, LiveTermConn, TermGridState, TermTimerHandle,
-    client_point_to_cell, float_to_u32, paint_canvas, send_scroll_steps, touch_selection,
-    warn_terminal_failure, word_cells_at,
+    AttachedEventListener, CellPos, LiveTermConn, TermGridState, client_point_to_cell,
+    float_to_u32, paint_canvas, send_scroll_steps, touch_selection, warn_terminal_failure,
+    word_cells_at,
 };
 
 const TOUCH_PIXELS_PER_STEP: f64 = 20.0;
@@ -63,7 +65,56 @@ struct TouchGesture {
     canvas: HtmlCanvasElement,
     grid: Rc<RefCell<TermGridState>>,
     conn: Rc<RefCell<Option<LiveTermConn>>>,
-    long_press: Rc<RefCell<Option<TermTimerHandle>>>,
+    long_press: Rc<RefCell<LongPressTimer>>,
+}
+
+struct LongPressTimer {
+    point: Option<(f64, f64)>,
+    timer: Option<BrowserTimer>,
+}
+
+impl LongPressTimer {
+    fn new_shared(
+        canvas: &HtmlCanvasElement,
+        grid: &Rc<RefCell<TermGridState>>,
+    ) -> Rc<RefCell<Self>> {
+        let window = web_sys::window();
+        let canvas = canvas.clone();
+        let grid = Rc::clone(grid);
+        Rc::new_cyclic(|long_press| {
+            RefCell::new(Self {
+                point: None,
+                timer: window.as_ref().map(|window| {
+                    BrowserTimer::new(
+                        window,
+                        long_press,
+                        |long_press: &mut Self| long_press.timer.as_mut(),
+                        move |long_press| {
+                            let point = long_press.borrow_mut().point.take();
+                            if let Some((x, y)) = point {
+                                select_word_under_press(&canvas, &grid, x, y);
+                            }
+                        },
+                    )
+                }),
+            })
+        })
+    }
+
+    fn arm(&mut self, x: f64, y: f64) -> Result<(), JsValue> {
+        let Some(timer) = self.timer.as_mut() else {
+            return Ok(());
+        };
+        self.point = Some((x, y));
+        timer.arm(LONG_PRESS_MS)
+    }
+
+    fn cancel(&mut self) {
+        self.point = None;
+        if let Some(timer) = self.timer.as_mut() {
+            timer.cancel();
+        }
+    }
 }
 
 pub(super) fn install_touch_gesture_listeners(
@@ -72,11 +123,12 @@ pub(super) fn install_touch_gesture_listeners(
     conn: Rc<RefCell<Option<LiveTermConn>>>,
 ) {
     canvas_ref.on_load(move |canvas| {
+        let long_press = LongPressTimer::new_shared(&canvas, &grid);
         let gesture = TouchGesture {
             canvas,
             grid,
             conn,
-            long_press: Rc::default(),
+            long_press,
         };
         let listeners = StoredValue::new_local(gesture.attach_listeners());
         on_cleanup(move || listeners.dispose());
@@ -201,20 +253,13 @@ impl TouchGesture {
     }
 
     fn cancel_long_press(&self) {
-        *self.long_press.borrow_mut() = None;
+        self.long_press.borrow_mut().cancel();
     }
 
     fn arm_long_press(&self, x: f64, y: f64) {
-        let Some(window) = web_sys::window() else {
-            return;
-        };
-        let canvas = self.canvas.clone();
-        let grid = Rc::clone(&self.grid);
-        match TermTimerHandle::schedule(&window, LONG_PRESS_MS, move || {
-            select_word_under_press(&canvas, &grid, x, y);
-        }) {
-            Ok(timer) => *self.long_press.borrow_mut() = Some(timer),
-            Err(cause) => warn_terminal_failure("scheduling touch long-press", &cause),
+        let armed = self.long_press.borrow_mut().arm(x, y);
+        if let Err(cause) = armed {
+            warn_terminal_failure("scheduling touch long-press", &cause);
         }
     }
 

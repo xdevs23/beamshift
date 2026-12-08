@@ -71,7 +71,7 @@ pub(super) fn queue_or_send_pasted_text(
     let reconnect_underway = {
         let mut state = reconnect.borrow_mut();
         state.pending_pastes.push(text);
-        state.retry_timer.is_some() || socket_state == Some(WebSocket::CONNECTING)
+        state.retry_timer_pending() || socket_state == Some(WebSocket::CONNECTING)
     };
     if !reconnect_underway {
         request_term_resync(reconnect, grid, set_retry_rev);

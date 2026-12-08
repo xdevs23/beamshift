@@ -31,6 +31,8 @@ web-sys = { workspace = true, features = [
     "Blob",
     "BlobPropertyBag",
     "CanvasRenderingContext2d",
+    "ChannelCountMode",
+    "ChannelInterpretation",
     "Clipboard",
     "ClipboardEvent",
     "CloseEvent",

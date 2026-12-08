@@ -11,9 +11,9 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AudioContext, AudioNode, AudioWorklet, AudioWorkletNode, DomException, MediaDevices,
-    MediaStream, MediaStreamConstraints, MediaStreamTrack, MediaTrackConstraints, MessageEvent,
-    MessagePort,
+    AudioContext, AudioNode, AudioWorklet, AudioWorkletNode, ChannelCountMode,
+    ChannelInterpretation, DomException, MediaDevices, MediaStream, MediaStreamConstraints,
+    MediaStreamTrack, MediaTrackConstraints, MessageEvent, MessagePort,
 };
 
 const WORKLET_MODULE_URL: &str = "/assets/voice-worklet.js";
@@ -220,6 +220,9 @@ impl CaptureGraph {
             .map_err(|cause| audio_setup_failed("createMediaStreamSource", &cause))?;
         let processor = AudioWorkletNode::new(context, WORKLET_PROCESSOR)
             .map_err(|cause| audio_setup_failed("AudioWorkletNode", &cause))?;
+        processor.set_channel_count(1);
+        processor.set_channel_count_mode(ChannelCountMode::Explicit);
+        processor.set_channel_interpretation(ChannelInterpretation::Speakers);
         let silencer = context
             .create_gain()
             .map_err(|cause| audio_setup_failed("createGain", &cause))?;
@@ -263,9 +266,9 @@ impl Drop for CaptureGraph {
 async fn open_microphone(devices: &MediaDevices) -> Result<MediaStream, CaptureError> {
     let track = MediaTrackConstraints::new();
     track.set_channel_count_i32(1);
-    track.set_echo_cancellation_bool(true);
-    track.set_noise_suppression_bool(true);
-    track.set_auto_gain_control_bool(true);
+    track.set_echo_cancellation_bool(false);
+    track.set_noise_suppression_bool(false);
+    track.set_auto_gain_control_bool(false);
     let constraints = MediaStreamConstraints::new();
     constraints.set_audio_media_track_constraints(&track);
     let request = devices

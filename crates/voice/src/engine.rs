@@ -34,11 +34,6 @@ const SUPPORTED_SAMPLE_RATES: RangeInclusive<u32> = 8_000..=192_000;
 // The last partial chunk decodes only once a full feature window of audio follows its start, so a
 // stop pads one window of silence before finishing the input.
 const STOP_PADDING: Duration = NEMOTRON_STREAMING.feature_window;
-// Product choices: an utterance ends after 2.4 s of silence without text, 1.2 s of silence after
-// text, or 20 s of speech.
-const ENDPOINT_SILENCE_WITHOUT_TEXT: Duration = Duration::from_millis(2400);
-const ENDPOINT_SILENCE_AFTER_TEXT: Duration = Duration::from_millis(1200);
-const ENDPOINT_MAX_UTTERANCE: Duration = Duration::from_secs(20);
 // Product choices: queue about two seconds of 32 ms chunks, use at most six decoder threads, and
 // release an idle recognizer after two minutes only under memory pressure.
 const AUDIO_QUEUE_CHUNKS: usize = 64;
@@ -377,7 +372,7 @@ impl SessionWorker {
             let delivered = match command {
                 AudioCommand::Pcm(samples) => {
                     self.stream.accept_waveform(self.sample_rate.hz, &samples);
-                    self.decode_available()
+                    self.decode_ready()
                 }
                 AudioCommand::Stop => {
                     if self.flush().is_err() {
@@ -393,20 +388,15 @@ impl SessionWorker {
         }
     }
 
-    fn decode_available(&mut self) -> Result<(), SendError<String>> {
-        self.decode_ready()?;
-        let recognizer = &self.lease.recognizer;
-        if recognizer.is_endpoint(&self.stream) {
-            recognizer.reset(&self.stream);
-            self.tracker.finish_segment();
-        }
-        Ok(())
-    }
-
     fn decode_ready(&mut self) -> Result<(), SendError<String>> {
         let recognizer = &self.lease.recognizer;
+        let mut decoded = false;
         while recognizer.is_ready(&self.stream) {
             recognizer.decode(&self.stream);
+            decoded = true;
+        }
+        if !decoded {
+            return Ok(());
         }
         if let Some(delta) = recognizer
             .get_result(&self.stream)
@@ -447,10 +437,7 @@ fn recognizer_config(
             ..OnlineModelConfig::default()
         },
         decoding_method: Some("greedy_search".to_owned()),
-        enable_endpoint: true,
-        rule1_min_trailing_silence: ENDPOINT_SILENCE_WITHOUT_TEXT.as_secs_f32(),
-        rule2_min_trailing_silence: ENDPOINT_SILENCE_AFTER_TEXT.as_secs_f32(),
-        rule3_min_utterance_length: ENDPOINT_MAX_UTTERANCE.as_secs_f32(),
+        enable_endpoint: false,
         ..defaults
     })
 }

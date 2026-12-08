@@ -1,54 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-const CLOSING_PUNCTUATION: [char; 9] = [',', '.', '!', '?', ';', ':', ')', ']', '}'];
-
-/// Turns the growing hypothesis of each recognizer segment into append-only text for a terminal.
 #[derive(Debug, Default)]
 pub(crate) struct DeltaTracker {
     committed_bytes: usize,
-    dictation_tail: DictationTail,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum DictationTail {
-    #[default]
-    Empty,
-    Whitespace,
-    Word,
 }
 
 impl DeltaTracker {
     pub(crate) fn update(&mut self, hypothesis: &str) -> Option<String> {
-        let text = clean_segment_text(hypothesis);
+        let text = clean_transcript(hypothesis);
         let start =
             (self.committed_bytes..text.len()).find(|&index| text.is_char_boundary(index))?;
-        let suffix = text.get(start..)?;
-        let separated = self.committed_bytes == 0
-            && self.dictation_tail == DictationTail::Word
-            && !suffix.starts_with(|first: char| {
-                first.is_whitespace() || CLOSING_PUNCTUATION.contains(&first)
-            });
+        let suffix = text.get(start..)?.to_owned();
         self.committed_bytes = text.len();
-        self.dictation_tail = if suffix.ends_with(char::is_whitespace) {
-            DictationTail::Whitespace
-        } else {
-            DictationTail::Word
-        };
-        Some(if separated {
-            format!(" {suffix}")
-        } else {
-            suffix.to_owned()
-        })
-    }
-
-    pub(crate) fn finish_segment(&mut self) {
-        self.committed_bytes = 0;
+        Some(suffix)
     }
 }
 
-/// Control characters become spaces so dictation never submits a command line. A language tag still
-/// being spelled out at the end is held back until it completes.
-fn clean_segment_text(hypothesis: &str) -> String {
+fn clean_transcript(hypothesis: &str) -> String {
     let mut cleaned = String::with_capacity(hypothesis.len());
     let mut rest = hypothesis;
     while let Some((before, after_open)) = rest.split_once('<') {

@@ -20,6 +20,7 @@ class VoiceCaptureProcessor extends AudioWorkletProcessor {
     this.filtered = new Float32Array(128);
     this.chunk = new Int16Array(CHUNK_SAMPLES);
     this.filled = 0;
+    this.sum = 0;
     this.sumOfSquares = 0;
     this.level = 0;
   }
@@ -61,6 +62,7 @@ class VoiceCaptureProcessor extends AudioWorkletProcessor {
   emit(sample) {
     const clamped = Math.max(-1, Math.min(1, sample));
     this.chunk[this.filled] = Math.round(clamped < 0 ? clamped * 32768 : clamped * 32767);
+    this.sum += clamped;
     this.sumOfSquares += clamped * clamped;
     this.filled += 1;
     if (this.filled === CHUNK_SAMPLES) {
@@ -69,12 +71,14 @@ class VoiceCaptureProcessor extends AudioWorkletProcessor {
   }
 
   flush() {
-    const rms = Math.sqrt(this.sumOfSquares / CHUNK_SAMPLES);
+    const mean = this.sum / CHUNK_SAMPLES;
+    const rms = Math.sqrt(Math.max(0, this.sumOfSquares / CHUNK_SAMPLES - mean * mean));
     this.level = Math.min(1, this.level * LEVEL_SMOOTHING + rms * (1 - LEVEL_SMOOTHING));
     const out = this.chunk;
     this.port.postMessage({ pcm: out.buffer, level: this.level }, [out.buffer]);
     this.chunk = new Int16Array(CHUNK_SAMPLES);
     this.filled = 0;
+    this.sum = 0;
     this.sumOfSquares = 0;
   }
 }

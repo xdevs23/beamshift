@@ -12,6 +12,7 @@ pub enum PtyError {
     SpawnCommand { command: String, detail: String },
     CloneReader { detail: String },
     TakeWriter { detail: String },
+    SpawnWriter { source: io::Error },
     TabNotFound { id: String },
     WriteInput { id: String, source: io::Error },
     Resize { id: String, detail: String },
@@ -36,6 +37,7 @@ impl fmt::Display for PtyError {
             Self::TakeWriter { detail } => {
                 write!(formatter, "failed to take PTY writer: {detail}")
             }
+            Self::SpawnWriter { .. } => formatter.write_str("failed to start PTY writer thread"),
             Self::TabNotFound { id } => write!(formatter, "terminal tab not found: {id}"),
             Self::WriteInput { id, .. } => {
                 write!(formatter, "failed to write input to terminal tab {id}")
@@ -57,7 +59,7 @@ impl fmt::Display for PtyError {
 impl Error for PtyError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::WriteInput { source, .. } => Some(source),
+            Self::WriteInput { source, .. } | Self::SpawnWriter { source } => Some(source),
             Self::Clock { source } => Some(source),
             Self::ToolchainNotConfigured { .. }
             | Self::OpenPty { .. }

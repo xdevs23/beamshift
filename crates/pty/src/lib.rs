@@ -8,10 +8,11 @@ mod registry;
 
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, SendError, Sender};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,7 +27,7 @@ use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{
     LaunchSpec, TabId, TabKind, TabMeta, TabOwner, TabState, TerminalBackend, TerminalSize,
 };
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{Notify, broadcast, watch};
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -277,6 +278,21 @@ impl PtyRuntime {
             cb.release_tab(tab_id);
         }
     }
+
+    fn abandon_spawned_child(
+        &self,
+        tab_id: &TabId,
+        killer: &mut dyn ChildKiller,
+        child: &mut dyn Child,
+    ) {
+        if let Err(err) = killer.kill() {
+            warn!(tab = %tab_id, %err, "failed to terminate PTY child after stream setup failed");
+        }
+        if let Err(err) = child.wait() {
+            warn!(tab = %tab_id, %err, "failed to reap PTY child after stream setup failed");
+        }
+        self.release_clipboard(tab_id);
+    }
 }
 
 impl TerminalBackend for PtyRuntime {
@@ -340,7 +356,7 @@ impl TerminalBackend for PtyRuntime {
                 }
             })?;
 
-        let child = pair.slave.spawn_command(command).map_err(|err| {
+        let mut child = pair.slave.spawn_command(command).map_err(|err| {
             self.release_clipboard(&tab_id);
             PtyError::SpawnCommand {
                 command: command_label,
@@ -349,19 +365,14 @@ impl TerminalBackend for PtyRuntime {
         })?;
         drop(pair.slave);
 
-        let killer = child.clone_killer();
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|err| PtyError::CloneReader {
-                detail: err.to_string(),
-            })?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|err| PtyError::TakeWriter {
-                detail: err.to_string(),
-            })?;
+        let mut killer = child.clone_killer();
+        let (reader, writer_tx) = match open_pty_streams(&tab_id, &*pair.master) {
+            Ok(streams) => streams,
+            Err(err) => {
+                self.abandon_spawned_child(&tab_id, &mut *killer, &mut *child);
+                return Err(err);
+            }
+        };
 
         let event_queue = Arc::new(Mutex::new(Vec::<TermSideEffect>::new()));
         let event_proxy = TermEventProxy {
@@ -378,7 +389,6 @@ impl TerminalBackend for PtyRuntime {
             inner: Mutex::new(SessionInner {
                 meta: meta.clone(),
                 term,
-                writer,
                 master: pair.master,
                 killer,
                 last_size: size,
@@ -392,6 +402,7 @@ impl TerminalBackend for PtyRuntime {
                 },
                 closed: false,
             }),
+            writer_tx,
             tx,
             clipboard_stores,
             notify: Arc::clone(&notify),
@@ -457,26 +468,26 @@ impl TerminalBackend for PtyRuntime {
 
     fn write_input(&self, id: &TabId, bytes: &[u8]) -> Result<(), Self::Error> {
         let session = self.get_session(id)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
         let snapped = {
             let mut guard = lock_unpoison(&session.inner);
             let was_scrolled = guard.term.grid().display_offset() != 0;
             if was_scrolled {
                 guard.term.scroll_display(Scroll::Bottom);
             }
-            guard
-                .writer
-                .write_all(bytes)
-                .and_then(|()| guard.writer.flush())
-                .map_err(|source| PtyError::WriteInput {
-                    id: id.as_str().to_owned(),
-                    source,
-                })?;
             was_scrolled
         };
         if snapped {
             session.notify.notify_one();
         }
-        Ok(())
+        session
+            .enqueue_write(bytes.to_vec())
+            .map_err(|err| PtyError::WriteInput {
+                id: id.as_str().to_owned(),
+                source: io::Error::new(io::ErrorKind::BrokenPipe, err),
+            })
     }
 
     fn resize(&self, id: &TabId, size: TerminalSize) -> Result<(), Self::Error> {
@@ -605,6 +616,7 @@ pub struct TermSubscription {
 
 struct SessionHandle {
     inner: Mutex<SessionInner>,
+    writer_tx: Arc<Mutex<Option<Sender<Vec<u8>>>>>,
     tx: broadcast::Sender<TermServerMessage>,
     clipboard_stores: watch::Sender<Option<ClipboardStoreUpdate>>,
     notify: Arc<Notify>,
@@ -617,7 +629,20 @@ impl SessionHandle {
         if let Err(err) = guard.killer.kill() {
             debug!(%err, "child killer returned after exit");
         }
+        drop(guard);
+        self.close_writer();
         self.notify.notify_one();
+    }
+
+    fn enqueue_write(&self, bytes: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
+        match lock_unpoison(&self.writer_tx).as_ref() {
+            Some(writer_tx) => writer_tx.send(bytes),
+            None => Err(SendError(bytes)),
+        }
+    }
+
+    fn close_writer(&self) {
+        *lock_unpoison(&self.writer_tx) = None;
     }
 }
 
@@ -638,7 +663,6 @@ impl BootPhase {
 struct SessionInner {
     meta: TabMeta,
     term: Term<TermEventProxy>,
-    writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     last_size: TerminalSize,
@@ -801,8 +825,107 @@ fn spawn_frame_broadcaster(handle: Arc<SessionHandle>, notify: Arc<Notify>) {
     });
 }
 
+fn tab_thread_name(role: &str, tab_id: &TabId) -> String {
+    format!("pty-{role}-{}", &tab_id.as_str()[..8])
+}
+
+type PtyStreams = (Box<dyn Read + Send>, Arc<Mutex<Option<Sender<Vec<u8>>>>>);
+
+fn open_pty_streams(tab_id: &TabId, master: &dyn MasterPty) -> Result<PtyStreams, PtyError> {
+    let reader = master
+        .try_clone_reader()
+        .map_err(|err| PtyError::CloneReader {
+            detail: err.to_string(),
+        })?;
+    let writer = master.take_writer().map_err(|err| PtyError::TakeWriter {
+        detail: err.to_string(),
+    })?;
+    let (writer_tx, writer_rx) = mpsc::channel::<Vec<u8>>();
+    let writer_slot = Arc::new(Mutex::new(Some(writer_tx)));
+    spawn_writer_thread(tab_id, writer, writer_rx, Arc::downgrade(&writer_slot))
+        .map_err(|source| PtyError::SpawnWriter { source })?;
+    Ok((reader, writer_slot))
+}
+
+fn spawn_writer_thread(
+    tab_id: &TabId,
+    mut writer: Box<dyn Write + Send>,
+    chunks: Receiver<Vec<u8>>,
+    writer_slot: Weak<Mutex<Option<Sender<Vec<u8>>>>>,
+) -> io::Result<()> {
+    let tab_id = tab_id.clone();
+    thread::Builder::new()
+        .name(tab_thread_name("write", &tab_id))
+        .spawn(move || {
+            while let Ok(chunk) = chunks.recv() {
+                if let Err(err) = write_queued_chunks(&mut *writer, &chunk, &chunks) {
+                    debug!(tab = %tab_id, %err, "PTY writer ended");
+                    break;
+                }
+            }
+            if let Some(slot) = writer_slot.upgrade() {
+                *lock_unpoison(&slot) = None;
+            }
+        })
+        .map(drop)
+}
+
+fn write_queued_chunks(
+    writer: &mut dyn Write,
+    first: &[u8],
+    chunks: &Receiver<Vec<u8>>,
+) -> io::Result<()> {
+    writer.write_all(first)?;
+    while let Ok(chunk) = chunks.try_recv() {
+        writer.write_all(&chunk)?;
+    }
+    writer.flush()
+}
+
+#[derive(Default)]
+struct AppliedSideEffects {
+    title_changed: bool,
+    replies: Vec<Vec<u8>>,
+}
+
+fn apply_term_side_effects(
+    guard: &mut SessionInner,
+    ctx: &ReaderContext,
+    effects: Vec<TermSideEffect>,
+) -> AppliedSideEffects {
+    let mut applied = AppliedSideEffects::default();
+    for effect in effects {
+        match effect {
+            TermSideEffect::Title(title) => {
+                if guard.meta.title.as_deref() != Some(title.as_str()) {
+                    guard.meta.title = Some(title);
+                    applied.title_changed = true;
+                }
+            }
+            TermSideEffect::ResetTitle => {
+                if guard.meta.title.take().is_some() {
+                    applied.title_changed = true;
+                }
+            }
+            TermSideEffect::PtyWrite(reply) => applied.replies.push(reply.into_bytes()),
+            TermSideEffect::ClipboardStore(text) => {
+                osc52::publish_clipboard_store(&ctx.tab_id, &ctx.handle.clipboard_stores, text);
+            }
+        }
+    }
+    applied
+}
+
+fn enqueue_terminal_replies(ctx: &ReaderContext, replies: Vec<Vec<u8>>) {
+    for reply in replies {
+        if let Err(err) = ctx.handle.enqueue_write(reply) {
+            debug!(tab = %ctx.tab_id, %err, "terminal reply not sent, PTY writer closed");
+        }
+    }
+}
+
 fn spawn_reader_thread(mut ctx: ReaderContext) {
-    let thread_name = format!("pty-read-{}", &ctx.tab_id.as_str()[..8]);
+    let thread_name = tab_thread_name("read", &ctx.tab_id);
     let spawn_result = thread::Builder::new().name(thread_name).spawn(move || {
         let mut processor: Processor<StdSyncHandler> = Processor::new();
         let mut buf = [0_u8; 8192];
@@ -811,47 +934,30 @@ fn spawn_reader_thread(mut ctx: ReaderContext) {
             match ctx.reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(count) => {
-                    let (meta_changed, detached) = {
+                    let (meta_changed, detached, replies) = {
                         let mut guard = lock_unpoison(&ctx.handle.inner);
                         let is_detached = guard.boot_phase.is_detached();
-                        let mut changed = false;
-                        if !is_detached {
+                        let applied = if is_detached {
+                            AppliedSideEffects::default()
+                        } else {
                             processor.advance(&mut guard.term, &buf[..count]);
                             let effects: Vec<TermSideEffect> =
                                 lock_unpoison(&ctx.event_queue).drain(..).collect();
-                            for effect in effects {
-                                match effect {
-                                    TermSideEffect::Title(title) => {
-                                        if guard.meta.title.as_deref() != Some(title.as_str()) {
-                                            guard.meta.title = Some(title);
-                                            changed = true;
-                                        }
-                                    }
-                                    TermSideEffect::ResetTitle => {
-                                        if guard.meta.title.take().is_some() {
-                                            changed = true;
-                                        }
-                                    }
-                                    TermSideEffect::PtyWrite(reply) => {
-                                        let _written = guard.writer.write_all(reply.as_bytes());
-                                        let _flushed = guard.writer.flush();
-                                    }
-                                    TermSideEffect::ClipboardStore(text) => {
-                                        osc52::publish_clipboard_store(
-                                            &ctx.tab_id,
-                                            &ctx.handle.clipboard_stores,
-                                            text,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        if refresh_vm_boot_state(&mut guard, &ctx.tab_id, ctx.clipboard.as_deref())
-                        {
-                            changed = true;
-                        }
-                        (changed, is_detached)
+                            apply_term_side_effects(&mut guard, &ctx, effects)
+                        };
+                        let boot_changed = refresh_vm_boot_state(
+                            &mut guard,
+                            &ctx.tab_id,
+                            ctx.clipboard.as_deref(),
+                        );
+                        (
+                            applied.title_changed || boot_changed,
+                            is_detached,
+                            applied.replies,
+                        )
                     };
+
+                    enqueue_terminal_replies(&ctx, replies);
 
                     if !detached {
                         ctx.handle.notify.notify_one();
@@ -874,6 +980,7 @@ fn spawn_reader_thread(mut ctx: ReaderContext) {
                 1
             }
         };
+        ctx.handle.close_writer();
 
         let was_background = {
             let mut bg = lock_unpoison(&ctx.background_boots);

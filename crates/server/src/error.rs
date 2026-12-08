@@ -5,6 +5,7 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 
+use beamshift_daemon::client::DaemonClientError;
 use beamshift_store::StoreError;
 
 use crate::hostdo_listener::ApprovalSocketError;
@@ -17,6 +18,7 @@ pub enum ServerError {
     ApprovalSocket(ApprovalSocketError),
     Tls(TlsSetupError),
     Attachments(LocalAttachmentError),
+    Daemon(DaemonClientError),
     Bind {
         address: SocketAddr,
         source: io::Error,
@@ -43,6 +45,7 @@ impl fmt::Display for ServerError {
                     "attachment upload directory setup failed: {error}"
                 )
             }
+            Self::Daemon(error) => write!(formatter, "terminal daemon unavailable: {error}"),
             Self::Bind { address, .. } => {
                 write!(formatter, "failed to bind HTTP listener on {address}")
             }
@@ -61,6 +64,7 @@ impl Error for ServerError {
             Self::ApprovalSocket(source) => Some(source),
             Self::Tls(source) => Some(source),
             Self::Attachments(source) => Some(source),
+            Self::Daemon(source) => Some(source),
             Self::Bind { source, .. } | Self::Serve { source } | Self::SignalHandler { source } => {
                 Some(source)
             }

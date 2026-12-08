@@ -95,7 +95,7 @@ pub fn load_project_roots(store: &SqliteStore) -> Result<ProjectRoots, StoreErro
     ))
 }
 
-pub fn sweep_inactive_scratch_dirs(store: &SqliteStore) {
+pub fn sweep_inactive_scratch_dirs(store: &SqliteStore, is_kept: impl Fn(&Path) -> bool) {
     let project_roots = match load_project_roots(store) {
         Ok(project_roots) => project_roots,
         Err(err) => {
@@ -103,9 +103,9 @@ pub fn sweep_inactive_scratch_dirs(store: &SqliteStore) {
             return;
         }
     };
-    if let Err(err) =
-        scratch::sweep_inactive_scratch_dirs(&active_vm_paths(&project_roots), &project_roots)
-    {
+    let vm_paths = active_vm_paths(&project_roots);
+    let is_active = |dir: &Path| vm_paths.contains(dir) || is_kept(dir);
+    if let Err(err) = scratch::sweep_inactive_scratch_dirs(is_active, &project_roots) {
         error!(%err, "failed to clean up inactive scratch session folders");
     }
 }

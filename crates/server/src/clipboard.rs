@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
+use std::ffi::OsStr;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,7 +16,7 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::ClipboardOp;
-use beamshift_core::terminal::TabId;
+use beamshift_core::terminal::{TabId, TabMeta};
 use beamshift_pty::ClipboardLifecycle;
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
@@ -30,6 +33,8 @@ const STREAM_PIPE_CAPACITY: usize = 4;
 const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(12);
 const HEADER_CLIPBOARD_STATUS: &str = "x-beamshift-clipboard-status";
 const HEADER_CLIPBOARD_ERROR: &str = "x-beamshift-clipboard-error";
+const HOST_FILE_PREFIX: &str = "tab-";
+const HOST_FILE_SUFFIX: &str = ".json";
 
 #[derive(Debug, Deserialize)]
 pub struct PasteQuery {
@@ -48,6 +53,69 @@ struct TokenRegistry {
     by_token: HashMap<String, TokenBinding>,
     token_by_tab: HashMap<TabId, String>,
     token_by_vm: HashMap<String, String>,
+}
+
+impl TokenRegistry {
+    fn bind_host_file(&mut self, tab_id: &TabId, token: String, host_file: PathBuf) {
+        if let Some(replaced) = self.token_by_tab.insert(tab_id.clone(), token.clone())
+            && replaced != token
+            && self.by_token.remove(&replaced).is_some()
+        {
+            debug!(tab = %tab_id, "replaced the clipboard token of a tab");
+        }
+        let binding = TokenBinding {
+            active_tab: tab_id.clone(),
+            vm_id: None,
+            host_file: Some(host_file),
+        };
+        if self.by_token.insert(token, binding).is_some() {
+            warn!(tab = %tab_id, "replaced an existing clipboard token binding");
+        }
+    }
+    fn unbind_host_file(&mut self, tab_id: &TabId, token: &str) {
+        self.token_by_tab
+            .retain(|bound_tab, bound_token| bound_tab != tab_id || bound_token != token);
+        if self.by_token.remove(token).is_none() {
+            debug!(tab = %tab_id, "clipboard token was already unbound");
+        }
+    }
+
+    fn bound_tabs(&self) -> HashSet<TabId> {
+        self.token_by_tab
+            .keys()
+            .chain(self.by_token.values().map(|binding| &binding.active_tab))
+            .cloned()
+            .collect()
+    }
+
+    fn forget_tabs(&mut self, stale_tabs: &HashSet<TabId>, live_vm_ids: &HashSet<&str>) {
+        self.token_by_tab
+            .retain(|tab_id, _| !stale_tabs.contains(tab_id));
+        self.by_token.retain(|_, binding| {
+            !stale_tabs.contains(&binding.active_tab)
+                || binding
+                    .vm_id
+                    .as_deref()
+                    .is_some_and(|vm_id| live_vm_ids.contains(vm_id))
+        });
+        for binding in self.by_token.values_mut() {
+            if stale_tabs.contains(&binding.active_tab) {
+                binding.host_file = None;
+            }
+        }
+        let by_token = &self.by_token;
+        self.token_by_vm
+            .retain(|_, token| by_token.contains_key(token));
+    }
+
+    fn forget_unreferenced_tokens(&mut self) {
+        let referenced: HashSet<&String> = self
+            .token_by_tab
+            .values()
+            .chain(self.token_by_vm.values())
+            .collect();
+        self.by_token.retain(|token, _| referenced.contains(token));
+    }
 }
 
 struct StreamHead {
@@ -92,23 +160,82 @@ impl ClipboardBroker {
         }
     }
 
-    pub fn cleanup_all(&self) {
-        let files: Vec<PathBuf> = {
-            let mut reg = lock_unpoison(&self.tokens);
-            let paths = reg
-                .by_token
-                .values_mut()
-                .filter_map(|binding| binding.host_file.take())
-                .collect();
-            reg.by_token.clear();
-            reg.token_by_tab.clear();
-            reg.token_by_vm.clear();
-            paths
-        };
-        for path in files {
-            let _removed = fs::remove_file(path);
-        }
+    pub fn clear_pending(&self) {
         lock_unpoison(&self.pending).clear();
+    }
+
+    pub fn reconcile_live_tabs(&self, adopted_tabs: &[TabMeta], is_kept: impl Fn(&TabId) -> bool) {
+        let bound_tabs = lock_unpoison(&self.tokens).bound_tabs();
+        let stale_tabs: HashSet<TabId> = bound_tabs
+            .into_iter()
+            .filter(|tab_id| !is_kept(tab_id))
+            .collect();
+        let live_vm_ids: HashSet<&str> = adopted_tabs
+            .iter()
+            .filter_map(|tab| tab.vm_id.as_deref())
+            .collect();
+        lock_unpoison(&self.tokens).forget_tabs(&stale_tabs, &live_vm_ids);
+        for tab in adopted_tabs {
+            self.adopt_host_file(&tab.id);
+            if let Some(vm_id) = tab.vm_id.as_deref() {
+                self.bind_vm(&tab.id, vm_id);
+            }
+        }
+        lock_unpoison(&self.tokens).forget_unreferenced_tokens();
+        self.remove_host_files_of_other_tabs(is_kept);
+    }
+
+    fn host_file_path(&self, tab_id: &TabId) -> PathBuf {
+        self.runtime_dir.join(format!(
+            "{HOST_FILE_PREFIX}{}{HOST_FILE_SUFFIX}",
+            tab_id.as_str()
+        ))
+    }
+
+    fn adopt_host_file(&self, tab_id: &TabId) {
+        if lock_unpoison(&self.tokens)
+            .token_by_tab
+            .contains_key(tab_id)
+        {
+            return;
+        }
+        let path = self.host_file_path(tab_id);
+        let token = match read_clipboard_token(&path) {
+            Ok(Some(token)) => token,
+            Ok(None) => return,
+            Err(err) => {
+                warn!(path = %path.display(), error = &err as &dyn Error, "failed to adopt clipboard credential file");
+                return;
+            }
+        };
+        lock_unpoison(&self.tokens).bind_host_file(tab_id, token, path);
+    }
+
+    fn remove_host_files_of_other_tabs(&self, is_kept: impl Fn(&TabId) -> bool) {
+        let entries = match fs::read_dir(&self.runtime_dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                warn!(path = %self.runtime_dir.display(), %err, "failed to list clipboard credential files");
+                return;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    warn!(%err, "failed to read a clipboard credential file entry");
+                    continue;
+                }
+            };
+            let Some(tab_id) = host_file_tab_id(&entry.file_name()) else {
+                continue;
+            };
+            if is_kept(&tab_id) {
+                continue;
+            }
+            let path = entry.path();
+            remove_host_file(&path);
+        }
     }
 
     pub fn token_for_tab(&self, tab_id: &TabId) -> Option<String> {
@@ -174,30 +301,20 @@ impl ClipboardBroker {
 impl ClipboardLifecycle for ClipboardBroker {
     fn provision_tab(&self, tab_id: &TabId) -> Option<PathBuf> {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let file_path = self
-            .runtime_dir
-            .join(format!("tab-{}.json", tab_id.as_str()));
+        let file_path = self.host_file_path(tab_id);
         let payload = json!({
             "url": self.base_url,
             "token": token,
         })
         .to_string();
 
+        lock_unpoison(&self.tokens).bind_host_file(tab_id, token.clone(), file_path.clone());
         if let Err(err) = write_private_file(&file_path, payload.as_bytes()) {
             warn!(tab = %tab_id, %err, "failed to write clipboard credential file");
+            lock_unpoison(&self.tokens).unbind_host_file(tab_id, &token);
+            remove_host_file(&file_path);
             return None;
         }
-
-        let mut reg = lock_unpoison(&self.tokens);
-        let _prev_tab = reg.token_by_tab.insert(tab_id.clone(), token.clone());
-        let _prev_tok = reg.by_token.insert(
-            token,
-            TokenBinding {
-                active_tab: tab_id.clone(),
-                vm_id: None,
-                host_file: Some(file_path.clone()),
-            },
-        );
         Some(file_path)
     }
 
@@ -256,7 +373,7 @@ impl ClipboardLifecycle for ClipboardBroker {
             }
         };
         if let Some(path) = file_to_remove {
-            let _removed = fs::remove_file(path);
+            remove_host_file(&path);
         }
     }
 }
@@ -308,7 +425,11 @@ async fn handle_browser_to_vm(
         request_id: request_id.clone(),
     };
 
-    match context.pty.send_clipboard_request(&tab_id, request_id, op) {
+    match context
+        .daemon
+        .send_clipboard_request(&tab_id, request_id, op)
+        .await
+    {
         Ok(0) => {
             return text_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -434,11 +555,15 @@ pub async fn copy_from_vm(State(context): State<Arc<ServerContext>>, request: Re
         request_id: request_id.clone(),
     };
 
-    match context.pty.send_clipboard_request(
-        &tab_id,
-        request_id,
-        ClipboardOp::Write { mime: content_type },
-    ) {
+    match context
+        .daemon
+        .send_clipboard_request(
+            &tab_id,
+            request_id,
+            ClipboardOp::Write { mime: content_type },
+        )
+        .await
+    {
         Ok(0) => {
             return text_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -503,8 +628,9 @@ pub async fn clear_from_vm(
     };
 
     match context
-        .pty
+        .daemon
         .send_clipboard_request(&tab_id, request_id, ClipboardOp::Clear)
+        .await
     {
         Ok(0) => {
             return text_error(
@@ -605,10 +731,60 @@ struct PersistedClipboardConfig {
 
 fn load_vm_clipboard_token(vm_id: &str) -> Option<String> {
     let config_path = beamshift_pty::vm_data_dir(vm_id)?.join("beamshift-clipboard.json");
-    let raw = fs::read_to_string(config_path).ok()?;
-    let parsed = serde_json::from_str::<PersistedClipboardConfig>(&raw).ok()?;
+    read_clipboard_token(&config_path).ok().flatten()
+}
+
+fn read_clipboard_token(path: &Path) -> Result<Option<String>, ClipboardTokenReadError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(ClipboardTokenReadError::Read(err)),
+    };
+    let parsed = serde_json::from_str::<PersistedClipboardConfig>(&raw)
+        .map_err(ClipboardTokenReadError::Decode)?;
     let token = parsed.token.trim();
-    (!token.is_empty()).then(|| token.to_owned())
+    Ok((!token.is_empty()).then(|| token.to_owned()))
+}
+
+#[derive(Debug)]
+enum ClipboardTokenReadError {
+    Read(io::Error),
+    Decode(serde_json::Error),
+}
+
+impl fmt::Display for ClipboardTokenReadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read(_) => formatter.write_str("failed to read clipboard credentials"),
+            Self::Decode(_) => formatter.write_str("clipboard credentials are not valid JSON"),
+        }
+    }
+}
+
+impl Error for ClipboardTokenReadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Read(source) => Some(source),
+            Self::Decode(source) => Some(source),
+        }
+    }
+}
+
+fn host_file_tab_id(file_name: &OsStr) -> Option<TabId> {
+    file_name
+        .to_str()?
+        .strip_prefix(HOST_FILE_PREFIX)?
+        .strip_suffix(HOST_FILE_SUFFIX)
+        .filter(|tab_id| !tab_id.is_empty())
+        .map(TabId::new)
+}
+
+fn remove_host_file(path: &Path) {
+    if let Err(err) = fs::remove_file(path)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        warn!(path = %path.display(), %err, "failed to remove clipboard credential file");
+    }
 }
 
 fn ensure_private_dir(dir: &Path) {

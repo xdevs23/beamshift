@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod conversions;
+
+use std::error::Error;
+use std::fmt;
+use std::path::PathBuf;
+
+use beamshift_contracts::{ClipboardOp, TermServerMessage};
+use serde::{Deserialize, Serialize};
+
+pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
+pub const INPUT_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonReady {
+    pub protocol_version: u32,
+    pub daemon_pid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientHello {
+    Rpc(RpcRequest),
+    SubscribeTab {
+        tab_id: String,
+    },
+    AttachServer {
+        protocol_version: u32,
+        server_id: String,
+        toolchain: VmToolchainWire,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RpcRequest {
+    Ping,
+    ListTabs {
+        project_id: Option<String>,
+    },
+    GetTab {
+        tab_id: String,
+    },
+    OpenTab {
+        tab_id: String,
+        spec: Box<LaunchSpecWire>,
+        cols: u16,
+        rows: u16,
+        clipboard_host_file: Option<PathBuf>,
+        toolchain: Box<VmToolchainWire>,
+    },
+    CloseTab {
+        tab_id: String,
+    },
+    WriteInput {
+        tab_id: String,
+        bytes: Vec<u8>,
+    },
+    Resize {
+        tab_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    Scroll {
+        tab_id: String,
+        delta_lines: i32,
+    },
+    StopVm {
+        vm_id: String,
+        manager_bin: Option<PathBuf>,
+    },
+    SendClipboardRequest {
+        tab_id: String,
+        request_id: String,
+        op: ClipboardOp,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RpcResponse {
+    Pong {
+        protocol_version: u32,
+        daemon_pid: u32,
+    },
+    Tabs(Vec<TabMetaWire>),
+    Tab(Option<TabMetaWire>),
+    OpenedTab(TabMetaWire),
+    Closed(bool),
+    Unit,
+    Delivered(usize),
+    Failed(DaemonErrorWire),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubscribeTabInit {
+    Ready { snapshot: TermServerMessage },
+    NotFound,
+    Error(DaemonErrorWire),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabStreamOutbound {
+    Term(TermServerMessage),
+    ClipboardCopy { text: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabStreamInbound {
+    Input { bytes: Vec<u8> },
+    Resize { cols: u16, rows: u16 },
+    Scroll { delta: i32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerEvent {
+    Welcome {
+        protocol_version: u32,
+        daemon_pid: u32,
+        live_tabs: Vec<TabMetaWire>,
+        background_boots: Vec<TabMetaWire>,
+    },
+    ProtocolMismatch {
+        daemon_protocol_version: u32,
+        daemon_pid: u32,
+    },
+    Replaced,
+    TabsChanged,
+    TabVmBound {
+        tab_id: String,
+        vm_id: String,
+    },
+    TabReleased {
+        tab_id: String,
+    },
+    TabExited {
+        meta: TabMetaWire,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabMetaWire {
+    pub id: String,
+    pub owner: TabOwnerWire,
+    pub kind: TabKindWire,
+    pub label: String,
+    pub entrypoint: Option<String>,
+    pub vm_id: Option<String>,
+    pub title: Option<String>,
+    pub state: TabStateWire,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabOwnerWire {
+    Project { project_id: String },
+    Scratch { name: String, dir: PathBuf },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabKindWire {
+    Vm,
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabStateWire {
+    Booting,
+    Running,
+    Exited { code: i32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaunchSpecWire {
+    LaunchVm {
+        owner: TabOwnerWire,
+        workdir: String,
+        entrypoint: Option<String>,
+        label: String,
+    },
+    AttachVm {
+        owner: TabOwnerWire,
+        vm_id: String,
+        label: String,
+    },
+    LocalShell {
+        project_id: String,
+        project_path: String,
+        label: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmToolchainWire {
+    pub agentic_vm_flake: Option<String>,
+    pub vm_flake_attr: Option<String>,
+    pub launcher_bin: Option<PathBuf>,
+    pub attach_bin: Option<PathBuf>,
+    pub manager_bin: Option<PathBuf>,
+    pub nix_bin: PathBuf,
+    pub approval_socket: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DaemonErrorWire {
+    ToolchainNotConfigured { message: String },
+    TabNotFound { tab_id: String },
+    DuplicateTabId { tab_id: String },
+    OpenCancelled { tab_id: String },
+    ShuttingDown,
+    CommandFailed { message: String },
+    InvalidTerminalSize { cols: u16, rows: u16 },
+    TerminalFailed { message: String },
+    TaskFailed { message: String },
+}
+
+impl fmt::Display for DaemonErrorWire {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ToolchainNotConfigured { message }
+            | Self::CommandFailed { message }
+            | Self::TerminalFailed { message } => formatter.write_str(message),
+            Self::TabNotFound { tab_id } => write!(formatter, "terminal tab not found: {tab_id}"),
+            Self::DuplicateTabId { tab_id } => {
+                write!(formatter, "terminal tab already exists: {tab_id}")
+            }
+            Self::OpenCancelled { tab_id } => {
+                write!(formatter, "terminal tab was closed while opening: {tab_id}")
+            }
+            Self::ShuttingDown => formatter.write_str("terminal daemon is shutting down"),
+            Self::InvalidTerminalSize { cols, rows } => {
+                write!(formatter, "invalid terminal size {cols}x{rows}")
+            }
+            Self::TaskFailed { message } => write!(formatter, "terminal task failed: {message}"),
+        }
+    }
+}
+
+impl Error for DaemonErrorWire {}

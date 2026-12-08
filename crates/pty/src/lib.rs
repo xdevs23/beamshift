@@ -5,9 +5,11 @@ mod error;
 mod grid;
 mod osc52;
 mod registry;
+mod runtime_tabs;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::env;
+use std::error::Error;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -36,6 +38,7 @@ pub use error::PtyError;
 use grid::{GridDimensions, capture_frame};
 pub use osc52::ClipboardStoreUpdate;
 pub use registry::vm_data_dir;
+use runtime_tabs::{OpeningReservation, RuntimeTabs};
 
 // Product decision: coalesce terminal bursts into ~60 Hz viewport diffs.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -89,12 +92,11 @@ impl VmToolchain {
 }
 
 pub struct PtyRuntime {
-    toolchain: VmToolchain,
+    toolchain: Mutex<VmToolchain>,
     bus: Arc<dyn ChangeBus>,
     clipboard: Option<Arc<dyn ClipboardLifecycle>>,
     exit_hook: Arc<dyn TabExitHook>,
-    sessions: Arc<Mutex<HashMap<TabId, Arc<SessionHandle>>>>,
-    background_boots: Arc<Mutex<HashMap<TabId, Arc<SessionHandle>>>>,
+    tabs: Arc<Mutex<RuntimeTabs>>,
 }
 
 impl PtyRuntime {
@@ -106,13 +108,16 @@ impl PtyRuntime {
         exit_hook: Arc<dyn TabExitHook>,
     ) -> Self {
         Self {
-            toolchain,
+            toolchain: Mutex::new(toolchain),
             bus,
             clipboard,
             exit_hook,
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-            background_boots: Arc::new(Mutex::new(HashMap::new())),
+            tabs: Arc::new(Mutex::new(RuntimeTabs::default())),
         }
+    }
+
+    pub fn update_toolchain(&self, toolchain: VmToolchain) {
+        *lock_unpoison(&self.toolchain) = toolchain;
     }
 
     /// Subscribes a WebSocket client to a live terminal tab, returning its current snapshot, the
@@ -159,15 +164,8 @@ impl PtyRuntime {
 
     /// Closes all active tabs cleanly on server shutdown, detaching VMs without stopping them.
     pub fn shutdown_all(&self) {
-        let mut all: Vec<(TabId, Arc<SessionHandle>)> = {
-            let mut map = lock_unpoison(&self.sessions);
-            map.drain().collect()
-        };
-        {
-            let mut bg = lock_unpoison(&self.background_boots);
-            all.extend(bg.drain());
-        }
-        for (tab_id, session) in all {
+        let drained = lock_unpoison(&self.tabs).begin_shutdown();
+        for (tab_id, session) in drained {
             session.terminate_child();
             if let Some(cb) = self.clipboard.as_ref() {
                 cb.release_tab(&tab_id);
@@ -175,165 +173,41 @@ impl PtyRuntime {
         }
     }
 
-    fn get_session(&self, id: &TabId) -> Result<Arc<SessionHandle>, PtyError> {
-        let map = lock_unpoison(&self.sessions);
-        map.get(id).cloned().ok_or_else(|| PtyError::TabNotFound {
-            id: id.as_str().to_owned(),
+    /// # Errors
+    /// Returns [`PtyError`] if the command cannot be built or the PTY or child cannot start.
+    pub fn open_tab_with_clipboard(
+        &self,
+        tab_id: TabId,
+        spec: LaunchSpec,
+        size: TerminalSize,
+        clipboard_host_file: Option<&Path>,
+        toolchain: &VmToolchain,
+    ) -> Result<TabMeta, PtyError> {
+        let reservation = self.reserve_opening(tab_id)?;
+        self.open_reserved_tab(reservation, spec, size, clipboard_host_file, toolchain)
+    }
+
+    fn reserve_opening(&self, tab_id: TabId) -> Result<OpeningReservation<'_>, PtyError> {
+        let cancelled_tab = tab_id.clone();
+        OpeningReservation::reserve(&self.tabs, tab_id).inspect_err(|err| {
+            if matches!(err, PtyError::OpenCancelled { .. }) {
+                self.release_clipboard(&cancelled_tab);
+            }
         })
     }
 
-    fn build_command(
+    fn open_reserved_tab(
         &self,
-        spec: &LaunchSpec,
-        clipboard_host_file: Option<&PathBuf>,
-    ) -> Result<(CommandBuilder, String), PtyError> {
-        match spec {
-            LaunchSpec::LaunchVm {
-                workdir,
-                entrypoint,
-                ..
-            } => {
-                let mut cmd = if let Some(launcher) = self.toolchain.launcher_bin.as_ref() {
-                    let mut builder = CommandBuilder::new(launcher);
-                    if let Some(ep) = entrypoint.as_deref() {
-                        builder.arg("--entrypoint");
-                        builder.arg(ep);
-                    }
-                    builder
-                } else if let Some(flake_ref) = self.toolchain.agentic_vm_flake.as_deref() {
-                    let attr = self.toolchain.vm_flake_attr.as_deref().unwrap_or("multi");
-                    let mut builder = CommandBuilder::new(&self.toolchain.nix_bin);
-                    builder.env("NIXPKGS_ALLOW_UNFREE", "1");
-                    builder.args(["run", "--impure", &format!("{flake_ref}#{attr}")]);
-                    if let Some(ep) = entrypoint.as_deref() {
-                        builder.args(["--", "--entrypoint", ep]);
-                    }
-                    builder
-                } else {
-                    return Err(PtyError::ToolchainNotConfigured {
-                        tool: "agentic-vm flake input",
-                    });
-                };
-
-                cmd.cwd(workdir);
-                cmd.env("TERM", "xterm-256color");
-                cmd.env("COLORTERM", "truecolor");
-                if let Some(file_path) = clipboard_host_file {
-                    cmd.env("BEAMSHIFT_CLIPBOARD_HOST_FILE", file_path);
-                }
-                if let Some(socket_path) = self.toolchain.approval_socket.as_ref() {
-                    cmd.env("ULTRA_VM_APPROVAL_SOCKET", socket_path);
-                }
-                Ok((cmd, String::from("agentic-vm#multi")))
-            }
-            LaunchSpec::AttachVm { vm_id, .. } => {
-                let Some(attach) = self.toolchain.attach_bin.as_ref() else {
-                    return Err(PtyError::ToolchainNotConfigured {
-                        tool: "isolated-vm-attach",
-                    });
-                };
-                let mut cmd = CommandBuilder::new(attach);
-                cmd.arg(vm_id);
-                cmd.env("TERM", "xterm-256color");
-                cmd.env("COLORTERM", "truecolor");
-                Ok((cmd, format!("isolated-vm-attach {vm_id}")))
-            }
-            LaunchSpec::LocalShell { project_path, .. } => {
-                let (shell_path, shell_name) = resolve_host_shell();
-                let mut cmd = CommandBuilder::new(&shell_path);
-                if supports_login_flag(&shell_name) {
-                    cmd.arg("-l");
-                }
-                cmd.cwd(project_path);
-                cmd.env("TERM", "xterm-256color");
-                cmd.env("COLORTERM", "truecolor");
-                Ok((cmd, shell_name))
-            }
-        }
-    }
-    fn prepare_clipboard_command(
-        &self,
-        tab_id: &TabId,
-        spec: &LaunchSpec,
-    ) -> Result<(CommandBuilder, String), PtyError> {
-        let clipboard_host_file = match (spec, self.clipboard.as_ref()) {
-            (LaunchSpec::LaunchVm { .. }, Some(cb)) => cb.provision_tab(tab_id),
-            (LaunchSpec::AttachVm { vm_id, .. }, Some(cb)) => {
-                cb.bind_vm(tab_id, vm_id);
-                None
-            }
-            _ => None,
-        };
-        match self.build_command(spec, clipboard_host_file.as_ref()) {
-            Ok(built) => Ok(built),
-            Err(err) => {
-                self.release_clipboard(tab_id);
-                Err(err)
-            }
-        }
-    }
-
-    fn release_clipboard(&self, tab_id: &TabId) {
-        if let Some(cb) = self.clipboard.as_ref() {
-            cb.release_tab(tab_id);
-        }
-    }
-
-    fn abandon_spawned_child(
-        &self,
-        tab_id: &TabId,
-        killer: &mut dyn ChildKiller,
-        child: &mut dyn Child,
-    ) {
-        if let Err(err) = killer.kill() {
-            warn!(tab = %tab_id, %err, "failed to terminate PTY child after stream setup failed");
-        }
-        if let Err(err) = child.wait() {
-            warn!(tab = %tab_id, %err, "failed to reap PTY child after stream setup failed");
-        }
-        self.release_clipboard(tab_id);
-    }
-}
-
-impl TerminalBackend for PtyRuntime {
-    type Error = PtyError;
-
-    fn is_ready(&self) -> Result<bool, Self::Error> {
-        Ok(true)
-    }
-
-    fn list_tabs(&self, project_id: Option<&ProjectId>) -> Result<Vec<TabMeta>, Self::Error> {
-        let handles: Vec<Arc<SessionHandle>> = {
-            let map = lock_unpoison(&self.sessions);
-            map.values().cloned().collect()
-        };
-        let mut list = Vec::with_capacity(handles.len());
-        for handle in handles {
-            let meta = lock_unpoison(&handle.inner).meta.clone();
-            if project_id.is_none_or(|wanted| meta.owner.project_id() == Some(wanted)) {
-                list.push(meta);
-            }
-        }
-        list.sort_by(|left, right| {
-            left.created_at
-                .cmp(&right.created_at)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        Ok(list)
-    }
-
-    fn get_tab(&self, id: &TabId) -> Result<Option<TabMeta>, Self::Error> {
-        let handle = {
-            let map = lock_unpoison(&self.sessions);
-            map.get(id).cloned()
-        };
-        Ok(handle.map(|session| lock_unpoison(&session.inner).meta.clone()))
-    }
-
-    fn open_tab(&self, spec: LaunchSpec, size: TerminalSize) -> Result<TabMeta, Self::Error> {
-        let created_at = unix_millis_now()?;
-        let tab_id = TabId::new(Uuid::new_v4().to_string());
-        let (command, command_label) = self.prepare_clipboard_command(&tab_id, &spec)?;
+        reservation: OpeningReservation<'_>,
+        spec: LaunchSpec,
+        size: TerminalSize,
+        clipboard_host_file: Option<&Path>,
+        toolchain: &VmToolchain,
+    ) -> Result<TabMeta, PtyError> {
+        let tab_id = reservation.tab_id().clone();
+        let created_at = unix_millis_now().inspect_err(|_| self.release_clipboard(&tab_id))?;
+        let (command, command_label) =
+            self.prepare_clipboard_command(&tab_id, &spec, clipboard_host_file, toolchain)?;
         let (meta, watch_workdir) = build_initial_meta(spec, tab_id.clone(), created_at);
 
         let prior_vm_ids = watch_workdir
@@ -408,9 +282,13 @@ impl TerminalBackend for PtyRuntime {
             notify: Arc::clone(&notify),
         });
 
-        {
-            let mut map = lock_unpoison(&self.sessions);
-            let _prev = map.insert(tab_id.clone(), Arc::clone(&handle));
+        if let Err(err) = reservation.commit(&handle) {
+            handle.terminate_child();
+            if let Err(wait_err) = child.wait() {
+                warn!(tab = %tab_id, %wait_err, "failed to reap PTY child of a refused terminal tab");
+            }
+            self.release_clipboard(&tab_id);
+            return Err(err);
         }
 
         spawn_frame_broadcaster(Arc::clone(&handle), Arc::clone(&notify));
@@ -423,41 +301,282 @@ impl TerminalBackend for PtyRuntime {
             bus: Arc::clone(&self.bus),
             clipboard: self.clipboard.clone(),
             exit_hook: Arc::clone(&self.exit_hook),
-            background_boots: Arc::clone(&self.background_boots),
+            tabs: Arc::clone(&self.tabs),
         });
 
         self.bus.publish(ChangeSignal::new(ChangeTopic::Tabs));
         Ok(meta)
     }
 
-    fn close_tab(&self, id: &TabId) -> Result<bool, Self::Error> {
-        let removed = {
-            let mut map = lock_unpoison(&self.sessions);
-            map.remove(id)
-        };
-        let Some(session) = removed else {
-            return Ok(false);
+    /// # Errors
+    /// Returns [`PtyError`] if no VM manager is given or it fails to stop the VM.
+    pub fn stop_vm_with_manager(
+        &self,
+        vm_id: &str,
+        manager_bin: Option<&Path>,
+    ) -> Result<(), PtyError> {
+        let Some(manager) = manager_bin else {
+            return Err(PtyError::ToolchainNotConfigured {
+                tool: "isolated-vm-manager",
+            });
         };
 
-        let keep_booting = {
-            let mut guard = lock_unpoison(&session.inner);
-            let _changed = refresh_vm_boot_state(&mut guard, id, self.clipboard.as_deref());
-            if guard.boot_phase == BootPhase::Booting && !guard.closed {
-                guard.boot_phase = BootPhase::DetachedWhileBooting;
-                true
+        let output = Command::new(manager)
+            .args(["stop", vm_id])
+            .output()
+            .map_err(|err| PtyError::StopVm {
+                vm_id: vm_id.to_owned(),
+                detail: err.to_string(),
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let detail = if stderr.is_empty() {
+                format!("exited with status {}", output.status)
             } else {
-                false
-            }
+                stderr
+            };
+            return Err(PtyError::StopVm {
+                vm_id: vm_id.to_owned(),
+                detail,
+            });
+        }
+
+        let matching_ids: Vec<TabId> = {
+            let tabs = lock_unpoison(&self.tabs);
+            tabs.sessions
+                .iter()
+                .filter_map(|(id, handle)| {
+                    let guard = lock_unpoison(&handle.inner);
+                    (guard.meta.vm_id.as_deref() == Some(vm_id)).then(|| id.clone())
+                })
+                .collect()
         };
+
+        for tab_id in matching_ids {
+            if let Err(err) = self.close_tab(&tab_id) {
+                warn!(
+                    tab = %tab_id,
+                    vm_id,
+                    error = &err as &dyn Error,
+                    "failed to close a terminal tab of a stopped VM"
+                );
+            }
+        }
+        self.bus.publish(ChangeSignal::new(ChangeTopic::Tabs));
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn snapshot_attach_tabs(&self) -> (Vec<TabMeta>, Vec<TabMeta>) {
+        let (live_handles, booting_handles): (Vec<Arc<SessionHandle>>, Vec<Arc<SessionHandle>>) = {
+            let tabs = lock_unpoison(&self.tabs);
+            (
+                tabs.sessions.values().cloned().collect(),
+                tabs.background_boots.values().cloned().collect(),
+            )
+        };
+        (
+            sorted_tab_metas(&live_handles),
+            sorted_tab_metas(&booting_handles),
+        )
+    }
+
+    fn get_session(&self, id: &TabId) -> Result<Arc<SessionHandle>, PtyError> {
+        let tabs = lock_unpoison(&self.tabs);
+        tabs.sessions
+            .get(id)
+            .cloned()
+            .ok_or_else(|| PtyError::TabNotFound {
+                id: id.as_str().to_owned(),
+            })
+    }
+
+    fn build_command(
+        spec: &LaunchSpec,
+        clipboard_host_file: Option<&Path>,
+        toolchain: &VmToolchain,
+    ) -> Result<(CommandBuilder, String), PtyError> {
+        match spec {
+            LaunchSpec::LaunchVm {
+                workdir,
+                entrypoint,
+                ..
+            } => {
+                let mut cmd = if let Some(launcher) = toolchain.launcher_bin.as_ref() {
+                    let mut builder = CommandBuilder::new(launcher);
+                    if let Some(ep) = entrypoint.as_deref() {
+                        builder.arg("--entrypoint");
+                        builder.arg(ep);
+                    }
+                    builder
+                } else if let Some(flake_ref) = toolchain.agentic_vm_flake.as_deref() {
+                    let attr = toolchain.vm_flake_attr.as_deref().unwrap_or("multi");
+                    let mut builder = CommandBuilder::new(&toolchain.nix_bin);
+                    builder.env("NIXPKGS_ALLOW_UNFREE", "1");
+                    builder.args(["run", "--impure", &format!("{flake_ref}#{attr}")]);
+                    if let Some(ep) = entrypoint.as_deref() {
+                        builder.args(["--", "--entrypoint", ep]);
+                    }
+                    builder
+                } else {
+                    return Err(PtyError::ToolchainNotConfigured {
+                        tool: "agentic-vm flake input",
+                    });
+                };
+
+                cmd.cwd(workdir);
+                cmd.env("TERM", "xterm-256color");
+                cmd.env("COLORTERM", "truecolor");
+                if let Some(file_path) = clipboard_host_file {
+                    cmd.env("BEAMSHIFT_CLIPBOARD_HOST_FILE", file_path);
+                }
+                if let Some(socket_path) = toolchain.approval_socket.as_ref() {
+                    cmd.env("ULTRA_VM_APPROVAL_SOCKET", socket_path);
+                }
+                Ok((cmd, String::from("agentic-vm#multi")))
+            }
+            LaunchSpec::AttachVm { vm_id, .. } => {
+                let Some(attach) = toolchain.attach_bin.as_ref() else {
+                    return Err(PtyError::ToolchainNotConfigured {
+                        tool: "isolated-vm-attach",
+                    });
+                };
+                let mut cmd = CommandBuilder::new(attach);
+                cmd.arg(vm_id);
+                cmd.env("TERM", "xterm-256color");
+                cmd.env("COLORTERM", "truecolor");
+                Ok((cmd, format!("isolated-vm-attach {vm_id}")))
+            }
+            LaunchSpec::LocalShell { project_path, .. } => {
+                let (shell_path, shell_name) = resolve_host_shell();
+                let mut cmd = CommandBuilder::new(&shell_path);
+                if supports_login_flag(&shell_name) {
+                    cmd.arg("-l");
+                }
+                cmd.cwd(project_path);
+                cmd.env("TERM", "xterm-256color");
+                cmd.env("COLORTERM", "truecolor");
+                Ok((cmd, shell_name))
+            }
+        }
+    }
+    fn prepare_clipboard_command(
+        &self,
+        tab_id: &TabId,
+        spec: &LaunchSpec,
+        clipboard_host_file: Option<&Path>,
+        toolchain: &VmToolchain,
+    ) -> Result<(CommandBuilder, String), PtyError> {
+        if let (LaunchSpec::AttachVm { vm_id, .. }, Some(cb)) = (spec, self.clipboard.as_ref()) {
+            cb.bind_vm(tab_id, vm_id);
+        }
+        match Self::build_command(spec, clipboard_host_file, toolchain) {
+            Ok(built) => Ok(built),
+            Err(err) => {
+                self.release_clipboard(tab_id);
+                Err(err)
+            }
+        }
+    }
+
+    fn release_clipboard(&self, tab_id: &TabId) {
+        if let Some(cb) = self.clipboard.as_ref() {
+            cb.release_tab(tab_id);
+        }
+    }
+
+    fn abandon_spawned_child(
+        &self,
+        tab_id: &TabId,
+        killer: &mut dyn ChildKiller,
+        child: &mut dyn Child,
+    ) {
+        if let Err(err) = killer.kill() {
+            warn!(tab = %tab_id, %err, "failed to terminate PTY child after stream setup failed");
+        }
+        if let Err(err) = child.wait() {
+            warn!(tab = %tab_id, %err, "failed to reap PTY child after stream setup failed");
+        }
+        self.release_clipboard(tab_id);
+    }
+}
+
+impl TerminalBackend for PtyRuntime {
+    type Error = PtyError;
+
+    fn is_ready(&self) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
+    fn list_tabs(&self, project_id: Option<&ProjectId>) -> Result<Vec<TabMeta>, Self::Error> {
+        let handles: Vec<Arc<SessionHandle>> = lock_unpoison(&self.tabs)
+            .sessions
+            .values()
+            .cloned()
+            .collect();
+        let mut list = sorted_tab_metas(&handles);
+        list.retain(|meta| project_id.is_none_or(|wanted| meta.owner.project_id() == Some(wanted)));
+        Ok(list)
+    }
+
+    fn get_tab(&self, id: &TabId) -> Result<Option<TabMeta>, Self::Error> {
+        let handle = lock_unpoison(&self.tabs).sessions.get(id).cloned();
+        Ok(handle.map(|session| lock_unpoison(&session.inner).meta.clone()))
+    }
+
+    fn open_tab(&self, spec: LaunchSpec, size: TerminalSize) -> Result<TabMeta, Self::Error> {
+        let reservation = self.reserve_opening(TabId::new(Uuid::new_v4().to_string()))?;
+        let clipboard_host_file = match (&spec, self.clipboard.as_ref()) {
+            (LaunchSpec::LaunchVm { .. }, Some(cb)) => cb.provision_tab(reservation.tab_id()),
+            _ => None,
+        };
+        let toolchain = lock_unpoison(&self.toolchain).clone();
+        self.open_reserved_tab(
+            reservation,
+            spec,
+            size,
+            clipboard_host_file.as_deref(),
+            &toolchain,
+        )
+    }
+
+    fn close_tab(&self, id: &TabId) -> Result<bool, Self::Error> {
+        let (session, parked) = {
+            let mut tabs = lock_unpoison(&self.tabs);
+            let Some(session) = tabs.sessions.remove(id) else {
+                return Ok(tabs.cancel_opening(id));
+            };
+            let parked = session.is_launch_still_booting();
+            if parked {
+                drop(
+                    tabs.background_boots
+                        .insert(id.clone(), Arc::clone(&session)),
+                );
+            }
+            (session, parked)
+        };
+
+        let keep_booting = parked
+            && {
+                let mut guard = lock_unpoison(&session.inner);
+                if refresh_vm_boot_state(&mut guard, id, self.clipboard.as_deref()) {
+                    debug!(tab = %id, vm_id = ?guard.meta.vm_id, "VM boot state advanced while closing the tab");
+                }
+                let still_booting = guard.boot_phase == BootPhase::Booting && !guard.closed;
+                if still_booting {
+                    guard.boot_phase = BootPhase::DetachedWhileBooting;
+                }
+                still_booting
+            };
 
         if keep_booting {
-            {
-                let mut bg = lock_unpoison(&self.background_boots);
-                let _prev = bg.insert(id.clone(), Arc::clone(&session));
-            }
             session.notify.notify_one();
             spawn_boot_handoff_watcher(id.clone(), session, self.clipboard.clone());
         } else {
+            if parked && !lock_unpoison(&self.tabs).remove_background_boot(id, &session) {
+                debug!(tab = %id, "closed tab left background boots before its boot state refreshed");
+            }
             session.terminate_child();
             self.release_clipboard(id);
         }
@@ -559,48 +678,8 @@ impl TerminalBackend for PtyRuntime {
     }
 
     fn stop_vm(&self, vm_id: &str) -> Result<(), Self::Error> {
-        let Some(manager) = self.toolchain.manager_bin.as_ref() else {
-            return Err(PtyError::ToolchainNotConfigured {
-                tool: "isolated-vm-manager",
-            });
-        };
-
-        let output = Command::new(manager)
-            .args(["stop", vm_id])
-            .output()
-            .map_err(|err| PtyError::StopVm {
-                vm_id: vm_id.to_owned(),
-                detail: err.to_string(),
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            let detail = if stderr.is_empty() {
-                format!("exited with status {}", output.status)
-            } else {
-                stderr
-            };
-            return Err(PtyError::StopVm {
-                vm_id: vm_id.to_owned(),
-                detail,
-            });
-        }
-
-        let matching_ids: Vec<TabId> = {
-            let map = lock_unpoison(&self.sessions);
-            map.iter()
-                .filter_map(|(id, handle)| {
-                    let guard = lock_unpoison(&handle.inner);
-                    (guard.meta.vm_id.as_deref() == Some(vm_id)).then(|| id.clone())
-                })
-                .collect()
-        };
-
-        for tab_id in matching_ids {
-            let _closed = self.close_tab(&tab_id);
-        }
-        self.bus.publish(ChangeSignal::new(ChangeTopic::Tabs));
-        Ok(())
+        let manager_bin = lock_unpoison(&self.toolchain).manager_bin.clone();
+        self.stop_vm_with_manager(vm_id, manager_bin.as_deref())
     }
 }
 
@@ -623,6 +702,11 @@ struct SessionHandle {
 }
 
 impl SessionHandle {
+    fn is_launch_still_booting(&self) -> bool {
+        let guard = lock_unpoison(&self.inner);
+        guard.boot_phase == BootPhase::Booting && !guard.closed
+    }
+
     fn terminate_child(&self) {
         let mut guard = lock_unpoison(&self.inner);
         guard.closed = true;
@@ -731,7 +815,7 @@ struct ReaderContext {
     bus: Arc<dyn ChangeBus>,
     clipboard: Option<Arc<dyn ClipboardLifecycle>>,
     exit_hook: Arc<dyn TabExitHook>,
-    background_boots: Arc<Mutex<HashMap<TabId, Arc<SessionHandle>>>>,
+    tabs: Arc<Mutex<RuntimeTabs>>,
 }
 
 fn refresh_vm_boot_state(
@@ -982,10 +1066,8 @@ fn spawn_reader_thread(mut ctx: ReaderContext) {
         };
         ctx.handle.close_writer();
 
-        let was_background = {
-            let mut bg = lock_unpoison(&ctx.background_boots);
-            bg.remove(&ctx.tab_id).is_some()
-        };
+        let was_background =
+            lock_unpoison(&ctx.tabs).remove_background_boot(&ctx.tab_id, &ctx.handle);
         let exited_meta = {
             let mut guard = lock_unpoison(&ctx.handle.inner);
             guard.meta.state = TabState::Exited { code: exit_code };
@@ -1111,6 +1193,19 @@ fn build_initial_meta(spec: LaunchSpec, id: TabId, created_at: i64) -> (TabMeta,
             None,
         ),
     }
+}
+
+fn sorted_tab_metas(handles: &[Arc<SessionHandle>]) -> Vec<TabMeta> {
+    let mut metas: Vec<TabMeta> = handles
+        .iter()
+        .map(|handle| lock_unpoison(&handle.inner).meta.clone())
+        .collect();
+    metas.sort_by(|left, right| {
+        left.created_at
+            .cmp(&right.created_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    metas
 }
 
 fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

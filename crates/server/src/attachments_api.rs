@@ -8,7 +8,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{ATTACHMENT_FILENAME_HEADER, ApiErrorResponse, AttachmentUploadResponse};
-use beamshift_core::terminal::{TabId, TabKind, TabMeta, TerminalBackend};
+use beamshift_core::terminal::{TabId, TabKind, TabMeta};
 use tracing::{error, warn};
 
 use crate::attachment_name::AttachmentFileName;
@@ -121,7 +121,7 @@ pub async fn upload_attachment(
     request: Request,
 ) -> Result<Json<AttachmentUploadResponse>, AttachmentError> {
     let filename = read_attachment_file_name(request.headers())?;
-    let tab = find_tab(&context, &TabId::new(tab_id))?;
+    let tab = find_tab(&context, &TabId::new(tab_id)).await?;
     let body = request.into_body();
     let path = match tab.kind {
         TabKind::Local => {
@@ -156,10 +156,11 @@ fn read_attachment_file_name(headers: &HeaderMap) -> Result<AttachmentFileName, 
     Ok(AttachmentFileName::from_client_name(&client_name))
 }
 
-fn find_tab(context: &ServerContext, tab_id: &TabId) -> Result<TabMeta, AttachmentError> {
+async fn find_tab(context: &ServerContext, tab_id: &TabId) -> Result<TabMeta, AttachmentError> {
     context
-        .pty
+        .daemon
         .get_tab(tab_id)
+        .await
         .map_err(|err| {
             error!(%err, "failed to look up terminal tab for an attachment");
             AttachmentError::TabLookup
@@ -179,7 +180,7 @@ async fn keep_if_tab_open(
     tab_id: &TabId,
     filename: &AttachmentFileName,
 ) -> Result<(), AttachmentError> {
-    match find_tab(context, tab_id) {
+    match find_tab(context, tab_id).await {
         Ok(_) => Ok(()),
         Err(AttachmentError::TabNotFound) => {
             context.local_attachments.release_tab(tab_id).await;

@@ -18,6 +18,7 @@ axum = { workspace = true, features = ["ws"] }
 clap = { workspace = true, features = ["derive"] }
 beamshift-contracts.workspace = true
 beamshift-core.workspace = true
+beamshift-daemon.workspace = true
 beamshift-ledger.workspace = true
 beamshift-pty.workspace = true
 beamshift-store.workspace = true

@@ -13,6 +13,7 @@ mod board_snippets_api;
 mod bus;
 mod change_bridge;
 mod clipboard;
+mod daemon_events;
 mod error;
 mod files_api;
 mod fs_browse;
@@ -21,10 +22,12 @@ mod hostdo_hub;
 mod hostdo_listener;
 mod hostdo_wire;
 mod local_attachments;
+mod opening_tabs;
 mod private_files;
 mod routes;
 mod scratch;
 mod scratch_cleanup;
+mod tab_launch;
 mod tcp_listener;
 mod term_ws;
 mod tls;
@@ -43,11 +46,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::Router;
-use beamshift_core::change::ChangeBus;
 use beamshift_core::host_command::HostCommandStore;
 use beamshift_core::store::Database;
+use beamshift_daemon::client::{DaemonClient, DaemonClientError, resolve_daemon_bin};
+use beamshift_daemon::run_dir::default_data_dir;
 use beamshift_ledger::reactivity::DeferSignal;
-use beamshift_pty::{ClipboardLifecycle, PtyRuntime, TabExitHook, VmToolchain};
+use beamshift_pty::VmToolchain;
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
 use clap::Parser;
@@ -63,10 +67,12 @@ use uuid::Uuid;
 
 use bus::ChangeHub;
 use clipboard::ClipboardBroker;
+use daemon_events::DaemonEventHandler;
 use error::ServerError;
 use hostdo_hub::HostdoHub;
 use hostdo_listener::ApprovalSocket;
 use local_attachments::LocalAttachmentStore;
+use opening_tabs::OpeningTabs;
 use routes::{ServerContext, build_router};
 use scratch_cleanup::ScratchCleanup;
 use tcp_listener::bind_tcp_listener;
@@ -95,6 +101,8 @@ struct Args {
     #[arg(long)]
     nix_bin: Option<PathBuf>,
     #[arg(long)]
+    daemon_bin: Option<PathBuf>,
+    #[arg(long)]
     tls: bool,
 }
 
@@ -113,6 +121,8 @@ async fn main() -> ExitCode {
 
 async fn run(args: Args) -> Result<(), ServerError> {
     let mut toolchain = resolve_toolchain(&args);
+    let daemon_bin =
+        resolve_daemon_bin(args.daemon_bin.or_else(|| env_path("BEAMSHIFT_DAEMON_BIN")));
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     let fonts_dir = args.fonts_dir.or_else(default_fonts_dir);
 
@@ -125,10 +135,8 @@ async fn run(args: Args) -> Result<(), ServerError> {
 
     let store = Arc::new(SqliteStore::open(&data_dir).map_err(ServerError::Store)?);
     let status = store.status().map_err(ServerError::Store)?;
-    sweep_inactive_scratch_dirs(Arc::clone(&store)).await;
     let (bus, tabs_changed) = ChangeHub::new();
     let bus = Arc::new(bus);
-    let bus_trait: Arc<dyn ChangeBus> = bus.clone();
     let approval_socket = open_approval_socket(&store, &data_dir)?;
     toolchain.approval_socket = Some(approval_socket.path().to_path_buf());
 
@@ -138,16 +146,27 @@ async fn run(args: Args) -> Result<(), ServerError> {
         clipboard_base_url,
         data_dir.join("clipboard-runtime"),
     ));
-    let clipboard_lifecycle: Arc<dyn ClipboardLifecycle> = clipboard.clone();
     let scratch_cleanup = Arc::new(ScratchCleanup::new(Arc::clone(&store)));
-    let tab_exit_hook: Arc<dyn TabExitHook> = scratch_cleanup.clone();
-    let pty = Arc::new(PtyRuntime::new(
-        toolchain,
-        bus_trait,
-        Some(clipboard_lifecycle),
-        tab_exit_hook,
-    ));
+    let local_attachments = Arc::new(
+        LocalAttachmentStore::open(data_dir.join("uploads")).map_err(ServerError::Attachments)?,
+    );
+    let opening_tabs = Arc::new(OpeningTabs::default());
+    let boot_id = Uuid::new_v4().to_string();
     let shutdown = CancellationToken::new();
+    let (daemon, daemon_event_relay) = connect_daemon(
+        DaemonClient::connect_or_spawn(data_dir.clone(), daemon_bin, toolchain),
+        DaemonEventHandler {
+            server_id: boot_id.clone(),
+            store: Arc::clone(&store),
+            clipboard: Arc::clone(&clipboard),
+            scratch_cleanup: Arc::clone(&scratch_cleanup),
+            local_attachments: Arc::clone(&local_attachments),
+            opening_tabs: Arc::clone(&opening_tabs),
+            bus: Arc::clone(&bus),
+        },
+        shutdown.clone(),
+    )
+    .await?;
     let shutdown_watcher = tokio::spawn(watch_shutdown_signal(shutdown.clone())?);
     let voice = Arc::new(VoiceRuntime::new(&data_dir));
     let change_bridge = spawn_change_bridge(
@@ -159,25 +178,23 @@ async fn run(args: Args) -> Result<(), ServerError> {
     );
     let hostdo = Arc::new(HostdoHub::new(Arc::clone(&store)));
     let hostdo_server = tokio::spawn(Arc::clone(&hostdo).serve(approval_socket, shutdown.clone()));
-    let local_attachments = Arc::new(
-        LocalAttachmentStore::open(data_dir.join("uploads")).map_err(ServerError::Attachments)?,
-    );
     let voice_reaper = voice.spawn_idle_reaper(shutdown.clone());
 
     let context = Arc::new(ServerContext {
         store: Arc::clone(&store),
-        pty: Arc::clone(&pty),
+        daemon,
         vm_attach_lock: Arc::new(Mutex::new(())),
         scratch_cleanup,
         bus,
         clipboard: Arc::clone(&clipboard),
         vm_files: Arc::new(VmFileBroker::new()),
-        local_attachments: Arc::clone(&local_attachments),
+        local_attachments,
+        opening_tabs,
         hostdo,
         voice,
         fonts_dir,
         tls_enabled: tls_config.is_some(),
-        boot_id: Uuid::new_v4().to_string(),
+        boot_id,
         shutdown: shutdown.clone(),
     });
     let vm_bridge_server =
@@ -196,27 +213,33 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let serve_result = serve_router(listener, tls_config, router, shutdown.clone()).await;
     shutdown.cancel();
 
-    pty.shutdown_all();
-    clipboard.cleanup_all();
-    local_attachments.remove_all().await;
-    if let Err(err) = change_bridge.await {
-        error!(%err, "change bridge task ended abnormally");
+    clipboard.clear_pending();
+    join_background_task(daemon_event_relay, "terminal daemon event").await;
+    join_background_task(change_bridge, "change bridge").await;
+    join_background_task(hostdo_server, "host command socket").await;
+    join_background_task(voice_reaper, "voice recognizer reaper").await;
+    if let Some(vm_bridge_server) = vm_bridge_server {
+        join_background_task(vm_bridge_server, "VM bridge server").await;
     }
-    if let Err(err) = hostdo_server.await {
-        error!(%err, "host command socket task ended abnormally");
-    }
-    if let Err(err) = voice_reaper.await {
-        error!(%err, "voice recognizer reaper task ended abnormally");
-    }
-    if let Some(vm_bridge_server) = vm_bridge_server
-        && let Err(err) = vm_bridge_server.await
-    {
-        error!(%err, "VM bridge server task ended abnormally");
-    }
-    if let Err(err) = shutdown_watcher.await {
-        error!(%err, "shutdown signal watcher task ended abnormally");
-    }
+    join_background_task(shutdown_watcher, "shutdown signal watcher").await;
     serve_result
+}
+
+async fn join_background_task(task: task::JoinHandle<()>, name: &'static str) {
+    if let Err(err) = task.await {
+        error!(%err, task = name, "background task ended abnormally");
+    }
+}
+
+async fn connect_daemon(
+    connecting: impl Future<Output = Result<DaemonClient, DaemonClientError>>,
+    handler: DaemonEventHandler,
+    shutdown: CancellationToken,
+) -> Result<(Arc<DaemonClient>, task::JoinHandle<()>), ServerError> {
+    let daemon = Arc::new(connecting.await.map_err(ServerError::Daemon)?);
+    let events = handler.attach(&daemon).await.map_err(ServerError::Daemon)?;
+    let relay = tokio::spawn(handler.run(Arc::clone(&daemon), events, shutdown));
+    Ok((daemon, relay))
 }
 
 fn spawn_change_bridge(
@@ -231,14 +254,6 @@ fn spawn_change_bridge(
     tokio::spawn(async move {
         change_bridge::run(committed, tabs_changed, voice_model_changes, &bus, shutdown).await;
     })
-}
-
-async fn sweep_inactive_scratch_dirs(store: Arc<SqliteStore>) {
-    if let Err(err) =
-        task::spawn_blocking(move || scratch_cleanup::sweep_inactive_scratch_dirs(&store)).await
-    {
-        error!(%err, "scratch folder cleanup task ended abnormally");
-    }
 }
 
 async fn serve_router(
@@ -365,19 +380,6 @@ fn watch_shutdown_signal(
             () = shutdown.cancelled() => {}
         }
     })
-}
-
-fn default_data_dir() -> PathBuf {
-    env::var_os("XDG_DATA_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(|home| PathBuf::from(home).join(".local/share"))
-        })
-        .unwrap_or_else(|| PathBuf::from(".local/share"))
-        .join("beamshift")
 }
 
 fn default_fonts_dir() -> Option<PathBuf> {

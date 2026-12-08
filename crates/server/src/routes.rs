@@ -10,8 +10,7 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use beamshift_contracts::{HealthStatus, PROTOCOL_VERSION};
 use beamshift_core::store::Database;
-use beamshift_core::terminal::TerminalBackend;
-use beamshift_pty::PtyRuntime;
+use beamshift_daemon::client::DaemonClient;
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
 use tokio::sync::Mutex;
@@ -32,6 +31,7 @@ use crate::files_api;
 use crate::hostdo_api;
 use crate::hostdo_hub::HostdoHub;
 use crate::local_attachments::LocalAttachmentStore;
+use crate::opening_tabs::OpeningTabs;
 use crate::scratch_cleanup::ScratchCleanup;
 use crate::term_ws;
 use crate::vm_files::{self, VmFileBroker};
@@ -41,13 +41,14 @@ use crate::ws;
 
 pub struct ServerContext {
     pub store: Arc<SqliteStore>,
-    pub pty: Arc<PtyRuntime>,
+    pub daemon: Arc<DaemonClient>,
     pub vm_attach_lock: Arc<Mutex<()>>,
     pub scratch_cleanup: Arc<ScratchCleanup>,
     pub bus: Arc<ChangeHub>,
     pub clipboard: Arc<ClipboardBroker>,
     pub vm_files: Arc<VmFileBroker>,
     pub local_attachments: Arc<LocalAttachmentStore>,
+    pub opening_tabs: Arc<OpeningTabs>,
     pub hostdo: Arc<HostdoHub>,
     pub voice: Arc<VoiceRuntime>,
     pub fonts_dir: Option<PathBuf>,
@@ -228,11 +229,11 @@ async fn health(
         error!(%err, "failed to read store health status");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    let pty_ready = context.pty.is_ready().map_err(|err| {
-        error!(%err, "failed to read terminal backend status");
+    let daemon_ready = context.daemon.is_ready().await.map_err(|err| {
+        error!(%err, "failed to read terminal daemon status");
         StatusCode::SERVICE_UNAVAILABLE
     })?;
-    if !pty_ready {
+    if !daemon_ready {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 

@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use beamshift_core::terminal::{TabId, TabMeta};
+use tokio::net::UnixStream;
+
+use super::DaemonClientError;
+use crate::frame::FrameReader;
+use crate::protocol::{DAEMON_PROTOCOL_VERSION, ServerEvent};
+
+pub struct ServerAttachment {
+    pub daemon_pid: u32,
+    pub live_tabs: Vec<TabMeta>,
+    pub background_boots: Vec<TabMeta>,
+    pub events: ServerEventStream,
+}
+
+pub struct ServerEventStream {
+    reader: FrameReader<UnixStream>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonEvent {
+    TabsChanged,
+    TabVmBound { tab_id: TabId, vm_id: String },
+    TabReleased { tab_id: TabId },
+    TabExited { meta: TabMeta },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentUpdate {
+    Event(DaemonEvent),
+    Replaced,
+    Closed,
+}
+
+impl ServerAttachment {
+    pub(super) async fn accept_welcome(
+        mut reader: FrameReader<UnixStream>,
+    ) -> Result<Self, DaemonClientError> {
+        match read_event(&mut reader).await? {
+            Some(ServerEvent::Welcome {
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+                daemon_pid,
+                live_tabs,
+                background_boots,
+            }) => Ok(Self {
+                daemon_pid,
+                live_tabs: live_tabs.into_iter().map(TabMeta::from).collect(),
+                background_boots: background_boots.into_iter().map(TabMeta::from).collect(),
+                events: ServerEventStream { reader },
+            }),
+            Some(
+                ServerEvent::Welcome {
+                    protocol_version: daemon_protocol_version,
+                    daemon_pid,
+                    ..
+                }
+                | ServerEvent::ProtocolMismatch {
+                    daemon_protocol_version,
+                    daemon_pid,
+                },
+            ) => Err(DaemonClientError::ProtocolMismatch {
+                daemon_protocol_version,
+                daemon_pid,
+            }),
+            Some(ServerEvent::Replaced) => Err(DaemonClientError::Replaced),
+            Some(other) => Err(unexpected_event(other)),
+            None => Err(DaemonClientError::ClosedWithoutReply),
+        }
+    }
+}
+
+impl ServerEventStream {
+    /// # Errors
+    /// Returns [`DaemonClientError`] if the event cannot be read or breaks the protocol.
+    pub async fn next(&mut self) -> Result<AttachmentUpdate, DaemonClientError> {
+        let Some(event) = read_event(&mut self.reader).await? else {
+            return Ok(AttachmentUpdate::Closed);
+        };
+        let event = match event {
+            ServerEvent::Replaced => return Ok(AttachmentUpdate::Replaced),
+            ServerEvent::TabsChanged => DaemonEvent::TabsChanged,
+            ServerEvent::TabVmBound { tab_id, vm_id } => DaemonEvent::TabVmBound {
+                tab_id: TabId::new(tab_id),
+                vm_id,
+            },
+            ServerEvent::TabReleased { tab_id } => DaemonEvent::TabReleased {
+                tab_id: TabId::new(tab_id),
+            },
+            ServerEvent::TabExited { meta } => DaemonEvent::TabExited { meta: meta.into() },
+            ServerEvent::ProtocolMismatch {
+                daemon_protocol_version,
+                daemon_pid,
+            } => {
+                return Err(DaemonClientError::ProtocolMismatch {
+                    daemon_protocol_version,
+                    daemon_pid,
+                });
+            }
+            welcome @ ServerEvent::Welcome { .. } => return Err(unexpected_event(welcome)),
+        };
+        Ok(AttachmentUpdate::Event(event))
+    }
+}
+
+async fn read_event(
+    reader: &mut FrameReader<UnixStream>,
+) -> Result<Option<ServerEvent>, DaemonClientError> {
+    reader.read().await.map_err(DaemonClientError::exchange)
+}
+
+fn unexpected_event(event: ServerEvent) -> DaemonClientError {
+    DaemonClientError::UnexpectedEvent {
+        event: Box::new(event),
+    }
+}

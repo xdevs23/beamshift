@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::fs;
+use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,20 +16,21 @@ use beamshift_contracts::{
 };
 use beamshift_core::project::{NewProject, Project, ProjectId, ProjectStore, ProjectUpdate};
 use beamshift_core::terminal::{
-    LaunchSpec, ScratchSession, TabId, TabKind, TabMeta, TabOwner, TabState, TerminalBackend,
-    TerminalSize,
+    LaunchSpec, ScratchSession, TabId, TabKind, TabMeta, TabOwner, TabState, TerminalSize,
 };
-use beamshift_pty::{PtyError, PtyRuntime};
-use beamshift_store::{SqliteStore, StoreError};
+use beamshift_daemon::client::{DaemonClient, DaemonClientError};
+use beamshift_daemon::protocol::DaemonErrorWire;
+use beamshift_store::StoreError;
 use serde::Deserialize;
 use tokio::task;
-use tracing::{error, warn};
+use tracing::error;
 use uuid::Uuid;
 
 use crate::fs_browse::{self, FsBrowseError};
 use crate::routes::ServerContext;
 use crate::scratch::{self, ProjectRoots, ScratchError};
 use crate::scratch_cleanup::load_project_roots;
+use crate::tab_launch::{complete_detached, launch_scratch_tab, open_terminal_tab};
 use crate::vms;
 
 // Product decision: keep project display names short enough to fit cleanly in the floating dock.
@@ -100,7 +101,7 @@ impl ApiError {
         }
     }
 
-    fn internal(message: impl Into<String>) -> Self {
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code: "internal_error",
@@ -146,23 +147,32 @@ impl ApiError {
         }
     }
 
-    fn from_pty(err: &PtyError) -> Self {
+    pub(crate) fn from_daemon(err: &DaemonClientError) -> Self {
         match err {
-            PtyError::ToolchainNotConfigured { .. } => {
-                Self::unavailable("vm_toolchain_unconfigured", err.to_string())
+            DaemonClientError::Daemon(refusal @ DaemonErrorWire::ToolchainNotConfigured { .. }) => {
+                Self::unavailable("vm_toolchain_unconfigured", refusal.to_string())
             }
-            PtyError::TabNotFound { .. } => Self::not_found("tab_not_found", err.to_string()),
-            PtyError::StopVm { .. } | PtyError::SpawnCommand { .. } => {
-                Self::internal(err.to_string())
+            DaemonClientError::Daemon(DaemonErrorWire::ShuttingDown) => Self::unavailable(
+                "terminal_daemon_shutting_down",
+                "The terminal daemon is shutting down. Open the terminal again once it has restarted.",
+            ),
+            DaemonClientError::Daemon(refusal @ DaemonErrorWire::TabNotFound { .. }) => {
+                Self::not_found("tab_not_found", refusal.to_string())
+            }
+            DaemonClientError::Daemon(refusal @ DaemonErrorWire::OpenCancelled { .. }) => {
+                Self::conflict("tab_open_cancelled", refusal.to_string())
+            }
+            DaemonClientError::Daemon(refusal @ DaemonErrorWire::CommandFailed { .. }) => {
+                Self::internal(refusal.to_string())
             }
             other => {
-                error!(%other, "terminal operation failed");
+                error!(error = other as &dyn Error, "terminal operation failed");
                 Self::internal("terminal operation failed")
             }
         }
     }
 
-    fn from_scratch(err: &ScratchError) -> Self {
+    pub(crate) fn from_scratch(err: &ScratchError) -> Self {
         error!(%err, "scratch session creation failed");
         Self::internal("failed to create scratch session")
     }
@@ -340,9 +350,10 @@ pub async fn list_tabs(
         .filter(|id| !id.trim().is_empty())
         .map(ProjectId::new);
     let tabs = context
-        .pty
+        .daemon
         .list_tabs(filter.as_ref())
-        .map_err(|err| ApiError::from_pty(&err))?;
+        .await
+        .map_err(|err| ApiError::from_daemon(&err))?;
     Ok(Json(tabs.into_iter().map(tab_to_summary).collect()))
 }
 
@@ -387,12 +398,9 @@ pub async fn open_tab(
                 vm_id: trimmed.clone(),
                 label: short_vm_label(&trimmed),
             };
-            let pty = Arc::clone(&context.pty);
-            return open_vm_attach_tab_once(&context, &trimmed, Some(&pid), move || {
-                pty.open_tab(spec, size)
-                    .map_err(|err| ApiError::from_pty(&err))
-            })
-            .await;
+            let open = open_terminal_tab(Arc::clone(&context), spec, size);
+            return complete_detached(open_vm_attach_tab_once(context, trimmed, Some(pid), open))
+                .await;
         }
         OpenTabRequest::Local { cols, rows } => (
             LaunchSpec::LocalShell {
@@ -407,12 +415,7 @@ pub async fn open_tab(
 
     let size = clamp_terminal_size(cols, rows)?;
 
-    let pty = Arc::clone(&context.pty);
-    let opened = task::spawn_blocking(move || pty.open_tab(spec, size))
-        .await
-        .map_err(|_| ApiError::internal("terminal open task failed"))?
-        .map_err(|err| ApiError::from_pty(&err))?;
-
+    let opened = open_terminal_tab(context, spec, size).await?;
     Ok(open_tab_response(StatusCode::CREATED, opened))
 }
 
@@ -420,8 +423,7 @@ pub async fn open_scratch_tab(
     State(context): State<Arc<ServerContext>>,
     Json(payload): Json<OpenScratchTabRequest>,
 ) -> Result<(StatusCode, Json<OpenTabResponse>), ApiError> {
-    let pty = Arc::clone(&context.pty);
-    let opened = match payload {
+    match payload {
         OpenScratchTabRequest::Launch {
             entrypoint,
             cols,
@@ -429,57 +431,42 @@ pub async fn open_scratch_tab(
         } => {
             let (normalized, label) = normalize_entrypoint(entrypoint.as_deref())?;
             let size = clamp_terminal_size(cols, rows)?;
-            task::spawn_blocking(move || launch_scratch_vm(&pty, normalized, label, size)).await
+            let opened = launch_scratch_tab(context, normalized, label, size).await?;
+            Ok(open_tab_response(StatusCode::CREATED, opened))
         }
         OpenScratchTabRequest::Attach { vm_id, cols, rows } => {
             let valid_id = validate_vm_id(&vm_id)?;
             let size = clamp_terminal_size(cols, rows)?;
-            let store = Arc::clone(&context.store);
-            let attach_id = valid_id.clone();
-            return open_vm_attach_tab_once(&context, &valid_id, None, move || {
-                attach_scratch_vm(&pty, &store, attach_id, size)
-            })
-            .await;
+            let open = attach_scratch_vm(Arc::clone(&context), valid_id.clone(), size);
+            complete_detached(open_vm_attach_tab_once(context, valid_id, None, open)).await
         }
     }
-    .map_err(|_| ApiError::internal("terminal open task failed"))??;
-
-    Ok(open_tab_response(StatusCode::CREATED, opened))
 }
 
 async fn open_vm_attach_tab_once(
-    context: &ServerContext,
-    vm_id: &str,
-    project_id: Option<&ProjectId>,
-    open: impl FnOnce() -> Result<TabMeta, ApiError> + Send + 'static,
+    context: Arc<ServerContext>,
+    vm_id: String,
+    project_id: Option<ProjectId>,
+    open: impl Future<Output = Result<TabMeta, ApiError>>,
 ) -> Result<(StatusCode, Json<OpenTabResponse>), ApiError> {
-    let attach_guard = Arc::clone(&context.vm_attach_lock).lock_owned().await;
-    let pty = Arc::clone(&context.pty);
-    let vm_id = vm_id.to_owned();
-    let project_id = project_id.cloned();
-    task::spawn_blocking(move || {
-        let response =
-            attached_vm_tab(&pty, &vm_id, project_id.as_ref()).and_then(
-                |attached| match attached {
-                    Some(existing) => Ok(open_tab_response(StatusCode::OK, existing)),
-                    None => open().map(|opened| open_tab_response(StatusCode::CREATED, opened)),
-                },
-            );
-        drop(attach_guard);
-        response
-    })
-    .await
-    .map_err(|_| ApiError::internal("terminal open task failed"))?
+    let attach_guard = context.vm_attach_lock.lock().await;
+    let response = match attached_vm_tab(&context.daemon, &vm_id, project_id.as_ref()).await? {
+        Some(existing) => open_tab_response(StatusCode::OK, existing),
+        None => open_tab_response(StatusCode::CREATED, open.await?),
+    };
+    drop(attach_guard);
+    Ok(response)
 }
 
-fn attached_vm_tab(
-    pty: &PtyRuntime,
+async fn attached_vm_tab(
+    daemon: &DaemonClient,
     vm_id: &str,
     project_id: Option<&ProjectId>,
 ) -> Result<Option<TabMeta>, ApiError> {
-    Ok(pty
+    Ok(daemon
         .list_tabs(project_id)
-        .map_err(|err| ApiError::from_pty(&err))?
+        .await
+        .map_err(|err| ApiError::from_daemon(&err))?
         .into_iter()
         .find(|tab| {
             tab.owner.project_id() == project_id
@@ -501,15 +488,14 @@ pub async fn close_tab(
     State(context): State<Arc<ServerContext>>,
     Path(tab_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let tab_id = TabId::new(tab_id);
     let closed = context
-        .pty
-        .close_tab(&tab_id)
-        .map_err(|err| ApiError::from_pty(&err))?;
+        .daemon
+        .close_tab(&TabId::new(tab_id))
+        .await
+        .map_err(|err| ApiError::from_daemon(&err))?;
     if !closed {
         return Err(ApiError::not_found("tab_not_found", "Tab not found."));
     }
-    context.local_attachments.release_tab(&tab_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -518,70 +504,56 @@ pub async fn stop_vm(
     Path(vm_id): Path<String>,
 ) -> Result<(StatusCode, Json<StopVmResponse>), ApiError> {
     let valid_id = validate_vm_id(&vm_id)?;
-    let pty = Arc::clone(&context.pty);
-    let store = Arc::clone(&context.store);
-    let scratch_cleanup = Arc::clone(&context.scratch_cleanup);
-    let deleted_scratch =
-        task::spawn_blocking(move || -> Result<Option<ScratchSummary>, ApiError> {
-            let project_roots = load_project_roots(&store).map_err(ApiError::from_store)?;
-            let scratch_dir = find_vm_scratch_dir(&pty, &valid_id, &project_roots)?;
-            pty.stop_vm(&valid_id)
-                .map_err(|err| ApiError::from_pty(&err))?;
-            Ok(scratch_dir.and_then(|dir| scratch_cleanup.discard_stopped_vm_dir(&dir)))
-        })
+    let vm_owners: Vec<TabOwner> = context
+        .daemon
+        .list_tabs(None)
         .await
-        .map_err(|_| ApiError::internal("VM stop task failed"))??;
+        .map_err(|err| ApiError::from_daemon(&err))?
+        .into_iter()
+        .filter(|tab| tab.vm_id.as_deref() == Some(valid_id.as_str()))
+        .map(|tab| tab.owner)
+        .collect();
+    let store = Arc::clone(&context.store);
+    let lookup_id = valid_id.clone();
+    let scratch_dir = task::spawn_blocking(move || -> Result<Option<PathBuf>, ApiError> {
+        let project_roots = load_project_roots(&store).map_err(ApiError::from_store)?;
+        Ok(find_vm_scratch_dir(vm_owners, &lookup_id, &project_roots))
+    })
+    .await
+    .map_err(|_| ApiError::internal("VM stop task failed"))??;
+    context
+        .daemon
+        .stop_vm(&valid_id)
+        .await
+        .map_err(|err| ApiError::from_daemon(&err))?;
+    let deleted_scratch = match scratch_dir {
+        Some(dir) => {
+            let scratch_cleanup = Arc::clone(&context.scratch_cleanup);
+            task::spawn_blocking(move || -> Option<ScratchSummary> {
+                scratch_cleanup.discard_stopped_vm_dir(&dir)
+            })
+            .await
+            .map_err(|_| ApiError::internal("VM stop task failed"))?
+        }
+        None => None,
+    };
     Ok((StatusCode::OK, Json(StopVmResponse { deleted_scratch })))
 }
 
-fn launch_scratch_vm(
-    pty: &PtyRuntime,
-    entrypoint: Option<String>,
-    label: String,
-    size: TerminalSize,
-) -> Result<TabMeta, ApiError> {
-    let session = scratch::create_scratch_session().map_err(|err| ApiError::from_scratch(&err))?;
-    let dir = session.dir.clone();
-    let opened = open_scratch_launch_tab(pty, session, entrypoint, label, size);
-    if opened.is_err()
-        && let Err(err) = fs::remove_dir(&dir)
-    {
-        warn!(path = %dir.display(), %err, "failed to remove unused scratch session folder");
-    }
-    opened
-}
-
-fn open_scratch_launch_tab(
-    pty: &PtyRuntime,
-    session: ScratchSession,
-    entrypoint: Option<String>,
-    label: String,
-    size: TerminalSize,
-) -> Result<TabMeta, ApiError> {
-    let workdir = session
-        .dir
-        .to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| ApiError::internal("scratch folder path is not valid UTF-8"))?;
-    let spec = LaunchSpec::LaunchVm {
-        owner: TabOwner::Scratch(session),
-        workdir,
-        entrypoint,
-        label,
-    };
-    pty.open_tab(spec, size)
-        .map_err(|err| ApiError::from_pty(&err))
-}
-
-fn attach_scratch_vm(
-    pty: &PtyRuntime,
-    store: &SqliteStore,
+async fn attach_scratch_vm(
+    context: Arc<ServerContext>,
     vm_id: String,
     size: TerminalSize,
 ) -> Result<TabMeta, ApiError> {
-    let project_roots = load_project_roots(store).map_err(ApiError::from_store)?;
-    let vm = vms::find_running_vm(&vm_id, &project_roots)
-        .ok_or_else(|| ApiError::not_found("vm_not_found", "VM is not running."))?;
+    let store = Arc::clone(&context.store);
+    let lookup_id = vm_id.clone();
+    let vm = task::spawn_blocking(move || -> Result<_, ApiError> {
+        let project_roots = load_project_roots(&store).map_err(ApiError::from_store)?;
+        Ok(vms::find_running_vm(&lookup_id, &project_roots))
+    })
+    .await
+    .map_err(|_| ApiError::internal("VM lookup task failed"))??
+    .ok_or_else(|| ApiError::not_found("vm_not_found", "VM is not running."))?;
     let scratch = vm.scratch.ok_or_else(|| {
         ApiError::bad_request("not_scratch_vm", "VM does not belong to a scratch session.")
     })?;
@@ -594,37 +566,29 @@ fn attach_scratch_vm(
         vm_id,
         label,
     };
-    pty.open_tab(spec, size)
-        .map_err(|err| ApiError::from_pty(&err))
+    open_terminal_tab(context, spec, size).await
 }
 
 fn find_vm_scratch_dir(
-    pty: &PtyRuntime,
+    vm_owners: Vec<TabOwner>,
     vm_id: &str,
     project_roots: &ProjectRoots,
-) -> Result<Option<PathBuf>, ApiError> {
-    let vm_owners: Vec<TabOwner> = pty
-        .list_tabs(None)
-        .map_err(|err| ApiError::from_pty(&err))?
-        .into_iter()
-        .filter(|tab| tab.vm_id.as_deref() == Some(vm_id))
-        .map(|tab| tab.owner)
-        .collect();
+) -> Option<PathBuf> {
     if vm_owners
         .iter()
         .any(|owner| matches!(owner, TabOwner::Project(_)))
     {
-        return Ok(None);
+        return None;
     }
     let tab_scratch_dir = vm_owners.into_iter().find_map(|owner| match owner {
         TabOwner::Scratch(session) => Some(session.dir),
         TabOwner::Project(_) => None,
     });
-    Ok(tab_scratch_dir.or_else(|| {
+    tab_scratch_dir.or_else(|| {
         vms::find_running_vm(vm_id, project_roots)
             .and_then(|vm| vm.scratch)
             .map(|summary| PathBuf::from(summary.path))
-    }))
+    })
 }
 
 fn clamp_terminal_size(cols: u16, rows: u16) -> Result<TerminalSize, ApiError> {

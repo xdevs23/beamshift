@@ -14,6 +14,9 @@ pub enum PtyError {
     TakeWriter { detail: String },
     SpawnWriter { source: io::Error },
     TabNotFound { id: String },
+    DuplicateTabId { id: String },
+    OpenCancelled { id: String },
+    ShuttingDown,
     WriteInput { id: String, source: io::Error },
     Resize { id: String, detail: String },
     StopVm { vm_id: String, detail: String },
@@ -39,6 +42,11 @@ impl fmt::Display for PtyError {
             }
             Self::SpawnWriter { .. } => formatter.write_str("failed to start PTY writer thread"),
             Self::TabNotFound { id } => write!(formatter, "terminal tab not found: {id}"),
+            Self::DuplicateTabId { id } => write!(formatter, "terminal tab already exists: {id}"),
+            Self::OpenCancelled { id } => {
+                write!(formatter, "terminal tab was closed while opening: {id}")
+            }
+            Self::ShuttingDown => formatter.write_str("terminal runtime is shutting down"),
             Self::WriteInput { id, .. } => {
                 write!(formatter, "failed to write input to terminal tab {id}")
             }
@@ -67,6 +75,9 @@ impl Error for PtyError {
             | Self::CloneReader { .. }
             | Self::TakeWriter { .. }
             | Self::TabNotFound { .. }
+            | Self::DuplicateTabId { .. }
+            | Self::OpenCancelled { .. }
+            | Self::ShuttingDown
             | Self::Resize { .. }
             | Self::StopVm { .. }
             | Self::InvalidTimestamp { .. } => None,

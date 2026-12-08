@@ -11,8 +11,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{VoiceClientMessage, VoiceErrorCode, VoiceServerMessage};
-use beamshift_core::terminal::{TabId, TerminalBackend};
-use beamshift_pty::PtyError;
+use beamshift_core::terminal::TabId;
+use beamshift_daemon::client::DaemonClientError;
 use beamshift_voice::{
     AudioRejected, RecognizerLease, SampleRate, VoiceError, VoicePrepProgress, VoiceSession,
 };
@@ -32,7 +32,7 @@ pub async fn upgrade(
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
     let id = TabId::new(tab_id);
-    match context.pty.get_tab(&id) {
+    match context.daemon.get_tab(&id).await {
         Ok(Some(_)) => {}
         Ok(None) => {
             debug!(tab = %id, "voice dictation requested for an unknown tab");
@@ -174,7 +174,7 @@ async fn listen(
                 let Some(text) = delta else {
                     return ended_without_stop(session).await;
                 };
-                if let Err(end) = type_into_terminal(context, tab_id, &text) {
+                if let Err(end) = type_into_terminal(context, tab_id, &text).await {
                     session.cancel();
                     return end;
                 }
@@ -231,7 +231,7 @@ async fn finish_dictation(
                 let Some(text) = delta else {
                     break;
                 };
-                if let Err(end) = type_into_terminal(context, tab_id, &text) {
+                if let Err(end) = type_into_terminal(context, tab_id, &text).await {
                     session.cancel();
                     return end;
                 }
@@ -272,14 +272,15 @@ async fn ended_without_stop(session: VoiceSession) -> DictationEnd {
     DictationEnd::Failed(DictationFailure::Voice(error))
 }
 
-fn type_into_terminal(
+async fn type_into_terminal(
     context: &ServerContext,
     tab_id: &TabId,
     text: &str,
 ) -> Result<(), DictationEnd> {
     context
-        .pty
+        .daemon
         .write_input(tab_id, text.as_bytes())
+        .await
         .map_err(|error| DictationEnd::Failed(DictationFailure::TerminalClosed(error)))
 }
 
@@ -410,7 +411,7 @@ impl DictationEnd {
 enum DictationFailure {
     UnsupportedSampleRate(u32),
     Voice(VoiceError),
-    TerminalClosed(PtyError),
+    TerminalClosed(DaemonClientError),
     RecognizerOverloaded,
 }
 

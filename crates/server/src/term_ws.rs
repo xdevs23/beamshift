@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::error::Error;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -7,10 +8,14 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{TermClientMessage, TermServerMessage};
-use beamshift_core::terminal::{TabId, TerminalBackend, TerminalSize};
-use beamshift_pty::{ClipboardStoreUpdate, TermSubscription};
+use beamshift_core::terminal::TabId;
+use beamshift_daemon::client::{
+    DaemonClientError, TabStreamReader, TabStreamWriter, TabSubscription,
+};
+use beamshift_daemon::protocol::{TabStreamInbound, TabStreamOutbound};
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::broadcast::error::RecvError;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::routes::ServerContext;
@@ -21,134 +26,142 @@ pub async fn upgrade(
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
     let id = TabId::new(tab_id);
-    let Ok(subscription) = context.pty.subscribe(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    upgrade.on_upgrade(move |socket| serve_terminal(socket, id, subscription, context))
+    match context.daemon.subscribe_tab(&id).await {
+        Ok(Some(subscription)) => {
+            upgrade.on_upgrade(move |socket| serve_terminal(socket, id, subscription, context))
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            warn!(tab = %id, error = &err as &dyn Error, "failed to subscribe to terminal tab");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
 }
 
 async fn serve_terminal(
     socket: WebSocket,
     tab_id: TabId,
-    subscription: TermSubscription,
+    subscription: TabSubscription,
     context: Arc<ServerContext>,
 ) {
-    let TermSubscription {
+    let TabSubscription {
         snapshot,
-        updates: mut rx,
-        clipboard_stores: mut clipboard_rx,
+        reader,
+        writer,
     } = subscription;
-    let (mut sink, mut stream) = socket.split();
+    let (mut sink, stream) = socket.split();
 
     if send_term_message(&mut sink, &snapshot).await.is_err() {
         return;
     }
 
-    let shutdown = context.shutdown.clone();
+    let stop = context.shutdown.child_token();
+    let to_daemon = async {
+        pump_browser_to_daemon(stream, writer, &tab_id, &stop).await;
+        stop.cancel();
+    };
+    let to_browser = async {
+        pump_daemon_to_browser(reader, &mut sink, &tab_id, &stop).await;
+        stop.cancel();
+    };
+    let ((), ()) = tokio::join!(to_daemon, to_browser);
+
+    if context.shutdown.is_cancelled()
+        && let Err(error) = sink.send(Message::Close(None)).await
+    {
+        debug!(tab = %tab_id, %error, "failed to close terminal WebSocket");
+    }
+}
+
+async fn pump_browser_to_daemon(
+    mut stream: SplitStream<WebSocket>,
+    mut terminal: TabStreamWriter,
+    tab_id: &TabId,
+    stop: &CancellationToken,
+) {
     loop {
-        tokio::select! {
-            () = shutdown.cancelled() => {
-                let _closed = sink.send(Message::Close(None)).await;
-                break;
+        let incoming = tokio::select! {
+            () = stop.cancelled() => return,
+            incoming = stream.next() => incoming,
+        };
+        let text = match incoming {
+            Some(Ok(Message::Text(text))) => text,
+            Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_))) => continue,
+            Some(Ok(Message::Close(_))) | None => return,
+            Some(Err(error)) => {
+                debug!(tab = %tab_id, %error, "terminal WebSocket ended");
+                return;
             }
-            incoming = stream.next() => {
-                let Some(frame_result) = incoming else {
-                    break;
-                };
-                match frame_result {
-                    Ok(Message::Text(text)) => {
-                        handle_client_message(&context, &tab_id, text.as_str());
-                    }
-                    Ok(Message::Ping(payload)) => {
-                        if sink.send(Message::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Message::Close(_)) => break,
-                    Ok(Message::Pong(_) | Message::Binary(_)) => {}
-                    Err(error) => {
-                        debug!(tab = %tab_id, %error, "terminal WebSocket ended");
-                        break;
-                    }
-                }
-            }
-            outbound = rx.recv() => {
-                match outbound {
-                    Ok(message) => {
-                        if send_term_message(&mut sink, &message).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(RecvError::Lagged(_)) => {
-                        match context.pty.subscribe(&tab_id) {
-                            Ok(fresh) => {
-                                rx = fresh.updates;
-                                if send_term_message(&mut sink, &fresh.snapshot).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    Err(RecvError::Closed) => break,
-                }
-            }
-            stored = clipboard_rx.changed() => {
-                if stored.is_err() {
-                    break;
-                }
-                let latest = clipboard_rx.borrow_and_update().clone();
-                if let Some(update) = latest
-                    && send_clipboard_store(&mut sink, &tab_id, &update).await.is_err()
-                {
-                    break;
-                }
-            }
+        };
+        let Ok(message) = serde_json::from_str::<TermClientMessage>(text.as_str()) else {
+            debug!(tab = %tab_id, "ignoring unrecognized terminal client message");
+            continue;
+        };
+        let sent = tokio::select! {
+            () = stop.cancelled() => return,
+            sent = forward_client_message(&mut terminal, message) => sent,
+        };
+        if let Err(err) = sent {
+            warn!(tab = %tab_id, error = &err as &dyn Error, "failed to forward terminal input");
+            return;
         }
     }
 }
 
-fn handle_client_message(context: &ServerContext, tab_id: &TabId, text: &str) {
-    let Ok(message) = serde_json::from_str::<TermClientMessage>(text) else {
-        debug!(tab = %tab_id, "ignoring unrecognized terminal client message");
-        return;
-    };
-
-    match message {
-        TermClientMessage::Input { data } => {
-            if let Err(err) = context.pty.write_input(tab_id, data.as_bytes()) {
-                warn!(tab = %tab_id, %err, "failed to write terminal input");
+async fn pump_daemon_to_browser(
+    mut terminal: TabStreamReader,
+    sink: &mut SplitSink<WebSocket, Message>,
+    tab_id: &TabId,
+    stop: &CancellationToken,
+) {
+    loop {
+        let outbound = tokio::select! {
+            () = stop.cancelled() => return,
+            outbound = terminal.next() => outbound,
+        };
+        let message = match outbound {
+            Ok(Some(TabStreamOutbound::Term(message))) => message,
+            Ok(Some(TabStreamOutbound::ClipboardCopy { text })) => {
+                TermServerMessage::ClipboardCopy { text }
             }
+            Ok(None) => return,
+            Err(err) => {
+                debug!(tab = %tab_id, error = &err as &dyn Error, "terminal daemon stream ended");
+                return;
+            }
+        };
+        let sent = tokio::select! {
+            () = stop.cancelled() => return,
+            sent = send_term_message(sink, &message) => sent,
+        };
+        if sent.is_err() {
+            return;
         }
+    }
+}
+
+async fn forward_client_message(
+    terminal: &mut TabStreamWriter,
+    message: TermClientMessage,
+) -> Result<(), DaemonClientError> {
+    match message {
+        TermClientMessage::Input { data } => terminal.send_input(data.as_bytes()).await,
         TermClientMessage::Resize { cols, rows } => {
-            if let Some(size) = TerminalSize::new(cols.clamp(2, 500), rows.clamp(2, 200))
-                && let Err(err) = context.pty.resize(tab_id, size)
-            {
-                warn!(tab = %tab_id, %err, "failed to resize terminal");
-            }
+            terminal
+                .send(&TabStreamInbound::Resize {
+                    cols: cols.clamp(2, 500),
+                    rows: rows.clamp(2, 200),
+                })
+                .await
         }
         TermClientMessage::Scroll { delta } => {
-            if let Err(err) = context.pty.scroll(tab_id, delta) {
-                warn!(tab = %tab_id, %err, "failed to scroll terminal");
-            }
+            terminal.send(&TabStreamInbound::Scroll { delta }).await
         }
     }
-}
-
-async fn send_clipboard_store(
-    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    tab_id: &TabId,
-    update: &ClipboardStoreUpdate,
-) -> Result<(), ()> {
-    debug!(tab = %tab_id, seq = update.seq, "forwarding OSC 52 clipboard text");
-    let message = TermServerMessage::ClipboardCopy {
-        text: String::from(&*update.text),
-    };
-    send_term_message(sink, &message).await
 }
 
 async fn send_term_message(
-    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    sink: &mut SplitSink<WebSocket, Message>,
     message: &TermServerMessage,
 ) -> Result<(), ()> {
     let Ok(encoded) = serde_json::to_string(message) else {

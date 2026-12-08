@@ -25,6 +25,7 @@
         "clipboard-shim"
         "contracts"
         "core"
+        "daemon"
         "icon-tools"
         "ledger"
         "pty"
@@ -41,6 +42,7 @@
           beamshift_ledger beamshift-ledger \
           beamshift_store beamshift-store \
           beamshift_pty beamshift-pty \
+          beamshift_daemon beamshift-daemon \
           beamshift_voice beamshift-voice \
           beamshift_server beamshift-server \
           beamshift_web beamshift-web \
@@ -73,6 +75,9 @@
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/wl_copy.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_vm_filesd.rs"
         '' else if name == "icon-tools" then ''
+          printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
+        '' else if name == "daemon" then ''
+          : > "$out/crates/${name}/src/lib.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
         '' else ''
           : > "$out/crates/${name}/src/lib.rs"
@@ -430,7 +435,7 @@
           configurePhase = setupCargoEnv pkgs depsSrc;
           buildPhase = ''
             runHook preBuild
-            cargo build --offline --frozen --release -p beamshift-server
+            cargo build --offline --frozen --release -p beamshift-server -p beamshift-daemon
             runHook postBuild
           '';
           installPhase = ''
@@ -472,7 +477,7 @@
           '';
           buildPhase = ''
             runHook preBuild
-            cargo build --offline --frozen --release -p beamshift-server
+            cargo build --offline --frozen --release -p beamshift-server -p beamshift-daemon
             runHook postBuild
           '';
           installPhase = ''
@@ -480,9 +485,11 @@
             mkdir -p "$out/bin"
             install -m 755 /build/target/release/beamshift-server "$out/bin/beamshift-server"
             install -m 755 /build/target/release/beamshift-authorize "$out/bin/beamshift-authorize"
+            install -m 755 /build/target/release/beamshift-daemon "$out/bin/beamshift-daemon"
             install -Dm 644 ${lucide-src}/LICENSE "$out/share/licenses/lucide/LICENSE"
             wrapProgram "$out/bin/beamshift-server" \
               --set-default BEAMSHIFT_FONTS_DIR "${beamshiftFonts}" \
+              --set-default BEAMSHIFT_DAEMON_BIN "$out/bin/beamshift-daemon" \
               ${if hasVmLib then ''
               --set-default BEAMSHIFT_AGENTIC_VM_FLAKE "${self}" \
               --set-default BEAMSHIFT_VM_FLAKE_ATTR "beamshift-vm" \
@@ -755,6 +762,13 @@
             } ''
             mkdir -p "$out/bin"
             ln -s "${server}/bin/beamshift-authorize" "$out/bin/beamshift-authorize"
+          '';
+          beamshift-daemon = pkgs.runCommand "beamshift-daemon"
+            {
+              meta.mainProgram = "beamshift-daemon";
+            } ''
+            mkdir -p "$out/bin"
+            ln -s "${server}/bin/beamshift-daemon" "$out/bin/beamshift-daemon"
           '';
           beamshift-web = beamshiftWebFor pkgs;
           beamshift-clipboard-shim = beamshiftClipboardShimFor pkgs;

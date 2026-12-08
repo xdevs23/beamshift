@@ -8,6 +8,7 @@ members = [
     "crates/ledger",
     "crates/store",
     "crates/pty",
+    "crates/daemon",
     "crates/server",
     "crates/voice",
     "crates/web",
@@ -25,6 +26,7 @@ beamshift-contracts = { path = "crates/contracts" }
 beamshift-ledger = { path = "crates/ledger" }
 beamshift-store = { path = "crates/store" }
 beamshift-pty = { path = "crates/pty" }
+beamshift-daemon = { path = "crates/daemon" }
 beamshift-voice = { path = "crates/voice" }
 
 alacritty_terminal = "=0.26.0"

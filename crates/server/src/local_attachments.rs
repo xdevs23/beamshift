@@ -24,7 +24,6 @@ pub struct LocalAttachmentStore {
 
 #[derive(Debug)]
 pub enum LocalAttachmentError {
-    ClearStaleUploads { path: PathBuf, source: io::Error },
     CreateDirectory { path: PathBuf, source: io::Error },
     ResolveDirectory { path: PathBuf, source: io::Error },
     CreateFile { path: PathBuf, source: io::Error },
@@ -36,11 +35,6 @@ pub enum LocalAttachmentError {
 impl fmt::Display for LocalAttachmentError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ClearStaleUploads { path, .. } => write!(
-                formatter,
-                "failed to remove uploads left by the previous run at {}",
-                path.display()
-            ),
             Self::CreateDirectory { path, .. } => write!(
                 formatter,
                 "failed to create upload directory {}",
@@ -70,8 +64,7 @@ impl fmt::Display for LocalAttachmentError {
 impl Error for LocalAttachmentError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::ClearStaleUploads { source, .. }
-            | Self::CreateDirectory { source, .. }
+            Self::CreateDirectory { source, .. }
             | Self::ResolveDirectory { source, .. }
             | Self::CreateFile { source, .. }
             | Self::WriteFile { source, .. }
@@ -83,13 +76,6 @@ impl Error for LocalAttachmentError {
 
 impl LocalAttachmentStore {
     pub fn open(root: PathBuf) -> Result<Self, LocalAttachmentError> {
-        match std::fs::remove_dir_all(&root) {
-            Ok(()) => {}
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(LocalAttachmentError::ClearStaleUploads { path: root, source });
-            }
-        }
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(PRIVATE_DIR_MODE)
@@ -158,8 +144,32 @@ impl LocalAttachmentStore {
         remove_tree_logged(&self.tab_dir(tab_id)).await;
     }
 
-    pub async fn remove_all(&self) {
-        remove_tree_logged(&self.root).await;
+    pub async fn retain_tabs(&self, is_kept: impl Fn(&TabId) -> bool) {
+        let mut entries = match fs::read_dir(&self.root).await {
+            Ok(entries) => entries,
+            Err(err) => {
+                warn!(path = %self.root.display(), %err, "failed to list uploaded attachments");
+                return;
+            }
+        };
+        loop {
+            match entries.next_entry().await {
+                Ok(Some(entry)) => {
+                    let owned_by_live_tab = entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| is_kept(&TabId::new(name)));
+                    if !owned_by_live_tab {
+                        remove_tree_logged(&entry.path()).await;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    warn!(path = %self.root.display(), %err, "failed to list uploaded attachments");
+                    break;
+                }
+            }
+        }
     }
 
     fn tab_dir(&self, tab_id: &TabId) -> PathBuf {

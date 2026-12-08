@@ -247,7 +247,7 @@ pub fn remove_scratch_dir(path: &Path, project_roots: &ProjectRoots) -> io::Resu
 }
 
 pub fn sweep_inactive_scratch_dirs(
-    active_vm_paths: &HashSet<PathBuf>,
+    is_active: impl Fn(&Path) -> bool,
     project_roots: &ProjectRoots,
 ) -> Result<(), ScratchError> {
     let Some(root) = open_existing_scratch_root()? else {
@@ -259,7 +259,7 @@ pub fn sweep_inactive_scratch_dirs(
     })?;
     for entry in entries {
         match entry {
-            Ok(entry) => sweep_scratch_entry(&entry.path(), active_vm_paths, project_roots),
+            Ok(entry) => sweep_scratch_entry(&entry.path(), &is_active, project_roots),
             Err(err) => warn!(root = %root.display(), %err, "failed to read scratch root entry"),
         }
     }
@@ -275,11 +275,11 @@ pub fn summarize_scratch_session(session: &ScratchSession) -> Option<ScratchSumm
 
 fn sweep_scratch_entry(
     dir: &Path,
-    active_vm_paths: &HashSet<PathBuf>,
+    is_active: &impl Fn(&Path) -> bool,
     project_roots: &ProjectRoots,
 ) {
     let is_real_dir = fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir());
-    if !is_real_dir || active_vm_paths.contains(dir) || project_roots.holds_project_inside(dir) {
+    if !is_real_dir || is_active(dir) || project_roots.holds_project_inside(dir) {
         return;
     }
     if let Err(err) = fs::remove_dir_all(dir) {

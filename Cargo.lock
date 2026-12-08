@@ -332,6 +332,22 @@ name = "beamshift-core"
 version = "0.1.0"
 
 [[package]]
+name = "beamshift-daemon"
+version = "0.1.0"
+dependencies = [
+ "beamshift-contracts",
+ "beamshift-core",
+ "beamshift-pty",
+ "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "beamshift-icon-tools"
 version = "0.1.0"
 dependencies = [
@@ -373,6 +389,7 @@ dependencies = [
  "axum",
  "beamshift-contracts",
  "beamshift-core",
+ "beamshift-daemon",
  "beamshift-ledger",
  "beamshift-pty",
  "beamshift-store",
@@ -3069,6 +3086,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

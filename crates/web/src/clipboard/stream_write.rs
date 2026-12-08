@@ -8,11 +8,9 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Blob, Request, RequestInit, RequestMode, Response, Window};
 
+use super::reply::{CLAIMED_ELSEWHERE_STATUS, RendezvousEndpoint, post_done};
 use super::text_write::{ClipboardWriteError, write_text_to_clipboard};
-use super::{base_mime, js_err_string, post_done};
-
-// The server answers 409 Conflict when another browser tab already claimed the stream.
-const STREAM_CLAIMED_ELSEWHERE_STATUS: u16 = 409;
+use super::{base_mime, js_err_string};
 
 /// How a clipboard write request ended without an error.
 enum StreamWriteOutcome {
@@ -145,18 +143,18 @@ async fn write_streamed_content(
     request_id: &str,
     mime: &str,
 ) -> Result<StreamWriteOutcome, ServeWriteError> {
-    let url = format!("/api/clipboard/stream/{request_id}");
     let init = RequestInit::new();
     init.set_method("GET");
     init.set_mode(RequestMode::SameOrigin);
     let request =
-        Request::new_with_str_and_init(&url, &init).map_err(ServeWriteError::RequestNotBuilt)?;
+        Request::new_with_str_and_init(&RendezvousEndpoint::Stream.url(request_id), &init)
+            .map_err(ServeWriteError::RequestNotBuilt)?;
     let response = JsFuture::from(window.fetch_with_request(&request))
         .await
         .map_err(ServeWriteError::FetchFailed)?
         .dyn_into::<Response>()
         .map_err(|_| ServeWriteError::ResponseMissing)?;
-    if response.status() == STREAM_CLAIMED_ELSEWHERE_STATUS {
+    if response.status() == CLAIMED_ELSEWHERE_STATUS {
         return Ok(StreamWriteOutcome::ClaimedElsewhere);
     }
     if !response.ok() {

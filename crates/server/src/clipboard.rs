@@ -15,7 +15,7 @@ use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use beamshift_contracts::ClipboardOp;
+use beamshift_contracts::{ClipboardOp, ClipboardReplyStatus};
 use beamshift_core::terminal::{TabId, TabMeta};
 use beamshift_pty::ClipboardLifecycle;
 use futures_util::{StreamExt, stream};
@@ -126,19 +126,81 @@ struct StreamHead {
 enum ClipboardFailure {
     Empty,
     Message(String),
+    AllRespondentsDeclined,
+}
+
+impl IntoResponse for ClipboardFailure {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Empty => StatusCode::NO_CONTENT.into_response(),
+            Self::Message(msg) => text_error(StatusCode::BAD_GATEWAY, &msg),
+            Self::AllRespondentsDeclined => text_error(
+                StatusCode::BAD_GATEWAY,
+                "No active browser window could access the clipboard",
+            ),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DeclineTracker {
+    expected_respondents: Option<usize>,
+    declines: usize,
+}
+
+impl DeclineTracker {
+    fn expect_respondents(&mut self, respondents: usize) {
+        self.expected_respondents = Some(respondents);
+    }
+
+    fn record_decline(&mut self) {
+        self.declines = self.declines.saturating_add(1);
+    }
+
+    fn all_declined(&self) -> bool {
+        self.expected_respondents
+            .is_some_and(|respondents| self.declines >= respondents)
+    }
 }
 
 enum PendingRendezvous {
     BrowserToVm {
         head_tx: oneshot::Sender<Result<StreamHead, ClipboardFailure>>,
+        declines: DeclineTracker,
     },
     VmToBrowser {
         head: Option<StreamHead>,
-        done_tx: Option<oneshot::Sender<Result<(), ClipboardFailure>>>,
+        done_tx: oneshot::Sender<Result<(), ClipboardFailure>>,
+        declines: DeclineTracker,
     },
     ClearOnly {
         done_tx: oneshot::Sender<Result<(), ClipboardFailure>>,
+        declines: DeclineTracker,
     },
+}
+
+impl PendingRendezvous {
+    fn open_declines(&mut self) -> Option<&mut DeclineTracker> {
+        match self {
+            Self::BrowserToVm { declines, .. }
+            | Self::VmToBrowser {
+                head: Some(_),
+                declines,
+                ..
+            }
+            | Self::ClearOnly { declines, .. } => Some(declines),
+            Self::VmToBrowser { head: None, .. } => None,
+        }
+    }
+
+    fn fail(self, failure: ClipboardFailure) -> bool {
+        match self {
+            Self::BrowserToVm { head_tx, .. } => head_tx.send(Err(failure)).is_ok(),
+            Self::VmToBrowser { done_tx, .. } | Self::ClearOnly { done_tx, .. } => {
+                done_tx.send(Err(failure)).is_ok()
+            }
+        }
+    }
 }
 
 pub struct ClipboardBroker {
@@ -271,6 +333,57 @@ impl ClipboardBroker {
         lock_unpoison(&self.pending).remove(request_id)
     }
 
+    fn claim_browser_read(
+        &self,
+        request_id: &str,
+    ) -> Option<oneshot::Sender<Result<StreamHead, ClipboardFailure>>> {
+        let mut map = lock_unpoison(&self.pending);
+        if !matches!(
+            map.get(request_id),
+            Some(PendingRendezvous::BrowserToVm { .. })
+        ) {
+            return None;
+        }
+        match map.remove(request_id) {
+            Some(PendingRendezvous::BrowserToVm { head_tx, .. }) => Some(head_tx),
+            _ => None,
+        }
+    }
+
+    fn record_expected_respondents(&self, request_id: &str, respondents: usize) {
+        if !self.update_open_declines(request_id, |declines| {
+            declines.expect_respondents(respondents);
+        }) {
+            debug!("clipboard rendezvous was answered before its respondents were counted");
+        }
+    }
+
+    fn record_decline(&self, request_id: &str) -> bool {
+        self.update_open_declines(request_id, DeclineTracker::record_decline)
+    }
+
+    fn update_open_declines(
+        &self,
+        request_id: &str,
+        update: impl FnOnce(&mut DeclineTracker),
+    ) -> bool {
+        let mut map = lock_unpoison(&self.pending);
+        let Some(declines) = map
+            .get_mut(request_id)
+            .and_then(PendingRendezvous::open_declines)
+        else {
+            return false;
+        };
+        update(declines);
+        if declines.all_declined()
+            && let Some(pending) = map.remove(request_id)
+            && !pending.fail(ClipboardFailure::AllRespondentsDeclined)
+        {
+            debug!("clipboard requester left before every browser declined");
+        }
+        true
+    }
+
     fn take_vm_stream_head(&self, request_id: &str) -> Option<StreamHead> {
         let mut map = lock_unpoison(&self.pending);
         match map.get_mut(request_id) {
@@ -281,20 +394,19 @@ impl ClipboardBroker {
 
     fn finish_pending_ack(&self, request_id: &str, outcome: Result<(), ClipboardFailure>) -> bool {
         let mut map = lock_unpoison(&self.pending);
-        let done_tx = match map.remove(request_id) {
-            Some(PendingRendezvous::VmToBrowser { done_tx, .. }) => done_tx,
-            Some(PendingRendezvous::ClearOnly { done_tx }) => Some(done_tx),
-            Some(other) => {
-                let _restored = map.insert(request_id.to_owned(), other);
-                return false;
-            }
-            None => return false,
-        };
-        if let Some(tx) = done_tx {
-            let _sent = tx.send(outcome);
-            return true;
+        if !matches!(
+            map.get(request_id),
+            Some(PendingRendezvous::VmToBrowser { .. } | PendingRendezvous::ClearOnly { .. })
+        ) {
+            return false;
         }
-        false
+        match map.remove(request_id) {
+            Some(
+                PendingRendezvous::VmToBrowser { done_tx, .. }
+                | PendingRendezvous::ClearOnly { done_tx, .. },
+            ) => done_tx.send(outcome).is_ok(),
+            _ => false,
+        }
     }
 }
 
@@ -418,29 +530,18 @@ async fn handle_browser_to_vm(
     let (head_tx, head_rx) = oneshot::channel();
     context.clipboard.insert_pending(
         request_id.clone(),
-        PendingRendezvous::BrowserToVm { head_tx },
+        PendingRendezvous::BrowserToVm {
+            head_tx,
+            declines: DeclineTracker::default(),
+        },
     );
     let _guard = PendingGuard {
         broker: Arc::clone(&context.clipboard),
         request_id: request_id.clone(),
     };
 
-    match context
-        .daemon
-        .send_clipboard_request(&tab_id, request_id, op)
-        .await
-    {
-        Ok(0) => {
-            return text_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "No browser connected to this terminal tab",
-            );
-        }
-        Ok(_) => {}
-        Err(err) => {
-            debug!(tab = %tab_id, %err, "clipboard request failed because tab is unavailable");
-            return text_error(StatusCode::GONE, "Terminal tab is no longer active");
-        }
+    if let Err(failure) = dispatch_to_browsers(&context, &tab_id, &request_id, op).await {
+        return failure.into_response();
     }
 
     match timeout(RENDEZVOUS_TIMEOUT, head_rx).await {
@@ -456,8 +557,7 @@ async fn handle_browser_to_vm(
                 .body(Body::from_stream(body_stream))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        Ok(Ok(Err(ClipboardFailure::Empty))) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(Err(ClipboardFailure::Message(msg)))) => text_error(StatusCode::BAD_GATEWAY, &msg),
+        Ok(Ok(Err(failure))) => failure.into_response(),
         Ok(Err(_)) => text_error(
             StatusCode::BAD_GATEWAY,
             "Browser disconnected before streaming clipboard data",
@@ -475,26 +575,30 @@ pub async fn browser_upload_stream(
     request: Request,
 ) -> Response {
     let headers = request.headers();
-    let status_hint = header_str(headers, HEADER_CLIPBOARD_STATUS);
     let error_hint = header_str(headers, HEADER_CLIPBOARD_ERROR);
     let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|val| val.to_str().ok())
         .map_or_else(|| String::from("application/octet-stream"), str::to_owned);
 
-    let Some(PendingRendezvous::BrowserToVm { head_tx }) =
-        context.clipboard.remove_pending(&request_id)
-    else {
+    let failure = match reply_status(headers) {
+        Some(ClipboardReplyStatus::Declined) => {
+            return decline_response(&context.clipboard, &request_id);
+        }
+        Some(ClipboardReplyStatus::Empty) => Some(ClipboardFailure::Empty),
+        None => error_hint.map(ClipboardFailure::Message),
+    };
+
+    let Some(head_tx) = context.clipboard.claim_browser_read(&request_id) else {
         return StatusCode::CONFLICT.into_response();
     };
 
-    if status_hint.as_deref() == Some("empty") {
-        let _sent = head_tx.send(Err(ClipboardFailure::Empty));
-        return StatusCode::NO_CONTENT.into_response();
-    }
-    if let Some(msg) = error_hint {
-        let _sent = head_tx.send(Err(ClipboardFailure::Message(msg)));
-        return StatusCode::NO_CONTENT.into_response();
+    if let Some(failure) = failure {
+        return if head_tx.send(Err(failure)).is_err() {
+            StatusCode::GONE.into_response()
+        } else {
+            StatusCode::NO_CONTENT.into_response()
+        };
     }
 
     let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, io::Error>>(STREAM_PIPE_CAPACITY);
@@ -517,7 +621,13 @@ pub async fn browser_upload_stream(
                 }
             }
             Err(err) => {
-                let _sent = chunk_tx.send(Err(io::Error::other(err.to_string()))).await;
+                if chunk_tx
+                    .send(Err(io::Error::other(err.to_string())))
+                    .await
+                    .is_err()
+                {
+                    debug!("clipboard reader left before the browser upload failed");
+                }
                 return StatusCode::BAD_REQUEST.into_response();
             }
         }
@@ -547,7 +657,8 @@ pub async fn copy_from_vm(State(context): State<Arc<ServerContext>>, request: Re
                 content_type: content_type.clone(),
                 chunks: chunk_rx,
             }),
-            done_tx: Some(done_tx),
+            done_tx,
+            declines: DeclineTracker::default(),
         },
     );
     let _guard = PendingGuard {
@@ -555,23 +666,15 @@ pub async fn copy_from_vm(State(context): State<Arc<ServerContext>>, request: Re
         request_id: request_id.clone(),
     };
 
-    match context
-        .daemon
-        .send_clipboard_request(
-            &tab_id,
-            request_id,
-            ClipboardOp::Write { mime: content_type },
-        )
-        .await
+    if let Err(failure) = dispatch_to_browsers(
+        &context,
+        &tab_id,
+        &request_id,
+        ClipboardOp::Write { mime: content_type },
+    )
+    .await
     {
-        Ok(0) => {
-            return text_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "No browser connected to this terminal tab",
-            );
-        }
-        Ok(_) => {}
-        Err(_) => return text_error(StatusCode::GONE, "Terminal tab is no longer active"),
+        return failure.into_response();
     }
 
     let pump_future = async move {
@@ -584,7 +687,13 @@ pub async fn copy_from_vm(State(context): State<Arc<ServerContext>>, request: Re
                     }
                 }
                 Err(err) => {
-                    let _sent = chunk_tx.send(Err(io::Error::other(err.to_string()))).await;
+                    if chunk_tx
+                        .send(Err(io::Error::other(err.to_string())))
+                        .await
+                        .is_err()
+                    {
+                        debug!("browser left before the clipboard upload from the VM failed");
+                    }
                     break;
                 }
             }
@@ -596,8 +705,8 @@ pub async fn copy_from_vm(State(context): State<Arc<ServerContext>>, request: Re
     let ((), ack_result) = tokio::join!(pump_future, wait_future);
 
     match ack_result {
-        Ok(Ok(Ok(()) | Err(ClipboardFailure::Empty))) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(Err(ClipboardFailure::Message(msg)))) => text_error(StatusCode::BAD_GATEWAY, &msg),
+        Ok(Ok(Ok(()))) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(Err(failure))) => failure.into_response(),
         Ok(Err(_)) => text_error(
             StatusCode::BAD_GATEWAY,
             "Browser disconnected before completing clipboard write",
@@ -619,32 +728,27 @@ pub async fn clear_from_vm(
 
     let request_id = Uuid::new_v4().to_string();
     let (done_tx, done_rx) = oneshot::channel();
-    context
-        .clipboard
-        .insert_pending(request_id.clone(), PendingRendezvous::ClearOnly { done_tx });
+    context.clipboard.insert_pending(
+        request_id.clone(),
+        PendingRendezvous::ClearOnly {
+            done_tx,
+            declines: DeclineTracker::default(),
+        },
+    );
     let _guard = PendingGuard {
         broker: Arc::clone(&context.clipboard),
         request_id: request_id.clone(),
     };
 
-    match context
-        .daemon
-        .send_clipboard_request(&tab_id, request_id, ClipboardOp::Clear)
-        .await
+    if let Err(failure) =
+        dispatch_to_browsers(&context, &tab_id, &request_id, ClipboardOp::Clear).await
     {
-        Ok(0) => {
-            return text_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "No browser connected to this terminal tab",
-            );
-        }
-        Ok(_) => {}
-        Err(_) => return text_error(StatusCode::GONE, "Terminal tab is no longer active"),
+        return failure.into_response();
     }
 
     match timeout(RENDEZVOUS_TIMEOUT, done_rx).await {
-        Ok(Ok(Ok(()) | Err(ClipboardFailure::Empty))) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(Err(ClipboardFailure::Message(msg)))) => text_error(StatusCode::BAD_GATEWAY, &msg),
+        Ok(Ok(Ok(()))) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(Err(failure))) => failure.into_response(),
         Ok(Err(_)) => text_error(
             StatusCode::BAD_GATEWAY,
             "Browser disconnected before clearing clipboard",
@@ -680,11 +784,66 @@ pub async fn browser_stream_done(
     headers: HeaderMap,
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
+    if reply_status(&headers) == Some(ClipboardReplyStatus::Declined) {
+        return decline_response(&context.clipboard, &request_id);
+    }
     let outcome = match header_str(&headers, HEADER_CLIPBOARD_ERROR) {
         Some(msg) => Err(ClipboardFailure::Message(msg)),
         None => Ok(()),
     };
     if context.clipboard.finish_pending_ack(&request_id, outcome) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::CONFLICT.into_response()
+    }
+}
+
+enum BrowserDispatchFailure {
+    NoBrowserConnected,
+    TabUnavailable,
+}
+
+impl IntoResponse for BrowserDispatchFailure {
+    fn into_response(self) -> Response {
+        match self {
+            Self::NoBrowserConnected => text_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No browser connected to this terminal tab",
+            ),
+            Self::TabUnavailable => {
+                text_error(StatusCode::GONE, "Terminal tab is no longer active")
+            }
+        }
+    }
+}
+
+async fn dispatch_to_browsers(
+    context: &ServerContext,
+    tab_id: &TabId,
+    request_id: &str,
+    op: ClipboardOp,
+) -> Result<(), BrowserDispatchFailure> {
+    match context
+        .daemon
+        .send_clipboard_request(tab_id, request_id.to_owned(), op)
+        .await
+    {
+        Ok(0) => Err(BrowserDispatchFailure::NoBrowserConnected),
+        Ok(respondents) => {
+            context
+                .clipboard
+                .record_expected_respondents(request_id, respondents);
+            Ok(())
+        }
+        Err(err) => {
+            debug!(tab = %tab_id, %err, "clipboard request failed because tab is unavailable");
+            Err(BrowserDispatchFailure::TabUnavailable)
+        }
+    }
+}
+
+fn decline_response(broker: &ClipboardBroker, request_id: &str) -> Response {
+    if broker.record_decline(request_id) {
         StatusCode::NO_CONTENT.into_response()
     } else {
         StatusCode::CONFLICT.into_response()
@@ -698,6 +857,17 @@ fn authenticate_vm_request(headers: &HeaderMap, broker: &ClipboardBroker) -> Opt
         return None;
     }
     broker.resolve_token(token)
+}
+
+fn reply_status(headers: &HeaderMap) -> Option<ClipboardReplyStatus> {
+    let raw = header_str(headers, HEADER_CLIPBOARD_STATUS)?;
+    match raw.parse() {
+        Ok(status) => Some(status),
+        Err(err) => {
+            debug!(status = %raw, error = &err as &dyn Error, "ignoring clipboard reply status");
+            None
+        }
+    }
 }
 
 fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {

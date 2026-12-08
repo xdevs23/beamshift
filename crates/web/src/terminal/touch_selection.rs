@@ -15,7 +15,7 @@ use super::{
     clear_grid_selection, extract_selection_text, float_to_u16, paint_canvas, send_pasted_text,
     warn_terminal_failure, widen_to_whole_glyphs,
 };
-use crate::clipboard::{self, ClipboardReadError};
+use crate::clipboard::{self, BrowserClipboard, ClipboardReadError};
 use crate::icons::{IconClipboardPaste, IconClose, IconCopy};
 use crate::styles::POP_SHEET;
 
@@ -261,6 +261,7 @@ struct SelectionTarget {
     canvas_ref: NodeRef<html::Canvas>,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    clipboard: StoredValue<Rc<BrowserClipboard>, LocalStorage>,
     tab_id: Memo<Option<String>>,
     drag: StoredValue<Option<HandleDrag>, LocalStorage>,
     pasting: StoredValue<bool, LocalStorage>,
@@ -386,6 +387,7 @@ impl SelectionTarget {
             show_toast_while_mounted(on_toast, "Nothing selected", false);
             return;
         };
+        self.clipboard.with_value(|cb| cb.clear_capture());
         let canvas_ref = self.canvas_ref;
         spawn_local(async move {
             let Some(window) = web_sys::window() else {
@@ -504,6 +506,7 @@ pub(super) fn TouchSelectionOverlay(
     canvas_ref: NodeRef<html::Canvas>,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    clipboard: StoredValue<Rc<BrowserClipboard>, LocalStorage>,
     tab_id: Memo<Option<String>>,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
@@ -511,6 +514,7 @@ pub(super) fn TouchSelectionOverlay(
         canvas_ref,
         grid,
         conn,
+        clipboard,
         tab_id,
         drag: StoredValue::new_local(None),
         pasting: StoredValue::new_local(false),

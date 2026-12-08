@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -413,6 +414,45 @@ pub enum ClipboardOp {
     #[serde(other)]
     Unknown,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardReplyStatus {
+    Empty,
+    Declined,
+}
+
+impl ClipboardReplyStatus {
+    #[must_use]
+    pub const fn header_value(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Declined => "declined",
+        }
+    }
+}
+
+impl FromStr for ClipboardReplyStatus {
+    type Err = UnknownClipboardReplyStatus;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "empty" => Ok(Self::Empty),
+            "declined" => Ok(Self::Declined),
+            _ => Err(UnknownClipboardReplyStatus),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownClipboardReplyStatus;
+
+impl fmt::Display for UnknownClipboardReplyStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("unknown clipboard reply status")
+    }
+}
+
+impl std::error::Error for UnknownClipboardReplyStatus {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]

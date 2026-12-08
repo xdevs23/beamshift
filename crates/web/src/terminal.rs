@@ -37,12 +37,14 @@ mod osc52_copy;
 mod pending_pastes;
 mod touch_gesture;
 mod touch_selection;
+mod window_clipboard_events;
 
 use canvas_cursor::CanvasCursorState;
 use osc52_copy::Osc52ClipboardWriter;
 use pending_pastes::{PendingPastes, flush_pending_pastes, queue_or_send_pasted_text};
 use touch_gesture::TouchGestureState;
 use touch_selection::{TouchSelectionLayout, TouchSelectionOverlay};
+use window_clipboard_events::attach_window_clipboard_listeners;
 
 // Matches Alacritty IosevkaTerm Nerd Font Mono 10.5pt (14px at 96 CSS dpi) with 1.25 natural cell height.
 const FONT_SIZE_PT: &str = "10.5pt";
@@ -241,8 +243,7 @@ fn send_on_socket(socket: &WebSocket, msg: &TermClientMessage) -> bool {
 struct PasteCtx {
     canvas_ref: NodeRef<html::Canvas>,
     paste_ref: NodeRef<html::Div>,
-    paste_seq: StoredValue<Rc<Cell<u64>>, LocalStorage>,
-    paste_mode: StoredValue<Rc<Cell<PasteMode>>, LocalStorage>,
+    armed_paste: StoredValue<Rc<Cell<Option<PasteMode>>>, LocalStorage>,
     composing: StoredValue<Rc<Cell<bool>>, LocalStorage>,
     clipboard: StoredValue<Rc<BrowserClipboard>, LocalStorage>,
 }
@@ -252,11 +253,34 @@ impl PasteCtx {
         Self {
             canvas_ref,
             paste_ref,
-            paste_seq: StoredValue::new_local(Rc::new(Cell::new(0_u64))),
-            paste_mode: StoredValue::new_local(Rc::new(Cell::new(PasteMode::DirectPtyText))),
+            armed_paste: StoredValue::new_local(Rc::new(Cell::new(None))),
             composing: StoredValue::new_local(Rc::new(Cell::new(false))),
             clipboard: StoredValue::new_local(Rc::new(BrowserClipboard::default())),
         }
+    }
+
+    fn arm_paste(self, mode: PasteMode) {
+        self.armed_paste
+            .try_with_value(|slot| slot.set(Some(mode)))
+            .unwrap_or_default();
+    }
+
+    fn take_armed_paste(self) -> Option<PasteMode> {
+        self.armed_paste
+            .try_with_value(|slot| slot.take())
+            .flatten()
+    }
+
+    fn disarm_paste(self) {
+        self.armed_paste
+            .try_with_value(|slot| slot.set(None))
+            .unwrap_or_default();
+    }
+
+    fn clear_captured_clipboard(self) {
+        self.clipboard
+            .try_with_value(|cb| cb.clear_capture())
+            .unwrap_or_default();
     }
 }
 
@@ -518,6 +542,7 @@ pub fn TerminalStage(
                         canvas_ref=canvas_ref
                         grid=grid
                         conn=conn
+                        clipboard=paste_ctx.clipboard
                         tab_id=tab_id
                         on_toast=on_toast
                     />
@@ -616,6 +641,7 @@ fn TerminalCanvas(
             tabindex="-1"
             aria-label="Live VM terminal"
             on:keydown=move |event| handle_keydown_event(&event, paste_ctx, modifiers, grid, conn)
+            on:keyup=move |_| handle_keyup_event(paste_ctx, grid, conn)
             on:copy=move |event| handle_copy_event(&event, grid)
             on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
             on:wheel=move |event| handle_wheel_event(&event, canvas_ref, grid, conn)
@@ -660,13 +686,17 @@ fn TerminalInputSink(
             aria-label="Live VM terminal input"
             tabindex="0"
             on:keydown=move |event| handle_keydown_event(&event, paste_ctx, modifiers, grid, conn)
+            on:keyup=move |_| handle_keyup_event(paste_ctx, grid, conn)
             on:input=move |event| handle_input_event(&event, paste_ctx, modifiers, grid, conn)
             on:compositionstart=move |_| paste_ctx.composing.with_value(|flag| flag.set(true))
             on:compositionend=move |_| handle_composition_end(paste_ctx, modifiers, grid, conn)
             on:copy=move |event| handle_copy_event(&event, grid)
             on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
             on:focus=move |_| notify_focus_change(on_focus_change, true)
-            on:blur=move |_| notify_focus_change(on_focus_change, false)
+            on:blur=move |_| {
+                paste_ctx.disarm_paste();
+                notify_focus_change(on_focus_change, false);
+            }
         />
     }
 }
@@ -749,6 +779,7 @@ fn setup_terminal_effects(
             ui.exited_code.set(None);
             ui.hovered_url.set(None);
             reconnect.with_value(|state| state.borrow_mut().reset_for_tab());
+            paste_ctx.clear_captured_clipboard();
             if is_touch_primary() {
                 blur_terminal_input(paste_ctx.paste_ref);
             }
@@ -793,6 +824,12 @@ fn setup_terminal_effects(
         &conn.get_value(),
         ui.retry_rev,
     );
+    reconnect.with_value(|state| {
+        state
+            .borrow_mut()
+            .listeners
+            .extend(attach_window_clipboard_listeners(paste_ctx));
+    });
 
     on_cleanup(move || {
         reconnect.with_value(|state| state.borrow_mut().teardown());
@@ -1058,6 +1095,7 @@ fn handle_keydown_event(
         if let Some(text) = selected {
             event.prevent_default();
             event.stop_propagation();
+            paste_ctx.clear_captured_clipboard();
             write_clipboard_text(text);
             return;
         }
@@ -1067,7 +1105,7 @@ fn handle_keydown_event(
         || (event.meta_key() && !event.ctrl_key()))
         && matches!(key.as_str(), "V" | "v");
     if is_paste_shortcut {
-        trigger_terminal_paste(paste_ctx, grid, conn);
+        await_native_paste(paste_ctx, PasteMode::DirectPtyText);
         return;
     }
 
@@ -1078,7 +1116,7 @@ fn handle_keydown_event(
         && matches!(key.as_str(), "v" | "V");
     if is_agent_paste {
         clear_selection_if_present(paste_ctx.canvas_ref, grid);
-        trigger_agent_paste_capture(paste_ctx, conn);
+        await_native_paste(paste_ctx, PasteMode::CaptureForAgent);
         return;
     }
 
@@ -1109,63 +1147,29 @@ fn clear_grid_selection(canvas_ref: NodeRef<html::Canvas>, grid: &RefCell<TermGr
     }
 }
 
-fn trigger_agent_paste_capture(
-    paste_ctx: PasteCtx,
-    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
-) {
-    let paste_seq = paste_ctx.paste_seq.get_value();
-    let paste_mode = paste_ctx.paste_mode.get_value();
-    let conn_rc = conn.get_value();
-    let before = paste_seq.get();
-    paste_mode.set(PasteMode::CaptureForAgent);
+fn await_native_paste(paste_ctx: PasteCtx, mode: PasteMode) {
     focus_terminal_input(paste_ctx.paste_ref);
-    if let Some(window) = web_sys::window() {
-        let fallback = Closure::once_into_js(move || {
-            paste_mode.set(PasteMode::DirectPtyText);
-            focus_terminal_input(paste_ctx.paste_ref);
-            if paste_seq.get() == before {
-                send_or_report_dropped(
-                    &conn_rc,
-                    &TermClientMessage::Input {
-                        data: String::from("\x16"),
-                    },
-                );
-            }
-        });
-        let _timer = window
-            .set_timeout_with_callback_and_timeout_and_arguments_0(fallback.unchecked_ref(), 60);
-    }
+    paste_ctx.arm_paste(mode);
 }
 
-fn trigger_terminal_paste(
+fn handle_keyup_event(
     paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
-    paste_ctx
-        .paste_mode
-        .with_value(|mode| mode.set(PasteMode::DirectPtyText));
-    let paste_seq = paste_ctx.paste_seq.get_value();
-    let grid_rc = grid.get_value();
-    let conn_rc = conn.get_value();
-    let before = paste_seq.get();
-    focus_terminal_input(paste_ctx.paste_ref);
-
-    if let Some(window) = web_sys::window() {
-        let fallback = Closure::once_into_js(move || {
-            focus_terminal_input(paste_ctx.paste_ref);
-            if paste_seq.get() == before {
-                read_clipboard_fallback(grid_rc, conn_rc);
-            }
-        });
-        let _timer = window
-            .set_timeout_with_callback_and_timeout_and_arguments_0(fallback.unchecked_ref(), 40);
+    match paste_ctx.take_armed_paste() {
+        Some(PasteMode::CaptureForAgent) => {
+            paste_ctx.clear_captured_clipboard();
+            send_agent_paste_key(conn);
+        }
+        Some(PasteMode::DirectPtyText) => paste_clipboard_text(grid, conn),
+        None => {}
     }
 }
 
-fn read_clipboard_fallback(
-    grid: Rc<RefCell<TermGridState>>,
-    conn: Rc<RefCell<Option<LiveTermConn>>>,
+fn paste_clipboard_text(
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
     let Some(window) = web_sys::window() else {
         return;
@@ -1177,6 +1181,7 @@ fn read_clipboard_fallback(
             return;
         }
     };
+    let (grid, conn) = (grid.get_value(), conn.get_value());
     spawn_local(async move {
         match pending.finish().await {
             Ok(text) => {
@@ -1187,6 +1192,15 @@ fn read_clipboard_fallback(
             Err(failure) => failure.report(),
         }
     });
+}
+
+fn send_agent_paste_key(conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>) {
+    send_terminal_message(
+        conn,
+        &TermClientMessage::Input {
+            data: String::from("\x16"),
+        },
+    );
 }
 
 fn handle_copy_event(
@@ -1208,24 +1222,16 @@ fn handle_paste_event(
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
-    paste_ctx
-        .paste_seq
-        .with_value(|seq| seq.set(seq.get().wrapping_add(1)));
     let mode = paste_ctx
-        .paste_mode
-        .with_value(|slot| slot.replace(PasteMode::DirectPtyText));
+        .take_armed_paste()
+        .unwrap_or(PasteMode::DirectPtyText);
     event.prevent_default();
     focus_terminal_input(paste_ctx.paste_ref);
     if mode == PasteMode::CaptureForAgent {
         paste_ctx
             .clipboard
             .with_value(|cb| cb.capture_from_paste_event(event));
-        send_terminal_message(
-            conn,
-            &TermClientMessage::Input {
-                data: String::from("\x16"),
-            },
-        );
+        send_agent_paste_key(conn);
         return;
     }
     let Some(text) = event
@@ -1995,7 +2001,10 @@ fn connect_terminal_socket(
             TermServerMessage::ClipboardRequest { request_id, op } => {
                 clipboard::handle_clipboard_request(request_id, op, &msg_clipboard);
             }
-            TermServerMessage::ClipboardCopy { text } => osc52_copies.write_latest(text),
+            TermServerMessage::ClipboardCopy { text } => {
+                msg_clipboard.clear_capture();
+                osc52_copies.write_latest(text);
+            }
             message => {
                 if matches!(message, TermServerMessage::Exited { .. }) {
                     msg_reconnect.borrow_mut().pending_pastes.clear();
@@ -2156,7 +2165,7 @@ fn install_term_lifecycle_listeners(
         win_target, "online", &on_online,
     ));
 
-    reconnect_rc.borrow_mut().listeners = listeners;
+    reconnect_rc.borrow_mut().listeners.extend(listeners);
 }
 
 fn term_backoff_ms(window: &Window, attempts: u32) -> u32 {

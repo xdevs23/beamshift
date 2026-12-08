@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod optional_navigator;
+mod reply;
 mod saved_focus;
 mod stream_write;
 mod text_read;
@@ -9,23 +10,16 @@ mod text_write;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use beamshift_contracts::ClipboardOp;
-use js_sys::{Array, Date, Function, Promise, Reflect};
+use beamshift_contracts::{ClipboardOp, ClipboardReplyStatus};
+use js_sys::{Array, Function, Promise, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
-use web_sys::{
-    Blob, BlobPropertyBag, ClipboardEvent, Headers, Request, RequestInit, RequestMode,
-    VisibilityState, Window,
-};
+use web_sys::{Blob, BlobPropertyBag, ClipboardEvent, VisibilityState, Window};
 
+use reply::{RendezvousEndpoint, post_blob_stream, post_error_status, post_reply_status};
 use stream_write::{serve_clear, serve_write};
 pub use text_read::{ClipboardReadError, start_clipboard_text_read};
 pub use text_write::write_text_to_clipboard;
-
-const CAPTURE_TTL_MS: f64 = 10_000.0;
-const UNFOCUSED_YIELD_MS: i32 = 60;
-const HEADER_STATUS: &str = "X-Beamshift-Clipboard-Status";
-const HEADER_ERROR: &str = "X-Beamshift-Clipboard-Error";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasteMode {
@@ -35,15 +29,10 @@ pub enum PasteMode {
 
 #[derive(Clone)]
 struct CapturedClipboard {
-    captured_at_ms: f64,
     entries: Vec<(String, Blob)>,
 }
 
 impl CapturedClipboard {
-    fn is_fresh(&self) -> bool {
-        (Date::now() - self.captured_at_ms) <= CAPTURE_TTL_MS
-    }
-
     fn types(&self) -> Vec<String> {
         self.entries.iter().map(|(mime, _)| mime.clone()).collect()
     }
@@ -145,10 +134,6 @@ impl BrowserClipboard {
             raw_entries.push((String::from("text/plain;charset=utf-8"), blob));
         }
 
-        if raw_entries.is_empty() {
-            return;
-        }
-
         raw_entries.sort_by_key(|(mime, _)| mime_priority(mime));
         let mut deduped = Vec::<(String, Blob)>::with_capacity(raw_entries.len());
         for (mime, blob) in raw_entries {
@@ -160,25 +145,15 @@ impl BrowserClipboard {
             }
         }
 
-        *self.captured.borrow_mut() = Some(CapturedClipboard {
-            captured_at_ms: Date::now(),
-            entries: deduped,
-        });
+        *self.captured.borrow_mut() = Some(CapturedClipboard { entries: deduped });
     }
 
     pub fn clear_capture(&self) {
         *self.captured.borrow_mut() = None;
     }
 
-    fn fresh_snapshot(&self) -> Option<CapturedClipboard> {
-        let mut guard = self.captured.borrow_mut();
-        if let Some(snap) = guard.as_ref() {
-            if snap.is_fresh() {
-                return Some(snap.clone());
-            }
-            *guard = None;
-        }
-        None
+    fn snapshot(&self) -> Option<CapturedClipboard> {
+        self.captured.borrow().clone()
     }
 }
 
@@ -192,23 +167,37 @@ pub fn handle_clipboard_request(
         let Some(window) = web_sys::window() else {
             return;
         };
-        let fresh = clipboard.fresh_snapshot();
+        let captured = clipboard.snapshot();
         if matches!(op, ClipboardOp::Write { .. } | ClipboardOp::Clear) {
             clipboard.clear_capture();
-            if is_page_hidden(&window) {
-                return;
-            }
         }
-        if fresh.is_none() && !page_has_focus(&window) {
-            sleep_ms(&window, UNFOCUSED_YIELD_MS).await;
-        }
-
+        let page_active = is_page_active(&window);
         match op {
+            ClipboardOp::ListTypes | ClipboardOp::Read { .. }
+                if captured.is_none() && !page_active =>
+            {
+                post_reply_status(
+                    &window,
+                    RendezvousEndpoint::Stream,
+                    &request_id,
+                    ClipboardReplyStatus::Declined,
+                )
+                .await;
+            }
+            ClipboardOp::Write { .. } | ClipboardOp::Clear if !page_active => {
+                post_reply_status(
+                    &window,
+                    RendezvousEndpoint::Done,
+                    &request_id,
+                    ClipboardReplyStatus::Declined,
+                )
+                .await;
+            }
             ClipboardOp::ListTypes => {
-                serve_list_types(&window, &request_id, fresh.as_ref()).await;
+                serve_list_types(&window, &request_id, captured.as_ref()).await;
             }
             ClipboardOp::Read { mime } => {
-                serve_read(&window, &request_id, mime.as_deref(), fresh.as_ref()).await;
+                serve_read(&window, &request_id, mime.as_deref(), captured.as_ref()).await;
             }
             ClipboardOp::Write { mime } => serve_write(&window, &request_id, &mime).await,
             ClipboardOp::Clear => serve_clear(&window, &request_id).await,
@@ -224,14 +213,18 @@ pub fn page_has_focus(window: &Window) -> bool {
         .is_some_and(|document| document.has_focus().unwrap_or(false))
 }
 
+fn is_page_active(window: &Window) -> bool {
+    !is_page_hidden(window) && page_has_focus(window)
+}
+
 fn is_page_hidden(window: &Window) -> bool {
     window
         .document()
         .is_none_or(|document| document.visibility_state() == VisibilityState::Hidden)
 }
 
-async fn serve_list_types(window: &Window, request_id: &str, fresh: Option<&CapturedClipboard>) {
-    let types_result = if let Some(snap) = fresh {
+async fn serve_list_types(window: &Window, request_id: &str, captured: Option<&CapturedClipboard>) {
+    let types_result = if let Some(snap) = captured {
         Ok(snap.types())
     } else {
         read_types_from_api(window).await
@@ -239,7 +232,13 @@ async fn serve_list_types(window: &Window, request_id: &str, fresh: Option<&Capt
 
     match types_result {
         Ok(types) if types.is_empty() => {
-            post_empty_status(window, request_id).await;
+            post_reply_status(
+                window,
+                RendezvousEndpoint::Stream,
+                request_id,
+                ClipboardReplyStatus::Empty,
+            )
+            .await;
         }
         Ok(types) => {
             let body = format!("{}\n", types.join("\n"));
@@ -259,12 +258,21 @@ async fn serve_read(
     window: &Window,
     request_id: &str,
     wanted_mime: Option<&str>,
-    fresh: Option<&CapturedClipboard>,
+    captured: Option<&CapturedClipboard>,
 ) {
-    if let Some(snap) = fresh
-        && let Some((mime, blob)) = snap.find(wanted_mime)
-    {
-        post_blob_stream(window, request_id, &mime, &blob).await;
+    if let Some(snap) = captured {
+        match snap.find(wanted_mime) {
+            Some((mime, blob)) => post_blob_stream(window, request_id, &mime, &blob).await,
+            None => {
+                post_reply_status(
+                    window,
+                    RendezvousEndpoint::Stream,
+                    request_id,
+                    ClipboardReplyStatus::Empty,
+                )
+                .await;
+            }
+        }
         return;
     }
 
@@ -273,7 +281,13 @@ async fn serve_read(
             post_blob_stream(window, request_id, &mime, &blob).await;
         }
         Ok(None) => {
-            post_empty_status(window, request_id).await;
+            post_reply_status(
+                window,
+                RendezvousEndpoint::Stream,
+                request_id,
+                ClipboardReplyStatus::Empty,
+            )
+            .await;
         }
         Err(reason) => {
             post_error_status(window, request_id, &reason).await;
@@ -424,85 +438,6 @@ async fn read_clipboard_items(window: &Window) -> Result<Array, String> {
     Ok(Array::from(&items_val))
 }
 
-async fn post_blob_stream(window: &Window, request_id: &str, content_type: &str, blob: &Blob) {
-    let url = format!("/api/clipboard/stream/{request_id}");
-    let Ok(headers) = Headers::new() else {
-        return;
-    };
-    let _set = headers.set("Content-Type", content_type);
-
-    let init = RequestInit::new();
-    init.set_method("POST");
-    init.set_mode(RequestMode::SameOrigin);
-    init.set_headers(&headers);
-    init.set_body(blob);
-
-    if let Ok(request) = Request::new_with_str_and_init(&url, &init) {
-        let _resp = JsFuture::from(window.fetch_with_request(&request)).await;
-    }
-}
-
-async fn post_empty_status(window: &Window, request_id: &str) {
-    let url = format!("/api/clipboard/stream/{request_id}");
-    let Ok(headers) = Headers::new() else {
-        return;
-    };
-    let _set = headers.set(HEADER_STATUS, "empty");
-
-    let init = RequestInit::new();
-    init.set_method("POST");
-    init.set_mode(RequestMode::SameOrigin);
-    init.set_headers(&headers);
-
-    if let Ok(request) = Request::new_with_str_and_init(&url, &init) {
-        let _resp = JsFuture::from(window.fetch_with_request(&request)).await;
-    }
-}
-
-async fn post_error_status(window: &Window, request_id: &str, message: &str) {
-    let url = format!("/api/clipboard/stream/{request_id}");
-    let Ok(headers) = Headers::new() else {
-        return;
-    };
-    let _set = headers.set(HEADER_ERROR, &sanitize_header(message));
-
-    let init = RequestInit::new();
-    init.set_method("POST");
-    init.set_mode(RequestMode::SameOrigin);
-    init.set_headers(&headers);
-
-    if let Ok(request) = Request::new_with_str_and_init(&url, &init) {
-        let _resp = JsFuture::from(window.fetch_with_request(&request)).await;
-    }
-}
-
-async fn post_done(window: &Window, request_id: &str, error: Option<&str>) {
-    let url = format!("/api/clipboard/stream/{request_id}/done");
-    let Ok(headers) = Headers::new() else {
-        return;
-    };
-    if let Some(msg) = error {
-        let _set = headers.set(HEADER_ERROR, &sanitize_header(msg));
-    }
-
-    let init = RequestInit::new();
-    init.set_method("POST");
-    init.set_mode(RequestMode::SameOrigin);
-    init.set_headers(&headers);
-
-    if let Ok(request) = Request::new_with_str_and_init(&url, &init) {
-        let _resp = JsFuture::from(window.fetch_with_request(&request)).await;
-    }
-}
-
-async fn sleep_ms(window: &Window, delay_ms: i32) {
-    let win = window.clone();
-    let promise = Promise::new(&mut move |resolve, _reject| {
-        let _timer = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, delay_ms);
-    });
-    let _done = JsFuture::from(promise).await;
-}
-
 fn text_to_blob(text: &str, mime: &str) -> Option<Blob> {
     let parts = Array::of1(&JsValue::from_str(text));
     let bag = BlobPropertyBag::new();
@@ -526,19 +461,6 @@ fn mime_priority(mime: &str) -> u8 {
         3
     } else {
         4
-    }
-}
-
-fn sanitize_header(message: &str) -> String {
-    let cleaned: String = message
-        .chars()
-        .filter(|ch| !matches!(ch, '\r' | '\n') && ch.is_ascii())
-        .take(240)
-        .collect();
-    if cleaned.is_empty() {
-        String::from("Clipboard operation failed")
-    } else {
-        cleaned
     }
 }
 

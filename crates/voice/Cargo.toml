@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+beamshift-host-memory.workspace = true
 bzip2.workspace = true
 rustls = { workspace = true, default-features = false, features = ["ring", "std", "tls12"] }
 sha2.workspace = true

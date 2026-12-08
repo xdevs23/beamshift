@@ -3,9 +3,11 @@
 
 mod error;
 mod grid;
+mod host_memory;
 mod osc52;
 mod registry;
 mod runtime_tabs;
+mod scrollback;
 
 use std::collections::HashSet;
 use std::env;
@@ -21,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Scroll;
-use alacritty_terminal::term::{ClipboardType, Config as TermConfig, TermMode};
+use alacritty_terminal::term::{ClipboardType, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use beamshift_contracts::{ClipboardOp, TermRow, TermServerMessage};
 use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
@@ -36,9 +38,14 @@ use uuid::Uuid;
 
 pub use error::PtyError;
 use grid::{GridDimensions, capture_frame};
+use host_memory::HostMemoryMonitor;
 pub use osc52::ClipboardStoreUpdate;
 pub use registry::vm_data_dir;
 use runtime_tabs::{OpeningReservation, RuntimeTabs};
+use scrollback::{
+    PrimaryScrollback, reclaim_scrollback_under_pressure, scroll_within_history,
+    unbounded_term_config,
+};
 
 // Product decision: coalesce terminal bursts into ~60 Hz viewport diffs.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -97,6 +104,7 @@ pub struct PtyRuntime {
     clipboard: Option<Arc<dyn ClipboardLifecycle>>,
     exit_hook: Arc<dyn TabExitHook>,
     tabs: Arc<Mutex<RuntimeTabs>>,
+    host_memory: Arc<Mutex<HostMemoryMonitor>>,
 }
 
 impl PtyRuntime {
@@ -113,6 +121,7 @@ impl PtyRuntime {
             clipboard,
             exit_hook,
             tabs: Arc::new(Mutex::new(RuntimeTabs::default())),
+            host_memory: Arc::new(Mutex::new(HostMemoryMonitor::default())),
         }
     }
 
@@ -253,7 +262,7 @@ impl PtyRuntime {
             queue: Arc::clone(&event_queue),
         };
         let dims = GridDimensions::from_terminal_size(size);
-        let term = Term::new(TermConfig::default(), &dims, event_proxy);
+        let term = Term::new(unbounded_term_config(), &dims, event_proxy);
 
         let is_launch = watch_workdir.is_some();
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
@@ -267,6 +276,7 @@ impl PtyRuntime {
                 killer,
                 last_size: size,
                 last_rows: Vec::new(),
+                scrollback: PrimaryScrollback::default(),
                 watch_workdir,
                 prior_vm_ids,
                 boot_phase: if is_launch {
@@ -302,6 +312,7 @@ impl PtyRuntime {
             clipboard: self.clipboard.clone(),
             exit_hook: Arc::clone(&self.exit_hook),
             tabs: Arc::clone(&self.tabs),
+            host_memory: Arc::clone(&self.host_memory),
         });
 
         self.bus.publish(ChangeSignal::new(ChangeTopic::Tabs));
@@ -666,7 +677,8 @@ impl TerminalBackend for PtyRuntime {
                 if delta_lines == 0 {
                     guard.term.scroll_display(Scroll::Bottom);
                 } else {
-                    guard.term.scroll_display(Scroll::Delta(delta_lines));
+                    let scroll = scroll_within_history(guard.term.grid(), delta_lines);
+                    guard.term.scroll_display(scroll);
                 }
                 true
             }
@@ -751,6 +763,7 @@ struct SessionInner {
     killer: Box<dyn ChildKiller + Send + Sync>,
     last_size: TerminalSize,
     last_rows: Vec<TermRow>,
+    scrollback: PrimaryScrollback,
     watch_workdir: Option<String>,
     prior_vm_ids: HashSet<String>,
     boot_phase: BootPhase,
@@ -775,6 +788,7 @@ fn apply_pty_resize(
             detail: err.to_string(),
         })?;
     guard.term.resize(GridDimensions::from_terminal_size(size));
+    guard.scrollback.sync(&guard.term);
     guard.last_rows.clear();
     Ok(())
 }
@@ -816,6 +830,7 @@ struct ReaderContext {
     clipboard: Option<Arc<dyn ClipboardLifecycle>>,
     exit_hook: Arc<dyn TabExitHook>,
     tabs: Arc<Mutex<RuntimeTabs>>,
+    host_memory: Arc<Mutex<HostMemoryMonitor>>,
 }
 
 fn refresh_vm_boot_state(
@@ -1018,16 +1033,18 @@ fn spawn_reader_thread(mut ctx: ReaderContext) {
             match ctx.reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(count) => {
-                    let (meta_changed, detached, replies) = {
+                    let (meta_changed, detached, replies, scrollback_growth) = {
                         let mut guard = lock_unpoison(&ctx.handle.inner);
                         let is_detached = guard.boot_phase.is_detached();
-                        let applied = if is_detached {
-                            AppliedSideEffects::default()
+                        let (applied, scrollback_growth) = if is_detached {
+                            (AppliedSideEffects::default(), None)
                         } else {
                             processor.advance(&mut guard.term, &buf[..count]);
+                            let session = &mut *guard;
+                            let growth = session.scrollback.record_growth(&session.term);
                             let effects: Vec<TermSideEffect> =
                                 lock_unpoison(&ctx.event_queue).drain(..).collect();
-                            apply_term_side_effects(&mut guard, &ctx, effects)
+                            (apply_term_side_effects(&mut guard, &ctx, effects), growth)
                         };
                         let boot_changed = refresh_vm_boot_state(
                             &mut guard,
@@ -1038,10 +1055,14 @@ fn spawn_reader_thread(mut ctx: ReaderContext) {
                             applied.title_changed || boot_changed,
                             is_detached,
                             applied.replies,
+                            scrollback_growth,
                         )
                     };
 
                     enqueue_terminal_replies(&ctx, replies);
+                    if let Some(growth) = scrollback_growth {
+                        reclaim_scrollback_under_pressure(&ctx.host_memory, &ctx.tabs, &growth);
+                    }
 
                     if !detached {
                         ctx.handle.notify.notify_one();

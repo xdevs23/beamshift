@@ -352,6 +352,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "beamshift-host-memory"
+version = "0.1.0"
+
+[[package]]
 name = "beamshift-icon-tools"
 version = "0.1.0"
 dependencies = [
@@ -378,6 +382,7 @@ dependencies = [
  "alacritty_terminal",
  "beamshift-contracts",
  "beamshift-core",
+ "beamshift-host-memory",
  "portable-pty",
  "serde",
  "serde_json",
@@ -435,6 +440,7 @@ dependencies = [
 name = "beamshift-voice"
 version = "0.1.0"
 dependencies = [
+ "beamshift-host-memory",
  "bzip2 0.6.1",
  "rustls",
  "sha2",

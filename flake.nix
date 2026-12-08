@@ -26,6 +26,7 @@
         "contracts"
         "core"
         "daemon"
+        "host-memory"
         "icon-tools"
         "ledger"
         "pty"
@@ -41,6 +42,7 @@
           beamshift_contracts beamshift-contracts \
           beamshift_ledger beamshift-ledger \
           beamshift_store beamshift-store \
+          beamshift_host_memory beamshift-host-memory \
           beamshift_pty beamshift-pty \
           beamshift_daemon beamshift-daemon \
           beamshift_voice beamshift-voice \

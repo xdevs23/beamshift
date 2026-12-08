@@ -4,16 +4,20 @@ use std::error::Error;
 use std::process;
 use std::sync::Arc;
 
+use beamshift_core::host_command::HostCommandId;
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{TabId, TerminalBackend, TerminalSize};
 use beamshift_daemon::protocol::{
     DAEMON_PROTOCOL_VERSION, DaemonErrorWire, RpcRequest, RpcResponse, TabMetaWire,
 };
-use beamshift_pty::{PtyError, PtyRuntime};
+use beamshift_pty::PtyError;
 use tokio::task;
 use tracing::warn;
 
-pub async fn answer(pty: &Arc<PtyRuntime>, request: RpcRequest) -> RpcResponse {
+use crate::context::DaemonContext;
+
+pub async fn answer(context: &DaemonContext, request: RpcRequest) -> RpcResponse {
+    let pty = &context.pty;
     match request {
         RpcRequest::Ping => RpcResponse::Pong {
             protocol_version: DAEMON_PROTOCOL_VERSION,
@@ -37,7 +41,7 @@ pub async fn answer(pty: &Arc<PtyRuntime>, request: RpcRequest) -> RpcResponse {
             let Some(size) = TerminalSize::new(cols, rows) else {
                 return RpcResponse::Failed(DaemonErrorWire::InvalidTerminalSize { cols, rows });
             };
-            let toolchain = (*toolchain).into();
+            let toolchain = context.vm_toolchain(*toolchain);
             let pty = Arc::clone(pty);
             respond_blocking(
                 move || {
@@ -82,6 +86,9 @@ pub async fn answer(pty: &Arc<PtyRuntime>, request: RpcRequest) -> RpcResponse {
         } => respond(
             pty.send_clipboard_request(&TabId::new(tab_id), request_id, op),
             RpcResponse::Delivered,
+        ),
+        RpcRequest::ResolveHostCommand { id, decision } => RpcResponse::Resolved(
+            HostCommandId::new(&id).is_ok_and(|id| context.hostdo.resolve(&id, decision.into())),
         ),
     }
 }

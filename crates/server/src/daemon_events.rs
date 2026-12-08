@@ -14,6 +14,7 @@ use beamshift_daemon::client::{
 };
 use beamshift_pty::{ClipboardLifecycle, TabExitHook};
 use beamshift_store::SqliteStore;
+use tokio::sync::Mutex;
 use tokio::task;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +22,7 @@ use tracing::{error, info, warn};
 
 use crate::bus::ChangeHub;
 use crate::clipboard::ClipboardBroker;
+use crate::hostdo_reconcile;
 use crate::local_attachments::LocalAttachmentStore;
 use crate::opening_tabs::{OpeningObservation, OpeningTabs};
 use crate::scratch_cleanup::{self, ScratchCleanup};
@@ -36,6 +38,7 @@ pub struct DaemonEventHandler {
     pub local_attachments: Arc<LocalAttachmentStore>,
     pub opening_tabs: Arc<OpeningTabs>,
     pub bus: Arc<ChangeHub>,
+    pub host_command_conclusions: Arc<Mutex<()>>,
 }
 
 struct AdoptedTabs {
@@ -86,15 +89,24 @@ impl DaemonEventHandler {
             daemon_pid,
             live_tabs,
             background_boots,
+            pending_host_commands,
             events,
         } = daemon.attach_server(&self.server_id).await?;
         info!(
             daemon_pid,
             live_tabs = live_tabs.len(),
             background_boots = background_boots.len(),
+            pending_host_commands = pending_host_commands.len(),
             "attached to terminal daemon"
         );
         self.adopt_tabs(live_tabs, background_boots, opening).await;
+        hostdo_reconcile::adopt_waiting_requests(
+            &self.store,
+            daemon,
+            &self.host_command_conclusions,
+            pending_host_commands,
+        )
+        .await;
         Ok(events)
     }
 
@@ -111,7 +123,7 @@ impl DaemonEventHandler {
             };
             match next {
                 Ok(AttachmentUpdate::Event(event)) => {
-                    self.apply(event).await;
+                    self.apply(&daemon, event).await;
                     continue;
                 }
                 Ok(AttachmentUpdate::Replaced) => {
@@ -203,7 +215,7 @@ impl DaemonEventHandler {
         self.bus.publish(ChangeSignal::new(ChangeTopic::Tabs));
     }
 
-    async fn apply(&self, event: DaemonEvent) {
+    async fn apply(&self, daemon: &DaemonClient, event: DaemonEvent) {
         match event {
             DaemonEvent::TabsChanged => self.bus.publish(ChangeSignal::new(ChangeTopic::Tabs)),
             DaemonEvent::TabVmBound { tab_id, vm_id } => {
@@ -218,6 +230,12 @@ impl DaemonEventHandler {
             DaemonEvent::TabExited { meta } => {
                 let scratch_cleanup = Arc::clone(&self.scratch_cleanup);
                 run_blocking(move || scratch_cleanup.tab_exited(&meta)).await;
+            }
+            DaemonEvent::HostCommandPending(request) => {
+                hostdo_reconcile::record_waiting_request(&self.store, daemon, *request).await;
+            }
+            DaemonEvent::HostCommandCancelled { id } => {
+                hostdo_reconcile::cancel_waiting_request(&self.store, id).await;
             }
         }
     }

@@ -8,14 +8,12 @@ use std::net::SocketAddr;
 use beamshift_daemon::client::DaemonClientError;
 use beamshift_store::StoreError;
 
-use crate::hostdo_listener::ApprovalSocketError;
 use crate::local_attachments::LocalAttachmentError;
 use crate::tls::TlsSetupError;
 
 #[derive(Debug)]
 pub enum ServerError {
     Store(StoreError),
-    ApprovalSocket(ApprovalSocketError),
     Tls(TlsSetupError),
     Attachments(LocalAttachmentError),
     Daemon(DaemonClientError),
@@ -35,9 +33,6 @@ impl fmt::Display for ServerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Store(error) => write!(formatter, "store initialization failed: {error}"),
-            Self::ApprovalSocket(error) => {
-                write!(formatter, "host command socket setup failed: {error}")
-            }
             Self::Tls(error) => write!(formatter, "TLS setup failed: {error}"),
             Self::Attachments(error) => {
                 write!(
@@ -61,7 +56,6 @@ impl Error for ServerError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Store(source) => Some(source),
-            Self::ApprovalSocket(source) => Some(source),
             Self::Tls(source) => Some(source),
             Self::Attachments(source) => Some(source),
             Self::Daemon(source) => Some(source),

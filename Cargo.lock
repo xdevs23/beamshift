@@ -330,6 +330,9 @@ dependencies = [
 [[package]]
 name = "beamshift-core"
 version = "0.1.0"
+dependencies = [
+ "uuid",
+]
 
 [[package]]
 name = "beamshift-daemon"
@@ -345,6 +348,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

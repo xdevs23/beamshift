@@ -3,11 +3,8 @@
 use std::error::Error;
 use std::fmt;
 
-use beamshift_core::host_command::HostCommandId;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCommandStoreError {
-    DuplicateId { id: HostCommandId },
     PendingIsNotADecision,
     InvalidStoredId { raw: String },
     InvalidStoredStatus { raw: String },
@@ -17,9 +14,6 @@ pub enum HostCommandStoreError {
 impl fmt::Display for HostCommandStoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DuplicateId { id } => {
-                write!(formatter, "host command request {id} already exists")
-            }
             Self::PendingIsNotADecision => {
                 formatter.write_str("a host command request cannot be decided as pending")
             }

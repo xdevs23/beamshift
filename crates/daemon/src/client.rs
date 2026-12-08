@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use beamshift_contracts::ClipboardOp;
+use beamshift_core::host_command::{HostCommandDecision, HostCommandId};
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{LaunchSpec, TabId, TabMeta, TerminalSize};
 use beamshift_pty::VmToolchain;
@@ -206,6 +207,23 @@ impl DaemonClient {
 
     /// # Errors
     /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
+    pub async fn resolve_host_command(
+        &self,
+        id: &HostCommandId,
+        decision: HostCommandDecision,
+    ) -> Result<bool, DaemonClientError> {
+        let request = RpcRequest::ResolveHostCommand {
+            id: id.as_str().to_owned(),
+            decision: decision.into(),
+        };
+        match self.call(request).await? {
+            RpcResponse::Resolved(resolved) => Ok(resolved),
+            other => Err(unexpected_reply(other)),
+        }
+    }
+
+    /// # Errors
+    /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
     pub async fn subscribe_tab(
         &self,
         tab_id: &TabId,
@@ -339,7 +357,8 @@ fn reply_limit(request: &RpcRequest) -> Duration {
         | RpcRequest::WriteInput { .. }
         | RpcRequest::Resize { .. }
         | RpcRequest::Scroll { .. }
-        | RpcRequest::SendClipboardRequest { .. } => QUICK_EXCHANGE_LIMIT,
+        | RpcRequest::SendClipboardRequest { .. }
+        | RpcRequest::ResolveHostCommand { .. } => QUICK_EXCHANGE_LIMIT,
     }
 }
 

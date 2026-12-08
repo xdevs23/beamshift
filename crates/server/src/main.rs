@@ -18,9 +18,7 @@ mod error;
 mod files_api;
 mod fs_browse;
 mod hostdo_api;
-mod hostdo_hub;
-mod hostdo_listener;
-mod hostdo_wire;
+mod hostdo_reconcile;
 mod local_attachments;
 mod opening_tabs;
 mod private_files;
@@ -46,7 +44,6 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::Router;
-use beamshift_core::host_command::HostCommandStore;
 use beamshift_core::store::Database;
 use beamshift_daemon::client::{DaemonClient, DaemonClientError, resolve_daemon_bin};
 use beamshift_daemon::run_dir::default_data_dir;
@@ -61,6 +58,7 @@ use tokio::signal;
 use tokio::sync::Mutex;
 use tokio::task;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -69,8 +67,6 @@ use bus::ChangeHub;
 use clipboard::ClipboardBroker;
 use daemon_events::DaemonEventHandler;
 use error::ServerError;
-use hostdo_hub::HostdoHub;
-use hostdo_listener::ApprovalSocket;
 use local_attachments::LocalAttachmentStore;
 use opening_tabs::OpeningTabs;
 use routes::{ServerContext, build_router};
@@ -120,7 +116,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: Args) -> Result<(), ServerError> {
-    let mut toolchain = resolve_toolchain(&args);
+    let toolchain = resolve_toolchain(&args);
     let daemon_bin =
         resolve_daemon_bin(args.daemon_bin.or_else(|| env_path("BEAMSHIFT_DAEMON_BIN")));
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
@@ -137,8 +133,6 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let status = store.status().map_err(ServerError::Store)?;
     let (bus, tabs_changed) = ChangeHub::new();
     let bus = Arc::new(bus);
-    let approval_socket = open_approval_socket(&store, &data_dir)?;
-    toolchain.approval_socket = Some(approval_socket.path().to_path_buf());
 
     let (clipboard_base_url, vm_bridge_listener) =
         resolve_clipboard_base_url(local_addr, tls_config.is_some(), &data_dir).await?;
@@ -153,6 +147,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let opening_tabs = Arc::new(OpeningTabs::default());
     let boot_id = Uuid::new_v4().to_string();
     let shutdown = CancellationToken::new();
+    let host_command_conclusions = Arc::new(Mutex::new(()));
     let (daemon, daemon_event_relay) = connect_daemon(
         DaemonClient::connect_or_spawn(data_dir.clone(), daemon_bin, toolchain),
         DaemonEventHandler {
@@ -163,6 +158,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
             local_attachments: Arc::clone(&local_attachments),
             opening_tabs: Arc::clone(&opening_tabs),
             bus: Arc::clone(&bus),
+            host_command_conclusions: Arc::clone(&host_command_conclusions),
         },
         shutdown.clone(),
     )
@@ -176,21 +172,21 @@ async fn run(args: Args) -> Result<(), ServerError> {
         Arc::clone(&bus),
         shutdown.clone(),
     );
-    let hostdo = Arc::new(HostdoHub::new(Arc::clone(&store)));
-    let hostdo_server = tokio::spawn(Arc::clone(&hostdo).serve(approval_socket, shutdown.clone()));
     let voice_reaper = voice.spawn_idle_reaper(shutdown.clone());
 
+    let host_command_tasks = TaskTracker::new();
     let context = Arc::new(ServerContext {
         store: Arc::clone(&store),
         daemon,
         vm_attach_lock: Arc::new(Mutex::new(())),
+        host_command_conclusions,
+        host_command_tasks: host_command_tasks.clone(),
         scratch_cleanup,
         bus,
         clipboard: Arc::clone(&clipboard),
         vm_files: Arc::new(VmFileBroker::new()),
         local_attachments,
         opening_tabs,
-        hostdo,
         voice,
         fonts_dir,
         tls_enabled: tls_config.is_some(),
@@ -216,12 +212,12 @@ async fn run(args: Args) -> Result<(), ServerError> {
     clipboard.clear_pending();
     join_background_task(daemon_event_relay, "terminal daemon event").await;
     join_background_task(change_bridge, "change bridge").await;
-    join_background_task(hostdo_server, "host command socket").await;
     join_background_task(voice_reaper, "voice recognizer reaper").await;
     if let Some(vm_bridge_server) = vm_bridge_server {
         join_background_task(vm_bridge_server, "VM bridge server").await;
     }
     join_background_task(shutdown_watcher, "shutdown signal watcher").await;
+    drain_task_tracker(host_command_tasks, "host command decision").await;
     serve_result
 }
 
@@ -229,6 +225,13 @@ async fn join_background_task(task: task::JoinHandle<()>, name: &'static str) {
     if let Err(err) = task.await {
         error!(%err, task = name, "background task ended abnormally");
     }
+}
+
+async fn drain_task_tracker(tracker: TaskTracker, name: &'static str) {
+    if !tracker.close() {
+        error!(tasks = name, "task tracker was closed before shutdown");
+    }
+    tracker.wait().await;
 }
 
 async fn connect_daemon(
@@ -294,23 +297,6 @@ async fn resolve_clipboard_base_url(
         format!("http://host.internal:{port}/api/clipboard"),
         vm_bridge_listener,
     ))
-}
-
-/// Expires requests whose connections ended with the previous run, then binds the approval socket.
-fn open_approval_socket(
-    store: &SqliteStore,
-    data_dir: &Path,
-) -> Result<ApprovalSocket, ServerError> {
-    let expired = store
-        .expire_pending_host_commands()
-        .map_err(ServerError::Store)?;
-    if expired > 0 {
-        info!(
-            expired,
-            "expired host command requests left pending by the previous run"
-        );
-    }
-    ApprovalSocket::bind(data_dir).map_err(ServerError::ApprovalSocket)
 }
 
 fn resolve_toolchain(args: &Args) -> VmToolchain {

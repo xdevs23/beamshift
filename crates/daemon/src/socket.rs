@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
-use beamshift_daemon::run_dir::RunDirectory;
+use beamshift_daemon::run_dir::{RunDirectory, restrict_socket_to_owner};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::warn;
 
@@ -36,20 +36,11 @@ impl DaemonLock {
     }
 
     pub fn bind_socket(&self) -> Result<DaemonSocket, DaemonError> {
-        let path = self.run_dir.socket_path();
-        remove_stale_socket(&path)?;
-        let listener = UnixListener::bind(&path).map_err(|source| DaemonError::Bind {
-            path: path.clone(),
-            source,
-        })?;
-        let socket = DaemonSocket { listener, path };
-        self.run_dir
-            .restrict_socket_to_owner()
-            .map_err(|source| DaemonError::RestrictSocket {
-                path: socket.path.clone(),
-                source,
-            })?;
-        Ok(socket)
+        bind_owner_only_socket(self.run_dir.socket_path())
+    }
+
+    pub fn bind_hostdo_socket(&self) -> Result<DaemonSocket, DaemonError> {
+        bind_owner_only_socket(self.run_dir.hostdo_socket_path())
     }
 }
 
@@ -76,9 +67,23 @@ impl Drop for DaemonSocket {
         if let Err(err) = fs::remove_file(&self.path)
             && err.kind() != io::ErrorKind::NotFound
         {
-            warn!(path = %self.path.display(), %err, "failed to remove daemon socket");
+            warn!(path = %self.path.display(), %err, "failed to remove socket");
         }
     }
+}
+
+fn bind_owner_only_socket(path: PathBuf) -> Result<DaemonSocket, DaemonError> {
+    remove_stale_socket(&path)?;
+    let listener = UnixListener::bind(&path).map_err(|source| DaemonError::Bind {
+        path: path.clone(),
+        source,
+    })?;
+    let socket = DaemonSocket { listener, path };
+    restrict_socket_to_owner(&socket.path).map_err(|source| DaemonError::RestrictSocket {
+        path: socket.path.clone(),
+        source,
+    })?;
+    Ok(socket)
 }
 
 fn acquire_lock(run_dir: &RunDirectory) -> Result<File, DaemonError> {

@@ -4,6 +4,8 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
+use uuid::Uuid;
+
 pub const MAX_HOST_DENY_REASON_CHARS: usize = 2_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -23,6 +25,12 @@ impl HostCommandId {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl From<Uuid> for HostCommandId {
+    fn from(id: Uuid) -> Self {
+        Self(id.to_string())
     }
 }
 
@@ -374,8 +382,8 @@ pub trait HostCommandStore: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
     /// # Errors
-    /// Returns [`Self::Error`] if a request with the same id exists or inserting fails.
-    fn insert_host_command(
+    /// Returns [`Self::Error`] if querying or inserting fails.
+    fn ensure_host_command(
         &self,
         input: &NewHostCommandRequest,
     ) -> Result<HostCommandRequest, Self::Error>;
@@ -405,11 +413,12 @@ pub trait HostCommandStore: Send + Sync {
     /// Returns [`Self::Error`] if updating fails.
     fn cancel_pending_host_command(&self, id: &HostCommandId) -> Result<bool, Self::Error>;
 
-    /// Marks every pending request as expired; returns how many were pending.
-    ///
     /// # Errors
-    /// Returns [`Self::Error`] if updating fails.
-    fn expire_pending_host_commands(&self) -> Result<usize, Self::Error>;
+    /// Returns [`Self::Error`] if querying or updating fails.
+    fn expire_pending_host_commands_except(
+        &self,
+        keep_ids: &[HostCommandId],
+    ) -> Result<usize, Self::Error>;
 
     /// Lists every pending request oldest first and up to `recent_limit` decided requests newest
     /// first.

@@ -15,6 +15,7 @@ use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::error;
 
 use crate::api;
@@ -29,7 +30,6 @@ use crate::bus::ChangeHub;
 use crate::clipboard::{self, ClipboardBroker};
 use crate::files_api;
 use crate::hostdo_api;
-use crate::hostdo_hub::HostdoHub;
 use crate::local_attachments::LocalAttachmentStore;
 use crate::opening_tabs::OpeningTabs;
 use crate::scratch_cleanup::ScratchCleanup;
@@ -43,13 +43,14 @@ pub struct ServerContext {
     pub store: Arc<SqliteStore>,
     pub daemon: Arc<DaemonClient>,
     pub vm_attach_lock: Arc<Mutex<()>>,
+    pub host_command_conclusions: Arc<Mutex<()>>,
+    pub host_command_tasks: TaskTracker,
     pub scratch_cleanup: Arc<ScratchCleanup>,
     pub bus: Arc<ChangeHub>,
     pub clipboard: Arc<ClipboardBroker>,
     pub vm_files: Arc<VmFileBroker>,
     pub local_attachments: Arc<LocalAttachmentStore>,
     pub opening_tabs: Arc<OpeningTabs>,
-    pub hostdo: Arc<HostdoHub>,
     pub voice: Arc<VoiceRuntime>,
     pub fonts_dir: Option<PathBuf>,
     pub tls_enabled: bool,

@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
+use beamshift_core::host_command::HostCommandId;
 use beamshift_core::terminal::{TabId, TabMeta};
-use beamshift_daemon::protocol::ServerEvent;
+use beamshift_daemon::protocol::{HostCommandRequestWire, ServerEvent};
 use beamshift_pty::{ClipboardLifecycle, TabExitHook};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -17,6 +18,7 @@ const EVENT_BACKLOG: usize = 512;
 const REPLACED_SERVER_IDS_KEPT: usize = 128;
 
 struct AttachedServer {
+    attach_seq: u64,
     server_id: String,
     events: mpsc::Sender<ServerEvent>,
     replaced: CancellationToken,
@@ -24,6 +26,7 @@ struct AttachedServer {
 }
 
 pub struct ServerSubscription {
+    pub attach_seq: u64,
     pub events: mpsc::Receiver<ServerEvent>,
     pub replaced: CancellationToken,
     pub overflowed: CancellationToken,
@@ -38,6 +41,7 @@ pub enum ServerAttach {
 struct RelayState {
     attached: Option<AttachedServer>,
     replaced_server_ids: VecDeque<String>,
+    last_attach_seq: u64,
 }
 
 impl RelayState {
@@ -66,30 +70,73 @@ impl ServerEventRelay {
                 state.remember_replaced(previous.server_id);
             }
         }
+        state.last_attach_seq += 1;
+        let attach_seq = state.last_attach_seq;
         let (sender, receiver) = mpsc::channel(EVENT_BACKLOG);
         let replaced = CancellationToken::new();
         let overflowed = CancellationToken::new();
         state.attached = Some(AttachedServer {
+            attach_seq,
             server_id,
             events: sender,
             replaced: replaced.clone(),
             overflowed: overflowed.clone(),
         });
         ServerAttach::Subscribed(ServerSubscription {
+            attach_seq,
             events: receiver,
             replaced,
             overflowed,
         })
     }
 
-    fn relay(&self, event: ServerEvent) {
+    pub fn detach_server(&self, attach_seq: u64) -> bool {
+        let mut state = self.lock_state();
+        if state
+            .attached
+            .as_ref()
+            .is_some_and(|server| server.attach_seq == attach_seq)
+        {
+            state.attached = None;
+        }
+        state.attached.is_none()
+    }
+
+    pub fn is_server_attached(&self, attach_seq: u64) -> bool {
+        self.lock_state()
+            .attached
+            .as_ref()
+            .is_some_and(|server| server.attach_seq == attach_seq)
+    }
+
+    pub fn has_attached_server(&self) -> bool {
+        self.lock_state().attached.is_some()
+    }
+
+    pub fn relay_host_command_pending(&self, request: HostCommandRequestWire) -> bool {
+        self.relay(ServerEvent::HostCommandPending(Box::new(request)))
+    }
+
+    pub fn relay_host_command_cancelled(&self, id: &HostCommandId) {
+        self.relay_if_attached(ServerEvent::HostCommandCancelled {
+            id: id.as_str().to_owned(),
+        });
+    }
+
+    fn relay_if_attached(&self, event: ServerEvent) {
+        if !self.relay(event) {
+            debug!("no attached server took a daemon event");
+        }
+    }
+
+    fn relay(&self, event: ServerEvent) -> bool {
         let mut state = self.lock_state();
         let delivery = match state.attached.as_ref() {
             Some(server) => server.events.try_send(event),
-            None => return,
+            None => return false,
         };
         match delivery {
-            Ok(()) => {}
+            Ok(()) => true,
             Err(TrySendError::Full(dropped)) => {
                 if let Some(server) = state.attached.take() {
                     warn!(
@@ -100,8 +147,12 @@ impl ServerEventRelay {
                     );
                     server.overflowed.cancel();
                 }
+                false
             }
-            Err(TrySendError::Closed(_)) => state.attached = None,
+            Err(TrySendError::Closed(_)) => {
+                state.attached = None;
+                false
+            }
         }
     }
 
@@ -113,7 +164,7 @@ impl ServerEventRelay {
 impl ChangeBus for ServerEventRelay {
     fn publish(&self, signal: ChangeSignal) {
         match signal.topic {
-            ChangeTopic::Tabs => self.relay(ServerEvent::TabsChanged),
+            ChangeTopic::Tabs => self.relay_if_attached(ServerEvent::TabsChanged),
             ChangeTopic::System
             | ChangeTopic::Projects
             | ChangeTopic::Board
@@ -131,14 +182,14 @@ impl ClipboardLifecycle for ServerEventRelay {
     }
 
     fn bind_vm(&self, tab_id: &TabId, vm_id: &str) {
-        self.relay(ServerEvent::TabVmBound {
+        self.relay_if_attached(ServerEvent::TabVmBound {
             tab_id: tab_id.as_str().to_owned(),
             vm_id: vm_id.to_owned(),
         });
     }
 
     fn release_tab(&self, tab_id: &TabId) {
-        self.relay(ServerEvent::TabReleased {
+        self.relay_if_attached(ServerEvent::TabReleased {
             tab_id: tab_id.as_str().to_owned(),
         });
     }
@@ -146,7 +197,7 @@ impl ClipboardLifecycle for ServerEventRelay {
 
 impl TabExitHook for ServerEventRelay {
     fn tab_exited(&self, meta: &TabMeta) {
-        self.relay(ServerEvent::TabExited {
+        self.relay_if_attached(ServerEvent::TabExited {
             meta: meta.clone().into(),
         });
     }

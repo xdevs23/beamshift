@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use beamshift_core::host_command::{HostCommandId, NewHostCommandRequest};
 use beamshift_core::terminal::{TabId, TabMeta};
 use tokio::net::UnixStream;
 
 use super::DaemonClientError;
 use crate::frame::FrameReader;
-use crate::protocol::{DAEMON_PROTOCOL_VERSION, ServerEvent};
+use crate::protocol::{DAEMON_PROTOCOL_VERSION, HostCommandRequestWire, ServerEvent};
 
 pub struct ServerAttachment {
     pub daemon_pid: u32,
     pub live_tabs: Vec<TabMeta>,
     pub background_boots: Vec<TabMeta>,
+    pub pending_host_commands: Vec<NewHostCommandRequest>,
     pub events: ServerEventStream,
 }
 
@@ -24,6 +26,8 @@ pub enum DaemonEvent {
     TabVmBound { tab_id: TabId, vm_id: String },
     TabReleased { tab_id: TabId },
     TabExited { meta: TabMeta },
+    HostCommandPending(Box<NewHostCommandRequest>),
+    HostCommandCancelled { id: HostCommandId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,10 +47,15 @@ impl ServerAttachment {
                 daemon_pid,
                 live_tabs,
                 background_boots,
+                pending_host_commands,
             }) => Ok(Self {
                 daemon_pid,
                 live_tabs: live_tabs.into_iter().map(TabMeta::from).collect(),
                 background_boots: background_boots.into_iter().map(TabMeta::from).collect(),
+                pending_host_commands: pending_host_commands
+                    .into_iter()
+                    .map(parse_host_command)
+                    .collect::<Result<_, _>>()?,
                 events: ServerEventStream { reader },
             }),
             Some(
@@ -88,6 +97,13 @@ impl ServerEventStream {
                 tab_id: TabId::new(tab_id),
             },
             ServerEvent::TabExited { meta } => DaemonEvent::TabExited { meta: meta.into() },
+            ServerEvent::HostCommandPending(request) => {
+                DaemonEvent::HostCommandPending(Box::new(parse_host_command(*request)?))
+            }
+            ServerEvent::HostCommandCancelled { id } => DaemonEvent::HostCommandCancelled {
+                id: HostCommandId::new(&id)
+                    .map_err(|source| DaemonClientError::InvalidHostCommandId { source })?,
+            },
             ServerEvent::ProtocolMismatch {
                 daemon_protocol_version,
                 daemon_pid,
@@ -107,6 +123,13 @@ async fn read_event(
     reader: &mut FrameReader<UnixStream>,
 ) -> Result<Option<ServerEvent>, DaemonClientError> {
     reader.read().await.map_err(DaemonClientError::exchange)
+}
+
+fn parse_host_command(
+    wire: HostCommandRequestWire,
+) -> Result<NewHostCommandRequest, DaemonClientError> {
+    NewHostCommandRequest::try_from(wire)
+        .map_err(|source| DaemonClientError::InvalidHostCommandId { source })
 }
 
 fn unexpected_event(event: ServerEvent) -> DaemonClientError {

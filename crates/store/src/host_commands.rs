@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashSet;
 use std::str::FromStr;
 
 use beamshift_core::host_command::{
     HostCommandId, HostCommandRequest, HostCommandSnapshot, HostCommandStatus, HostCommandStore,
     HostPromptKind, NewHostCommandRequest,
 };
-use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::{HostCommandStoreError, SqliteStore, StoreError, unix_millis_now};
 
@@ -18,13 +19,18 @@ const SELECT_COLUMNS: &str = "SELECT id, vm_id, project, cwd, description, reaso
 impl HostCommandStore for SqliteStore {
     type Error = StoreError;
 
-    fn insert_host_command(
+    fn ensure_host_command(
         &self,
         input: &NewHostCommandRequest,
     ) -> Result<HostCommandRequest, Self::Error> {
         let now = unix_millis_now()?;
         let input = input.clone();
-        self.transact(move |transaction| insert_pending_request(transaction, input, now))
+        self.transact(
+            move |transaction| match query_request(transaction, &input.id)? {
+                Some(existing) => Ok(existing),
+                None => insert_pending_request(transaction, input, now),
+            },
+        )
     }
 
     fn get_host_command(
@@ -63,24 +69,21 @@ impl HostCommandStore for SqliteStore {
         })
     }
 
-    fn expire_pending_host_commands(&self) -> Result<usize, Self::Error> {
+    fn expire_pending_host_commands_except(
+        &self,
+        keep_ids: &[HostCommandId],
+    ) -> Result<usize, Self::Error> {
         let now = unix_millis_now()?;
+        let keep_ids = keep_ids.to_vec();
         self.transact(move |transaction| {
-            transaction
-                .execute(
-                    "UPDATE host_command_requests
-                     SET status = ?1, decided_at = ?2, updated_at = ?2
-                     WHERE status = ?3;",
-                    params![
-                        HostCommandStatus::Expired.as_str(),
-                        now,
-                        HostCommandStatus::Pending.as_str(),
-                    ],
-                )
-                .map_err(|source| StoreError::Query {
-                    operation: "expire_pending_host_commands",
-                    source,
-                })
+            let kept: HashSet<&HostCommandId> = keep_ids.iter().collect();
+            let expired_ids: Vec<HostCommandId> = query_pending_ids(transaction)?
+                .into_iter()
+                .filter(|id| !kept.contains(id))
+                .collect();
+            expired_ids.iter().try_fold(0, |expired, id| {
+                expire_pending_request(transaction, id, now).map(|updated| expired + updated)
+            })
         })
     }
 
@@ -138,10 +141,13 @@ fn insert_pending_request(
                 now,
             ],
         )
-        .map_err(|source| map_insert_error(&input.id, source))?;
+        .map_err(|source| StoreError::Query {
+            operation: "ensure_host_command",
+            source,
+        })?;
     if inserted != 1 {
         return Err(StoreError::VerifyPragma {
-            pragma: "insert_host_command affected rows",
+            pragma: "ensure_host_command affected rows",
             expected: "1",
             actual: inserted.to_string(),
         });
@@ -165,17 +171,44 @@ fn insert_pending_request(
     })
 }
 
-fn map_insert_error(id: &HostCommandId, source: rusqlite::Error) -> StoreError {
-    if let rusqlite::Error::SqliteFailure(err, _) = &source
-        && err.code == ErrorCode::ConstraintViolation
-        && err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
-    {
-        return HostCommandStoreError::DuplicateId { id: id.clone() }.into();
-    }
-    StoreError::Query {
-        operation: "insert_host_command",
-        source,
-    }
+fn query_pending_ids(transaction: &Transaction<'_>) -> Result<Vec<HostCommandId>, StoreError> {
+    let operation = "pending host command ids";
+    let mut stmt = transaction
+        .prepare("SELECT id FROM host_command_requests WHERE status = ?1;")
+        .map_err(|source| StoreError::Query { operation, source })?;
+    let rows = stmt
+        .query_map(params![HostCommandStatus::Pending.as_str()], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|source| StoreError::Query { operation, source })?;
+    rows.map(|row| {
+        let raw = row.map_err(|source| StoreError::Query { operation, source })?;
+        HostCommandId::new(&raw).map_err(|_| HostCommandStoreError::InvalidStoredId { raw }.into())
+    })
+    .collect()
+}
+
+fn expire_pending_request(
+    transaction: &Transaction<'_>,
+    id: &HostCommandId,
+    now: i64,
+) -> Result<usize, StoreError> {
+    transaction
+        .execute(
+            "UPDATE host_command_requests
+             SET status = ?2, decided_at = ?3, updated_at = ?3
+             WHERE id = ?1 AND status = ?4;",
+            params![
+                id.as_str(),
+                HostCommandStatus::Expired.as_str(),
+                now,
+                HostCommandStatus::Pending.as_str(),
+            ],
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "expire_pending_host_commands_except",
+            source,
+        })
 }
 
 fn conclude_pending_request(

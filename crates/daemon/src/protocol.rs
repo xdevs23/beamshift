@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod conversions;
+mod host_commands;
 
 use std::error::Error;
 use std::fmt;
@@ -9,7 +10,7 @@ use std::path::PathBuf;
 use beamshift_contracts::{ClipboardOp, TermServerMessage};
 use serde::{Deserialize, Serialize};
 
-pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 pub const INPUT_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +74,10 @@ pub enum RpcRequest {
         request_id: String,
         op: ClipboardOp,
     },
+    ResolveHostCommand {
+        id: String,
+        decision: HostCommandDecisionWire,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +92,7 @@ pub enum RpcResponse {
     Closed(bool),
     Unit,
     Delivered(usize),
+    Resolved(bool),
     Failed(DaemonErrorWire),
 }
 
@@ -117,6 +123,7 @@ pub enum ServerEvent {
         daemon_pid: u32,
         live_tabs: Vec<TabMetaWire>,
         background_boots: Vec<TabMetaWire>,
+        pending_host_commands: Vec<HostCommandRequestWire>,
     },
     ProtocolMismatch {
         daemon_protocol_version: u32,
@@ -134,6 +141,60 @@ pub enum ServerEvent {
     TabExited {
         meta: TabMetaWire,
     },
+    HostCommandPending(Box<HostCommandRequestWire>),
+    HostCommandCancelled {
+        id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCommandRequestWire {
+    pub id: String,
+    pub vm_id: String,
+    pub project: String,
+    pub cwd: String,
+    pub description: String,
+    pub reason: String,
+    pub command: String,
+    pub detached: bool,
+    pub prompt: Option<HostPromptWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPromptWire {
+    pub kind: HostPromptKindWire,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostPromptKindWire {
+    Input,
+    Notification,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostCommandDecisionWire {
+    Approve,
+    Deny { reason: String },
+    Answer { answer: String },
+    Acknowledge,
+}
+
+impl fmt::Debug for HostCommandDecisionWire {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Approve => formatter.write_str("Approve"),
+            Self::Deny { reason } => formatter
+                .debug_struct("Deny")
+                .field("reason", reason)
+                .finish(),
+            Self::Answer { .. } => formatter
+                .debug_struct("Answer")
+                .field("answer", &format_args!("<redacted>"))
+                .finish(),
+            Self::Acknowledge => formatter.write_str("Acknowledge"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,7 +257,6 @@ pub struct VmToolchainWire {
     pub attach_bin: Option<PathBuf>,
     pub manager_bin: Option<PathBuf>,
     pub nix_bin: PathBuf,
-    pub approval_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

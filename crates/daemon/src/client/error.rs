@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::Duration;
 
+use beamshift_core::host_command::HostCommandIdBlank;
+
 use crate::frame::FrameError;
 use crate::protocol::{DaemonErrorWire, RpcResponse, ServerEvent};
 
@@ -55,6 +57,9 @@ pub enum DaemonClientError {
     },
     UnexpectedEvent {
         event: Box<ServerEvent>,
+    },
+    InvalidHostCommandId {
+        source: HostCommandIdBlank,
     },
     ProtocolMismatch {
         daemon_protocol_version: u32,
@@ -159,6 +164,9 @@ impl fmt::Display for DaemonClientError {
                 formatter,
                 "terminal daemon sent an event out of order: {event:?}"
             ),
+            Self::InvalidHostCommandId { .. } => {
+                formatter.write_str("terminal daemon sent a host command request without an id")
+            }
             Self::ProtocolMismatch {
                 daemon_protocol_version,
                 daemon_pid,
@@ -185,6 +193,7 @@ impl Error for DaemonClientError {
             Self::DecodeReadiness { source } => Some(source),
             Self::Exchange { source } => Some(source),
             Self::Daemon(source) => Some(source),
+            Self::InvalidHostCommandId { source } => Some(source),
             Self::ExitedBeforeReady { .. }
             | Self::TimedOut { .. }
             | Self::ClosedWithoutReply

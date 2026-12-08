@@ -185,7 +185,6 @@ impl From<VmToolchain> for VmToolchainWire {
             attach_bin: toolchain.attach_bin,
             manager_bin: toolchain.manager_bin,
             nix_bin: toolchain.nix_bin,
-            approval_socket: toolchain.approval_socket,
         }
     }
 }
@@ -199,7 +198,7 @@ impl From<VmToolchainWire> for VmToolchain {
             attach_bin: wire.attach_bin,
             manager_bin: wire.manager_bin,
             nix_bin: wire.nix_bin,
-            approval_socket: wire.approval_socket,
+            approval_socket: None,
         }
     }
 }

@@ -34,6 +34,11 @@ impl RunDirectory {
     }
 
     #[must_use]
+    pub fn hostdo_socket_path(&self) -> PathBuf {
+        self.path.join("hostdo-approvals.sock")
+    }
+
+    #[must_use]
     pub fn lock_path(&self) -> PathBuf {
         self.path.join("daemon.lock")
     }
@@ -81,15 +86,12 @@ impl RunDirectory {
             OpenOptions::new().create(true).write(true).truncate(false),
         )
     }
+}
 
-    /// # Errors
-    /// Returns the I/O error if the permissions cannot be changed.
-    pub fn restrict_socket_to_owner(&self) -> io::Result<()> {
-        fs::set_permissions(
-            self.socket_path(),
-            Permissions::from_mode(OWNER_ONLY_FILE_MODE),
-        )
-    }
+/// # Errors
+/// Returns the I/O error if the permissions cannot be changed.
+pub fn restrict_socket_to_owner(path: &Path) -> io::Result<()> {
+    fs::set_permissions(path, Permissions::from_mode(OWNER_ONLY_FILE_MODE))
 }
 
 #[must_use]

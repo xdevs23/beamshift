@@ -8,13 +8,13 @@ use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::Arc;
 
+use beamshift_daemon::run_dir::RunDirectory;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::error::ServerError;
-use crate::hostdo_listener::RUN_DIRECTORY;
 use crate::private_files::{create_private_dir, write_private_file};
 use crate::routes::{ServerContext, build_vm_bridge_router};
 use crate::tcp_listener::bind_tcp_listener;
@@ -31,8 +31,8 @@ pub struct VmBridgeListener {
 
 impl VmBridgeListener {
     pub async fn bind(data_dir: &Path) -> Result<Self, ServerError> {
-        let run_dir = data_dir.join(RUN_DIRECTORY);
-        let port_file = run_dir.join(PORT_FILE_NAME);
+        let run_dir = RunDirectory::new(data_dir);
+        let port_file = run_dir.path().join(PORT_FILE_NAME);
         if let Some(port) = read_saved_port(&port_file) {
             let address = SocketAddr::new(LOOPBACK, port.get());
             match TcpListener::bind(address).await {
@@ -43,7 +43,7 @@ impl VmBridgeListener {
             }
         }
         let (listener, address) = bind_tcp_listener(LOOPBACK_ANY_PORT).await?;
-        save_port(&run_dir, &port_file, address.port());
+        save_port(run_dir.path(), &port_file, address.port());
         Ok(Self { listener, address })
     }
 

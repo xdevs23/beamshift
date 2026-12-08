@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::error::Error;
 use std::sync::Arc;
 
 use axum::Json;
@@ -16,7 +17,7 @@ use beamshift_core::host_command::{
 };
 use beamshift_store::{SqliteStore, StoreError};
 use tokio::task;
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::routes::ServerContext;
 
@@ -27,6 +28,7 @@ pub enum HostCommandApiError {
     AlreadyConcluded { status: HostCommandStatus },
     Rejected(HostCommandDecisionRejection),
     Storage,
+    DaemonUnavailable,
 }
 
 impl IntoResponse for HostCommandApiError {
@@ -51,6 +53,11 @@ impl IntoResponse for HostCommandApiError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
                 String::from("Failed to access host command requests."),
+            ),
+            Self::DaemonUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "daemon_unavailable",
+                String::from("Could not reach the terminal daemon. Try again."),
             ),
         };
         (
@@ -91,14 +98,23 @@ pub async fn decide_host_command(
     Json(payload): Json<DecideHostCommandRequest>,
 ) -> Result<Json<HostCommandRecord>, HostCommandApiError> {
     let id = HostCommandId::new(&raw_id).map_err(|_| HostCommandApiError::NotFound)?;
-    let request = read_request(&context.store, &id)
-        .await?
-        .ok_or(HostCommandApiError::NotFound)?;
-    if request.status != HostCommandStatus::Pending {
-        return Err(HostCommandApiError::AlreadyConcluded {
-            status: request.status,
-        });
-    }
+    context
+        .host_command_tasks
+        .spawn(conclude_host_command(Arc::clone(&context), id, payload))
+        .await
+        .map_err(|err| {
+            error!(%err, "host command decision task ended abnormally");
+            HostCommandApiError::Storage
+        })?
+}
+
+async fn conclude_host_command(
+    context: Arc<ServerContext>,
+    id: HostCommandId,
+    payload: DecideHostCommandRequest,
+) -> Result<Json<HostCommandRecord>, HostCommandApiError> {
+    let concluding = context.host_command_conclusions.lock().await;
+    let request = read_pending_request(&context.store, &id).await?;
     let decision = HostCommandDecision::new(
         wire_to_action(payload.action),
         request.prompt_kind,
@@ -106,25 +122,88 @@ pub async fn decide_host_command(
         SecretAnswer::new(payload.answer),
     )
     .map_err(HostCommandApiError::Rejected)?;
-
     let status = decision.status();
     let deny_reason = decision.deny_reason().to_owned();
+    let delivered = context
+        .daemon
+        .resolve_host_command(&id, decision)
+        .await
+        .map_err(|err| {
+            error!(
+                error = &err as &dyn Error,
+                %id,
+                "failed to hand the host command decision to the terminal daemon"
+            );
+            HostCommandApiError::DaemonUnavailable
+        })?;
+    let concluded = if delivered {
+        record_decision(&context.store, &id, status, deny_reason).await
+    } else {
+        record_abandoned(&context.store, &id).await
+    };
+    drop(concluding);
+    concluded
+}
+
+async fn record_decision(
+    store: &Arc<SqliteStore>,
+    id: &HostCommandId,
+    status: HostCommandStatus,
+    deny_reason: String,
+) -> Result<Json<HostCommandRecord>, HostCommandApiError> {
     let decided_id = id.clone();
-    let decided = run_storage(&context.store, move |store| {
+    let decided = run_storage(store, move |store| {
         store.decide_host_command(&decided_id, status, &deny_reason)
     })
     .await?;
-    let Some(decided) = decided else {
-        return Err(read_request(&context.store, &id).await?.map_or(
-            HostCommandApiError::NotFound,
-            |current| HostCommandApiError::AlreadyConcluded {
-                status: current.status,
-            },
-        ));
-    };
+    if let Some(decided) = decided {
+        return Ok(Json(host_command_to_record(decided)));
+    }
+    error!(%id, %status, "a delivered host command decision found its record already concluded");
+    Err(concluded_error(store, id).await)
+}
 
-    context.hostdo.resolve(&id, decision);
-    Ok(Json(host_command_to_record(decided)))
+async fn record_abandoned(
+    store: &Arc<SqliteStore>,
+    id: &HostCommandId,
+) -> Result<Json<HostCommandRecord>, HostCommandApiError> {
+    warn!(%id, "decided host command has no waiting connection");
+    let cancelled_id = id.clone();
+    let cancelled = run_storage(store, move |store| {
+        store.cancel_pending_host_command(&cancelled_id)
+    })
+    .await?;
+    if cancelled {
+        return Err(HostCommandApiError::AlreadyConcluded {
+            status: HostCommandStatus::Cancelled,
+        });
+    }
+    Err(concluded_error(store, id).await)
+}
+
+async fn concluded_error(store: &Arc<SqliteStore>, id: &HostCommandId) -> HostCommandApiError {
+    match read_request(store, id).await {
+        Ok(Some(current)) => HostCommandApiError::AlreadyConcluded {
+            status: current.status,
+        },
+        Ok(None) => HostCommandApiError::NotFound,
+        Err(err) => err,
+    }
+}
+
+async fn read_pending_request(
+    store: &Arc<SqliteStore>,
+    id: &HostCommandId,
+) -> Result<HostCommandRequest, HostCommandApiError> {
+    let request = read_request(store, id)
+        .await?
+        .ok_or(HostCommandApiError::NotFound)?;
+    if request.status != HostCommandStatus::Pending {
+        return Err(HostCommandApiError::AlreadyConcluded {
+            status: request.status,
+        });
+    }
+    Ok(request)
 }
 
 async fn read_request(

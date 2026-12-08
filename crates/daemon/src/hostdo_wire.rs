@@ -5,20 +5,16 @@ use std::fmt;
 use std::io;
 
 use beamshift_core::host_command::{
-    HostCommandDecision, HostCommandId, HostCommandIdBlank, HostPrompt, HostPromptKind,
-    NewHostCommandRequest,
+    HostCommandDecision, HostCommandId, HostPrompt, HostPromptKind, NewHostCommandRequest,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 use uuid::Uuid;
 
-// Protocol limit: one request line from the in-VM `hostdo` client is at most 64 KiB.
 pub const MAX_REQUEST_LINE_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct SocketRequestWire {
-    #[serde(default)]
-    id: Option<String>,
     #[serde(default)]
     vm_id: String,
     #[serde(default)]
@@ -60,14 +56,27 @@ enum SocketReplyWire<'a> {
     Acknowledged { acknowledged: bool },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostdoStatusKind {
+    Queued,
+    Delivered,
+}
+
+#[derive(Serialize)]
+struct SocketStatusWire<'a> {
+    status: HostdoStatusKind,
+    message: &'a str,
+}
+
 #[derive(Debug)]
 pub enum RequestLineRefusal {
     Read(io::Error),
     PeerClosedBeforeRequest,
+    TimedOut,
     TooLong,
     Unterminated,
     InvalidJson(serde_json::Error),
-    BlankId(HostCommandIdBlank),
 }
 
 impl RequestLineRefusal {
@@ -83,13 +92,13 @@ impl fmt::Display for RequestLineRefusal {
             Self::PeerClosedBeforeRequest => {
                 formatter.write_str("Connection closed before a request arrived.")
             }
+            Self::TimedOut => formatter.write_str("Request did not arrive in time."),
             Self::TooLong => write!(
                 formatter,
                 "Request is longer than {MAX_REQUEST_LINE_BYTES} bytes."
             ),
             Self::Unterminated => formatter.write_str("Request line must end with a newline."),
             Self::InvalidJson(_) => formatter.write_str("Request is not valid request JSON."),
-            Self::BlankId(_) => formatter.write_str("Request id cannot be empty."),
         }
     }
 }
@@ -99,14 +108,13 @@ impl Error for RequestLineRefusal {
         match self {
             Self::Read(source) => Some(source),
             Self::InvalidJson(source) => Some(source),
-            Self::BlankId(source) => Some(source),
-            Self::PeerClosedBeforeRequest | Self::TooLong | Self::Unterminated => None,
+            Self::PeerClosedBeforeRequest | Self::TimedOut | Self::TooLong | Self::Unterminated => {
+                None
+            }
         }
     }
 }
 
-/// Reads one newline-terminated request of at most [`MAX_REQUEST_LINE_BYTES`] bytes and parses it
-/// into a pending host command request, generating an id when the client sent none.
 pub async fn read_request<R>(reader: &mut R) -> Result<NewHostCommandRequest, RequestLineRefusal>
 where
     R: AsyncBufRead + Unpin,
@@ -131,17 +139,12 @@ where
     }
     let wire: SocketRequestWire =
         serde_json::from_slice(&line).map_err(RequestLineRefusal::InvalidJson)?;
-    parse_request(wire)
+    Ok(parse_request(wire))
 }
 
-fn parse_request(wire: SocketRequestWire) -> Result<NewHostCommandRequest, RequestLineRefusal> {
-    let raw_id = wire
-        .id
-        .filter(|id| !id.trim().is_empty())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let id = HostCommandId::new(&raw_id).map_err(RequestLineRefusal::BlankId)?;
-    Ok(NewHostCommandRequest {
-        id,
+fn parse_request(wire: SocketRequestWire) -> NewHostCommandRequest {
+    NewHostCommandRequest {
+        id: HostCommandId::from(Uuid::new_v4()),
         vm_id: wire.vm_id.trim().to_owned(),
         project: wire.project.trim().to_owned(),
         cwd: wire.cwd.trim().to_owned(),
@@ -156,12 +159,11 @@ fn parse_request(wire: SocketRequestWire) -> Result<NewHostCommandRequest, Reque
             },
             text: prompt.text,
         }),
-    })
+    }
 }
 
-/// Encodes the reply line for a decided request.
 pub fn encode_decision_line(decision: &HostCommandDecision) -> Result<Vec<u8>, serde_json::Error> {
-    encode_reply_line(&match decision {
+    encode_line(&match decision {
         HostCommandDecision::Approve => SocketReplyWire::Approved { approved: true },
         HostCommandDecision::Deny { reason } => SocketReplyWire::Denied {
             approved: false,
@@ -174,15 +176,21 @@ pub fn encode_decision_line(decision: &HostCommandDecision) -> Result<Vec<u8>, s
     })
 }
 
-/// Encodes the denial line sent when a request cannot be recorded for a decision.
 pub fn encode_refusal_line(reason: &str) -> Result<Vec<u8>, serde_json::Error> {
-    encode_reply_line(&SocketReplyWire::Denied {
+    encode_line(&SocketReplyWire::Denied {
         approved: false,
         reason,
     })
 }
 
-fn encode_reply_line(reply: &SocketReplyWire<'_>) -> Result<Vec<u8>, serde_json::Error> {
+pub fn encode_status_line(
+    status: HostdoStatusKind,
+    message: &str,
+) -> Result<Vec<u8>, serde_json::Error> {
+    encode_line(&SocketStatusWire { status, message })
+}
+
+fn encode_line(reply: &impl Serialize) -> Result<Vec<u8>, serde_json::Error> {
     let mut line = serde_json::to_vec(reply)?;
     line.push(b'\n');
     Ok(line)

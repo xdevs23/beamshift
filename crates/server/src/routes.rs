@@ -14,6 +14,7 @@ use beamshift_core::terminal::TerminalBackend;
 use beamshift_pty::PtyRuntime;
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
 
@@ -41,6 +42,7 @@ use crate::ws;
 pub struct ServerContext {
     pub store: Arc<SqliteStore>,
     pub pty: Arc<PtyRuntime>,
+    pub vm_attach_lock: Arc<Mutex<()>>,
     pub scratch_cleanup: Arc<ScratchCleanup>,
     pub bus: Arc<ChangeHub>,
     pub clipboard: Arc<ClipboardBroker>,

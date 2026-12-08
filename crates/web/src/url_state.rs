@@ -3,12 +3,15 @@
 use std::iter;
 
 use beamshift_contracts::ProjectRecord;
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 
 const RECENT_PROJECTS_KEY: &str = "beamshift:recent-projects";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Stage {
+    #[default]
     Manager,
     Board,
     Terminal,
@@ -315,33 +318,6 @@ fn decode_segment(raw: &str) -> Option<String> {
         .and_then(|val| val.as_string())
         .unwrap_or_else(|| raw.to_owned());
     (!decoded.is_empty()).then_some(decoded)
-}
-
-pub fn remember_project_tab(project_id: &str, tab_id: &str) {
-    if project_id.is_empty() || tab_id.is_empty() {
-        return;
-    }
-    if let Some(window) = web_sys::window()
-        && let Ok(Some(storage)) = window.session_storage()
-    {
-        let key = format!("beamshift:last-tab:{project_id}");
-        let _saved = storage.set_item(&key, tab_id);
-    }
-}
-
-#[must_use]
-pub fn recall_project_tab(project_id: &str) -> Option<String> {
-    if project_id.is_empty() {
-        return None;
-    }
-    let window = web_sys::window()?;
-    let storage = window.session_storage().ok()??;
-    let key = format!("beamshift:last-tab:{project_id}");
-    storage
-        .get_item(&key)
-        .ok()
-        .flatten()
-        .filter(|value| !value.is_empty())
 }
 
 #[must_use]

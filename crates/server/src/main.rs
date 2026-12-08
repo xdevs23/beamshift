@@ -54,6 +54,7 @@ use clap::Parser;
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
 use tokio::signal;
+use tokio::sync::Mutex;
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -166,6 +167,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let context = Arc::new(ServerContext {
         store: Arc::clone(&store),
         pty: Arc::clone(&pty),
+        vm_attach_lock: Arc::new(Mutex::new(())),
         scratch_cleanup,
         bus,
         clipboard: Arc::clone(&clipboard),

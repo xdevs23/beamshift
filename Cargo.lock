@@ -431,6 +431,7 @@ version = "0.1.0"
 dependencies = [
  "beamshift-contracts",
  "console_error_panic_hook",
+ "http",
  "js-sys",
  "leptos",
  "serde",

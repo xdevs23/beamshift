@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::HashSet;
+
+use beamshift_contracts::{ProjectRecord, TabSummary};
+use leptos::prelude::*;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use web_sys::Storage;
+
+use crate::url_state::{Stage, UrlState};
+
+const PROJECT_UI_KEY_PREFIX: &str = "beamshift:project-ui:";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveTabMemory {
+    tab_id: Option<String>,
+    vm_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectUiState {
+    #[serde(default, deserialize_with = "default_when_malformed")]
+    stage: Stage,
+    #[serde(default, deserialize_with = "default_when_malformed")]
+    last_tab_id: Option<String>,
+    #[serde(default, deserialize_with = "default_when_malformed")]
+    last_vm_id: Option<String>,
+    #[serde(default, deserialize_with = "unique_vm_ids")]
+    open_vm_ids: Vec<String>,
+}
+
+impl ProjectUiState {
+    pub fn load(project_id: &str) -> Self {
+        local_storage()
+            .and_then(|storage| storage.get_item(&storage_key(project_id)).ok().flatten())
+            .map_or_else(Self::default, |raw| {
+                serde_json::from_str(&raw).unwrap_or_else(|error| {
+                    leptos::logging::warn!("discarding unreadable project UI state: {error}");
+                    Self::default()
+                })
+            })
+    }
+
+    pub fn update<R>(project_id: &str, change: impl FnOnce(&mut Self) -> R) -> R {
+        let mut state = Self::load(project_id);
+        let before = state.clone();
+        let result = change(&mut state);
+        if state != before {
+            state.save(project_id);
+        }
+        result
+    }
+
+    pub const fn stage(&self) -> Stage {
+        self.stage
+    }
+
+    pub fn last_vm_id(&self) -> Option<&str> {
+        self.last_vm_id.as_deref()
+    }
+
+    pub fn open_vm_ids(&self) -> &[String] {
+        &self.open_vm_ids
+    }
+
+    pub fn pick_tab(&self, tabs: &[TabSummary], project_id: &str) -> Option<String> {
+        let project_tabs: Vec<&TabSummary> = tabs
+            .iter()
+            .filter(|tab| tab.owner.project_id() == Some(project_id))
+            .collect();
+        let by_tab_id = self
+            .last_tab_id
+            .as_deref()
+            .and_then(|wanted| project_tabs.iter().find(|tab| tab.id == wanted));
+        let by_vm_id = || {
+            self.last_vm_id.as_deref().and_then(|wanted| {
+                project_tabs
+                    .iter()
+                    .rfind(|tab| tab.vm_id.as_deref() == Some(wanted))
+            })
+        };
+        by_tab_id
+            .or_else(by_vm_id)
+            .or_else(|| project_tabs.last())
+            .map(|tab| tab.id.clone())
+    }
+
+    pub fn active_tab_memory(&self) -> ActiveTabMemory {
+        ActiveTabMemory {
+            tab_id: self.last_tab_id.clone(),
+            vm_id: self.last_vm_id.clone(),
+        }
+    }
+
+    pub fn restore_active_tab(&mut self, previous: ActiveTabMemory) {
+        if self.last_tab_id.is_none() {
+            self.last_tab_id.clone_from(&previous.tab_id);
+        }
+        if self.last_vm_id.is_none() && self.last_tab_id == previous.tab_id {
+            self.last_vm_id = previous.vm_id;
+        }
+    }
+
+    pub fn remember_active_tab(&mut self, tab: &TabSummary) {
+        self.last_tab_id = Some(tab.id.clone());
+        self.last_vm_id.clone_from(&tab.vm_id);
+    }
+
+    pub fn remember_open_vm(&mut self, vm_id: &str) {
+        if !self.open_vm_ids.iter().any(|known| known == vm_id) {
+            self.open_vm_ids.push(vm_id.to_owned());
+        }
+    }
+
+    pub fn retain_open_vms(&mut self, keep: impl Fn(&str) -> bool) {
+        self.open_vm_ids.retain(|vm_id| keep(vm_id));
+    }
+
+    pub fn forget_vm(&mut self, vm_id: &str) {
+        self.open_vm_ids.retain(|known| known != vm_id);
+        if self.last_vm_id.as_deref() == Some(vm_id) {
+            self.last_vm_id = None;
+        }
+    }
+
+    pub fn forget_tab(&mut self, tab: &TabSummary) {
+        if self.last_tab_id.as_deref() == Some(tab.id.as_str()) {
+            self.last_tab_id = None;
+        }
+        if let Some(vm_id) = &tab.vm_id {
+            self.forget_vm(vm_id);
+        }
+    }
+
+    fn save(&self, project_id: &str) {
+        let Some(storage) = local_storage() else {
+            return;
+        };
+        match serde_json::to_string(self) {
+            Ok(encoded) => {
+                if let Err(error) = storage.set_item(&storage_key(project_id), &encoded) {
+                    leptos::logging::warn!("could not store project UI state: {error:?}");
+                }
+            }
+            Err(error) => leptos::logging::warn!("could not encode project UI state: {error}"),
+        }
+    }
+}
+
+pub fn setup_project_ui_tracking(
+    active_project: Memo<Option<ProjectRecord>>,
+    url_state: ReadSignal<UrlState>,
+    tabs: Memo<Vec<TabSummary>>,
+    closed_tab_ids: StoredValue<HashSet<String>>,
+) {
+    let active_project_id = Memo::new(move |_| {
+        active_project.with(|active| active.as_ref().map(|project| project.id.clone()))
+    });
+
+    let _stage_tracking = Effect::new(move |_| {
+        let Some(project_id) = active_project_id.get() else {
+            return;
+        };
+        let stage = url_state.with(UrlState::stage);
+        ProjectUiState::update(&project_id, |state| state.stage = stage);
+    });
+
+    let _active_tab_tracking = Effect::new(move |_| {
+        let Some(project_id) = active_project_id.get() else {
+            return;
+        };
+        let Some(tab_id) = url_state.with(|state| {
+            (state.stage() == Stage::Terminal)
+                .then(|| state.project_tab().map(str::to_owned))
+                .flatten()
+        }) else {
+            return;
+        };
+        let Some(tab) = tabs.with(|list| list.iter().find(|tab| tab.id == tab_id).cloned()) else {
+            return;
+        };
+        ProjectUiState::update(&project_id, |state| state.remember_active_tab(&tab));
+    });
+
+    let _open_vm_tracking = Effect::new(move |_| {
+        let Some(project_id) = active_project_id.get() else {
+            return;
+        };
+        let attached_vm_ids: Vec<String> = tabs.with(|list| {
+            closed_tab_ids.with_value(|closed| {
+                list.iter()
+                    .filter(|tab| !closed.contains(&tab.id))
+                    .filter_map(|tab| tab.vm_id.clone())
+                    .collect()
+            })
+        });
+        ProjectUiState::update(&project_id, |state| {
+            for vm_id in &attached_vm_ids {
+                state.remember_open_vm(vm_id);
+            }
+        });
+    });
+}
+
+fn storage_key(project_id: &str) -> String {
+    format!("{PROJECT_UI_KEY_PREFIX}{project_id}")
+}
+
+fn local_storage() -> Option<Storage> {
+    web_sys::window().and_then(|window| window.local_storage().ok().flatten())
+}
+
+fn default_when_malformed<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        leptos::logging::warn!("ignoring unreadable project UI field: {error}");
+        T::default()
+    }))
+}
+
+fn unique_vm_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let listed: Vec<String> = default_when_malformed(deserializer)?;
+    let mut seen = HashSet::new();
+    Ok(listed
+        .into_iter()
+        .filter(|vm_id| seen.insert(vm_id.clone()))
+        .collect())
+}

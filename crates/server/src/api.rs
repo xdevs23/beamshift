@@ -381,16 +381,18 @@ pub async fn open_tab(
         }
         OpenTabRequest::Attach { vm_id, cols, rows } => {
             let trimmed = validate_vm_id(&vm_id)?;
-            let label = short_vm_label(&trimmed);
-            (
-                LaunchSpec::AttachVm {
-                    owner: TabOwner::Project(pid),
-                    vm_id: trimmed,
-                    label,
-                },
-                cols,
-                rows,
-            )
+            let size = clamp_terminal_size(cols, rows)?;
+            let spec = LaunchSpec::AttachVm {
+                owner: TabOwner::Project(pid.clone()),
+                vm_id: trimmed.clone(),
+                label: short_vm_label(&trimmed),
+            };
+            let pty = Arc::clone(&context.pty);
+            return open_vm_attach_tab_once(&context, &trimmed, Some(&pid), move || {
+                pty.open_tab(spec, size)
+                    .map_err(|err| ApiError::from_pty(&err))
+            })
+            .await;
         }
         OpenTabRequest::Local { cols, rows } => (
             LaunchSpec::LocalShell {
@@ -411,12 +413,7 @@ pub async fn open_tab(
         .map_err(|_| ApiError::internal("terminal open task failed"))?
         .map_err(|err| ApiError::from_pty(&err))?;
 
-    Ok((
-        StatusCode::CREATED,
-        Json(OpenTabResponse {
-            id: opened.id.into_inner(),
-        }),
-    ))
+    Ok(open_tab_response(StatusCode::CREATED, opened))
 }
 
 pub async fn open_scratch_tab(
@@ -438,17 +435,66 @@ pub async fn open_scratch_tab(
             let valid_id = validate_vm_id(&vm_id)?;
             let size = clamp_terminal_size(cols, rows)?;
             let store = Arc::clone(&context.store);
-            task::spawn_blocking(move || attach_scratch_vm(&pty, &store, valid_id, size)).await
+            let attach_id = valid_id.clone();
+            return open_vm_attach_tab_once(&context, &valid_id, None, move || {
+                attach_scratch_vm(&pty, &store, attach_id, size)
+            })
+            .await;
         }
     }
     .map_err(|_| ApiError::internal("terminal open task failed"))??;
 
-    Ok((
-        StatusCode::CREATED,
+    Ok(open_tab_response(StatusCode::CREATED, opened))
+}
+
+async fn open_vm_attach_tab_once(
+    context: &ServerContext,
+    vm_id: &str,
+    project_id: Option<&ProjectId>,
+    open: impl FnOnce() -> Result<TabMeta, ApiError> + Send + 'static,
+) -> Result<(StatusCode, Json<OpenTabResponse>), ApiError> {
+    let attach_guard = Arc::clone(&context.vm_attach_lock).lock_owned().await;
+    let pty = Arc::clone(&context.pty);
+    let vm_id = vm_id.to_owned();
+    let project_id = project_id.cloned();
+    task::spawn_blocking(move || {
+        let response =
+            attached_vm_tab(&pty, &vm_id, project_id.as_ref()).and_then(
+                |attached| match attached {
+                    Some(existing) => Ok(open_tab_response(StatusCode::OK, existing)),
+                    None => open().map(|opened| open_tab_response(StatusCode::CREATED, opened)),
+                },
+            );
+        drop(attach_guard);
+        response
+    })
+    .await
+    .map_err(|_| ApiError::internal("terminal open task failed"))?
+}
+
+fn attached_vm_tab(
+    pty: &PtyRuntime,
+    vm_id: &str,
+    project_id: Option<&ProjectId>,
+) -> Result<Option<TabMeta>, ApiError> {
+    Ok(pty
+        .list_tabs(project_id)
+        .map_err(|err| ApiError::from_pty(&err))?
+        .into_iter()
+        .find(|tab| {
+            tab.owner.project_id() == project_id
+                && tab.vm_id.as_deref() == Some(vm_id)
+                && !matches!(tab.state, TabState::Exited { .. })
+        }))
+}
+
+fn open_tab_response(status: StatusCode, tab: TabMeta) -> (StatusCode, Json<OpenTabResponse>) {
+    (
+        status,
         Json(OpenTabResponse {
-            id: opened.id.into_inner(),
+            id: tab.id.into_inner(),
         }),
-    ))
+    )
 }
 
 pub async fn close_tab(

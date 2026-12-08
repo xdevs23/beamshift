@@ -3,8 +3,14 @@
 use beamshift_contracts::ProjectRecord;
 use leptos::prelude::*;
 
-use crate::icons::{IconArrowUp, IconMessageSquare, IconPencil, IconPlus, IconRadar, IconTerminal};
-use crate::styles::{BTN, BTN_PRIMARY, STAGE_CARD, STAGE_ICON_BOX};
+use crate::icons::{
+    IconArrowUp, IconChevronRight, IconFolder, IconMessageSquare, IconPencil, IconPlus, IconRadar,
+    IconSearch, IconTerminal,
+};
+use crate::styles::{BTN, BTN_PRIMARY, ROW_BTN, STAGE_CARD, STAGE_ICON_BOX};
+use crate::tiles::{TileSize, project_tile};
+
+const LANDING_RECENT_PROJECT_COUNT: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SupervisionFilter {
@@ -16,8 +22,11 @@ enum SupervisionFilter {
 #[component]
 pub fn ManagerStage(
     projects_loaded: ReadSignal<bool>,
+    projects: Memo<Vec<ProjectRecord>>,
     active_project: Memo<Option<ProjectRecord>>,
     on_backdrop_click: Callback<()>,
+    on_select_project: Callback<String>,
+    on_open_switcher: Callback<()>,
     on_add_project: Callback<()>,
     on_edit_project: Callback<ProjectRecord>,
 ) -> impl IntoView {
@@ -37,29 +46,17 @@ pub fn ManagerStage(
                 }
 
                 match active_project.get() {
+                    None if projects.with(Vec::is_empty) => view! {
+                        <NoProjectsCard on_add_project=on_add_project />
+                    }
+                    .into_any(),
                     None => view! {
-                        <div class="flex-1 grid place-items-center w-full">
-                            <div class=STAGE_CARD>
-                                <div class=STAGE_ICON_BOX aria-hidden="true">
-                                    <IconMessageSquare />
-                                </div>
-                                <h1 class="text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No projects yet"</h1>
-                                <p class="text-[13.5px] text-text-muted max-w-[36ch] leading-relaxed">"Browse a folder on the server to add your first project."</p>
-                                <div class="mt-2">
-                                    <button
-                                        type="button"
-                                        class=BTN_PRIMARY
-                                        on:click=move |event| {
-                                            event.stop_propagation();
-                                            on_add_project.run(());
-                                        }
-                                    >
-                                        <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
-                                        <span>"Add project"</span>
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
+                        <ChooseProjectCard
+                            projects=projects
+                            on_select_project=on_select_project
+                            on_open_switcher=on_open_switcher
+                            on_add_project=on_add_project
+                        />
                     }
                     .into_any(),
                     Some(project) => view! {
@@ -69,6 +66,116 @@ pub fn ManagerStage(
                 }
             }}
         </main>
+    }
+}
+
+#[component]
+fn NoProjectsCard(on_add_project: Callback<()>) -> impl IntoView {
+    view! {
+        <div class="flex-1 grid place-items-center w-full">
+            <div class=STAGE_CARD>
+                <div class=STAGE_ICON_BOX aria-hidden="true">
+                    <IconMessageSquare />
+                </div>
+                <h1 class="text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No projects yet"</h1>
+                <p class="text-[13.5px] text-text-muted max-w-[36ch] leading-relaxed">"Browse a folder on the server to add your first project."</p>
+                <div class="mt-2">
+                    <button
+                        type="button"
+                        class=BTN_PRIMARY
+                        on:click=move |event| {
+                            event.stop_propagation();
+                            on_add_project.run(());
+                        }
+                    >
+                        <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
+                        <span>"Add project"</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn ChooseProjectCard(
+    projects: Memo<Vec<ProjectRecord>>,
+    on_select_project: Callback<String>,
+    on_open_switcher: Callback<()>,
+    on_add_project: Callback<()>,
+) -> impl IntoView {
+    let recent = move || {
+        projects.with(|list| {
+            list.iter()
+                .take(LANDING_RECENT_PROJECT_COUNT)
+                .cloned()
+                .collect::<Vec<ProjectRecord>>()
+        })
+    };
+    view! {
+        <div class="flex-1 grid place-items-center w-full">
+            <div class=STAGE_CARD>
+                <div class=STAGE_ICON_BOX aria-hidden="true">
+                    <IconFolder />
+                </div>
+                <h1 class="text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"Choose a project"</h1>
+                <ul class="mt-1.5 w-full flex flex-col gap-0.5">
+                    <For each=recent key=|project| project.id.clone() let:project>
+                        <li class="flex">
+                            <LandingProjectRow project=project on_select_project=on_select_project />
+                        </li>
+                    </For>
+                </ul>
+                <div class="mt-2 flex items-center justify-center gap-2 flex-wrap">
+                    <button
+                        type="button"
+                        class=BTN
+                        on:click=move |event| {
+                            event.stop_propagation();
+                            on_open_switcher.run(());
+                        }
+                    >
+                        <IconSearch class="!w-3.5 !h-3.5" />
+                        <span>"Open switcher"</span>
+                    </button>
+                    <button
+                        type="button"
+                        class=BTN
+                        on:click=move |event| {
+                            event.stop_propagation();
+                            on_add_project.run(());
+                        }
+                    >
+                        <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
+                        <span>"Add project"</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn LandingProjectRow(project: ProjectRecord, on_select_project: Callback<String>) -> impl IntoView {
+    let select_id = project.id.clone();
+    let hover_path = project.root_path.clone();
+    view! {
+        <button
+            type="button"
+            class=ROW_BTN
+            title=hover_path
+            on:click=move |event| {
+                event.stop_propagation();
+                on_select_project.run(select_id.clone());
+            }
+        >
+            {project_tile(&project.id, &project.name, TileSize::Regular)}
+            <span class="flex-1 min-w-0 flex flex-col">
+                <span class="text-[13.5px] leading-[18px] font-medium text-text-strong truncate">{project.name}</span>
+                <span class="font-mono text-[11px] leading-[15px] text-text-muted truncate">{project.root_path}</span>
+            </span>
+            <IconChevronRight class="!w-3.5 !h-3.5 text-text-faint" />
+        </button>
     }
 }
 

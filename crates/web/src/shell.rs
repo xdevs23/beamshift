@@ -13,6 +13,7 @@ use crate::icons::{
     IconChevronDown, IconClose, IconColumns, IconMessageSquare, IconMonitor, IconMoon, IconPlus,
     IconRadar, IconShield, IconSquareDashed, IconStop, IconSun, IconTerminal,
 };
+use crate::session_actions::pick_project_tab;
 use crate::sessions::Workspace;
 use crate::socket::{ConnectionState, SocketHandle, SocketInitError};
 use crate::styles::{
@@ -22,7 +23,7 @@ use crate::styles::{
 use crate::switcher::{Switcher, SwitcherCtx};
 use crate::theme::ThemeMode;
 use crate::tiles::{ScratchPill, ScratchTile, TileSize, project_tile};
-use crate::url_state::{Stage, UrlState, recall_project_tab};
+use crate::url_state::{Stage, UrlState};
 use crate::voice::VoiceController;
 use crate::voice_ui::VoiceCompanionDesktop;
 
@@ -333,12 +334,9 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
             Workspace::Empty => None,
         };
         let fallback_tab = if target == Stage::Terminal {
-            let list = ctx.tabs.get_untracked();
             project_id
                 .as_deref()
-                .and_then(recall_project_tab)
-                .filter(|remembered| list.iter().any(|tab| tab.id == *remembered))
-                .or_else(|| list.last().map(|tab| tab.id.clone()))
+                .and_then(|id| ctx.tabs.with_untracked(|list| pick_project_tab(list, id)))
         } else {
             None
         };

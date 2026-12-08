@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::{HashMap, HashSet};
+
 use beamshift_contracts::{
-    OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, TabSummary,
+    OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, RunningVmSummary,
+    TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{self, ClientApiError};
+use crate::client_state::{ActiveTabMemory, ProjectUiState};
 use crate::float_convert::float_to_u16;
 use crate::sessions::{SessionEntry, SessionOwner, SessionRequest, SessionTarget};
 use crate::shell::PopoverKind;
 use crate::switcher::SwitcherDialog;
-use crate::url_state::{Stage, UrlState, recall_project_tab};
+use crate::url_state::{Stage, UrlState};
 
 #[derive(Clone, Copy)]
 pub struct SessionActionDeps {
@@ -23,6 +27,9 @@ pub struct SessionActionDeps {
     pub recent_projects: Memo<Vec<ProjectRecord>>,
     pub set_tabs_rev: WriteSignal<u64>,
     pub show_toast: Callback<(String, bool)>,
+    pub closed_tab_ids: StoredValue<HashSet<String>>,
+    pub reattaching_vm_ids: StoredValue<HashSet<String>>,
+    pub reattached_projects: RwSignal<HashSet<String>>,
 }
 
 pub fn build_open_session_callback(deps: SessionActionDeps) -> Callback<SessionRequest> {
@@ -76,20 +83,33 @@ pub fn build_select_session_callback(
 pub fn build_select_project_callback(deps: SessionActionDeps) -> Callback<String> {
     Callback::new(move |project_id: String| {
         deps.set_open_popover.set(PopoverKind::None);
-        let in_terminal = deps
-            .url_state
-            .with_untracked(|state| state.stage() == Stage::Terminal);
-        let tab = in_terminal
+        let saved = ProjectUiState::load(&project_id);
+        let stage = saved.stage();
+        let tab = (stage == Stage::Terminal)
             .then(|| {
                 deps.all_tabs
-                    .with_untracked(|tabs| pick_project_tab(tabs, &project_id))
+                    .with_untracked(|tabs| saved.pick_tab(tabs, &project_id))
             })
             .flatten();
         deps.set_url_state.update(|current| {
-            current.switch_project(Some(project_id));
+            current.enter_project_stage(project_id, stage);
             current.set_project_tab(tab);
         });
         close_overlays(deps);
+    })
+}
+
+pub fn build_close_tab_callback(deps: SessionActionDeps) -> Callback<String> {
+    Callback::new(move |tab_id: String| {
+        let closing = collect_tabs(deps, |tab| tab.id == tab_id);
+        let previous_active = active_tab_memories(&closing);
+        forget_closed_tabs(deps, &closing);
+        spawn_local(async move {
+            if let Err(err) = api::close_tab(&tab_id).await {
+                remember_reopened_tabs(deps, &closing, previous_active);
+                deps.show_toast.run((err.to_string(), true));
+            }
+        });
     })
 }
 
@@ -113,6 +133,7 @@ pub fn build_stop_vm_callback(
                     })
                 })
             });
+        let closing = collect_tabs(deps, |tab| tab.vm_id.as_deref() == Some(vm_id.as_str()));
         spawn_local(async move {
             let result = api::stop_vm(&vm_id).await;
             set_stopping_vm.set(false);
@@ -124,6 +145,13 @@ pub fn build_stop_vm_callback(
                         |deleted| format!("Stopped {} and deleted {}", deleted.name, deleted.path),
                     );
                     deps.show_toast.run((message, false));
+                    forget_closed_tabs(deps, &closing);
+                    if let Some(project_id) = deps
+                        .url_state
+                        .with_untracked(|state| state.project_id().map(str::to_owned))
+                    {
+                        ProjectUiState::update(&project_id, |state| state.forget_vm(&vm_id));
+                    }
                     let still_viewed = viewed_scratch_tab.is_some_and(|viewed_id| {
                         deps.url_state
                             .with_untracked(|state| state.scratch_tab() == Some(&viewed_id))
@@ -154,19 +182,25 @@ pub fn reconcile_url_with_tabs(deps: SessionActionDeps, active_project: Option<P
         return;
     };
     let wanted_tab = current.project_tab();
-    let fallback = deps.all_tabs.with_untracked(|tabs| {
-        let tab_valid = wanted_tab.is_some_and(|wanted| {
+    let saved = ProjectUiState::load(&project.id);
+    let tab_valid = deps.all_tabs.with_untracked(|tabs| {
+        wanted_tab.is_some_and(|wanted| {
             tabs.iter()
                 .any(|tab| tab.id == wanted && tab.owner.project_id() == Some(project.id.as_str()))
-        });
-        if tab_valid {
-            wanted_tab.map(str::to_owned)
-        } else if current.stage() == Stage::Terminal {
-            pick_project_tab(tabs, &project.id)
-        } else {
-            None
-        }
+        })
     });
+    let in_terminal = current.stage() == Stage::Terminal;
+    if !tab_valid && in_terminal && is_resume_vm_pending(deps, &project.id, &saved) {
+        return;
+    }
+    let fallback = if tab_valid {
+        wanted_tab.map(str::to_owned)
+    } else if in_terminal {
+        deps.all_tabs
+            .with_untracked(|tabs| saved.pick_tab(tabs, &project.id))
+    } else {
+        None
+    };
     if wanted_tab != fallback.as_deref() {
         deps.set_url_state
             .update(|state| state.set_project_tab(fallback));
@@ -174,12 +208,230 @@ pub fn reconcile_url_with_tabs(deps: SessionActionDeps, active_project: Option<P
 }
 
 pub fn pick_project_tab(tabs: &[TabSummary], project_id: &str) -> Option<String> {
-    let mut project_tabs = tabs
-        .iter()
-        .filter(|tab| tab.owner.project_id() == Some(project_id));
-    recall_project_tab(project_id)
-        .filter(|remembered| project_tabs.clone().any(|tab| tab.id == *remembered))
-        .or_else(|| project_tabs.next_back().map(|tab| tab.id.clone()))
+    ProjectUiState::load(project_id).pick_tab(tabs, project_id)
+}
+
+pub fn setup_vm_reattach(
+    deps: SessionActionDeps,
+    tabs_fresh: RwSignal<bool>,
+    vms_fresh: RwSignal<bool>,
+    all_vms: ReadSignal<Option<VmCatalogResponse>>,
+    active_project: Memo<Option<ProjectRecord>>,
+    detached_vms: Memo<Vec<RunningVmSummary>>,
+) {
+    let _reattach = Effect::new(move |_| {
+        if !(tabs_fresh.get() && vms_fresh.get()) {
+            return;
+        }
+        let Some(project_id) =
+            active_project.with(|active| active.as_ref().map(|project| project.id.clone()))
+        else {
+            return;
+        };
+        let Some(running_vm_ids) = all_vms.with(|catalog| {
+            catalog.as_ref().map(|catalog| {
+                catalog
+                    .running
+                    .iter()
+                    .map(|vm| vm.id.clone())
+                    .collect::<HashSet<String>>()
+            })
+        }) else {
+            return;
+        };
+        let attached_vm_ids: HashSet<String> = deps
+            .all_tabs
+            .with(|tabs| tabs.iter().filter_map(|tab| tab.vm_id.clone()).collect());
+        deps.reattaching_vm_ids
+            .update_value(|pending| pending.retain(|vm_id| !attached_vm_ids.contains(vm_id)));
+        let (remembered_vm_ids, resume_vm_id) = ProjectUiState::update(&project_id, |state| {
+            state.retain_open_vms(|vm_id| {
+                attached_vm_ids.contains(vm_id) || running_vm_ids.contains(vm_id)
+            });
+            (
+                state.open_vm_ids().to_vec(),
+                state.last_vm_id().map(str::to_owned),
+            )
+        });
+        let first_pass = deps
+            .reattached_projects
+            .try_update(|reattached| reattached.insert(project_id.clone()))
+            == Some(true);
+        if !first_pass {
+            return;
+        }
+        let due: Vec<String> = detached_vms.with(|vms| {
+            deps.reattaching_vm_ids.with_value(|pending| {
+                vms.iter()
+                    .map(|vm| &vm.id)
+                    .filter(|vm_id| remembered_vm_ids.contains(vm_id) && !pending.contains(*vm_id))
+                    .cloned()
+                    .collect()
+            })
+        });
+        deps.reattaching_vm_ids
+            .update_value(|pending| pending.extend(due.iter().cloned()));
+        for vm_id in due {
+            let resumes_terminal = resume_vm_id.as_deref() == Some(vm_id.as_str());
+            spawn_local(reattach_vm(
+                deps,
+                project_id.clone(),
+                vm_id,
+                resumes_terminal,
+            ));
+        }
+        reconcile_url_with_tabs(deps, active_project.get_untracked());
+    });
+}
+
+pub fn setup_vanished_vm_tracking(deps: SessionActionDeps, tabs_fresh: RwSignal<bool>) {
+    let seen_open_vms = StoredValue::new(HashMap::<String, HashSet<String>>::new());
+    let _vanished_vm_tracking = Effect::new(move |_| {
+        if !tabs_fresh.get() {
+            return;
+        }
+        let open_vms: HashMap<String, HashSet<String>> =
+            deps.reattached_projects.with(|reattached| {
+                deps.all_tabs.with(|tabs| {
+                    reattached
+                        .iter()
+                        .map(|project_id| (project_id.clone(), project_vm_ids(tabs, project_id)))
+                        .collect()
+                })
+            });
+        let vanished: Vec<(String, String)> = seen_open_vms.with_value(|seen| {
+            open_vms
+                .iter()
+                .flat_map(|(project_id, open)| {
+                    seen.get(project_id)
+                        .into_iter()
+                        .flatten()
+                        .filter(|vm_id| !open.contains(*vm_id))
+                        .map(|vm_id| (project_id.clone(), vm_id.clone()))
+                })
+                .collect()
+        });
+        seen_open_vms.set_value(open_vms);
+        for (project_id, vm_id) in vanished {
+            ProjectUiState::update(&project_id, |state| state.forget_vm(&vm_id));
+        }
+    });
+}
+
+fn project_vm_ids(tabs: &[TabSummary], project_id: &str) -> HashSet<String> {
+    tabs.iter()
+        .filter(|tab| tab.owner.project_id() == Some(project_id))
+        .filter_map(|tab| tab.vm_id.clone())
+        .collect()
+}
+
+async fn reattach_vm(
+    deps: SessionActionDeps,
+    project_id: String,
+    vm_id: String,
+    resumes_terminal: bool,
+) {
+    let (cols, rows) = estimate_viewport_size();
+    let request = OpenTabRequest::Attach {
+        vm_id: vm_id.clone(),
+        cols,
+        rows,
+    };
+    match api::open_tab(&project_id, &request).await {
+        Ok(opened) => {
+            if resumes_terminal && is_awaiting_terminal_tab(deps, &project_id) {
+                deps.set_url_state.update(|state| {
+                    state.open_project_terminal(project_id, Some(opened.id));
+                });
+            }
+        }
+        Err(err) => {
+            deps.reattaching_vm_ids
+                .update_value(|pending| pending.retain(|pending_id| *pending_id != vm_id));
+            if err.is_client_error() {
+                ProjectUiState::update(&project_id, |state| state.forget_vm(&vm_id));
+            }
+            deps.show_toast.run((err.to_string(), true));
+        }
+    }
+    deps.set_tabs_rev.update(|rev| *rev = rev.wrapping_add(1));
+}
+
+fn is_awaiting_terminal_tab(deps: SessionActionDeps, project_id: &str) -> bool {
+    let (viewing_terminal, wanted_tab) = deps.url_state.with_untracked(|state| {
+        (
+            state.project_id() == Some(project_id) && state.stage() == Stage::Terminal,
+            state.project_tab().map(str::to_owned),
+        )
+    });
+    viewing_terminal
+        && wanted_tab.is_none_or(|wanted| {
+            deps.all_tabs
+                .with_untracked(|tabs| tabs.iter().all(|tab| tab.id != wanted))
+        })
+}
+
+fn is_resume_vm_pending(deps: SessionActionDeps, project_id: &str, saved: &ProjectUiState) -> bool {
+    let Some(vm_id) = saved.last_vm_id() else {
+        return false;
+    };
+    let reattaching = deps
+        .reattaching_vm_ids
+        .with_value(|pending| pending.contains(vm_id));
+    let awaiting_reattach_pass = !deps
+        .reattached_projects
+        .with_untracked(|reattached| reattached.contains(project_id))
+        && saved.open_vm_ids().iter().any(|known| known == vm_id)
+        && deps
+            .all_tabs
+            .with_untracked(|tabs| tabs.iter().all(|tab| tab.vm_id.as_deref() != Some(vm_id)));
+    reattaching || awaiting_reattach_pass
+}
+
+fn collect_tabs(deps: SessionActionDeps, matches: impl Fn(&TabSummary) -> bool) -> Vec<TabSummary> {
+    deps.all_tabs
+        .with_untracked(|tabs| tabs.iter().filter(|tab| matches(tab)).cloned().collect())
+}
+
+fn active_tab_memories(tabs: &[TabSummary]) -> Vec<(String, ActiveTabMemory)> {
+    let mut seen = HashSet::new();
+    tabs.iter()
+        .filter_map(|tab| tab.owner.project_id())
+        .filter(|project_id| seen.insert(*project_id))
+        .map(|project_id| {
+            (
+                project_id.to_owned(),
+                ProjectUiState::load(project_id).active_tab_memory(),
+            )
+        })
+        .collect()
+}
+
+fn remember_reopened_tabs(
+    deps: SessionActionDeps,
+    reopened: &[TabSummary],
+    previous_active: Vec<(String, ActiveTabMemory)>,
+) {
+    deps.closed_tab_ids
+        .update_value(|ids| ids.retain(|id| reopened.iter().all(|tab| tab.id != *id)));
+    for tab in reopened {
+        if let (Some(project_id), Some(vm_id)) = (tab.owner.project_id(), &tab.vm_id) {
+            ProjectUiState::update(project_id, |state| state.remember_open_vm(vm_id));
+        }
+    }
+    for (project_id, previous) in previous_active {
+        ProjectUiState::update(&project_id, |state| state.restore_active_tab(previous));
+    }
+}
+
+fn forget_closed_tabs(deps: SessionActionDeps, closed: &[TabSummary]) {
+    deps.closed_tab_ids
+        .update_value(|ids| ids.extend(closed.iter().map(|tab| tab.id.clone())));
+    for tab in closed {
+        if let Some(project_id) = tab.owner.project_id() {
+            ProjectUiState::update(project_id, |state| state.forget_tab(tab));
+        }
+    }
 }
 
 pub fn estimate_viewport_size() -> (u16, u16) {

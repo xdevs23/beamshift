@@ -27,6 +27,7 @@ mod board_snippets;
 mod board_state;
 mod board_subtasks;
 mod browser;
+mod client_state;
 mod clipboard;
 mod float_convert;
 mod host_command_card;
@@ -52,6 +53,8 @@ mod voice_hotkey;
 mod voice_model_status;
 mod voice_ui;
 
+use std::collections::HashSet;
+
 use beamshift_contracts::{
     BoardSnapshot, ProjectRecord, RunningVmSummary, ScratchSummary, StatusBuckets, TabSummary,
     VmCatalogResponse,
@@ -66,10 +69,12 @@ use web_sys::KeyboardEvent;
 use attachments::AttachmentController;
 use board::BoardStage;
 use browser::ProjectFormSheet;
+use client_state::setup_project_ui_tracking;
 use host_commands::{HostCommandsCtx, setup_host_commands_loader};
 use session_actions::{
-    SessionActionDeps, build_open_session_callback, build_select_project_callback,
-    build_select_session_callback, build_stop_vm_callback, reconcile_url_with_tabs,
+    SessionActionDeps, build_close_tab_callback, build_open_session_callback,
+    build_select_project_callback, build_select_session_callback, build_stop_vm_callback,
+    reconcile_url_with_tabs, setup_vanished_vm_tracking, setup_vm_reattach,
 };
 use sessions::{
     SessionEntry, SessionRequest, Workspace, collect_sessions, current_unix_secs, is_vm_detached,
@@ -88,7 +93,7 @@ use terminal::TerminalStage;
 use theme::ThemeMode;
 use url_state::{
     SheetView, Stage, UrlState, order_projects_by_recent, promote_recent_project,
-    recall_recent_projects, remember_project_tab, remember_recent_projects,
+    recall_recent_projects, remember_recent_projects,
 };
 use voice::VoiceController;
 use voice_hotkey::install_voice_hotkey;
@@ -126,6 +131,8 @@ fn App() -> impl IntoView {
     let (projects_loaded, set_projects_loaded) = signal(false);
     let recent_project_ids = RwSignal::new(recall_recent_projects());
     let (all_tabs, set_all_tabs) = signal(Vec::<TabSummary>::new());
+    let tabs_fresh = RwSignal::new(false);
+    let vms_fresh = RwSignal::new(false);
     let (board, set_board) = signal(Option::<BoardSnapshot>::None);
     let (open_popover, set_open_popover) = signal(PopoverKind::None);
     let (all_vms, set_all_vms) = signal(Option::<VmCatalogResponse>::None);
@@ -162,7 +169,6 @@ fn App() -> impl IntoView {
         projects_rev,
         url_state,
         set_url_state,
-        recent_project_ids,
         set_projects,
         set_projects_loaded,
         show_toast,
@@ -180,13 +186,8 @@ fn App() -> impl IntoView {
         if in_scratch {
             return None;
         }
-        let list = recent_projects.get();
-        if let Some(id) = wanted
-            && let Some(found) = list.iter().find(|project| project.id == id)
-        {
-            return Some(found.clone());
-        }
-        list.into_iter().next()
+        let id = wanted?;
+        recent_projects.with(|list| list.iter().find(|project| project.id == id).cloned())
     });
 
     let workspace = Memo::new(move |_| {
@@ -219,12 +220,16 @@ fn App() -> impl IntoView {
         recent_projects,
         set_tabs_rev,
         show_toast,
+        closed_tab_ids: StoredValue::new(HashSet::new()),
+        reattaching_vm_ids: StoredValue::new(HashSet::new()),
+        reattached_projects: RwSignal::new(HashSet::new()),
     };
 
     setup_tabs_loader(
         tabs_rev,
         projects_loaded,
         set_all_tabs,
+        tabs_fresh,
         active_project,
         session_deps,
         show_toast,
@@ -235,6 +240,7 @@ fn App() -> impl IntoView {
         current_stage,
         open_popover,
         set_all_vms,
+        vms_fresh,
         set_vm_loading,
         show_toast,
     );
@@ -275,14 +281,7 @@ fn App() -> impl IntoView {
         list.into_iter().next_back()
     });
 
-    let _remember_tab = Effect::new(move |_| {
-        if current_stage.get() == Stage::Terminal
-            && let Some(tab) = active_tab.get()
-            && let Some(project_id) = tab.owner.project_id()
-        {
-            remember_project_tab(project_id, &tab.id);
-        }
-    });
+    setup_project_ui_tracking(active_project, url_state, tabs, session_deps.closed_tab_ids);
 
     let active_tab_id = Memo::new(move |_| active_tab.get().map(|tab| tab.id));
     let active_scratch = Memo::new(move |_| {
@@ -309,6 +308,15 @@ fn App() -> impl IntoView {
         })
     });
     let has_detached_vms = Memo::new(move |_| !detached_vms.get().is_empty());
+    setup_vanished_vm_tracking(session_deps, tabs_fresh);
+    setup_vm_reattach(
+        session_deps,
+        tabs_fresh,
+        vms_fresh,
+        all_vms,
+        active_project,
+        detached_vms,
+    );
     let sessions = Memo::new(move |_| {
         projects.with(|project_list| {
             all_tabs.with(|tab_list| {
@@ -375,6 +383,7 @@ fn App() -> impl IntoView {
         edit_project: open_edit_project,
     };
 
+    let open_switcher = Callback::new(move |()| switcher.open_at(SwitcherPane::Main));
     let toggle_new_tab = build_toggle_new_tab(open_popover, set_open_popover, workspace, switcher);
     let on_open_tab = build_open_tab_callback(active_project, set_open_popover, open_session);
     let on_attach_vm = Callback::new(move |vm_id: String| {
@@ -383,13 +392,7 @@ fn App() -> impl IntoView {
         }
     });
 
-    let on_close_tab = Callback::new(move |tab_id: String| {
-        spawn_local(async move {
-            if let Err(err) = api::close_tab(&tab_id).await {
-                show_toast.run((err.to_string(), true));
-            }
-        });
-    });
+    let on_close_tab = build_close_tab_callback(session_deps);
 
     let on_stop_vm = build_stop_vm_callback(session_deps, stopping_vm, set_stopping_vm);
 
@@ -444,8 +447,11 @@ fn App() -> impl IntoView {
                 Stage::Manager => view! {
                     <ManagerStage
                         projects_loaded=projects_loaded
+                        projects=recent_projects
                         active_project=active_project
                         on_backdrop_click=close_popovers
+                        on_select_project=select_project
+                        on_open_switcher=open_switcher
                         on_add_project=open_add_project
                         on_edit_project=open_edit_project
                     />
@@ -594,7 +600,6 @@ fn setup_projects_loader(
     projects_rev: ReadSignal<u64>,
     url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
-    recent_project_ids: RwSignal<Vec<String>>,
     set_projects: WriteSignal<Vec<ProjectRecord>>,
     set_projects_loaded: WriteSignal<bool>,
     show_toast: Callback<(String, bool)>,
@@ -608,21 +613,13 @@ fn setup_projects_loader(
             }
             match fetched {
                 Ok(list) => {
-                    let (selected_valid, in_scratch) = url_state.with_untracked(|state| {
-                        (
-                            state
-                                .project_id()
-                                .is_some_and(|wanted| list.iter().any(|item| item.id == wanted)),
-                            state.scratch_tab().is_some(),
-                        )
+                    let selected_missing = url_state.with_untracked(|state| {
+                        state
+                            .project_id()
+                            .is_some_and(|wanted| list.iter().all(|item| item.id != wanted))
                     });
-                    if !selected_valid && !in_scratch {
-                        let fallback = recent_project_ids
-                            .with_untracked(|recent| order_projects_by_recent(&list, recent))
-                            .into_iter()
-                            .next()
-                            .map(|item| item.id);
-                        set_url_state.update(|current| current.switch_project(fallback));
+                    if selected_missing {
+                        set_url_state.update(|current| current.switch_project(None));
                     }
                     set_projects.set(list);
                     set_projects_loaded.set(true);
@@ -666,6 +663,7 @@ fn setup_tabs_loader(
     tabs_rev: ReadSignal<u64>,
     projects_loaded: ReadSignal<bool>,
     set_all_tabs: WriteSignal<Vec<TabSummary>>,
+    tabs_fresh: RwSignal<bool>,
     active_project: Memo<Option<ProjectRecord>>,
     session_deps: SessionActionDeps,
     show_toast: Callback<(String, bool)>,
@@ -684,11 +682,15 @@ fn setup_tabs_loader(
             match fetched {
                 Ok(list) => {
                     set_all_tabs.set(list);
+                    tabs_fresh.set(true);
                     if reconcile {
                         reconcile_url_with_tabs(session_deps, active_project.get_untracked());
                     }
                 }
-                Err(err) => show_toast.run((err.to_string(), true)),
+                Err(err) => {
+                    tabs_fresh.set(false);
+                    show_toast.run((err.to_string(), true));
+                }
             }
         });
     });
@@ -699,6 +701,7 @@ fn setup_vms_loader(
     current_stage: Memo<Stage>,
     open_popover: ReadSignal<PopoverKind>,
     set_all_vms: WriteSignal<Option<VmCatalogResponse>>,
+    vms_fresh: RwSignal<bool>,
     set_vm_loading: WriteSignal<bool>,
     show_toast: Callback<(String, bool)>,
 ) {
@@ -714,9 +717,18 @@ fn setup_vms_loader(
             }
             set_vm_loading.set(false);
             match fetched {
-                Ok(catalog) => set_all_vms.set(Some(catalog)),
-                Err(err) if report_errors => show_toast.run((err.to_string(), true)),
-                Err(err) => leptos::logging::warn!("could not refresh running VMs: {err}"),
+                Ok(catalog) => {
+                    set_all_vms.set(Some(catalog));
+                    vms_fresh.set(true);
+                }
+                Err(err) => {
+                    vms_fresh.set(false);
+                    if report_errors {
+                        show_toast.run((err.to_string(), true));
+                    } else {
+                        leptos::logging::warn!("could not refresh running VMs: {err}");
+                    }
+                }
             }
         });
     };

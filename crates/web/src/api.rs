@@ -14,6 +14,7 @@ use beamshift_contracts::{
     UpdateMilestoneRequest, UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse,
     VoiceStatusResponse,
 };
+use http::StatusCode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::{JsCast, JsValue};
@@ -42,6 +43,16 @@ impl fmt::Display for ClientApiError {
 }
 
 impl Error for ClientApiError {}
+
+impl ClientApiError {
+    pub fn is_client_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Server { status, .. }
+                if StatusCode::from_u16(*status).is_ok_and(|code| code.is_client_error())
+        )
+    }
+}
 
 pub async fn fetch_projects() -> Result<Vec<ProjectRecord>, ClientApiError> {
     get_json("/api/projects").await

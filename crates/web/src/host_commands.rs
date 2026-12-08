@@ -19,8 +19,16 @@ enum RailTab {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RailVisibility {
+    #[default]
+    Closed,
+    OpenedManually,
+    OpenedForRequest,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RailState {
-    open: bool,
+    visibility: RailVisibility,
     tab: RailTab,
 }
 
@@ -45,31 +53,57 @@ impl HostCommandsCtx {
     }
 
     pub fn is_rail_open(self) -> bool {
-        self.rail.with(|rail| rail.open)
+        self.rail
+            .with(|rail| rail.visibility != RailVisibility::Closed)
     }
 
     pub fn toggle_rail(self) {
-        if self.rail.with_untracked(|rail| rail.open) {
-            self.close_rail();
+        if self
+            .rail
+            .with_untracked(|rail| rail.visibility == RailVisibility::Closed)
+        {
+            self.show_rail_manually();
         } else {
-            self.show_rail();
+            self.close_rail();
         }
     }
 
     fn close_rail(self) {
-        self.rail.update(|rail| rail.open = false);
+        self.rail
+            .update(|rail| rail.visibility = RailVisibility::Closed);
+    }
+
+    fn close_if_auto_opened(self) {
+        self.rail.maybe_update(|rail| {
+            if rail.visibility == RailVisibility::OpenedForRequest {
+                rail.visibility = RailVisibility::Closed;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     fn select_rail_tab(self, tab: RailTab) {
         self.rail.update(|rail| rail.tab = tab);
     }
 
-    fn show_rail(self) {
+    fn show_rail_manually(self) {
+        self.show_rail(RailVisibility::OpenedManually);
+    }
+
+    fn show_rail_for_request(self) {
+        self.show_rail(RailVisibility::OpenedForRequest);
+    }
+
+    fn show_rail(self, visibility_when_closed: RailVisibility) {
         let has_open = self
             .snapshot
             .try_with_untracked(|snapshot| !snapshot.open.is_empty());
         self.rail.update(|rail| {
-            rail.open = true;
+            if rail.visibility == RailVisibility::Closed {
+                rail.visibility = visibility_when_closed;
+            }
             if has_open == Some(true) {
                 rail.tab = RailTab::Open;
             }
@@ -77,11 +111,15 @@ impl HostCommandsCtx {
     }
 
     pub fn apply_decided(self, decided: HostCommandRecord) {
-        self.snapshot.update(|snapshot| {
+        let open_empty = self.snapshot.try_update(|snapshot| {
             snapshot.open.retain(|request| request.id != decided.id);
             snapshot.recent.retain(|request| request.id != decided.id);
             snapshot.recent.insert(0, decided);
+            snapshot.open.is_empty()
         });
+        if open_empty == Some(true) {
+            self.close_if_auto_opened();
+        }
     }
 }
 
@@ -98,9 +136,12 @@ pub fn setup_host_commands_loader(hostdo_rev: ReadSignal<u64>, ctx: HostCommands
                 Ok(snapshot) => {
                     let arrived = seen_open
                         .try_update_value(|seen| remember_open_requests(seen, &snapshot.open));
+                    let open_empty = snapshot.open.is_empty();
                     ctx.snapshot.set(snapshot);
                     if arrived == Some(true) {
-                        ctx.show_rail();
+                        ctx.show_rail_for_request();
+                    } else if open_empty {
+                        ctx.close_if_auto_opened();
                     }
                 }
                 Err(err) => ctx.show_toast.run((err.to_string(), true)),

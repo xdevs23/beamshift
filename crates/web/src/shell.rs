@@ -27,6 +27,8 @@ use crate::url_state::{Stage, UrlState};
 use crate::voice::VoiceController;
 use crate::voice_ui::VoiceCompanionDesktop;
 
+const MIDDLE_MOUSE_BUTTON: i16 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverKind {
     None,
@@ -584,6 +586,7 @@ fn render_open_tab(
     let is_active = current_id == Some(tab.id.as_str());
     let select_id = tab.id.clone();
     let close_id = tab.id.clone();
+    let aux_close_id = tab.id;
     let is_scratch = tab.owner.scratch().is_some();
     let shown_label = tab
         .owner
@@ -620,7 +623,23 @@ fn render_open_tab(
         "h-9 pl-2.5 pr-1.5 inline-flex items-center gap-1.5 text-[13px] whitespace-nowrap cursor-pointer text-text-muted hover:text-text-strong"
     };
     view! {
-        <div class=wrap_cls role="presentation">
+        <div
+            class=wrap_cls
+            role="presentation"
+            on:mousedown=|event| {
+                if event.button() == MIDDLE_MOUSE_BUTTON {
+                    event.prevent_default();
+                    event.stop_propagation();
+                }
+            }
+            on:auxclick=move |event| {
+                if event.button() == MIDDLE_MOUSE_BUTTON {
+                    event.prevent_default();
+                    event.stop_propagation();
+                    on_close_tab.run(aux_close_id.clone());
+                }
+            }
+        >
             <button
                 type="button"
                 class=sel_cls

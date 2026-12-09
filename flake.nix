@@ -541,6 +541,26 @@
               };
             };
           };
+          beamshiftPromptGuestModule = { lib, ... }:
+            let
+              basePromptLines = lib.splitString "\n" (builtins.readFile "${agentic-vm}/common/prompt.md");
+              filteredBasePrompt = lib.concatStringsSep "\n" (
+                lib.filter (line: !(lib.hasPrefix "- `xdg-open` " line)) basePromptLines
+              );
+            in
+            {
+              agenticVm.basePrompt = filteredBasePrompt;
+              agenticVm.extraPrompt = ''
+                # Beamshift environment
+
+                This microVM runs inside Beamshift, a web-based workspace the user accesses from a browser on desktop or mobile (not necessarily sitting at the host desktop).
+
+                - Never run `xdg-open` or open files or links on the host with `hostdo`. Opening a window on the host machine does not reach a user on another device or phone.
+                - To show the user an HTML draft, image, document, or project file, print its full path or a clickable `file://` link directly in chat or terminal output. Beamshift opens clicked paths as in-browser previews.
+                - Clipboard tools (`wl-copy`, `wl-paste`) and file transfers go through Beamshift's browser bridge.
+                - Use `hostdo` only for commands that must run on the host (such as `git push` or host administration), never to launch a host browser.
+              '';
+            };
           cc10xGuestModule = { config, lib, pkgs, ... }:
             let
               cc10xPkg = import "${claude-code-10x}/nix/wrap-claude.nix" {
@@ -588,8 +608,10 @@
         (vmLib.agentVm {
           name = "beamshift-agentic-vm";
           harnesses = builtins.attrNames vmLib.harnesses;
-          guestModules = [ clipboardGuestModule ]
-            ++ pkgs.lib.optional (cc10xBase != null) cc10xGuestModule;
+          guestModules = [
+            clipboardGuestModule
+            beamshiftPromptGuestModule
+          ] ++ pkgs.lib.optional (cc10xBase != null) cc10xGuestModule;
           launchExtensions = [ clipboardLaunchExt ];
         }).launcher;
 

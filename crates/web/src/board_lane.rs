@@ -187,7 +187,7 @@ fn LaneTitle(ctx: BoardCtx, lane: LaneKey, view_of_lane: Memo<Option<LaneView>>)
     match lane {
         LaneKey::Unassigned => view! {
             <div class=base>
-                <span class="text-[15.5px] max-md:text-[15px] font-[640] [font-stretch:110%] tracking-[-0.012em] text-text-strong whitespace-nowrap overflow-hidden text-ellipsis">"Unassigned"</span>
+                <span class="font-display text-[15.5px] max-md:text-[15px] font-[640] tracking-[-0.012em] text-text-strong whitespace-nowrap overflow-hidden text-ellipsis">"Unassigned"</span>
             </div>
         }
         .into_any(),
@@ -205,7 +205,7 @@ fn LaneTitle(ctx: BoardCtx, lane: LaneKey, view_of_lane: Memo<Option<LaneView>>)
                     <span class="font-mono text-[11.5px] font-semibold text-text-strong bg-surface-hi shadow-[inset_0_0_0_1px_var(--border-strong)] px-[7px] py-0.5 rounded-md flex-none">
                         {move || header.with(|current| current.as_ref().map(|header| header.key.clone()))}
                     </span>
-                    <span class="text-[15.5px] max-md:text-[15px] font-[640] [font-stretch:110%] tracking-[-0.012em] text-text-strong whitespace-nowrap overflow-hidden text-ellipsis">
+                    <span class="font-display text-[15.5px] max-md:text-[15px] font-[640] tracking-[-0.012em] text-text-strong whitespace-nowrap overflow-hidden text-ellipsis">
                         {move || header.with(|current| current.as_ref().map(|header| header.title.clone()))}
                     </span>
                 </button>

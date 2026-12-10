@@ -19,6 +19,7 @@ const VOICE_WORKLET_JS: &[u8] = include_bytes!("voice_worklet.js");
 
 const ALLOWED_FONTS: &[&str] = &[
     "MonaSans.ttf",
+    "Figtree.ttf",
     "IosevkaTermNerdFontMono-Regular.ttf",
     "IosevkaTermNerdFontMono-Medium.ttf",
     "IosevkaTermNerdFontMono-SemiBold.ttf",

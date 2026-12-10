@@ -199,7 +199,7 @@ pub fn ProjectFormSheet(
 fn BrowserHeader(st: BrowserState, on_close: Callback<()>) -> impl IntoView {
     view! {
         <header class="flex items-center gap-3 pt-3.5 pr-3.5 pb-2.5 pl-5 max-sm:grid max-sm:grid-cols-[minmax(0,1fr)_auto] max-sm:pt-2.5 max-sm:pr-2 max-sm:pb-2 max-sm:pl-3.5 max-sm:gap-y-1 max-sm:gap-x-2 min-w-0">
-            <h2 id="project-form-title" class="text-[17px] font-semibold tracking-[-0.012em] max-sm:col-start-1 max-sm:row-start-1">
+            <h2 id="project-form-title" class="font-display text-[17px] font-semibold tracking-[-0.012em] max-sm:col-start-1 max-sm:row-start-1">
                 {move || if st.url_state.get().view == SheetView::EditProject {
                     "Edit project"
                 } else {

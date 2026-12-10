@@ -39,7 +39,7 @@ pub fn ManagerStage(
                 if !projects_loaded.get() {
                     return view! {
                         <div class="flex-1 grid place-items-center">
-                            <h1 class="text-lg font-semibold tracking-[-0.015em] text-text-strong">"Loading workspace…"</h1>
+                            <h1 class="font-display text-lg font-semibold tracking-[-0.015em] text-text-strong">"Loading workspace…"</h1>
                         </div>
                     }
                     .into_any();
@@ -77,7 +77,7 @@ fn NoProjectsCard(on_add_project: Callback<()>) -> impl IntoView {
                 <div class=STAGE_ICON_BOX aria-hidden="true">
                     <IconMessageSquare />
                 </div>
-                <h1 class="text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No projects yet"</h1>
+                <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No projects yet"</h1>
                 <p class="text-[13.5px] text-text-muted max-w-[36ch] leading-relaxed">"Browse a folder on the server to add your first project."</p>
                 <div class="mt-2">
                     <button
@@ -118,7 +118,7 @@ fn ChooseProjectCard(
                 <div class=STAGE_ICON_BOX aria-hidden="true">
                     <IconFolder />
                 </div>
-                <h1 class="text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"Choose a project"</h1>
+                <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"Choose a project"</h1>
                 <ul class="mt-1.5 w-full flex flex-col gap-0.5">
                     <For each=recent key=|project| project.id.clone() let:project>
                         <li class="flex">
@@ -193,7 +193,7 @@ fn ManagerProjectView(
                 <IconMessageSquare class="!w-5 !h-5" />
             </div>
             <div class="flex flex-col items-center gap-1.5 max-w-full">
-                <h1 class="text-[20px] font-semibold tracking-[-0.018em] text-text-strong">"Project Manager"</h1>
+                <h1 class="font-display text-[20px] font-semibold tracking-[-0.018em] text-text-strong">"Project Manager"</h1>
                 <div class="inline-flex items-center gap-2 max-w-full flex-wrap justify-center">
                     <span class="text-[13.5px] font-medium text-text truncate max-w-[260px]">{project.name}</span>
                     <span class="text-text-faint" aria-hidden="true">"·"</span>
@@ -302,7 +302,7 @@ pub fn SupervisionStage(on_backdrop_click: Callback<()>) -> impl IntoView {
                     <div class=STAGE_ICON_BOX aria-hidden="true">
                         <IconRadar />
                     </div>
-                    <h1 class="text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"Supervision"</h1>
+                    <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"Supervision"</h1>
                     <p class="text-[13.5px] text-text-muted max-w-[34ch] leading-relaxed">"No active agents yet."</p>
                 </div>
             </div>
@@ -326,7 +326,7 @@ pub fn TerminalEmptyStage(
                 <div class=STAGE_ICON_BOX aria-hidden="true">
                     <IconTerminal />
                 </div>
-                <h1 class="text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No open terminals"</h1>
+                <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No open terminals"</h1>
                 <p class="text-[13.5px] text-text-muted max-w-[34ch] leading-relaxed">
                     {move || if has_detached_vms.get() {
                         "Pick a running VM below to attach, or start a new terminal for this project."

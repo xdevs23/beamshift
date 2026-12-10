@@ -869,7 +869,7 @@ fn ConnectionPopover(
                     schema_version,
                 } => view! {
                     <>
-                        <h3 class="text-sm font-semibold text-text-strong">"Connected"</h3>
+                        <h3 class="font-display text-sm font-semibold text-text-strong">"Connected"</h3>
                         <p class="font-mono text-xs text-text-muted truncate">{url}</p>
                         <p class="text-xs text-text-muted">{format!("v{server_version} · protocol {protocol_version} · schema v{schema_version}")}</p>
                     </>
@@ -877,14 +877,14 @@ fn ConnectionPopover(
                 .into_any(),
                 ConnectionState::Connecting { url } => view! {
                     <>
-                        <h3 class="text-sm font-semibold text-text-strong">"Connecting…"</h3>
+                        <h3 class="font-display text-sm font-semibold text-text-strong">"Connecting…"</h3>
                         <p class="font-mono text-xs text-text-muted truncate">{url}</p>
                     </>
                 }
                 .into_any(),
                 ConnectionState::Reconnecting { url, attempts } => view! {
                     <>
-                        <h3 class="text-sm font-semibold text-text-strong">{format!("Connection lost ({attempts} retries)")}</h3>
+                        <h3 class="font-display text-sm font-semibold text-text-strong">{format!("Connection lost ({attempts} retries)")}</h3>
                         <p class="font-mono text-xs text-text-muted truncate">{url}</p>
                         <div class="flex justify-end gap-2 pt-2">
                             <button
@@ -919,7 +919,7 @@ fn ConnectionPopover(
                 .into_any(),
                 ConnectionState::Paused { url, attempts } => view! {
                     <>
-                        <h3 class="text-sm font-semibold text-text-strong">"Reconnect paused"</h3>
+                        <h3 class="font-display text-sm font-semibold text-text-strong">"Reconnect paused"</h3>
                         <p class="font-mono text-xs text-text-muted truncate">{format!("{url} · prior attempts: {attempts}")}</p>
                         <div class="flex justify-end gap-2 pt-2">
                             <button
@@ -975,7 +975,7 @@ fn StopVmPopover(
             };
             view! {
                 <section class=format!("{POP_SHEET} {placement} p-4 flex flex-col gap-2") aria-label="Stop VM confirmation">
-                    <h3 class="text-sm font-semibold text-text-strong">{heading}</h3>
+                    <h3 class="font-display text-sm font-semibold text-text-strong">{heading}</h3>
                     <p class="text-xs text-text-muted leading-relaxed wrap-anywhere">{body}</p>
                     <div class="flex justify-end gap-2 pt-1">
                         <button

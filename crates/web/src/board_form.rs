@@ -106,7 +106,7 @@ pub fn TitleField(
     view! {
         <div class="flex flex-col gap-1.5">
             <textarea
-                class="block w-[calc(100%+16px)] -mx-2 -mt-1.5 px-2 py-1.5 rounded-lg resize-none field-sizing-content overflow-hidden bg-transparent text-[19px] leading-[1.3] font-[640] [font-stretch:108%] tracking-[-0.014em] text-text-strong placeholder:text-text-faint hover:bg-hover focus:outline-none focus:bg-field focus:shadow-[inset_0_0_0_1px_var(--focus)] aria-[invalid=true]:shadow-[inset_0_0_0_1px_var(--danger-text)]"
+                class="block w-[calc(100%+16px)] -mx-2 -mt-1.5 px-2 py-1.5 rounded-lg resize-none field-sizing-content overflow-hidden bg-transparent font-display text-[19px] leading-[1.3] font-[640] tracking-[-0.014em] text-text-strong placeholder:text-text-faint hover:bg-hover focus:outline-none focus:bg-field focus:shadow-[inset_0_0_0_1px_var(--focus)] aria-[invalid=true]:shadow-[inset_0_0_0_1px_var(--danger-text)]"
                 rows="1"
                 aria-label="Title"
                 placeholder=placeholder

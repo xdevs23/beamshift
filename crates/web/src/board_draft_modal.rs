@@ -152,7 +152,7 @@ fn DraftDialogFrame(ctx: BoardCtx, draft: Memo<Option<BoardDraftRecord>>) -> imp
                         {move || kind.get().map(|kind| view! { <DraftKindIcon kind=kind /> })}
                     </span>
                     <div class="flex-1 min-w-0 flex flex-col">
-                        <h2 id="draft-review-title" class="text-[15px] font-semibold tracking-[-0.01em] text-text-strong overflow-hidden text-ellipsis whitespace-nowrap">
+                        <h2 id="draft-review-title" class="font-display text-[15px] font-semibold tracking-[-0.01em] text-text-strong overflow-hidden text-ellipsis whitespace-nowrap">
                             {move || read(|draft| draft.title.clone())}
                         </h2>
                         <p class="flex items-center gap-1.5 min-w-0 text-[12.5px] text-text-muted whitespace-nowrap">

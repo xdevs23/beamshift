@@ -95,7 +95,7 @@ fn DialogFrame(
                 }
             >
                 <header class="flex-none flex items-center gap-2 pl-2.5 pr-1 pt-1 pb-0.5">
-                    <h2 id=DIALOG_TITLE_ID class="text-[15px] font-semibold tracking-[-0.01em] text-text-strong">{title}</h2>
+                    <h2 id=DIALOG_TITLE_ID class="font-display text-[15px] font-semibold tracking-[-0.01em] text-text-strong">{title}</h2>
                     <span class="min-w-[18px] h-[18px] px-1 rounded-md bg-active text-text text-[11px] font-semibold font-mono grid place-items-center">
                         {move || count.get()}
                     </span>

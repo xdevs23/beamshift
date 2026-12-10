@@ -169,7 +169,7 @@ pub fn HostCommandRail(ctx: HostCommandsCtx) -> impl IntoView {
                 class="fixed inset-0 z-[72] flex flex-col min-h-0 bg-surface md:static md:z-auto md:flex-none md:w-[380px] md:max-xl:w-[340px] md:border-l md:border-border"
             >
                 <header class="flex-none flex items-center gap-2 pl-4 pr-2 h-14 border-b border-border">
-                    <h2 class="flex-1 min-w-0 truncate text-[14px] font-semibold text-text-strong">
+                    <h2 class="flex-1 min-w-0 truncate font-display text-[14px] font-semibold text-text-strong">
                         "Host command requests"
                     </h2>
                     <button
@@ -279,7 +279,7 @@ fn EmptyRequests(title: &'static str, detail: &'static str) -> impl IntoView {
             <span class=STAGE_ICON_BOX aria-hidden="true">
                 <IconShield />
             </span>
-            <p class="text-[13.5px] font-semibold text-text-strong">{title}</p>
+            <p class="font-display text-[13.5px] font-semibold text-text-strong">{title}</p>
             <p class="text-[12.5px] text-text-muted max-w-[260px]">{detail}</p>
         </div>
     }

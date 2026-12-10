@@ -12,6 +12,12 @@
   font-display: swap;
 }
 @font-face {
+  font-family: "Figtree";
+  src: local("Figtree"), url("/assets/fonts/Figtree.ttf") format("truetype");
+  font-weight: 300 900;
+  font-display: swap;
+}
+@font-face {
   font-family: "IosevkaTerm Nerd Font Mono";
   src: local("IosevkaTerm Nerd Font Mono"), local("IosevkaTerm NFM"),
     url("/assets/fonts/IosevkaTermNerdFontMono-Regular.ttf") format("truetype");
@@ -276,6 +282,7 @@
 }
 
 @theme {
+  --font-display: "Figtree", "Mona Sans", system-ui, sans-serif;
   --font-sans: "Mona Sans", system-ui, sans-serif;
   --font-mono: "IosevkaTerm Nerd Font Mono", ui-monospace, monospace;
 

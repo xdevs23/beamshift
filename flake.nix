@@ -269,6 +269,7 @@
       beamshiftFontsFor = pkgs: pkgs.runCommand "beamshift-fonts" { } ''
         mkdir -p "$out"
         ln -s "${pkgs.mona-sans}/share/fonts/truetype/MonaSansVF[wdth,opsz,wght].ttf" "$out/MonaSans.ttf"
+        ln -s "${pkgs.figtree}/share/fonts/truetype/Figtree[wght].ttf" "$out/Figtree.ttf"
         ln -s "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Regular.ttf" "$out/"
         ln -s "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Medium.ttf" "$out/"
         ln -s "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-SemiBold.ttf" "$out/"

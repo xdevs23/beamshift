@@ -55,7 +55,7 @@ pub fn ChooseProjectPane(ctx: SwitcherCtx) -> impl IntoView {
             />
         </div>
         <div class="flex-none px-2.5 pt-1 pb-1.5">
-            <h3 class="text-[13.5px] font-semibold tracking-[-0.01em] text-text-strong">"Choose project"</h3>
+            <h3 class="font-display text-[13.5px] font-semibold tracking-[-0.01em] text-text-strong">"Choose project"</h3>
         </div>
         <div node_ref=results data-filter-results="" class=PANE_SCROLL>
             {move || {
@@ -197,7 +197,7 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoVie
             </span>
         </div>
         <div class="flex-none px-2.5 pt-1 pb-1.5 flex flex-col gap-px min-w-0">
-            <h3 class="text-[13.5px] font-semibold tracking-[-0.01em] text-text-strong">"Choose harness"</h3>
+            <h3 class="font-display text-[13.5px] font-semibold tracking-[-0.01em] text-text-strong">"Choose harness"</h3>
             <span class="font-mono text-[11px] text-text-faint truncate">{folder}</span>
         </div>
         <div class=PANE_SCROLL>

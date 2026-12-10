@@ -151,7 +151,7 @@ fn BoardNotice(heading: &'static str) -> impl IntoView {
                 <div class=STAGE_ICON_BOX aria-hidden="true">
                     <IconColumns />
                 </div>
-                <h1 class="text-[18px] font-semibold tracking-[-0.015em] text-text-strong">{heading}</h1>
+                <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">{heading}</h1>
             </div>
         </div>
     }
@@ -518,7 +518,7 @@ fn EmptyBoard(start_create: Callback<CreateKind>) -> impl IntoView {
                 <div class=STAGE_ICON_BOX aria-hidden="true">
                     <IconColumns />
                 </div>
-                <h1 class="text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No milestones or tasks yet"</h1>
+                <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No milestones or tasks yet"</h1>
                 <div class="mt-2 flex items-center justify-center gap-2 flex-wrap">
                     <button
                         type="button"

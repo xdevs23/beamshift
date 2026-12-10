@@ -393,6 +393,7 @@ pub async fn open_tab(
         OpenTabRequest::Attach { vm_id, cols, rows } => {
             let trimmed = validate_vm_id(&vm_id)?;
             let size = clamp_terminal_size(cols, rows)?;
+            verify_project_vm(&context, &trimmed, &project.root_path).await?;
             let spec = LaunchSpec::AttachVm {
                 owner: TabOwner::Project(pid.clone()),
                 vm_id: trimmed.clone(),
@@ -526,6 +527,11 @@ pub async fn stop_vm(
         .stop_vm(&valid_id)
         .await
         .map_err(|err| ApiError::from_daemon(&err))?;
+    let mcp_auth = Arc::clone(&context.mcp_auth);
+    let revoked_vm = valid_id;
+    task::spawn_blocking(move || mcp_auth.revoke_vm(&revoked_vm))
+        .await
+        .map_err(|_| ApiError::internal("VM stop task failed"))?;
     let deleted_scratch = match scratch_dir {
         Some(dir) => {
             let scratch_cleanup = Arc::clone(&context.scratch_cleanup);
@@ -538,6 +544,48 @@ pub async fn stop_vm(
         None => None,
     };
     Ok((StatusCode::OK, Json(StopVmResponse { deleted_scratch })))
+}
+
+async fn verify_project_vm(
+    context: &ServerContext,
+    vm_id: &str,
+    project_root_path: &str,
+) -> Result<(), ApiError> {
+    let store = Arc::clone(&context.store);
+    let lookup_id = vm_id.to_owned();
+    let expected_root = project_root_path.to_owned();
+    task::spawn_blocking(move || -> Result<(), ApiError> {
+        let project_roots = load_project_roots(&store).map_err(ApiError::from_store)?;
+        let vm = vms::find_running_vm(&lookup_id, &project_roots)
+            .ok_or_else(|| ApiError::not_found("vm_not_found", "VM is not running."))?;
+        if vm.scratch.is_some() {
+            return Err(ApiError::forbidden(
+                "vm_project_mismatch",
+                "VM does not belong to this project.",
+            ));
+        }
+        let Some(vm_path) = vm.project_path else {
+            return Err(ApiError::forbidden(
+                "vm_project_mismatch",
+                "VM project path is unavailable.",
+            ));
+        };
+        let canonical_vm = std::fs::canonicalize(&vm_path).map_err(|_| {
+            ApiError::forbidden("vm_project_mismatch", "VM does not belong to this project.")
+        })?;
+        let canonical_project = std::fs::canonicalize(&expected_root).map_err(|_| {
+            ApiError::forbidden("vm_project_mismatch", "Project path is unavailable.")
+        })?;
+        if canonical_vm != canonical_project {
+            return Err(ApiError::forbidden(
+                "vm_project_mismatch",
+                "VM does not belong to this project.",
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| ApiError::internal("VM lookup task failed"))?
 }
 
 async fn attach_scratch_vm(

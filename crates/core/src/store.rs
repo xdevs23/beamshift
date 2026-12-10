@@ -22,6 +22,7 @@ pub struct Migration {
     pub version: SchemaVersion,
     pub name: &'static str,
     pub sql: &'static str,
+    pub disables_foreign_keys: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -7,8 +7,11 @@ mod attachment_name;
 mod attachments_api;
 mod auth;
 mod board_api;
+mod board_comments_api;
 mod board_drafts_api;
+mod board_evidence_api;
 mod board_relations_api;
+mod board_requests_api;
 mod board_snippets_api;
 mod bus;
 mod change_bridge;
@@ -23,6 +26,9 @@ mod local_attachments;
 mod manager_api;
 mod manager_catalog;
 mod manager_records;
+mod mcp_auth;
+mod mcp_server;
+mod mcp_tools;
 mod opening_tabs;
 mod private_files;
 mod routes;
@@ -71,6 +77,7 @@ use clipboard::ClipboardBroker;
 use daemon_events::DaemonEventHandler;
 use error::ServerError;
 use local_attachments::LocalAttachmentStore;
+use mcp_auth::{McpTokenBroker, load_or_create_signing_key};
 use opening_tabs::OpeningTabs;
 use routes::{ServerContext, build_router};
 use scratch_cleanup::ScratchCleanup;
@@ -137,12 +144,8 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let (bus, tabs_changed) = ChangeHub::new();
     let bus = Arc::new(bus);
 
-    let (clipboard_base_url, vm_bridge_listener) =
-        resolve_clipboard_base_url(local_addr, tls_config.is_some(), &data_dir).await?;
-    let clipboard = Arc::new(ClipboardBroker::new(
-        clipboard_base_url,
-        data_dir.join("clipboard-runtime"),
-    ));
+    let (clipboard, mcp_auth, vm_bridge_listener) =
+        init_vm_brokers(local_addr, tls_config.is_some(), &data_dir).await?;
     let scratch_cleanup = Arc::new(ScratchCleanup::new(Arc::clone(&store)));
     let local_attachments = Arc::new(
         LocalAttachmentStore::open(data_dir.join("uploads")).map_err(ServerError::Attachments)?,
@@ -157,6 +160,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
             server_id: boot_id.clone(),
             store: Arc::clone(&store),
             clipboard: Arc::clone(&clipboard),
+            mcp_auth: Arc::clone(&mcp_auth),
             scratch_cleanup: Arc::clone(&scratch_cleanup),
             local_attachments: Arc::clone(&local_attachments),
             opening_tabs: Arc::clone(&opening_tabs),
@@ -187,6 +191,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
         scratch_cleanup,
         bus,
         clipboard: Arc::clone(&clipboard),
+        mcp_auth,
         vm_files: Arc::new(VmFileBroker::new()),
         local_attachments,
         opening_tabs,
@@ -280,15 +285,50 @@ async fn serve_router(
     }
 }
 
-async fn resolve_clipboard_base_url(
+struct VmBridgeUrls {
+    clipboard_base_url: String,
+    mcp_url: String,
+}
+
+async fn init_vm_brokers(
     local_addr: SocketAddr,
     tls_enabled: bool,
     data_dir: &Path,
-) -> Result<(String, Option<VmBridgeListener>), ServerError> {
-    if let Some(base_url) = env_non_empty("BEAMSHIFT_CLIPBOARD_BASE_URL") {
-        return Ok((base_url, None));
-    }
-    let vm_bridge_listener = if tls_enabled {
+) -> Result<
+    (
+        Arc<ClipboardBroker>,
+        Arc<McpTokenBroker>,
+        Option<VmBridgeListener>,
+    ),
+    ServerError,
+> {
+    let (bridge_urls, vm_bridge_listener) =
+        resolve_vm_bridge_urls(local_addr, tls_enabled, data_dir).await?;
+    let clipboard = Arc::new(ClipboardBroker::new(
+        bridge_urls.clipboard_base_url,
+        data_dir.join("clipboard-runtime"),
+    ));
+    let mcp_signing_key = load_or_create_signing_key(data_dir).map_err(ServerError::McpAuth)?;
+    let mcp_auth = Arc::new(
+        McpTokenBroker::new(
+            bridge_urls.mcp_url,
+            data_dir.join("mcp-runtime"),
+            mcp_signing_key,
+        )
+        .map_err(ServerError::McpAuth)?,
+    );
+    Ok((clipboard, mcp_auth, vm_bridge_listener))
+}
+
+async fn resolve_vm_bridge_urls(
+    local_addr: SocketAddr,
+    tls_enabled: bool,
+    data_dir: &Path,
+) -> Result<(VmBridgeUrls, Option<VmBridgeListener>), ServerError> {
+    let clipboard_override = env_non_empty("BEAMSHIFT_CLIPBOARD_BASE_URL");
+    let mcp_override = env_non_empty("BEAMSHIFT_MCP_URL");
+    let needs_default_bridge = clipboard_override.is_none() || mcp_override.is_none();
+    let vm_bridge_listener = if needs_default_bridge && tls_enabled {
         Some(VmBridgeListener::bind(data_dir).await?)
     } else {
         None
@@ -296,10 +336,12 @@ async fn resolve_clipboard_base_url(
     let port = vm_bridge_listener
         .as_ref()
         .map_or(local_addr.port(), VmBridgeListener::port);
-    Ok((
-        format!("http://host.internal:{port}/api/clipboard"),
-        vm_bridge_listener,
-    ))
+    let urls = VmBridgeUrls {
+        clipboard_base_url: clipboard_override
+            .unwrap_or_else(|| format!("http://host.internal:{port}/api/clipboard")),
+        mcp_url: mcp_override.unwrap_or_else(|| format!("http://host.internal:{port}/mcp")),
+    };
+    Ok((urls, vm_bridge_listener))
 }
 
 fn resolve_toolchain(args: &Args) -> VmToolchain {

@@ -79,6 +79,43 @@ pub fn find_running_vm(vm_id: &str, project_roots: &ProjectRoots) -> Option<Runn
     matches.next().is_none().then_some(found)
 }
 
+pub fn is_vm_running(vm_id: &str) -> bool {
+    let Some(registry_dir) = isolated_vm_registry_dir() else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(&registry_dir) else {
+        return false;
+    };
+    entries
+        .filter_map(Result::ok)
+        .any(|entry| is_matching_running_vm_record(&entry.path(), vm_id))
+}
+
+fn is_matching_running_vm_record(path: &Path, vm_id: &str) -> bool {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+        return false;
+    }
+    let Ok(raw_text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_str::<RawVmRecord>(&raw_text) else {
+        return false;
+    };
+    if record.is_auxiliary_build() {
+        return false;
+    }
+    if let Some(pid) = record.pid
+        && !is_process_alive(pid)
+    {
+        return false;
+    }
+    let id = record.id.or_else(|| {
+        path.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+    });
+    id.as_deref() == Some(vm_id)
+}
+
 pub fn discover_running_vms(
     filter_project_path: Option<&str>,
     project_roots: &ProjectRoots,

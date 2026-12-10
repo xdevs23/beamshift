@@ -1,0 +1,980 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod types;
+
+use std::collections::HashMap;
+use std::fmt;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use beamshift_core::board::{
+    AuthorKind, AuthorLabelRejection, BoardAuthor, BoardStore, BoardTextRejection, MilestoneId,
+    MilestonePatch, NewMilestone, NewTask, ProjectBoard, Task, TaskId, TaskPatch, TaskStatus,
+    TaskStatusParseError, TaskTrack, TaskTrackParseError, validate_board_description,
+    validate_board_title,
+};
+use beamshift_core::board_comment::{NewTaskComment, TaskCommentId, TaskCommentRejection};
+use beamshift_core::board_evidence::{
+    NewTaskEvidence, TaskEvidenceKind, TaskEvidenceKindParseError, TaskEvidenceRejection,
+};
+use beamshift_core::board_request::{NewTaskRequest, TaskRequestRejection, TaskRequestStatus};
+use beamshift_core::mcp_auth::{McpPermission, McpPrincipal};
+use beamshift_store::{StoreError, TaskWriteRefusal};
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
+use tokio::task;
+use tracing::error;
+
+use crate::routes::ServerContext;
+
+use types::{
+    AddCommentArgs, AddEvidenceArgs, CommentOutput, CreateMilestoneArgs, CreateRequestArgs,
+    CreateTaskArgs, DraftOutput, EvidenceOutput, GetOverviewArgs, GetTaskArgs, MilestoneOutput,
+    MoveTaskStatusArgs, OverviewOutput, OverviewTaskOutput, RelationOutput, RequestOutput,
+    SnippetOutput, SubtaskOutput, TaskDetailOutput, TaskMutationOutput, UpdateMilestoneArgs,
+    UpdateTaskArgs, schema_add_comment, schema_add_evidence, schema_create_milestone,
+    schema_create_request, schema_create_task, schema_get_overview, schema_get_task,
+    schema_move_task_status, schema_update_milestone, schema_update_task,
+};
+pub use types::{CallToolResult, ToolDefinition};
+
+pub enum ToolInvocation {
+    Result(CallToolResult),
+    UnknownTool(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoardTool {
+    GetOverview,
+    GetTask,
+    CreateTask,
+    UpdateTask,
+    MoveTaskStatus,
+    AddComment,
+    AddEvidence,
+    CreateRequest,
+    CreateMilestone,
+    UpdateMilestone,
+}
+
+struct BoardToolSpec {
+    tool: BoardTool,
+    name: &'static str,
+    description: &'static str,
+    reply_only_description: Option<&'static str>,
+}
+
+impl BoardTool {
+    const SPECS: &[BoardToolSpec] = &[
+        BoardToolSpec {
+            tool: Self::GetOverview,
+            name: "board_get_overview",
+            description: "List project milestones and tasks with summary counts.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::GetTask,
+            name: "board_get_task",
+            description: "Get full details for one task in this project, including subtasks, relations, snippets, drafts, comments, evidence, and requests.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::CreateTask,
+            name: "board_create_task",
+            description: "Create a new task on this project board.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::UpdateTask,
+            name: "board_update_task",
+            description: "Update task fields, status, or track on this project board.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::MoveTaskStatus,
+            name: "board_move_task_status",
+            description: "Move an authorized task to a permitted status.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::AddComment,
+            name: "board_add_comment",
+            description: "Post a comment or reply on an authorized task.",
+            reply_only_description: Some(
+                "Reply to an existing comment thread on an authorized task.",
+            ),
+        },
+        BoardToolSpec {
+            tool: Self::AddEvidence,
+            name: "board_add_evidence",
+            description: "Attach verification evidence (command, file, link, or note) to an authorized task.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::CreateRequest,
+            name: "board_create_request",
+            description: "Ask a clarifying question or open a request on an authorized task.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::CreateMilestone,
+            name: "board_create_milestone",
+            description: "Create a new milestone on this project board.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::UpdateMilestone,
+            name: "board_update_milestone",
+            description: "Update a milestone on this project board.",
+            reply_only_description: None,
+        },
+    ];
+
+    fn spec(self) -> &'static BoardToolSpec {
+        match self {
+            Self::GetOverview => &Self::SPECS[0],
+            Self::GetTask => &Self::SPECS[1],
+            Self::CreateTask => &Self::SPECS[2],
+            Self::UpdateTask => &Self::SPECS[3],
+            Self::MoveTaskStatus => &Self::SPECS[4],
+            Self::AddComment => &Self::SPECS[5],
+            Self::AddEvidence => &Self::SPECS[6],
+            Self::CreateRequest => &Self::SPECS[7],
+            Self::CreateMilestone => &Self::SPECS[8],
+            Self::UpdateMilestone => &Self::SPECS[9],
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        self.spec().name
+    }
+
+    fn is_visible_to(self, principal: &McpPrincipal) -> bool {
+        match self {
+            Self::GetOverview => {
+                principal.has_permission(McpPermission::BoardTasksRead)
+                    && principal.has_permission(McpPermission::BoardMilestonesRead)
+            }
+            Self::GetTask => principal.has_permission(McpPermission::BoardTasksRead),
+            Self::CreateTask => principal.has_permission(McpPermission::BoardTasksCreate),
+            Self::UpdateTask => {
+                principal.has_permission(McpPermission::BoardTasksEditFields)
+                    || principal.has_permission(McpPermission::BoardTasksSetTrack)
+            }
+            Self::MoveTaskStatus => principal.has_permission(McpPermission::BoardTasksMoveStatus),
+            Self::AddComment => {
+                principal.has_permission(McpPermission::BoardCommentsCreate)
+                    || principal.has_permission(McpPermission::BoardCommentsReply)
+            }
+            Self::AddEvidence => principal.has_permission(McpPermission::BoardEvidenceWrite),
+            Self::CreateRequest => principal.has_permission(McpPermission::BoardRequestsCreate),
+            Self::CreateMilestone | Self::UpdateMilestone => {
+                principal.has_permission(McpPermission::BoardMilestonesWrite)
+            }
+        }
+    }
+
+    fn definition(self, principal: &McpPrincipal) -> ToolDefinition {
+        let spec = self.spec();
+        let reply_only = !principal.has_permission(McpPermission::BoardCommentsCreate);
+        let description = if reply_only {
+            spec.reply_only_description.unwrap_or(spec.description)
+        } else {
+            spec.description
+        };
+        let input_schema = match self {
+            Self::GetOverview => schema_get_overview(),
+            Self::GetTask => schema_get_task(),
+            Self::CreateTask => schema_create_task(principal),
+            Self::UpdateTask => schema_update_task(principal),
+            Self::MoveTaskStatus => schema_move_task_status(principal),
+            Self::AddComment => schema_add_comment(reply_only),
+            Self::AddEvidence => schema_add_evidence(),
+            Self::CreateRequest => schema_create_request(),
+            Self::CreateMilestone => schema_create_milestone(),
+            Self::UpdateMilestone => schema_update_milestone(),
+        };
+        ToolDefinition {
+            name: spec.name,
+            description,
+            input_schema,
+        }
+    }
+}
+
+impl FromStr for BoardTool {
+    type Err = ();
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::SPECS
+            .iter()
+            .find(|spec| spec.name == raw)
+            .map(|spec| spec.tool)
+            .ok_or(())
+    }
+}
+
+enum ToolCallError {
+    ToolNotAllowed(BoardTool),
+    MissingPermission(McpPermission),
+    InvalidArgs(serde_json::Error),
+    InvalidStatus(TaskStatusParseError),
+    InvalidTrack(TaskTrackParseError),
+    InvalidEvidenceKind(TaskEvidenceKindParseError),
+    Title(BoardTextRejection),
+    Description(BoardTextRejection),
+    Author(AuthorLabelRejection),
+    Comment(TaskCommentRejection),
+    Evidence(TaskEvidenceRejection),
+    Request(TaskRequestRejection),
+    NoFieldsToUpdate,
+    ReplyRequiresParentComment,
+    TrackNotAllowedForCreate(TaskTrack),
+    TrackNotAllowedForUpdate(TaskTrack),
+    TargetStatusNotAllowed(TaskStatus),
+    TaskNotFound,
+    Store(StoreError),
+    StorageJoin(task::JoinError),
+    SerializeOutput(serde_json::Error),
+}
+
+impl ToolCallError {
+    fn into_tool_result(self) -> CallToolResult {
+        match &self {
+            Self::StorageJoin(err) => {
+                error!(%err, "MCP board storage task ended abnormally");
+            }
+            Self::SerializeOutput(err) => {
+                error!(%err, "failed to serialize MCP tool output");
+            }
+            Self::Store(err) if is_unexpected_store_error(err) => {
+                error!(%err, "MCP board storage operation failed");
+            }
+            _ => {}
+        }
+        CallToolResult::error(self.to_string())
+    }
+}
+
+fn is_unexpected_store_error(err: &StoreError) -> bool {
+    !matches!(
+        err,
+        StoreError::ProjectNotFound { .. }
+            | StoreError::MilestoneNotFound { .. }
+            | StoreError::TaskNotFound { .. }
+            | StoreError::TaskWriteRefused(_)
+            | StoreError::ParentTaskNotFound { .. }
+            | StoreError::ParentCommentNotFound { .. }
+            | StoreError::CannotNestSelf { .. }
+            | StoreError::CannotNestUnderSubtask { .. }
+            | StoreError::CannotNestTaskWithChildren { .. }
+    )
+}
+
+impl fmt::Display for ToolCallError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ToolNotAllowed(tool) => write!(
+                formatter,
+                "Permission denied: tool '{}' is not available for your session.",
+                tool.as_str()
+            ),
+            Self::MissingPermission(permission) => {
+                write!(formatter, "Permission denied: missing '{permission}'.")
+            }
+            Self::InvalidArgs(err) => write!(formatter, "Invalid tool arguments: {err}"),
+            Self::InvalidStatus(err) => write!(
+                formatter,
+                "{err}. Status must be one of: recorded, ready, in_progress, in_review, done."
+            ),
+            Self::InvalidTrack(err) => {
+                write!(
+                    formatter,
+                    "{err}. Track must be one of: manual, orchestrated."
+                )
+            }
+            Self::InvalidEvidenceKind(err) => write!(
+                formatter,
+                "{err}. Evidence kind must be one of: command, file, link, note."
+            ),
+            Self::Title(BoardTextRejection::Empty) => formatter.write_str("Title cannot be empty."),
+            Self::Title(BoardTextRejection::TooLong { max_chars }) => {
+                write!(formatter, "Title must be at most {max_chars} characters.")
+            }
+            Self::Description(BoardTextRejection::Empty) => {
+                formatter.write_str("Description cannot be empty.")
+            }
+            Self::Description(BoardTextRejection::TooLong { max_chars }) => {
+                write!(
+                    formatter,
+                    "Description must be at most {max_chars} characters."
+                )
+            }
+            Self::Author(err) => err.fmt(formatter),
+            Self::Comment(err) => err.fmt(formatter),
+            Self::Evidence(err) => err.fmt(formatter),
+            Self::Request(err) => err.fmt(formatter),
+            Self::NoFieldsToUpdate => formatter.write_str("No fields specified to update."),
+            Self::ReplyRequiresParentComment => formatter.write_str(
+                "Your session may only reply to existing comments (provide parent_comment_id).",
+            ),
+            Self::TrackNotAllowedForCreate(track) => write!(
+                formatter,
+                "Your session is not allowed to create tasks on the '{track}' track."
+            ),
+            Self::TrackNotAllowedForUpdate(track) => write!(
+                formatter,
+                "Your session is not allowed to set task track to '{track}'."
+            ),
+            Self::TargetStatusNotAllowed(status) => write!(
+                formatter,
+                "Your session is not allowed to move tasks to status '{status}'."
+            ),
+            Self::TaskNotFound => formatter.write_str("Task not found."),
+            Self::Store(err) => format_store_error(err, formatter),
+            Self::StorageJoin(_) => formatter.write_str("Storage task failed."),
+            Self::SerializeOutput(_) => formatter.write_str("Failed to format tool output."),
+        }
+    }
+}
+
+fn format_store_error(err: &StoreError, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match err {
+        StoreError::ProjectNotFound { .. } => formatter.write_str("Project not found."),
+        StoreError::MilestoneNotFound { .. } => formatter.write_str("Milestone not found."),
+        StoreError::TaskNotFound { .. } => formatter.write_str("Task not found."),
+        StoreError::TaskWriteRefused(TaskWriteRefusal::TrackNotAllowed { id, track }) => write!(
+            formatter,
+            "Your session is not allowed to modify task #{id} on the '{track}' track."
+        ),
+        StoreError::TaskWriteRefused(TaskWriteRefusal::StatusTransitionNotAllowed {
+            id,
+            from,
+            to,
+        }) => write!(
+            formatter,
+            "Your session is not allowed to move task #{id} from '{from}' to '{to}'."
+        ),
+        StoreError::ParentTaskNotFound { .. } => formatter.write_str("Parent task not found."),
+        StoreError::ParentCommentNotFound { .. } => {
+            formatter.write_str("Parent comment not found on this task.")
+        }
+        StoreError::CannotNestSelf { .. } => {
+            formatter.write_str("A task cannot be nested under itself.")
+        }
+        StoreError::CannotNestUnderSubtask { .. } => {
+            formatter.write_str("A task cannot be nested under a sub-task.")
+        }
+        StoreError::CannotNestTaskWithChildren { .. } => {
+            formatter.write_str("A task with sub-tasks cannot be nested.")
+        }
+        _ => formatter.write_str("Board storage operation failed."),
+    }
+}
+
+#[must_use]
+pub fn list_tools(principal: &McpPrincipal) -> Vec<ToolDefinition> {
+    BoardTool::SPECS
+        .iter()
+        .map(|spec| spec.tool)
+        .filter(|tool| tool.is_visible_to(principal))
+        .map(|tool| tool.definition(principal))
+        .collect()
+}
+
+pub async fn call_tool(
+    context: &ServerContext,
+    principal: &McpPrincipal,
+    name: &str,
+    arguments: Option<Value>,
+) -> ToolInvocation {
+    let Ok(tool) = name.parse::<BoardTool>() else {
+        return ToolInvocation::UnknownTool(name.to_owned());
+    };
+    if !tool.is_visible_to(principal) {
+        return ToolInvocation::Result(ToolCallError::ToolNotAllowed(tool).into_tool_result());
+    }
+    let outcome = match tool {
+        BoardTool::GetOverview => handle_get_overview(context, principal, arguments).await,
+        BoardTool::GetTask => handle_get_task(context, principal, arguments).await,
+        BoardTool::CreateTask => handle_create_task(context, principal, arguments).await,
+        BoardTool::UpdateTask => handle_update_task(context, principal, arguments).await,
+        BoardTool::MoveTaskStatus => handle_move_task_status(context, principal, arguments).await,
+        BoardTool::AddComment => handle_add_comment(context, principal, arguments).await,
+        BoardTool::AddEvidence => handle_add_evidence(context, principal, arguments).await,
+        BoardTool::CreateRequest => handle_create_request(context, principal, arguments).await,
+        BoardTool::CreateMilestone => handle_create_milestone(context, principal, arguments).await,
+        BoardTool::UpdateMilestone => handle_update_milestone(context, principal, arguments).await,
+    };
+    ToolInvocation::Result(match outcome {
+        Ok(result) => result,
+        Err(err) => err.into_tool_result(),
+    })
+}
+
+async fn handle_get_overview(
+    context: &ServerContext,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    require_permission(principal, McpPermission::BoardTasksRead)?;
+    require_permission(principal, McpPermission::BoardMilestonesRead)?;
+    let args: GetOverviewArgs = parse_args(arguments)?;
+    let status_filter = args.status.as_deref().map(parse_status).transpose()?;
+    let track_filter = match args.track.as_deref() {
+        None => TrackFilter::AllowedByPrincipal,
+        Some("all") => TrackFilter::All,
+        Some(raw) => TrackFilter::Exact(parse_track(raw)?),
+    };
+    let milestone_filter = args.milestone_id.map(MilestoneId::new);
+
+    let store = Arc::clone(&context.store);
+    let project_id = principal.project_id.clone();
+    let board = run_store(move || store.load_board(&project_id)).await?;
+    let keys = compute_task_keys(&board.tasks);
+    let counts = compute_task_counts(&board, principal);
+
+    let milestones = board.milestones.iter().map(MilestoneOutput::from).collect();
+    let tasks = board
+        .tasks
+        .iter()
+        .filter(|task| status_filter.is_none_or(|wanted| task.status == wanted))
+        .filter(|task| match track_filter {
+            TrackFilter::All => true,
+            TrackFilter::AllowedByPrincipal => principal.allows_track(task.track),
+            TrackFilter::Exact(wanted) => task.track == wanted,
+        })
+        .filter(|task| milestone_filter.is_none_or(|wanted| task.milestone_id == Some(wanted)))
+        .map(|task| {
+            let count = counts.get(&task.id).copied().unwrap_or_default();
+            OverviewTaskOutput {
+                id: task.id.as_i64(),
+                key: keys
+                    .get(&task.id)
+                    .cloned()
+                    .unwrap_or_else(|| task.id.display_key()),
+                title: task.title.clone(),
+                status: task.status.as_str(),
+                track: task.track.as_str(),
+                milestone_id: task.milestone_id.map(MilestoneId::as_i64),
+                parent_task_id: task.parent_task_id.map(TaskId::as_i64),
+                subtask_count: count.subtasks,
+                comment_count: count.comments,
+                evidence_count: count.evidence,
+                open_request_count: count.open_requests,
+                relation_count: count.relations,
+            }
+        })
+        .collect();
+
+    encode_json_result(&OverviewOutput { milestones, tasks })
+}
+
+async fn handle_get_task(
+    context: &ServerContext,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    require_permission(principal, McpPermission::BoardTasksRead)?;
+    let args: GetTaskArgs = parse_args(arguments)?;
+    let task_id = TaskId::new(args.task_id);
+
+    let store = Arc::clone(&context.store);
+    let project_id = principal.project_id.clone();
+    let board = run_store(move || store.load_board(&project_id)).await?;
+    let keys = compute_task_keys(&board.tasks);
+    let task = board
+        .tasks
+        .iter()
+        .find(|candidate| candidate.id == task_id)
+        .ok_or(ToolCallError::TaskNotFound)?;
+
+    let subtasks = board
+        .tasks
+        .iter()
+        .filter(|candidate| candidate.parent_task_id == Some(task_id))
+        .map(|child| SubtaskOutput {
+            id: child.id.as_i64(),
+            key: keys
+                .get(&child.id)
+                .cloned()
+                .unwrap_or_else(|| child.id.display_key()),
+            title: child.title.clone(),
+            status: child.status.as_str(),
+            track: child.track.as_str(),
+            milestone_id: child.milestone_id.map(MilestoneId::as_i64),
+        })
+        .collect();
+    let relations = board
+        .task_relations
+        .iter()
+        .filter(|rel| rel.from_task_id == task_id || rel.to_task_id == task_id)
+        .map(RelationOutput::from)
+        .collect();
+    let snippets = board
+        .task_snippets
+        .iter()
+        .filter(|snippet| snippet.task_id == task_id)
+        .map(SnippetOutput::from)
+        .collect();
+    let drafts = board
+        .drafts
+        .iter()
+        .filter(|draft| draft.target.task_id() == Some(task_id))
+        .map(DraftOutput::from)
+        .collect();
+    let comments = principal
+        .has_permission(McpPermission::BoardCommentsRead)
+        .then(|| {
+            board
+                .comments
+                .iter()
+                .filter(|comment| comment.task_id == task_id)
+                .map(CommentOutput::from)
+                .collect()
+        });
+    let evidence = principal
+        .has_permission(McpPermission::BoardEvidenceRead)
+        .then(|| {
+            board
+                .evidence
+                .iter()
+                .filter(|item| item.task_id == task_id)
+                .map(EvidenceOutput::from)
+                .collect()
+        });
+    let requests = principal
+        .has_permission(McpPermission::BoardRequestsRead)
+        .then(|| {
+            board
+                .requests
+                .iter()
+                .filter(|req| req.task_id == task_id)
+                .map(RequestOutput::from)
+                .collect()
+        });
+
+    encode_json_result(&TaskDetailOutput {
+        id: task.id.as_i64(),
+        key: keys
+            .get(&task.id)
+            .cloned()
+            .unwrap_or_else(|| task.id.display_key()),
+        title: task.title.clone(),
+        description: task.description.clone(),
+        status: task.status.as_str(),
+        track: task.track.as_str(),
+        milestone_id: task.milestone_id.map(MilestoneId::as_i64),
+        parent_task_id: task.parent_task_id.map(TaskId::as_i64),
+        created_at: task.created_at,
+        updated_at: task.updated_at,
+        subtasks,
+        relations,
+        snippets,
+        drafts,
+        comments,
+        evidence,
+        requests,
+    })
+}
+
+async fn handle_create_task(
+    context: &ServerContext,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    require_permission(principal, McpPermission::BoardTasksCreate)?;
+    let args: CreateTaskArgs = parse_args(arguments)?;
+    let title = validate_board_title(&args.title).map_err(ToolCallError::Title)?;
+    let description = validate_board_description(args.description.as_deref().unwrap_or(""))
+        .map_err(ToolCallError::Description)?;
+    let track = match args.track.as_deref() {
+        Some(raw) => parse_track(raw)?,
+        None => TaskTrack::Manual,
+    };
+    if track == TaskTrack::Orchestrated {
+        require_permission(principal, McpPermission::BoardTasksSetTrack)?;
+    }
+    if !principal.allows_track(track) {
+        return Err(ToolCallError::TrackNotAllowedForCreate(track));
+    }
+    let status = match args.status.as_deref() {
+        Some(raw) => parse_status(raw)?,
+        None => TaskStatus::Recorded,
+    };
+    if !principal.allows_target_status(status) {
+        return Err(ToolCallError::TargetStatusNotAllowed(status));
+    }
+
+    let input = NewTask {
+        project_id: principal.project_id.clone(),
+        parent_task_id: args.parent_task_id.map(TaskId::new),
+        milestone_id: args.milestone_id.map(MilestoneId::new),
+        title,
+        description,
+        status,
+        track,
+    };
+    let store = Arc::clone(&context.store);
+    let (created, rank) = run_store(move || {
+        let task = store.create_task(&input)?;
+        let rank = match task.parent_task_id {
+            Some(parent_id) => store.subtask_rank(parent_id, task.id)?,
+            None => None,
+        };
+        Ok((task, rank))
+    })
+    .await?;
+
+    encode_json_result(&TaskMutationOutput::from_task(&created, rank))
+}
+
+async fn handle_update_task(
+    context: &ServerContext,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    let args: UpdateTaskArgs = parse_args(arguments)?;
+    let edits_fields = args.title.is_some()
+        || args.description.is_some()
+        || args.milestone_id.is_changed()
+        || args.parent_task_id.is_changed();
+    if !edits_fields && args.status.is_none() && args.track.is_none() {
+        return Err(ToolCallError::NoFieldsToUpdate);
+    }
+    if edits_fields {
+        require_permission(principal, McpPermission::BoardTasksEditFields)?;
+    }
+    let title = args
+        .title
+        .as_deref()
+        .map(validate_board_title)
+        .transpose()
+        .map_err(ToolCallError::Title)?;
+    let description = args
+        .description
+        .as_deref()
+        .map(validate_board_description)
+        .transpose()
+        .map_err(ToolCallError::Description)?;
+    let status = match args.status.as_deref() {
+        Some(raw) => {
+            require_permission(principal, McpPermission::BoardTasksMoveStatus)?;
+            let parsed = parse_status(raw)?;
+            if !principal.allows_target_status(parsed) {
+                return Err(ToolCallError::TargetStatusNotAllowed(parsed));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let track = match args.track.as_deref() {
+        Some(raw) => {
+            require_permission(principal, McpPermission::BoardTasksSetTrack)?;
+            let parsed = parse_track(raw)?;
+            if !principal.allows_track(parsed) {
+                return Err(ToolCallError::TrackNotAllowedForUpdate(parsed));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let task_id = TaskId::new(args.task_id);
+    let guard = principal.task_write_guard(status.is_some());
+    let patch = TaskPatch {
+        title,
+        description,
+        status,
+        track,
+        milestone_id: args.milestone_id.into_field_patch(MilestoneId::new),
+        parent_task_id: args.parent_task_id.into_field_patch(TaskId::new),
+    };
+    let store = Arc::clone(&context.store);
+    let (updated, rank) = run_store(move || {
+        let updated = store.update_task(task_id, &patch, Some(&guard))?;
+        let rank = match updated.parent_task_id {
+            Some(parent_id) => store.subtask_rank(parent_id, updated.id)?,
+            None => None,
+        };
+        Ok((updated, rank))
+    })
+    .await?;
+
+    encode_json_result(&TaskMutationOutput::from_task(&updated, rank))
+}
+
+async fn handle_move_task_status(
+    context: &ServerContext,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    require_permission(principal, McpPermission::BoardTasksMoveStatus)?;
+    let args: MoveTaskStatusArgs = parse_args(arguments)?;
+    let status = parse_status(&args.status)?;
+    if !principal.allows_target_status(status) {
+        return Err(ToolCallError::TargetStatusNotAllowed(status));
+    }
+
+    let task_id = TaskId::new(args.task_id);
+    let guard = principal.task_write_guard(true);
+    let patch = TaskPatch {
+        status: Some(status),
+        ..TaskPatch::default()
+    };
+    let store = Arc::clone(&context.store);
+    let (updated, rank) = run_store(move || {
+        let updated = store.update_task(task_id, &patch, Some(&guard))?;
+        let rank = match updated.parent_task_id {
+            Some(parent_id) => store.subtask_rank(parent_id, updated.id)?,
+            None => None,
+        };
+        Ok((updated, rank))
+    })
+    .await?;
+
+    encode_json_result(&TaskMutationOutput::from_task(&updated, rank))
+}
+
+async fn handle_add_comment(
+    context: &ServerContext,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    let args: AddCommentArgs = parse_args(arguments)?;
+    if args.parent_comment_id.is_some() {
+        require_permission(principal, McpPermission::BoardCommentsReply)?;
+    } else if !principal.has_permission(McpPermission::BoardCommentsCreate) {
+        return Err(ToolCallError::ReplyRequiresParentComment);
+    }
+
+    let author = BoardAuthor::new(AuthorKind::Agent, &principal.author_label)
+        .map_err(ToolCallError::Author)?;
+    let input = NewTaskComment::new(
+        args.parent_comment_id.map(TaskCommentId::new),
+        author,
+        args.body,
+    )
+    .map_err(ToolCallError::Comment)?;
+    let task_id = TaskId::new(args.task_id);
+    let guard = principal.task_write_guard(false);
+    let store = Arc::clone(&context.store);
+    let created =
+        run_store(move || store.create_task_comment(task_id, &input, Some(&guard))).await?;
+
+    encode_json_result(&CommentOutput::from(&created))
+}
+
+async fn handle_add_evidence(
+    context: &ServerContext,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    require_permission(principal, McpPermission::BoardEvidenceWrite)?;
+    let args: AddEvidenceArgs = parse_args(arguments)?;
+    let kind = args
+        .kind
+        .parse::<TaskEvidenceKind>()
+        .map_err(ToolCallError::InvalidEvidenceKind)?;
+    let author = BoardAuthor::new(AuthorKind::Agent, &principal.author_label)
+        .map_err(ToolCallError::Author)?;
+    let input = NewTaskEvidence::new(
+        kind,
+        &args.title,
+        args.summary.unwrap_or_default(),
+        args.reference.as_deref().unwrap_or(""),
+        author,
+    )
+    .map_err(ToolCallError::Evidence)?;
+    let task_id = TaskId::new(args.task_id);
+    let guard = principal.task_write_guard(false);
+    let store = Arc::clone(&context.store);
+    let created =
+        run_store(move || store.create_task_evidence(task_id, &input, Some(&guard))).await?;
+
+    encode_json_result(&EvidenceOutput::from(&created))
+}
+
+async fn handle_create_request(
+    context: &ServerContext,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    require_permission(principal, McpPermission::BoardRequestsCreate)?;
+    let args: CreateRequestArgs = parse_args(arguments)?;
+    let author = BoardAuthor::new(AuthorKind::Agent, &principal.author_label)
+        .map_err(ToolCallError::Author)?;
+    let input = NewTaskRequest::new(&args.question, author).map_err(ToolCallError::Request)?;
+    let task_id = TaskId::new(args.task_id);
+    let guard = principal.task_write_guard(false);
+    let store = Arc::clone(&context.store);
+    let created =
+        run_store(move || store.create_task_request(task_id, &input, Some(&guard))).await?;
+
+    encode_json_result(&RequestOutput::from(&created))
+}
+
+async fn handle_create_milestone(
+    context: &ServerContext,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    require_permission(principal, McpPermission::BoardMilestonesWrite)?;
+    let args: CreateMilestoneArgs = parse_args(arguments)?;
+    let title = validate_board_title(&args.title).map_err(ToolCallError::Title)?;
+    let description = validate_board_description(args.description.as_deref().unwrap_or(""))
+        .map_err(ToolCallError::Description)?;
+    let input = NewMilestone {
+        project_id: principal.project_id.clone(),
+        title,
+        description,
+    };
+    let store = Arc::clone(&context.store);
+    let created = run_store(move || store.create_milestone(&input)).await?;
+
+    encode_json_result(&MilestoneOutput::from(&created))
+}
+
+async fn handle_update_milestone(
+    context: &ServerContext,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    require_permission(principal, McpPermission::BoardMilestonesWrite)?;
+    let args: UpdateMilestoneArgs = parse_args(arguments)?;
+    if args.title.is_none() && args.description.is_none() {
+        return Err(ToolCallError::NoFieldsToUpdate);
+    }
+    let title = args
+        .title
+        .as_deref()
+        .map(validate_board_title)
+        .transpose()
+        .map_err(ToolCallError::Title)?;
+    let description = args
+        .description
+        .as_deref()
+        .map(validate_board_description)
+        .transpose()
+        .map_err(ToolCallError::Description)?;
+    let milestone_id = MilestoneId::new(args.milestone_id);
+    let expected_project = principal.project_id.clone();
+    let patch = MilestonePatch { title, description };
+    let store = Arc::clone(&context.store);
+    let updated =
+        run_store(move || store.update_milestone(milestone_id, Some(&expected_project), &patch))
+            .await?;
+
+    encode_json_result(&MilestoneOutput::from(&updated))
+}
+
+fn encode_json_result<T: serde::Serialize>(value: &T) -> Result<CallToolResult, ToolCallError> {
+    CallToolResult::json_ok(value).map_err(ToolCallError::SerializeOutput)
+}
+
+async fn run_store<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, ToolCallError> {
+    task::spawn_blocking(work)
+        .await
+        .map_err(ToolCallError::StorageJoin)?
+        .map_err(ToolCallError::Store)
+}
+
+fn require_permission(
+    principal: &McpPrincipal,
+    permission: McpPermission,
+) -> Result<(), ToolCallError> {
+    if principal.has_permission(permission) {
+        Ok(())
+    } else {
+        Err(ToolCallError::MissingPermission(permission))
+    }
+}
+
+fn parse_args<T: DeserializeOwned>(arguments: Option<Value>) -> Result<T, ToolCallError> {
+    let raw = arguments.unwrap_or_else(|| Value::Object(Map::new()));
+    serde_json::from_value(raw).map_err(ToolCallError::InvalidArgs)
+}
+
+fn parse_status(raw: &str) -> Result<TaskStatus, ToolCallError> {
+    raw.parse::<TaskStatus>()
+        .map_err(ToolCallError::InvalidStatus)
+}
+
+fn parse_track(raw: &str) -> Result<TaskTrack, ToolCallError> {
+    raw.parse::<TaskTrack>()
+        .map_err(ToolCallError::InvalidTrack)
+}
+
+#[derive(Clone, Copy)]
+enum TrackFilter {
+    All,
+    AllowedByPrincipal,
+    Exact(TaskTrack),
+}
+
+#[derive(Default, Clone, Copy)]
+struct TaskCounts {
+    subtasks: usize,
+    comments: usize,
+    evidence: usize,
+    open_requests: usize,
+    relations: usize,
+}
+
+fn compute_task_keys(tasks: &[Task]) -> HashMap<TaskId, String> {
+    let mut keys = HashMap::with_capacity(tasks.len());
+    let mut child_rank: HashMap<TaskId, usize> = HashMap::new();
+    for task in tasks {
+        let key = match task.parent_task_id {
+            Some(parent_id) => {
+                let rank = child_rank.entry(parent_id).or_insert(0);
+                *rank += 1;
+                TaskId::subtask_key(parent_id, *rank)
+            }
+            None => task.id.display_key(),
+        };
+        if keys.insert(task.id, key).is_some() {
+            error!(
+                task_id = task.id.as_i64(),
+                "duplicate task id in board snapshot"
+            );
+        }
+    }
+    keys
+}
+
+fn compute_task_counts(
+    board: &ProjectBoard,
+    principal: &McpPrincipal,
+) -> HashMap<TaskId, TaskCounts> {
+    let mut counts: HashMap<TaskId, TaskCounts> = HashMap::with_capacity(board.tasks.len());
+    for task in &board.tasks {
+        if let Some(parent_id) = task.parent_task_id {
+            counts.entry(parent_id).or_default().subtasks += 1;
+        }
+    }
+    if principal.has_permission(McpPermission::BoardCommentsRead) {
+        for comment in &board.comments {
+            counts.entry(comment.task_id).or_default().comments += 1;
+        }
+    }
+    if principal.has_permission(McpPermission::BoardEvidenceRead) {
+        for item in &board.evidence {
+            counts.entry(item.task_id).or_default().evidence += 1;
+        }
+    }
+    if principal.has_permission(McpPermission::BoardRequestsRead) {
+        for request in &board.requests {
+            if request.status == TaskRequestStatus::Open {
+                counts.entry(request.task_id).or_default().open_requests += 1;
+            }
+        }
+    }
+    for relation in &board.task_relations {
+        counts.entry(relation.from_task_id).or_default().relations += 1;
+        counts.entry(relation.to_task_id).or_default().relations += 1;
+    }
+    counts
+}

@@ -130,6 +130,7 @@ fn save_upload(config: &ClipboardConfig, req: &VmFileWriteRequest) -> Result<Pat
         inner: &mut file,
         bytes_written: 0,
         last_byte: None,
+        max_bytes: None,
     };
     decode_chunked_stream(&mut reader, &mut tracker)?;
     file.sync_all().map_err(|source| ShimError::SaveUpload {
@@ -219,7 +220,8 @@ fn open_upload_stream(
         &format!("/receive/{}", percent_encode(request_id)),
     );
     let host_header = format_host_header(&config.url);
-    let mut stream = connect_bridge_with_timeout(&config.url, FILE_STREAM_TIMEOUT, IO_TIMEOUT)?;
+    let mut stream =
+        connect_bridge_with_timeout(&config.url, Some(FILE_STREAM_TIMEOUT), Some(IO_TIMEOUT))?;
     let req = format!(
         "GET {full_path} HTTP/1.1\r\n\
          Host: {host_header}\r\n\

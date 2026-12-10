@@ -294,6 +294,10 @@
           ${./crates/clipboard-shim/src/bin/beamshift_vm_filesd.rs} \
           --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
           -o "$out/bin/beamshift-vm-filesd"
+        rustc --edition 2024 -O --crate-name beamshift_mcp_stdio \
+          ${./crates/clipboard-shim/src/bin/beamshift_mcp_stdio.rs} \
+          --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
+          -o "$out/bin/beamshift-mcp-stdio"
       '';
 
       beamshiftWebDepsFor = pkgs:
@@ -513,6 +517,23 @@
           shim = beamshiftClipboardShimFor pkgs;
           vmLib = agentic-vm.lib.perSystem.${system};
           cc10xBase = (claude-code-10x.packages.${system} or { }).claude-base or null;
+          jsonFormat = pkgs.formats.json { };
+          beamshiftCcMcpConfig = jsonFormat.generate "beamshift-cc-mcp.json" {
+            mcpServers.beamshift.command = "beamshift-mcp-stdio";
+          };
+          beamshiftAgyPluginJson = jsonFormat.generate "beamshift-agy-plugin.json" {
+            name = "beamshift";
+            displayName = "beamshift";
+            description = "Beamshift project board MCP server.";
+          };
+          beamshiftAgyMcpConfigJson = jsonFormat.generate "beamshift-agy-mcp-config.json" {
+            mcpServers.beamshift.command = "beamshift-mcp-stdio";
+          };
+          beamshiftAgyMcpPlugin = pkgs.runCommand "beamshift-agy-mcp-plugin" { } ''
+            mkdir -p "$out"
+            cp "${beamshiftAgyPluginJson}" "$out/plugin.json"
+            cp "${beamshiftAgyMcpConfigJson}" "$out/mcp_config.json"
+          '';
           clipboardLaunchExt = pkgs.writeShellApplication {
             name = "beamshift-clipboard-launch";
             runtimeInputs = [ pkgs.coreutils ];
@@ -521,6 +542,42 @@
               if [ -n "''${BEAMSHIFT_CLIPBOARD_HOST_FILE-}" ] && [ -r "$BEAMSHIFT_CLIPBOARD_HOST_FILE" ]; then
                 cp "$BEAMSHIFT_CLIPBOARD_HOST_FILE" "$DATA_DIR/beamshift-clipboard.json"
                 chmod 600 "$DATA_DIR/beamshift-clipboard.json"
+              fi
+            '';
+          };
+          mcpLaunchExt = pkgs.writeShellApplication {
+            name = "beamshift-mcp-launch";
+            runtimeInputs = [ pkgs.coreutils pkgs.jq ];
+            text = ''
+              DATA_DIR="$3"
+              emit() {
+                local IFS=$'\t'
+                echo "$*"
+              }
+              if [ -n "''${BEAMSHIFT_MCP_HOST_FILE-}" ] && [ -r "$BEAMSHIFT_MCP_HOST_FILE" ]; then
+                cp "$BEAMSHIFT_MCP_HOST_FILE" "$DATA_DIR/beamshift-mcp.json"
+                chmod 600 "$DATA_DIR/beamshift-mcp.json"
+
+                emit rule ro "$HOME/.gemini/config/plugins/beamshift" "${beamshiftAgyMcpPlugin}"
+
+                PI_AGENT_DIR="''${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+                PI_HOST_MCP="$PI_AGENT_DIR/mcp.json"
+                PI_MERGED_MCP="$DATA_DIR/pi-mcp.json"
+                PI_BEAMSHIFT_ENTRY='{"beamshift":{"command":"beamshift-mcp-stdio","exposure":"direct","description":"Beamshift project board tools"}}'
+                if [ -r "$PI_HOST_MCP" ]; then
+                  if jq -e 'type == "object" and ((.mcpServers == null) or (.mcpServers | type == "object"))' "$PI_HOST_MCP" >/dev/null 2>&1; then
+                    jq --argjson entry "$PI_BEAMSHIFT_ENTRY" \
+                      '.mcpServers = ((.mcpServers // {}) + $entry)' \
+                      "$PI_HOST_MCP" > "$PI_MERGED_MCP"
+                  else
+                    echo "beamshift-mcp-launch: ignoring malformed $PI_HOST_MCP (expected object with object .mcpServers)" >&2
+                    jq -n --argjson entry "$PI_BEAMSHIFT_ENTRY" '{mcpServers: $entry}' > "$PI_MERGED_MCP"
+                  fi
+                else
+                  jq -n --argjson entry "$PI_BEAMSHIFT_ENTRY" '{mcpServers: $entry}' > "$PI_MERGED_MCP"
+                fi
+                chmod 600 "$PI_MERGED_MCP"
+                emit rule ro "$PI_AGENT_DIR/mcp.json" "$PI_MERGED_MCP"
               fi
             '';
           };
@@ -560,7 +617,38 @@
                 - To show the user an HTML draft, image, document, or project file, print its full path or a clickable `file://` link directly in chat or terminal output. Beamshift opens clicked paths as in-browser previews.
                 - Clipboard tools (`wl-copy`, `wl-paste`) and file transfers go through Beamshift's browser bridge.
                 - Use `hostdo` only for commands that must run on the host (such as `git push` or host administration), never to launch a host browser.
+                - When this VM belongs to a project, the `beamshift` MCP server exposes that project's Board tools. Use it to inspect task details, reply to existing task comment threads, attach verification evidence, open clarifying requests, and move manual tasks through your permitted statuses.
               '';
+            };
+          mcpGuestModule = { config, lib, pkgs, ... }:
+            let
+              mcpConfigPath = "${config.isolatedVm.runtimeDir}/beamshift-mcp.json";
+              hasCc = builtins.hasAttr "cc" vmLib.harnesses;
+              ccCfg = config.agenticVm.cc;
+              ccVmHostPlugin = pkgs.runCommand "beamshift-cc-vm-host-plugin" { } ''
+                cp -r ${agentic-vm}/harnesses/cc/vm-host $out
+                chmod -R u+w $out
+                cp -r ${config.isolatedVm.reportLibrary} $out/hooks/report
+              '';
+              ccEntrypoint = pkgs.writeShellApplication {
+                name = "beamshift-cc-entrypoint";
+                runtimeInputs = [ pkgs.coreutils ];
+                text = builtins.readFile "${agentic-vm}/harnesses/cc/entrypoint.sh";
+              };
+              ccStart = pkgs.writeShellScript "beamshift-cc" ''
+                export CLAUDE_CODE_PLUGIN_DIRS="${ccVmHostPlugin}''${CLAUDE_CODE_PLUGIN_DIRS:+:$CLAUDE_CODE_PLUGIN_DIRS}"
+                mcp_args=()
+                if [ -r "${mcpConfigPath}" ]; then
+                  mcp_args=(--mcp-config "${beamshiftCcMcpConfig}")
+                fi
+                exec ${lib.getExe ccEntrypoint} ${lib.getExe ccCfg.package} ${config.agenticVm.promptFile} \
+                  --dangerously-skip-permissions "''${mcp_args[@]}" "$@"
+              '';
+            in
+            {
+              environment.variables.BEAMSHIFT_MCP_CONFIG = mcpConfigPath;
+            } // lib.optionalAttrs hasCc {
+              agenticVm.harnesses.cc.command = lib.mkForce ccStart;
             };
           cc10xGuestModule = { config, lib, pkgs, ... }:
             let
@@ -581,8 +669,12 @@
               };
               start = pkgs.writeShellScript "beamshift-10x" ''
                 export CLAUDE_CODE_PLUGIN_DIRS="${vmHostPlugin}''${CLAUDE_CODE_PLUGIN_DIRS:+:$CLAUDE_CODE_PLUGIN_DIRS}"
+                mcp_args=()
+                if [ -r "${config.isolatedVm.runtimeDir}/beamshift-mcp.json" ]; then
+                  mcp_args=(--mcp-config "${beamshiftCcMcpConfig}")
+                fi
                 exec ${lib.getExe entrypoint} ${lib.getExe cc10xPkg} ${config.agenticVm.promptFile} \
-                  --dangerously-skip-permissions "$@"
+                  --dangerously-skip-permissions "''${mcp_args[@]}" "$@"
               '';
               runningExecutable = pkgs.runCommand "beamshift-10x-executable" { } ''
                 bin=${cc10xPkg}/bin
@@ -612,8 +704,9 @@
           guestModules = [
             clipboardGuestModule
             beamshiftPromptGuestModule
+            mcpGuestModule
           ] ++ pkgs.lib.optional (cc10xBase != null) cc10xGuestModule;
-          launchExtensions = [ clipboardLaunchExt ];
+          launchExtensions = [ clipboardLaunchExt mcpLaunchExt ];
         }).launcher;
 
       beamshiftCheckWebDepsFor = pkgs:

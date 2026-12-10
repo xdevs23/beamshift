@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use beamshift_core::board::{
+    FieldPatch, Milestone, MilestoneId, Task, TaskId, TaskRelation, TaskStatus, TaskTrack,
+};
+use beamshift_core::board_comment::{TaskComment, TaskCommentId};
+use beamshift_core::board_draft::BoardDraft;
+use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
+use beamshift_core::board_request::TaskRequest;
+use beamshift_core::mcp_auth::McpPrincipal;
+use beamshift_core::task_snippet::TaskSnippet;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolDefinition {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub input_schema: Value,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolContent {
+    Text { text: String },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallToolResult {
+    pub content: Vec<ToolContent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+}
+
+impl CallToolResult {
+    pub(crate) fn json_ok<T: Serialize>(value: &T) -> Result<Self, serde_json::Error> {
+        let text = serde_json::to_string(value)?;
+        Ok(Self {
+            content: vec![ToolContent::Text { text }],
+            is_error: None,
+        })
+    }
+
+    pub(crate) fn error(message: impl Into<String>) -> Self {
+        Self {
+            content: vec![ToolContent::Text {
+                text: message.into(),
+            }],
+            is_error: Some(true),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) enum NullableIdPatch {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(i64),
+}
+
+impl NullableIdPatch {
+    pub(crate) const fn is_changed(&self) -> bool {
+        !matches!(self, Self::Unchanged)
+    }
+
+    pub(crate) fn into_field_patch<T>(self, map: impl FnOnce(i64) -> T) -> FieldPatch<T> {
+        match self {
+            Self::Unchanged => FieldPatch::Unchanged,
+            Self::Clear => FieldPatch::Clear,
+            Self::Set(value) => FieldPatch::Set(map(value)),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NullableIdPatch {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<i64>::deserialize(deserializer).map(|opt| match opt {
+            Some(value) => Self::Set(value),
+            None => Self::Clear,
+        })
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GetOverviewArgs {
+    pub status: Option<String>,
+    pub track: Option<String>,
+    pub milestone_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GetTaskArgs {
+    pub task_id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateTaskArgs {
+    pub title: String,
+    pub description: Option<String>,
+    pub status: Option<String>,
+    pub track: Option<String>,
+    pub milestone_id: Option<i64>,
+    pub parent_task_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UpdateTaskArgs {
+    pub task_id: i64,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub status: Option<String>,
+    pub track: Option<String>,
+    #[serde(default)]
+    pub milestone_id: NullableIdPatch,
+    #[serde(default)]
+    pub parent_task_id: NullableIdPatch,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MoveTaskStatusArgs {
+    pub task_id: i64,
+    pub status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AddCommentArgs {
+    pub task_id: i64,
+    pub body: String,
+    pub parent_comment_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AddEvidenceArgs {
+    pub task_id: i64,
+    pub kind: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub reference: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateRequestArgs {
+    pub task_id: i64,
+    pub question: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateMilestoneArgs {
+    pub title: String,
+    pub description: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UpdateMilestoneArgs {
+    pub milestone_id: i64,
+    pub title: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct MilestoneOutput {
+    pub id: i64,
+    pub key: String,
+    pub title: String,
+    pub description: String,
+}
+
+impl From<&Milestone> for MilestoneOutput {
+    fn from(milestone: &Milestone) -> Self {
+        Self {
+            id: milestone.id.as_i64(),
+            key: milestone.id.display_key(),
+            title: milestone.title.clone(),
+            description: milestone.description.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct OverviewTaskOutput {
+    pub id: i64,
+    pub key: String,
+    pub title: String,
+    pub status: &'static str,
+    pub track: &'static str,
+    pub milestone_id: Option<i64>,
+    pub parent_task_id: Option<i64>,
+    pub subtask_count: usize,
+    pub comment_count: usize,
+    pub evidence_count: usize,
+    pub open_request_count: usize,
+    pub relation_count: usize,
+}
+
+#[derive(Serialize)]
+pub(crate) struct OverviewOutput {
+    pub milestones: Vec<MilestoneOutput>,
+    pub tasks: Vec<OverviewTaskOutput>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SubtaskOutput {
+    pub id: i64,
+    pub key: String,
+    pub title: String,
+    pub status: &'static str,
+    pub track: &'static str,
+    pub milestone_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RelationOutput {
+    pub id: i64,
+    pub from_task_id: i64,
+    pub to_task_id: i64,
+    pub kind: &'static str,
+}
+
+impl From<&TaskRelation> for RelationOutput {
+    fn from(relation: &TaskRelation) -> Self {
+        Self {
+            id: relation.id.as_i64(),
+            from_task_id: relation.from_task_id.as_i64(),
+            to_task_id: relation.to_task_id.as_i64(),
+            kind: relation.kind.as_str(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct SnippetOutput {
+    pub id: i64,
+    pub content: String,
+    pub source: String,
+    pub created_at: i64,
+}
+
+impl From<&TaskSnippet> for SnippetOutput {
+    fn from(snippet: &TaskSnippet) -> Self {
+        Self {
+            id: snippet.id.as_i64(),
+            content: snippet.content.clone(),
+            source: snippet.source.clone(),
+            created_at: snippet.created_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct DraftOutput {
+    pub id: i64,
+    pub kind: &'static str,
+    pub title: String,
+    pub file_path: String,
+    pub author: String,
+    pub status: &'static str,
+    pub feedback: String,
+    pub created_at: i64,
+    pub decided_at: Option<i64>,
+}
+
+impl From<&BoardDraft> for DraftOutput {
+    fn from(draft: &BoardDraft) -> Self {
+        Self {
+            id: draft.id.as_i64(),
+            kind: draft.kind.as_str(),
+            title: draft.title.clone(),
+            file_path: draft.file_path.clone(),
+            author: draft.author.clone(),
+            status: draft.status.as_str(),
+            feedback: draft.feedback.clone(),
+            created_at: draft.created_at,
+            decided_at: draft.decided_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct CommentOutput {
+    pub id: i64,
+    pub task_id: i64,
+    pub parent_comment_id: Option<i64>,
+    pub author_kind: &'static str,
+    pub author_label: String,
+    pub body: String,
+    pub created_at: i64,
+}
+
+impl From<&TaskComment> for CommentOutput {
+    fn from(comment: &TaskComment) -> Self {
+        Self {
+            id: comment.id.as_i64(),
+            task_id: comment.task_id.as_i64(),
+            parent_comment_id: comment.parent_comment_id.map(TaskCommentId::as_i64),
+            author_kind: comment.author.kind().as_str(),
+            author_label: comment.author.label().to_owned(),
+            body: comment.body.clone(),
+            created_at: comment.created_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct EvidenceOutput {
+    pub id: i64,
+    pub task_id: i64,
+    pub kind: &'static str,
+    pub title: String,
+    pub summary: String,
+    pub reference: String,
+    pub author_kind: &'static str,
+    pub author_label: String,
+    pub created_at: i64,
+}
+
+impl From<&TaskEvidence> for EvidenceOutput {
+    fn from(evidence: &TaskEvidence) -> Self {
+        Self {
+            id: evidence.id.as_i64(),
+            task_id: evidence.task_id.as_i64(),
+            kind: evidence.kind.as_str(),
+            title: evidence.title.clone(),
+            summary: evidence.summary.clone(),
+            reference: evidence.reference.clone(),
+            author_kind: evidence.author.kind().as_str(),
+            author_label: evidence.author.label().to_owned(),
+            created_at: evidence.created_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct RequestOutput {
+    pub id: i64,
+    pub task_id: i64,
+    pub question: String,
+    pub status: &'static str,
+    pub answer: String,
+    pub author_kind: &'static str,
+    pub author_label: String,
+    pub created_at: i64,
+    pub resolved_at: Option<i64>,
+}
+
+impl From<&TaskRequest> for RequestOutput {
+    fn from(request: &TaskRequest) -> Self {
+        Self {
+            id: request.id.as_i64(),
+            task_id: request.task_id.as_i64(),
+            question: request.question.clone(),
+            status: request.status.as_str(),
+            answer: request.answer.clone(),
+            author_kind: request.author.kind().as_str(),
+            author_label: request.author.label().to_owned(),
+            created_at: request.created_at,
+            resolved_at: request.resolved_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct TaskDetailOutput {
+    pub id: i64,
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    pub status: &'static str,
+    pub track: &'static str,
+    pub milestone_id: Option<i64>,
+    pub parent_task_id: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub subtasks: Vec<SubtaskOutput>,
+    pub relations: Vec<RelationOutput>,
+    pub snippets: Vec<SnippetOutput>,
+    pub drafts: Vec<DraftOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comments: Option<Vec<CommentOutput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Vec<EvidenceOutput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requests: Option<Vec<RequestOutput>>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct TaskMutationOutput {
+    pub id: i64,
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    pub status: &'static str,
+    pub track: &'static str,
+    pub milestone_id: Option<i64>,
+    pub parent_task_id: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl TaskMutationOutput {
+    pub(crate) fn from_task(task: &Task, rank: Option<usize>) -> Self {
+        Self {
+            id: task.id.as_i64(),
+            key: task.display_key_with_rank(rank),
+            title: task.title.clone(),
+            description: task.description.clone(),
+            status: task.status.as_str(),
+            track: task.track.as_str(),
+            milestone_id: task.milestone_id.map(MilestoneId::as_i64),
+            parent_task_id: task.parent_task_id.map(TaskId::as_i64),
+            created_at: task.created_at,
+            updated_at: task.updated_at,
+        }
+    }
+}
+
+fn all_status_names() -> Vec<&'static str> {
+    TaskStatus::ALL.iter().map(|s| s.as_str()).collect()
+}
+
+fn allowed_target_status_names(principal: &McpPrincipal) -> Vec<&'static str> {
+    principal
+        .allowed_target_statuses
+        .iter()
+        .filter(|&&status| status != TaskStatus::Done)
+        .map(|status| status.as_str())
+        .collect()
+}
+
+fn allowed_track_names(principal: &McpPrincipal) -> Vec<&'static str> {
+    principal
+        .allowed_tracks
+        .iter()
+        .map(|track| track.as_str())
+        .collect()
+}
+
+fn overview_track_names() -> Vec<&'static str> {
+    TaskTrack::ALL
+        .iter()
+        .map(|track| track.as_str())
+        .chain(std::iter::once("all"))
+        .collect()
+}
+
+fn evidence_kind_names() -> Vec<&'static str> {
+    TaskEvidenceKind::ALL.iter().map(|k| k.as_str()).collect()
+}
+
+pub(crate) fn schema_get_overview() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "status": {
+                "type": "string",
+                "enum": all_status_names()
+            },
+            "track": {
+                "type": "string",
+                "enum": overview_track_names()
+            },
+            "milestone_id": { "type": "integer" }
+        },
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_get_task() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "task_id": { "type": "integer" }
+        },
+        "required": ["task_id"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_create_task(principal: &McpPrincipal) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "title": { "type": "string" },
+            "description": { "type": "string" },
+            "status": {
+                "type": "string",
+                "enum": allowed_target_status_names(principal)
+            },
+            "track": {
+                "type": "string",
+                "enum": allowed_track_names(principal)
+            },
+            "milestone_id": { "type": "integer" },
+            "parent_task_id": { "type": "integer" }
+        },
+        "required": ["title"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_update_task(principal: &McpPrincipal) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "task_id": { "type": "integer" },
+            "title": { "type": "string" },
+            "description": { "type": "string" },
+            "status": {
+                "type": "string",
+                "enum": allowed_target_status_names(principal)
+            },
+            "track": {
+                "type": "string",
+                "enum": allowed_track_names(principal)
+            },
+            "milestone_id": { "type": ["integer", "null"] },
+            "parent_task_id": { "type": ["integer", "null"] }
+        },
+        "required": ["task_id"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_move_task_status(principal: &McpPrincipal) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "task_id": { "type": "integer" },
+            "status": {
+                "type": "string",
+                "enum": allowed_target_status_names(principal)
+            }
+        },
+        "required": ["task_id", "status"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_add_comment(reply_only: bool) -> Value {
+    let required: &[&str] = if reply_only {
+        &["task_id", "body", "parent_comment_id"]
+    } else {
+        &["task_id", "body"]
+    };
+    json!({
+        "type": "object",
+        "properties": {
+            "task_id": { "type": "integer" },
+            "body": { "type": "string" },
+            "parent_comment_id": { "type": "integer" }
+        },
+        "required": required,
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_add_evidence() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "task_id": { "type": "integer" },
+            "kind": {
+                "type": "string",
+                "enum": evidence_kind_names()
+            },
+            "title": { "type": "string" },
+            "summary": { "type": "string" },
+            "reference": { "type": "string" }
+        },
+        "required": ["task_id", "kind", "title"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_create_request() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "task_id": { "type": "integer" },
+            "question": { "type": "string" }
+        },
+        "required": ["task_id", "question"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_create_milestone() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "title": { "type": "string" },
+            "description": { "type": "string" }
+        },
+        "required": ["title"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_update_milestone() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "milestone_id": { "type": "integer" },
+            "title": { "type": "string" },
+            "description": { "type": "string" }
+        },
+        "required": ["milestone_id"],
+        "additionalProperties": false
+    })
+}

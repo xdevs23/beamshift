@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
+use crate::board_comment::{NewTaskComment, TaskComment, TaskCommentId};
 use crate::board_draft::{BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft};
+use crate::board_evidence::{NewTaskEvidence, TaskEvidence, TaskEvidenceId};
+use crate::board_request::{NewTaskRequest, TaskRequest, TaskRequestId, TaskRequestResolution};
 use crate::project::ProjectId;
 use crate::task_snippet::{NewTaskSnippet, TaskSnippet, TaskSnippetId};
 
 pub const MAX_TITLE_CHARS: usize = 240;
 pub const MAX_DESCRIPTION_CHARS: usize = 32_000;
+pub const MAX_AUTHOR_LABEL_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MilestoneId(i64);
@@ -74,18 +79,50 @@ pub enum TaskStatus {
     Recorded,
     Ready,
     InProgress,
+    InReview,
     Done,
 }
 
 impl TaskStatus {
+    pub const ALL: &'static [Self] = &[
+        Self::Recorded,
+        Self::Ready,
+        Self::InProgress,
+        Self::InReview,
+        Self::Done,
+    ];
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Recorded => "recorded",
             Self::Ready => "ready",
             Self::InProgress => "in_progress",
+            Self::InReview => "in_review",
             Self::Done => "done",
         }
+    }
+
+    const fn sort_rank(self) -> u8 {
+        match self {
+            Self::Recorded => 0,
+            Self::Ready => 1,
+            Self::InProgress => 2,
+            Self::InReview => 3,
+            Self::Done => 4,
+        }
+    }
+}
+
+impl Ord for TaskStatus {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_rank().cmp(&other.sort_rank())
+    }
+}
+
+impl PartialOrd for TaskStatus {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -116,12 +153,224 @@ impl FromStr for TaskStatus {
             "recorded" => Ok(Self::Recorded),
             "ready" => Ok(Self::Ready),
             "in_progress" => Ok(Self::InProgress),
+            "in_review" => Ok(Self::InReview),
             "done" => Ok(Self::Done),
             other => Err(TaskStatusParseError {
                 raw: other.to_owned(),
             }),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TaskTrack {
+    #[default]
+    Manual,
+    Orchestrated,
+}
+
+impl TaskTrack {
+    pub const ALL: &'static [Self] = &[Self::Manual, Self::Orchestrated];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Orchestrated => "orchestrated",
+        }
+    }
+
+    const fn sort_rank(self) -> u8 {
+        match self {
+            Self::Manual => 0,
+            Self::Orchestrated => 1,
+        }
+    }
+}
+
+impl Ord for TaskTrack {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_rank().cmp(&other.sort_rank())
+    }
+}
+
+impl PartialOrd for TaskTrack {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for TaskTrack {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskTrackParseError {
+    pub raw: String,
+}
+
+impl fmt::Display for TaskTrackParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "unknown task track: {}", self.raw)
+    }
+}
+
+impl Error for TaskTrackParseError {}
+
+impl FromStr for TaskTrack {
+    type Err = TaskTrackParseError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "manual" => Ok(Self::Manual),
+            "orchestrated" => Ok(Self::Orchestrated),
+            other => Err(TaskTrackParseError {
+                raw: other.to_owned(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuthorKind {
+    User,
+    Agent,
+}
+
+impl AuthorKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+impl fmt::Display for AuthorKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorKindParseError {
+    pub raw: String,
+}
+
+impl fmt::Display for AuthorKindParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "unknown author kind: {}", self.raw)
+    }
+}
+
+impl Error for AuthorKindParseError {}
+
+impl FromStr for AuthorKind {
+    type Err = AuthorKindParseError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "user" => Ok(Self::User),
+            "agent" => Ok(Self::Agent),
+            other => Err(AuthorKindParseError {
+                raw: other.to_owned(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardAuthor {
+    kind: AuthorKind,
+    label: String,
+}
+
+impl BoardAuthor {
+    /// # Errors
+    pub fn new(kind: AuthorKind, label: &str) -> Result<Self, AuthorLabelRejection> {
+        let trimmed = label.trim();
+        if trimmed.chars().count() > MAX_AUTHOR_LABEL_CHARS {
+            return Err(AuthorLabelRejection::TooLong);
+        }
+        Ok(Self {
+            kind,
+            label: trimmed.to_owned(),
+        })
+    }
+
+    #[must_use]
+    pub fn user() -> Self {
+        Self {
+            kind: AuthorKind::User,
+            label: String::from("User"),
+        }
+    }
+
+    #[must_use]
+    pub const fn from_stored(kind: AuthorKind, label: String) -> Self {
+        Self { kind, label }
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> AuthorKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorLabelRejection {
+    TooLong,
+}
+
+impl fmt::Display for AuthorLabelRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLong => write!(
+                formatter,
+                "Author label must be at most {MAX_AUTHOR_LABEL_CHARS} characters."
+            ),
+        }
+    }
+}
+
+impl Error for AuthorLabelRejection {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardTextRejection {
+    Empty,
+    TooLong { max_chars: usize },
+}
+
+/// # Errors
+pub fn validate_board_title(raw: &str) -> Result<String, BoardTextRejection> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(BoardTextRejection::Empty);
+    }
+    if trimmed.chars().count() > MAX_TITLE_CHARS {
+        return Err(BoardTextRejection::TooLong {
+            max_chars: MAX_TITLE_CHARS,
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// # Errors
+pub fn validate_board_description(raw: &str) -> Result<String, BoardTextRejection> {
+    if raw.chars().count() > MAX_DESCRIPTION_CHARS {
+        return Err(BoardTextRejection::TooLong {
+            max_chars: MAX_DESCRIPTION_CHARS,
+        });
+    }
+    Ok(raw.to_owned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,8 +405,26 @@ pub struct Task {
     pub title: String,
     pub description: String,
     pub status: TaskStatus,
+    pub track: TaskTrack,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl Task {
+    #[must_use]
+    pub fn display_key_with_rank(&self, rank: Option<usize>) -> String {
+        match (self.parent_task_id, rank) {
+            (Some(parent_id), Some(pos)) => TaskId::subtask_key(parent_id, pos),
+            _ => self.id.display_key(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskWriteGuard {
+    pub project_id: ProjectId,
+    pub allowed_tracks: BTreeSet<TaskTrack>,
+    pub allowed_source_statuses: Option<BTreeSet<TaskStatus>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +435,7 @@ pub struct NewTask {
     pub title: String,
     pub description: String,
     pub status: TaskStatus,
+    pub track: TaskTrack,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -194,6 +462,7 @@ pub struct TaskPatch {
     pub title: Option<String>,
     pub description: Option<String>,
     pub status: Option<TaskStatus>,
+    pub track: Option<TaskTrack>,
     pub milestone_id: FieldPatch<MilestoneId>,
     pub parent_task_id: FieldPatch<TaskId>,
 }
@@ -355,6 +624,9 @@ pub struct ProjectBoard {
     pub milestone_dependencies: Vec<MilestoneDependency>,
     pub task_snippets: Vec<TaskSnippet>,
     pub drafts: Vec<BoardDraft>,
+    pub comments: Vec<TaskComment>,
+    pub evidence: Vec<TaskEvidence>,
+    pub requests: Vec<TaskRequest>,
 }
 
 pub trait BoardStore: Send + Sync {
@@ -373,6 +645,7 @@ pub trait BoardStore: Send + Sync {
     fn update_milestone(
         &self,
         id: MilestoneId,
+        expected_project: Option<&ProjectId>,
         patch: &MilestonePatch,
     ) -> Result<Milestone, Self::Error>;
 
@@ -386,7 +659,12 @@ pub trait BoardStore: Send + Sync {
 
     /// # Errors
     /// Returns [`Self::Error`] if the task, milestone, or parent task is invalid or updating fails.
-    fn update_task(&self, id: TaskId, patch: &TaskPatch) -> Result<Task, Self::Error>;
+    fn update_task(
+        &self,
+        id: TaskId,
+        patch: &TaskPatch,
+        guard: Option<&TaskWriteGuard>,
+    ) -> Result<Task, Self::Error>;
 
     /// # Errors
     /// Returns [`Self::Error`] if deleting fails.
@@ -452,4 +730,44 @@ pub trait BoardStore: Send + Sync {
     /// # Errors
     /// Returns [`Self::Error`] if deleting fails.
     fn delete_board_draft(&self, id: DraftId) -> Result<bool, Self::Error>;
+
+    /// # Errors
+    fn create_task_comment(
+        &self,
+        task_id: TaskId,
+        input: &NewTaskComment,
+        guard: Option<&TaskWriteGuard>,
+    ) -> Result<TaskComment, Self::Error>;
+
+    /// # Errors
+    fn delete_task_comment(&self, id: TaskCommentId) -> Result<bool, Self::Error>;
+
+    /// # Errors
+    fn create_task_evidence(
+        &self,
+        task_id: TaskId,
+        input: &NewTaskEvidence,
+        guard: Option<&TaskWriteGuard>,
+    ) -> Result<TaskEvidence, Self::Error>;
+
+    /// # Errors
+    fn delete_task_evidence(&self, id: TaskEvidenceId) -> Result<bool, Self::Error>;
+
+    /// # Errors
+    fn create_task_request(
+        &self,
+        task_id: TaskId,
+        input: &NewTaskRequest,
+        guard: Option<&TaskWriteGuard>,
+    ) -> Result<TaskRequest, Self::Error>;
+
+    /// # Errors
+    fn resolve_task_request(
+        &self,
+        id: TaskRequestId,
+        resolution: &TaskRequestResolution,
+    ) -> Result<TaskRequest, Self::Error>;
+
+    /// # Errors
+    fn delete_task_request(&self, id: TaskRequestId) -> Result<bool, Self::Error>;
 }

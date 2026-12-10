@@ -9,12 +9,14 @@ use beamshift_daemon::client::DaemonClientError;
 use beamshift_store::StoreError;
 
 use crate::local_attachments::LocalAttachmentError;
+use crate::mcp_auth::McpAuthError;
 use crate::tls::TlsSetupError;
 
 #[derive(Debug)]
 pub enum ServerError {
     Store(StoreError),
     Tls(TlsSetupError),
+    McpAuth(McpAuthError),
     Attachments(LocalAttachmentError),
     Daemon(DaemonClientError),
     Bind {
@@ -34,6 +36,7 @@ impl fmt::Display for ServerError {
         match self {
             Self::Store(error) => write!(formatter, "store initialization failed: {error}"),
             Self::Tls(error) => write!(formatter, "TLS setup failed: {error}"),
+            Self::McpAuth(error) => write!(formatter, "MCP auth setup failed: {error}"),
             Self::Attachments(error) => {
                 write!(
                     formatter,
@@ -57,6 +60,7 @@ impl Error for ServerError {
         match self {
             Self::Store(source) => Some(source),
             Self::Tls(source) => Some(source),
+            Self::McpAuth(source) => Some(source),
             Self::Attachments(source) => Some(source),
             Self::Daemon(source) => Some(source),
             Self::Bind { source, .. } | Self::Serve { source } | Self::SignalHandler { source } => {

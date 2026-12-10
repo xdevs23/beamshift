@@ -6,10 +6,121 @@ use std::io;
 use std::path::PathBuf;
 use std::time::SystemTimeError;
 
+use beamshift_core::board::{TaskStatus, TaskTrack};
+
 use crate::board_link_error::BoardLinkError;
 use crate::host_command_error::HostCommandStoreError;
 use crate::ledger::LedgerError;
 use crate::writer::WriterError;
+
+#[derive(Debug)]
+pub struct ForeignKeyViolation {
+    pub migration_version: u32,
+    pub migration_name: &'static str,
+    pub table: String,
+    pub rowid: Option<i64>,
+    pub parent: String,
+    pub fkid: i64,
+}
+
+impl fmt::Display for ForeignKeyViolation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "migration {} ({}) left foreign key violation in {} (rowid {:?}, parent {}, fk {})",
+            self.migration_version,
+            self.migration_name,
+            self.table,
+            self.rowid,
+            self.parent,
+            self.fkid
+        )
+    }
+}
+
+impl Error for ForeignKeyViolation {}
+
+#[derive(Debug)]
+pub enum TaskWriteRefusal {
+    TrackNotAllowed {
+        id: i64,
+        track: TaskTrack,
+    },
+    StatusTransitionNotAllowed {
+        id: i64,
+        from: TaskStatus,
+        to: TaskStatus,
+    },
+}
+
+impl fmt::Display for TaskWriteRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TrackNotAllowed { id, track } => write!(
+                formatter,
+                "task #{id} on the '{track}' track cannot be modified by this session"
+            ),
+            Self::StatusTransitionNotAllowed { id, from, to } => write!(
+                formatter,
+                "task #{id} cannot be moved from '{from}' to '{to}' by this session"
+            ),
+        }
+    }
+}
+
+impl Error for TaskWriteRefusal {}
+
+#[derive(Debug)]
+pub enum StoredValueError {
+    TaskStatus { raw: String },
+    TaskTrack { raw: String },
+    AuthorKind { raw: String },
+    TaskEvidenceKind { raw: String },
+    TaskRequestStatus { raw: String },
+    TaskRelationKind { raw: String },
+    DraftKind { raw: String },
+    DraftStatus { raw: String },
+    DraftTarget { id: i64 },
+}
+
+impl fmt::Display for StoredValueError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TaskStatus { raw } => {
+                write!(formatter, "stored task status is invalid: {raw}")
+            }
+            Self::TaskTrack { raw } => {
+                write!(formatter, "stored task track is invalid: {raw}")
+            }
+            Self::AuthorKind { raw } => {
+                write!(formatter, "stored author kind is invalid: {raw}")
+            }
+            Self::TaskEvidenceKind { raw } => {
+                write!(formatter, "stored task evidence kind is invalid: {raw}")
+            }
+            Self::TaskRequestStatus { raw } => {
+                write!(formatter, "stored task request status is invalid: {raw}")
+            }
+            Self::TaskRelationKind { raw } => {
+                write!(formatter, "stored task relation kind is invalid: {raw}")
+            }
+            Self::DraftKind { raw } => {
+                write!(formatter, "stored draft kind is invalid: {raw}")
+            }
+            Self::DraftStatus { raw } => {
+                write!(formatter, "stored draft status is invalid: {raw}")
+            }
+            Self::DraftTarget { id } => {
+                write!(
+                    formatter,
+                    "stored draft {id} must target exactly one task or milestone"
+                )
+            }
+        }
+    }
+}
+
+impl Error for StoredValueError {}
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -46,6 +157,7 @@ pub enum StoreError {
         name: &'static str,
         source: rusqlite::Error,
     },
+    ForeignKeyViolation(ForeignKeyViolation),
     Query {
         operation: &'static str,
         source: rusqlite::Error,
@@ -71,7 +183,17 @@ pub enum StoreError {
     TaskNotFound {
         id: i64,
     },
+    TaskWriteRefused(TaskWriteRefusal),
     DraftNotFound {
+        id: i64,
+    },
+    ParentCommentNotFound {
+        id: i64,
+    },
+    TaskRequestNotFound {
+        id: i64,
+    },
+    TaskRequestAlreadyResolved {
         id: i64,
     },
     ParentTaskNotFound {
@@ -86,21 +208,7 @@ pub enum StoreError {
     CannotNestTaskWithChildren {
         id: i64,
     },
-    InvalidStoredTaskStatus {
-        raw: String,
-    },
-    InvalidStoredTaskRelationKind {
-        raw: String,
-    },
-    InvalidStoredDraftKind {
-        raw: String,
-    },
-    InvalidStoredDraftStatus {
-        raw: String,
-    },
-    InvalidStoredDraftTarget {
-        id: i64,
-    },
+    InvalidStoredValue(StoredValueError),
     BoardLink(BoardLinkError),
     HostCommand(HostCommandStoreError),
     RandomSource {
@@ -134,24 +242,36 @@ impl fmt::Display for StoreError {
                 pragma,
                 expected,
                 actual,
-            } => write!(
-                formatter,
-                "SQLite pragma {pragma} returned {actual}, expected {expected}"
-            ),
-            Self::UnexpectedRowCount { .. } => self.fmt_unexpected_row_count(formatter),
+            } => {
+                write!(
+                    formatter,
+                    "SQLite pragma {pragma} returned {actual}, expected {expected}"
+                )
+            }
+            Self::UnexpectedRowCount {
+                operation,
+                expected,
+                actual,
+            } => {
+                write!(
+                    formatter,
+                    "SQLite {operation} affected {actual} rows, expected {expected}"
+                )
+            }
             Self::BeginTransaction { .. } => {
-                write!(formatter, "failed to start SQLite transaction")
+                formatter.write_str("failed to start SQLite transaction")
             }
             Self::CommitTransaction { .. } => {
-                write!(formatter, "failed to commit SQLite transaction")
+                formatter.write_str("failed to commit SQLite transaction")
             }
             Self::Migration { version, name, .. } => {
                 write!(formatter, "failed to apply migration {version} ({name})")
             }
+            Self::ForeignKeyViolation(violation) => violation.fmt(formatter),
             Self::Query { operation, .. } => {
                 write!(formatter, "failed to execute SQLite query for {operation}")
             }
-            Self::Clock { .. } => write!(formatter, "system clock is before Unix epoch"),
+            Self::Clock { .. } => formatter.write_str("system clock is before Unix epoch"),
             Self::InvalidSchemaVersion { raw } => {
                 write!(formatter, "stored schema version {raw} is out of u32 range")
             }
@@ -164,7 +284,15 @@ impl fmt::Display for StoreError {
             Self::ProjectNotFound { id } => write!(formatter, "project {id} not found"),
             Self::MilestoneNotFound { id } => write!(formatter, "milestone M{id} not found"),
             Self::TaskNotFound { id } => write!(formatter, "task #{id} not found"),
+            Self::TaskWriteRefused(refusal) => refusal.fmt(formatter),
             Self::DraftNotFound { id } => write!(formatter, "draft {id} not found"),
+            Self::ParentCommentNotFound { id } => {
+                write!(formatter, "parent comment {id} not found on this task")
+            }
+            Self::TaskRequestNotFound { id } => write!(formatter, "task request {id} not found"),
+            Self::TaskRequestAlreadyResolved { id } => {
+                write!(formatter, "task request {id} is already resolved")
+            }
             Self::ParentTaskNotFound { id } => {
                 write!(formatter, "parent task #{id} not found in this project")
             }
@@ -183,49 +311,14 @@ impl fmt::Display for StoreError {
                     "task #{id} already has sub-tasks and cannot be nested"
                 )
             }
-            Self::InvalidStoredTaskStatus { raw } => {
-                write!(formatter, "stored task status is invalid: {raw}")
-            }
-            Self::InvalidStoredTaskRelationKind { raw } => {
-                write!(formatter, "stored task relation kind is invalid: {raw}")
-            }
-            Self::InvalidStoredDraftKind { raw } => {
-                write!(formatter, "stored draft kind is invalid: {raw}")
-            }
-            Self::InvalidStoredDraftStatus { raw } => {
-                write!(formatter, "stored draft status is invalid: {raw}")
-            }
-            Self::InvalidStoredDraftTarget { id } => {
-                write!(
-                    formatter,
-                    "stored draft {id} must target exactly one task or milestone"
-                )
-            }
+            Self::InvalidStoredValue(err) => err.fmt(formatter),
             Self::BoardLink(refusal) => refusal.fmt(formatter),
             Self::HostCommand(refusal) => refusal.fmt(formatter),
             Self::RandomSource { code } => {
                 write!(formatter, "OS random number generator failed (code {code})")
             }
-            Self::Writer(_) => write!(formatter, "SQLite writer failed"),
-            Self::Ledger(_) => write!(formatter, "ledger operation failed"),
-        }
-    }
-}
-
-impl StoreError {
-    fn fmt_unexpected_row_count(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Self::UnexpectedRowCount {
-            operation,
-            expected,
-            actual,
-        } = self
-        {
-            write!(
-                formatter,
-                "SQLite {operation} affected {actual} rows, expected {expected}"
-            )
-        } else {
-            Ok(())
+            Self::Writer(_) => formatter.write_str("SQLite writer failed"),
+            Self::Ledger(_) => formatter.write_str("ledger operation failed"),
         }
     }
 }
@@ -243,6 +336,9 @@ impl Error for StoreError {
             Self::Clock { source } => Some(source),
             Self::Writer(source) => Some(source),
             Self::Ledger(source) => Some(source),
+            Self::ForeignKeyViolation(source) => Some(source),
+            Self::TaskWriteRefused(source) => Some(source),
+            Self::InvalidStoredValue(source) => Some(source),
             Self::BoardLink(refusal) => refusal.source(),
             Self::HostCommand(refusal) => refusal.source(),
             Self::VerifyPragma { .. }
@@ -254,17 +350,27 @@ impl Error for StoreError {
             | Self::MilestoneNotFound { .. }
             | Self::TaskNotFound { .. }
             | Self::DraftNotFound { .. }
+            | Self::ParentCommentNotFound { .. }
+            | Self::TaskRequestNotFound { .. }
+            | Self::TaskRequestAlreadyResolved { .. }
             | Self::ParentTaskNotFound { .. }
             | Self::CannotNestSelf { .. }
             | Self::CannotNestUnderSubtask { .. }
             | Self::CannotNestTaskWithChildren { .. }
-            | Self::InvalidStoredTaskStatus { .. }
-            | Self::InvalidStoredTaskRelationKind { .. }
-            | Self::InvalidStoredDraftKind { .. }
-            | Self::InvalidStoredDraftStatus { .. }
-            | Self::InvalidStoredDraftTarget { .. }
             | Self::RandomSource { .. } => None,
         }
+    }
+}
+
+impl From<TaskWriteRefusal> for StoreError {
+    fn from(error: TaskWriteRefusal) -> Self {
+        Self::TaskWriteRefused(error)
+    }
+}
+
+impl From<StoredValueError> for StoreError {
+    fn from(error: StoredValueError) -> Self {
+        Self::InvalidStoredValue(error)
     }
 }
 

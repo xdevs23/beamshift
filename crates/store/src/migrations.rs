@@ -11,6 +11,7 @@ pub const MIGRATIONS: &[Migration] = &[
             name TEXT NOT NULL,
             applied_at INTEGER NOT NULL
         ) STRICT;",
+        disables_foreign_keys: false,
     },
     Migration {
         version: SchemaVersion::new(2),
@@ -22,6 +23,7 @@ pub const MIGRATIONS: &[Migration] = &[
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
         ) STRICT;",
+        disables_foreign_keys: false,
     },
     Migration {
         version: SchemaVersion::new(3),
@@ -48,6 +50,7 @@ pub const MIGRATIONS: &[Migration] = &[
             attached_at INTEGER NOT NULL,
             PRIMARY KEY(goal_id, entry_number)
         ) STRICT;",
+        disables_foreign_keys: false,
     },
     Migration {
         version: SchemaVersion::new(4),
@@ -65,6 +68,7 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         CREATE INDEX idx_ideas_project ON ideas(project_id);
         CREATE INDEX idx_ideas_goal ON ideas(goal_id);",
+        disables_foreign_keys: false,
     },
     Migration {
         version: SchemaVersion::new(5),
@@ -238,6 +242,7 @@ pub const MIGRATIONS: &[Migration] = &[
         BEGIN
             SELECT RAISE(ABORT, 'approval request already decided in this conversation');
         END;",
+        disables_foreign_keys: false,
     },
     Migration {
         version: SchemaVersion::new(6),
@@ -269,6 +274,7 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX idx_tasks_project ON tasks(project_id);
         CREATE INDEX idx_tasks_milestone ON tasks(milestone_id);
         CREATE INDEX idx_tasks_parent ON tasks(parent_task_id);",
+        disables_foreign_keys: false,
     },
     Migration {
         version: SchemaVersion::new(7),
@@ -290,6 +296,7 @@ pub const MIGRATIONS: &[Migration] = &[
             updated_at INTEGER NOT NULL
         ) STRICT;
         CREATE INDEX idx_auth_sessions_expires ON auth_sessions(expires_at);",
+        disables_foreign_keys: false,
     },
     Migration {
         version: SchemaVersion::new(8),
@@ -321,6 +328,7 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX idx_milestone_deps_project ON milestone_dependencies(project_id);
         CREATE INDEX idx_milestone_deps_milestone ON milestone_dependencies(milestone_id);
         CREATE INDEX idx_milestone_deps_target ON milestone_dependencies(depends_on_milestone_id);",
+        disables_foreign_keys: false,
     },
     Migration {
         version: SchemaVersion::new(9),
@@ -336,6 +344,7 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         CREATE INDEX idx_task_snippets_project_task ON task_snippets(project_id, task_id, id);
         CREATE INDEX idx_task_snippets_task ON task_snippets(task_id, id);",
+        disables_foreign_keys: false,
     },
     Migration {
         version: SchemaVersion::new(10),
@@ -360,6 +369,7 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX idx_board_drafts_project ON board_drafts(project_id, id);
         CREATE INDEX idx_board_drafts_task ON board_drafts(task_id, id);
         CREATE INDEX idx_board_drafts_milestone ON board_drafts(milestone_id, id);",
+        disables_foreign_keys: false,
     },
     Migration {
         version: SchemaVersion::new(11),
@@ -383,6 +393,7 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         CREATE INDEX idx_host_commands_status_created ON host_command_requests(status, created_at DESC);
         CREATE INDEX idx_host_commands_decided ON host_command_requests(decided_at DESC);",
+        disables_foreign_keys: false,
     },
     Migration {
         version: SchemaVersion::new(12),
@@ -393,5 +404,87 @@ pub const MIGRATIONS: &[Migration] = &[
             model TEXT NOT NULL CHECK (length(trim(model)) > 0),
             reasoning_effort TEXT NOT NULL CHECK (reasoning_effort IN ('none', 'low', 'medium', 'high', 'maximum'))
         ) STRICT;",
+        disables_foreign_keys: false,
+    },
+    Migration {
+        version: SchemaVersion::new(13),
+        name: "upgrade_board_level_two",
+        sql: "CREATE TEMP TABLE _tasks_seq_backup (
+            seq INTEGER NOT NULL
+        ) STRICT;
+        INSERT INTO _tasks_seq_backup (seq)
+        SELECT MAX(seq) FROM (
+            SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'tasks'), 0) AS seq
+            UNION ALL
+            SELECT COALESCE((SELECT MAX(id) FROM tasks), 0) AS seq
+        );
+        CREATE TABLE tasks_next (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            parent_task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+            milestone_id INTEGER REFERENCES milestones(id) ON DELETE SET NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'recorded' CHECK (status IN ('recorded', 'ready', 'in_progress', 'in_review', 'done')),
+            track TEXT NOT NULL DEFAULT 'manual' CHECK (track IN ('manual', 'orchestrated')),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            CHECK (parent_task_id IS NULL OR parent_task_id <> id)
+        ) STRICT;
+        INSERT INTO tasks_next (
+            id, project_id, parent_task_id, milestone_id, title, description, status, track, created_at, updated_at
+        )
+        SELECT id, project_id, parent_task_id, milestone_id, title, description, status, 'manual', created_at, updated_at
+        FROM tasks;
+        DROP TABLE tasks;
+        ALTER TABLE tasks_next RENAME TO tasks;
+        DELETE FROM sqlite_sequence WHERE name = 'tasks';
+        INSERT INTO sqlite_sequence (name, seq)
+        SELECT 'tasks', seq FROM _tasks_seq_backup WHERE seq > 0;
+        DROP TABLE _tasks_seq_backup;
+        CREATE INDEX idx_tasks_project ON tasks(project_id);
+        CREATE INDEX idx_tasks_milestone ON tasks(milestone_id);
+        CREATE INDEX idx_tasks_parent ON tasks(parent_task_id);
+        CREATE TABLE task_comments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            parent_comment_id INTEGER REFERENCES task_comments(id) ON DELETE CASCADE,
+            author_kind TEXT NOT NULL CHECK (author_kind IN ('user', 'agent')),
+            author_label TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL CHECK (length(trim(body)) > 0),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            CHECK (parent_comment_id IS NULL OR parent_comment_id <> id)
+        ) STRICT;
+        CREATE INDEX idx_task_comments_task ON task_comments(task_id, id);
+        CREATE TABLE task_evidence (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK (kind IN ('command', 'file', 'link', 'note')),
+            title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+            summary TEXT NOT NULL DEFAULT '',
+            reference TEXT NOT NULL DEFAULT '',
+            author_kind TEXT NOT NULL CHECK (author_kind IN ('user', 'agent')),
+            author_label TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_task_evidence_task ON task_evidence(task_id, id);
+        CREATE TABLE task_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            question TEXT NOT NULL CHECK (length(trim(question)) > 0),
+            status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'answered', 'dismissed')),
+            answer TEXT NOT NULL DEFAULT '',
+            author_kind TEXT NOT NULL CHECK (author_kind IN ('user', 'agent')),
+            author_label TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            resolved_at INTEGER,
+            CHECK (status <> 'answered' OR length(trim(answer)) > 0),
+            CHECK ((status = 'open' AND resolved_at IS NULL) OR (status <> 'open' AND resolved_at IS NOT NULL))
+        ) STRICT;
+        CREATE INDEX idx_task_requests_task ON task_requests(task_id, id);",
+        disables_foreign_keys: true,
     },
 ];

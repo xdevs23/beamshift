@@ -24,8 +24,10 @@ use crate::bus::ChangeHub;
 use crate::clipboard::ClipboardBroker;
 use crate::hostdo_reconcile;
 use crate::local_attachments::LocalAttachmentStore;
+use crate::mcp_auth::McpTokenBroker;
 use crate::opening_tabs::{OpeningObservation, OpeningTabs};
 use crate::scratch_cleanup::{self, ScratchCleanup};
+use crate::vms;
 
 const RECONNECT_FIRST_DELAY: Duration = Duration::from_millis(250);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(5);
@@ -34,6 +36,7 @@ pub struct DaemonEventHandler {
     pub server_id: String,
     pub store: Arc<SqliteStore>,
     pub clipboard: Arc<ClipboardBroker>,
+    pub mcp_auth: Arc<McpTokenBroker>,
     pub scratch_cleanup: Arc<ScratchCleanup>,
     pub local_attachments: Arc<LocalAttachmentStore>,
     pub opening_tabs: Arc<OpeningTabs>,
@@ -197,9 +200,11 @@ impl DaemonEventHandler {
         let kept = AdoptedTabs::new(&live_tabs, &background_boots, opening);
         let adopted_tabs: Vec<TabMeta> = live_tabs.into_iter().chain(background_boots).collect();
         let clipboard = Arc::clone(&self.clipboard);
+        let mcp_auth = Arc::clone(&self.mcp_auth);
         let store = Arc::clone(&self.store);
         let reconciled = task::spawn_blocking(move || {
             clipboard.reconcile_live_tabs(&adopted_tabs, |tab_id| kept.keeps_tab(tab_id));
+            mcp_auth.reconcile_live_tabs(&adopted_tabs, |tab_id| kept.keeps_tab(tab_id));
             scratch_cleanup::sweep_inactive_scratch_dirs(&store, |dir| kept.keeps_scratch_dir(dir));
             kept
         })
@@ -220,16 +225,37 @@ impl DaemonEventHandler {
             DaemonEvent::TabsChanged => self.bus.publish(ChangeSignal::new(ChangeTopic::Tabs)),
             DaemonEvent::TabVmBound { tab_id, vm_id } => {
                 let clipboard = Arc::clone(&self.clipboard);
-                run_blocking(move || clipboard.bind_vm(&tab_id, &vm_id)).await;
+                let mcp_auth = Arc::clone(&self.mcp_auth);
+                run_blocking(move || {
+                    clipboard.bind_vm(&tab_id, &vm_id);
+                    mcp_auth.bind_vm(&tab_id, &vm_id);
+                })
+                .await;
             }
             DaemonEvent::TabReleased { tab_id } => {
                 self.local_attachments.release_tab(&tab_id).await;
                 let clipboard = Arc::clone(&self.clipboard);
-                run_blocking(move || clipboard.release_tab(&tab_id)).await;
+                let mcp_auth = Arc::clone(&self.mcp_auth);
+                run_blocking(move || {
+                    clipboard.release_tab(&tab_id);
+                    mcp_auth.release_closed_tab(&tab_id, vms::is_vm_running);
+                })
+                .await;
             }
             DaemonEvent::TabExited { meta } => {
                 let scratch_cleanup = Arc::clone(&self.scratch_cleanup);
-                run_blocking(move || scratch_cleanup.tab_exited(&meta)).await;
+                let mcp_auth = Arc::clone(&self.mcp_auth);
+                run_blocking(move || {
+                    if let Some(vm_id) = meta.vm_id.as_deref() {
+                        if !vms::is_vm_running(vm_id) {
+                            mcp_auth.revoke_vm(vm_id);
+                        }
+                    } else {
+                        mcp_auth.release_unbound_tab(&meta.id);
+                    }
+                    scratch_cleanup.tab_exited(&meta);
+                })
+                .await;
             }
             DaemonEvent::HostCommandPending(request) => {
                 hostdo_reconcile::record_waiting_request(&self.store, daemon, *request).await;

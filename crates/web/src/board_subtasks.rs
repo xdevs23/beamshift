@@ -222,6 +222,7 @@ fn SubtaskAdder(ctx: BoardCtx, parent_id: i64) -> impl IntoView {
             title,
             description: String::new(),
             status: None,
+            track: None,
             milestone_id: None,
             parent_task_id: Some(parent_id),
         };

@@ -17,6 +17,10 @@ path = "src/bin/wl_copy.rs"
 name = "beamshift-vm-filesd"
 path = "src/bin/beamshift_vm_filesd.rs"
 
+[[bin]]
+name = "beamshift-mcp-stdio"
+path = "src/bin/beamshift_mcp_stdio.rs"
+
 [dependencies]
 
 [lints]

@@ -10,6 +10,7 @@ use beamshift_core::project::ProjectId;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use crate::StoreError;
+use crate::error::StoredValueError;
 
 pub(crate) fn insert_board_draft(
     transaction: &Transaction<'_>,
@@ -227,13 +228,13 @@ fn parse_raw_draft(raw: RawDraftRow) -> Result<BoardDraft, StoreError> {
         (Some(task_id), None) => DraftTarget::Task(TaskId::new(task_id)),
         (None, Some(milestone_id)) => DraftTarget::Milestone(MilestoneId::new(milestone_id)),
         (Some(_), Some(_)) | (None, None) => {
-            return Err(StoreError::InvalidStoredDraftTarget { id: raw.id });
+            return Err(StoredValueError::DraftTarget { id: raw.id }.into());
         }
     };
     let kind = DraftKind::from_str(&raw.kind)
-        .map_err(|_| StoreError::InvalidStoredDraftKind { raw: raw.kind })?;
+        .map_err(|_| StoredValueError::DraftKind { raw: raw.kind })?;
     let status = DraftStatus::from_str(&raw.status)
-        .map_err(|_| StoreError::InvalidStoredDraftStatus { raw: raw.status })?;
+        .map_err(|_| StoredValueError::DraftStatus { raw: raw.status })?;
     Ok(BoardDraft {
         id: DraftId::new(raw.id),
         project_id: ProjectId::new(raw.project_id),

@@ -11,7 +11,7 @@ use beamshift_core::project::ProjectId;
 use rusqlite::{OptionalExtension, Row, Statement, Transaction, params};
 
 use crate::board::{ensure_milestone_in_project, ensure_project_exists};
-use crate::{BoardLinkError, StoreError};
+use crate::{BoardLinkError, StoreError, StoredValueError};
 
 pub(crate) fn insert_task_relation(
     transaction: &Transaction<'_>,
@@ -385,7 +385,7 @@ fn read_raw_task_relation_row(row: &Row<'_>) -> rusqlite::Result<RawTaskRelation
 
 fn parse_raw_task_relation(raw: RawTaskRelationRow) -> Result<TaskRelation, StoreError> {
     let kind = TaskRelationKind::from_str(&raw.kind)
-        .map_err(|_| StoreError::InvalidStoredTaskRelationKind { raw: raw.kind })?;
+        .map_err(|_| StoredValueError::TaskRelationKind { raw: raw.kind })?;
     Ok(TaskRelation {
         id: TaskRelationId::new(raw.id),
         project_id: ProjectId::new(raw.project_id),

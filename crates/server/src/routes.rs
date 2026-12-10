@@ -23,8 +23,11 @@ use crate::assets;
 use crate::attachments_api;
 use crate::auth;
 use crate::board_api;
+use crate::board_comments_api;
 use crate::board_drafts_api;
+use crate::board_evidence_api;
 use crate::board_relations_api;
+use crate::board_requests_api;
 use crate::board_snippets_api;
 use crate::bus::ChangeHub;
 use crate::clipboard::{self, ClipboardBroker};
@@ -32,6 +35,8 @@ use crate::files_api;
 use crate::hostdo_api;
 use crate::local_attachments::LocalAttachmentStore;
 use crate::manager_api;
+use crate::mcp_auth::McpTokenBroker;
+use crate::mcp_server;
 use crate::opening_tabs::OpeningTabs;
 use crate::scratch_cleanup::ScratchCleanup;
 use crate::term_ws;
@@ -49,6 +54,7 @@ pub struct ServerContext {
     pub scratch_cleanup: Arc<ScratchCleanup>,
     pub bus: Arc<ChangeHub>,
     pub clipboard: Arc<ClipboardBroker>,
+    pub mcp_auth: Arc<McpTokenBroker>,
     pub vm_files: Arc<VmFileBroker>,
     pub local_attachments: Arc<LocalAttachmentStore>,
     pub opening_tabs: Arc<OpeningTabs>,
@@ -169,6 +175,10 @@ fn vm_bridge_routes() -> Router<Arc<ServerContext>> {
             "/api/vm-files/done/{request_id}",
             post(vm_files::receive_upload_done),
         )
+        .route(
+            "/mcp",
+            post(mcp_server::handle_post).get(mcp_server::method_not_allowed),
+        )
 }
 
 fn board_routes() -> Router<Arc<ServerContext>> {
@@ -223,6 +233,34 @@ fn board_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/milestone-dependencies/{id}",
             delete(board_relations_api::delete_milestone_dependency),
+        )
+        .route(
+            "/api/tasks/{id}/comments",
+            post(board_comments_api::create_task_comment),
+        )
+        .route(
+            "/api/task-comments/{id}",
+            delete(board_comments_api::delete_task_comment),
+        )
+        .route(
+            "/api/tasks/{id}/evidence",
+            post(board_evidence_api::create_task_evidence),
+        )
+        .route(
+            "/api/task-evidence/{id}",
+            delete(board_evidence_api::delete_task_evidence),
+        )
+        .route(
+            "/api/tasks/{id}/requests",
+            post(board_requests_api::create_task_request),
+        )
+        .route(
+            "/api/task-requests/{id}/resolve",
+            post(board_requests_api::resolve_task_request),
+        )
+        .route(
+            "/api/task-requests/{id}",
+            delete(board_requests_api::delete_task_request),
         )
 }
 

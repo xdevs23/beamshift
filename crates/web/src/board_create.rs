@@ -131,6 +131,7 @@ pub fn CreateTaskForm(ctx: BoardCtx, milestone_id: Option<i64>) -> impl IntoView
                     title: input.title,
                     description: input.description,
                     status: Some(chosen_status),
+                    track: None,
                     milestone_id: chosen_milestone,
                     parent_task_id: None,
                 };

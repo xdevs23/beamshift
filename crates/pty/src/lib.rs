@@ -72,6 +72,12 @@ pub trait TabExitHook: Send + Sync {
     fn tab_exited(&self, meta: &TabMeta);
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VmHostFiles<'a> {
+    pub clipboard: Option<&'a Path>,
+    pub mcp: Option<&'a Path>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct VmToolchain {
     pub agentic_vm_flake: Option<String>,
@@ -184,16 +190,16 @@ impl PtyRuntime {
 
     /// # Errors
     /// Returns [`PtyError`] if the command cannot be built or the PTY or child cannot start.
-    pub fn open_tab_with_clipboard(
+    pub fn open_tab_with_host_files(
         &self,
         tab_id: TabId,
         spec: LaunchSpec,
         size: TerminalSize,
-        clipboard_host_file: Option<&Path>,
+        host_files: VmHostFiles<'_>,
         toolchain: &VmToolchain,
     ) -> Result<TabMeta, PtyError> {
         let reservation = self.reserve_opening(tab_id)?;
-        self.open_reserved_tab(reservation, spec, size, clipboard_host_file, toolchain)
+        self.open_reserved_tab(reservation, spec, size, host_files, toolchain)
     }
 
     fn reserve_opening(&self, tab_id: TabId) -> Result<OpeningReservation<'_>, PtyError> {
@@ -210,13 +216,13 @@ impl PtyRuntime {
         reservation: OpeningReservation<'_>,
         spec: LaunchSpec,
         size: TerminalSize,
-        clipboard_host_file: Option<&Path>,
+        host_files: VmHostFiles<'_>,
         toolchain: &VmToolchain,
     ) -> Result<TabMeta, PtyError> {
         let tab_id = reservation.tab_id().clone();
         let created_at = unix_millis_now().inspect_err(|_| self.release_clipboard(&tab_id))?;
         let (command, command_label) =
-            self.prepare_clipboard_command(&tab_id, &spec, clipboard_host_file, toolchain)?;
+            self.prepare_clipboard_command(&tab_id, &spec, host_files, toolchain)?;
         let (meta, watch_workdir) = build_initial_meta(spec, tab_id.clone(), created_at);
 
         let prior_vm_ids = watch_workdir
@@ -405,7 +411,7 @@ impl PtyRuntime {
 
     fn build_command(
         spec: &LaunchSpec,
-        clipboard_host_file: Option<&Path>,
+        host_files: VmHostFiles<'_>,
         toolchain: &VmToolchain,
     ) -> Result<(CommandBuilder, String), PtyError> {
         match spec {
@@ -439,8 +445,11 @@ impl PtyRuntime {
                 cmd.cwd(workdir);
                 cmd.env("TERM", "xterm-256color");
                 cmd.env("COLORTERM", "truecolor");
-                if let Some(file_path) = clipboard_host_file {
+                if let Some(file_path) = host_files.clipboard {
                     cmd.env("BEAMSHIFT_CLIPBOARD_HOST_FILE", file_path);
+                }
+                if let Some(file_path) = host_files.mcp {
+                    cmd.env("BEAMSHIFT_MCP_HOST_FILE", file_path);
                 }
                 if let Some(socket_path) = toolchain.approval_socket.as_ref() {
                     cmd.env("ULTRA_VM_APPROVAL_SOCKET", socket_path);
@@ -476,13 +485,13 @@ impl PtyRuntime {
         &self,
         tab_id: &TabId,
         spec: &LaunchSpec,
-        clipboard_host_file: Option<&Path>,
+        host_files: VmHostFiles<'_>,
         toolchain: &VmToolchain,
     ) -> Result<(CommandBuilder, String), PtyError> {
         if let (LaunchSpec::AttachVm { vm_id, .. }, Some(cb)) = (spec, self.clipboard.as_ref()) {
             cb.bind_vm(tab_id, vm_id);
         }
-        match Self::build_command(spec, clipboard_host_file, toolchain) {
+        match Self::build_command(spec, host_files, toolchain) {
             Ok(built) => Ok(built),
             Err(err) => {
                 self.release_clipboard(tab_id);
@@ -547,7 +556,10 @@ impl TerminalBackend for PtyRuntime {
             reservation,
             spec,
             size,
-            clipboard_host_file.as_deref(),
+            VmHostFiles {
+                clipboard: clipboard_host_file.as_deref(),
+                mcp: None,
+            },
             &toolchain,
         )
     }

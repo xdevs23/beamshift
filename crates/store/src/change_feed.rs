@@ -35,7 +35,10 @@ impl TableChange {
             | "task_relations"
             | "milestone_dependencies"
             | "task_snippets"
-            | "board_drafts" => Some(ChangeTopic::Board),
+            | "board_drafts"
+            | "task_comments"
+            | "task_evidence"
+            | "task_requests" => Some(ChangeTopic::Board),
             "host_command_requests" => Some(ChangeTopic::Hostdo),
             "conversations" | "blocks" | "conversation_blocks" | "standing_grants" => {
                 Some(ChangeTopic::Ledger)

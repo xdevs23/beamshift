@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::fmt;
+use std::str::FromStr;
+
+use crate::board::{TaskStatus, TaskTrack, TaskWriteGuard};
+use crate::project::ProjectId;
+use crate::terminal::TabId;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum McpSubject {
+    Tab(TabId),
+    Vm(String),
+}
+
+impl fmt::Display for McpSubject {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tab(tab_id) => write!(formatter, "tab:{}", tab_id.as_str()),
+            Self::Vm(vm_id) => write!(formatter, "vm:{vm_id}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSubjectParseError {
+    pub raw: String,
+}
+
+impl fmt::Display for McpSubjectParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "invalid MCP subject: {}", self.raw)
+    }
+}
+
+impl Error for McpSubjectParseError {}
+
+impl FromStr for McpSubject {
+    type Err = McpSubjectParseError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if let Some(tab_id) = raw.strip_prefix("tab:").filter(|id| !id.trim().is_empty()) {
+            return Ok(Self::Tab(TabId::new(tab_id)));
+        }
+        if let Some(vm_id) = raw.strip_prefix("vm:").filter(|id| !id.trim().is_empty()) {
+            return Ok(Self::Vm(vm_id.to_owned()));
+        }
+        Err(McpSubjectParseError {
+            raw: raw.to_owned(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum McpPermission {
+    BoardTasksRead,
+    BoardTasksCreate,
+    BoardTasksEditFields,
+    BoardTasksMoveStatus,
+    BoardTasksSetTrack,
+    BoardMilestonesRead,
+    BoardMilestonesWrite,
+    BoardCommentsRead,
+    BoardCommentsCreate,
+    BoardCommentsReply,
+    BoardEvidenceRead,
+    BoardEvidenceWrite,
+    BoardRequestsRead,
+    BoardRequestsCreate,
+}
+
+impl McpPermission {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BoardTasksRead => "board:tasks:read",
+            Self::BoardTasksCreate => "board:tasks:create",
+            Self::BoardTasksEditFields => "board:tasks:edit_fields",
+            Self::BoardTasksMoveStatus => "board:tasks:move_status",
+            Self::BoardTasksSetTrack => "board:tasks:set_track",
+            Self::BoardMilestonesRead => "board:milestones:read",
+            Self::BoardMilestonesWrite => "board:milestones:write",
+            Self::BoardCommentsRead => "board:comments:read",
+            Self::BoardCommentsCreate => "board:comments:create",
+            Self::BoardCommentsReply => "board:comments:reply",
+            Self::BoardEvidenceRead => "board:evidence:read",
+            Self::BoardEvidenceWrite => "board:evidence:write",
+            Self::BoardRequestsRead => "board:requests:read",
+            Self::BoardRequestsCreate => "board:requests:create",
+        }
+    }
+}
+
+impl Ord for McpPermission {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl PartialOrd for McpPermission {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for McpPermission {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpPermissionParseError {
+    pub raw: String,
+}
+
+impl fmt::Display for McpPermissionParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "unknown MCP permission: {}", self.raw)
+    }
+}
+
+impl Error for McpPermissionParseError {}
+
+impl FromStr for McpPermission {
+    type Err = McpPermissionParseError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "board:tasks:read" => Ok(Self::BoardTasksRead),
+            "board:tasks:create" => Ok(Self::BoardTasksCreate),
+            "board:tasks:edit_fields" => Ok(Self::BoardTasksEditFields),
+            "board:tasks:move_status" => Ok(Self::BoardTasksMoveStatus),
+            "board:tasks:set_track" => Ok(Self::BoardTasksSetTrack),
+            "board:milestones:read" => Ok(Self::BoardMilestonesRead),
+            "board:milestones:write" => Ok(Self::BoardMilestonesWrite),
+            "board:comments:read" => Ok(Self::BoardCommentsRead),
+            "board:comments:create" => Ok(Self::BoardCommentsCreate),
+            "board:comments:reply" => Ok(Self::BoardCommentsReply),
+            "board:evidence:read" => Ok(Self::BoardEvidenceRead),
+            "board:evidence:write" => Ok(Self::BoardEvidenceWrite),
+            "board:requests:read" => Ok(Self::BoardRequestsRead),
+            "board:requests:create" => Ok(Self::BoardRequestsCreate),
+            other => Err(McpPermissionParseError {
+                raw: other.to_owned(),
+            }),
+        }
+    }
+}
+
+const MANUAL_SESSION_PERMISSIONS: &[McpPermission] = &[
+    McpPermission::BoardTasksRead,
+    McpPermission::BoardTasksMoveStatus,
+    McpPermission::BoardMilestonesRead,
+    McpPermission::BoardCommentsRead,
+    McpPermission::BoardCommentsReply,
+    McpPermission::BoardEvidenceRead,
+    McpPermission::BoardEvidenceWrite,
+    McpPermission::BoardRequestsRead,
+    McpPermission::BoardRequestsCreate,
+];
+
+const PROJECT_MANAGER_PERMISSIONS: &[McpPermission] = &[
+    McpPermission::BoardTasksRead,
+    McpPermission::BoardTasksCreate,
+    McpPermission::BoardTasksEditFields,
+    McpPermission::BoardTasksMoveStatus,
+    McpPermission::BoardTasksSetTrack,
+    McpPermission::BoardMilestonesRead,
+    McpPermission::BoardMilestonesWrite,
+    McpPermission::BoardCommentsRead,
+    McpPermission::BoardCommentsCreate,
+    McpPermission::BoardCommentsReply,
+    McpPermission::BoardEvidenceRead,
+    McpPermission::BoardRequestsRead,
+    McpPermission::BoardRequestsCreate,
+];
+
+const MANUAL_TRACKS: &[TaskTrack] = &[TaskTrack::Manual];
+
+const MANUAL_ACTIVE_STATUSES: &[TaskStatus] = &[
+    TaskStatus::Ready,
+    TaskStatus::InProgress,
+    TaskStatus::InReview,
+];
+
+const MANAGER_OPEN_STATUSES: &[TaskStatus] = &[
+    TaskStatus::Recorded,
+    TaskStatus::Ready,
+    TaskStatus::InProgress,
+    TaskStatus::InReview,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum McpRole {
+    ManualSession,
+    ProjectManager,
+}
+
+impl McpRole {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ManualSession => "manual_session",
+            Self::ProjectManager => "project_manager",
+        }
+    }
+
+    #[must_use]
+    pub const fn default_permissions(self) -> &'static [McpPermission] {
+        match self {
+            Self::ManualSession => MANUAL_SESSION_PERMISSIONS,
+            Self::ProjectManager => PROJECT_MANAGER_PERMISSIONS,
+        }
+    }
+
+    #[must_use]
+    pub const fn default_allowed_tracks(self) -> &'static [TaskTrack] {
+        match self {
+            Self::ManualSession => MANUAL_TRACKS,
+            Self::ProjectManager => TaskTrack::ALL,
+        }
+    }
+
+    #[must_use]
+    pub const fn default_allowed_source_statuses(self) -> &'static [TaskStatus] {
+        match self {
+            Self::ManualSession => MANUAL_ACTIVE_STATUSES,
+            Self::ProjectManager => MANAGER_OPEN_STATUSES,
+        }
+    }
+
+    #[must_use]
+    pub const fn default_allowed_target_statuses(self) -> &'static [TaskStatus] {
+        match self {
+            Self::ManualSession => MANUAL_ACTIVE_STATUSES,
+            Self::ProjectManager => MANAGER_OPEN_STATUSES,
+        }
+    }
+}
+
+impl fmt::Display for McpRole {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpRoleParseError {
+    pub raw: String,
+}
+
+impl fmt::Display for McpRoleParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "unknown MCP role: {}", self.raw)
+    }
+}
+
+impl Error for McpRoleParseError {}
+
+impl FromStr for McpRole {
+    type Err = McpRoleParseError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "manual_session" => Ok(Self::ManualSession),
+            "project_manager" => Ok(Self::ProjectManager),
+            other => Err(McpRoleParseError {
+                raw: other.to_owned(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpPrincipal {
+    pub jti: String,
+    pub sub: McpSubject,
+    pub project_id: ProjectId,
+    pub role: McpRole,
+    pub author_label: String,
+    pub permissions: BTreeSet<McpPermission>,
+    pub allowed_tracks: BTreeSet<TaskTrack>,
+    pub allowed_target_statuses: BTreeSet<TaskStatus>,
+}
+
+impl McpPrincipal {
+    #[must_use]
+    pub fn for_role(
+        jti: String,
+        sub: McpSubject,
+        project_id: ProjectId,
+        role: McpRole,
+        author_label: String,
+    ) -> Self {
+        Self {
+            jti,
+            sub,
+            project_id,
+            role,
+            author_label,
+            permissions: role.default_permissions().iter().copied().collect(),
+            allowed_tracks: role.default_allowed_tracks().iter().copied().collect(),
+            allowed_target_statuses: role
+                .default_allowed_target_statuses()
+                .iter()
+                .copied()
+                .collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn has_permission(&self, permission: McpPermission) -> bool {
+        self.permissions.contains(&permission)
+    }
+
+    #[must_use]
+    pub fn allows_track(&self, track: TaskTrack) -> bool {
+        self.allowed_tracks.contains(&track)
+    }
+
+    #[must_use]
+    pub fn allows_target_status(&self, status: TaskStatus) -> bool {
+        self.allowed_target_statuses.contains(&status)
+    }
+
+    #[must_use]
+    pub fn allows_status_transition(&self, from: TaskStatus, to: TaskStatus) -> bool {
+        self.role.default_allowed_source_statuses().contains(&from) && self.allows_target_status(to)
+    }
+
+    #[must_use]
+    pub fn task_write_guard(&self, check_status_transition: bool) -> TaskWriteGuard {
+        TaskWriteGuard {
+            project_id: self.project_id.clone(),
+            allowed_tracks: self.allowed_tracks.clone(),
+            allowed_source_statuses: check_status_transition.then(|| {
+                self.role
+                    .default_allowed_source_statuses()
+                    .iter()
+                    .copied()
+                    .collect()
+            }),
+        }
+    }
+}

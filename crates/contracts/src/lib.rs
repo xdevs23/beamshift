@@ -558,7 +558,18 @@ pub enum TaskStatusWire {
     Recorded,
     Ready,
     InProgress,
+    InReview,
     Done,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskTrackWire {
+    #[default]
+    Manual,
+    Orchestrated,
     #[serde(other)]
     Unknown,
 }
@@ -584,6 +595,8 @@ pub struct SubTaskRecord {
     pub title: String,
     pub description: String,
     pub status: TaskStatusWire,
+    #[serde(default)]
+    pub track: TaskTrackWire,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -598,6 +611,8 @@ pub struct TaskRecord {
     pub title: String,
     pub description: String,
     pub status: TaskStatusWire,
+    #[serde(default)]
+    pub track: TaskTrackWire,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default)]
@@ -609,6 +624,8 @@ pub struct StatusBuckets {
     pub recorded: Vec<TaskRecord>,
     pub ready: Vec<TaskRecord>,
     pub in_progress: Vec<TaskRecord>,
+    #[serde(default)]
+    pub in_review: Vec<TaskRecord>,
     pub done: Vec<TaskRecord>,
 }
 
@@ -741,6 +758,105 @@ pub struct DecideBoardDraftRequest {
     pub feedback: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorKindWire {
+    User,
+    Agent,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCommentRecord {
+    pub id: i64,
+    pub task_id: i64,
+    pub parent_comment_id: Option<i64>,
+    pub author_kind: AuthorKindWire,
+    pub author_label: String,
+    pub body: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTaskCommentRequest {
+    #[serde(default)]
+    pub parent_comment_id: Option<i64>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskEvidenceKindWire {
+    Command,
+    File,
+    Link,
+    Note,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskEvidenceRecord {
+    pub id: i64,
+    pub task_id: i64,
+    pub kind: TaskEvidenceKindWire,
+    pub title: String,
+    pub summary: String,
+    pub reference: String,
+    pub author_kind: AuthorKindWire,
+    pub author_label: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTaskEvidenceRequest {
+    pub kind: TaskEvidenceKindWire,
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub reference: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskRequestStatusWire {
+    Open,
+    Answered,
+    Dismissed,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRequestRecord {
+    pub id: i64,
+    pub task_id: i64,
+    pub question: String,
+    pub status: TaskRequestStatusWire,
+    pub answer: String,
+    pub author_kind: AuthorKindWire,
+    pub author_label: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub resolved_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTaskRequestRequest {
+    pub question: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveTaskRequestRequest {
+    pub status: TaskRequestStatusWire,
+    #[serde(default)]
+    pub answer: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardSnapshot {
     pub project_id: String,
@@ -754,6 +870,12 @@ pub struct BoardSnapshot {
     pub task_snippets: Vec<TaskSnippetRecord>,
     #[serde(default)]
     pub drafts: Vec<BoardDraftRecord>,
+    #[serde(default)]
+    pub comments: Vec<TaskCommentRecord>,
+    #[serde(default)]
+    pub evidence: Vec<TaskEvidenceRecord>,
+    #[serde(default)]
+    pub requests: Vec<TaskRequestRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -778,6 +900,8 @@ pub struct CreateTaskRequest {
     pub description: String,
     #[serde(default)]
     pub status: Option<TaskStatusWire>,
+    #[serde(default)]
+    pub track: Option<TaskTrackWire>,
     #[serde(default)]
     pub milestone_id: Option<i64>,
     #[serde(default)]
@@ -825,6 +949,8 @@ pub struct UpdateTaskRequest {
     pub description: Option<String>,
     #[serde(default)]
     pub status: Option<TaskStatusWire>,
+    #[serde(default)]
+    pub track: Option<TaskTrackWire>,
     #[serde(default, skip_serializing_if = "PatchField::is_unchanged")]
     pub milestone_id: PatchField<i64>,
     #[serde(default, skip_serializing_if = "PatchField::is_unchanged")]

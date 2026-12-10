@@ -32,6 +32,12 @@ const DAEMON_BINARY_NAME: &str = env!("CARGO_PKG_NAME");
 const QUICK_EXCHANGE_LIMIT: Duration = Duration::from_secs(5);
 const EXTERNAL_TOOL_REPLY_LIMIT: Duration = Duration::from_secs(30);
 
+#[derive(Debug, Clone, Default)]
+pub struct TabHostFiles {
+    pub clipboard: Option<PathBuf>,
+    pub mcp: Option<PathBuf>,
+}
+
 pub struct DaemonClient {
     data_dir: PathBuf,
     run_dir: RunDirectory,
@@ -110,14 +116,15 @@ impl DaemonClient {
         tab_id: TabId,
         spec: LaunchSpec,
         size: TerminalSize,
-        clipboard_host_file: Option<PathBuf>,
+        host_files: TabHostFiles,
     ) -> Result<TabMeta, DaemonClientError> {
         let request = RpcRequest::OpenTab {
             tab_id: tab_id.into_inner(),
             spec: Box::new(spec.into()),
             cols: size.cols(),
             rows: size.rows(),
-            clipboard_host_file,
+            clipboard_host_file: host_files.clipboard,
+            mcp_host_file: host_files.mcp,
             toolchain: Box::new(self.toolchain.clone()),
         };
         match self.call(request).await? {

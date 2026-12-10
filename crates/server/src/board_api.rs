@@ -8,21 +8,25 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
-    ApiErrorResponse, BoardSnapshot, CreateMilestoneRequest, CreateTaskRequest, MilestoneLane,
-    MilestoneRecord, PatchField, StatusBuckets, SubTaskRecord, TaskRecord, TaskStatusWire,
-    UpdateMilestoneRequest, UpdateTaskRequest,
+    ApiErrorResponse, AuthorKindWire, BoardSnapshot, CreateMilestoneRequest, CreateTaskRequest,
+    MilestoneLane, MilestoneRecord, PatchField, StatusBuckets, SubTaskRecord, TaskRecord,
+    TaskStatusWire, TaskTrackWire, UpdateMilestoneRequest, UpdateTaskRequest,
 };
 use beamshift_core::board::{
-    BoardStore, FieldPatch, MAX_DESCRIPTION_CHARS, MAX_TITLE_CHARS, Milestone, MilestoneId,
-    MilestonePatch, NewMilestone, NewTask, ProjectBoard, Task, TaskId, TaskPatch, TaskStatus,
+    AuthorKind, BoardStore, BoardTextRejection, FieldPatch, Milestone, MilestoneId, MilestonePatch,
+    NewMilestone, NewTask, ProjectBoard, Task, TaskId, TaskPatch, TaskStatus, TaskTrack,
+    validate_board_description, validate_board_title,
 };
 use beamshift_core::project::ProjectId;
 use beamshift_store::StoreError;
 use tokio::task;
 use tracing::error;
 
+use crate::board_comments_api::task_comment_to_record;
 use crate::board_drafts_api::board_draft_to_record;
+use crate::board_evidence_api::task_evidence_to_record;
 use crate::board_relations_api::{milestone_dependency_to_record, task_relation_to_record};
+use crate::board_requests_api::task_request_to_record;
 use crate::board_snippets_api::task_snippet_to_record;
 use crate::routes::ServerContext;
 
@@ -79,6 +83,17 @@ impl BoardApiError {
             StoreError::DraftNotFound { .. } => {
                 Self::not_found("draft_not_found", "Draft not found.")
             }
+            StoreError::ParentCommentNotFound { id } => Self::not_found(
+                "parent_comment_not_found",
+                format!("Parent comment {id} not found on this task."),
+            ),
+            StoreError::TaskRequestNotFound { id } => {
+                Self::not_found("request_not_found", format!("Request {id} not found."))
+            }
+            StoreError::TaskRequestAlreadyResolved { id } => Self::conflict(
+                "request_already_resolved",
+                format!("Request {id} is already resolved."),
+            ),
             StoreError::ParentTaskNotFound { id } => Self::not_found(
                 "parent_task_not_found",
                 format!("Parent task #{id} not found in this project."),
@@ -166,7 +181,7 @@ pub async fn update_milestone(
     let patch = MilestonePatch { title, description };
     let store = Arc::clone(&context.store);
     let milestone_id = MilestoneId::new(id);
-    let updated = task::spawn_blocking(move || store.update_milestone(milestone_id, &patch))
+    let updated = task::spawn_blocking(move || store.update_milestone(milestone_id, None, &patch))
         .await
         .map_err(|_| BoardApiError::internal("Storage task failed."))?
         .map_err(|err| BoardApiError::from_store(&err))?;
@@ -206,6 +221,10 @@ pub async fn create_task(
         Some(raw) => wire_to_status(raw)?,
         None => TaskStatus::Recorded,
     };
+    let track = match payload.track {
+        Some(raw) => wire_to_track(raw)?,
+        None => TaskTrack::Manual,
+    };
     let input = NewTask {
         project_id: ProjectId::new(project_id),
         parent_task_id: payload.parent_task_id.map(TaskId::new),
@@ -213,6 +232,7 @@ pub async fn create_task(
         title,
         description,
         status,
+        track,
     };
     let store = Arc::clone(&context.store);
     let (created, rank) = task::spawn_blocking(move || {
@@ -242,17 +262,19 @@ pub async fn update_task(
         .map(validate_description)
         .transpose()?;
     let status = payload.status.map(wire_to_status).transpose()?;
+    let track = payload.track.map(wire_to_track).transpose()?;
     let patch = TaskPatch {
         title,
         description,
         status,
+        track,
         milestone_id: map_patch_field(payload.milestone_id, MilestoneId::new),
         parent_task_id: map_patch_field(payload.parent_task_id, TaskId::new),
     };
     let store = Arc::clone(&context.store);
     let task_id = TaskId::new(id);
     let (updated, rank) = task::spawn_blocking(move || {
-        let task = store.update_task(task_id, &patch)?;
+        let task = store.update_task(task_id, &patch, None)?;
         let rank = match task.parent_task_id {
             Some(parent_id) => store.subtask_rank(parent_id, task.id)?,
             None => None,
@@ -296,30 +318,27 @@ fn map_patch_field<T, U>(field: PatchField<T>, map: impl FnOnce(T) -> U) -> Fiel
 }
 
 fn validate_title(raw: &str) -> Result<String, BoardApiError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(BoardApiError::bad_request(
-            "empty_title",
-            "Title cannot be empty.",
-        ));
-    }
-    if trimmed.chars().count() > MAX_TITLE_CHARS {
-        return Err(BoardApiError::bad_request(
+    validate_board_title(raw).map_err(|err| match err {
+        BoardTextRejection::Empty => {
+            BoardApiError::bad_request("empty_title", "Title cannot be empty.")
+        }
+        BoardTextRejection::TooLong { max_chars } => BoardApiError::bad_request(
             "title_too_long",
-            format!("Title must be at most {MAX_TITLE_CHARS} characters."),
-        ));
-    }
-    Ok(trimmed.to_owned())
+            format!("Title must be at most {max_chars} characters."),
+        ),
+    })
 }
 
 fn validate_description(raw: &str) -> Result<String, BoardApiError> {
-    if raw.chars().count() > MAX_DESCRIPTION_CHARS {
-        return Err(BoardApiError::bad_request(
+    validate_board_description(raw).map_err(|err| match err {
+        BoardTextRejection::Empty => {
+            BoardApiError::bad_request("empty_description", "Description cannot be empty.")
+        }
+        BoardTextRejection::TooLong { max_chars } => BoardApiError::bad_request(
             "description_too_long",
-            format!("Description must be at most {MAX_DESCRIPTION_CHARS} characters."),
-        ));
-    }
-    Ok(raw.to_owned())
+            format!("Description must be at most {max_chars} characters."),
+        ),
+    })
 }
 
 fn wire_to_status(wire: TaskStatusWire) -> Result<TaskStatus, BoardApiError> {
@@ -327,10 +346,11 @@ fn wire_to_status(wire: TaskStatusWire) -> Result<TaskStatus, BoardApiError> {
         TaskStatusWire::Recorded => Ok(TaskStatus::Recorded),
         TaskStatusWire::Ready => Ok(TaskStatus::Ready),
         TaskStatusWire::InProgress => Ok(TaskStatus::InProgress),
+        TaskStatusWire::InReview => Ok(TaskStatus::InReview),
         TaskStatusWire::Done => Ok(TaskStatus::Done),
         TaskStatusWire::Unknown => Err(BoardApiError::bad_request(
             "invalid_status",
-            "Status must be one of: recorded, ready, in_progress, done.",
+            "Status must be one of: recorded, ready, in_progress, in_review, done.",
         )),
     }
 }
@@ -340,7 +360,33 @@ const fn status_to_wire(status: TaskStatus) -> TaskStatusWire {
         TaskStatus::Recorded => TaskStatusWire::Recorded,
         TaskStatus::Ready => TaskStatusWire::Ready,
         TaskStatus::InProgress => TaskStatusWire::InProgress,
+        TaskStatus::InReview => TaskStatusWire::InReview,
         TaskStatus::Done => TaskStatusWire::Done,
+    }
+}
+
+fn wire_to_track(wire: TaskTrackWire) -> Result<TaskTrack, BoardApiError> {
+    match wire {
+        TaskTrackWire::Manual => Ok(TaskTrack::Manual),
+        TaskTrackWire::Orchestrated => Ok(TaskTrack::Orchestrated),
+        TaskTrackWire::Unknown => Err(BoardApiError::bad_request(
+            "invalid_track",
+            "Track must be one of: manual, orchestrated.",
+        )),
+    }
+}
+
+const fn track_to_wire(track: TaskTrack) -> TaskTrackWire {
+    match track {
+        TaskTrack::Manual => TaskTrackWire::Manual,
+        TaskTrack::Orchestrated => TaskTrackWire::Orchestrated,
+    }
+}
+
+pub(crate) const fn author_kind_to_wire(kind: AuthorKind) -> AuthorKindWire {
+    match kind {
+        AuthorKind::User => AuthorKindWire::User,
+        AuthorKind::Agent => AuthorKindWire::Agent,
     }
 }
 
@@ -357,10 +403,7 @@ fn milestone_to_record(milestone: Milestone) -> MilestoneRecord {
 }
 
 fn task_to_record(task: Task, rank: Option<usize>) -> TaskRecord {
-    let key = match (task.parent_task_id, rank) {
-        (Some(parent_id), Some(pos)) => TaskId::subtask_key(parent_id, pos),
-        _ => task.id.display_key(),
-    };
+    let key = task.display_key_with_rank(rank);
     TaskRecord {
         id: task.id.as_i64(),
         key,
@@ -370,6 +413,7 @@ fn task_to_record(task: Task, rank: Option<usize>) -> TaskRecord {
         title: task.title,
         description: task.description,
         status: status_to_wire(task.status),
+        track: track_to_wire(task.track),
         created_at: task.created_at,
         updated_at: task.updated_at,
         subtasks: Vec::new(),
@@ -396,6 +440,21 @@ fn build_board_snapshot(project_id: String, board: ProjectBoard) -> BoardSnapsho
         .drafts
         .into_iter()
         .map(board_draft_to_record)
+        .collect();
+    let comments = board
+        .comments
+        .into_iter()
+        .map(task_comment_to_record)
+        .collect();
+    let evidence = board
+        .evidence
+        .into_iter()
+        .map(task_evidence_to_record)
+        .collect();
+    let requests = board
+        .requests
+        .into_iter()
+        .map(task_request_to_record)
         .collect();
     let mut top_level = Vec::new();
     let mut children_by_parent: HashMap<TaskId, Vec<Task>> = HashMap::new();
@@ -436,6 +495,7 @@ fn build_board_snapshot(project_id: String, board: ProjectBoard) -> BoardSnapsho
                 title: child.title,
                 description: child.description,
                 status: status_to_wire(child.status),
+                track: track_to_wire(child.track),
                 created_at: child.created_at,
                 updated_at: child.updated_at,
             })
@@ -462,6 +522,9 @@ fn build_board_snapshot(project_id: String, board: ProjectBoard) -> BoardSnapsho
         milestone_dependencies,
         task_snippets,
         drafts,
+        comments,
+        evidence,
+        requests,
     }
 }
 
@@ -470,6 +533,7 @@ fn push_to_bucket(buckets: &mut StatusBuckets, status: TaskStatus, record: TaskR
         TaskStatus::Recorded => buckets.recorded.push(record),
         TaskStatus::Ready => buckets.ready.push(record),
         TaskStatus::InProgress => buckets.in_progress.push(record),
+        TaskStatus::InReview => buckets.in_review.push(record),
         TaskStatus::Done => buckets.done.push(record),
     }
 }

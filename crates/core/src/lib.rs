@@ -3,10 +3,14 @@
 
 pub mod auth;
 pub mod board;
+pub mod board_comment;
 pub mod board_draft;
+pub mod board_evidence;
+pub mod board_request;
 pub mod change;
 pub mod host_command;
 pub mod ledger;
+pub mod mcp_auth;
 pub mod project;
 pub mod store;
 pub mod task_snippet;

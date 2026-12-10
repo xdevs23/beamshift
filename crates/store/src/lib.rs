@@ -3,9 +3,12 @@
 
 mod auth;
 mod board;
+mod board_comments;
 mod board_drafts;
+mod board_evidence;
 mod board_link_error;
 mod board_relations;
+mod board_requests;
 mod board_snippets;
 mod change_feed;
 mod error;
@@ -26,7 +29,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, param
 
 pub use board_link_error::BoardLinkError;
 pub use change_feed::{RowAction, TableChange};
-pub use error::StoreError;
+pub use error::{ForeignKeyViolation, StoreError, StoredValueError, TaskWriteRefusal};
 pub use host_command_error::HostCommandStoreError;
 pub use ledger::LedgerError;
 pub use writer::WriterError;
@@ -377,42 +380,130 @@ fn apply_migrations(connection: &mut Connection, list: &[Migration]) -> Result<(
             continue;
         }
         let applied_at = unix_millis_now()?;
-        let transaction = connection
-            .transaction()
-            .map_err(|source| StoreError::BeginTransaction { source })?;
-        transaction
-            .execute_batch(migration.sql)
-            .map_err(|source| StoreError::Migration {
-                version: migration.version.as_u32(),
-                name: migration.name,
-                source,
-            })?;
-        let inserted_rows = transaction
-            .execute(
-                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3);",
-                params![
-                    i64::from(migration.version.as_u32()),
-                    migration.name,
-                    applied_at
-                ],
-            )
-            .map_err(|source| StoreError::Migration {
-                version: migration.version.as_u32(),
-                name: migration.name,
-                source,
-            })?;
-        if inserted_rows != 1 {
-            return Err(StoreError::VerifyPragma {
-                pragma: "schema_migrations insert rows",
-                expected: "1",
-                actual: inserted_rows.to_string(),
-            });
+        if migration.disables_foreign_keys {
+            connection
+                .execute_batch("PRAGMA foreign_keys = OFF;")
+                .map_err(|source| StoreError::ConfigurePragma {
+                    pragma: "foreign_keys",
+                    source,
+                })?;
+            let migration_result = run_migration_transaction(connection, migration, applied_at);
+            let reenable_result = enable_and_verify_foreign_keys(connection);
+            migration_result?;
+            reenable_result?;
+        } else {
+            run_migration_transaction(connection, migration, applied_at)?;
         }
-        transaction
-            .commit()
-            .map_err(|source| StoreError::CommitTransaction { source })?;
     }
 
+    Ok(())
+}
+
+fn run_migration_transaction(
+    connection: &mut Connection,
+    migration: &Migration,
+    applied_at: i64,
+) -> Result<(), StoreError> {
+    let transaction = connection
+        .transaction()
+        .map_err(|source| StoreError::BeginTransaction { source })?;
+    transaction
+        .execute_batch(migration.sql)
+        .map_err(|source| StoreError::Migration {
+            version: migration.version.as_u32(),
+            name: migration.name,
+            source,
+        })?;
+    if migration.disables_foreign_keys {
+        verify_foreign_key_check(&transaction, migration)?;
+    }
+    let inserted_rows = transaction
+        .execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3);",
+            params![
+                i64::from(migration.version.as_u32()),
+                migration.name,
+                applied_at
+            ],
+        )
+        .map_err(|source| StoreError::Migration {
+            version: migration.version.as_u32(),
+            name: migration.name,
+            source,
+        })?;
+    if inserted_rows != 1 {
+        return Err(StoreError::VerifyPragma {
+            pragma: "schema_migrations insert rows",
+            expected: "1",
+            actual: inserted_rows.to_string(),
+        });
+    }
+    transaction
+        .commit()
+        .map_err(|source| StoreError::CommitTransaction { source })
+}
+
+fn enable_and_verify_foreign_keys(connection: &Connection) -> Result<(), StoreError> {
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(|source| StoreError::ConfigurePragma {
+            pragma: "foreign_keys",
+            source,
+        })?;
+    let foreign_keys = query_foreign_keys(connection)?;
+    if foreign_keys != 1 {
+        return Err(StoreError::VerifyPragma {
+            pragma: "foreign_keys",
+            expected: "1",
+            actual: foreign_keys.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn verify_foreign_key_check(
+    connection: &Connection,
+    migration: &Migration,
+) -> Result<(), StoreError> {
+    let mut stmt = connection
+        .prepare("PRAGMA foreign_key_check;")
+        .map_err(|source| StoreError::Query {
+            operation: "prepare foreign_key_check",
+            source,
+        })?;
+    let mut rows = stmt.query([]).map_err(|source| StoreError::Query {
+        operation: "foreign_key_check",
+        source,
+    })?;
+    if let Some(row) = rows.next().map_err(|source| StoreError::Query {
+        operation: "read foreign_key_check",
+        source,
+    })? {
+        let table: String = row.get(0).map_err(|source| StoreError::Query {
+            operation: "read foreign_key_check table",
+            source,
+        })?;
+        let rowid: Option<i64> = row.get(1).map_err(|source| StoreError::Query {
+            operation: "read foreign_key_check rowid",
+            source,
+        })?;
+        let parent: String = row.get(2).map_err(|source| StoreError::Query {
+            operation: "read foreign_key_check parent",
+            source,
+        })?;
+        let fkid: i64 = row.get(3).map_err(|source| StoreError::Query {
+            operation: "read foreign_key_check fkid",
+            source,
+        })?;
+        return Err(StoreError::ForeignKeyViolation(ForeignKeyViolation {
+            migration_version: migration.version.as_u32(),
+            migration_name: migration.name,
+            table,
+            rowid,
+            parent,
+            fkid,
+        }));
+    }
     Ok(())
 }
 

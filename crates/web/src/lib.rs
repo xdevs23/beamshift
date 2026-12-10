@@ -58,8 +58,7 @@ mod voice_ui;
 use std::collections::HashSet;
 
 use beamshift_contracts::{
-    BoardSnapshot, ProjectRecord, RunningVmSummary, ScratchSummary, StatusBuckets, TabSummary,
-    VmCatalogResponse,
+    BoardSnapshot, ProjectRecord, RunningVmSummary, ScratchSummary, TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -256,9 +255,9 @@ fn App() -> impl IntoView {
             let lane_open: usize = snapshot
                 .milestones
                 .iter()
-                .map(|lane| count_open_tasks(&lane.buckets))
+                .map(|lane| board_state::open_task_count(&lane.buckets))
                 .sum();
-            lane_open + count_open_tasks(&snapshot.unassigned)
+            lane_open + board_state::open_task_count(&snapshot.unassigned)
         })
     });
 
@@ -783,10 +782,6 @@ fn setup_board_loader(
             }
         });
     });
-}
-
-fn count_open_tasks(buckets: &StatusBuckets) -> usize {
-    buckets.recorded.len() + buckets.ready.len() + buckets.in_progress.len()
 }
 
 fn setup_title_sync(workspace: Memo<Workspace>, active_scratch: Memo<Option<ScratchSummary>>) {

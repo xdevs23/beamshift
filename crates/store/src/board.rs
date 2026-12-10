@@ -5,22 +5,34 @@ use std::str::FromStr;
 use beamshift_core::board::{
     BoardStore, FieldPatch, Milestone, MilestoneDependency, MilestoneDependencyId, MilestoneId,
     MilestonePatch, NewMilestone, NewMilestoneDependency, NewTask, NewTaskRelation, ProjectBoard,
-    Task, TaskId, TaskPatch, TaskRelation, TaskRelationId, TaskStatus,
+    Task, TaskId, TaskPatch, TaskRelation, TaskRelationId, TaskStatus, TaskTrack, TaskWriteGuard,
 };
+use beamshift_core::board_comment::{NewTaskComment, TaskComment, TaskCommentId};
 use beamshift_core::board_draft::{BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft};
+use beamshift_core::board_evidence::{NewTaskEvidence, TaskEvidence, TaskEvidenceId};
+use beamshift_core::board_request::{
+    NewTaskRequest, TaskRequest, TaskRequestId, TaskRequestResolution,
+};
 use beamshift_core::project::ProjectId;
 use beamshift_core::task_snippet::{NewTaskSnippet, TaskSnippet, TaskSnippetId};
-use rusqlite::{OptionalExtension, Row, Transaction, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{OptionalExtension, Row, Transaction, params, params_from_iter};
+use tracing::debug;
 
+use crate::board_comments::{insert_task_comment, query_task_comments, remove_task_comment};
 use crate::board_drafts::{
     insert_board_draft, query_board_drafts, remove_board_draft, update_board_draft_decision,
 };
+use crate::board_evidence::{insert_task_evidence, query_task_evidence, remove_task_evidence};
 use crate::board_relations::{
     insert_milestone_dependency, insert_task_relation, query_milestone_dependencies,
     query_task_relations, remove_milestone_dependency, remove_task_relation,
 };
+use crate::board_requests::{
+    insert_task_request, query_task_requests, remove_task_request, update_task_request_resolution,
+};
 use crate::board_snippets::{insert_task_snippet, query_task_snippets, remove_task_snippet};
-use crate::{SqliteStore, StoreError, unix_millis_now};
+use crate::{SqliteStore, StoreError, StoredValueError, TaskWriteRefusal, unix_millis_now};
 
 impl BoardStore for SqliteStore {
     type Error = StoreError;
@@ -35,6 +47,9 @@ impl BoardStore for SqliteStore {
             let milestone_dependencies = query_milestone_dependencies(transaction, &project_id)?;
             let task_snippets = query_task_snippets(transaction, &project_id)?;
             let drafts = query_board_drafts(transaction, &project_id)?;
+            let comments = query_task_comments(transaction, &project_id)?;
+            let evidence = query_task_evidence(transaction, &project_id)?;
+            let requests = query_task_requests(transaction, &project_id)?;
             Ok(ProjectBoard {
                 milestones,
                 tasks,
@@ -42,6 +57,9 @@ impl BoardStore for SqliteStore {
                 milestone_dependencies,
                 task_snippets,
                 drafts,
+                comments,
+                evidence,
+                requests,
             })
         })
     }
@@ -89,26 +107,23 @@ impl BoardStore for SqliteStore {
     fn update_milestone(
         &self,
         id: MilestoneId,
+        expected_project: Option<&ProjectId>,
         patch: &MilestonePatch,
     ) -> Result<Milestone, Self::Error> {
         let now = unix_millis_now()?;
+        let expected_project = expected_project.cloned();
         let patch = patch.clone();
         self.transact(move |transaction| {
             let existing = fetch_milestone(transaction, id)?;
-            let next_title = patch.title.unwrap_or(existing.title);
-            let next_description = patch.description.unwrap_or(existing.description);
+            if expected_project
+                .as_ref()
+                .is_some_and(|project_id| &existing.project_id != project_id)
+            {
+                return Err(StoreError::MilestoneNotFound { id: id.as_i64() });
+            }
+            let (sql, values, next_milestone) = build_milestone_update_query(existing, patch, now);
             let updated = transaction
-                .execute(
-                    "UPDATE milestones
-                     SET title = ?2, description = ?3, updated_at = ?4
-                     WHERE id = ?1;",
-                    params![
-                        id.as_i64(),
-                        next_title.as_str(),
-                        next_description.as_str(),
-                        now,
-                    ],
-                )
+                .execute(&sql, params_from_iter(values))
                 .map_err(|source| StoreError::Query {
                     operation: "update_milestone",
                     source,
@@ -116,14 +131,7 @@ impl BoardStore for SqliteStore {
             if updated != 1 {
                 return Err(StoreError::MilestoneNotFound { id: id.as_i64() });
             }
-            Ok(Milestone {
-                id,
-                project_id: existing.project_id,
-                title: next_title,
-                description: next_description,
-                created_at: existing.created_at,
-                updated_at: now,
-            })
+            Ok(next_milestone)
         })
     }
 
@@ -168,9 +176,9 @@ impl BoardStore for SqliteStore {
                 .execute(
                     "INSERT INTO tasks (
                          project_id, parent_task_id, milestone_id, title, description, status,
-                         created_at, updated_at
+                         track, created_at, updated_at
                      )
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
                     params![
                         input.project_id.as_str(),
                         input.parent_task_id.map(TaskId::as_i64),
@@ -178,6 +186,7 @@ impl BoardStore for SqliteStore {
                         input.title.as_str(),
                         input.description.as_str(),
                         input.status.as_str(),
+                        input.track.as_str(),
                         now,
                         now,
                     ],
@@ -203,100 +212,24 @@ impl BoardStore for SqliteStore {
                 title: input.title,
                 description: input.description,
                 status: input.status,
+                track: input.track,
                 created_at: now,
                 updated_at: now,
             })
         })
     }
 
-    fn update_task(&self, id: TaskId, patch: &TaskPatch) -> Result<Task, Self::Error> {
+    fn update_task(
+        &self,
+        id: TaskId,
+        patch: &TaskPatch,
+        guard: Option<&TaskWriteGuard>,
+    ) -> Result<Task, Self::Error> {
         let now = unix_millis_now()?;
         let patch = patch.clone();
+        let guard = guard.cloned();
         self.transact(move |transaction| {
-            let existing = fetch_task(transaction, id)?;
-
-            let (next_parent, parent_milestone_hint) = match patch.parent_task_id {
-                FieldPatch::Unchanged => (existing.parent_task_id, None),
-                FieldPatch::Clear => (None, None),
-                FieldPatch::Set(new_parent) => {
-                    if new_parent == id {
-                        return Err(StoreError::CannotNestSelf { id: id.as_i64() });
-                    }
-                    let parent =
-                        fetch_parent_candidate(transaction, &existing.project_id, new_parent)?;
-                    if task_has_children(transaction, id)? {
-                        return Err(StoreError::CannotNestTaskWithChildren { id: id.as_i64() });
-                    }
-                    (Some(new_parent), Some(parent.milestone_id))
-                }
-            };
-
-            let next_milestone = match patch.milestone_id {
-                FieldPatch::Set(mid) => {
-                    ensure_milestone_in_project(transaction, &existing.project_id, mid)?;
-                    Some(mid)
-                }
-                FieldPatch::Clear => None,
-                FieldPatch::Unchanged => parent_milestone_hint.unwrap_or(existing.milestone_id),
-            };
-
-            let next_title = patch.title.unwrap_or(existing.title);
-            let next_description = patch.description.unwrap_or(existing.description);
-            let next_status = patch.status.unwrap_or(existing.status);
-
-            let updated = transaction
-                .execute(
-                    "UPDATE tasks
-                     SET parent_task_id = ?2,
-                         milestone_id = ?3,
-                         title = ?4,
-                         description = ?5,
-                         status = ?6,
-                         updated_at = ?7
-                     WHERE id = ?1;",
-                    params![
-                        id.as_i64(),
-                        next_parent.map(TaskId::as_i64),
-                        next_milestone.map(MilestoneId::as_i64),
-                        next_title.as_str(),
-                        next_description.as_str(),
-                        next_status.as_str(),
-                        now,
-                    ],
-                )
-                .map_err(|source| StoreError::Query {
-                    operation: "update_task",
-                    source,
-                })?;
-            if updated != 1 {
-                return Err(StoreError::TaskNotFound { id: id.as_i64() });
-            }
-
-            if next_parent.is_none() && next_milestone != existing.milestone_id {
-                let _children_synced = transaction
-                    .execute(
-                        "UPDATE tasks
-                         SET milestone_id = ?2, updated_at = ?3
-                         WHERE parent_task_id = ?1;",
-                        params![id.as_i64(), next_milestone.map(MilestoneId::as_i64), now],
-                    )
-                    .map_err(|source| StoreError::Query {
-                        operation: "sync child milestone_id",
-                        source,
-                    })?;
-            }
-
-            Ok(Task {
-                id,
-                project_id: existing.project_id,
-                parent_task_id: next_parent,
-                milestone_id: next_milestone,
-                title: next_title,
-                description: next_description,
-                status: next_status,
-                created_at: existing.created_at,
-                updated_at: now,
-            })
+            apply_task_update(transaction, id, patch, guard.as_ref(), now)
         })
     }
 
@@ -396,6 +329,343 @@ impl BoardStore for SqliteStore {
     fn delete_board_draft(&self, id: DraftId) -> Result<bool, Self::Error> {
         self.transact(move |transaction| remove_board_draft(transaction, id))
     }
+
+    fn create_task_comment(
+        &self,
+        task_id: TaskId,
+        input: &NewTaskComment,
+        guard: Option<&TaskWriteGuard>,
+    ) -> Result<TaskComment, Self::Error> {
+        let now = unix_millis_now()?;
+        let input = input.clone();
+        let guard = guard.cloned();
+        self.transact(move |transaction| {
+            insert_task_comment(transaction, task_id, &input, guard.as_ref(), now)
+        })
+    }
+
+    fn delete_task_comment(&self, id: TaskCommentId) -> Result<bool, Self::Error> {
+        self.transact(move |transaction| remove_task_comment(transaction, id))
+    }
+
+    fn create_task_evidence(
+        &self,
+        task_id: TaskId,
+        input: &NewTaskEvidence,
+        guard: Option<&TaskWriteGuard>,
+    ) -> Result<TaskEvidence, Self::Error> {
+        let now = unix_millis_now()?;
+        let input = input.clone();
+        let guard = guard.cloned();
+        self.transact(move |transaction| {
+            insert_task_evidence(transaction, task_id, &input, guard.as_ref(), now)
+        })
+    }
+
+    fn delete_task_evidence(&self, id: TaskEvidenceId) -> Result<bool, Self::Error> {
+        self.transact(move |transaction| remove_task_evidence(transaction, id))
+    }
+
+    fn create_task_request(
+        &self,
+        task_id: TaskId,
+        input: &NewTaskRequest,
+        guard: Option<&TaskWriteGuard>,
+    ) -> Result<TaskRequest, Self::Error> {
+        let now = unix_millis_now()?;
+        let input = input.clone();
+        let guard = guard.cloned();
+        self.transact(move |transaction| {
+            insert_task_request(transaction, task_id, &input, guard.as_ref(), now)
+        })
+    }
+
+    fn resolve_task_request(
+        &self,
+        id: TaskRequestId,
+        resolution: &TaskRequestResolution,
+    ) -> Result<TaskRequest, Self::Error> {
+        let now = unix_millis_now()?;
+        let resolution = resolution.clone();
+        self.transact(move |transaction| {
+            update_task_request_resolution(transaction, id, &resolution, now)
+        })
+    }
+
+    fn delete_task_request(&self, id: TaskRequestId) -> Result<bool, Self::Error> {
+        self.transact(move |transaction| remove_task_request(transaction, id))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InheritedMilestone {
+    Unchanged,
+    FromParent(Option<MilestoneId>),
+}
+
+fn apply_task_update(
+    transaction: &Transaction<'_>,
+    id: TaskId,
+    patch: TaskPatch,
+    guard: Option<&TaskWriteGuard>,
+    now: i64,
+) -> Result<Task, StoreError> {
+    let existing = fetch_task(transaction, id)?;
+    if let Some(guard) = guard {
+        enforce_task_write_guard(&existing, guard, patch.status)?;
+    }
+    let previous_milestone = existing.milestone_id;
+    let (next_parent, parent_milestone_hint) =
+        resolve_parent_patch(transaction, &existing, &patch)?;
+    let inherited_milestone = matches!(parent_milestone_hint, InheritedMilestone::FromParent(_));
+    let next_milestone =
+        resolve_milestone_patch(transaction, &existing, &patch, parent_milestone_hint)?;
+    let (sql, values, next_task) = build_task_update_query(
+        existing,
+        patch,
+        next_parent,
+        next_milestone,
+        inherited_milestone,
+        now,
+    );
+
+    let updated = transaction
+        .execute(&sql, params_from_iter(values))
+        .map_err(|source| StoreError::Query {
+            operation: "update_task",
+            source,
+        })?;
+    if updated != 1 {
+        return Err(StoreError::TaskNotFound { id: id.as_i64() });
+    }
+
+    if next_parent.is_none() && next_milestone != previous_milestone {
+        let children_synced = transaction
+            .execute(
+                "UPDATE tasks
+                 SET milestone_id = ?2, updated_at = ?3
+                 WHERE parent_task_id = ?1;",
+                params![id.as_i64(), next_milestone.map(MilestoneId::as_i64), now],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "sync child milestone_id",
+                source,
+            })?;
+        if children_synced > 0 {
+            debug!(
+                task_id = id.as_i64(),
+                children_synced, "synced subtask milestone"
+            );
+        }
+    }
+
+    Ok(next_task)
+}
+
+fn resolve_parent_patch(
+    transaction: &Transaction<'_>,
+    existing: &Task,
+    patch: &TaskPatch,
+) -> Result<(Option<TaskId>, InheritedMilestone), StoreError> {
+    match patch.parent_task_id {
+        FieldPatch::Unchanged => Ok((existing.parent_task_id, InheritedMilestone::Unchanged)),
+        FieldPatch::Clear => Ok((None, InheritedMilestone::Unchanged)),
+        FieldPatch::Set(new_parent) => {
+            if new_parent == existing.id {
+                return Err(StoreError::CannotNestSelf {
+                    id: existing.id.as_i64(),
+                });
+            }
+            let parent = fetch_parent_candidate(transaction, &existing.project_id, new_parent)?;
+            if task_has_children(transaction, existing.id)? {
+                return Err(StoreError::CannotNestTaskWithChildren {
+                    id: existing.id.as_i64(),
+                });
+            }
+            Ok((
+                Some(new_parent),
+                InheritedMilestone::FromParent(parent.milestone_id),
+            ))
+        }
+    }
+}
+
+fn resolve_milestone_patch(
+    transaction: &Transaction<'_>,
+    existing: &Task,
+    patch: &TaskPatch,
+    parent_milestone_hint: InheritedMilestone,
+) -> Result<Option<MilestoneId>, StoreError> {
+    match patch.milestone_id {
+        FieldPatch::Set(mid) => {
+            ensure_milestone_in_project(transaction, &existing.project_id, mid)?;
+            Ok(Some(mid))
+        }
+        FieldPatch::Clear => Ok(None),
+        FieldPatch::Unchanged => Ok(match parent_milestone_hint {
+            InheritedMilestone::FromParent(mid) => mid,
+            InheritedMilestone::Unchanged => existing.milestone_id,
+        }),
+    }
+}
+
+fn build_milestone_update_query(
+    existing: Milestone,
+    patch: MilestonePatch,
+    now: i64,
+) -> (String, Vec<SqlValue>, Milestone) {
+    let mut set_clauses: Vec<String> = Vec::new();
+    let mut values: Vec<SqlValue> = vec![SqlValue::Integer(existing.id.as_i64())];
+    let mut push_param = |column: &'static str, value: SqlValue| {
+        values.push(value);
+        set_clauses.push(format!("{column} = ?{}", values.len()));
+    };
+
+    let next_title = match patch.title {
+        Some(title) => {
+            push_param("title", SqlValue::Text(title.clone()));
+            title
+        }
+        None => existing.title,
+    };
+    let next_description = match patch.description {
+        Some(description) => {
+            push_param("description", SqlValue::Text(description.clone()));
+            description
+        }
+        None => existing.description,
+    };
+    push_param("updated_at", SqlValue::Integer(now));
+
+    let sql = format!(
+        "UPDATE milestones SET {} WHERE id = ?1;",
+        set_clauses.join(", ")
+    );
+    let next_milestone = Milestone {
+        id: existing.id,
+        project_id: existing.project_id,
+        title: next_title,
+        description: next_description,
+        created_at: existing.created_at,
+        updated_at: now,
+    };
+    (sql, values, next_milestone)
+}
+
+fn build_task_update_query(
+    existing: Task,
+    patch: TaskPatch,
+    next_parent: Option<TaskId>,
+    next_milestone: Option<MilestoneId>,
+    inherited_milestone: bool,
+    now: i64,
+) -> (String, Vec<SqlValue>, Task) {
+    let mut set_clauses: Vec<String> = Vec::new();
+    let mut values: Vec<SqlValue> = vec![SqlValue::Integer(existing.id.as_i64())];
+    let mut push_param = |column: &'static str, value: SqlValue| {
+        values.push(value);
+        set_clauses.push(format!("{column} = ?{}", values.len()));
+    };
+
+    if !matches!(patch.parent_task_id, FieldPatch::Unchanged) {
+        push_param(
+            "parent_task_id",
+            next_parent.map_or(SqlValue::Null, |pid| SqlValue::Integer(pid.as_i64())),
+        );
+    }
+    if !matches!(patch.milestone_id, FieldPatch::Unchanged) || inherited_milestone {
+        push_param(
+            "milestone_id",
+            next_milestone.map_or(SqlValue::Null, |mid| SqlValue::Integer(mid.as_i64())),
+        );
+    }
+    let next_title = match patch.title {
+        Some(title) => {
+            push_param("title", SqlValue::Text(title.clone()));
+            title
+        }
+        None => existing.title,
+    };
+    let next_description = match patch.description {
+        Some(description) => {
+            push_param("description", SqlValue::Text(description.clone()));
+            description
+        }
+        None => existing.description,
+    };
+    let next_status = match patch.status {
+        Some(status) => {
+            push_param("status", SqlValue::Text(status.as_str().to_owned()));
+            status
+        }
+        None => existing.status,
+    };
+    let next_track = match patch.track {
+        Some(track) => {
+            push_param("track", SqlValue::Text(track.as_str().to_owned()));
+            track
+        }
+        None => existing.track,
+    };
+    push_param("updated_at", SqlValue::Integer(now));
+
+    let sql = format!("UPDATE tasks SET {} WHERE id = ?1;", set_clauses.join(", "));
+    let next_task = Task {
+        id: existing.id,
+        project_id: existing.project_id,
+        parent_task_id: next_parent,
+        milestone_id: next_milestone,
+        title: next_title,
+        description: next_description,
+        status: next_status,
+        track: next_track,
+        created_at: existing.created_at,
+        updated_at: now,
+    };
+    (sql, values, next_task)
+}
+
+pub(crate) fn ensure_task_writable(
+    transaction: &Transaction<'_>,
+    task_id: TaskId,
+    guard: Option<&TaskWriteGuard>,
+) -> Result<(), StoreError> {
+    let task = fetch_task(transaction, task_id)?;
+    if let Some(guard) = guard {
+        enforce_task_write_guard(&task, guard, None)?;
+    }
+    Ok(())
+}
+
+fn enforce_task_write_guard(
+    task: &Task,
+    guard: &TaskWriteGuard,
+    target_status: Option<TaskStatus>,
+) -> Result<(), StoreError> {
+    if task.project_id != guard.project_id {
+        return Err(StoreError::TaskNotFound {
+            id: task.id.as_i64(),
+        });
+    }
+    if !guard.allowed_tracks.contains(&task.track) {
+        return Err(TaskWriteRefusal::TrackNotAllowed {
+            id: task.id.as_i64(),
+            track: task.track,
+        }
+        .into());
+    }
+    if let Some(to) = target_status
+        && let Some(ref allowed_sources) = guard.allowed_source_statuses
+        && !allowed_sources.contains(&task.status)
+    {
+        return Err(TaskWriteRefusal::StatusTransitionNotAllowed {
+            id: task.id.as_i64(),
+            from: task.status,
+            to,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 pub(crate) fn ensure_project_exists(
@@ -469,7 +739,7 @@ fn fetch_task(transaction: &Transaction<'_>, id: TaskId) -> Result<Task, StoreEr
     let raw = transaction
         .query_row(
             "SELECT id, project_id, parent_task_id, milestone_id, title, description, status,
-                    created_at, updated_at
+                    track, created_at, updated_at
              FROM tasks
              WHERE id = ?1;",
             params![id.as_i64()],
@@ -492,7 +762,7 @@ fn fetch_parent_candidate(
     let raw = transaction
         .query_row(
             "SELECT id, project_id, parent_task_id, milestone_id, title, description, status,
-                    created_at, updated_at
+                    track, created_at, updated_at
              FROM tasks
              WHERE id = ?1 AND project_id = ?2;",
             params![parent_id.as_i64(), project_id.as_str()],
@@ -568,7 +838,7 @@ fn query_tasks(
     let mut stmt = transaction
         .prepare(
             "SELECT id, project_id, parent_task_id, milestone_id, title, description, status,
-                    created_at, updated_at
+                    track, created_at, updated_at
              FROM tasks
              WHERE project_id = ?1
              ORDER BY id ASC;",
@@ -602,6 +872,7 @@ struct RawTaskRow {
     title: String,
     description: String,
     status: String,
+    track: String,
     created_at: i64,
     updated_at: i64,
 }
@@ -626,14 +897,17 @@ fn read_raw_task_row(row: &Row<'_>) -> rusqlite::Result<RawTaskRow> {
         title: row.get(4)?,
         description: row.get(5)?,
         status: row.get(6)?,
-        created_at: row.get(7)?,
-        updated_at: row.get(8)?,
+        track: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
     })
 }
 
 fn parse_raw_task(raw: RawTaskRow) -> Result<Task, StoreError> {
     let status = TaskStatus::from_str(&raw.status)
-        .map_err(|_| StoreError::InvalidStoredTaskStatus { raw: raw.status })?;
+        .map_err(|_| StoredValueError::TaskStatus { raw: raw.status })?;
+    let track = TaskTrack::from_str(&raw.track)
+        .map_err(|_| StoredValueError::TaskTrack { raw: raw.track })?;
     Ok(Task {
         id: TaskId::new(raw.id),
         project_id: ProjectId::new(raw.project_id),
@@ -642,6 +916,7 @@ fn parse_raw_task(raw: RawTaskRow) -> Result<Task, StoreError> {
         title: raw.title,
         description: raw.description,
         status,
+        track,
         created_at: raw.created_at,
         updated_at: raw.updated_at,
     })

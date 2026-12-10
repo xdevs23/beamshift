@@ -14,6 +14,14 @@ use crate::board_snippets::TaskSnippetIndex;
 use crate::icons::{IconStatusDone, IconStatusInProgress, IconStatusReady, IconStatusRecorded};
 use crate::url_state::{BoardItem, UrlState};
 
+pub const ALL_TASK_STATUSES: [TaskStatusWire; 5] = [
+    TaskStatusWire::Recorded,
+    TaskStatusWire::Ready,
+    TaskStatusWire::InProgress,
+    TaskStatusWire::InReview,
+    TaskStatusWire::Done,
+];
+
 pub const BOARD_COLUMNS: [TaskStatusWire; 4] = [
     TaskStatusWire::Recorded,
     TaskStatusWire::Ready,
@@ -26,6 +34,7 @@ pub const fn status_label(status: TaskStatusWire) -> &'static str {
         TaskStatusWire::Recorded => "Recorded",
         TaskStatusWire::Ready => "Ready",
         TaskStatusWire::InProgress => "In progress",
+        TaskStatusWire::InReview => "In review",
         TaskStatusWire::Done => "Done",
         TaskStatusWire::Unknown => "Unknown status",
     }
@@ -36,6 +45,7 @@ pub const fn status_noun(status: TaskStatusWire) -> &'static str {
         TaskStatusWire::Recorded => "recorded",
         TaskStatusWire::Ready => "ready",
         TaskStatusWire::InProgress => "in progress",
+        TaskStatusWire::InReview => "in review",
         TaskStatusWire::Done => "done",
         TaskStatusWire::Unknown => "unknown status",
     }
@@ -46,7 +56,9 @@ pub fn StatusIcon(status: TaskStatusWire) -> impl IntoView {
     match status {
         TaskStatusWire::Recorded => view! { <IconStatusRecorded /> }.into_any(),
         TaskStatusWire::Ready => view! { <IconStatusReady /> }.into_any(),
-        TaskStatusWire::InProgress => view! { <IconStatusInProgress /> }.into_any(),
+        TaskStatusWire::InProgress | TaskStatusWire::InReview => {
+            view! { <IconStatusInProgress /> }.into_any()
+        }
         TaskStatusWire::Done => view! { <IconStatusDone /> }.into_any(),
         TaskStatusWire::Unknown => ().into_any(),
     }
@@ -57,17 +69,26 @@ fn bucket(buckets: &StatusBuckets, status: TaskStatusWire) -> &[TaskRecord] {
         TaskStatusWire::Recorded => &buckets.recorded,
         TaskStatusWire::Ready => &buckets.ready,
         TaskStatusWire::InProgress => &buckets.in_progress,
+        TaskStatusWire::InReview => &buckets.in_review,
         TaskStatusWire::Done => &buckets.done,
         TaskStatusWire::Unknown => &[],
     }
 }
 
 fn bucket_tasks(buckets: &StatusBuckets) -> impl Iterator<Item = (TaskStatusWire, &TaskRecord)> {
-    BOARD_COLUMNS.into_iter().flat_map(move |status| {
+    ALL_TASK_STATUSES.into_iter().flat_map(move |status| {
         bucket(buckets, status)
             .iter()
             .map(move |task| (status, task))
     })
+}
+
+pub fn open_task_count(buckets: &StatusBuckets) -> usize {
+    ALL_TASK_STATUSES
+        .into_iter()
+        .filter(|&status| status != TaskStatusWire::Done)
+        .map(|status| bucket(buckets, status).len())
+        .sum()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

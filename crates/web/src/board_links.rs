@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use beamshift_contracts::{BoardSnapshot, TaskRelationKindWire, TaskStatusWire};
 
-use crate::board_state::top_level_tasks;
+use crate::board_state::{open_task_count, top_level_tasks};
 use crate::url_state::BoardItem;
 
 pub const RELATION_KINDS: [TaskRelationKindWire; 3] = [
@@ -172,11 +172,7 @@ fn milestone_is_done(snapshot: &BoardSnapshot, milestone_id: i64) -> bool {
         .milestones
         .iter()
         .find(|lane| lane.milestone.id == milestone_id)
-        .is_some_and(|lane| {
-            let buckets = &lane.buckets;
-            let open = buckets.recorded.len() + buckets.ready.len() + buckets.in_progress.len();
-            open == 0 && !buckets.done.is_empty()
-        })
+        .is_some_and(|lane| open_task_count(&lane.buckets) == 0 && !lane.buckets.done.is_empty())
 }
 
 fn linked_milestones(

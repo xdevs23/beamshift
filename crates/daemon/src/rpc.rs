@@ -10,7 +10,7 @@ use beamshift_core::terminal::{TabId, TerminalBackend, TerminalSize};
 use beamshift_daemon::protocol::{
     DAEMON_PROTOCOL_VERSION, DaemonErrorWire, RpcRequest, RpcResponse, TabMetaWire,
 };
-use beamshift_pty::PtyError;
+use beamshift_pty::{PtyError, VmHostFiles};
 use tokio::task;
 use tracing::warn;
 
@@ -36,6 +36,7 @@ pub async fn answer(context: &DaemonContext, request: RpcRequest) -> RpcResponse
             cols,
             rows,
             clipboard_host_file,
+            mcp_host_file,
             toolchain,
         } => {
             let Some(size) = TerminalSize::new(cols, rows) else {
@@ -45,11 +46,14 @@ pub async fn answer(context: &DaemonContext, request: RpcRequest) -> RpcResponse
             let pty = Arc::clone(pty);
             respond_blocking(
                 move || {
-                    pty.open_tab_with_clipboard(
+                    pty.open_tab_with_host_files(
                         TabId::new(tab_id),
                         (*spec).into(),
                         size,
-                        clipboard_host_file.as_deref(),
+                        VmHostFiles {
+                            clipboard: clipboard_host_file.as_deref(),
+                            mcp: mcp_host_file.as_deref(),
+                        },
                         &toolchain,
                     )
                 },

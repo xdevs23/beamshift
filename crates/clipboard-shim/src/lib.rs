@@ -10,8 +10,10 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
+mod mcp_client;
 mod vm_file_receive;
 
+pub use mcp_client::run_mcp_stdio;
 pub use vm_file_receive::{
     UploadFileName, VmFileWriteRequest, receive_file_from_bridge, remove_leftover_partial_uploads,
 };
@@ -23,7 +25,7 @@ const POLL_READ_TIMEOUT: Duration = Duration::from_secs(40);
 const FILE_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
-const MAX_ERROR_BODY_BYTES: u64 = 512;
+const MAX_ERROR_BODY_BYTES: usize = 512;
 const MAX_POLL_BODY_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone)]
@@ -156,9 +158,14 @@ impl std::error::Error for ShimError {
 /// # Errors
 /// Returns [`ShimError`] if the file is unreadable or malformed.
 pub fn load_config() -> Result<ClipboardConfig, ShimError> {
-    let path = env::var_os(CONFIG_ENV_VAR)
+    let (url, token) = load_bridge_config(CONFIG_ENV_VAR, DEFAULT_CONFIG_PATH)?;
+    Ok(ClipboardConfig { url, token })
+}
+
+fn load_bridge_config(env_var: &str, default_path: &str) -> Result<(ParsedUrl, String), ShimError> {
+    let path = env::var_os(env_var)
         .filter(|value| !value.is_empty())
-        .map_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH), PathBuf::from);
+        .map_or_else(|| PathBuf::from(default_path), PathBuf::from);
     let raw = fs::read_to_string(&path).map_err(|_| ShimError::ConfigMissing { path })?;
     let url_str =
         extract_json_string_field(&raw, "url").ok_or_else(|| ShimError::ConfigInvalid {
@@ -174,7 +181,7 @@ pub fn load_config() -> Result<ClipboardConfig, ShimError> {
         });
     }
     let url = parse_http_url(&url_str)?;
-    Ok(ClipboardConfig { url, token })
+    Ok((url, token))
 }
 
 /// Streams a `GET` response body directly to `writer` without buffering the full payload.
@@ -219,6 +226,7 @@ pub fn stream_get<W: Write>(
         inner: writer,
         bytes_written: 0,
         last_byte: None,
+        max_bytes: None,
     };
 
     if head.chunked {
@@ -321,7 +329,8 @@ pub fn post_empty(config: &ClipboardConfig, sub_path: &str) -> Result<(), ShimEr
 /// # Errors
 /// Returns [`ShimError`] on transport, protocol, or server errors.
 pub fn poll_vm_file_command(config: &ClipboardConfig) -> Result<Option<VmFileCommand>, ShimError> {
-    let mut stream = connect_bridge_with_timeout(&config.url, POLL_READ_TIMEOUT, IO_TIMEOUT)?;
+    let mut stream =
+        connect_bridge_with_timeout(&config.url, Some(POLL_READ_TIMEOUT), Some(IO_TIMEOUT))?;
     let full_path = join_vm_files_path(&config.url.base_path, "/poll");
     let host_header = format_host_header(&config.url);
     let req = format!(
@@ -432,8 +441,11 @@ pub fn stream_file_to_bridge(
     let full_path = join_vm_files_path(&config.url.base_path, &format!("/stream/{encoded_id}"));
     let host_header = format_host_header(&config.url);
 
-    let mut stream =
-        connect_bridge_with_timeout(&config.url, FILE_STREAM_TIMEOUT, FILE_STREAM_TIMEOUT)?;
+    let mut stream = connect_bridge_with_timeout(
+        &config.url,
+        Some(FILE_STREAM_TIMEOUT),
+        Some(FILE_STREAM_TIMEOUT),
+    )?;
     let header = format!(
         "POST {full_path} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
@@ -527,14 +539,18 @@ fn join_vm_files_path(clipboard_base: &str, suffix: &str) -> String {
 
 fn connect_bridge_with_timeout(
     url: &ParsedUrl,
-    read_timeout: Duration,
-    write_timeout: Duration,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
 ) -> Result<TcpStream, ShimError> {
     let addr = format!("{}:{}", url.host, url.port);
     let stream = TcpStream::connect((url.host.as_str(), url.port))
         .map_err(|source| ShimError::Connect { addr, source })?;
-    let _r = stream.set_read_timeout(Some(read_timeout));
-    let _w = stream.set_write_timeout(Some(write_timeout));
+    stream
+        .set_read_timeout(read_timeout)
+        .map_err(|source| ShimError::Io { source })?;
+    stream
+        .set_write_timeout(write_timeout)
+        .map_err(|source| ShimError::Io { source })?;
     Ok(stream)
 }
 
@@ -548,21 +564,27 @@ fn read_bounded_body<R: BufRead>(
         inner: &mut out,
         bytes_written: 0,
         last_byte: None,
+        max_bytes: Some(max_bytes),
     };
     if head.chunked {
         decode_chunked_stream(reader, &mut tracker)?;
     } else if let Some(len) = head.content_length {
         if len > max_bytes {
             return Err(ShimError::Protocol {
-                detail: String::from("poll response exceeded size limit"),
+                detail: String::from("response exceeded size limit"),
             });
         }
         copy_exact_stream(reader, &mut tracker, len)?;
     } else {
-        let mut limited = reader.take(max_bytes);
-        let _read = limited
+        let mut limited = reader.take(max_bytes.saturating_add(1));
+        let read = limited
             .read_to_end(&mut out)
             .map_err(|source| ShimError::Io { source })?;
+        if u64::try_from(read).unwrap_or(u64::MAX) > max_bytes {
+            return Err(ShimError::Protocol {
+                detail: String::from("response exceeded size limit"),
+            });
+        }
     }
     Ok(out)
 }
@@ -605,6 +627,7 @@ struct TrackingWriter<'a, W: Write> {
     inner: &'a mut W,
     bytes_written: u64,
     last_byte: Option<u8>,
+    max_bytes: Option<u64>,
 }
 
 impl<W: Write> TrackingWriter<'_, W> {
@@ -612,24 +635,25 @@ impl<W: Write> TrackingWriter<'_, W> {
         if bytes.is_empty() {
             return Ok(());
         }
+        let next_total = self
+            .bytes_written
+            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        if self.max_bytes.is_some_and(|limit| next_total > limit) {
+            return Err(ShimError::Protocol {
+                detail: String::from("response exceeded size limit"),
+            });
+        }
         self.inner
             .write_all(bytes)
             .map_err(|source| ShimError::Io { source })?;
-        self.bytes_written = self
-            .bytes_written
-            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        self.bytes_written = next_total;
         self.last_byte = bytes.last().copied();
         Ok(())
     }
 }
 
 fn connect_bridge(url: &ParsedUrl) -> Result<TcpStream, ShimError> {
-    let addr = format!("{}:{}", url.host, url.port);
-    let stream = TcpStream::connect((url.host.as_str(), url.port))
-        .map_err(|source| ShimError::Connect { addr, source })?;
-    let _r = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _w = stream.set_write_timeout(Some(IO_TIMEOUT));
-    Ok(stream)
+    connect_bridge_with_timeout(url, Some(IO_TIMEOUT), Some(IO_TIMEOUT))
 }
 
 fn format_host_header(url: &ParsedUrl) -> String {
@@ -709,26 +733,75 @@ fn read_response_head<R: BufRead>(reader: &mut R) -> Result<ResponseHead, ShimEr
 }
 
 fn read_error_detail<R: BufRead>(reader: &mut R, head: &ResponseHead) -> String {
-    let mut buf = Vec::new();
-    let mut tracker = TrackingWriter {
-        inner: &mut buf,
-        bytes_written: 0,
-        last_byte: None,
-    };
-    if head.chunked {
-        let _ignored = decode_chunked_stream(reader, &mut tracker);
+    let buf = if head.chunked {
+        read_chunked_prefix(reader, MAX_ERROR_BODY_BYTES)
     } else {
-        let limit = head
-            .content_length
-            .map_or(MAX_ERROR_BODY_BYTES, |len| len.min(MAX_ERROR_BODY_BYTES));
-        let _ignored = copy_exact_stream(reader, &mut tracker, limit);
-    }
+        let limit = head.content_length.map_or(MAX_ERROR_BODY_BYTES, |len| {
+            usize::try_from(len)
+                .unwrap_or(MAX_ERROR_BODY_BYTES)
+                .min(MAX_ERROR_BODY_BYTES)
+        });
+        read_fixed_prefix(reader, limit)
+    };
     let text = String::from_utf8_lossy(&buf).trim().to_owned();
     if let Some(msg) = extract_json_string_field(&text, "message") {
         msg
     } else {
         text
     }
+}
+
+fn read_chunked_prefix<R: BufRead>(reader: &mut R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk_buf = [0_u8; MAX_ERROR_BODY_BYTES];
+    while out.len() < max_bytes {
+        let mut size_line = String::new();
+        let Ok(read) = reader.read_line(&mut size_line) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(mut remaining) = u64::from_str_radix(hex_part, 16) else {
+            break;
+        };
+        if remaining == 0 {
+            break;
+        }
+        while remaining > 0 && out.len() < max_bytes {
+            let room = max_bytes - out.len();
+            let want = usize::try_from(remaining)
+                .unwrap_or(room)
+                .min(room)
+                .min(chunk_buf.len());
+            let Ok(n) = reader.read(&mut chunk_buf[..want]) else {
+                return out;
+            };
+            if n == 0 {
+                return out;
+            }
+            out.extend_from_slice(&chunk_buf[..n]);
+            remaining = remaining.saturating_sub(n as u64);
+        }
+        if out.len() >= max_bytes {
+            break;
+        }
+        let mut crlf = [0_u8; 2];
+        if reader.read_exact(&mut crlf).is_err() {
+            break;
+        }
+    }
+    out
+}
+
+fn read_fixed_prefix<R: Read>(reader: &mut R, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut limited = reader.take(u64::try_from(limit).unwrap_or(u64::MAX));
+    if limited.read_to_end(&mut out).is_err() {
+        return out;
+    }
+    out
 }
 
 fn decode_chunked_stream<R: BufRead, W: Write>(

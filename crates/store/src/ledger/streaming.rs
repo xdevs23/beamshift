@@ -105,7 +105,8 @@ pub fn delete_tail(
         | BlockKind::QueuedRemoved
         | BlockKind::Status
         | BlockKind::TurnError
-        | BlockKind::TurnRetry => {
+        | BlockKind::TurnRetry
+        | BlockKind::ConversationConfig => {
             return Err(LedgerError::BlockNotStreamable {
                 block_type: final_kind.spelling(),
             }

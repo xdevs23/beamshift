@@ -7,12 +7,14 @@ use beamshift_contracts::{
     ApiErrorResponse, BoardDraftRecord, BoardSnapshot, CreateBoardDraftRequest,
     CreateDirectoryRequest, CreateDirectoryResponse, CreateMilestoneDependencyRequest,
     CreateMilestoneRequest, CreateProjectRequest, CreateTaskRelationRequest, CreateTaskRequest,
-    CreateTaskSnippetRequest, DecideBoardDraftRequest, DecideHostCommandRequest, FsBrowseResponse,
-    HealthStatus, HostCommandRecord, HostCommandSnapshotRecord, MilestoneDependencyRecord,
+    CreateTaskSnippetRequest, DecideBoardDraftRequest, DecideHostCommandRequest,
+    ForkManagerContinuationRequest, ForkManagerConversationResponse, FsBrowseResponse,
+    HealthStatus, HostCommandRecord, HostCommandSnapshotRecord, ManagerCatalogResponse,
+    ManagerConversationResponse, ManagerConversationSettingsDto, MilestoneDependencyRecord,
     MilestoneRecord, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
-    StopVmResponse, TabSummary, TaskRecord, TaskRelationRecord, TaskSnippetRecord,
-    UpdateMilestoneRequest, UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse,
-    VoiceStatusResponse,
+    SendManagerMessageRequest, SendManagerMessageResponse, StopVmResponse, TabSummary, TaskRecord,
+    TaskRelationRecord, TaskSnippetRecord, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
+    UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
 };
 use http::StatusCode;
 use serde::Serialize;
@@ -302,6 +304,71 @@ pub async fn decide_host_command(
     let encoded_id = encode_path_segment(id);
     let url = format!("/api/host-commands/{encoded_id}/decide");
     receive_json("POST", &url, payload).await
+}
+
+pub async fn fetch_manager_catalog() -> Result<ManagerCatalogResponse, ClientApiError> {
+    get_json("/api/manager/catalog").await
+}
+
+pub async fn fetch_manager_conversation(
+    project_id: &str,
+    conversation_id: Option<i64>,
+) -> Result<ManagerConversationResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = match conversation_id {
+        Some(cid) => format!("/api/projects/{encoded_id}/manager?conversation_id={cid}"),
+        None => format!("/api/projects/{encoded_id}/manager"),
+    };
+    get_json(&url).await
+}
+
+pub async fn send_manager_message(
+    project_id: &str,
+    payload: &SendManagerMessageRequest,
+) -> Result<SendManagerMessageResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/manager/messages");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn fork_manager_conversation(
+    project_id: &str,
+    conv_id: i64,
+    payload: &ForkManagerContinuationRequest,
+) -> Result<ForkManagerConversationResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/manager/conversations/{conv_id}/fork");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn stop_manager_conversation(
+    project_id: &str,
+    conv_id: i64,
+) -> Result<(), ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/manager/conversations/{conv_id}/stop");
+    send_json::<()>("POST", &url, None).await
+}
+
+pub async fn update_manager_settings(
+    project_id: &str,
+    conv_id: i64,
+    payload: &UpdateManagerSettingsRequest,
+) -> Result<ManagerConversationSettingsDto, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/manager/conversations/{conv_id}/settings");
+    receive_json("PATCH", &url, payload).await
+}
+
+pub async fn withdraw_manager_queued_message(
+    project_id: &str,
+    conv_id: i64,
+    block_id: i64,
+) -> Result<(), ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url =
+        format!("/api/projects/{encoded_id}/manager/conversations/{conv_id}/queue/{block_id}");
+    send_json::<()>("DELETE", &url, None).await
 }
 
 pub fn project_file_url(project_id: &str, relative_path: &str) -> String {

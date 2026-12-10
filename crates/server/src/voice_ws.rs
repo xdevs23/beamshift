@@ -26,6 +26,20 @@ use crate::routes::ServerContext;
 type VoiceSink = SplitSink<WebSocket, Message>;
 type VoiceStream = SplitStream<WebSocket>;
 
+enum VoiceTarget {
+    Terminal(TabId),
+    BrowserText,
+}
+
+impl fmt::Display for VoiceTarget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Terminal(tab_id) => write!(formatter, "tab {tab_id}"),
+            Self::BrowserText => formatter.write_str("browser-text"),
+        }
+    }
+}
+
 pub async fn upgrade(
     upgrade: WebSocketUpgrade,
     Path(tab_id): Path<String>,
@@ -43,18 +57,25 @@ pub async fn upgrade(
             return StatusCode::NOT_FOUND.into_response();
         }
     }
-    upgrade.on_upgrade(move |socket| serve_voice(socket, id, context))
+    upgrade.on_upgrade(move |socket| serve_voice(socket, VoiceTarget::Terminal(id), context))
 }
 
-async fn serve_voice(socket: WebSocket, tab_id: TabId, context: Arc<ServerContext>) {
+pub async fn upgrade_dictate(
+    upgrade: WebSocketUpgrade,
+    State(context): State<Arc<ServerContext>>,
+) -> Response {
+    upgrade.on_upgrade(move |socket| serve_voice(socket, VoiceTarget::BrowserText, context))
+}
+
+async fn serve_voice(socket: WebSocket, target: VoiceTarget, context: Arc<ServerContext>) {
     let (mut sink, mut stream) = socket.split();
-    let end = run_dictation(&mut sink, &mut stream, &tab_id, &context).await;
+    let end = run_dictation(&mut sink, &mut stream, &target, &context).await;
     match &end {
         DictationEnd::Failed(failure) => {
-            warn!(tab = %tab_id, error = failure as &dyn Error, "voice dictation failed");
+            warn!(%target, error = failure as &dyn Error, "voice dictation failed");
         }
         DictationEnd::SocketFailed(error) => {
-            debug!(tab = %tab_id, %error, "voice WebSocket ended");
+            debug!(%target, %error, "voice WebSocket ended");
         }
         DictationEnd::Finished
         | DictationEnd::Cancelled
@@ -67,18 +88,18 @@ async fn serve_voice(socket: WebSocket, tab_id: TabId, context: Arc<ServerContex
     if let Some(message) = end.farewell()
         && let Err(error) = send_voice_message(&mut sink, &message).await
     {
-        debug!(tab = %tab_id, %error, "failed to send final voice status");
+        debug!(%target, %error, "failed to send final voice status");
         return;
     }
     if let Err(error) = sink.send(Message::Close(None)).await {
-        debug!(tab = %tab_id, %error, "failed to close voice WebSocket");
+        debug!(%target, %error, "failed to close voice WebSocket");
     }
 }
 
 async fn run_dictation(
     sink: &mut VoiceSink,
     stream: &mut VoiceStream,
-    tab_id: &TabId,
+    target: &VoiceTarget,
     context: &ServerContext,
 ) -> DictationEnd {
     let started = async {
@@ -92,7 +113,7 @@ async fn run_dictation(
         Ok(session)
     };
     match started.await {
-        Ok(session) => listen(sink, stream, tab_id, context, session).await,
+        Ok(session) => listen(sink, stream, target, context, session).await,
         Err(end) => end,
     }
 }
@@ -160,7 +181,7 @@ async fn prepare_recognizer(
 async fn listen(
     sink: &mut VoiceSink,
     stream: &mut VoiceStream,
-    tab_id: &TabId,
+    target: &VoiceTarget,
     context: &ServerContext,
     mut session: VoiceSession,
 ) -> DictationEnd {
@@ -174,7 +195,7 @@ async fn listen(
                 let Some(text) = delta else {
                     return ended_without_stop(session).await;
                 };
-                if let Err(end) = type_into_terminal(context, tab_id, &text).await {
+                if let Err(end) = deliver_transcript(sink, context, target, text).await {
                     session.cancel();
                     return end;
                 }
@@ -187,7 +208,7 @@ async fn listen(
                     }
                 }
                 ClientFrame::Control(VoiceClientMessage::Stop) => {
-                    return finish_dictation(sink, stream, tab_id, context, session).await;
+                    return finish_dictation(sink, stream, target, context, session).await;
                 }
                 ClientFrame::Control(VoiceClientMessage::Cancel) => {
                     session.cancel();
@@ -209,12 +230,10 @@ async fn listen(
     }
 }
 
-/// Types the final words, but only while the client still waits for them: a cancel or a closed
-/// socket ends the session at once so nothing reaches the terminal after the client left.
 async fn finish_dictation(
     sink: &mut VoiceSink,
     stream: &mut VoiceStream,
-    tab_id: &TabId,
+    target: &VoiceTarget,
     context: &ServerContext,
     mut session: VoiceSession,
 ) -> DictationEnd {
@@ -231,7 +250,7 @@ async fn finish_dictation(
                 let Some(text) = delta else {
                     break;
                 };
-                if let Err(end) = type_into_terminal(context, tab_id, &text).await {
+                if let Err(end) = deliver_transcript(sink, context, target, text).await {
                     session.cancel();
                     return end;
                 }
@@ -272,20 +291,24 @@ async fn ended_without_stop(session: VoiceSession) -> DictationEnd {
     DictationEnd::Failed(DictationFailure::Voice(error))
 }
 
-async fn type_into_terminal(
+async fn deliver_transcript(
+    sink: &mut VoiceSink,
     context: &ServerContext,
-    tab_id: &TabId,
-    text: &str,
+    target: &VoiceTarget,
+    text: String,
 ) -> Result<(), DictationEnd> {
-    context
-        .daemon
-        .write_input(tab_id, text.as_bytes())
-        .await
-        .map_err(|error| DictationEnd::Failed(DictationFailure::TerminalClosed(error)))
+    match target {
+        VoiceTarget::Terminal(tab_id) => context
+            .daemon
+            .write_input(tab_id, text.as_bytes())
+            .await
+            .map_err(|error| DictationEnd::Failed(DictationFailure::TerminalClosed(error))),
+        VoiceTarget::BrowserText => {
+            send_status(sink, &VoiceServerMessage::Transcript { text }).await
+        }
+    }
 }
 
-/// Hands one PCM frame to the recognizer. A full queue fails the dictation, since typing text
-/// decoded from audio with gaps would garble it.
 fn push_pcm(session: &VoiceSession, frame: &[u8]) -> Result<(), DictationFailure> {
     let (samples, odd_byte) = frame.as_chunks::<2>();
     if !odd_byte.is_empty() {

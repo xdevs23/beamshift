@@ -15,8 +15,11 @@ pub use approval::{
     approval_target_state, gate_auto_approve_batch, gate_defer_batch, gate_outcome_for_call,
     gate_refuse_batch,
 };
-pub use queue::{QueuedRecord, QueuedState, queued_state};
-pub use session::{SessionActor, SessionError, TickOutcome};
+pub use queue::{
+    QueuedRecord, QueuedState, active_queued_count, queued_state, unresumed_interrupt,
+};
+pub use ratchet::{drain_admissible, is_prefix_settled, send_admissible};
+pub use session::{SessionActor, SessionError, TickOutcome, TickReason};
 pub use turn_error::turn_error_batch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,9 +56,7 @@ pub trait Agency {
     /// What the cursor does on reaching this block.
     fn step(&self, ledger: &[Block]) -> CursorStep;
 
-    /// Whether a user message sent while this block is the frontier goes straight into the
-    /// ledger instead of into the steering queue.
-    fn admits_user_message(&self, ledger: &[Block]) -> bool {
-        self.awaiting(ledger) == Some(Awaiting::User)
+    fn admits_user_message(&self, _ledger: &[Block]) -> bool {
+        true
     }
 }

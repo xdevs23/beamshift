@@ -34,7 +34,8 @@ impl Agency for Block {
             | BlockPayload::ApprovalDecision { .. }
             | BlockPayload::QueuedUserMessage { .. }
             | BlockPayload::QueuedRemoved { .. }
-            | BlockPayload::TurnRetry { .. } => None,
+            | BlockPayload::TurnRetry { .. }
+            | BlockPayload::ConversationConfig { .. } => None,
         }
     }
 
@@ -49,6 +50,7 @@ impl Agency for Block {
                 | BlockPayload::QueuedUserMessage { .. }
                 | BlockPayload::QueuedRemoved { .. }
                 | BlockPayload::TurnRetry { .. }
+                | BlockPayload::ConversationConfig { .. }
         )
     }
 

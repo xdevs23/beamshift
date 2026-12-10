@@ -46,6 +46,7 @@ js-sys = "=0.3.106"
 leptos = "=0.8.23"
 nix = "=0.28.0"
 portable-pty = "=0.9.0"
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 quick-xml = "=0.42.0"
 rcgen = { version = "=0.14.11", default-features = false }
 regex = "=1.13.2"

@@ -2,8 +2,10 @@
 
 use std::collections::HashSet;
 
-use beamshift_core::ledger::{Awaiting, Block, BlockId, Conversation, ObservedState};
+use beamshift_core::ledger::{Awaiting, Block, BlockId, BlockPayload, Conversation, ObservedState};
 
+use crate::agency::ledger_facts::{approval_decision, is_call_resolved};
+use crate::agency::queue::unresumed_interrupt;
 use crate::agency::{Agency, CursorStep, WorkRequest};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,18 +90,60 @@ pub fn evaluate(conversation: &Conversation, blocks: &[Block]) -> RatchetPlan {
     }
 }
 
-fn frontier_awaiting(blocks: &[Block]) -> Option<Awaiting> {
-    let mut fulfilled = HashSet::new();
-    for block in blocks.iter().rev() {
-        let stepped_over = block.frontier_transparent() || fulfilled.contains(&block.id);
-        if let Some(concluded) = block.fulfilled_block_id() {
-            let _newly_concluded = fulfilled.insert(concluded);
-        }
-        if !stepped_over {
-            return block.awaiting(blocks);
-        }
+struct FrontierReading {
+    settled: bool,
+    awaiting: Option<Awaiting>,
+}
+
+fn read_frontier(conversation: &Conversation, blocks: &[Block]) -> FrontierReading {
+    let tail_id = blocks.last().map_or(0, |block| block.id.as_i64());
+    let pending_system = redispatch_from_tail(blocks).is_some();
+    FrontierReading {
+        settled: conversation.last_processed_block_id == tail_id && !pending_system,
+        awaiting: frontier_awaiting(blocks),
     }
-    None
+}
+
+#[must_use]
+pub fn drain_admissible(conversation: &Conversation, blocks: &[Block]) -> bool {
+    let reading = read_frontier(conversation, blocks);
+    reading.settled && blocks.iter().all(|block| block.admits_user_message(blocks))
+}
+
+#[must_use]
+pub fn send_admissible(conversation: &Conversation, blocks: &[Block]) -> bool {
+    let reading = read_frontier(conversation, blocks);
+    reading.settled
+        && reading.awaiting != Some(Awaiting::Model)
+        && blocks.iter().all(|block| block.admits_user_message(blocks))
+        && unresumed_interrupt(conversation, blocks).is_none()
+}
+
+#[must_use]
+pub fn is_prefix_settled(blocks: &[Block]) -> Option<BlockId> {
+    blocks.iter().find_map(|block| {
+        let unsettled = match block.payload {
+            BlockPayload::ToolCall { .. } => !is_call_resolved(blocks, block.id),
+            BlockPayload::ApprovalRequest { .. } => approval_decision(blocks, block.id).is_none(),
+            _ => false,
+        };
+        unsettled.then_some(block.id)
+    })
+}
+
+fn frontier_block(blocks: &[Block]) -> Option<&Block> {
+    let fulfilled: HashSet<BlockId> = blocks
+        .iter()
+        .filter_map(Agency::fulfilled_block_id)
+        .collect();
+    blocks
+        .iter()
+        .rev()
+        .find(|block| !block.frontier_transparent() && !fulfilled.contains(&block.id))
+}
+
+fn frontier_awaiting(blocks: &[Block]) -> Option<Awaiting> {
+    frontier_block(blocks).and_then(|block| block.awaiting(blocks))
 }
 
 fn redispatch_from_tail(blocks: &[Block]) -> Option<BlockId> {

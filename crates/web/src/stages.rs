@@ -4,11 +4,13 @@ use beamshift_contracts::ProjectRecord;
 use leptos::prelude::*;
 
 use crate::icons::{
-    IconArrowUp, IconChevronRight, IconFolder, IconMessageSquare, IconPencil, IconPlus, IconRadar,
-    IconSearch, IconTerminal,
+    IconChevronRight, IconFolder, IconMessageSquare, IconPlus, IconRadar, IconSearch, IconTerminal,
 };
+use crate::manager::ManagerChatView;
 use crate::styles::{BTN, BTN_PRIMARY, ROW_BTN, STAGE_CARD, STAGE_ICON_BOX};
 use crate::tiles::{TileSize, project_tile};
+use crate::url_state::UrlState;
+use crate::voice_model_status::VoiceModelStatus;
 
 const LANDING_RECENT_PROJECT_COUNT: usize = 3;
 
@@ -24,47 +26,66 @@ pub fn ManagerStage(
     projects_loaded: ReadSignal<bool>,
     projects: Memo<Vec<ProjectRecord>>,
     active_project: Memo<Option<ProjectRecord>>,
+    ledger_rev: ReadSignal<u64>,
+    set_url_state: WriteSignal<UrlState>,
+    show_toast: Callback<(String, bool)>,
+    voice_model: VoiceModelStatus,
     on_backdrop_click: Callback<()>,
     on_select_project: Callback<String>,
     on_open_switcher: Callback<()>,
     on_add_project: Callback<()>,
     on_edit_project: Callback<ProjectRecord>,
 ) -> impl IntoView {
+    let has_active_project = Memo::new(move |_| active_project.with(Option::is_some));
+
     view! {
         <main
-            class="fixed inset-0 z-[1] flex flex-col items-center justify-between px-6 pt-20 pb-7 max-md:px-4 max-md:pt-18 max-md:pb-5 overflow-y-auto"
+            class="fixed inset-0 z-[1] flex flex-col overflow-hidden"
             on:click=move |_| on_backdrop_click.run(())
         >
-            {move || {
-                if !projects_loaded.get() {
-                    return view! {
-                        <div class="flex-1 grid place-items-center">
-                            <h1 class="font-display text-lg font-semibold tracking-[-0.015em] text-text-strong">"Loading workspace…"</h1>
+            <Show
+                when=move || projects_loaded.get() && has_active_project.get()
+                fallback=move || {
+                    view! {
+                        <div class="flex-1 flex flex-col items-center justify-between px-6 pt-20 pb-7 max-md:px-4 max-md:pt-18 max-md:pb-5 overflow-y-auto">
+                            {move || {
+                                if !projects_loaded.get() {
+                                    view! {
+                                        <div class="flex-1 grid place-items-center">
+                                            <h1 class="font-display text-lg font-semibold tracking-[-0.015em] text-text-strong">"Loading workspace…"</h1>
+                                        </div>
+                                    }
+                                    .into_any()
+                                } else if projects.with(Vec::is_empty) {
+                                    view! {
+                                        <NoProjectsCard on_add_project=on_add_project />
+                                    }
+                                    .into_any()
+                                } else {
+                                    view! {
+                                        <ChooseProjectCard
+                                            projects=projects
+                                            on_select_project=on_select_project
+                                            on_open_switcher=on_open_switcher
+                                            on_add_project=on_add_project
+                                        />
+                                    }
+                                    .into_any()
+                                }
+                            }}
                         </div>
                     }
-                    .into_any();
                 }
-
-                match active_project.get() {
-                    None if projects.with(Vec::is_empty) => view! {
-                        <NoProjectsCard on_add_project=on_add_project />
-                    }
-                    .into_any(),
-                    None => view! {
-                        <ChooseProjectCard
-                            projects=projects
-                            on_select_project=on_select_project
-                            on_open_switcher=on_open_switcher
-                            on_add_project=on_add_project
-                        />
-                    }
-                    .into_any(),
-                    Some(project) => view! {
-                        <ManagerProjectView project=project on_edit_project=on_edit_project />
-                    }
-                    .into_any(),
-                }
-            }}
+            >
+                <ManagerChatView
+                    active_project=active_project
+                    ledger_rev=ledger_rev
+                    set_url_state=set_url_state
+                    show_toast=show_toast
+                    voice_model=voice_model
+                    on_edit_project=on_edit_project
+                />
+            </Show>
         </main>
     }
 }
@@ -176,67 +197,6 @@ fn LandingProjectRow(project: ProjectRecord, on_select_project: Callback<String>
             </span>
             <IconChevronRight class="!w-3.5 !h-3.5 text-text-faint" />
         </button>
-    }
-}
-
-#[component]
-fn ManagerProjectView(
-    project: ProjectRecord,
-    on_edit_project: Callback<ProjectRecord>,
-) -> impl IntoView {
-    let edit_copy = project.clone();
-    let prompt_name = project.name.clone();
-    let path_title = project.root_path.clone();
-    view! {
-        <div class="w-[min(680px,100%)] flex-1 flex flex-col items-center justify-center text-center gap-3 py-8">
-            <div class="w-11 h-11 rounded-xl bg-surface shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] grid place-items-center text-brand-text" aria-hidden="true">
-                <IconMessageSquare class="!w-5 !h-5" />
-            </div>
-            <div class="flex flex-col items-center gap-1.5 max-w-full">
-                <h1 class="font-display text-[20px] font-semibold tracking-[-0.018em] text-text-strong">"Project Manager"</h1>
-                <div class="inline-flex items-center gap-2 max-w-full flex-wrap justify-center">
-                    <span class="text-[13.5px] font-medium text-text truncate max-w-[260px]">{project.name}</span>
-                    <span class="text-text-faint" aria-hidden="true">"·"</span>
-                    <span class="max-w-full px-2 py-0.5 rounded-md bg-well shadow-[inset_0_0_0_1px_var(--border)] font-mono text-xs text-text-muted truncate" title=path_title>
-                        {project.root_path}
-                    </span>
-                </div>
-            </div>
-            <p class="text-[13.5px] text-text-muted max-w-[44ch] leading-relaxed">
-                "Plan milestones, review drafts, and delegate worktree tasks with the Project Manager. Chat orchestration is not connected yet."
-            </p>
-            <div class="pt-1 flex items-center justify-center gap-2 flex-wrap">
-                <button
-                    type="button"
-                    class=BTN
-                    on:click=move |event| {
-                        event.stop_propagation();
-                        on_edit_project.run(edit_copy.clone());
-                    }
-                >
-                    <IconPencil class="!w-3.5 !h-3.5" />
-                    <span>"Configure project"</span>
-                </button>
-            </div>
-        </div>
-
-        <div class="w-[min(680px,100%)] flex-none">
-            <div class="p-2 pl-4 rounded-2xl bg-surface/85 shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_12px_36px_-20px_var(--shade)] flex items-center gap-3 opacity-75">
-                <span class="flex-1 min-w-0 text-[13.5px] text-text-faint truncate select-none">
-                    "Message the Project Manager for "
-                    <span class="text-text-muted">{prompt_name}</span>
-                    "…"
-                </span>
-                <button
-                    type="button"
-                    disabled=true
-                    aria-label="Send message"
-                    class="w-9 h-9 rounded-[10px] bg-surface-hi text-text-faint grid place-items-center flex-none cursor-default shadow-[inset_0_0_0_1px_var(--border)]"
-                >
-                    <IconArrowUp />
-                </button>
-            </div>
-        </div>
     }
 }
 

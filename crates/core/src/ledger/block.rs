@@ -83,6 +83,28 @@ pub enum StatusKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReasoningEffort {
+    None,
+    Low,
+    Medium,
+    High,
+    Maximum,
+}
+
+impl ReasoningEffort {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Maximum => "maximum",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockKind {
     Text,
     Thinking,
@@ -97,6 +119,7 @@ pub enum BlockKind {
     Status,
     TurnError,
     TurnRetry,
+    ConversationConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +182,11 @@ pub enum BlockPayload<R = BlockId> {
     TurnRetry {
         for_error_block_id: R,
     },
+    ConversationConfig {
+        harness: String,
+        model: String,
+        reasoning_effort: ReasoningEffort,
+    },
 }
 
 impl<R> BlockPayload<R> {
@@ -178,6 +206,7 @@ impl<R> BlockPayload<R> {
             Self::Status { .. } => BlockKind::Status,
             Self::TurnError { .. } => BlockKind::TurnError,
             Self::TurnRetry { .. } => BlockKind::TurnRetry,
+            Self::ConversationConfig { .. } => BlockKind::ConversationConfig,
         }
     }
 
@@ -270,6 +299,15 @@ impl<R> BlockPayload<R> {
             Self::TurnError { message } => BlockPayload::TurnError { message },
             Self::TurnRetry { for_error_block_id } => BlockPayload::TurnRetry {
                 for_error_block_id: resolve(for_error_block_id)?,
+            },
+            Self::ConversationConfig {
+                harness,
+                model,
+                reasoning_effort,
+            } => BlockPayload::ConversationConfig {
+                harness,
+                model,
+                reasoning_effort,
             },
         })
     }

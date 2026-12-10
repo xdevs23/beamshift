@@ -1,10 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+mod manager;
+
 use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+
+pub use manager::{
+    ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,
+    ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCatalogResponse,
+    ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
+    ManagerHarnessDto, ManagerHarnessId, ManagerModelDto, ManagerQueuedMessageDto, ManagerRole,
+    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory,
+    ManagerToolPresentationDto, ReasoningEffortLevel, SendManagerMessageRequest,
+    SendManagerMessageResponse, UpdateManagerSettingsRequest,
+};
 
 // Product contract: bumped whenever wire messages change incompatibly between server and web client.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -508,6 +520,9 @@ pub enum VoiceServerMessage {
     },
     Loading,
     Listening,
+    Transcript {
+        text: String,
+    },
     Done,
     Error {
         code: VoiceErrorCode,

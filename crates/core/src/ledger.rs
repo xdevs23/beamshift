@@ -7,11 +7,11 @@ mod streaming;
 
 pub use block::{
     ApprovalDecisionKind, Awaiting, Block, BlockId, BlockKind, BlockPayload, BlockRef, GateOutcome,
-    NewBlock, RenderVersion, Role, StatusKind,
+    NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind,
 };
 pub use conversation::{
-    CasOutcome, Conversation, ConversationId, CursorAdvance, ObservedState, ParkingReason,
-    StandingGrant, StandingMode,
+    CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation, ObservedState,
+    ParkingReason, StandingGrant, StandingMode,
 };
 pub use store::LedgerStore;
 pub use streaming::{StreamId, StreamingDelta, StreamingKind, StreamingTail};

@@ -24,6 +24,24 @@ pub enum QueuedState {
 }
 
 impl QueuedState {
+    #[must_use]
+    pub fn records(&self) -> &[QueuedRecord] {
+        match self {
+            Self::Deliverable(records) | Self::Parked { records, .. } => records,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_parked_by_stop(&self) -> bool {
+        matches!(
+            self,
+            Self::Parked {
+                reason: ParkingReason::Stop,
+                ..
+            }
+        )
+    }
+
     /// Blocks that deliver every deliverable record as a user message, in queue order.
     #[must_use]
     pub fn materialization_batch(&self) -> Vec<NewBlock> {
@@ -43,19 +61,45 @@ impl QueuedState {
     }
 }
 
-/// Folds the steering queue of the blocks a conversation added after the ones it inherited.
+#[must_use]
+pub fn unresumed_interrupt(conversation: &Conversation, blocks: &[Block]) -> Option<BlockId> {
+    let own = own_blocks(conversation, blocks);
+    let active = active_queued_records(&own);
+    unresumed_interrupt_in_own(&own, &active)
+}
+
+#[must_use]
+pub fn active_queued_count(conversation: &Conversation, blocks: &[Block]) -> usize {
+    queued_state(conversation, blocks).records().len()
+}
+
 #[must_use]
 pub fn queued_state(conversation: &Conversation, blocks: &[Block]) -> QueuedState {
-    let own: Vec<&Block> = blocks
+    let own = own_blocks(conversation, blocks);
+    let active = active_queued_records(&own);
+    if unresumed_interrupt_in_own(&own, &active).is_some() {
+        QueuedState::Parked {
+            reason: ParkingReason::Stop,
+            records: active,
+        }
+    } else {
+        QueuedState::Deliverable(active)
+    }
+}
+
+fn own_blocks<'a>(conversation: &Conversation, blocks: &'a [Block]) -> Vec<&'a Block> {
+    blocks
         .iter()
         .filter(|block| block.id.as_i64() > conversation.inherited_block_count)
-        .collect();
+        .collect()
+}
+
+fn active_queued_records(own: &[&Block]) -> Vec<QueuedRecord> {
     let resolved: HashSet<BlockId> = own
         .iter()
         .filter_map(|block| block.resolves_queued_record())
         .collect();
-    let active: Vec<QueuedRecord> = own
-        .iter()
+    own.iter()
         .filter(|block| !resolved.contains(&block.id))
         .filter_map(|block| match &block.payload {
             BlockPayload::QueuedUserMessage { content } => Some(QueuedRecord {
@@ -64,39 +108,29 @@ pub fn queued_state(conversation: &Conversation, blocks: &[Block]) -> QueuedStat
             }),
             _ => None,
         })
-        .collect();
-    let stop_holds = own
-        .iter()
-        .rev()
-        .find(|block| {
-            matches!(
+        .collect()
+}
+
+fn unresumed_interrupt_in_own(own: &[&Block], active: &[QueuedRecord]) -> Option<BlockId> {
+    let interrupt = own.iter().rev().find(|block| {
+        matches!(
+            block.payload,
+            BlockPayload::Status {
+                kind: StatusKind::Interrupted,
+                ..
+            }
+        )
+    })?;
+    let resumed = own.iter().any(|block| {
+        block.id > interrupt.id
+            && matches!(
                 block.payload,
-                BlockPayload::Status {
-                    kind: StatusKind::Interrupted,
+                BlockPayload::Text {
+                    role: Role::User,
                     ..
                 }
             )
-        })
-        .is_some_and(|interrupt| {
-            let resumed = own.iter().any(|block| {
-                block.id > interrupt.id
-                    && matches!(
-                        block.payload,
-                        BlockPayload::Text {
-                            role: Role::User,
-                            ..
-                        }
-                    )
-            });
-            let queued_after = active.iter().any(|record| record.block_id > interrupt.id);
-            !resumed && !queued_after
-        });
-    if stop_holds {
-        QueuedState::Parked {
-            reason: ParkingReason::Stop,
-            records: active,
-        }
-    } else {
-        QueuedState::Deliverable(active)
-    }
+    });
+    let queued_after = active.iter().any(|record| record.block_id > interrupt.id);
+    (!resumed && !queued_after).then_some(interrupt.id)
 }

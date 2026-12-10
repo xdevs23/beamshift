@@ -18,7 +18,7 @@ use crate::voice_capture::{
 use crate::voice_model_status::VoiceModelStatus;
 
 // Matches TARGET_RATE in the voice-capture worklet served at /assets/voice-worklet.js.
-const WORKLET_OUTPUT_SAMPLE_RATE: u32 = 16_000;
+pub(crate) const WORKLET_OUTPUT_SAMPLE_RATE: u32 = 16_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoicePhase {
@@ -317,6 +317,7 @@ impl VoiceController {
             VoiceServerMessage::Downloading { .. }
             | VoiceServerMessage::Loading
             | VoiceServerMessage::Listening
+            | VoiceServerMessage::Transcript { .. }
             | VoiceServerMessage::Unknown => {}
         }
     }
@@ -326,7 +327,9 @@ impl VoiceController {
             VoiceServerMessage::Downloading { .. } => self.model.record(false),
             VoiceServerMessage::Loading | VoiceServerMessage::Listening => self.model.record(true),
             VoiceServerMessage::Error { .. } => self.model.refresh(),
-            VoiceServerMessage::Done | VoiceServerMessage::Unknown => {}
+            VoiceServerMessage::Transcript { .. }
+            | VoiceServerMessage::Done
+            | VoiceServerMessage::Unknown => {}
         }
     }
 

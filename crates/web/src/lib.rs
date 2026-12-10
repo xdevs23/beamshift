@@ -34,6 +34,7 @@ mod host_command_card;
 mod host_commands;
 mod icons;
 mod links;
+mod manager;
 mod mobile_keys;
 mod server_identity;
 mod session_actions;
@@ -125,6 +126,7 @@ fn App() -> impl IntoView {
     let (projects_rev, set_projects_rev) = signal(1_u64);
     let (tabs_rev, set_tabs_rev) = signal(1_u64);
     let (board_rev, set_board_rev) = signal(1_u64);
+    let (ledger_rev, set_ledger_rev) = signal(1_u64);
     let (hostdo_rev, set_hostdo_rev) = signal(1_u64);
     let (voice_rev, set_voice_rev) = signal(1_u64);
     let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
@@ -148,6 +150,7 @@ fn App() -> impl IntoView {
             projects: set_projects_rev,
             tabs: set_tabs_rev,
             board: set_board_rev,
+            ledger: set_ledger_rev,
             hostdo: set_hostdo_rev,
             voice: set_voice_rev,
             terminal_sync: set_terminal_sync_rev,
@@ -450,6 +453,10 @@ fn App() -> impl IntoView {
                         projects_loaded=projects_loaded
                         projects=recent_projects
                         active_project=active_project
+                        ledger_rev=ledger_rev
+                        set_url_state=set_url_state
+                        show_toast=show_toast
+                        voice_model=voice.model
                         on_backdrop_click=close_popovers
                         on_select_project=select_project
                         on_open_switcher=open_switcher

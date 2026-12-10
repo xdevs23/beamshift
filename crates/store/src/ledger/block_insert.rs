@@ -130,21 +130,70 @@ const INSERT_TURN_ERROR: &str = "INSERT INTO block_turn_error (block_id, message
     VALUES (?1, ?2);";
 const INSERT_TURN_RETRY: &str = "INSERT INTO block_turn_retry (block_id, for_error_block_id)
     VALUES (?1, ?2);";
+const INSERT_CONVERSATION_CONFIG: &str = "INSERT INTO block_conversation_config
+    (block_id, harness, model, reasoning_effort) VALUES (?1, ?2, ?3, ?4);";
 
 fn insert_content(
-    connection: &Connection,
+    conn: &Connection,
     id: BlockId,
     payload: &BlockPayload,
 ) -> Result<(), StoreError> {
     let id = id.as_i64();
-    let insert =
-        |sql: &str, values: &[&dyn ToSql]| execute(connection, "insert block content", sql, values);
-    let _inserted = match payload {
-        BlockPayload::Text {
-            role,
-            content,
-            queued_from,
-        } => insert(
+    let inserted = match payload {
+        BlockPayload::Text { .. } => insert_text(conn, id, payload),
+        BlockPayload::Thinking { content } => insert_row(conn, INSERT_THINKING, &[&id, content]),
+        BlockPayload::ToolCall { .. }
+        | BlockPayload::ToolResult { .. }
+        | BlockPayload::ToolError { .. } => insert_tool(conn, id, payload),
+        BlockPayload::GateResponse { .. }
+        | BlockPayload::ApprovalRequest { .. }
+        | BlockPayload::ApprovalDecision { .. } => insert_approval(conn, id, payload),
+        BlockPayload::QueuedUserMessage { content } => {
+            insert_row(conn, INSERT_QUEUED_USER, &[&id, content])
+        }
+        BlockPayload::QueuedRemoved { queued_block_id } => insert_row(
+            conn,
+            INSERT_QUEUED_REMOVED,
+            &[&id, &queued_block_id.as_i64()],
+        ),
+        BlockPayload::Status { kind, detail } => {
+            insert_row(conn, INSERT_STATUS, &[&id, &kind.spelling(), detail])
+        }
+        BlockPayload::TurnError { message } => insert_row(conn, INSERT_TURN_ERROR, &[&id, message]),
+        BlockPayload::TurnRetry { for_error_block_id } => insert_row(
+            conn,
+            INSERT_TURN_RETRY,
+            &[&id, &for_error_block_id.as_i64()],
+        ),
+        BlockPayload::ConversationConfig {
+            harness,
+            model,
+            reasoning_effort,
+        } => insert_row(
+            conn,
+            INSERT_CONVERSATION_CONFIG,
+            &[&id, harness, model, &reasoning_effort.spelling()],
+        ),
+    }?;
+    if inserted != 1 {
+        return Err(StoreError::UnexpectedRowCount {
+            operation: "insert block content",
+            expected: 1,
+            actual: inserted,
+        });
+    }
+    Ok(())
+}
+
+fn insert_text(conn: &Connection, id: i64, payload: &BlockPayload) -> Result<usize, StoreError> {
+    if let BlockPayload::Text {
+        role,
+        content,
+        queued_from,
+    } = payload
+    {
+        return insert_row(
+            conn,
             INSERT_TEXT,
             &[
                 &id,
@@ -152,20 +201,30 @@ fn insert_content(
                 content,
                 &queued_from.map(BlockId::as_i64),
             ],
-        ),
-        BlockPayload::Thinking { content } => insert(INSERT_THINKING, &[&id, content]),
+        );
+    }
+    Ok(0)
+}
+
+fn insert_tool(conn: &Connection, id: i64, payload: &BlockPayload) -> Result<usize, StoreError> {
+    match payload {
         BlockPayload::ToolCall {
             call_id,
             name,
             input,
             interactive,
-        } => insert(INSERT_TOOL_CALL, &[&id, call_id, name, input, interactive]),
+        } => insert_row(
+            conn,
+            INSERT_TOOL_CALL,
+            &[&id, call_id, name, input, interactive],
+        ),
         BlockPayload::ToolResult {
             call_id,
             source_block_id,
             content,
             render_version,
-        } => insert(
+        } => insert_row(
+            conn,
             INSERT_TOOL_RESULT,
             &[
                 &id,
@@ -179,15 +238,27 @@ fn insert_content(
             call_id,
             source_block_id,
             message,
-        } => insert(
+        } => insert_row(
+            conn,
             INSERT_TOOL_ERROR,
             &[&id, call_id, &source_block_id.as_i64(), message],
         ),
+        _ => Ok(0),
+    }
+}
+
+fn insert_approval(
+    conn: &Connection,
+    id: i64,
+    payload: &BlockPayload,
+) -> Result<usize, StoreError> {
+    match payload {
         BlockPayload::GateResponse {
             call_block_id,
             outcome,
             reason,
-        } => insert(
+        } => insert_row(
+            conn,
             INSERT_GATE_RESPONSE,
             &[&id, &call_block_id.as_i64(), &outcome.spelling(), reason],
         ),
@@ -195,7 +266,8 @@ fn insert_content(
             call_block_id,
             target,
             reason,
-        } => insert(
+        } => insert_row(
+            conn,
             INSERT_APPROVAL_REQUEST,
             &[&id, &call_block_id.as_i64(), target, reason],
         ),
@@ -205,7 +277,8 @@ fn insert_content(
             user_reason,
             system_reason,
             auto,
-        } => insert(
+        } => insert_row(
+            conn,
             INSERT_APPROVAL_DECISION,
             &[
                 &id,
@@ -216,17 +289,14 @@ fn insert_content(
                 auto,
             ],
         ),
-        BlockPayload::QueuedUserMessage { content } => insert(INSERT_QUEUED_USER, &[&id, content]),
-        BlockPayload::QueuedRemoved { queued_block_id } => {
-            insert(INSERT_QUEUED_REMOVED, &[&id, &queued_block_id.as_i64()])
-        }
-        BlockPayload::Status { kind, detail } => {
-            insert(INSERT_STATUS, &[&id, &kind.spelling(), detail])
-        }
-        BlockPayload::TurnError { message } => insert(INSERT_TURN_ERROR, &[&id, message]),
-        BlockPayload::TurnRetry { for_error_block_id } => {
-            insert(INSERT_TURN_RETRY, &[&id, &for_error_block_id.as_i64()])
-        }
-    }?;
-    Ok(())
+        _ => Ok(0),
+    }
+}
+
+fn insert_row(
+    connection: &Connection,
+    sql: &str,
+    values: &[&dyn ToSql],
+) -> Result<usize, StoreError> {
+    execute(connection, "insert block content", sql, values)
 }

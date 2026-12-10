@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::ledger::block::BlockId;
+use crate::ledger::block::{BlockId, NewBlock};
 use crate::project::ProjectId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -75,4 +75,20 @@ pub struct StandingGrant {
     pub scope_key: String,
     pub mode: StandingMode,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForkContinuation {
+    Rerun {
+        up_to_block_id: BlockId,
+        blocks: Vec<NewBlock>,
+    },
+    Edit {
+        up_to_block_id: Option<BlockId>,
+        blocks: Vec<NewBlock>,
+    },
+    NewThread {
+        up_to_block_id: Option<BlockId>,
+        blocks: Vec<NewBlock>,
+    },
 }

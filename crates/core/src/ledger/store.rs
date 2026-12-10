@@ -4,8 +4,8 @@ use std::error::Error;
 
 use crate::ledger::block::{Block, BlockId, NewBlock};
 use crate::ledger::conversation::{
-    CasOutcome, Conversation, ConversationId, CursorAdvance, ObservedState, StandingGrant,
-    StandingMode,
+    CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation, ObservedState,
+    StandingGrant, StandingMode,
 };
 use crate::ledger::streaming::{StreamId, StreamingDelta, StreamingTail};
 use crate::project::ProjectId;
@@ -19,6 +19,15 @@ pub trait LedgerStore: Send + Sync {
     /// Returns [`Self::Error`] if the project does not exist or storage fails.
     fn create_conversation(&self, project_id: &ProjectId) -> Result<Conversation, Self::Error>;
 
+    /// # Errors
+    /// Returns [`Self::Error`] if the project does not exist, a block reference is invalid, or
+    /// storage fails.
+    fn create_conversation_with_blocks(
+        &self,
+        project_id: &ProjectId,
+        blocks: &[NewBlock],
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error>;
+
     /// Looks up a conversation by identifier.
     ///
     /// # Errors
@@ -30,6 +39,16 @@ pub trait LedgerStore: Send + Sync {
     /// # Errors
     /// Returns [`Self::Error`] if querying the store fails.
     fn list_conversations(&self, project_id: &ProjectId) -> Result<Vec<Conversation>, Self::Error>;
+
+    /// # Errors
+    /// Returns [`Self::Error`] if the parent does not exist, a referenced cutoff block is not part
+    /// of the parent or has unsettled prefix work, a new block reference is invalid, or storage
+    /// fails.
+    fn fork_continuation(
+        &self,
+        parent_id: ConversationId,
+        continuation: ForkContinuation,
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error>;
 
     /// Starts a conversation that shares every block of `parent_id` and continues from its cursor.
     ///
@@ -76,6 +95,27 @@ pub trait LedgerStore: Send + Sync {
         &self,
         id: ConversationId,
         observed: ObservedState,
+        blocks: &[NewBlock],
+    ) -> Result<CasOutcome, Self::Error>;
+
+    /// # Errors
+    /// Returns [`Self::Error`] if the conversation does not exist, the pending queue already has
+    /// at least `max_pending` waiting messages, a block reference is invalid, or storage fails.
+    fn append_queued_blocks_bounded(
+        &self,
+        id: ConversationId,
+        max_pending: usize,
+        blocks: &[NewBlock],
+    ) -> Result<Vec<BlockId>, Self::Error>;
+
+    /// # Errors
+    /// Returns [`Self::Error`] if the conversation does not exist, the pending queue already has
+    /// at least `max_pending` waiting messages, a block reference is invalid, or storage fails.
+    fn append_queued_blocks_bounded_if_unchanged(
+        &self,
+        id: ConversationId,
+        observed: ObservedState,
+        max_pending: usize,
         blocks: &[NewBlock],
     ) -> Result<CasOutcome, Self::Error>;
 

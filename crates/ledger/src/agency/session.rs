@@ -6,7 +6,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use beamshift_core::ledger::{
-    Block, BlockId, CasOutcome, Conversation, ConversationId, LedgerStore, ObservedState,
+    Block, BlockId, CasOutcome, Conversation, ConversationId, CursorAdvance, LedgerStore,
+    ObservedState,
 };
 use tokio::sync::Mutex as TickLock;
 use tokio::task::{self, JoinError};
@@ -25,9 +26,16 @@ pub struct SessionActor<S> {
     dispatch_records: Mutex<HashMap<ConversationId, Arc<TickLock<DispatchRecord>>>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TickReason {
+    Wake,
+    AfterTurn,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TickOutcome {
     pub plan: RatchetPlan,
+    pub cursor_advance: Option<CursorAdvance>,
     pub materialized: Vec<BlockId>,
     pub dispatch: Vec<WorkRequest>,
 }
@@ -113,6 +121,8 @@ impl<E: Error + 'static> Error for SessionError<E> {
 struct DispatchRecord {
     snapshot: Option<ObservedState>,
     dispatched: Vec<WorkRequest>,
+    in_flight_turn: bool,
+    turn_started_on: Option<i64>,
 }
 
 impl DispatchRecord {
@@ -155,26 +165,46 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
         self.latched.get()
     }
 
-    /// Advances the cursor of a conversation, delivers its deliverable queued messages at a turn
-    /// boundary, and returns the work to dispatch that no earlier tick on the same ledger state
-    /// returned. Ticks of one conversation run one after another.
-    ///
+    pub async fn mark_turn_finished(&self, conversation_id: ConversationId) {
+        let record = self.conversation_record(conversation_id);
+        let mut record = record.lock().await;
+        record.in_flight_turn = false;
+    }
+
     /// # Errors
     /// Returns [`SessionError`] if the conversation does not exist or the store fails.
     pub async fn tick(
         &self,
         conversation_id: ConversationId,
     ) -> Result<TickOutcome, SessionError<S::Error>> {
-        let record = with_locked(&self.dispatch_records, |records| {
-            Arc::clone(records.entry(conversation_id).or_default())
-        });
+        self.tick_with_reason(conversation_id, TickReason::Wake)
+            .await
+    }
+
+    /// # Errors
+    /// Returns [`SessionError`] if the conversation does not exist or the store fails.
+    pub async fn tick_after_turn(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<TickOutcome, SessionError<S::Error>> {
+        self.tick_with_reason(conversation_id, TickReason::AfterTurn)
+            .await
+    }
+
+    async fn tick_with_reason(
+        &self,
+        conversation_id: ConversationId,
+        reason: TickReason,
+    ) -> Result<TickOutcome, SessionError<S::Error>> {
+        let record = self.conversation_record(conversation_id);
         let mut record = record.lock().await;
+        let mut cursor_advance = None;
         let mut materialized = Vec::new();
-        let plan = loop {
+        let (plan, stood_down) = loop {
             let (conversation, blocks) = self.load(conversation_id).await?;
             let plan = ratchet::evaluate(&conversation, &blocks);
             if let Some(to) = plan.cursor_advanced_to {
-                let _moved_or_overtaken = self
+                let advance = self
                     .on_store(conversation_id, move |store| {
                         store.advance_cursor(conversation_id, to)
                     })
@@ -183,19 +213,24 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
                         conversation_id,
                         source,
                     })?;
+                cursor_advance = Some(advance);
             }
-            let batch = match plan.position {
-                CursorPosition::AtTail { frontier: Some(_) } => {
-                    queued_state(&conversation, &blocks).materialization_batch()
-                }
-                CursorPosition::AtTail { frontier: None }
-                | CursorPosition::NeedsWork { .. }
-                | CursorPosition::Parked { .. } => Vec::new(),
-            };
-            if batch.is_empty() {
-                break plan;
+            if record.in_flight_turn || self.is_latched() {
+                break (plan, false);
             }
             let observed = plan.observed_after_advance();
+            let settled_conversation = Conversation {
+                last_processed_block_id: observed.cursor_block_id,
+                ..conversation
+            };
+            let batch = if ratchet::drain_admissible(&settled_conversation, &blocks) {
+                queued_state(&settled_conversation, &blocks).materialization_batch()
+            } else {
+                Vec::new()
+            };
+            if batch.is_empty() {
+                break (plan, false);
+            }
             let appended = self
                 .on_store(conversation_id, move |store| {
                     store.append_blocks_if_unchanged(conversation_id, observed, &batch)
@@ -205,32 +240,42 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
                     conversation_id,
                     source,
                 })?;
-            if let CasOutcome::Appended(ids) = appended {
-                materialized.extend(ids);
+            match appended {
+                CasOutcome::Appended(ids) => materialized.extend(ids),
+                CasOutcome::Stale { .. } => break (plan, true),
             }
         };
-        let dispatch = record.admit(plan.observed_after_advance(), self.work_for(&plan));
+        let observed = plan.observed_after_advance();
+        let empty_turn_stalled = reason == TickReason::AfterTurn
+            && record
+                .turn_started_on
+                .is_some_and(|started| observed.tail_block_id <= started);
+        let allow_model_turn = !self.is_latched() && !record.in_flight_turn && !empty_turn_stalled;
+        let dispatch = if stood_down {
+            Vec::new()
+        } else {
+            let admitted = record.admit(observed, work_for(&plan, allow_model_turn));
+            if admitted.contains(&WorkRequest::ModelTurn) {
+                record.in_flight_turn = true;
+                record.turn_started_on = Some(observed.tail_block_id);
+            }
+            admitted
+        };
         Ok(TickOutcome {
             plan,
+            cursor_advance,
             materialized,
             dispatch,
         })
     }
 
-    fn work_for(&self, plan: &RatchetPlan) -> Vec<WorkRequest> {
-        let cursor_work = match plan.position {
-            CursorPosition::NeedsWork { work, .. } => Some(work),
-            CursorPosition::Parked { .. } | CursorPosition::AtTail { .. } => None,
-        };
-        let model_turn =
-            (plan.fires_model_turn() && !self.is_latched()).then_some(WorkRequest::ModelTurn);
-        let mut work: Vec<WorkRequest> = cursor_work.into_iter().chain(model_turn).collect();
-        if let Some(redispatch) = plan.redispatch
-            && !work.contains(&redispatch)
-        {
-            work.push(redispatch);
-        }
-        work
+    fn conversation_record(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Arc<TickLock<DispatchRecord>> {
+        with_locked(&self.dispatch_records, |records| {
+            Arc::clone(records.entry(conversation_id).or_default())
+        })
     }
 
     async fn load(
@@ -270,4 +315,20 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
                 source,
             })
     }
+}
+
+fn work_for(plan: &RatchetPlan, allow_model_turn: bool) -> Vec<WorkRequest> {
+    let cursor_work = match plan.position {
+        CursorPosition::NeedsWork { work, .. } => Some(work),
+        CursorPosition::Parked { .. } | CursorPosition::AtTail { .. } => None,
+    };
+    let model_turn =
+        (plan.fires_model_turn() && allow_model_turn).then_some(WorkRequest::ModelTurn);
+    let mut work: Vec<WorkRequest> = cursor_work.into_iter().chain(model_turn).collect();
+    if let Some(redispatch) = plan.redispatch
+        && !work.contains(&redispatch)
+    {
+        work.push(redispatch);
+    }
+    work
 }

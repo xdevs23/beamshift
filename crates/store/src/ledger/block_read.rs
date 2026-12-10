@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockKind, BlockPayload, ConversationId, GateOutcome,
-    RenderVersion, Role, StatusKind,
+    ReasoningEffort, RenderVersion, Role, StatusKind,
 };
 use rusqlite::{Connection, params};
 
@@ -16,7 +16,7 @@ use crate::ledger::spelling::StoredSpelling;
 type StoredContent = (i64, BlockPayload);
 type ContentReader = fn(&Connection, ConversationId) -> Result<Vec<StoredContent>, StoreError>;
 
-const CONTENT_READERS: [ContentReader; 13] = [
+const CONTENT_READERS: [ContentReader; 14] = [
     read_text,
     read_thinking,
     read_tool_calls,
@@ -30,6 +30,7 @@ const CONTENT_READERS: [ContentReader; 13] = [
     read_statuses,
     read_turn_errors,
     read_turn_retries,
+    read_conversation_configs,
 ];
 
 pub fn read_blocks(
@@ -455,4 +456,39 @@ fn read_turn_retries(
             ))
         },
     )
+}
+
+fn read_conversation_configs(
+    connection: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Vec<StoredContent>, StoreError> {
+    query_rows(
+        connection,
+        "read conversation config blocks",
+        "SELECT c.block_id, c.harness, c.model, c.reasoning_effort
+         FROM block_conversation_config AS c
+         JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
+         WHERE cb.conversation_id = ?1;",
+        params![conversation_id.as_i64()],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
+    )?
+    .into_iter()
+    .map(|(id, harness, model, reasoning_effort)| {
+        Ok((
+            id,
+            BlockPayload::ConversationConfig {
+                harness,
+                model,
+                reasoning_effort: ReasoningEffort::parse_stored(&reasoning_effort)?,
+            },
+        ))
+    })
+    .collect()
 }

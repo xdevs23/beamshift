@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_core::ledger::{
-    ApprovalDecisionKind, BlockKind, GateOutcome, Role, StandingMode, StatusKind,
+    ApprovalDecisionKind, BlockKind, GateOutcome, ReasoningEffort, Role, StandingMode, StatusKind,
 };
 
 use crate::ledger::LedgerError;
@@ -41,6 +41,7 @@ impl StoredSpelling for BlockKind {
         Self::Status,
         Self::TurnError,
         Self::TurnRetry,
+        Self::ConversationConfig,
     ];
 
     fn spelling(self) -> &'static str {
@@ -58,7 +59,23 @@ impl StoredSpelling for BlockKind {
             Self::Status => "status",
             Self::TurnError => "turn_error",
             Self::TurnRetry => "turn_retry",
+            Self::ConversationConfig => "conversation_config",
         }
+    }
+}
+
+impl StoredSpelling for ReasoningEffort {
+    const COLUMN: &'static str = "block_conversation_config.reasoning_effort";
+    const ALL: &'static [Self] = &[
+        Self::None,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Maximum,
+    ];
+
+    fn spelling(self) -> &'static str {
+        self.as_str()
     }
 }
 

@@ -1,0 +1,1398 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod composer;
+mod dictate;
+mod markdown;
+mod pickers;
+mod spine;
+mod tool_view;
+
+use beamshift_contracts::{
+    ForkManagerContinuationKind, ForkManagerContinuationRequest, ManagerBlockDto,
+    ManagerCatalogResponse, ManagerConversationDto, ManagerConversationResponse, ManagerHarnessId,
+    ManagerModelDto, ManagerQueuedMessageDto, ManagerStreamingTailDto, ProjectRecord,
+    ReasoningEffortLevel, SendManagerMessageRequest, UpdateManagerSettingsRequest,
+};
+use leptos::html::Div;
+use leptos::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen_futures::spawn_local;
+use web_sys::{Element, Event, EventTarget, Node};
+
+use crate::api::{self, ClientApiError};
+use crate::client_state::{ManagerModelPrefs, ProjectUiState};
+use crate::icons::{
+    IconCheck, IconChevronDown, IconChevronsDown, IconClose, IconGitFork, IconMessageSquare,
+    IconPencil, IconPlus, IconQuote,
+};
+use crate::manager::composer::{
+    ComposerActions, ComposerPopover, ComposerSignals, ManagerComposer,
+};
+use crate::manager::dictate::ManagerDictation;
+use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
+use crate::styles::{BTN, POP_SHEET};
+use crate::url_state::{BoardItem, Stage, UrlState};
+use crate::voice_model_status::VoiceModelStatus;
+
+const SCROLL_PIN_THRESHOLD_PX: i32 = 48;
+const QUOTE_FLIP_TOP_THRESHOLD_PX: f64 = 110.0;
+const COPY_FEEDBACK_MS: i32 = 1_600;
+
+#[derive(Debug, Clone, PartialEq)]
+struct QuoteSelection {
+    text: String,
+    left_px: f64,
+    top_px: f64,
+    place_below: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThreadTarget {
+    Latest,
+    Selected(i64),
+    NewChat,
+}
+
+struct SelectionListenerGuard {
+    target: EventTarget,
+    callback: Closure<dyn FnMut(Event)>,
+}
+
+impl Drop for SelectionListenerGuard {
+    fn drop(&mut self) {
+        if let Err(err) = self.target.remove_event_listener_with_callback(
+            "selectionchange",
+            self.callback.as_ref().unchecked_ref(),
+        ) {
+            web_sys::console::warn_2(&"selectionchange removal failed".into(), &err);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ManagerModelState {
+    harness: ReadSignal<ManagerHarnessId>,
+    set_harness: WriteSignal<ManagerHarnessId>,
+    model_id: ReadSignal<String>,
+    set_model_id: WriteSignal<String>,
+    effort: ReadSignal<ReasoningEffortLevel>,
+    set_effort: WriteSignal<ReasoningEffortLevel>,
+    prefs: RwSignal<ManagerModelPrefs>,
+}
+
+#[derive(Clone, Copy)]
+struct ThreadSignals {
+    project_id: Memo<String>,
+    active_conversation: Memo<Option<ManagerConversationDto>>,
+    conversations: Memo<Vec<ManagerConversationDto>>,
+    blocks: Memo<Vec<ManagerBlockDto>>,
+    streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
+    queued_messages: Memo<Vec<ManagerQueuedMessageDto>>,
+    queued_parked_by_stop: Memo<bool>,
+    is_running: Memo<bool>,
+    has_messages: Memo<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct ResetTargets {
+    set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
+    set_sending: WriteSignal<bool>,
+    set_stopping: WriteSignal<bool>,
+    draft_text: RwSignal<String>,
+    quotes: RwSignal<Vec<String>>,
+    attached_files: RwSignal<Vec<String>>,
+    open_popover: RwSignal<ComposerPopover>,
+    thread_menu_open: RwSignal<bool>,
+    quote_popover: RwSignal<Option<QuoteSelection>>,
+    pinned_to_bottom: RwSignal<bool>,
+    thread_target: RwSignal<ThreadTarget>,
+    spine_ui: SpineUiState,
+}
+
+#[derive(Clone, Copy)]
+struct ActionCtx {
+    thread: ThreadSignals,
+    model: ManagerModelState,
+    composer: ComposerSignals,
+    spine_ui: SpineUiState,
+    thread_target: RwSignal<ThreadTarget>,
+    thread_menu_open: RwSignal<bool>,
+    quote_popover: RwSignal<Option<QuoteSelection>>,
+    pinned_to_bottom: RwSignal<bool>,
+    set_sending: WriteSignal<bool>,
+    set_stopping: WriteSignal<bool>,
+    set_local_refresh: WriteSignal<u64>,
+    show_toast: Callback<(String, bool)>,
+}
+
+impl ActionCtx {
+    fn init(
+        active_project: Memo<Option<ProjectRecord>>,
+        ledger_rev: ReadSignal<u64>,
+        voice_model: VoiceModelStatus,
+        show_toast: Callback<(String, bool)>,
+    ) -> (Self, ManagerDictation) {
+        let project_id = Memo::new(move |_| {
+            active_project.with(|item| item.as_ref().map_or_else(String::new, |p| p.id.clone()))
+        });
+        let project_root = Memo::new(move |_| {
+            active_project.with(|item| {
+                item.as_ref()
+                    .map_or_else(String::new, |p| p.root_path.clone())
+            })
+        });
+
+        let (catalog, set_catalog) = signal(Option::<ManagerCatalogResponse>::None);
+        let (snapshot, set_snapshot) = signal(Option::<ManagerConversationResponse>::None);
+        let (local_refresh, set_local_refresh) = signal(0_u64);
+        let (sending, set_sending) = signal(false);
+        let (stopping, set_stopping) = signal(false);
+
+        let initial_target = ProjectUiState::load(&project_id.get_untracked())
+            .manager_conversation_id()
+            .map_or(ThreadTarget::Latest, ThreadTarget::Selected);
+        let thread_target = RwSignal::new(initial_target);
+        let model = ManagerModelState::new();
+        let draft_text = RwSignal::new(String::new());
+        let quotes = RwSignal::new(Vec::<String>::new());
+        let attached_files = RwSignal::new(Vec::<String>::new());
+        let open_popover = RwSignal::new(ComposerPopover::None);
+        let thread_menu_open = RwSignal::new(false);
+        let quote_popover = RwSignal::new(Option::<QuoteSelection>::None);
+        let pinned_to_bottom = RwSignal::new(true);
+        let spine_ui = SpineUiState::new();
+
+        let dictation = ManagerDictation::new(
+            voice_model,
+            build_transcript_callback(draft_text),
+            show_toast,
+        );
+
+        let reset_targets = ResetTargets {
+            set_snapshot,
+            set_sending,
+            set_stopping,
+            draft_text,
+            quotes,
+            attached_files,
+            open_popover,
+            thread_menu_open,
+            quote_popover,
+            pinned_to_bottom,
+            thread_target,
+            spine_ui,
+        };
+        setup_catalog_loader(set_catalog, model, show_toast);
+        setup_project_reset(project_id, dictation, reset_targets);
+        setup_conversation_loader(
+            project_id,
+            thread_target,
+            ledger_rev,
+            local_refresh,
+            set_snapshot,
+            model,
+            show_toast,
+        );
+
+        let thread = derive_thread_signals(project_id, thread_target, snapshot);
+        let composer = ComposerSignals {
+            project_root,
+            catalog,
+            selected_model_id: model.model_id,
+            selected_effort: model.effort,
+            model_prefs: model.prefs,
+            draft_text,
+            quotes,
+            attached_files,
+            open_popover,
+            is_running: thread.is_running,
+            sending,
+            stopping,
+        };
+        let ctx = Self {
+            thread,
+            model,
+            composer,
+            spine_ui,
+            thread_target,
+            thread_menu_open,
+            quote_popover,
+            pinned_to_bottom,
+            set_sending,
+            set_stopping,
+            set_local_refresh,
+            show_toast,
+        };
+        (ctx, dictation)
+    }
+}
+
+#[component]
+pub fn ManagerChatView(
+    active_project: Memo<Option<ProjectRecord>>,
+    ledger_rev: ReadSignal<u64>,
+    set_url_state: WriteSignal<UrlState>,
+    show_toast: Callback<(String, bool)>,
+    voice_model: VoiceModelStatus,
+    on_edit_project: Callback<ProjectRecord>,
+) -> impl IntoView {
+    let (ctx, dictation) = ActionCtx::init(active_project, ledger_rev, voice_model, show_toast);
+    let composer_actions = ctx.build_composer_actions(dictation);
+    let spine_callbacks = ctx.build_spine_callbacks(set_url_state);
+    let on_withdraw_queued =
+        build_withdraw_callback(ctx.thread, ctx.set_local_refresh, ctx.show_toast);
+
+    view! {
+        <div
+            class="flex-1 min-h-0 flex flex-col pt-20 max-md:pt-16 min-w-0"
+            on:click=move |_| {
+                ctx.composer.open_popover.set(ComposerPopover::None);
+                ctx.thread_menu_open.set(false);
+                ctx.spine_ui.fork_menu_block.set(None);
+                if !has_active_prose_selection() {
+                    ctx.quote_popover.set(None);
+                }
+            }
+        >
+            <Show when=move || !ctx.thread.conversations.with(Vec::is_empty)>
+                <ThreadSwitcherBar
+                    conversations=ctx.thread.conversations
+                    active_conversation=ctx.thread.active_conversation
+                    thread_target=ctx.thread_target
+                    menu_open=ctx.thread_menu_open
+                    project_id=ctx.thread.project_id
+                    catalog=ctx.composer.catalog
+                    model_state=ctx.model
+                    spine_ui=ctx.spine_ui
+                />
+            </Show>
+            <ScrollableThreadPane
+                active_project=active_project
+                thread=ctx.thread
+                project_root=ctx.composer.project_root
+                pinned_to_bottom=ctx.pinned_to_bottom
+                quotes=ctx.composer.quotes
+                quote_popover=ctx.quote_popover
+                spine_ui=ctx.spine_ui
+                spine_callbacks=spine_callbacks
+                on_edit_project=on_edit_project
+            />
+            <div class="flex-none px-6 max-sm:px-3 pt-2 pb-5 max-sm:pb-3 relative z-[30]">
+                <div class="w-[min(780px,100%)] mx-auto flex flex-col gap-2">
+                    <Show when=move || !ctx.thread.queued_messages.with(Vec::is_empty)>
+                        <WaitingQueueStrip
+                            messages=ctx.thread.queued_messages
+                            parked_by_stop=ctx.thread.queued_parked_by_stop
+                            on_withdraw=on_withdraw_queued
+                        />
+                    </Show>
+                    <ManagerComposer signals=ctx.composer actions=composer_actions />
+                </div>
+            </div>
+        </div>
+    }
+}
+
+impl ManagerModelState {
+    fn new() -> Self {
+        let (harness, set_harness) = signal(ManagerHarnessId::Unknown);
+        let (model_id, set_model_id) = signal(String::new());
+        let (effort, set_effort) = signal(ReasoningEffortLevel::High);
+        Self {
+            harness,
+            set_harness,
+            model_id,
+            set_model_id,
+            effort,
+            set_effort,
+            prefs: RwSignal::new(ManagerModelPrefs::load()),
+        }
+    }
+}
+
+fn build_transcript_callback(draft_text: RwSignal<String>) -> Callback<String> {
+    Callback::new(move |delta: String| {
+        if draft_text.is_disposed() {
+            return;
+        }
+        draft_text.update(|text| {
+            let trimmed_delta = delta.trim();
+            if trimmed_delta.is_empty() {
+                return;
+            }
+            if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+                text.push(' ');
+            }
+            text.push_str(trimmed_delta);
+        });
+    })
+}
+
+fn setup_catalog_loader(
+    set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
+    model_state: ManagerModelState,
+    show_toast: Callback<(String, bool)>,
+) {
+    let load_catalog = Effect::new(move |_| {
+        spawn_local(async move {
+            match api::fetch_manager_catalog().await {
+                Ok(loaded) => {
+                    let Some(current_model) = model_state.model_id.try_get_untracked() else {
+                        return;
+                    };
+                    if current_model.is_empty()
+                        && let Some(first) = loaded.models.first()
+                        && (model_state.set_harness.try_set(first.harness).is_some()
+                            || model_state.set_model_id.try_set(first.id.clone()).is_some()
+                            || model_state
+                                .set_effort
+                                .try_set(first.default_effort)
+                                .is_some())
+                    {
+                        return;
+                    }
+                    if set_catalog.is_disposed() {
+                        return;
+                    }
+                    set_catalog.set(Some(loaded));
+                }
+                Err(err) => {
+                    if model_state.model_id.try_get_untracked().is_some() {
+                        show_toast.run((err.to_string(), true));
+                    }
+                }
+            }
+        });
+    });
+    on_cleanup(move || load_catalog.stop());
+}
+
+fn setup_project_reset(
+    project_id: Memo<String>,
+    dictation: ManagerDictation,
+    targets: ResetTargets,
+) {
+    let reset_effect = Effect::new(move |previous: Option<String>| {
+        let pid = project_id.get();
+        if previous.is_some_and(|prev| prev != pid) {
+            dictation.cancel();
+            targets.set_snapshot.set(None);
+            targets.set_sending.set(false);
+            targets.set_stopping.set(false);
+            targets.draft_text.set(String::new());
+            targets.quotes.set(Vec::new());
+            targets.attached_files.set(Vec::new());
+            targets.open_popover.set(ComposerPopover::None);
+            targets.thread_menu_open.set(false);
+            targets.quote_popover.set(None);
+            targets.pinned_to_bottom.set(true);
+            targets.spine_ui.reset();
+            let saved = ProjectUiState::load(&pid).manager_conversation_id();
+            targets
+                .thread_target
+                .set(saved.map_or(ThreadTarget::Latest, ThreadTarget::Selected));
+        }
+        pid
+    });
+    on_cleanup(move || reset_effect.stop());
+}
+
+fn setup_conversation_loader(
+    project_id: Memo<String>,
+    thread_target: RwSignal<ThreadTarget>,
+    ledger_rev: ReadSignal<u64>,
+    local_refresh: ReadSignal<u64>,
+    set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
+    model_state: ManagerModelState,
+    show_toast: Callback<(String, bool)>,
+) {
+    let req_seq = RwSignal::new(0_u64);
+    let load_conversation = Effect::new(move |_| {
+        let pid = project_id.get();
+        if pid.is_empty() {
+            set_snapshot.set(None);
+            return;
+        }
+        let target = thread_target.get();
+        ledger_rev.track();
+        local_refresh.track();
+        let requested_id = match target {
+            ThreadTarget::Selected(id) => Some(id),
+            ThreadTarget::Latest | ThreadTarget::NewChat => None,
+        };
+        let request = req_seq.get_untracked().wrapping_add(1);
+        req_seq.set(request);
+
+        spawn_local(async move {
+            let outcome = api::fetch_manager_conversation(&pid, requested_id).await;
+            if req_seq.try_get_untracked() != Some(request)
+                || project_id.try_get_untracked().as_deref() != Some(pid.as_str())
+            {
+                return;
+            }
+            match outcome {
+                Ok(resp) => {
+                    if target != ThreadTarget::NewChat {
+                        if let Some(active) = &resp.active_conversation {
+                            ProjectUiState::update(&pid, |state| {
+                                state.set_manager_conversation_id(Some(active.id));
+                            });
+                        }
+                        if let Some(settings) = &resp.settings
+                            && (model_state.set_harness.try_set(settings.harness).is_some()
+                                || model_state
+                                    .set_model_id
+                                    .try_set(settings.model.clone())
+                                    .is_some()
+                                || model_state
+                                    .set_effort
+                                    .try_set(settings.reasoning_effort)
+                                    .is_some())
+                        {
+                            return;
+                        }
+                    }
+                    if set_snapshot.is_disposed() {
+                        return;
+                    }
+                    set_snapshot.set(Some(resp));
+                }
+                Err(ClientApiError::Server { status: 404, .. }) if requested_id.is_some() => {
+                    ProjectUiState::update(&pid, |state| {
+                        state.set_manager_conversation_id(None);
+                    });
+                    if thread_target.is_disposed() {
+                        return;
+                    }
+                    thread_target.set(ThreadTarget::Latest);
+                }
+                Err(err) => show_toast.run((err.to_string(), true)),
+            }
+        });
+    });
+    on_cleanup(move || load_conversation.stop());
+}
+
+fn derive_thread_signals(
+    project_id: Memo<String>,
+    thread_target: RwSignal<ThreadTarget>,
+    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
+) -> ThreadSignals {
+    let active_conversation = Memo::new(move |_| {
+        if thread_target.get() == ThreadTarget::NewChat {
+            return None;
+        }
+        snapshot.with(|snap| {
+            snap.as_ref()
+                .and_then(|resp| resp.active_conversation.clone())
+        })
+    });
+    let conversations = Memo::new(move |_| {
+        snapshot.with(|snap| {
+            snap.as_ref()
+                .map_or_else(Vec::new, |resp| resp.conversations.clone())
+        })
+    });
+    let blocks = Memo::new(move |_| {
+        if thread_target.get() == ThreadTarget::NewChat {
+            return Vec::new();
+        }
+        snapshot.with(|snap| {
+            snap.as_ref()
+                .map_or_else(Vec::new, |resp| resp.blocks.clone())
+        })
+    });
+    let streaming_tails = Memo::new(move |_| {
+        if thread_target.get() == ThreadTarget::NewChat {
+            return Vec::new();
+        }
+        snapshot.with(|snap| {
+            snap.as_ref()
+                .map_or_else(Vec::new, |resp| resp.streaming_tails.clone())
+        })
+    });
+    let queued_messages = Memo::new(move |_| {
+        if thread_target.get() == ThreadTarget::NewChat {
+            return Vec::new();
+        }
+        snapshot.with(|snap| {
+            snap.as_ref()
+                .map_or_else(Vec::new, |resp| resp.queued_messages.clone())
+        })
+    });
+    let queued_parked_by_stop = Memo::new(move |_| {
+        thread_target.get() != ThreadTarget::NewChat
+            && snapshot.with(|snap| snap.as_ref().is_some_and(|resp| resp.queued_parked_by_stop))
+    });
+    let is_running = Memo::new(move |_| {
+        thread_target.get() != ThreadTarget::NewChat
+            && snapshot.with(|snap| snap.as_ref().is_some_and(|resp| resp.is_running))
+    });
+    let has_messages =
+        Memo::new(move |_| !blocks.with(Vec::is_empty) || !streaming_tails.with(Vec::is_empty));
+    ThreadSignals {
+        project_id,
+        active_conversation,
+        conversations,
+        blocks,
+        streaming_tails,
+        queued_messages,
+        queued_parked_by_stop,
+        is_running,
+        has_messages,
+    }
+}
+
+fn persist_conversation_settings(
+    thread: ThreadSignals,
+    harness: ManagerHarnessId,
+    model: String,
+    effort: ReasoningEffortLevel,
+    set_local_refresh: WriteSignal<u64>,
+    show_toast: Callback<(String, bool)>,
+) {
+    let Some(conv) = thread.active_conversation.get_untracked() else {
+        return;
+    };
+    let pid = thread.project_id.get_untracked();
+    let req = UpdateManagerSettingsRequest {
+        harness,
+        model,
+        reasoning_effort: effort,
+    };
+    spawn_local(async move {
+        let outcome = api::update_manager_settings(&pid, conv.id, &req).await;
+        if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
+            return;
+        }
+        match outcome {
+            Ok(_) => {
+                if set_local_refresh.is_disposed() {
+                    return;
+                }
+                set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+            }
+            Err(err) => show_toast.run((err.to_string(), true)),
+        }
+    });
+}
+
+impl ActionCtx {
+    fn build_composer_actions(&self, dictation: ManagerDictation) -> ComposerActions {
+        let thread = self.thread;
+        let model = self.model;
+        let open_popover = self.composer.open_popover;
+        let set_local_refresh = self.set_local_refresh;
+        let show_toast = self.show_toast;
+
+        let select_model = Callback::new(move |picked: ManagerModelDto| {
+            let current_effort = model.effort.get_untracked();
+            let next_effort = if picked.supported_efforts.contains(&current_effort) {
+                current_effort
+            } else {
+                picked.default_effort
+            };
+            model.set_harness.set(picked.harness);
+            model.set_model_id.set(picked.id.clone());
+            model.set_effort.set(next_effort);
+            model.prefs.update(|prefs| prefs.record_recent(&picked.id));
+            open_popover.set(ComposerPopover::None);
+            persist_conversation_settings(
+                thread,
+                picked.harness,
+                picked.id,
+                next_effort,
+                set_local_refresh,
+                show_toast,
+            );
+        });
+
+        let select_effort = Callback::new(move |next_effort: ReasoningEffortLevel| {
+            model.set_effort.set(next_effort);
+            open_popover.set(ComposerPopover::None);
+            let h = model.harness.get_untracked();
+            let m = model.model_id.get_untracked();
+            if h != ManagerHarnessId::Unknown && !m.is_empty() {
+                persist_conversation_settings(
+                    thread,
+                    h,
+                    m,
+                    next_effort,
+                    set_local_refresh,
+                    show_toast,
+                );
+            }
+        });
+
+        ComposerActions {
+            dictation,
+            select_model,
+            select_effort,
+            send: self.build_send_callback(),
+            stop: self.build_stop_callback(),
+            show_toast,
+        }
+    }
+
+    fn build_send_callback(&self) -> Callback<()> {
+        let thread = self.thread;
+        let model = self.model;
+        let composer = self.composer;
+        let thread_target = self.thread_target;
+        let pinned_to_bottom = self.pinned_to_bottom;
+        let set_sending = self.set_sending;
+        let set_local_refresh = self.set_local_refresh;
+        let show_toast = self.show_toast;
+
+        Callback::new(move |()| {
+            if composer.sending.get_untracked() {
+                return;
+            }
+            let saved_draft = composer.draft_text.get_untracked();
+            let saved_quotes = composer.quotes.get_untracked();
+            let saved_files = composer.attached_files.get_untracked();
+            let content = compose_message_content(&saved_quotes, &saved_files, &saved_draft);
+            if content.trim().is_empty() {
+                return;
+            }
+            let pid = thread.project_id.get_untracked();
+            let origin_thread = thread_target.get_untracked();
+            let h = model.harness.get_untracked();
+            let m = model.model_id.get_untracked();
+            let e = model.effort.get_untracked();
+            let req = SendManagerMessageRequest {
+                conversation_id: thread.active_conversation.get_untracked().map(|c| c.id),
+                content,
+                harness: (h != ManagerHarnessId::Unknown).then_some(h),
+                model: (!m.is_empty()).then_some(m),
+                reasoning_effort: (e != ReasoningEffortLevel::Unknown).then_some(e),
+            };
+            composer.draft_text.set(String::new());
+            composer.quotes.set(Vec::new());
+            composer.attached_files.set(Vec::new());
+            set_sending.set(true);
+            composer.open_popover.set(ComposerPopover::None);
+            spawn_local(async move {
+                let outcome = api::send_manager_message(&pid, &req).await;
+                if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
+                    return;
+                }
+                if set_sending.try_set(false).is_some() {
+                    return;
+                }
+                match outcome {
+                    Ok(resp) => {
+                        if thread_target.try_get_untracked() == Some(origin_thread) {
+                            ProjectUiState::update(&pid, |state| {
+                                state.set_manager_conversation_id(Some(resp.conversation_id));
+                            });
+                            if thread_target
+                                .try_set(ThreadTarget::Selected(resp.conversation_id))
+                                .is_some()
+                                || pinned_to_bottom.try_set(true).is_some()
+                            {
+                                return;
+                            }
+                        }
+                        if set_local_refresh.is_disposed() {
+                            return;
+                        }
+                        set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                    }
+                    Err(err) => {
+                        restore_composer_if_empty(composer, saved_draft, saved_quotes, saved_files);
+                        show_toast.run((err.to_string(), true));
+                    }
+                }
+            });
+        })
+    }
+
+    fn build_stop_callback(&self) -> Callback<()> {
+        let thread = self.thread;
+        let stopping = self.composer.stopping;
+        let set_stopping = self.set_stopping;
+        let set_local_refresh = self.set_local_refresh;
+        let show_toast = self.show_toast;
+
+        Callback::new(move |()| {
+            if stopping.get_untracked() {
+                return;
+            }
+            let Some(conv) = thread.active_conversation.get_untracked() else {
+                return;
+            };
+            let pid = thread.project_id.get_untracked();
+            set_stopping.set(true);
+            spawn_local(async move {
+                let outcome = api::stop_manager_conversation(&pid, conv.id).await;
+                if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
+                    return;
+                }
+                if set_stopping.try_set(false).is_some() {
+                    return;
+                }
+                match outcome {
+                    Ok(()) => {
+                        if set_local_refresh.is_disposed() {
+                            return;
+                        }
+                        set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                    }
+                    Err(err) => show_toast.run((err.to_string(), true)),
+                }
+            });
+        })
+    }
+
+    fn build_spine_callbacks(&self, set_url_state: WriteSignal<UrlState>) -> SpineCallbacks {
+        let thread = self.thread;
+        let model = self.model;
+        let spine_ui = self.spine_ui;
+        let thread_target = self.thread_target;
+        let pinned_to_bottom = self.pinned_to_bottom;
+        let set_local_refresh = self.set_local_refresh;
+        let show_toast = self.show_toast;
+
+        let run_fork = move |kind: ForkManagerContinuationKind| {
+            let Some(conv) = thread.active_conversation.get_untracked() else {
+                return;
+            };
+            let pid = thread.project_id.get_untracked();
+            let origin_thread = thread_target.get_untracked();
+            let h = model.harness.get_untracked();
+            let m = model.model_id.get_untracked();
+            let e = model.effort.get_untracked();
+            let req = ForkManagerContinuationRequest {
+                kind,
+                harness: (h != ManagerHarnessId::Unknown).then_some(h),
+                model: (!m.is_empty()).then_some(m),
+                reasoning_effort: (e != ReasoningEffortLevel::Unknown).then_some(e),
+            };
+            spawn_local(async move {
+                let outcome = api::fork_manager_conversation(&pid, conv.id, &req).await;
+                if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
+                    return;
+                }
+                match outcome {
+                    Ok(resp) => {
+                        if thread_target.try_get_untracked() == Some(origin_thread) {
+                            ProjectUiState::update(&pid, |state| {
+                                state.set_manager_conversation_id(Some(resp.conversation.id));
+                            });
+                            if spine_ui.expanded.try_get_untracked().is_some() {
+                                spine_ui.reset();
+                            }
+                            if thread_target
+                                .try_set(ThreadTarget::Selected(resp.conversation.id))
+                                .is_some()
+                                || pinned_to_bottom.try_set(true).is_some()
+                            {
+                                return;
+                            }
+                        }
+                        if set_local_refresh.is_disposed() {
+                            return;
+                        }
+                        set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                    }
+                    Err(err) => show_toast.run((err.to_string(), true)),
+                }
+            });
+        };
+
+        let edit_fork = Callback::new(move |(up_to_block_id, content): (Option<i64>, String)| {
+            run_fork(ForkManagerContinuationKind::Edit {
+                up_to_block_id,
+                content,
+            });
+        });
+
+        let rerun_fork = Callback::new(move |up_to_block_id: i64| {
+            run_fork(ForkManagerContinuationKind::Rerun { up_to_block_id });
+        });
+
+        let new_thread_fork = Callback::new(move |up_to_block_id: i64| {
+            run_fork(ForkManagerContinuationKind::NewThread {
+                up_to_block_id: Some(up_to_block_id),
+                content: None,
+            });
+        });
+
+        let open_task = Callback::new(move |task_id: i64| {
+            let pid = thread.project_id.get_untracked();
+            set_url_state.update(|state| {
+                state.enter_project_stage(pid, Stage::Board);
+                state.set_board_item(Some(BoardItem::Task(task_id)));
+            });
+        });
+
+        SpineCallbacks {
+            edit_fork,
+            rerun_fork,
+            new_thread_fork,
+            open_task,
+        }
+    }
+}
+
+fn restore_composer_if_empty(
+    composer: ComposerSignals,
+    saved_draft: String,
+    saved_quotes: Vec<String>,
+    saved_files: Vec<String>,
+) {
+    let Some(cur_draft) = composer.draft_text.try_get_untracked() else {
+        return;
+    };
+    let Some(cur_quotes) = composer.quotes.try_get_untracked() else {
+        return;
+    };
+    let Some(cur_files) = composer.attached_files.try_get_untracked() else {
+        return;
+    };
+    if !cur_draft.trim().is_empty() || !cur_quotes.is_empty() || !cur_files.is_empty() {
+        return;
+    }
+    if composer.draft_text.try_set(saved_draft).is_some()
+        || composer.quotes.try_set(saved_quotes).is_some()
+        || composer.attached_files.is_disposed()
+    {
+        return;
+    }
+    composer.attached_files.set(saved_files);
+}
+
+fn build_withdraw_callback(
+    thread: ThreadSignals,
+    set_local_refresh: WriteSignal<u64>,
+    show_toast: Callback<(String, bool)>,
+) -> Callback<i64> {
+    Callback::new(move |block_id: i64| {
+        let Some(conv) = thread.active_conversation.get_untracked() else {
+            return;
+        };
+        let pid = thread.project_id.get_untracked();
+        spawn_local(async move {
+            let outcome = api::withdraw_manager_queued_message(&pid, conv.id, block_id).await;
+            if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
+                return;
+            }
+            match outcome {
+                Ok(()) => {
+                    if set_local_refresh.is_disposed() {
+                        return;
+                    }
+                    set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                }
+                Err(err) => show_toast.run((err.to_string(), true)),
+            }
+        });
+    })
+}
+
+fn attach_selection_listener(on_change: Callback<()>) {
+    let guard = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| {
+            let target: EventTarget = document.into();
+            let callback = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+                on_change.run(());
+            });
+            match target.add_event_listener_with_callback(
+                "selectionchange",
+                callback.as_ref().unchecked_ref(),
+            ) {
+                Ok(()) => Some(SelectionListenerGuard { target, callback }),
+                Err(err) => {
+                    web_sys::console::warn_2(&"selectionchange attach failed".into(), &err);
+                    None
+                }
+            }
+        });
+    let holder = StoredValue::new_local(guard);
+    on_cleanup(move || {
+        holder.update_value(|slot| *slot = None);
+    });
+}
+
+#[component]
+fn ScrollableThreadPane(
+    active_project: Memo<Option<ProjectRecord>>,
+    thread: ThreadSignals,
+    project_root: Memo<String>,
+    pinned_to_bottom: RwSignal<bool>,
+    quotes: RwSignal<Vec<String>>,
+    quote_popover: RwSignal<Option<QuoteSelection>>,
+    spine_ui: SpineUiState,
+    spine_callbacks: SpineCallbacks,
+    on_edit_project: Callback<ProjectRecord>,
+) -> impl IntoView {
+    let scroll_ref = NodeRef::<Div>::new();
+    let thread_ref = NodeRef::<Div>::new();
+
+    let scroll_to_bottom = move || {
+        if let Some(el) = scroll_ref.get_untracked() {
+            el.set_scroll_top(el.scroll_height());
+            pinned_to_bottom.set(true);
+        }
+    };
+
+    let auto_follow = Effect::new(move |_| {
+        thread.blocks.track();
+        thread.streaming_tails.track();
+        if pinned_to_bottom.get_untracked() {
+            scroll_to_bottom();
+        }
+    });
+    on_cleanup(move || auto_follow.stop());
+
+    let update_quote_selection = Callback::new(move |()| {
+        if quote_popover.is_disposed() {
+            return;
+        }
+        let next = thread_ref
+            .try_get_untracked()
+            .flatten()
+            .and_then(|container| {
+                let container_node: &Node = container.as_ref();
+                read_quote_selection(container_node)
+            });
+        quote_popover.set(next);
+    });
+
+    attach_selection_listener(update_quote_selection);
+
+    let apply_quote = move |text: String| {
+        quotes.update(|list| {
+            if !list.iter().any(|existing| existing == &text) {
+                list.push(text);
+            }
+        });
+        quote_popover.set(None);
+        if let Some(window) = web_sys::window()
+            && let Ok(Some(selection)) = window.get_selection()
+            && let Err(err) = selection.remove_all_ranges()
+        {
+            web_sys::console::warn_2(&"selection clear failed".into(), &err);
+        }
+    };
+
+    view! {
+        <div class="relative flex-1 min-h-0">
+            <div
+                node_ref=scroll_ref
+                class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain [mask-image:linear-gradient(to_bottom,transparent_0,transparent_8px,var(--base-000)_28px)]"
+                on:scroll=move |_| {
+                    quote_popover.set(None);
+                    if let Some(el) = scroll_ref.get_untracked() {
+                        let distance = el.scroll_height() - el.scroll_top() - el.client_height();
+                        pinned_to_bottom.set(distance <= SCROLL_PIN_THRESHOLD_PX);
+                    }
+                }
+                on:mouseup=move |_| update_quote_selection.run(())
+                on:keyup=move |_| update_quote_selection.run(())
+            >
+                <Show
+                    when=move || thread.has_messages.get()
+                    fallback=move || {
+                        view! {
+                            <ManagerEmptyState
+                                active_project=active_project
+                                on_edit_project=on_edit_project
+                            />
+                        }
+                    }
+                >
+                    <div node_ref=thread_ref class="min-w-0">
+                        <ManagerThreadView
+                            blocks=thread.blocks
+                            streaming_tails=thread.streaming_tails
+                            project_id=thread.project_id
+                            project_root=project_root
+                            ui=spine_ui
+                            callbacks=spine_callbacks
+                        />
+                    </div>
+                </Show>
+            </div>
+
+            <Show when=move || thread.has_messages.get() && !pinned_to_bottom.get()>
+                <button
+                    type="button"
+                    aria-label="Scroll to bottom"
+                    class=format!(
+                        "{POP_SHEET} absolute bottom-3 left-1/2 -translate-x-1/2 z-[25] h-8 px-3 rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium text-text hover:text-text-strong cursor-pointer transition-colors"
+                    )
+                    on:click=move |event| {
+                        event.stop_propagation();
+                        scroll_to_bottom();
+                    }
+                >
+                    <IconChevronsDown class="!w-3.5 !h-3.5" />
+                    <span>"Latest"</span>
+                </button>
+            </Show>
+
+            <Show when=move || quote_popover.get().is_some()>
+                {move || {
+                    quote_popover.get().map(|sel| {
+                        let style = format!("left: {:.1}px; top: {:.1}px;", sel.left_px, sel.top_px);
+                        let quote_text = sel.text;
+                        let placement_cls = if sel.place_below {
+                            format!(
+                                "{POP_SHEET} fixed z-[85] h-[30px] px-2.5 -translate-x-1/2 inline-flex items-center gap-1.5 text-[12px] font-medium text-text hover:text-text-strong cursor-pointer"
+                            )
+                        } else {
+                            format!(
+                                "{POP_SHEET} fixed z-[85] h-[30px] px-2.5 -translate-x-1/2 -translate-y-full inline-flex items-center gap-1.5 text-[12px] font-medium text-text hover:text-text-strong cursor-pointer"
+                            )
+                        };
+                        view! {
+                            <button
+                                type="button"
+                                style=style
+                                class=placement_cls
+                                on:mousedown=move |event| {
+                                    event.prevent_default();
+                                    event.stop_propagation();
+                                }
+                                on:click=move |event| {
+                                    event.stop_propagation();
+                                    apply_quote(quote_text.clone());
+                                }
+                            >
+                                <IconQuote class="!w-3.5 !h-3.5" />
+                                <span>"Quote"</span>
+                            </button>
+                        }
+                    })
+                }}
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn ThreadSwitcherBar(
+    conversations: Memo<Vec<ManagerConversationDto>>,
+    active_conversation: Memo<Option<ManagerConversationDto>>,
+    thread_target: RwSignal<ThreadTarget>,
+    menu_open: RwSignal<bool>,
+    project_id: Memo<String>,
+    catalog: ReadSignal<Option<ManagerCatalogResponse>>,
+    model_state: ManagerModelState,
+    spine_ui: SpineUiState,
+) -> impl IntoView {
+    let start_new_chat = move || {
+        menu_open.set(false);
+        spine_ui.reset();
+        thread_target.set(ThreadTarget::NewChat);
+        if let Some(first) =
+            catalog.with_untracked(|cat| cat.as_ref().and_then(|item| item.models.first().cloned()))
+        {
+            model_state.set_harness.set(first.harness);
+            model_state.set_model_id.set(first.id);
+            model_state.set_effort.set(first.default_effort);
+        }
+    };
+
+    view! {
+        <div
+            class="flex-none w-[min(780px,calc(100%-48px))] max-sm:w-[calc(100%-24px)] mx-auto pb-1.5 flex items-center justify-between gap-2 relative z-[35]"
+            on:click=move |event| event.stop_propagation()
+        >
+            <div class="relative inline-flex items-center min-w-0">
+                <button
+                    type="button"
+                    aria-haspopup="menu"
+                    aria-expanded=move || if menu_open.get() { "true" } else { "false" }
+                    class="h-7 px-2.5 rounded-[8px] bg-surface/80 hover:bg-surface-hi shadow-[inset_0_0_0_1px_var(--border)] inline-flex items-center gap-1.5 text-[12px] font-medium text-text hover:text-text-strong cursor-pointer transition-colors min-w-0"
+                    on:click=move |_| menu_open.update(|open| *open = !*open)
+                >
+                    <IconMessageSquare class="!w-3.5 !h-3.5 text-text-muted flex-none" />
+                    <span class="truncate">
+                        {move || match active_conversation.get() {
+                            Some(conv) => format!("Chat #{}", conv.id),
+                            None => String::from("New chat"),
+                        }}
+                    </span>
+                    {move || {
+                        active_conversation
+                            .get()
+                            .and_then(|conv| conv.parent_id)
+                            .map(|parent_id| {
+                                view! {
+                                    <span class="h-[18px] px-1.5 rounded-[5px] bg-hover text-[11px] font-mono text-text-muted inline-flex items-center gap-1 flex-none">
+                                        <IconGitFork class="!w-2.5 !h-2.5" />
+                                        <span>{format!("#{parent_id}")}</span>
+                                    </span>
+                                }
+                            })
+                    }}
+                    <IconChevronDown class="!w-3 !h-3 text-text-muted flex-none" />
+                </button>
+
+                <Show when=move || menu_open.get()>
+                    <div
+                        class=format!(
+                            "{POP_SHEET} absolute top-[calc(100%+6px)] left-0 w-[236px] max-h-[280px] overflow-y-auto p-1.5 z-[65] flex flex-col gap-0.5"
+                        )
+                        role="menu"
+                    >
+                        {move || {
+                            let active_id = active_conversation.get().map(|conv| conv.id);
+                            conversations
+                                .get()
+                                .into_iter()
+                                .rev()
+                                .map(|conv| {
+                                    let is_active = active_id == Some(conv.id);
+                                    let cid = conv.id;
+                                    view! {
+                                        <button
+                                            type="button"
+                                            role="menuitemradio"
+                                            aria-checked=if is_active { "true" } else { "false" }
+                                            class=if is_active {
+                                                "w-full min-h-8 px-2.5 py-1.5 rounded-[8px] flex items-center gap-2 text-left text-[12.5px] font-semibold text-text-strong bg-active cursor-pointer"
+                                            } else {
+                                                "w-full min-h-8 px-2.5 py-1.5 rounded-[8px] flex items-center gap-2 text-left text-[12.5px] text-text hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
+                                            }
+                                            on:click=move |_| {
+                                                let pid = project_id.get_untracked();
+                                                ProjectUiState::update(&pid, |state| {
+                                                    state.set_manager_conversation_id(Some(cid));
+                                                });
+                                                spine_ui.reset();
+                                                thread_target.set(ThreadTarget::Selected(cid));
+                                                menu_open.set(false);
+                                            }
+                                        >
+                                            <span class="flex-1 min-w-0 truncate">{format!("Chat #{cid}")}</span>
+                                            {conv.parent_id.map(|parent_id| {
+                                                view! {
+                                                    <span class="font-mono text-[11px] text-text-muted inline-flex items-center gap-0.5 flex-none">
+                                                        <IconGitFork class="!w-2.5 !h-2.5" />
+                                                        <span>{format!("#{parent_id}")}</span>
+                                                    </span>
+                                                }
+                                            })}
+                                            <span class="w-3.5 h-3.5 grid place-items-center text-brand-text flex-none">
+                                                {is_active.then(|| view! { <IconCheck class="!w-3.5 !h-3.5" /> })}
+                                            </span>
+                                        </button>
+                                    }
+                                })
+                                .collect_view()
+                        }}
+                    </div>
+                </Show>
+            </div>
+
+            <button
+                type="button"
+                class="h-7 px-2.5 rounded-[8px] bg-surface/80 hover:bg-surface-hi shadow-[inset_0_0_0_1px_var(--border)] inline-flex items-center gap-1.5 text-[12px] font-medium text-text-muted hover:text-text-strong cursor-pointer transition-colors flex-none"
+                on:click=move |_| start_new_chat()
+            >
+                <IconPlus class="!w-3 !h-3 [stroke-width:2]" />
+                <span>"New chat"</span>
+            </button>
+        </div>
+    }
+}
+
+#[component]
+fn ManagerEmptyState(
+    active_project: Memo<Option<ProjectRecord>>,
+    on_edit_project: Callback<ProjectRecord>,
+) -> impl IntoView {
+    view! {
+        <div class="min-h-full w-[min(680px,calc(100%-48px))] max-sm:w-[calc(100%-24px)] mx-auto flex flex-col items-center justify-center text-center gap-3 py-10">
+            <div
+                class="w-11 h-11 rounded-xl bg-surface shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] grid place-items-center text-brand-text"
+                aria-hidden="true"
+            >
+                <IconMessageSquare class="!w-5 !h-5" />
+            </div>
+            <div class="flex flex-col items-center gap-1.5 max-w-full">
+                <h1 class="font-display text-[20px] font-semibold tracking-[-0.018em] text-text-strong">
+                    "Project Manager"
+                </h1>
+                <div class="inline-flex items-center gap-2 max-w-full flex-wrap justify-center">
+                    <span class="text-[13.5px] font-medium text-text truncate max-w-[260px]">
+                        {move || active_project.with(|item| item.as_ref().map_or_else(String::new, |p| p.name.clone()))}
+                    </span>
+                    <span class="text-text-faint" aria-hidden="true">"·"</span>
+                    <span
+                        class="max-w-full px-2 py-0.5 rounded-md bg-well shadow-[inset_0_0_0_1px_var(--border)] font-mono text-xs text-text-muted truncate"
+                        title=move || active_project.with(|item| item.as_ref().map_or_else(String::new, |p| p.root_path.clone()))
+                    >
+                        {move || active_project.with(|item| item.as_ref().map_or_else(String::new, |p| p.root_path.clone()))}
+                    </span>
+                </div>
+            </div>
+            <p class="text-[13.5px] text-text-muted max-w-[44ch] leading-relaxed">
+                "Plan milestones, inspect code, and organize Board tasks with the Project Manager."
+            </p>
+            <div class="pt-1">
+                <button
+                    type="button"
+                    class=BTN
+                    on:click=move |event| {
+                        event.stop_propagation();
+                        if let Some(current) = active_project.get_untracked() {
+                            on_edit_project.run(current);
+                        }
+                    }
+                >
+                    <IconPencil class="!w-3.5 !h-3.5" />
+                    <span>"Configure project"</span>
+                </button>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn WaitingQueueStrip(
+    messages: Memo<Vec<ManagerQueuedMessageDto>>,
+    parked_by_stop: Memo<bool>,
+    on_withdraw: Callback<i64>,
+) -> impl IntoView {
+    view! {
+        <div
+            class="rounded-[12px] bg-surface/85 shadow-[inset_0_0_0_1px_var(--border)] px-3 py-2 flex flex-col gap-1.5"
+            on:click=move |event| event.stop_propagation()
+        >
+            <div class="flex items-center gap-2 text-[11.5px] font-medium text-text-muted">
+                <span>"Queued"</span>
+                <span class="h-[18px] min-w-[18px] px-1 rounded-[5px] bg-active text-text font-mono text-[11px] font-semibold inline-flex items-center justify-center tabular-nums">
+                    {move || messages.with(Vec::len)}
+                </span>
+                <Show when=move || parked_by_stop.get()>
+                    <span class="h-[18px] px-1.5 rounded-[5px] bg-warn-bg text-warn text-[11px] font-medium inline-flex items-center">
+                        "Paused by Stop"
+                    </span>
+                </Show>
+            </div>
+            <div class="flex flex-col gap-1">
+                <For each=move || messages.get() key=|item| item.block_id let:item>
+                    {
+                        let block_id = item.block_id;
+                        view! {
+                            <div class="flex items-center gap-2 pl-2.5 pr-1 py-1 rounded-[8px] bg-hover text-[12.5px] text-text min-w-0">
+                                <span class="flex-1 min-w-0 truncate">{item.content}</span>
+                                <button
+                                    type="button"
+                                    aria-label="Withdraw queued message"
+                                    title="Withdraw queued message"
+                                    class="w-6 h-6 rounded-[6px] grid place-items-center text-text-muted hover:bg-danger-bg hover:text-danger-text flex-none cursor-pointer transition-colors"
+                                    on:click=move |_| on_withdraw.run(block_id)
+                                >
+                                    <IconClose class="!w-3 !h-3 [stroke-width:2]" />
+                                </button>
+                            </div>
+                        }
+                    }
+                </For>
+            </div>
+        </div>
+    }
+}
+
+fn compose_message_content(quotes: &[String], files: &[String], text: &str) -> String {
+    let mut parts = Vec::new();
+    for quote in quotes {
+        let quoted_lines: String = quote
+            .lines()
+            .map(|line| format!("> {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !quoted_lines.is_empty() {
+            parts.push(quoted_lines);
+        }
+    }
+    if !files.is_empty() {
+        let listed = files
+            .iter()
+            .map(|path| format!("`{path}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("Attached files: {listed}"));
+    }
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_owned());
+    }
+    parts.join("\n\n")
+}
+
+fn node_within_pm_prose(node: &Node) -> bool {
+    let element = node
+        .dyn_ref::<Element>()
+        .cloned()
+        .or_else(|| node.parent_element());
+    element
+        .and_then(|el| el.closest("[data-pm-prose='true']").ok().flatten())
+        .is_some()
+}
+
+fn has_active_prose_selection() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Ok(Some(selection)) = window.get_selection() else {
+        return false;
+    };
+    if selection.is_collapsed() || selection.range_count() == 0 {
+        return false;
+    }
+    let Some(anchor) = selection.anchor_node() else {
+        return false;
+    };
+    let Some(focus) = selection.focus_node() else {
+        return false;
+    };
+    node_within_pm_prose(&anchor) && node_within_pm_prose(&focus)
+}
+
+fn read_quote_selection(container: &Node) -> Option<QuoteSelection> {
+    let window = web_sys::window()?;
+    let selection = window.get_selection().ok().flatten()?;
+    if selection.is_collapsed() || selection.range_count() == 0 {
+        return None;
+    }
+    let anchor = selection.anchor_node()?;
+    let focus = selection.focus_node()?;
+    if !container.contains(Some(&anchor)) || !container.contains(Some(&focus)) {
+        return None;
+    }
+    if !node_within_pm_prose(&anchor) || !node_within_pm_prose(&focus) {
+        return None;
+    }
+    let text = selection.to_string().as_string()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let range = selection.get_range_at(0).ok()?;
+    let rect = range.get_bounding_client_rect();
+    if rect.width() <= 0.0 && rect.height() <= 0.0 {
+        return None;
+    }
+    let viewport_w = window.inner_width().ok()?.as_f64()?;
+    let left_px = (rect.left() + rect.width() * 0.5).clamp(48.0, (viewport_w - 48.0).max(48.0));
+    let (top_px, place_below) = if rect.top() < QUOTE_FLIP_TOP_THRESHOLD_PX {
+        (rect.bottom() + 8.0, true)
+    } else {
+        (rect.top() - 8.0, false)
+    };
+    Some(QuoteSelection {
+        text: trimmed.to_owned(),
+        left_px,
+        top_px,
+        place_below,
+    })
+}

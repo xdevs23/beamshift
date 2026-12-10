@@ -8,11 +8,13 @@ mod spelling;
 mod streaming;
 
 use beamshift_core::ledger::{
-    Block, BlockId, CasOutcome, Conversation, ConversationId, CursorAdvance, LedgerStore, NewBlock,
-    ObservedState, StandingGrant, StandingMode, StreamId, StreamingDelta, StreamingTail,
+    Block, BlockId, CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation,
+    LedgerStore, NewBlock, ObservedState, StandingGrant, StandingMode, StreamId, StreamingDelta,
+    StreamingTail,
 };
 use beamshift_core::project::ProjectId;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use beamshift_ledger::agency::{active_queued_count, is_prefix_settled};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 pub use error::LedgerError;
 
@@ -27,24 +29,21 @@ impl LedgerStore for SqliteStore {
     fn create_conversation(&self, project_id: &ProjectId) -> Result<Conversation, Self::Error> {
         let project_id = project_id.clone();
         let now = unix_millis_now()?;
+        self.transact(move |tx| insert_conversation(tx, project_id, now))
+    }
+
+    fn create_conversation_with_blocks(
+        &self,
+        project_id: &ProjectId,
+        blocks: &[NewBlock],
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error> {
+        let project_id = project_id.clone();
+        let blocks = blocks.to_vec();
+        let now = unix_millis_now()?;
         self.transact(move |tx| {
-            ensure_project_exists(tx, &project_id)?;
-            let _inserted = execute(
-                tx,
-                "insert conversation",
-                "INSERT INTO conversations
-                    (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at)
-                 VALUES (?1, NULL, 0, 0, ?2);",
-                params![project_id.as_str(), now],
-            )?;
-            Ok(Conversation {
-                id: ConversationId::new(tx.last_insert_rowid()),
-                project_id,
-                parent_id: None,
-                inherited_block_count: 0,
-                last_processed_block_id: 0,
-                created_at: now,
-            })
+            let conversation = insert_conversation(tx, project_id, now)?;
+            let ids = block_insert::insert_blocks(tx, conversation.id, &blocks, now)?;
+            Ok((conversation, ids))
         })
     }
 
@@ -72,45 +71,48 @@ impl LedgerStore for SqliteStore {
     fn fork_conversation(&self, parent_id: ConversationId) -> Result<Conversation, Self::Error> {
         let now = unix_millis_now()?;
         self.transact(move |tx| {
-            let parent = query_conversation(tx, parent_id)?.ok_or(
-                LedgerError::ConversationNotFound {
-                    id: parent_id.as_i64(),
-                },
-            )?;
-            let inherited_block_count = conversation_tail(tx, parent_id)?;
-            let _inserted = execute(
-                tx,
-                "insert forked conversation",
-                "INSERT INTO conversations
-                    (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5);",
-                params![
-                    parent.project_id.as_str(),
-                    parent_id.as_i64(),
-                    inherited_block_count,
-                    parent.last_processed_block_id,
-                    now
-                ],
-            )?;
-            let child_id = ConversationId::new(tx.last_insert_rowid());
-            let _shared = execute(
-                tx,
-                "share parent blocks with fork",
-                "INSERT INTO conversation_blocks (conversation_id, block_id)
-                 SELECT ?1, block_id FROM conversation_blocks
-                 WHERE conversation_id = ?2
-                 ORDER BY block_id ASC;",
-                params![child_id.as_i64(), parent_id.as_i64()],
-            )?;
-            Ok(Conversation {
-                id: child_id,
-                project_id: parent.project_id,
-                parent_id: Some(parent_id),
-                inherited_block_count,
-                last_processed_block_id: parent.last_processed_block_id,
-                created_at: now,
-            })
+            let (conversation, appended) =
+                insert_fork(tx, parent_id, ForkPrefix::FullParent, false, &[], now)?;
+            if !appended.is_empty() {
+                return Err(StoreError::UnexpectedRowCount {
+                    operation: "fork conversation appended blocks",
+                    expected: 0,
+                    actual: appended.len(),
+                });
+            }
+            Ok(conversation)
         })
+    }
+
+    fn fork_continuation(
+        &self,
+        parent_id: ConversationId,
+        continuation: ForkContinuation,
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error> {
+        let now = unix_millis_now()?;
+        let (prefix, detach, blocks) = match continuation {
+            ForkContinuation::Rerun {
+                up_to_block_id,
+                blocks,
+            } => (ForkPrefix::UpTo(up_to_block_id), false, blocks),
+            ForkContinuation::Edit {
+                up_to_block_id,
+                blocks,
+            } => (
+                up_to_block_id.map_or(ForkPrefix::Empty, ForkPrefix::UpTo),
+                false,
+                blocks,
+            ),
+            ForkContinuation::NewThread {
+                up_to_block_id,
+                blocks,
+            } => (
+                up_to_block_id.map_or(ForkPrefix::Empty, ForkPrefix::UpTo),
+                true,
+                blocks,
+            ),
+        };
+        self.transact(move |tx| insert_fork(tx, parent_id, prefix, detach, &blocks, now))
     }
 
     fn list_blocks(&self, id: ConversationId) -> Result<Vec<Block>, Self::Error> {
@@ -181,6 +183,65 @@ impl LedgerStore for SqliteStore {
                     current_tail: current.tail_block_id,
                     current_cursor: current.cursor_block_id,
                 });
+            }
+            block_insert::insert_blocks(tx, id, &blocks, now).map(CasOutcome::Appended)
+        })
+    }
+
+    fn append_queued_blocks_bounded(
+        &self,
+        id: ConversationId,
+        max_pending: usize,
+        blocks: &[NewBlock],
+    ) -> Result<Vec<BlockId>, Self::Error> {
+        let blocks = blocks.to_vec();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let conversation = query_conversation(tx, id)?
+                .ok_or(LedgerError::ConversationNotFound { id: id.as_i64() })?;
+            let existing = block_read::read_blocks(tx, id)?;
+            let pending = active_queued_count(&conversation, &existing);
+            if pending >= max_pending {
+                return Err(LedgerError::QueueFull {
+                    conversation_id: id.as_i64(),
+                    limit: max_pending,
+                }
+                .into());
+            }
+            block_insert::insert_blocks(tx, id, &blocks, now)
+        })
+    }
+
+    fn append_queued_blocks_bounded_if_unchanged(
+        &self,
+        id: ConversationId,
+        observed: ObservedState,
+        max_pending: usize,
+        blocks: &[NewBlock],
+    ) -> Result<CasOutcome, Self::Error> {
+        let blocks = blocks.to_vec();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let conversation = query_conversation(tx, id)?
+                .ok_or(LedgerError::ConversationNotFound { id: id.as_i64() })?;
+            let existing = block_read::read_blocks(tx, id)?;
+            let current = ObservedState {
+                tail_block_id: existing.last().map_or(0, |block| block.id.as_i64()),
+                cursor_block_id: conversation.last_processed_block_id,
+            };
+            if current != observed {
+                return Ok(CasOutcome::Stale {
+                    current_tail: current.tail_block_id,
+                    current_cursor: current.cursor_block_id,
+                });
+            }
+            let pending = active_queued_count(&conversation, &existing);
+            if pending >= max_pending {
+                return Err(LedgerError::QueueFull {
+                    conversation_id: id.as_i64(),
+                    limit: max_pending,
+                }
+                .into());
             }
             block_insert::insert_blocks(tx, id, &blocks, now).map(CasOutcome::Appended)
         })
@@ -274,6 +335,179 @@ impl LedgerStore for SqliteStore {
                     })
                 })
                 .transpose()
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ForkPrefix {
+    FullParent,
+    Empty,
+    UpTo(BlockId),
+}
+
+fn insert_fork(
+    tx: &Transaction<'_>,
+    parent_id: ConversationId,
+    prefix: ForkPrefix,
+    detach: bool,
+    blocks: &[NewBlock],
+    now: i64,
+) -> Result<(Conversation, Vec<BlockId>), StoreError> {
+    let parent = query_conversation(tx, parent_id)?.ok_or(LedgerError::ConversationNotFound {
+        id: parent_id.as_i64(),
+    })?;
+    let (copy_cutoff, inherited_block_count, last_processed_block_id) = match prefix {
+        ForkPrefix::Empty => (None, 0, 0),
+        ForkPrefix::FullParent => {
+            let tail = conversation_tail(tx, parent_id)?;
+            (
+                (tail > 0).then_some(tail),
+                tail,
+                parent.last_processed_block_id,
+            )
+        }
+        ForkPrefix::UpTo(cutoff) => {
+            ensure_block_in_conversation(tx, parent_id, cutoff)?;
+            ensure_prefix_settled(tx, parent_id, cutoff)?;
+            let cutoff_id = cutoff.as_i64();
+            (
+                Some(cutoff_id),
+                cutoff_id,
+                parent.last_processed_block_id.min(cutoff_id),
+            )
+        }
+    };
+    let child_parent_id = (!detach).then_some(parent_id);
+    let inserted = execute(
+        tx,
+        "insert forked conversation",
+        "INSERT INTO conversations
+            (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5);",
+        params![
+            parent.project_id.as_str(),
+            child_parent_id.map(ConversationId::as_i64),
+            inherited_block_count,
+            last_processed_block_id,
+            now
+        ],
+    )?;
+    verify_single_row("insert forked conversation", inserted)?;
+    let child_id = ConversationId::new(tx.last_insert_rowid());
+    if let Some(cutoff_id) = copy_cutoff {
+        let shared = execute(
+            tx,
+            "share parent blocks with fork",
+            "INSERT INTO conversation_blocks (conversation_id, block_id)
+             SELECT ?1, block_id FROM conversation_blocks
+             WHERE conversation_id = ?2 AND block_id <= ?3
+             ORDER BY block_id ASC;",
+            params![child_id.as_i64(), parent_id.as_i64(), cutoff_id],
+        )?;
+        if shared == 0 {
+            return Err(StoreError::UnexpectedRowCount {
+                operation: "share parent blocks with fork",
+                expected: 1,
+                actual: shared,
+            });
+        }
+    }
+    let appended_ids = if blocks.is_empty() {
+        Vec::new()
+    } else {
+        block_insert::insert_blocks(tx, child_id, blocks, now)?
+    };
+    let child = Conversation {
+        id: child_id,
+        project_id: parent.project_id,
+        parent_id: child_parent_id,
+        inherited_block_count,
+        last_processed_block_id,
+        created_at: now,
+    };
+    Ok((child, appended_ids))
+}
+
+fn ensure_prefix_settled(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    cutoff: BlockId,
+) -> Result<(), StoreError> {
+    let mut blocks = block_read::read_blocks(connection, conversation_id)?;
+    blocks.retain(|block| block.id <= cutoff);
+    if let Some(unsettled_id) = is_prefix_settled(&blocks) {
+        return Err(LedgerError::UnsettledForkPrefix {
+            conversation_id: conversation_id.as_i64(),
+            block_id: unsettled_id.as_i64(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn insert_conversation(
+    tx: &Transaction<'_>,
+    project_id: ProjectId,
+    now: i64,
+) -> Result<Conversation, StoreError> {
+    ensure_project_exists(tx, &project_id)?;
+    let inserted = execute(
+        tx,
+        "insert conversation",
+        "INSERT INTO conversations
+            (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at)
+         VALUES (?1, NULL, 0, 0, ?2);",
+        params![project_id.as_str(), now],
+    )?;
+    verify_single_row("insert conversation", inserted)?;
+    Ok(Conversation {
+        id: ConversationId::new(tx.last_insert_rowid()),
+        project_id,
+        parent_id: None,
+        inherited_block_count: 0,
+        last_processed_block_id: 0,
+        created_at: now,
+    })
+}
+
+fn ensure_block_in_conversation(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    block_id: BlockId,
+) -> Result<(), StoreError> {
+    let member: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM conversation_blocks
+                WHERE conversation_id = ?1 AND block_id = ?2
+            );",
+            params![conversation_id.as_i64(), block_id.as_i64()],
+            |row| row.get(0),
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "check fork cutoff block",
+            source,
+        })?;
+    if member {
+        Ok(())
+    } else {
+        Err(LedgerError::ReferenceOutsideConversation {
+            conversation_id: conversation_id.as_i64(),
+            block_id: block_id.as_i64(),
+        }
+        .into())
+    }
+}
+
+fn verify_single_row(operation: &'static str, affected: usize) -> Result<(), StoreError> {
+    if affected == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::UnexpectedRowCount {
+            operation,
+            expected: 1,
+            actual: affected,
         })
     }
 }

@@ -30,6 +30,11 @@ pub enum StoreError {
         expected: &'static str,
         actual: String,
     },
+    UnexpectedRowCount {
+        operation: &'static str,
+        expected: usize,
+        actual: usize,
+    },
     BeginTransaction {
         source: rusqlite::Error,
     },
@@ -133,6 +138,7 @@ impl fmt::Display for StoreError {
                 formatter,
                 "SQLite pragma {pragma} returned {actual}, expected {expected}"
             ),
+            Self::UnexpectedRowCount { .. } => self.fmt_unexpected_row_count(formatter),
             Self::BeginTransaction { .. } => {
                 write!(formatter, "failed to start SQLite transaction")
             }
@@ -206,6 +212,24 @@ impl fmt::Display for StoreError {
     }
 }
 
+impl StoreError {
+    fn fmt_unexpected_row_count(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::UnexpectedRowCount {
+            operation,
+            expected,
+            actual,
+        } = self
+        {
+            write!(
+                formatter,
+                "SQLite {operation} affected {actual} rows, expected {expected}"
+            )
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl Error for StoreError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
@@ -222,6 +246,7 @@ impl Error for StoreError {
             Self::BoardLink(refusal) => refusal.source(),
             Self::HostCommand(refusal) => refusal.source(),
             Self::VerifyPragma { .. }
+            | Self::UnexpectedRowCount { .. }
             | Self::InvalidSchemaVersion { .. }
             | Self::InvalidTimestamp { .. }
             | Self::DuplicateRootPath { .. }

@@ -69,6 +69,7 @@ pub struct RevSignals {
     pub projects: WriteSignal<u64>,
     pub tabs: WriteSignal<u64>,
     pub board: WriteSignal<u64>,
+    pub ledger: WriteSignal<u64>,
     pub hostdo: WriteSignal<u64>,
     pub voice: WriteSignal<u64>,
     pub terminal_sync: WriteSignal<u64>,
@@ -626,6 +627,7 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             revs.projects.update(|rev| *rev = rev.wrapping_add(1));
             revs.tabs.update(|rev| *rev = rev.wrapping_add(1));
             revs.board.update(|rev| *rev = rev.wrapping_add(1));
+            revs.ledger.update(|rev| *rev = rev.wrapping_add(1));
             revs.hostdo.update(|rev| *rev = rev.wrapping_add(1));
             revs.voice.update(|rev| *rev = rev.wrapping_add(1));
             if greeting == ServerGreeting::Reconnected {
@@ -639,6 +641,7 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             revs.projects.update(|rev| *rev = rev.wrapping_add(1));
             revs.tabs.update(|rev| *rev = rev.wrapping_add(1));
             revs.board.update(|rev| *rev = rev.wrapping_add(1));
+            revs.ledger.update(|rev| *rev = rev.wrapping_add(1));
             revs.hostdo.update(|rev| *rev = rev.wrapping_add(1));
             revs.voice.update(|rev| *rev = rev.wrapping_add(1));
         }
@@ -661,6 +664,12 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             board.update(|rev| *rev = rev.wrapping_add(1));
         }
         ServerMessage::Changed {
+            topic: ChangeTopic::Ledger,
+        } => {
+            let ledger = handle.controller.borrow().revs.ledger;
+            ledger.update(|rev| *rev = rev.wrapping_add(1));
+        }
+        ServerMessage::Changed {
             topic: ChangeTopic::Hostdo,
         } => {
             let hostdo = handle.controller.borrow().revs.hostdo;
@@ -673,7 +682,7 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             voice.update(|rev| *rev = rev.wrapping_add(1));
         }
         ServerMessage::Changed {
-            topic: ChangeTopic::Ledger | ChangeTopic::Unknown,
+            topic: ChangeTopic::Unknown,
         }
         | ServerMessage::Pong { .. }
         | ServerMessage::Unknown => {}

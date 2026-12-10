@@ -1,0 +1,1338 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{HashMap, HashSet};
+
+use beamshift_contracts::{
+    ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole,
+    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory,
+};
+use leptos::html::Textarea;
+use leptos::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen_futures::spawn_local;
+use web_sys::KeyboardEvent;
+
+use crate::clipboard::write_text_to_clipboard;
+use crate::icons::{
+    IconAlertCircle, IconBrain, IconCheck, IconChevronRight, IconCopy, IconFileSearch, IconGitFork,
+    IconMessageSquare, IconPencil, IconShield, IconStop,
+};
+use crate::manager::COPY_FEEDBACK_MS;
+use crate::manager::markdown::{render_markdown_prose, render_user_markdown};
+use crate::manager::tool_view::{
+    BranchedToolCard, ExpandKey, MilestoneToolRow, ToolExecution, ToolRunStatus, is_expanded,
+    rotating_chevron_class, spine_item_class, toggle_expand, truncate_chars,
+};
+use crate::styles::{BTN, BTN_PRIMARY, POP_SHEET};
+
+#[derive(Clone, Copy)]
+pub struct SpineUiState {
+    pub expanded: RwSignal<HashSet<ExpandKey>>,
+    pub editing: RwSignal<Option<(i64, String)>>,
+    pub fork_menu_block: RwSignal<Option<i64>>,
+    pub copied_turn: RwSignal<Option<String>>,
+}
+
+impl SpineUiState {
+    pub fn new() -> Self {
+        Self {
+            expanded: RwSignal::new(HashSet::new()),
+            editing: RwSignal::new(None),
+            fork_menu_block: RwSignal::new(None),
+            copied_turn: RwSignal::new(None),
+        }
+    }
+
+    pub fn reset(self) {
+        self.expanded.set(HashSet::new());
+        self.editing.set(None);
+        self.fork_menu_block.set(None);
+        self.copied_turn.set(None);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SpineCallbacks {
+    pub edit_fork: Callback<(Option<i64>, String)>,
+    pub rerun_fork: Callback<i64>,
+    pub new_thread_fork: Callback<i64>,
+    pub open_task: Callback<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TurnItem {
+    User {
+        key: String,
+        block_id: i64,
+        prev_block_id: Option<i64>,
+        content: String,
+    },
+    Assistant {
+        key: String,
+        segments: Vec<AssistantSegment>,
+        copy_text: String,
+    },
+}
+
+impl TurnItem {
+    fn key(&self) -> &str {
+        match self {
+            Self::User { key, .. } | Self::Assistant { key, .. } => key,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AssistantSegment {
+    Spine(Vec<SpineNode>),
+    Prose { content: String, streaming: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SpineNode {
+    Thinking {
+        id: i64,
+        content: String,
+        streaming: bool,
+    },
+    ExplorationGroup {
+        id: i64,
+        tools: Vec<ToolExecution>,
+    },
+    Milestone(ToolExecution),
+    Approval {
+        target: String,
+        reason: String,
+        decision: Option<ApprovalOutcome>,
+    },
+    Stopped {
+        detail: Option<String>,
+    },
+    TurnError {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApprovalOutcome {
+    kind: ManagerApprovalDecisionKind,
+    auto: bool,
+    reason: Option<String>,
+}
+
+#[component]
+pub fn ManagerThreadView(
+    blocks: Memo<Vec<ManagerBlockDto>>,
+    streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
+    project_id: Memo<String>,
+    project_root: Memo<String>,
+    ui: SpineUiState,
+    callbacks: SpineCallbacks,
+) -> impl IntoView {
+    let turns = Memo::new(move |_| {
+        blocks.with(|block_list| streaming_tails.with(|tails| build_turns(block_list, tails)))
+    });
+    let turn_keys = Memo::new(move |_| {
+        turns.with(|list| list.iter().map(|t| t.key().to_owned()).collect::<Vec<_>>())
+    });
+
+    view! {
+        <div class="w-[min(780px,calc(100%-48px))] max-sm:w-[calc(100%-24px)] mx-auto pt-4 pb-8 flex flex-col gap-7 max-sm:gap-5 min-w-0">
+            <For each=move || turn_keys.get() key=|key| key.clone() let:turn_key>
+                <KeyedTurnSlot
+                    turn_key=turn_key
+                    turns=turns
+                    project_id=project_id
+                    project_root=project_root
+                    ui=ui
+                    callbacks=callbacks
+                />
+            </For>
+        </div>
+    }
+}
+
+#[component]
+fn KeyedTurnSlot(
+    turn_key: String,
+    turns: Memo<Vec<TurnItem>>,
+    project_id: Memo<String>,
+    project_root: Memo<String>,
+    ui: SpineUiState,
+    callbacks: SpineCallbacks,
+) -> impl IntoView {
+    let lookup_key = StoredValue::new(turn_key);
+    let turn = Memo::new(move |_| {
+        lookup_key.with_value(|wanted| {
+            turns.with(|list| list.iter().find(|item| item.key() == wanted).cloned())
+        })
+    });
+
+    view! {
+        {move || {
+            turn.get().map(|item| match item {
+                TurnItem::User {
+                    block_id,
+                    prev_block_id,
+                    content,
+                    ..
+                } => view! {
+                    <UserMessageItem
+                        block_id=block_id
+                        prev_block_id=prev_block_id
+                        content=content
+                        project_id=project_id
+                        project_root=project_root
+                        ui=ui
+                        callbacks=callbacks
+                    />
+                }
+                .into_any(),
+                TurnItem::Assistant {
+                    key,
+                    segments,
+                    copy_text,
+                } => view! {
+                    <AssistantTurnItem
+                        turn_key=key
+                        segments=segments
+                        copy_text=copy_text
+                        project_id=project_id
+                        project_root=project_root
+                        ui=ui
+                        on_open_task=callbacks.open_task
+                    />
+                }
+                .into_any(),
+            })
+        }}
+    }
+}
+
+#[component]
+fn UserMessageItem(
+    block_id: i64,
+    prev_block_id: Option<i64>,
+    content: String,
+    project_id: Memo<String>,
+    project_root: Memo<String>,
+    ui: SpineUiState,
+    callbacks: SpineCallbacks,
+) -> impl IntoView {
+    let original = StoredValue::new(content);
+    let is_editing = Memo::new(move |_| {
+        ui.editing
+            .with(|state| state.as_ref().is_some_and(|(id, _)| *id == block_id))
+    });
+    let fork_open = Memo::new(move |_| ui.fork_menu_block.get() == Some(block_id));
+
+    view! {
+        <div class="group self-end max-w-[78%] max-md:max-w-[88%] flex flex-col items-end gap-1 min-w-0">
+            <Show
+                when=move || is_editing.get()
+                fallback=move || {
+                    view! {
+                        <UserBubbleDisplay
+                            block_id=block_id
+                            original=original
+                            project_id=project_id
+                            project_root=project_root
+                            fork_open=fork_open
+                            ui=ui
+                            callbacks=callbacks
+                        />
+                    }
+                }
+            >
+                <UserInlineEditor
+                    block_id=block_id
+                    prev_block_id=prev_block_id
+                    ui=ui
+                    on_edit_fork=callbacks.edit_fork
+                />
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn UserBubbleDisplay(
+    block_id: i64,
+    original: StoredValue<String>,
+    project_id: Memo<String>,
+    project_root: Memo<String>,
+    fork_open: Memo<bool>,
+    ui: SpineUiState,
+    callbacks: SpineCallbacks,
+) -> impl IntoView {
+    let acts_cls = move || {
+        if fork_open.get() {
+            "relative flex items-center gap-0.5 opacity-100 transition-opacity"
+        } else {
+            "relative flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 max-md:opacity-100 transition-opacity"
+        }
+    };
+
+    view! {
+        <div class="px-4 py-[11px] rounded-[18px] rounded-br-[6px] bg-surface shadow-[inset_0_0_0_1px_var(--border-strong)] max-w-full min-w-0">
+            {move || {
+                let pid = project_id.get();
+                let root = project_root.get();
+                original.with_value(|raw| render_user_markdown(raw, &pid, &root))
+            }}
+        </div>
+        <div class=acts_cls on:click=move |event| event.stop_propagation()>
+            <button
+                type="button"
+                aria-label="Edit message"
+                title="Edit message"
+                class="w-7 h-7 rounded-[8px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
+                on:click=move |_| {
+                    ui.fork_menu_block.set(None);
+                    ui.editing.set(Some((block_id, original.get_value())));
+                }
+            >
+                <IconPencil class="!w-3.5 !h-3.5" />
+            </button>
+            <button
+                type="button"
+                aria-label="Fork conversation"
+                title="Fork conversation"
+                aria-haspopup="menu"
+                aria-expanded=move || if fork_open.get() { "true" } else { "false" }
+                class="w-7 h-7 rounded-[8px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
+                on:click=move |_| {
+                    ui.fork_menu_block.update(|open| {
+                        *open = if *open == Some(block_id) {
+                            None
+                        } else {
+                            Some(block_id)
+                        };
+                    });
+                }
+            >
+                <IconGitFork class="!w-3.5 !h-3.5" />
+            </button>
+            <Show when=move || fork_open.get()>
+                <div
+                    class=format!(
+                        "{POP_SHEET} absolute right-0 top-[calc(100%+4px)] min-w-[208px] p-1 z-[60] flex flex-col gap-0.5"
+                    )
+                    role="menu"
+                >
+                    <button
+                        type="button"
+                        role="menuitem"
+                        class="w-full min-h-8 px-2.5 rounded-[8px] flex items-center gap-2 text-left text-[13px] text-text hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
+                        on:click=move |_| {
+                            ui.fork_menu_block.set(None);
+                            callbacks.rerun_fork.run(block_id);
+                        }
+                    >
+                        <IconGitFork class="!w-3.5 !h-3.5 text-text-muted flex-none" />
+                        <span>"Duplicate thread"</span>
+                    </button>
+                    <button
+                        type="button"
+                        role="menuitem"
+                        class="w-full min-h-8 px-2.5 rounded-[8px] flex items-center gap-2 text-left text-[13px] text-text hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
+                        on:click=move |_| {
+                            ui.fork_menu_block.set(None);
+                            callbacks.new_thread_fork.run(block_id);
+                        }
+                    >
+                        <IconMessageSquare class="!w-3.5 !h-3.5 text-text-muted flex-none" />
+                        <span>"New thread from here"</span>
+                    </button>
+                </div>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn UserInlineEditor(
+    block_id: i64,
+    prev_block_id: Option<i64>,
+    ui: SpineUiState,
+    on_edit_fork: Callback<(Option<i64>, String)>,
+) -> impl IntoView {
+    let textarea_ref = NodeRef::<Textarea>::new();
+
+    let focus = Effect::new(move || {
+        if let Some(el) = textarea_ref.get()
+            && let Err(err) = el.focus()
+        {
+            web_sys::console::warn_2(&"edit textarea focus failed".into(), &err);
+        }
+    });
+    on_cleanup(move || focus.stop());
+
+    let current_text = move || {
+        ui.editing.with(|state| {
+            state
+                .as_ref()
+                .filter(|(id, _)| *id == block_id)
+                .map_or_else(String::new, |(_, text)| text.clone())
+        })
+    };
+
+    let submit_edit = move || {
+        let next = current_text();
+        let trimmed = next.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        ui.editing.set(None);
+        on_edit_fork.run((prev_block_id, trimmed.to_owned()));
+    };
+
+    let on_keydown = move |event: KeyboardEvent| {
+        if event.key() == "Escape" {
+            event.prevent_default();
+            ui.editing.set(None);
+        } else if event.key() == "Enter" && (event.meta_key() || event.ctrl_key()) {
+            event.prevent_default();
+            submit_edit();
+        }
+    };
+
+    view! {
+        <div
+            class="w-[min(560px,calc(100vw-48px))] max-w-full rounded-[16px] bg-surface shadow-[inset_0_0_0_1px_var(--border-strong)] p-3 flex flex-col gap-2"
+            on:click=move |event| event.stop_propagation()
+        >
+            <textarea
+                node_ref=textarea_ref
+                rows="3"
+                aria-label="Edit user message"
+                class="w-full min-h-[72px] border-0 outline-none resize-y bg-transparent text-text-strong text-[14px] leading-[1.6]"
+                prop:value=current_text
+                on:input=move |event| {
+                    ui.editing.set(Some((block_id, event_target_value(&event))));
+                }
+                on:keydown=on_keydown
+            ></textarea>
+            <div class="flex items-center justify-end gap-1.5">
+                <button
+                    type="button"
+                    class=BTN
+                    on:click=move |_| ui.editing.set(None)
+                >
+                    "Cancel"
+                </button>
+                <button
+                    type="button"
+                    class=BTN_PRIMARY
+                    disabled=move || current_text().trim().is_empty()
+                    on:click=move |_| submit_edit()
+                >
+                    "Save & Fork"
+                </button>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn AssistantTurnItem(
+    turn_key: String,
+    segments: Vec<AssistantSegment>,
+    copy_text: String,
+    project_id: Memo<String>,
+    project_root: Memo<String>,
+    ui: SpineUiState,
+    on_open_task: Callback<i64>,
+) -> impl IntoView {
+    let has_copy = !copy_text.trim().is_empty();
+    let copy_payload = StoredValue::new(copy_text);
+    let key_store = StoredValue::new(turn_key);
+    let is_copied = Memo::new(move |_| {
+        key_store.with_value(|k| {
+            ui.copied_turn
+                .with(|cur| cur.as_deref() == Some(k.as_str()))
+        })
+    });
+
+    let on_copy = move |_| {
+        let text = copy_payload.get_value();
+        let my_key = key_store.get_value();
+        spawn_local(async move {
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            match write_text_to_clipboard(&window, &text).await {
+                Ok(()) => {
+                    if ui.copied_turn.try_get_untracked().is_some() {
+                        ui.copied_turn.set(Some(my_key.clone()));
+                    }
+                    let reset = Closure::once_into_js(move || {
+                        if ui.copied_turn.try_get_untracked().flatten().as_deref()
+                            == Some(my_key.as_str())
+                        {
+                            ui.copied_turn.set(None);
+                        }
+                    });
+                    if let Err(err) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                        reset.unchecked_ref(),
+                        COPY_FEEDBACK_MS,
+                    ) {
+                        web_sys::console::warn_2(&"copy reset timer failed".into(), &err);
+                    }
+                }
+                Err(err) => err.report(),
+            }
+        });
+    };
+
+    let pid = project_id.get_untracked();
+    let root = project_root.get_untracked();
+
+    view! {
+        <div class="group relative min-w-0">
+            {has_copy.then(|| {
+                view! {
+                    <button
+                        type="button"
+                        aria-label="Copy reply"
+                        title="Copy reply"
+                        class=move || {
+                            if is_copied.get() {
+                                "absolute top-0.5 right-0 z-[2] w-7 h-7 rounded-[8px] grid place-items-center text-live bg-hover opacity-100 cursor-pointer transition-all"
+                            } else {
+                                "absolute top-0.5 right-0 z-[2] w-7 h-7 rounded-[8px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong opacity-0 group-hover:opacity-100 focus-visible:opacity-100 max-md:opacity-80 cursor-pointer transition-all"
+                            }
+                        }
+                        on:click=on_copy
+                    >
+                        <Show
+                            when=move || is_copied.get()
+                            fallback=|| view! { <IconCopy class="!w-3.5 !h-3.5" /> }
+                        >
+                            <IconCheck class="!w-3.5 !h-3.5" />
+                        </Show>
+                    </button>
+                }
+            })}
+
+            <div class="flex flex-col gap-3 min-w-0">
+                {segments
+                    .into_iter()
+                    .map(|segment| match segment {
+                        AssistantSegment::Spine(nodes) => view! {
+                            <SpineRun
+                                nodes=nodes
+                                expanded=ui.expanded
+                                project_id=project_id
+                                project_root=project_root
+                                on_open_task=on_open_task
+                            />
+                        }
+                        .into_any(),
+                        AssistantSegment::Prose { content, streaming } => view! {
+                            <div class="pr-8 max-md:pr-7 min-w-0">
+                                {render_markdown_prose(&content, &pid, &root, streaming)}
+                            </div>
+                        }
+                        .into_any(),
+                    })
+                    .collect_view()}
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn SpineRun(
+    nodes: Vec<SpineNode>,
+    expanded: RwSignal<HashSet<ExpandKey>>,
+    project_id: Memo<String>,
+    project_root: Memo<String>,
+    on_open_task: Callback<i64>,
+) -> impl IntoView {
+    let total = nodes.len();
+    view! {
+        <div class="flex flex-col gap-2 min-w-0 pr-8 max-md:pr-7">
+            {nodes
+                .into_iter()
+                .enumerate()
+                .map(|(idx, node)| {
+                    let has_next = idx + 1 < total;
+                    match node {
+                        SpineNode::Thinking {
+                            id,
+                            content,
+                            streaming,
+                        } => view! {
+                            <ThinkingSpineRow
+                                id=id
+                                content=content
+                                streaming=streaming
+                                has_next=has_next
+                                expanded=expanded
+                            />
+                        }
+                        .into_any(),
+                        SpineNode::ExplorationGroup { id, tools } => view! {
+                            <ExplorationGroupRow
+                                id=id
+                                tools=tools
+                                has_next=has_next
+                                expanded=expanded
+                            />
+                        }
+                        .into_any(),
+                        SpineNode::Milestone(tool) => view! {
+                            <MilestoneToolRow
+                                tool=tool
+                                has_next=has_next
+                                expanded=expanded
+                                project_id=project_id
+                                project_root=project_root
+                                on_open_task=on_open_task
+                            />
+                        }
+                        .into_any(),
+                        SpineNode::Approval {
+                            target,
+                            reason,
+                            decision,
+                        } => view! {
+                            <ApprovalSpineRow
+                                target=target
+                                reason=reason
+                                decision=decision
+                                has_next=has_next
+                            />
+                        }
+                        .into_any(),
+                        SpineNode::Stopped { detail } => view! {
+                            <StoppedSpineRow detail=detail has_next=has_next />
+                        }
+                        .into_any(),
+                        SpineNode::TurnError { message } => view! {
+                            <TurnErrorSpineRow message=message has_next=has_next />
+                        }
+                        .into_any(),
+                    }
+                })
+                .collect_view()}
+        </div>
+    }
+}
+
+#[component]
+fn ThinkingSpineRow(
+    id: i64,
+    content: String,
+    streaming: bool,
+    has_next: bool,
+    expanded: RwSignal<HashSet<ExpandKey>>,
+) -> impl IntoView {
+    let key = ExpandKey::Thinking(id);
+    let summary = if streaming {
+        String::from("Thinking…")
+    } else {
+        content
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .map_or_else(
+                || String::from("Thought"),
+                |line| truncate_chars(line.trim(), 72),
+            )
+    };
+    let has_body = !content.trim().is_empty();
+    let body_text = StoredValue::new(content);
+    let is_open = move || is_expanded(expanded, key) || (streaming && !has_body);
+    let node_cls = if streaming {
+        "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-active text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] flex-none"
+    } else {
+        "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-well text-text-muted shadow-[inset_0_0_0_1px_var(--border)] flex-none"
+    };
+    let title_cls = if streaming {
+        "text-[13.5px] font-medium truncate bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-thinking-shimmer"
+    } else {
+        "text-[13.5px] font-medium text-text-muted group-hover:text-text-strong truncate transition-colors"
+    };
+
+    view! {
+        <div class=spine_item_class(has_next)>
+            <span class=node_cls aria-hidden="true">
+                <IconBrain class="!w-3.5 !h-3.5" />
+            </span>
+            <div class="min-w-0 flex flex-col">
+                <button
+                    type="button"
+                    aria-expanded=move || if is_open() { "true" } else { "false" }
+                    class="w-full min-h-[34px] px-2 pl-1.5 rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
+                    on:click=move |_| toggle_expand(expanded, key)
+                >
+                    <span class=title_cls>{summary}</span>
+                    {streaming.then(|| view! {
+                        <span class="ml-auto text-[12px] text-text-muted whitespace-nowrap flex-none">"Live"</span>
+                    })}
+                    <span class=move || {
+                        let base = if streaming {
+                            "inline-flex flex-none text-text-muted transition-transform"
+                        } else {
+                            "ml-auto inline-flex flex-none text-text-muted transition-transform"
+                        };
+                        if is_expanded(expanded, key) {
+                            format!("{base} rotate-90")
+                        } else {
+                            String::from(base)
+                        }
+                    }>
+                        <IconChevronRight class="!w-3 !h-3" />
+                    </span>
+                </button>
+                <Show when=move || is_expanded(expanded, key) && has_body>
+                    <div class="px-2.5 pt-1 pb-2 text-[13px] leading-[1.65] text-text-muted whitespace-pre-wrap [overflow-wrap:anywhere]">
+                        {body_text.get_value()}
+                    </div>
+                </Show>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn ExplorationGroupRow(
+    id: i64,
+    tools: Vec<ToolExecution>,
+    has_next: bool,
+    expanded: RwSignal<HashSet<ExpandKey>>,
+) -> impl IntoView {
+    let key = ExpandKey::Exploration(id);
+    let any_running = tools.iter().any(|t| t.status == ToolRunStatus::Running);
+    let any_error = tools.iter().any(|t| t.status == ToolRunStatus::Error);
+    let label = exploration_group_label(&tools);
+
+    let mut seen_chips = HashSet::new();
+    let chips: Vec<String> = tools
+        .iter()
+        .map(ToolExecution::chip_label)
+        .filter(|chip| !chip.is_empty() && seen_chips.insert(chip.clone()))
+        .take(3)
+        .collect();
+
+    let stored_tools = StoredValue::new(tools);
+    let node_cls = if any_running {
+        "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-live-bg shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--live)_34%,transparent)] flex-none"
+    } else if any_error {
+        "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] flex-none"
+    } else {
+        "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-well text-text-muted shadow-[inset_0_0_0_1px_var(--border)] flex-none"
+    };
+
+    view! {
+        <div class=spine_item_class(has_next)>
+            <span class=node_cls aria-hidden="true">
+                {if any_running {
+                    view! {
+                        <span class="w-[7px] h-[7px] rounded-full bg-live motion-safe:animate-live-pulse"></span>
+                    }
+                    .into_any()
+                } else if any_error {
+                    view! { <IconAlertCircle class="!w-3.5 !h-3.5" /> }.into_any()
+                } else {
+                    view! { <IconFileSearch class="!w-3.5 !h-3.5" /> }.into_any()
+                }}
+            </span>
+
+            <div class="min-w-0 flex flex-col">
+                <button
+                    type="button"
+                    aria-expanded=move || if is_expanded(expanded, key) { "true" } else { "false" }
+                    class="w-full min-h-[34px] px-2 pl-1.5 rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
+                    on:click=move |_| toggle_expand(expanded, key)
+                >
+                    <span class="text-[13px] font-medium text-text whitespace-nowrap flex-none">
+                        {label}
+                    </span>
+                    <span class="flex items-center gap-1.5 flex-1 min-w-0 overflow-hidden">
+                        {chips
+                            .into_iter()
+                            .map(|chip| {
+                                view! {
+                                    <span class="h-5 px-1.5 rounded-[5px] bg-hover shadow-[inset_0_0_0_1px_var(--border)] font-mono text-[11.5px] text-text-muted inline-flex items-center max-w-[168px] max-sm:max-w-[112px] truncate flex-[0_1_auto]">
+                                        {chip}
+                                    </span>
+                                }
+                            })
+                            .collect_view()}
+                    </span>
+                    <span class=move || rotating_chevron_class(is_expanded(expanded, key))>
+                        <IconChevronRight class="!w-3 !h-3" />
+                    </span>
+                </button>
+
+                <Show when=move || is_expanded(expanded, key)>
+                    <div class="relative mt-1 mb-0.5 ml-1 pl-3.5 max-sm:pl-2.5 flex flex-col gap-2 min-w-0 before:content-[''] before:absolute before:left-0 before:top-0 before:bottom-4 before:w-px before:bg-border-strong">
+                        {stored_tools
+                            .get_value()
+                            .into_iter()
+                            .map(|tool| view! { <BranchedToolCard tool=tool expanded=expanded /> })
+                            .collect_view()}
+                    </div>
+                </Show>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn ApprovalSpineRow(
+    target: String,
+    reason: String,
+    decision: Option<ApprovalOutcome>,
+    has_next: bool,
+) -> impl IntoView {
+    let (badge_text, badge_cls, node_cls) = match &decision {
+        Some(outcome) if outcome.kind == ManagerApprovalDecisionKind::Approved => (
+            if outcome.auto {
+                "Auto-approved"
+            } else {
+                "Approved"
+            },
+            "h-5 px-2 rounded-[5px] bg-live-bg text-live text-[11px] font-medium inline-flex items-center whitespace-nowrap flex-none",
+            "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-live-bg text-live shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--live)_28%,transparent)] flex-none",
+        ),
+        Some(outcome) if outcome.kind == ManagerApprovalDecisionKind::Denied => (
+            "Denied",
+            "h-5 px-2 rounded-[5px] bg-danger-bg text-danger-text text-[11px] font-medium inline-flex items-center whitespace-nowrap flex-none",
+            "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] flex-none",
+        ),
+        _ => (
+            "Approval requested",
+            "h-5 px-2 rounded-[5px] bg-warn-bg text-warn text-[11px] font-medium inline-flex items-center whitespace-nowrap flex-none",
+            "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-warn-bg text-warn shadow-[inset_0_0_0_1px_var(--border)] flex-none",
+        ),
+    };
+    let decision_reason = decision.and_then(|outcome| outcome.reason);
+
+    view! {
+        <div class=spine_item_class(has_next)>
+            <span class=node_cls aria-hidden="true">
+                <IconShield class="!w-3.5 !h-3.5" />
+            </span>
+            <div class="min-w-0 rounded-[11px] bg-surface/70 shadow-[inset_0_0_0_1px_var(--border-strong)] px-3 py-2 flex flex-col gap-1">
+                <div class="flex items-center gap-2 min-w-0">
+                    <span class="font-mono text-[12px] font-medium text-text-strong truncate flex-1 min-w-0">
+                        {target}
+                    </span>
+                    <span class=badge_cls>{badge_text}</span>
+                </div>
+                {(!reason.trim().is_empty()).then(|| view! {
+                    <div class="text-[12.5px] text-text-muted">{reason}</div>
+                })}
+                {decision_reason.map(|note| view! {
+                    <div class="text-[12px] text-text-muted">{note}</div>
+                })}
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn StoppedSpineRow(detail: Option<String>, has_next: bool) -> impl IntoView {
+    let label = detail.filter(|text| !text.trim().is_empty()).map_or_else(
+        || String::from("Stopped"),
+        |text| format!("Stopped · {text}"),
+    );
+
+    view! {
+        <div class=spine_item_class(has_next)>
+            <span
+                class="mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-hover text-text-muted shadow-[inset_0_0_0_1px_var(--border)] flex-none"
+                aria-hidden="true"
+            >
+                <IconStop class="!w-2.5 !h-2.5 fill-current" />
+            </span>
+            <div class="min-h-[34px] flex items-center gap-2 text-[12.5px] font-medium text-text-muted">
+                <span>{label}</span>
+                <span class="flex-1 h-px bg-divider"></span>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn TurnErrorSpineRow(message: String, has_next: bool) -> impl IntoView {
+    view! {
+        <div class=spine_item_class(has_next)>
+            <span
+                class="mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] flex-none"
+                aria-hidden="true"
+            >
+                <IconAlertCircle class="!w-3.5 !h-3.5" />
+            </span>
+            <div class="min-w-0 rounded-[11px] bg-danger-bg shadow-[inset_0_0_0_1px_var(--danger-ring)] px-3 py-2 flex flex-col gap-1">
+                <span class="text-[12.5px] font-semibold text-danger-text">"Turn error"</span>
+                <span class="text-[12.5px] text-danger-text/90 [overflow-wrap:anywhere]">{message}</span>
+            </div>
+        </div>
+    }
+}
+
+fn exploration_group_label(tools: &[ToolExecution]) -> String {
+    if tools.iter().any(|t| t.status == ToolRunStatus::Running) {
+        return String::from("Exploring workspace…");
+    }
+    let count = tools.len();
+    if count == 1 {
+        let single = tools[0].label.trim();
+        if single.is_empty() {
+            String::from("Explored 1 item")
+        } else {
+            single.to_owned()
+        }
+    } else {
+        format!("Explored {count} items")
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RawTraceEntry {
+    Thinking {
+        id: i64,
+        content: String,
+        streaming: bool,
+    },
+    Tool(ToolExecution),
+    Approval {
+        target: String,
+        reason: String,
+        decision: Option<ApprovalOutcome>,
+    },
+    Stopped {
+        detail: Option<String>,
+    },
+    TurnError {
+        message: String,
+    },
+}
+
+struct ToolOutcome {
+    status: ToolRunStatus,
+    output: String,
+    task_id: Option<i64>,
+    draft_path: Option<String>,
+    status_label: Option<String>,
+    description: Option<String>,
+    quotes: Vec<String>,
+}
+
+struct BlockOutcomeIndex {
+    results_by_block: HashMap<i64, ToolOutcome>,
+    decisions_by_req: HashMap<i64, ApprovalOutcome>,
+}
+
+impl BlockOutcomeIndex {
+    fn from_blocks(blocks: &[ManagerBlockDto]) -> Self {
+        let mut results_by_block = HashMap::new();
+        let mut decisions_by_req = HashMap::new();
+        for block in blocks {
+            match &block.payload {
+                ManagerBlockPayloadDto::ToolResult {
+                    source_block_id,
+                    content,
+                    task_id,
+                    draft_path,
+                    status_label,
+                    description,
+                    quotes,
+                    ..
+                } => {
+                    drop(results_by_block.insert(
+                        *source_block_id,
+                        ToolOutcome {
+                            status: ToolRunStatus::Done,
+                            output: content.clone(),
+                            task_id: *task_id,
+                            draft_path: draft_path.clone(),
+                            status_label: status_label.clone(),
+                            description: description.clone(),
+                            quotes: quotes.clone(),
+                        },
+                    ));
+                }
+                ManagerBlockPayloadDto::ToolError {
+                    source_block_id,
+                    message,
+                    ..
+                } => {
+                    drop(results_by_block.insert(
+                        *source_block_id,
+                        ToolOutcome {
+                            status: ToolRunStatus::Error,
+                            output: message.clone(),
+                            task_id: None,
+                            draft_path: None,
+                            status_label: None,
+                            description: None,
+                            quotes: Vec::new(),
+                        },
+                    ));
+                }
+                ManagerBlockPayloadDto::ApprovalDecision {
+                    for_block_id,
+                    decision,
+                    user_reason,
+                    system_reason,
+                    auto,
+                } => {
+                    let reason = user_reason.clone().or_else(|| system_reason.clone());
+                    drop(decisions_by_req.insert(
+                        *for_block_id,
+                        ApprovalOutcome {
+                            kind: *decision,
+                            auto: *auto,
+                            reason,
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Self {
+            results_by_block,
+            decisions_by_req,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TurnBuilder {
+    turns: Vec<TurnItem>,
+    segments: Vec<AssistantSegment>,
+    trace: Vec<RawTraceEntry>,
+    copy: Vec<String>,
+    active_key: String,
+    seen_calls: HashSet<String>,
+    stream_id_seq: i64,
+}
+
+impl TurnBuilder {
+    fn ensure_key(&mut self, candidate: String) {
+        if self.active_key.is_empty() {
+            self.active_key = candidate;
+        }
+    }
+
+    fn flush_trace(&mut self) {
+        if self.trace.is_empty() {
+            return;
+        }
+        let grouped = group_trace_entries(std::mem::take(&mut self.trace));
+        if !grouped.is_empty() {
+            self.segments.push(AssistantSegment::Spine(grouped));
+        }
+    }
+
+    fn flush_assistant(&mut self) {
+        self.flush_trace();
+        if !self.segments.is_empty() {
+            let key = std::mem::take(&mut self.active_key);
+            self.turns.push(TurnItem::Assistant {
+                key,
+                segments: std::mem::take(&mut self.segments),
+                copy_text: std::mem::take(&mut self.copy).join("\n\n"),
+            });
+        }
+    }
+
+    fn push_block(
+        &mut self,
+        block: &ManagerBlockDto,
+        prev_block_id: Option<i64>,
+        index: &BlockOutcomeIndex,
+    ) {
+        match &block.payload {
+            ManagerBlockPayloadDto::Text {
+                role: ManagerRole::User,
+                content,
+                ..
+            } => {
+                self.flush_assistant();
+                self.turns.push(TurnItem::User {
+                    key: format!("u-{}", block.id),
+                    block_id: block.id,
+                    prev_block_id,
+                    content: content.clone(),
+                });
+            }
+            ManagerBlockPayloadDto::Text {
+                role: ManagerRole::Assistant,
+                content,
+                ..
+            } => {
+                self.ensure_key(format!("a-{}", block.id));
+                self.flush_trace();
+                if !content.is_empty() {
+                    self.copy.push(content.clone());
+                    self.segments.push(AssistantSegment::Prose {
+                        content: content.clone(),
+                        streaming: false,
+                    });
+                }
+            }
+            ManagerBlockPayloadDto::Thinking { content } => {
+                self.ensure_key(format!("a-{}", block.id));
+                self.trace.push(RawTraceEntry::Thinking {
+                    id: block.id,
+                    content: content.clone(),
+                    streaming: false,
+                });
+            }
+            ManagerBlockPayloadDto::ToolCall {
+                call_id,
+                name,
+                input,
+                presentation,
+                ..
+            } => {
+                self.ensure_key(format!("a-{}", block.id));
+                self.seen_calls.extend(std::iter::once(call_id.clone()));
+                let tool = build_tool_execution(
+                    block.id,
+                    name,
+                    input,
+                    presentation,
+                    index.results_by_block.get(&block.id),
+                );
+                self.trace.push(RawTraceEntry::Tool(tool));
+            }
+            ManagerBlockPayloadDto::ApprovalRequest { target, reason, .. } => {
+                self.ensure_key(format!("a-{}", block.id));
+                self.trace.push(RawTraceEntry::Approval {
+                    target: target.clone(),
+                    reason: reason.clone(),
+                    decision: index.decisions_by_req.get(&block.id).cloned(),
+                });
+            }
+            ManagerBlockPayloadDto::Status {
+                kind: ManagerStatusKind::Interrupted,
+                detail,
+            } => {
+                self.ensure_key(format!("a-{}", block.id));
+                self.trace.push(RawTraceEntry::Stopped {
+                    detail: detail.clone(),
+                });
+            }
+            ManagerBlockPayloadDto::TurnError { message } => {
+                self.ensure_key(format!("a-{}", block.id));
+                self.trace.push(RawTraceEntry::TurnError {
+                    message: message.clone(),
+                });
+            }
+            ManagerBlockPayloadDto::Text { .. }
+            | ManagerBlockPayloadDto::ToolResult { .. }
+            | ManagerBlockPayloadDto::ToolError { .. }
+            | ManagerBlockPayloadDto::ApprovalDecision { .. }
+            | ManagerBlockPayloadDto::TurnRetry { .. }
+            | ManagerBlockPayloadDto::Status { .. }
+            | ManagerBlockPayloadDto::Unknown => {}
+        }
+    }
+
+    fn push_streaming_tail(&mut self, tail: &ManagerStreamingTailDto) {
+        self.stream_id_seq -= 1;
+        let synthetic_id = self.stream_id_seq;
+        self.ensure_key(format!("stream-{}", tail.stream_id));
+        match &tail.kind {
+            ManagerStreamKind::Thinking => {
+                self.trace.push(RawTraceEntry::Thinking {
+                    id: synthetic_id,
+                    content: tail.content.clone(),
+                    streaming: true,
+                });
+            }
+            ManagerStreamKind::ToolCall { call_id, name } => {
+                if !self.seen_calls.contains(call_id) {
+                    self.trace.push(RawTraceEntry::Tool(ToolExecution {
+                        block_id: synthetic_id,
+                        category: ManagerToolCategory::Other,
+                        name: name.clone(),
+                        label: name.clone(),
+                        summary: String::new(),
+                        input: tail.content.clone(),
+                        output: None,
+                        status: ToolRunStatus::Running,
+                        task_id: None,
+                        draft_path: None,
+                        status_label: None,
+                        description: None,
+                        quotes: Vec::new(),
+                    }));
+                }
+            }
+            ManagerStreamKind::Text => {
+                self.flush_trace();
+                if !tail.content.is_empty() {
+                    self.copy.push(tail.content.clone());
+                    self.segments.push(AssistantSegment::Prose {
+                        content: tail.content.clone(),
+                        streaming: true,
+                    });
+                }
+            }
+            ManagerStreamKind::Unknown => {}
+        }
+    }
+
+    fn finish(mut self) -> Vec<TurnItem> {
+        self.flush_assistant();
+        self.turns
+    }
+}
+
+fn build_tool_execution(
+    block_id: i64,
+    name: &str,
+    input: &str,
+    presentation: &beamshift_contracts::ManagerToolPresentationDto,
+    outcome: Option<&ToolOutcome>,
+) -> ToolExecution {
+    match outcome {
+        Some(result) if result.status == ToolRunStatus::Error => ToolExecution {
+            block_id,
+            category: presentation.category,
+            name: name.to_owned(),
+            label: presentation.label.clone(),
+            summary: presentation.summary.clone(),
+            input: input.to_owned(),
+            output: Some(result.output.clone()),
+            status: ToolRunStatus::Error,
+            task_id: None,
+            draft_path: None,
+            status_label: None,
+            description: None,
+            quotes: Vec::new(),
+        },
+        Some(result) => ToolExecution {
+            block_id,
+            category: presentation.category,
+            name: name.to_owned(),
+            label: presentation.label.clone(),
+            summary: presentation.summary.clone(),
+            input: input.to_owned(),
+            output: Some(result.output.clone()),
+            status: result.status,
+            task_id: result.task_id.or(presentation.task_id),
+            draft_path: result
+                .draft_path
+                .clone()
+                .or_else(|| presentation.draft_path.clone()),
+            status_label: result
+                .status_label
+                .clone()
+                .or_else(|| presentation.status_label.clone()),
+            description: result
+                .description
+                .clone()
+                .or_else(|| presentation.description.clone()),
+            quotes: if result.quotes.is_empty() {
+                presentation.quotes.clone()
+            } else {
+                result.quotes.clone()
+            },
+        },
+        None => ToolExecution {
+            block_id,
+            category: presentation.category,
+            name: name.to_owned(),
+            label: presentation.label.clone(),
+            summary: presentation.summary.clone(),
+            input: input.to_owned(),
+            output: None,
+            status: ToolRunStatus::Running,
+            task_id: presentation.task_id,
+            draft_path: presentation.draft_path.clone(),
+            status_label: presentation.status_label.clone(),
+            description: presentation.description.clone(),
+            quotes: presentation.quotes.clone(),
+        },
+    }
+}
+
+fn build_turns(
+    blocks: &[ManagerBlockDto],
+    streaming_tails: &[ManagerStreamingTailDto],
+) -> Vec<TurnItem> {
+    let index = BlockOutcomeIndex::from_blocks(blocks);
+    let mut builder = TurnBuilder::default();
+    for (idx, block) in blocks.iter().enumerate() {
+        let prev_block_id = idx
+            .checked_sub(1)
+            .and_then(|prev| blocks.get(prev))
+            .map(|b| b.id);
+        builder.push_block(block, prev_block_id, &index);
+    }
+    for tail in streaming_tails {
+        builder.push_streaming_tail(tail);
+    }
+    builder.finish()
+}
+
+fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode> {
+    let mut nodes = Vec::new();
+    let mut exploration: Vec<ToolExecution> = Vec::new();
+
+    let flush_exploration = |buf: &mut Vec<ToolExecution>, out: &mut Vec<SpineNode>| {
+        if let Some(first) = buf.first() {
+            let id = first.block_id;
+            out.push(SpineNode::ExplorationGroup {
+                id,
+                tools: std::mem::take(buf),
+            });
+        }
+    };
+
+    for entry in entries {
+        match entry {
+            RawTraceEntry::Tool(tool) if tool.category == ManagerToolCategory::Explore => {
+                exploration.push(tool);
+            }
+            RawTraceEntry::Tool(tool) => {
+                flush_exploration(&mut exploration, &mut nodes);
+                nodes.push(SpineNode::Milestone(tool));
+            }
+            RawTraceEntry::Thinking {
+                id,
+                content,
+                streaming,
+            } => {
+                flush_exploration(&mut exploration, &mut nodes);
+                nodes.push(SpineNode::Thinking {
+                    id,
+                    content,
+                    streaming,
+                });
+            }
+            RawTraceEntry::Approval {
+                target,
+                reason,
+                decision,
+            } => {
+                flush_exploration(&mut exploration, &mut nodes);
+                nodes.push(SpineNode::Approval {
+                    target,
+                    reason,
+                    decision,
+                });
+            }
+            RawTraceEntry::Stopped { detail } => {
+                flush_exploration(&mut exploration, &mut nodes);
+                nodes.push(SpineNode::Stopped { detail });
+            }
+            RawTraceEntry::TurnError { message } => {
+                flush_exploration(&mut exploration, &mut nodes);
+                nodes.push(SpineNode::TurnError { message });
+            }
+        }
+    }
+    flush_exploration(&mut exploration, &mut nodes);
+    nodes
+}

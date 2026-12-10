@@ -13,6 +13,8 @@ pub enum LedgerError {
     ReferenceOutsideConversation { conversation_id: i64, block_id: i64 },
     BlockAlreadyAnswered { conversation_id: i64 },
     BlockNotStreamable { block_type: &'static str },
+    UnsettledForkPrefix { conversation_id: i64, block_id: i64 },
+    QueueFull { conversation_id: i64, limit: usize },
 }
 
 impl fmt::Display for LedgerError {
@@ -46,6 +48,20 @@ impl fmt::Display for LedgerError {
             Self::BlockNotStreamable { block_type } => {
                 write!(formatter, "{block_type} blocks are not streamed")
             }
+            Self::UnsettledForkPrefix {
+                conversation_id,
+                block_id,
+            } => write!(
+                formatter,
+                "block {block_id} in conversation {conversation_id} is unsettled and cannot be forked"
+            ),
+            Self::QueueFull {
+                conversation_id,
+                limit,
+            } => write!(
+                formatter,
+                "conversation {conversation_id} already has {limit} waiting queued messages"
+            ),
         }
     }
 }

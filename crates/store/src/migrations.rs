@@ -384,4 +384,14 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX idx_host_commands_status_created ON host_command_requests(status, created_at DESC);
         CREATE INDEX idx_host_commands_decided ON host_command_requests(decided_at DESC);",
     },
+    Migration {
+        version: SchemaVersion::new(12),
+        name: "create_block_conversation_config",
+        sql: "CREATE TABLE block_conversation_config (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
+            model TEXT NOT NULL CHECK (length(trim(model)) > 0),
+            reasoning_effort TEXT NOT NULL CHECK (reasoning_effort IN ('none', 'low', 'medium', 'high', 'maximum'))
+        ) STRICT;",
+    },
 ];

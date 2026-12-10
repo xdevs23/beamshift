@@ -11,6 +11,72 @@ use web_sys::Storage;
 use crate::url_state::{Stage, UrlState};
 
 const PROJECT_UI_KEY_PREFIX: &str = "beamshift:project-ui:";
+const MANAGER_MODEL_PREFS_KEY: &str = "beamshift:manager-model-prefs";
+const MAX_RECENT_MODELS: usize = 5;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerModelPrefs {
+    #[serde(default, deserialize_with = "unique_strings")]
+    starred: Vec<String>,
+    #[serde(default, deserialize_with = "unique_strings")]
+    recent: Vec<String>,
+}
+
+impl ManagerModelPrefs {
+    pub fn load() -> Self {
+        local_storage()
+            .and_then(|storage| storage.get_item(MANAGER_MODEL_PREFS_KEY).ok().flatten())
+            .map_or_else(Self::default, |raw| {
+                let mut prefs: Self = serde_json::from_str(&raw).unwrap_or_else(|error| {
+                    leptos::logging::warn!("discarding unreadable manager model prefs: {error}");
+                    Self::default()
+                });
+                prefs.recent.truncate(MAX_RECENT_MODELS);
+                prefs
+            })
+    }
+
+    pub fn recent(&self) -> &[String] {
+        &self.recent
+    }
+
+    pub fn is_starred(&self, model_id: &str) -> bool {
+        self.starred.iter().any(|id| id == model_id)
+    }
+
+    pub fn toggle_star(&mut self, model_id: &str) -> bool {
+        if self.is_starred(model_id) {
+            self.starred.retain(|id| id != model_id);
+            self.save();
+            false
+        } else {
+            self.starred.push(model_id.to_owned());
+            self.save();
+            true
+        }
+    }
+
+    pub fn record_recent(&mut self, model_id: &str) {
+        self.recent.retain(|id| id != model_id);
+        self.recent.insert(0, model_id.to_owned());
+        self.recent.truncate(MAX_RECENT_MODELS);
+        self.save();
+    }
+
+    fn save(&self) {
+        let Some(storage) = local_storage() else {
+            return;
+        };
+        match serde_json::to_string(self) {
+            Ok(encoded) => {
+                if let Err(error) = storage.set_item(MANAGER_MODEL_PREFS_KEY, &encoded) {
+                    leptos::logging::warn!("could not store manager model prefs: {error:?}");
+                }
+            }
+            Err(error) => leptos::logging::warn!("could not encode manager model prefs: {error}"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveTabMemory {
@@ -26,8 +92,10 @@ pub struct ProjectUiState {
     last_tab_id: Option<String>,
     #[serde(default, deserialize_with = "default_when_malformed")]
     last_vm_id: Option<String>,
-    #[serde(default, deserialize_with = "unique_vm_ids")]
+    #[serde(default, deserialize_with = "unique_strings")]
     open_vm_ids: Vec<String>,
+    #[serde(default, deserialize_with = "default_when_malformed")]
+    manager_conversation_id: Option<i64>,
 }
 
 impl ProjectUiState {
@@ -62,6 +130,14 @@ impl ProjectUiState {
 
     pub fn open_vm_ids(&self) -> &[String] {
         &self.open_vm_ids
+    }
+
+    pub const fn manager_conversation_id(&self) -> Option<i64> {
+        self.manager_conversation_id
+    }
+
+    pub const fn set_manager_conversation_id(&mut self, conversation_id: Option<i64>) {
+        self.manager_conversation_id = conversation_id;
     }
 
     pub fn pick_tab(&self, tabs: &[TabSummary], project_id: &str) -> Option<String> {
@@ -223,7 +299,7 @@ where
     }))
 }
 
-fn unique_vm_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+fn unique_strings<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -231,6 +307,6 @@ where
     let mut seen = HashSet::new();
     Ok(listed
         .into_iter()
-        .filter(|vm_id| seen.insert(vm_id.clone()))
+        .filter(|value| seen.insert(value.clone()))
         .collect())
 }

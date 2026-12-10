@@ -31,6 +31,7 @@ use crate::clipboard::{self, ClipboardBroker};
 use crate::files_api;
 use crate::hostdo_api;
 use crate::local_attachments::LocalAttachmentStore;
+use crate::manager_api;
 use crate::opening_tabs::OpeningTabs;
 use crate::scratch_cleanup::ScratchCleanup;
 use crate::term_ws;
@@ -69,6 +70,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/assets/fonts/{file_name}", get(assets::font))
         .route("/ws", get(ws::upgrade))
         .route("/ws/terminal/{tab_id}", get(term_ws::upgrade))
+        .route("/ws/manager/dictate", get(voice_ws::upgrade_dictate))
         .route("/ws/voice/{tab_id}", get(voice_ws::upgrade))
         .route(
             "/api/clipboard/stream/{request_id}",
@@ -94,6 +96,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         )
         .route("/api/files/open", get(files_api::open_project_file))
         .merge(board_routes())
+        .merge(manager_routes())
         .route("/api/tabs", get(api::list_tabs))
         .route("/api/tabs/{id}", delete(api::close_tab))
         .route(
@@ -220,6 +223,35 @@ fn board_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/milestone-dependencies/{id}",
             delete(board_relations_api::delete_milestone_dependency),
+        )
+}
+
+fn manager_routes() -> Router<Arc<ServerContext>> {
+    Router::new()
+        .route("/api/manager/catalog", get(manager_api::get_catalog))
+        .route(
+            "/api/projects/{id}/manager",
+            get(manager_api::get_conversation),
+        )
+        .route(
+            "/api/projects/{id}/manager/messages",
+            post(manager_api::send_message),
+        )
+        .route(
+            "/api/projects/{id}/manager/conversations/{conv_id}/fork",
+            post(manager_api::fork_conversation),
+        )
+        .route(
+            "/api/projects/{id}/manager/conversations/{conv_id}/stop",
+            post(manager_api::stop_conversation),
+        )
+        .route(
+            "/api/projects/{id}/manager/conversations/{conv_id}/settings",
+            patch(manager_api::update_settings),
+        )
+        .route(
+            "/api/projects/{id}/manager/conversations/{conv_id}/queue/{block_id}",
+            delete(manager_api::withdraw_queued_message),
         )
 }
 

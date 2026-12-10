@@ -9,7 +9,7 @@ use beamshift_core::board::{
 };
 use beamshift_core::board_comment::{NewTaskComment, TaskComment, TaskCommentId};
 use beamshift_core::board_draft::{BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft};
-use beamshift_core::board_evidence::{NewTaskEvidence, TaskEvidence, TaskEvidenceId};
+use beamshift_core::board_evidence::{NewTaskEvidence, TaskEvidence};
 use beamshift_core::board_request::{
     NewTaskRequest, TaskRequest, TaskRequestId, TaskRequestResolution,
 };
@@ -23,7 +23,7 @@ use crate::board_comments::{insert_task_comment, query_task_comments, remove_tas
 use crate::board_drafts::{
     insert_board_draft, query_board_drafts, remove_board_draft, update_board_draft_decision,
 };
-use crate::board_evidence::{insert_task_evidence, query_task_evidence, remove_task_evidence};
+use crate::board_evidence::{insert_task_evidence, query_task_evidence};
 use crate::board_relations::{
     insert_milestone_dependency, insert_task_relation, query_milestone_dependencies,
     query_task_relations, remove_milestone_dependency, remove_task_relation,
@@ -360,10 +360,6 @@ impl BoardStore for SqliteStore {
         self.transact(move |transaction| {
             insert_task_evidence(transaction, task_id, &input, guard.as_ref(), now)
         })
-    }
-
-    fn delete_task_evidence(&self, id: TaskEvidenceId) -> Result<bool, Self::Error> {
-        self.transact(move |transaction| remove_task_evidence(transaction, id))
     }
 
     fn create_task_request(

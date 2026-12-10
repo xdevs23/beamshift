@@ -10,7 +10,7 @@ use crate::icons::{
     IconAlertCircle, IconArrowUpRight, IconBraces, IconCheck, IconChevronRight, IconCircleCheck,
     IconColumns, IconFileText, IconPlay, IconQuote, IconTerminal,
 };
-use crate::manager::markdown::{render_inline_markdown, safe_project_file_href};
+use crate::markdown::{render_inline_markdown, safe_project_file_href};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExpandKey {

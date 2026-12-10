@@ -19,11 +19,11 @@ use crate::icons::{
     IconMessageSquare, IconPencil, IconShield, IconStop,
 };
 use crate::manager::COPY_FEEDBACK_MS;
-use crate::manager::markdown::{render_markdown_prose, render_user_markdown};
 use crate::manager::tool_view::{
     BranchedToolCard, ExpandKey, MilestoneToolRow, ToolExecution, ToolRunStatus, is_expanded,
     rotating_chevron_class, spine_item_class, toggle_expand, truncate_chars,
 };
+use crate::markdown::{render_markdown, render_markdown_prose};
 use crate::styles::{BTN, BTN_PRIMARY, POP_SHEET};
 
 #[derive(Clone, Copy)]
@@ -279,7 +279,14 @@ fn UserBubbleDisplay(
             {move || {
                 let pid = project_id.get();
                 let root = project_root.get();
-                original.with_value(|raw| render_user_markdown(raw, &pid, &root))
+                original.with_value(|raw| {
+                    render_markdown(
+                        raw,
+                        &pid,
+                        &root,
+                        "text-[14px] leading-[1.6] text-text-strong gap-2 [&_p]:leading-[1.7]",
+                    )
+                })
             }}
         </div>
         <div class=acts_cls on:click=move |event| event.stop_propagation()>

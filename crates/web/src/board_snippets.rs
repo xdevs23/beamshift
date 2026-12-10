@@ -2,41 +2,16 @@
 
 use std::collections::HashMap;
 
-use beamshift_contracts::{BoardSnapshot, CreateTaskSnippetRequest, TaskRecord, TaskSnippetRecord};
+use beamshift_contracts::{BoardSnapshot, CreateTaskSnippetRequest, TaskRecord};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
 use crate::api;
 use crate::board_fields::{SaveError, SaveFailure, SaveIndicator, SaveState, run_save};
-use crate::board_state::{BoardCtx, BoardMenu};
+use crate::board_state::{BoardCtx, BoardMenu, TaskItemIndex};
 use crate::icons::{IconCheck, IconChevronDown, IconPlus, IconQuote, IconTrash};
 use crate::styles::{BTN, BTN_PRIMARY, FIELD, MENU_OPTION, PICKER, POP_SHEET, ROW_ACTION};
-
-pub struct TaskSnippetIndex<'a> {
-    by_task: HashMap<i64, Vec<&'a TaskSnippetRecord>>,
-}
-
-impl<'a> TaskSnippetIndex<'a> {
-    pub fn new(snapshot: &'a BoardSnapshot) -> Self {
-        let mut by_task: HashMap<i64, Vec<&'a TaskSnippetRecord>> = HashMap::new();
-        for snippet in &snapshot.task_snippets {
-            by_task.entry(snippet.task_id).or_default().push(snippet);
-        }
-        Self { by_task }
-    }
-
-    pub fn for_card<'s>(
-        &'s self,
-        task: &'s TaskRecord,
-    ) -> impl Iterator<Item = &'a TaskSnippetRecord> + 's {
-        std::iter::once(task.id)
-            .chain(task.subtasks.iter().map(|subtask| subtask.id))
-            .filter_map(|id| self.by_task.get(&id))
-            .flatten()
-            .copied()
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct QuoteTarget {
@@ -73,7 +48,7 @@ fn quote_rows(snapshot: &BoardSnapshot, task: &TaskRecord) -> Vec<QuoteRow> {
         .iter()
         .map(|subtask| (subtask.id, subtask.key.as_str()))
         .collect();
-    TaskSnippetIndex::new(snapshot)
+    TaskItemIndex::new(&snapshot.task_snippets, |snippet| snippet.task_id)
         .for_card(task)
         .map(|snippet| QuoteRow {
             snippet_id: snippet.id,

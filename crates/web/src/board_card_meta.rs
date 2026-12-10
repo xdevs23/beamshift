@@ -6,13 +6,90 @@ use leptos::prelude::*;
 use crate::board_draft_badge::{DraftStatusButton, PILL_COMPACT};
 use crate::board_draft_index::describe_draft;
 use crate::board_links::CardLinks;
-use crate::icons::{IconLink, IconLock, IconQuote};
+use crate::icons::{
+    IconCircleQuestionMark, IconFileCheck, IconLink, IconLock, IconMessageSquare, IconQuote,
+};
+
+fn card_link_status(waits_on: &[String], duplicate_of: Option<String>) -> Option<AnyView> {
+    match (waits_on.split_first(), duplicate_of) {
+        (Some((first, rest)), _) => {
+            let description = format!("Waits on {}", waits_on.join(", "));
+            let more = (!rest.is_empty()).then(|| format!(" +{}", rest.len()));
+            let first = first.clone();
+            Some(
+                view! {
+                    <span class="inline-flex items-center gap-[5px] min-w-0 overflow-hidden whitespace-nowrap text-warn font-[550]" title=description.clone() aria-label=description>
+                        <IconLock class="!w-3 !h-3" />
+                        <span class="overflow-hidden text-ellipsis" aria-hidden="true">
+                            <span class="@max-[215px]:hidden">"Waits on "</span>
+                            {first}
+                            {more}
+                        </span>
+                    </span>
+                }
+                .into_any(),
+            )
+        }
+        (None, Some(original)) => Some(
+            view! {
+                <span class="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{format!("Duplicate of {original}")}</span>
+            }
+            .into_any(),
+        ),
+        (None, None) => None,
+    }
+}
+
+#[component]
+fn MetaCount(
+    count: usize,
+    singular: &'static str,
+    plural: &'static str,
+    #[prop(optional)] extra_class: &'static str,
+    children: Children,
+) -> impl IntoView {
+    let noun = if count == 1 { singular } else { plural };
+    let description = format!("{count} {noun}");
+    view! {
+        <span
+            class=format!("inline-flex items-center gap-1 flex-none {extra_class}")
+            title=description.clone()
+            aria-label=description
+        >
+            {children()}
+            <span aria-hidden="true">{count}</span>
+        </span>
+    }
+}
+
+#[component]
+fn OpenRequestsPill(count: usize) -> impl IntoView {
+    let noun = if count == 1 {
+        "open request"
+    } else {
+        "open requests"
+    };
+    let description = format!("{count} {noun}");
+    view! {
+        <span
+            class="inline-flex items-center gap-[3.5px] h-5 px-1.5 rounded-md bg-warn-bg text-warn shadow-[inset_0_0_0_1px_var(--warn-ring)] text-[11px] font-semibold whitespace-nowrap flex-none"
+            title=description.clone()
+            aria-label=description
+        >
+            <IconCircleQuestionMark class="!w-3 !h-3" />
+            <span aria-hidden="true">{count}</span>
+        </span>
+    }
+}
 
 #[component]
 pub fn CardMeta(
     subtasks_done: Vec<bool>,
     links: CardLinks,
     quote_count: usize,
+    open_request_count: usize,
+    evidence_count: usize,
+    comment_count: usize,
     draft: Option<BoardDraftRecord>,
     on_open_draft: Callback<i64>,
 ) -> impl IntoView {
@@ -24,72 +101,55 @@ pub fn CardMeta(
         duplicate_of,
     } = links;
     let has_meta = total > 0
+        || evidence_count > 0
+        || comment_count > 0
         || relation_count > 0
         || quote_count > 0
+        || open_request_count > 0
         || draft.is_some()
         || !waits_on.is_empty()
         || duplicate_of.is_some();
-    let status = match (waits_on.split_first(), duplicate_of) {
-        (Some((first, rest)), _) => {
-            let description = format!("Waits on {}", waits_on.join(", "));
-            let more = (!rest.is_empty()).then(|| format!(" +{}", rest.len()));
-            Some(view! {
-                <span class="inline-flex items-center gap-[5px] min-w-0 overflow-hidden whitespace-nowrap text-warn font-[550]" title=description.clone() aria-label=description>
-                    <IconLock class="!w-3 !h-3" />
-                    <span class="overflow-hidden text-ellipsis" aria-hidden="true">
-                        <span class="@max-[250px]:hidden">"Waits on "</span>
-                        {first.clone()}
-                        {more}
-                    </span>
-                </span>
-            }
-            .into_any())
-        }
-        (None, Some(original)) => Some(view! {
-            <span class="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{format!("Duplicate of {original}")}</span>
-        }
-        .into_any()),
-        (None, None) => None,
-    };
+    let status = card_link_status(&waits_on, duplicate_of);
 
     has_meta.then(|| view! {
-        <div class="flex items-center gap-3 @max-[200px]:gap-2 h-[22px] max-md:h-6 min-w-0 overflow-hidden text-[12px] font-medium text-text-muted tabular-nums">
+        <div class="flex items-center gap-2.5 @max-[195px]:gap-1.5 h-[22px] max-md:h-6 min-w-0 overflow-hidden text-[11.5px] font-medium text-text-muted tabular-nums">
             {(total > 0).then(|| view! {
                 <span
-                    class="inline-flex items-center gap-[5px] flex-none"
+                    class="inline-flex items-center gap-1 flex-none"
                     title=format!("{done_count} of {total} sub-tasks done")
                     aria-label=format!("{done_count} of {total} sub-tasks done")
                 >
-                    <span class="inline-flex gap-[2.5px]" aria-hidden="true">
+                    <span class="inline-flex gap-0.5 @max-[195px]:hidden" aria-hidden="true">
                         {subtasks_done.into_iter().map(|done| {
                             let fill = if done { "bg-done" } else { "bg-bar-track" };
-                            view! { <i class=format!("block w-2.5 h-[4.5px] rounded-sm {fill}")></i> }
+                            view! { <i class=format!("block w-2 h-1 rounded-[2px] {fill}")></i> }
                         }).collect_view()}
                     </span>
                     <span>{format!("{done_count}/{total}")}</span>
                 </span>
             })}
-            {(relation_count > 0).then(|| {
-                let noun = if relation_count == 1 { "relation" } else { "relations" };
-                let description = format!("{relation_count} {noun}");
-                view! {
-                    <span class="inline-flex items-center gap-[5px] flex-none @max-[200px]:hidden" title=description.clone() aria-label=description>
-                        <IconLink class="!w-3 !h-3" />
-                        <span aria-hidden="true">{relation_count}</span>
-                    </span>
-                }
+            {(evidence_count > 0).then(|| view! {
+                <MetaCount count=evidence_count singular="evidence item" plural="evidence items">
+                    <IconFileCheck class="!w-3 !h-3" />
+                </MetaCount>
             })}
-            {(quote_count > 0).then(|| {
-                let noun = if quote_count == 1 { "verbatim quote" } else { "verbatim quotes" };
-                let description = format!("{quote_count} {noun}");
-                view! {
-                    <span class="inline-flex items-center gap-[5px] flex-none @max-[200px]:hidden" title=description.clone() aria-label=description>
-                        <IconQuote class="!w-3 !h-3" />
-                        <span aria-hidden="true">{quote_count}</span>
-                    </span>
-                }
+            {(comment_count > 0).then(|| view! {
+                <MetaCount count=comment_count singular="comment" plural="comments">
+                    <IconMessageSquare class="!w-3 !h-3" />
+                </MetaCount>
             })}
-            <span class="ml-auto inline-flex items-center gap-1.5 min-w-0">
+            {(relation_count > 0).then(|| view! {
+                <MetaCount count=relation_count singular="relation" plural="relations" extra_class="@max-[195px]:hidden">
+                    <IconLink class="!w-3 !h-3" />
+                </MetaCount>
+            })}
+            {(quote_count > 0).then(|| view! {
+                <MetaCount count=quote_count singular="verbatim quote" plural="verbatim quotes" extra_class="@max-[195px]:hidden">
+                    <IconQuote class="!w-3 !h-3" />
+                </MetaCount>
+            })}
+            <span class="ml-auto inline-flex items-center gap-[5px] min-w-0">
+                {(open_request_count > 0).then(|| view! { <OpenRequestsPill count=open_request_count /> })}
                 {status}
                 {draft.map(|draft| {
                     let draft_id = draft.id;

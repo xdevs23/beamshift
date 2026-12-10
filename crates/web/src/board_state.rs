@@ -3,18 +3,21 @@
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    BoardDraftRecord, BoardSnapshot, MilestoneRecord, PatchField, StatusBuckets, TaskRecord,
-    TaskStatusWire, UpdateTaskRequest,
+    BoardDraftRecord, BoardSnapshot, MilestoneRecord, PatchField, StatusBuckets, TaskCommentRecord,
+    TaskEvidenceRecord, TaskRecord, TaskRequestRecord, TaskRequestStatusWire, TaskSnippetRecord,
+    TaskStatusWire, TaskTrackWire, UpdateTaskRequest,
 };
 use leptos::prelude::*;
 
 use crate::board_draft_index::{DraftIndex, LaneReview, lane_review, primary_draft};
 use crate::board_links::{CardLinks, LaneDependency, build_card_links, lane_dependency};
-use crate::board_snippets::TaskSnippetIndex;
-use crate::icons::{IconStatusDone, IconStatusInProgress, IconStatusReady, IconStatusRecorded};
+use crate::icons::{
+    IconBot, IconStatusDone, IconStatusInProgress, IconStatusInReview, IconStatusReady,
+    IconStatusRecorded, IconTerminal,
+};
 use crate::url_state::{BoardItem, UrlState};
 
-pub const ALL_TASK_STATUSES: [TaskStatusWire; 5] = [
+pub const BOARD_COLUMNS: [TaskStatusWire; 5] = [
     TaskStatusWire::Recorded,
     TaskStatusWire::Ready,
     TaskStatusWire::InProgress,
@@ -22,12 +25,7 @@ pub const ALL_TASK_STATUSES: [TaskStatusWire; 5] = [
     TaskStatusWire::Done,
 ];
 
-pub const BOARD_COLUMNS: [TaskStatusWire; 4] = [
-    TaskStatusWire::Recorded,
-    TaskStatusWire::Ready,
-    TaskStatusWire::InProgress,
-    TaskStatusWire::Done,
-];
+pub const TASK_TRACKS: [TaskTrackWire; 2] = [TaskTrackWire::Manual, TaskTrackWire::Orchestrated];
 
 pub const fn status_label(status: TaskStatusWire) -> &'static str {
     match status {
@@ -37,6 +35,17 @@ pub const fn status_label(status: TaskStatusWire) -> &'static str {
         TaskStatusWire::InReview => "In review",
         TaskStatusWire::Done => "Done",
         TaskStatusWire::Unknown => "Unknown status",
+    }
+}
+
+pub const fn status_short_label(status: TaskStatusWire) -> &'static str {
+    match status {
+        TaskStatusWire::Recorded => "Recorded",
+        TaskStatusWire::Ready => "Ready",
+        TaskStatusWire::InProgress => "Active",
+        TaskStatusWire::InReview => "Review",
+        TaskStatusWire::Done => "Done",
+        TaskStatusWire::Unknown => "Unknown",
     }
 }
 
@@ -51,14 +60,31 @@ pub const fn status_noun(status: TaskStatusWire) -> &'static str {
     }
 }
 
+pub const fn track_label(track: TaskTrackWire) -> &'static str {
+    match track {
+        TaskTrackWire::Manual => "Manual",
+        TaskTrackWire::Orchestrated => "Orchestrated",
+        TaskTrackWire::Unknown => "Unknown track",
+    }
+}
+
+#[component]
+pub fn TrackIcon(track: TaskTrackWire, #[prop(default = "")] class: &'static str) -> impl IntoView {
+    match track {
+        TaskTrackWire::Orchestrated => view! { <IconBot class=class /> }.into_any(),
+        TaskTrackWire::Manual | TaskTrackWire::Unknown => {
+            view! { <IconTerminal class=class /> }.into_any()
+        }
+    }
+}
+
 #[component]
 pub fn StatusIcon(status: TaskStatusWire) -> impl IntoView {
     match status {
         TaskStatusWire::Recorded => view! { <IconStatusRecorded /> }.into_any(),
         TaskStatusWire::Ready => view! { <IconStatusReady /> }.into_any(),
-        TaskStatusWire::InProgress | TaskStatusWire::InReview => {
-            view! { <IconStatusInProgress /> }.into_any()
-        }
+        TaskStatusWire::InProgress => view! { <IconStatusInProgress /> }.into_any(),
+        TaskStatusWire::InReview => view! { <IconStatusInReview /> }.into_any(),
         TaskStatusWire::Done => view! { <IconStatusDone /> }.into_any(),
         TaskStatusWire::Unknown => ().into_any(),
     }
@@ -76,7 +102,7 @@ fn bucket(buckets: &StatusBuckets, status: TaskStatusWire) -> &[TaskRecord] {
 }
 
 fn bucket_tasks(buckets: &StatusBuckets) -> impl Iterator<Item = (TaskStatusWire, &TaskRecord)> {
-    ALL_TASK_STATUSES.into_iter().flat_map(move |status| {
+    BOARD_COLUMNS.into_iter().flat_map(move |status| {
         bucket(buckets, status)
             .iter()
             .map(move |task| (status, task))
@@ -84,7 +110,7 @@ fn bucket_tasks(buckets: &StatusBuckets) -> impl Iterator<Item = (TaskStatusWire
 }
 
 pub fn open_task_count(buckets: &StatusBuckets) -> usize {
-    ALL_TASK_STATUSES
+    BOARD_COLUMNS
         .into_iter()
         .filter(|&status| status != TaskStatusWire::Done)
         .map(|status| bucket(buckets, status).len())
@@ -131,6 +157,52 @@ impl MilestoneFilter {
     }
 }
 
+pub struct TaskItemIndex<'a, T> {
+    by_task: HashMap<i64, Vec<&'a T>>,
+}
+
+impl<'a, T> TaskItemIndex<'a, T> {
+    pub fn new(items: &'a [T], task_id: impl Fn(&T) -> i64) -> Self {
+        let mut by_task: HashMap<i64, Vec<&'a T>> = HashMap::new();
+        for item in items {
+            by_task.entry(task_id(item)).or_default().push(item);
+        }
+        Self { by_task }
+    }
+
+    pub fn for_task(&self, task_id: i64) -> &[&'a T] {
+        self.by_task.get(&task_id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn for_card<'s>(&'s self, task: &'s TaskRecord) -> impl Iterator<Item = &'a T> + 's {
+        std::iter::once(task.id)
+            .chain(task.subtasks.iter().map(|subtask| subtask.id))
+            .filter_map(|id| self.by_task.get(&id))
+            .flatten()
+            .copied()
+    }
+}
+
+struct SearchIndices<'a> {
+    snippets: TaskItemIndex<'a, TaskSnippetRecord>,
+    drafts: DraftIndex<'a>,
+    comments: TaskItemIndex<'a, TaskCommentRecord>,
+    evidence: TaskItemIndex<'a, TaskEvidenceRecord>,
+    requests: TaskItemIndex<'a, TaskRequestRecord>,
+}
+
+impl<'a> SearchIndices<'a> {
+    fn new(snapshot: &'a BoardSnapshot) -> Self {
+        Self {
+            snippets: TaskItemIndex::new(&snapshot.task_snippets, |snippet| snippet.task_id),
+            drafts: DraftIndex::new(snapshot),
+            comments: TaskItemIndex::new(&snapshot.comments, |comment| comment.task_id),
+            evidence: TaskItemIndex::new(&snapshot.evidence, |item| item.task_id),
+            requests: TaskItemIndex::new(&snapshot.requests, |request| request.task_id),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TaskQuery {
     needle: String,
@@ -142,21 +214,33 @@ impl TaskQuery {
         (!needle.is_empty()).then_some(Self { needle })
     }
 
-    fn matches(
-        &self,
-        task: &TaskRecord,
-        snippets: &TaskSnippetIndex<'_>,
-        drafts: &DraftIndex<'_>,
-    ) -> bool {
+    fn matches(&self, task: &TaskRecord, indices: &SearchIndices<'_>) -> bool {
         let found = |text: &str| text.to_lowercase().contains(&self.needle);
         found(&task.title)
             || found(&task.key)
-            || snippets
+            || indices
+                .snippets
                 .for_card(task)
                 .any(|snippet| found(&snippet.content) || found(&snippet.source))
-            || drafts
+            || indices
+                .drafts
                 .for_card(task)
                 .any(|draft| found(&draft.title) || found(&draft.file_path))
+            || indices
+                .comments
+                .for_task(task.id)
+                .iter()
+                .any(|comment| found(&comment.body))
+            || indices
+                .evidence
+                .for_task(task.id)
+                .iter()
+                .any(|item| found(&item.title) || found(&item.summary) || found(&item.reference))
+            || indices
+                .requests
+                .for_task(task.id)
+                .iter()
+                .any(|request| found(&request.question) || found(&request.answer))
     }
 }
 
@@ -164,18 +248,21 @@ impl TaskQuery {
 pub struct CardView {
     pub key: String,
     pub title: String,
-    pub done: bool,
+    pub status: TaskStatusWire,
+    pub track: TaskTrackWire,
     pub subtasks_done: Vec<bool>,
     pub links: CardLinks,
     pub quote_count: usize,
+    pub open_request_count: usize,
+    pub evidence_count: usize,
+    pub comment_count: usize,
     pub primary_draft: Option<BoardDraftRecord>,
 }
 
 pub fn build_cards(snapshot: Option<&BoardSnapshot>) -> HashMap<i64, CardView> {
     snapshot.map_or_else(HashMap::new, |snapshot| {
         let mut links = build_card_links(snapshot);
-        let snippets = TaskSnippetIndex::new(snapshot);
-        let drafts = DraftIndex::new(snapshot);
+        let indices = SearchIndices::new(snapshot);
         lane_buckets(snapshot)
             .flat_map(|(_, _, buckets)| bucket_tasks(buckets))
             .map(|(status, task)| {
@@ -183,14 +270,23 @@ pub fn build_cards(snapshot: Option<&BoardSnapshot>) -> HashMap<i64, CardView> {
                     links: links.remove(&task.id).unwrap_or_default(),
                     key: task.key.clone(),
                     title: task.title.clone(),
-                    done: status == TaskStatusWire::Done,
+                    status,
+                    track: task.track,
                     subtasks_done: task
                         .subtasks
                         .iter()
                         .map(|subtask| subtask.status == TaskStatusWire::Done)
                         .collect(),
-                    quote_count: snippets.for_card(task).count(),
-                    primary_draft: primary_draft(drafts.for_card(task)).cloned(),
+                    quote_count: indices.snippets.for_card(task).count(),
+                    open_request_count: indices
+                        .requests
+                        .for_task(task.id)
+                        .iter()
+                        .filter(|request| request.status == TaskRequestStatusWire::Open)
+                        .count(),
+                    evidence_count: indices.evidence.for_task(task.id).len(),
+                    comment_count: indices.comments.for_task(task.id).len(),
+                    primary_draft: primary_draft(indices.drafts.for_card(task)).cloned(),
                 };
                 (task.id, card)
             })
@@ -212,7 +308,7 @@ pub struct LaneView {
     pub dependency: Option<LaneDependency>,
     pub done: usize,
     pub total: usize,
-    pub cells: [Vec<i64>; 4],
+    pub cells: [Vec<i64>; 5],
 }
 
 impl LaneView {
@@ -224,7 +320,7 @@ impl LaneView {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoardLayout {
     pub lanes: Vec<LaneView>,
-    pub column_counts: [usize; 4],
+    pub column_counts: [usize; 5],
     pub is_empty: bool,
     pub filters_tasks: bool,
     pub is_narrowed: bool,
@@ -233,6 +329,13 @@ pub struct BoardLayout {
 impl BoardLayout {
     pub fn lane(&self, lane: LaneKey) -> Option<&LaneView> {
         self.lanes.iter().find(|view| view.lane == lane)
+    }
+
+    pub fn column_count(&self, status: TaskStatusWire) -> usize {
+        BOARD_COLUMNS
+            .iter()
+            .position(|&column| column == status)
+            .map_or(0, |index| self.column_counts[index])
     }
 
     pub fn visible_count(&self) -> usize {
@@ -267,9 +370,8 @@ pub fn build_layout(
     required: &[&HashSet<i64>],
 ) -> BoardLayout {
     let query = TaskQuery::parse(raw_query);
-    let snippets = TaskSnippetIndex::new(snapshot);
-    let drafts = DraftIndex::new(snapshot);
-    let mut column_counts = [0_usize; 4];
+    let indices = SearchIndices::new(snapshot);
+    let mut column_counts = [0_usize; 5];
     let lanes = lane_buckets(snapshot)
         .filter(|(lane, _, _)| filter.admits(*lane))
         .map(|(lane, milestone, buckets)| {
@@ -279,7 +381,7 @@ pub fn build_layout(
                     .filter(|task| {
                         query
                             .as_ref()
-                            .is_none_or(|query| query.matches(task, &snippets, &drafts))
+                            .is_none_or(|query| query.matches(task, &indices))
                     })
                     .filter(|task| required.iter().all(|ids| ids.contains(&task.id)))
                     .map(|task| task.id)
@@ -293,7 +395,7 @@ pub fn build_layout(
                 header: milestone.map(|record| LaneHeader {
                     key: record.key.clone(),
                     title: record.title.clone(),
-                    review: lane_review(&drafts, record.id),
+                    review: lane_review(&indices.drafts, record.id),
                 }),
                 dependency: milestone.and_then(|record| lane_dependency(snapshot, record.id)),
                 done: buckets.done.len(),
@@ -364,25 +466,30 @@ pub fn plan_card_move(
     task_id: i64,
     target_lane: LaneKey,
     target_status: TaskStatusWire,
+    target_track: Option<TaskTrackWire>,
 ) -> Option<UpdateTaskRequest> {
-    let (lane, status) = lane_buckets(snapshot)
+    let (lane, status, current_track) = lane_buckets(snapshot)
         .flat_map(|(lane, _, buckets)| {
             bucket_tasks(buckets).map(move |(status, task)| (lane, status, task))
         })
         .find(|(_, _, task)| task.id == task_id)
-        .map(|(lane, status, _)| (lane, status))?;
-    if lane == target_lane && status == target_status {
+        .map(|(lane, status, task)| (lane, status, task.track))?;
+    let status_change = (status != target_status).then_some(target_status);
+    let track_change = target_track.filter(|&next| next != current_track);
+    let milestone_change = if lane == target_lane {
+        PatchField::Unchanged
+    } else {
+        target_lane
+            .milestone_id()
+            .map_or(PatchField::Clear, PatchField::Set)
+    };
+    if status_change.is_none() && track_change.is_none() && milestone_change.is_unchanged() {
         return None;
     }
     Some(UpdateTaskRequest {
-        status: (status != target_status).then_some(target_status),
-        milestone_id: if lane == target_lane {
-            PatchField::Unchanged
-        } else {
-            target_lane
-                .milestone_id()
-                .map_or(PatchField::Clear, PatchField::Set)
-        },
+        status: status_change,
+        track: track_change,
+        milestone_id: milestone_change,
         ..UpdateTaskRequest::default()
     })
 }
@@ -440,6 +547,7 @@ pub enum BoardMenu {
 pub struct BoardCtx {
     pub snapshot: Memo<Option<BoardSnapshot>>,
     pub project_id: Memo<Option<String>>,
+    pub project_root: Memo<Option<String>>,
     pub set_url_state: WriteSignal<UrlState>,
     pub show_toast: Callback<(String, bool)>,
     pub menu: RwSignal<BoardMenu>,
@@ -453,6 +561,7 @@ impl BoardCtx {
     pub fn new(
         snapshot: Memo<Option<BoardSnapshot>>,
         project_id: Memo<Option<String>>,
+        project_root: Memo<Option<String>>,
         url_state: ReadSignal<UrlState>,
         set_url_state: WriteSignal<UrlState>,
         show_toast: Callback<(String, bool)>,
@@ -489,6 +598,7 @@ impl BoardCtx {
         Self {
             snapshot,
             project_id,
+            project_root,
             set_url_state,
             show_toast,
             menu: RwSignal::new(BoardMenu::None),
@@ -573,5 +683,24 @@ impl BoardCtx {
         if self.menu.get_untracked() != BoardMenu::None {
             self.menu.set(BoardMenu::None);
         }
+    }
+
+    pub fn task_items<T: Clone + PartialEq + Send + Sync + 'static>(
+        self,
+        task_id: i64,
+        slice: fn(&BoardSnapshot) -> &[T],
+        item_task_id: fn(&T) -> i64,
+    ) -> Memo<Vec<T>> {
+        Memo::new(move |_| {
+            self.snapshot.with(|current| {
+                current.as_ref().map_or_else(Vec::new, |snapshot| {
+                    slice(snapshot)
+                        .iter()
+                        .filter(|item| item_task_id(item) == task_id)
+                        .cloned()
+                        .collect()
+                })
+            })
+        })
     }
 }

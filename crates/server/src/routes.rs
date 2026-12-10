@@ -25,7 +25,6 @@ use crate::auth;
 use crate::board_api;
 use crate::board_comments_api;
 use crate::board_drafts_api;
-use crate::board_evidence_api;
 use crate::board_relations_api;
 use crate::board_requests_api;
 use crate::board_snippets_api;
@@ -241,14 +240,6 @@ fn board_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/task-comments/{id}",
             delete(board_comments_api::delete_task_comment),
-        )
-        .route(
-            "/api/tasks/{id}/evidence",
-            post(board_evidence_api::create_task_evidence),
-        )
-        .route(
-            "/api/task-evidence/{id}",
-            delete(board_evidence_api::delete_task_evidence),
         )
         .route(
             "/api/tasks/{id}/requests",

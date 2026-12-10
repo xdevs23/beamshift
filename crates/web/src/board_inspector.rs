@@ -8,21 +8,25 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
 use crate::api::{self, ClientApiError};
+use crate::board_comments::TaskCommentSection;
 use crate::board_create::{CreateMilestoneForm, CreateTaskForm};
 use crate::board_dependencies::MilestoneDependencySection;
 use crate::board_drafts::{MilestoneDraftSection, TaskDraftSection};
+use crate::board_evidence::TaskEvidenceSection;
 use crate::board_fields::{SaveIndicator, SaveState, SyncedText, TextRule, run_save};
 use crate::board_form::{
     BODY, CloseButton, DescriptionField, FieldSaves, HEADER, HEADER_BTN, HEADER_KIND,
-    MilestonePicker, StatusPicker, TextSource, TitleField,
+    MilestonePicker, StatusPicker, TextSource, TitleField, TrackPicker,
 };
 use crate::board_relations::TaskRelationSection;
+use crate::board_requests::TaskRequestSection;
 use crate::board_snippets::TaskQuoteSection;
 use crate::board_state::{
     BoardCtx, BoardMenu, InspectorMode, StatusIcon, find_milestone, find_task, milestone_task_count,
 };
 use crate::board_subtasks::SubtaskSection;
 use crate::icons::{IconFlag, IconTrash};
+use crate::sessions::use_minute_clock;
 use crate::styles::{BTN, BTN_DANGER, ICON_BTN};
 use crate::url_state::BoardItem;
 
@@ -38,7 +42,7 @@ pub fn BoardInspector(ctx: BoardCtx) -> impl IntoView {
                 on:click=move |_| ctx.close_inspector()
             ></div>
             <aside
-                class="fixed inset-0 z-[75] flex flex-col bg-surface overflow-hidden motion-safe:animate-rise md:z-[70] md:inset-auto md:top-[76px] md:right-3 md:bottom-3 md:w-[min(420px,calc(100vw-24px))] md:rounded-[14px] md:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_30px_80px_-20px_var(--shade)] lg:z-[30] lg:w-[380px] lg:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)]"
+                class="fixed inset-0 z-[75] flex flex-col bg-surface overflow-hidden motion-safe:animate-rise md:z-[70] md:inset-auto md:top-[76px] md:right-3 md:bottom-3 md:w-[min(420px,calc(100vw-24px))] md:rounded-[14px] md:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_30px_80px_-20px_var(--shade)] lg:z-[30] lg:w-[400px] lg:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)]"
                 aria-label="Details"
                 on:click=move |_| ctx.close_menu()
                 on:keydown=move |event: KeyboardEvent| {
@@ -218,7 +222,9 @@ fn EditTaskFields(ctx: BoardCtx, id: i64, task: Memo<Option<TaskRecord>>) -> imp
 
     let key = read_task(task, |task| task.key.clone());
     let status = read_task(task, |task| task.status);
+    let track = read_task(task, |task| task.track);
     let milestone_id = read_task(task, |task| task.milestone_id);
+    let now_secs = use_minute_clock();
     let title = SyncedText::new(
         read_task(task, |task| task.title.clone()),
         TextRule::RequiredTitle,
@@ -289,6 +295,15 @@ fn EditTaskFields(ctx: BoardCtx, id: i64, task: Memo<Option<TaskRecord>>) -> imp
                     })
                     save=saves.status
                 />
+                <TrackPicker
+                    current=track
+                    on_pick=Callback::new(move |next| {
+                        if track.get_untracked() != next {
+                            patch(saves.track, UpdateTaskRequest { track: Some(next), ..UpdateTaskRequest::default() });
+                        }
+                    })
+                    save=saves.track
+                />
                 <MilestonePicker
                     ctx=ctx
                     current=milestone_id
@@ -301,15 +316,22 @@ fn EditTaskFields(ctx: BoardCtx, id: i64, task: Memo<Option<TaskRecord>>) -> imp
                     save=saves.milestone
                 />
             </div>
-            <DescriptionField
-                source=TextSource::Synced {
-                    text: description,
-                    commit: Callback::new(move |text| patch(saves.description, UpdateTaskRequest { description: Some(text), ..UpdateTaskRequest::default() })),
-                }
-                save=saves.description
-                placeholder="Add task notes (Markdown)"
-            />
+            <div class="flex flex-col gap-[22px]">
+                <TaskRequestSection ctx=ctx task_id=id now_secs=now_secs />
+                <div class="order-2">
+                    <DescriptionField
+                        source=TextSource::Synced {
+                            text: description,
+                            commit: Callback::new(move |text| patch(saves.description, UpdateTaskRequest { description: Some(text), ..UpdateTaskRequest::default() })),
+                        }
+                        save=saves.description
+                        placeholder="Add task notes (Markdown)"
+                    />
+                </div>
+            </div>
             <SubtaskSection ctx=ctx parent_id=id task=task />
+            <TaskEvidenceSection ctx=ctx task_id=id />
+            <TaskCommentSection ctx=ctx task_id=id track=track now_secs=now_secs />
             <TaskQuoteSection ctx=ctx task=task />
             <TaskDraftSection ctx=ctx task=task />
             <TaskRelationSection ctx=ctx task_id=id />

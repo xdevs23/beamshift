@@ -90,7 +90,7 @@ pub fn render_markdown_prose(
     view! {
         <div
             data-pm-prose="true"
-            class="text-[14.5px] leading-[1.7] text-text [overflow-wrap:anywhere] min-w-0 flex flex-col gap-2.5"
+            class="text-[14.5px] leading-[1.7] text-text [overflow-wrap:anywhere] min-w-0 flex flex-col gap-2.5 [&_p]:leading-[1.7]"
         >
             {nodes
                 .into_iter()
@@ -101,14 +101,15 @@ pub fn render_markdown_prose(
     }
 }
 
-pub fn render_user_markdown(
+pub fn render_markdown(
     content: &str,
     project_id: &str,
     project_root: &str,
+    class: &'static str,
 ) -> impl IntoView + use<> {
     let nodes = parse_markdown(content, project_id, project_root);
     view! {
-        <div class="text-[14px] leading-[1.6] text-text-strong [overflow-wrap:anywhere] min-w-0 flex flex-col gap-2">
+        <div class=format!("[overflow-wrap:anywhere] min-w-0 flex flex-col {class}")>
             {nodes
                 .into_iter()
                 .map(|node| render_node(node, false))
@@ -352,7 +353,7 @@ fn render_node(node: MdNode, show_caret: bool) -> AnyView {
             view! { <h3 class=cls>{render_children(children, show_caret)}</h3> }.into_any()
         }
         MdNode::Paragraph(children) => {
-            view! { <p class="leading-[1.7]">{render_children(children, show_caret)}</p> }.into_any()
+            view! { <p>{render_children(children, show_caret)}</p> }.into_any()
         }
         MdNode::CodeBlock { language, code } => {
             let trimmed = code.strip_suffix('\n').unwrap_or(&code).to_owned();

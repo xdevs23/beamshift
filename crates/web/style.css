@@ -88,7 +88,7 @@
   --violet-500: oklch(50.0% 0.145 296);
   --violet-720: oklch(72.0% 0.140 296);
   --glacier-440: oklch(44.0% 0.120 232);
-  --glacier-540: oklch(54.0% 0.130 232);
+  --glacier-720: oklch(74.0% 0.120 232);
 
   --canvas: var(--base-000);
   --canvas-deep: var(--base-085);
@@ -123,8 +123,10 @@
   --accent-text: var(--brand-text);
   --live: var(--sage-740);
   --live-bg: color-mix(in oklch, var(--sage-740) 13%, transparent);
+  --live-ring: color-mix(in oklch, var(--sage-740) 34%, transparent);
   --warn: var(--honey-780);
   --warn-bg: color-mix(in oklch, var(--honey-780) 12%, transparent);
+  --warn-ring: color-mix(in oklch, var(--honey-780) 36%, transparent);
   --done: var(--sage-740);
   --danger: var(--coral-560);
   --on-danger: var(--base-994);
@@ -134,7 +136,9 @@
   --review: var(--violet-720);
   --review-bg: color-mix(in oklch, var(--violet-720) 13%, transparent);
   --review-ring: color-mix(in oklch, var(--violet-720) 32%, transparent);
-  --info: var(--glacier-540);
+  --info: var(--glacier-720);
+  --info-bg: color-mix(in oklch, var(--glacier-720) 13%, transparent);
+  --info-ring: color-mix(in oklch, var(--glacier-720) 34%, transparent);
   --focus: var(--base-600);
   --term-bg: var(--base-000);
   --tile-1: var(--coral-560);
@@ -151,6 +155,7 @@
   --card-specular: color-mix(in oklch, var(--base-994) 10%, transparent);
   --bar-track: var(--base-280);
   --divider: color-mix(in oklch, var(--base-994) 9%, transparent);
+  --req-surface: color-mix(in oklch, var(--warn) 6%, var(--well));
 }
 
 @media (prefers-color-scheme: light) {
@@ -189,8 +194,10 @@
     --accent-text: var(--brand-text);
     --live: var(--sage-560);
     --live-bg: color-mix(in oklch, var(--sage-560) 11%, transparent);
+    --live-ring: color-mix(in oklch, var(--sage-450) 34%, transparent);
     --warn: var(--honey-520);
     --warn-bg: color-mix(in oklch, var(--honey-520) 11%, transparent);
+    --warn-ring: color-mix(in oklch, var(--honey-520) 36%, transparent);
     --done: var(--sage-450);
     --danger: var(--coral-500);
     --on-danger: var(--base-994);
@@ -201,6 +208,8 @@
     --review-bg: color-mix(in oklch, var(--violet-500) 11%, transparent);
     --review-ring: color-mix(in oklch, var(--violet-500) 28%, transparent);
     --info: var(--glacier-440);
+    --info-bg: color-mix(in oklch, var(--glacier-440) 11%, transparent);
+    --info-ring: color-mix(in oklch, var(--glacier-440) 30%, transparent);
     --focus: var(--base-320);
     --term-bg: var(--base-967);
     --tile-1: var(--coral-500);
@@ -213,6 +222,7 @@
     --card-specular: color-mix(in oklch, var(--base-994) 90%, transparent);
     --bar-track: var(--base-840);
     --divider: color-mix(in oklch, var(--base-000) 9%, transparent);
+    --req-surface: color-mix(in oklch, var(--warn) 7%, var(--surface));
   }
 }
 
@@ -251,8 +261,10 @@
   --accent-text: var(--brand-text);
   --live: var(--sage-560);
   --live-bg: color-mix(in oklch, var(--sage-560) 11%, transparent);
+  --live-ring: color-mix(in oklch, var(--sage-450) 34%, transparent);
   --warn: var(--honey-520);
   --warn-bg: color-mix(in oklch, var(--honey-520) 11%, transparent);
+  --warn-ring: color-mix(in oklch, var(--honey-520) 36%, transparent);
   --done: var(--sage-450);
   --danger: var(--coral-500);
   --on-danger: var(--base-994);
@@ -263,6 +275,8 @@
   --review-bg: color-mix(in oklch, var(--violet-500) 11%, transparent);
   --review-ring: color-mix(in oklch, var(--violet-500) 28%, transparent);
   --info: var(--glacier-440);
+  --info-bg: color-mix(in oklch, var(--glacier-440) 11%, transparent);
+  --info-ring: color-mix(in oklch, var(--glacier-440) 30%, transparent);
   --focus: var(--base-320);
   --term-bg: var(--base-967);
   --tile-1: var(--coral-500);
@@ -275,6 +289,7 @@
   --card-specular: color-mix(in oklch, var(--base-994) 90%, transparent);
   --bar-track: var(--base-840);
   --divider: color-mix(in oklch, var(--base-000) 9%, transparent);
+  --req-surface: color-mix(in oklch, var(--warn) 7%, var(--surface));
 }
 
 :root[data-theme="dark"] {
@@ -317,8 +332,10 @@
   --color-accent-text: var(--accent-text);
   --color-live: var(--live);
   --color-live-bg: var(--live-bg);
+  --color-live-ring: var(--live-ring);
   --color-warn: var(--warn);
   --color-warn-bg: var(--warn-bg);
+  --color-warn-ring: var(--warn-ring);
   --color-done: var(--done);
   --color-danger: var(--danger);
   --color-on-danger: var(--on-danger);
@@ -328,6 +345,8 @@
   --color-review-bg: var(--review-bg);
   --color-review-ring: var(--review-ring);
   --color-info: var(--info);
+  --color-info-bg: var(--info-bg);
+  --color-info-ring: var(--info-ring);
   --color-focus: var(--focus);
   --color-term-bg: var(--term-bg);
   --color-tile-1: var(--tile-1);
@@ -344,6 +363,7 @@
   --color-card-specular: var(--card-specular);
   --color-bar-track: var(--bar-track);
   --color-divider: var(--divider);
+  --color-req-surface: var(--req-surface);
 
   --container-top-islands: 64rem;
   --container-top-islands-label: 70rem;

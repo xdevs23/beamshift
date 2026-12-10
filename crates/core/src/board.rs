@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use crate::board_comment::{NewTaskComment, TaskComment, TaskCommentId};
 use crate::board_draft::{BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft};
-use crate::board_evidence::{NewTaskEvidence, TaskEvidence, TaskEvidenceId};
+use crate::board_evidence::{NewTaskEvidence, TaskEvidence};
 use crate::board_request::{NewTaskRequest, TaskRequest, TaskRequestId, TaskRequestResolution};
 use crate::project::ProjectId;
 use crate::task_snippet::{NewTaskSnippet, TaskSnippet, TaskSnippetId};
@@ -749,9 +749,6 @@ pub trait BoardStore: Send + Sync {
         input: &NewTaskEvidence,
         guard: Option<&TaskWriteGuard>,
     ) -> Result<TaskEvidence, Self::Error>;
-
-    /// # Errors
-    fn delete_task_evidence(&self, id: TaskEvidenceId) -> Result<bool, Self::Error>;
 
     /// # Errors
     fn create_task_request(

@@ -84,7 +84,10 @@ pub fn find_link_at(lines: &[TermRow], cols: u16, row: u16, col: u16) -> Option<
     find_plain_url_at(lines, cols, row, col)
 }
 
-fn is_safe_http_url(raw: &str) -> bool {
+pub(crate) fn is_safe_http_url(raw: &str) -> bool {
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
     let rest = if let Some(after) = strip_prefix_ignore_ascii_case(raw, "https://") {
         after
     } else if let Some(after) = strip_prefix_ignore_ascii_case(raw, "http://") {

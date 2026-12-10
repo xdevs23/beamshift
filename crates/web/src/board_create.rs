@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::{CreateMilestoneRequest, CreateTaskRequest, TaskStatusWire};
+use beamshift_contracts::{
+    CreateMilestoneRequest, CreateTaskRequest, TaskStatusWire, TaskTrackWire,
+};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -8,7 +10,7 @@ use crate::api::{self, ClientApiError};
 use crate::board_fields::{SaveFailure, SaveState, TextRule};
 use crate::board_form::{
     BODY, CloseButton, DescriptionField, FieldSaves, HEADER, HEADER_KIND, MilestonePicker,
-    StatusPicker, TextSource, TitleField,
+    StatusPicker, TextSource, TitleField, TrackPicker,
 };
 use crate::board_state::{BoardCtx, CreateKind, StatusIcon};
 use crate::icons::IconFlag;
@@ -119,9 +121,11 @@ fn CreateFooter(
 pub fn CreateTaskForm(ctx: BoardCtx, milestone_id: Option<i64>) -> impl IntoView {
     let flow = CreateFlow::new();
     let status = RwSignal::new(TaskStatusWire::Recorded);
+    let track = RwSignal::new(TaskTrackWire::Manual);
     let milestone = RwSignal::new(milestone_id);
     let submit = Callback::new(move |()| {
         let chosen_status = status.get_untracked();
+        let chosen_track = track.get_untracked();
         let chosen_milestone = milestone.get_untracked();
         flow.submit(
             ctx,
@@ -131,7 +135,7 @@ pub fn CreateTaskForm(ctx: BoardCtx, milestone_id: Option<i64>) -> impl IntoView
                     title: input.title,
                     description: input.description,
                     status: Some(chosen_status),
-                    track: None,
+                    track: Some(chosen_track),
                     milestone_id: chosen_milestone,
                     parent_task_id: None,
                 };
@@ -155,6 +159,7 @@ pub fn CreateTaskForm(ctx: BoardCtx, milestone_id: Option<i64>) -> impl IntoView
             <TitleField source=TextSource::Draft(flow.title) save=flow.saves.title placeholder="Task title" on_enter=submit />
             <div class="flex flex-col gap-3">
                 <StatusPicker current=status.into() on_pick=Callback::new(move |next| status.set(next)) save=flow.saves.status />
+                <TrackPicker current=track.into() on_pick=Callback::new(move |next| track.set(next)) save=flow.saves.track />
                 <MilestonePicker ctx=ctx current=milestone.into() on_pick=Callback::new(move |next| milestone.set(next)) save=flow.saves.milestone />
             </div>
             <DescriptionField source=TextSource::Draft(flow.description) save=flow.saves.description placeholder="Add task notes (Markdown)" />

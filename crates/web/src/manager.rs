@@ -2,7 +2,6 @@
 
 mod composer;
 mod dictate;
-mod markdown;
 mod pickers;
 mod spine;
 mod tool_view;
@@ -37,7 +36,7 @@ use crate::voice_model_status::VoiceModelStatus;
 
 const SCROLL_PIN_THRESHOLD_PX: i32 = 48;
 const QUOTE_FLIP_TOP_THRESHOLD_PX: f64 = 110.0;
-const COPY_FEEDBACK_MS: i32 = 1_600;
+pub(crate) const COPY_FEEDBACK_MS: i32 = 1_600;
 
 #[derive(Debug, Clone, PartialEq)]
 struct QuoteSelection {

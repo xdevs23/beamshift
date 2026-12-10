@@ -59,9 +59,15 @@
     {"component": "IconGitFork", "lucide_name": "git-fork"},
     {"component": "IconArrowUpRight", "lucide_name": "arrow-up-right"},
     {"component": "IconCircleCheck", "lucide_name": "circle-check"},
+    {"component": "IconBot", "lucide_name": "bot"},
+    {"component": "IconUser", "lucide_name": "user"},
+    {"component": "IconFileCheck", "lucide_name": "file-check"},
+    {"component": "IconCircleQuestionMark", "lucide_name": "circle-question-mark"},
+    {"component": "IconReply", "lucide_name": "reply"},
     {"component": "IconStatusRecorded", "lucide_name": "circle-dashed", "fixed_class": "!w-3.5 !h-3.5 text-text-muted"},
     {"component": "IconStatusReady", "lucide_name": "circle-dot", "fixed_class": "!w-3.5 !h-3.5 text-info"},
     {"component": "IconStatusInProgress", "lucide_name": "loader-circle", "fixed_class": "!w-3.5 !h-3.5 text-warn"},
+    {"component": "IconStatusInReview", "lucide_name": "eye", "fixed_class": "!w-3.5 !h-3.5 text-review"},
     {"component": "IconStatusDone", "lucide_name": "circle-check", "fixed_class": "!w-3.5 !h-3.5 text-done"}
   ]
 }

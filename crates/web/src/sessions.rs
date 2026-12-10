@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::rc::Rc;
 
 use beamshift_contracts::{
     ProjectRecord, RunningVmSummary, ScratchSummary, TabKindWire, TabOwnerWire, TabStateWire,
     TabSummary,
 };
+use leptos::prelude::*;
+use wasm_bindgen::JsValue;
 
 use crate::float_convert::float_to_u32;
+use crate::timer::BrowserTimer;
 
 const SECS_PER_MINUTE: u64 = 60;
 const MINUTES_PER_HOUR: u64 = 60;
@@ -209,6 +214,86 @@ pub fn format_uptime(secs: u64) -> String {
         (0, _) => format!("{minutes}m"),
         _ => format!("{hours}h {:02}m", minutes % MINUTES_PER_HOUR),
     }
+}
+
+struct MinuteClock {
+    timer: Option<BrowserTimer>,
+}
+
+pub fn use_minute_clock() -> ReadSignal<u64> {
+    let (now_secs, set_now_secs) = signal(current_unix_secs());
+    if let Some(window) = web_sys::window() {
+        let clock = Rc::new(RefCell::new(MinuteClock { timer: None }));
+        let delay_ms =
+            i32::try_from(SECS_PER_MINUTE * u64::from(MILLIS_PER_SEC)).unwrap_or(i32::MAX);
+        let on_tick = move |state: &Rc<RefCell<MinuteClock>>| {
+            if set_now_secs.try_set(current_unix_secs()).is_none() {
+                return;
+            }
+            if let Some(timer) = state.borrow_mut().timer.as_mut()
+                && let Err(err) = timer.arm(delay_ms)
+            {
+                web_sys::console::warn_2(&"minute clock timer failed".into(), &err);
+            }
+        };
+        let timer = BrowserTimer::new(
+            &window,
+            &Rc::downgrade(&clock),
+            |state| state.timer.as_mut(),
+            on_tick,
+        );
+        clock.borrow_mut().timer = Some(timer);
+        if let Some(timer) = clock.borrow_mut().timer.as_mut()
+            && let Err(err) = timer.arm(delay_ms)
+        {
+            web_sys::console::warn_2(&"minute clock timer failed".into(), &err);
+        }
+        let holder = StoredValue::new_local(clock);
+        on_cleanup(move || {
+            holder.with_value(|clock| {
+                if let Some(mut timer) = clock.borrow_mut().timer.take() {
+                    timer.cancel();
+                }
+            });
+        });
+    }
+    now_secs
+}
+
+pub fn format_relative_age(timestamp_ms: i64, now_secs: u64) -> String {
+    let Ok(created_ms) = u64::try_from(timestamp_ms) else {
+        return String::from("—");
+    };
+    if created_ms == 0 {
+        return String::from("—");
+    }
+    let created_secs = created_ms / u64::from(MILLIS_PER_SEC);
+    let (Ok(created_u32), Ok(now_u32)) = (u32::try_from(created_secs), u32::try_from(now_secs))
+    else {
+        return String::from("—");
+    };
+    let elapsed = now_secs.saturating_sub(created_secs);
+    let minutes = elapsed / SECS_PER_MINUTE;
+    let hours = minutes / MINUTES_PER_HOUR;
+    if minutes == 0 {
+        return String::from("Just now");
+    }
+    if hours == 0 {
+        return format!("{minutes}m ago");
+    }
+    let ms = f64::from(MILLIS_PER_SEC);
+    let created_date = js_sys::Date::new(&JsValue::from_f64(f64::from(created_u32) * ms));
+    let cutoff_date = js_sys::Date::new(&JsValue::from_f64(f64::from(now_u32) * ms));
+    let cutoff_ms = cutoff_date.set_date(cutoff_date.get_date().saturating_sub(1));
+    if created_date.get_time() > cutoff_ms {
+        return format!("{hours}h ago");
+    }
+    js_sys::Intl::DateTimeFormat::new(&js_sys::Array::new(), &js_sys::Object::new())
+        .format()
+        .call1(&JsValue::NULL, &created_date)
+        .ok()
+        .and_then(|value| value.as_string())
+        .unwrap_or_else(|| String::from("—"))
 }
 
 fn tab_entry(

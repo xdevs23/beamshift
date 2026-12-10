@@ -15,7 +15,7 @@ use crate::board_show_only::ShowOnlyFilter;
 use crate::board_state::{
     BOARD_COLUMNS, BoardCtx, BoardLayout, BoardMenu, CardView, CreateKind, LaneKey,
     MilestoneFilter, StatusIcon, build_cards, build_layout, effective_filter, find_milestone,
-    status_label,
+    status_label, status_short_label,
 };
 use crate::icons::{
     IconCheck, IconChevronDown, IconColumns, IconFilter, IconFlag, IconPlus, IconSearch,
@@ -27,6 +27,29 @@ use crate::styles::{
 use crate::url_state::UrlState;
 
 const FIELD: &str = "w-full min-h-9 max-md:min-h-11 px-[11px] py-2 rounded-[9px] bg-field text-text-strong text-[13.5px] max-md:text-[16px] shadow-[inset_0_0_0_1px_var(--border)] hover:shadow-[inset_0_0_0_1px_var(--border-strong)] focus:outline-none focus:shadow-[inset_0_0_0_1px_var(--focus)] placeholder:text-text-muted transition-shadow";
+
+fn derive_board_layout(
+    snapshot: Memo<Option<BoardSnapshot>>,
+    query: RwSignal<String>,
+    active_filter: Memo<MilestoneFilter>,
+    blocked: ShowOnlyFilter,
+    review: ShowOnlyFilter,
+) -> Memo<Option<BoardLayout>> {
+    Memo::new(move |_| {
+        snapshot.with(|current| {
+            current.as_ref().map(|snapshot| {
+                blocked.with_admitted(|blocked_ids| {
+                    review.with_admitted(|review_ids| {
+                        let required: Vec<&HashSet<i64>> =
+                            blocked_ids.into_iter().chain(review_ids).collect();
+                        query
+                            .with(|raw| build_layout(snapshot, raw, active_filter.get(), &required))
+                    })
+                })
+            })
+        })
+    })
+}
 
 #[component]
 pub fn BoardStage(
@@ -41,11 +64,21 @@ pub fn BoardStage(
     let project_id = Memo::new(move |_| {
         active_project.with(|project| project.as_ref().map(|record| record.id.clone()))
     });
+    let project_root = Memo::new(move |_| {
+        active_project.with(|project| project.as_ref().map(|record| record.root_path.clone()))
+    });
     let snapshot = Memo::new(move |_| {
         let wanted = project_id.get()?;
         board.get().filter(|snapshot| snapshot.project_id == wanted)
     });
-    let ctx = BoardCtx::new(snapshot, project_id, url_state, set_url_state, show_toast);
+    let ctx = BoardCtx::new(
+        snapshot,
+        project_id,
+        project_root,
+        url_state,
+        set_url_state,
+        show_toast,
+    );
 
     let query = RwSignal::new(String::new());
     let filter = RwSignal::new(MilestoneFilter::All);
@@ -59,20 +92,7 @@ pub fn BoardStage(
     let cards = Memo::new(move |_| snapshot.with(|current| build_cards(current.as_ref())));
     let blocked = blocked_filter(cards);
     let review = review_filter(ctx, cards);
-    let layout = Memo::new(move |_| {
-        snapshot.with(|current| {
-            current.as_ref().map(|snapshot| {
-                blocked.with_admitted(|blocked_ids| {
-                    review.with_admitted(|review_ids| {
-                        let required: Vec<&HashSet<i64>> =
-                            blocked_ids.into_iter().chain(review_ids).collect();
-                        query
-                            .with(|raw| build_layout(snapshot, raw, active_filter.get(), &required))
-                    })
-                })
-            })
-        })
-    });
+    let layout = derive_board_layout(snapshot, query, active_filter, blocked, review);
     let inspector_open = Memo::new(move |_| ctx.mode.get().is_some());
 
     let start_create = Callback::new(move |kind: CreateKind| {
@@ -89,7 +109,7 @@ pub fn BoardStage(
     view! {
         <main
             class=move || {
-                let docked = if inspector_open.get() { "lg:pr-[404px]" } else { "" };
+                let docked = if inspector_open.get() { "lg:pr-[424px]" } else { "" };
                 format!("fixed inset-0 z-[1] flex flex-col bg-board-canvas pt-[76px] px-[22px] max-md:pt-[68px] max-md:px-3 {docked}")
             }
             on:click=move |_| {
@@ -379,6 +399,14 @@ fn MilestoneFilterMenu(
     }
 }
 
+fn column_count(layout: Memo<Option<BoardLayout>>, status: TaskStatusWire) -> usize {
+    layout.with(|current| {
+        current
+            .as_ref()
+            .map_or(0, |layout| layout.column_count(status))
+    })
+}
+
 #[component]
 fn PhoneStatusTabs(
     layout: Memo<Option<BoardLayout>>,
@@ -386,22 +414,23 @@ fn PhoneStatusTabs(
 ) -> impl IntoView {
     view! {
         <div
-            class="md:hidden grid grid-cols-4 gap-0.5 p-[3px] mb-2.5 rounded-xl bg-well shadow-[inset_0_0_0_1px_var(--border)] flex-none"
+            class="md:hidden grid grid-cols-5 gap-0.5 p-[3px] mb-2.5 rounded-xl bg-well shadow-[inset_0_0_0_1px_var(--border)] flex-none"
             role="tablist"
             aria-label="Status"
         >
-            {BOARD_COLUMNS.into_iter().enumerate().map(|(index, status)| {
-                let count = move || layout.with(|current| current.as_ref().map_or(0, |layout| layout.column_counts[index]));
+            {BOARD_COLUMNS.into_iter().map(|status| {
+                let count = move || column_count(layout, status);
                 view! {
                     <button
                         type="button"
                         role="tab"
                         aria-selected=move || if phone_status.get() == status { "true" } else { "false" }
-                        class="min-h-12 rounded-[9px] flex flex-col items-center justify-center gap-px text-[12.5px] font-medium text-text-muted cursor-pointer aria-selected:bg-surface-hi aria-selected:text-text-strong aria-selected:font-semibold aria-selected:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)]"
+                        aria-label=move || format!("{}, {}", status_label(status), count())
+                        class="min-w-0 min-h-[46px] px-0.5 py-1 rounded-[9px] flex flex-col items-center justify-center gap-0.5 text-[11.5px] font-medium whitespace-nowrap text-text-muted cursor-pointer aria-selected:bg-surface-hi aria-selected:text-text-strong aria-selected:font-semibold aria-selected:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] focus-visible:outline-2 focus-visible:outline-focus"
                         on:click=move |_| phone_status.set(status)
                     >
-                        <span>{status_label(status)}</span>
-                        <span class="inline-flex items-center gap-[5px] text-[11.5px] text-text-muted font-medium tabular-nums">
+                        <span class="max-w-full overflow-hidden text-ellipsis">{status_short_label(status)}</span>
+                        <span class="inline-flex items-center gap-1 text-[11px] text-text-muted font-medium tabular-nums">
                             <StatusIcon status=status />
                             {count}
                         </span>
@@ -455,15 +484,26 @@ fn BoardBody(
                     return view! { <EmptyBoard start_create=start_create /> }.into_any();
                 }
                 view! {
-                    <div class="max-md:hidden sticky top-0 z-[5] grid grid-cols-4 gap-2.5 pt-1 pb-2.5 bg-board-canvas border-b border-divider">
-                        {BOARD_COLUMNS.into_iter().enumerate().map(|(index, status)| view! {
-                            <div class="flex items-center gap-2 h-8 px-2.5 text-[13px] font-semibold text-text-strong">
-                                <StatusIcon status=status />
-                                <span>{status_label(status)}</span>
-                                <span class="ml-0.5 min-w-[18px] h-[18px] px-[5px] rounded-md inline-grid place-items-center bg-surface-hi text-text text-[11px] font-semibold tabular-nums shadow-[inset_0_0_0_1px_var(--border)]">
-                                    {move || layout.with(|current| current.as_ref().map_or(0, |layout| layout.column_counts[index]))}
-                                </span>
-                            </div>
+                    <div class="max-md:hidden sticky top-0 z-[5] grid grid-cols-5 gap-[9px] pt-1 pb-2.5 bg-board-canvas border-b border-divider">
+                        {BOARD_COLUMNS.into_iter().map(|status| {
+                            let is_review = status == TaskStatusWire::InReview;
+                            let count = move || column_count(layout, status);
+                            view! {
+                                <div class="flex items-center gap-[7px] h-[30px] px-2 text-[12.8px] font-semibold text-text-strong min-w-0">
+                                    <StatusIcon status=status />
+                                    <span class="overflow-hidden text-ellipsis whitespace-nowrap">{status_label(status)}</span>
+                                    <span class=move || {
+                                        let tone = if is_review && count() > 0 {
+                                            "bg-review-bg text-review shadow-[inset_0_0_0_1px_var(--review-ring)]"
+                                        } else {
+                                            "bg-surface-hi text-text shadow-[inset_0_0_0_1px_var(--border)]"
+                                        };
+                                        format!("ml-0.5 min-w-[18px] h-[18px] px-[5px] rounded-md inline-grid place-items-center text-[11px] font-semibold tabular-nums flex-none {tone}")
+                                    }>
+                                        {count}
+                                    </span>
+                                </div>
+                            }
                         }).collect_view()}
                     </div>
                     <Show when=move || nothing_matches.get()>

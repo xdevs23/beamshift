@@ -6,14 +6,16 @@ use std::fmt;
 use beamshift_contracts::{
     ApiErrorResponse, BoardDraftRecord, BoardSnapshot, CreateBoardDraftRequest,
     CreateDirectoryRequest, CreateDirectoryResponse, CreateMilestoneDependencyRequest,
-    CreateMilestoneRequest, CreateProjectRequest, CreateTaskRelationRequest, CreateTaskRequest,
-    CreateTaskSnippetRequest, DecideBoardDraftRequest, DecideHostCommandRequest,
-    ForkManagerContinuationRequest, ForkManagerConversationResponse, FsBrowseResponse,
-    HealthStatus, HostCommandRecord, HostCommandSnapshotRecord, ManagerCatalogResponse,
-    ManagerConversationResponse, ManagerConversationSettingsDto, MilestoneDependencyRecord,
-    MilestoneRecord, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
-    SendManagerMessageRequest, SendManagerMessageResponse, StopVmResponse, TabSummary, TaskRecord,
-    TaskRelationRecord, TaskSnippetRecord, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
+    CreateMilestoneRequest, CreateProjectRequest, CreateTaskCommentRequest,
+    CreateTaskRelationRequest, CreateTaskRequest, CreateTaskSnippetRequest,
+    DecideBoardDraftRequest, DecideHostCommandRequest, ForkManagerContinuationRequest,
+    ForkManagerConversationResponse, FsBrowseResponse, HealthStatus, HostCommandRecord,
+    HostCommandSnapshotRecord, ManagerCatalogResponse, ManagerConversationResponse,
+    ManagerConversationSettingsDto, MilestoneDependencyRecord, MilestoneRecord,
+    OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
+    ResolveTaskRequestRequest, SendManagerMessageRequest, SendManagerMessageResponse,
+    StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
+    TaskRequestRecord, TaskSnippetRecord, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
     UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
 };
 use http::StatusCode;
@@ -282,6 +284,32 @@ pub async fn decide_draft(
 
 pub async fn delete_draft(id: i64) -> Result<(), ClientApiError> {
     let url = format!("/api/drafts/{id}");
+    send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn create_task_comment(
+    task_id: i64,
+    payload: &CreateTaskCommentRequest,
+) -> Result<TaskCommentRecord, ClientApiError> {
+    let url = format!("/api/tasks/{task_id}/comments");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn delete_task_comment(id: i64) -> Result<(), ClientApiError> {
+    let url = format!("/api/task-comments/{id}");
+    send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn resolve_task_request(
+    id: i64,
+    payload: &ResolveTaskRequestRequest,
+) -> Result<TaskRequestRecord, ClientApiError> {
+    let url = format!("/api/task-requests/{id}/resolve");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn delete_task_request(id: i64) -> Result<(), ClientApiError> {
+    let url = format!("/api/task-requests/{id}");
     send_json::<()>("DELETE", &url, None).await
 }
 

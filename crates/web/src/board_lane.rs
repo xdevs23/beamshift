@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use beamshift_contracts::{DraftStatusWire, TaskStatusWire};
+use beamshift_contracts::{DraftStatusWire, TaskStatusWire, TaskTrackWire};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -14,7 +14,7 @@ use crate::board_draft_badge::{DraftStatusButton, PILL_ROOMY};
 use crate::board_links::LaneDependency;
 use crate::board_state::{
     BOARD_COLUMNS, BoardCtx, BoardLayout, CardView, CreateKind, InspectorMode, LaneKey, LaneView,
-    StatusIcon, plan_card_move, status_label, status_noun,
+    StatusIcon, TASK_TRACKS, TrackIcon, plan_card_move, status_label, status_noun, track_label,
 };
 use crate::icons::{
     IconArrowRight, IconCheck, IconChevronDown, IconChevronRight, IconLock, IconPlus,
@@ -23,7 +23,12 @@ use crate::url_state::BoardItem;
 
 const LANE_ICON_BTN: &str = "w-9 h-9 max-md:w-11 max-md:h-11 grid place-items-center rounded-[9px] flex-none text-text-muted hover:bg-hover hover:text-text-strong transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
 
-type DropTarget = (LaneKey, TaskStatusWire);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DropTarget {
+    lane: LaneKey,
+    status: TaskStatusWire,
+    track: Option<TaskTrackWire>,
+}
 
 #[derive(Clone, Copy)]
 pub struct DragState {
@@ -37,6 +42,10 @@ impl DragState {
             dragging: RwSignal::new(None),
             target: RwSignal::new(None),
         }
+    }
+
+    fn is_dragging(self) -> bool {
+        self.dragging.with(Option::is_some)
     }
 
     fn start(self, task_id: i64) {
@@ -64,6 +73,37 @@ impl DragState {
         self.target.set(None);
         self.dragging.set(None);
     }
+}
+
+fn is_drag_still_inside(event: &DragEvent) -> bool {
+    event
+        .related_target()
+        .and_then(|related| related.dyn_into::<Node>().ok())
+        .zip(
+            event
+                .current_target()
+                .and_then(|cell| cell.dyn_into::<Node>().ok()),
+        )
+        .is_some_and(|(related, cell)| cell.contains(Some(&related)))
+}
+
+fn dispatch_card_drop(ctx: BoardCtx, drag: DragState, target: DropTarget) {
+    let Some(task_id) = drag.finish() else {
+        return;
+    };
+    let request = ctx.snapshot.with_untracked(|current| {
+        current.as_ref().and_then(|snapshot| {
+            plan_card_move(snapshot, task_id, target.lane, target.status, target.track)
+        })
+    });
+    let Some(request) = request else {
+        return;
+    };
+    spawn_local(async move {
+        if let Err(err) = api::update_task(task_id, &request).await {
+            ctx.show_toast.run((err.to_string(), true));
+        }
+    });
 }
 
 #[component]
@@ -156,7 +196,7 @@ pub fn LaneSection(
                     .into_any()
                 } else {
                     view! {
-                        <div class="grid grid-cols-4 max-md:grid-cols-1 gap-2.5">
+                        <div class="grid grid-cols-5 max-md:grid-cols-1 gap-[9px]">
                             {BOARD_COLUMNS.into_iter().enumerate().map(|(index, status)| view! {
                                 <LaneCell
                                     ctx=ctx
@@ -342,7 +382,7 @@ fn CollapsedCells(
     phone_status: RwSignal<TaskStatusWire>,
 ) -> impl IntoView {
     view! {
-        <div class="grid grid-cols-4 max-md:grid-cols-1 gap-2.5">
+        <div class="grid grid-cols-5 max-md:grid-cols-1 gap-[9px]">
             {BOARD_COLUMNS.into_iter().enumerate().map(|(index, status)| {
                 let count = move || view_of_lane.with(|current| current.as_ref().map_or(0, |view| view.cells[index].len()));
                 view! {
@@ -370,7 +410,12 @@ fn LaneCell(
     phone_status: RwSignal<TaskStatusWire>,
     drag: DragState,
 ) -> impl IntoView {
-    let target = (lane, status);
+    let is_ready = status == TaskStatusWire::Ready;
+    let target = DropTarget {
+        lane,
+        status,
+        track: None,
+    };
     let ids = Memo::new(move |_| {
         view_of_lane.with(|current| {
             current
@@ -378,27 +423,8 @@ fn LaneCell(
                 .map_or_else(Vec::new, |view| view.cells[index].clone())
         })
     });
-    let is_target = Memo::new(move |_| drag.target.get() == Some(target));
-
-    let on_drop = move |event: DragEvent| {
-        event.prevent_default();
-        let Some(task_id) = drag.finish() else {
-            return;
-        };
-        let request = ctx.snapshot.with_untracked(|current| {
-            current
-                .as_ref()
-                .and_then(|snapshot| plan_card_move(snapshot, task_id, lane, status))
-        });
-        let Some(request) = request else {
-            return;
-        };
-        spawn_local(async move {
-            if let Err(err) = api::update_task(task_id, &request).await {
-                ctx.show_toast.run((err.to_string(), true));
-            }
-        });
-    };
+    let is_target = Memo::new(move |_| !is_ready && drag.target.get() == Some(target));
+    let is_ready_dragging = Memo::new(move |_| is_ready && drag.is_dragging());
 
     view! {
         <div
@@ -408,13 +434,19 @@ fn LaneCell(
                 } else {
                     "bg-lane-cell shadow-[inset_0_0_0_1px_var(--lane-cell-border)]"
                 };
+                let stacking = if is_ready { "isolate" } else { "" };
+                let height = if is_ready_dragging.get() {
+                    "min-h-[124px]"
+                } else {
+                    "min-h-[118px] max-md:min-h-0"
+                };
                 let phone = if phone_status.get() == status { "" } else { "max-md:hidden" };
-                format!("rounded-xl p-[9px] flex flex-col gap-[9px] min-h-[118px] max-md:min-h-0 transition-[background-color,box-shadow] duration-150 {surface} {phone}")
+                format!("relative rounded-xl p-2 flex flex-col gap-2 transition-[background-color,box-shadow] duration-150 {stacking} {height} {surface} {phone}")
             }
             role="group"
             aria-label=status_label(status)
             on:dragover=move |event: DragEvent| {
-                if drag.dragging.get_untracked().is_none() {
+                if is_ready || drag.dragging.get_untracked().is_none() {
                     return;
                 }
                 event.prevent_default();
@@ -424,27 +456,135 @@ fn LaneCell(
                 drag.hover(target);
             }
             on:dragleave=move |event: DragEvent| {
-                let still_inside = event
-                    .related_target()
-                    .and_then(|related| related.dyn_into::<Node>().ok())
-                    .zip(event.current_target().and_then(|cell| cell.dyn_into::<Node>().ok()))
-                    .is_some_and(|(related, cell)| cell.contains(Some(&related)));
-                if !still_inside {
+                if !is_ready && !is_drag_still_inside(&event) {
                     drag.leave(target);
                 }
             }
-            on:drop=on_drop
+            on:drop=move |event: DragEvent| {
+                if is_ready {
+                    return;
+                }
+                event.prevent_default();
+                dispatch_card_drop(ctx, drag, target);
+            }
         >
-            <For
-                each=move || ids.get()
-                key=|id| *id
-                children=move |id| view! { <TaskCard ctx=ctx id=id cards=cards drag=drag /> }
-            />
-            <Show when=move || ids.with(Vec::is_empty)>
-                <p class="md:hidden px-1.5 py-2.5 text-[13px] text-text-muted">"No tasks"</p>
+            <div class=move || {
+                if is_ready_dragging.get() {
+                    "flex flex-col gap-2 opacity-20 pointer-events-none transition-opacity duration-150"
+                } else {
+                    "flex flex-col gap-2 transition-opacity duration-150"
+                }
+            }>
+                <For
+                    each=move || ids.get()
+                    key=|id| *id
+                    children=move |id| view! { <TaskCard ctx=ctx id=id cards=cards drag=drag /> }
+                />
+                <Show when=move || ids.with(Vec::is_empty)>
+                    <p class="md:hidden px-1.5 py-2.5 text-[13px] text-text-muted">"No tasks"</p>
+                </Show>
+            </div>
+            <Show when=move || is_ready_dragging.get()>
+                <ReadySplitDropZones ctx=ctx lane=lane drag=drag />
             </Show>
         </div>
     }
+}
+
+#[component]
+fn ReadySplitDropZones(ctx: BoardCtx, lane: LaneKey, drag: DragState) -> impl IntoView {
+    view! {
+        <div class="absolute inset-0 z-[2] grid grid-rows-2">
+            {TASK_TRACKS.into_iter().enumerate().map(|(index, track)| {
+                let target = DropTarget {
+                    lane,
+                    status: TaskStatusWire::Ready,
+                    track: Some(track),
+                };
+                let is_hovered = Memo::new(move |_| drag.target.get() == Some(target));
+                let is_orchestrated = track == TaskTrackWire::Orchestrated;
+                let label = track_label(track);
+                let pad = if index == 0 {
+                    "px-1.5 pt-1.5 pb-[3px]"
+                } else {
+                    "px-1.5 pt-[3px] pb-1.5"
+                };
+                view! {
+                    <div
+                        class=format!("flex min-h-0 {pad}")
+                        aria-label=format!("Drop into Ready {label}")
+                        on:dragover=move |event: DragEvent| {
+                            if drag.dragging.get_untracked().is_none() {
+                                return;
+                            }
+                            event.prevent_default();
+                            event.stop_propagation();
+                            if let Some(transfer) = event.data_transfer() {
+                                transfer.set_drop_effect("move");
+                            }
+                            drag.hover(target);
+                        }
+                        on:dragleave=move |event: DragEvent| {
+                            if !is_drag_still_inside(&event) {
+                                drag.leave(target);
+                            }
+                        }
+                        on:drop=move |event: DragEvent| {
+                            event.prevent_default();
+                            event.stop_propagation();
+                            dispatch_card_drop(ctx, drag, target);
+                        }
+                    >
+                        <div class=move || {
+                            let tone = match (is_orchestrated, is_hovered.get()) {
+                                (true, true) => "border-info bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)]",
+                                (true, false) => "border-info-ring bg-surface/90 text-info",
+                                (false, true) => "border-text-strong bg-active text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)]",
+                                (false, false) => "border-border-strong bg-surface/90 text-text",
+                            };
+                            format!("flex-1 min-h-[48px] px-2 rounded-[9px] border-[1.5px] border-dashed flex items-center justify-center gap-1.5 text-[12px] font-semibold pointer-events-none transition-[background-color,border-color,color,box-shadow] duration-100 {tone}")
+                        }>
+                            <TrackIcon track=track class="!w-3.5 !h-3.5 pointer-events-none" />
+                            <span class="pointer-events-none whitespace-nowrap">{label}</span>
+                        </div>
+                    </div>
+                }
+            }).collect_view()}
+        </div>
+    }
+}
+
+#[component]
+fn CardTrackBadge(status: TaskStatusWire, track: TaskTrackWire) -> impl IntoView {
+    let visible = status == TaskStatusWire::Ready
+        || (matches!(
+            status,
+            TaskStatusWire::InProgress | TaskStatusWire::InReview
+        ) && track == TaskTrackWire::Orchestrated);
+    if !visible {
+        return ().into_any();
+    }
+    let (tone, title) = match track {
+        TaskTrackWire::Manual => (
+            "bg-hover text-text-muted shadow-[inset_0_0_0_1px_var(--border)]",
+            "Manual VM track",
+        ),
+        TaskTrackWire::Orchestrated => (
+            "bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)]",
+            "Orchestrated run track",
+        ),
+        TaskTrackWire::Unknown => return ().into_any(),
+    };
+    view! {
+        <span
+            class=format!("inline-flex items-center gap-1 h-5 px-1.5 @max-[145px]:px-[5px] rounded-md text-[11px] font-[560] whitespace-nowrap flex-none {tone}")
+            title=title
+        >
+            <TrackIcon track=track class="!w-3 !h-3" />
+            <span class="@max-[145px]:hidden">{track_label(track)}</span>
+        </span>
+    }
+    .into_any()
 }
 
 #[component]
@@ -468,7 +608,7 @@ fn TaskCard(
                     "bg-card-bg hover:bg-card-bg-hover shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border),0_4px_12px_-8px_var(--shade)] hover:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong),0_10px_24px_-14px_var(--shade)]"
                 };
                 let lifted = if is_dragging.get() { "opacity-35" } else { "" };
-                format!("@container relative rounded-[10px] px-[13px] py-[11px] max-md:px-3.5 max-md:py-3 flex flex-col gap-2 cursor-pointer transition-[background-color,box-shadow,opacity] duration-150 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 {surface} {lifted}")
+                format!("@container relative rounded-[10px] px-[11px] py-2.5 max-md:px-3.5 max-md:py-3 flex flex-col gap-[7px] max-md:gap-2 cursor-pointer transition-[background-color,box-shadow,opacity] duration-150 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 {surface} {lifted}")
             }
             role="button"
             tabindex="0"
@@ -496,16 +636,24 @@ fn TaskCard(
             on:dragend=move |_| drag.cancel()
         >
             {move || card.get().map(|card| {
-                let title_tone = if card.done { "text-text-muted" } else { "text-text-strong" };
+                let title_tone = if card.status == TaskStatusWire::Done {
+                    "text-text-muted"
+                } else {
+                    "text-text-strong"
+                };
                 view! {
-                    <div class="flex items-center justify-between gap-2 min-h-[22px]">
-                        <span class="font-mono text-[12px] font-semibold tracking-[0.01em] text-text-muted">{card.key}</span>
+                    <div class="flex items-center justify-between gap-1.5 min-h-5">
+                        <span class="font-mono text-[11.8px] font-semibold tracking-[0.01em] text-text-muted flex-none">{card.key}</span>
+                        <CardTrackBadge status=card.status track=card.track />
                     </div>
-                    <h3 class=format!("text-[13.8px] leading-[19.5px] font-[540] line-clamp-2 min-h-[39px] break-words {title_tone}")>{card.title}</h3>
+                    <h3 class=format!("text-[13.4px] leading-[18.8px] font-[540] line-clamp-2 min-h-[37.6px] break-words {title_tone}")>{card.title}</h3>
                     <CardMeta
                         subtasks_done=card.subtasks_done
                         links=card.links
                         quote_count=card.quote_count
+                        open_request_count=card.open_request_count
+                        evidence_count=card.evidence_count
+                        comment_count=card.comment_count
                         draft=card.primary_draft
                         on_open_draft=Callback::new(move |draft_id| ctx.open_draft(draft_id))
                     />

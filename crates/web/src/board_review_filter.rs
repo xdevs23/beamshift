@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use beamshift_contracts::DraftStatusWire;
+use beamshift_contracts::{DraftStatusWire, TaskStatusWire};
 use leptos::prelude::*;
 
 use crate::board_show_only::ShowOnlyFilter;
@@ -14,9 +14,12 @@ const REVIEW_DOT: &str = "w-[7px] h-[7px] rounded-full flex-none bg-review";
 
 pub fn review_filter(ctx: BoardCtx, cards: Memo<HashMap<i64, CardView>>) -> ShowOnlyFilter {
     ShowOnlyFilter::new(ctx.review_only, cards, |card| {
-        card.primary_draft
-            .as_ref()
-            .is_some_and(|draft| draft.status == DraftStatusWire::Waiting)
+        card.status == TaskStatusWire::InReview
+            || card.open_request_count > 0
+            || card
+                .primary_draft
+                .as_ref()
+                .is_some_and(|draft| draft.status == DraftStatusWire::Waiting)
     })
 }
 
@@ -28,7 +31,7 @@ pub fn ReviewToggle(review: ShowOnlyFilter) -> impl IntoView {
             class=format!("{FILTER_TOGGLE} max-md:hidden flex-none")
             aria-pressed=move || if review.only.get() { "true" } else { "false" }
             aria-label=move || format!("Needs review, {}", review.count.get())
-            title="Filter tasks with drafts pending review"
+            title="Show tasks needing review"
             on:click=move |_| review.toggle()
         >
             <span class=REVIEW_DOT aria-hidden="true"></span>

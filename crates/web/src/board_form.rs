@@ -1,15 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::TaskStatusWire;
+use beamshift_contracts::{AuthorKindWire, TaskStatusWire, TaskTrackWire};
 use leptos::prelude::*;
-use web_sys::KeyboardEvent;
+use wasm_bindgen::JsCast;
+use web_sys::{HtmlElement, KeyboardEvent};
 
 use crate::board_fields::{SaveError, SaveIndicator, SaveState, SyncedText};
-use crate::board_state::{BOARD_COLUMNS, BoardCtx, BoardMenu, status_label};
-use crate::icons::{IconCheck, IconChevronDown, IconClose};
+use crate::board_state::{
+    BOARD_COLUMNS, BoardCtx, BoardMenu, TASK_TRACKS, TrackIcon, status_label, status_short_label,
+    track_label,
+};
+use crate::icons::{IconBot, IconCheck, IconChevronDown, IconClose, IconUser};
 use crate::styles::{
     FIELD, ICON_BTN, MENU_OPTION, PICKER, POP_SHEET, SEGMENT_GROUP, SEGMENT_OPTION,
 };
+
+pub fn blur_event_target(event: &KeyboardEvent) {
+    if let Some(target) = event
+        .current_target()
+        .and_then(|target| target.dyn_into::<HtmlElement>().ok())
+        && let Err(err) = target.blur()
+    {
+        web_sys::console::warn_2(&"blur failed".into(), &err);
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum TextSource {
@@ -72,6 +86,7 @@ pub struct FieldSaves {
     pub title: RwSignal<SaveState>,
     pub description: RwSignal<SaveState>,
     pub status: RwSignal<SaveState>,
+    pub track: RwSignal<SaveState>,
     pub milestone: RwSignal<SaveState>,
 }
 
@@ -81,6 +96,7 @@ impl FieldSaves {
             title: RwSignal::new(SaveState::Idle),
             description: RwSignal::new(SaveState::Idle),
             status: RwSignal::new(SaveState::Idle),
+            track: RwSignal::new(SaveState::Idle),
             milestone: RwSignal::new(SaveState::Idle),
         }
     }
@@ -174,6 +190,10 @@ pub fn DescriptionField(
     }
 }
 
+const STATUS_GROUP: &str = "grid grid-cols-5 md:flex w-full p-[3px] gap-0.5 rounded-[11px] bg-well shadow-[inset_0_0_0_1px_var(--border)]";
+
+const STATUS_OPTION: &str = "min-w-0 md:flex-[1_1_auto] h-[30px] max-md:h-11 px-1 md:px-1.5 rounded-lg text-[12px] max-md:text-[11.5px] font-medium whitespace-nowrap overflow-hidden text-ellipsis text-text-muted hover:text-text-strong cursor-pointer aria-checked:bg-surface-hi aria-checked:text-text-strong aria-checked:font-semibold aria-checked:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] focus-visible:outline-2 focus-visible:outline-focus";
+
 #[component]
 pub fn StatusPicker(
     current: Signal<TaskStatusWire>,
@@ -187,24 +207,112 @@ pub fn StatusPicker(
                 <SaveIndicator state=save />
             </div>
             <div
-                class=SEGMENT_GROUP
+                class=STATUS_GROUP
                 role="radiogroup"
                 aria-labelledby="board-inspector-status"
             >
-                {BOARD_COLUMNS.into_iter().map(|status| view! {
-                    <button
-                        type="button"
-                        role="radio"
-                        aria-checked=move || if current.get() == status { "true" } else { "false" }
-                        class=SEGMENT_OPTION
-                        on:click=move |_| on_pick.run(status)
-                    >
-                        {status_label(status)}
-                    </button>
+                {BOARD_COLUMNS.into_iter().map(|status| {
+                    let full = status_label(status);
+                    let short = status_short_label(status);
+                    let class = if status == TaskStatusWire::InReview {
+                        format!("{STATUS_OPTION} aria-checked:!bg-review-bg aria-checked:!text-review aria-checked:!shadow-[inset_0_0_0_1px_var(--review-ring)]")
+                    } else {
+                        String::from(STATUS_OPTION)
+                    };
+                    view! {
+                        <button
+                            type="button"
+                            role="radio"
+                            aria-checked=move || if current.get() == status { "true" } else { "false" }
+                            aria-label=full
+                            class=class
+                            on:click=move |_| on_pick.run(status)
+                        >
+                            <span class="max-md:hidden">{full}</span>
+                            <span class="md:hidden">{short}</span>
+                        </button>
+                    }
                 }).collect_view()}
             </div>
             <SaveError state=save />
         </div>
+    }
+}
+
+#[component]
+pub fn TrackPicker(
+    current: Signal<TaskTrackWire>,
+    on_pick: Callback<TaskTrackWire>,
+    save: RwSignal<SaveState>,
+) -> impl IntoView {
+    view! {
+        <div class="flex flex-col gap-1.5">
+            <div class="flex items-center gap-2 min-h-5">
+                <span id="board-inspector-track" class=PROP_LABEL>"Track"</span>
+                <SaveIndicator state=save />
+            </div>
+            <div
+                class=SEGMENT_GROUP
+                role="radiogroup"
+                aria-labelledby="board-inspector-track"
+            >
+                {TASK_TRACKS.into_iter().map(|track| {
+                    let tone = if track == TaskTrackWire::Orchestrated {
+                        "inline-flex items-center justify-center gap-1.5 aria-checked:!bg-info-bg aria-checked:!text-info aria-checked:!shadow-[inset_0_0_0_1px_var(--info-ring)]"
+                    } else {
+                        "inline-flex items-center justify-center gap-1.5"
+                    };
+                    view! {
+                        <button
+                            type="button"
+                            role="radio"
+                            aria-checked=move || if current.get() == track { "true" } else { "false" }
+                            class=format!("{SEGMENT_OPTION} {tone}")
+                            on:click=move |_| on_pick.run(track)
+                        >
+                            <TrackIcon track=track class="!w-3 !h-3" />
+                            <span>{track_label(track)}</span>
+                        </button>
+                    }
+                }).collect_view()}
+            </div>
+            <SaveError state=save />
+        </div>
+    }
+}
+
+#[component]
+pub fn AuthorBadge(kind: AuthorKindWire, label: String) -> impl IntoView {
+    let trimmed = if label.trim().len() == label.len() {
+        label
+    } else {
+        label.trim().to_owned()
+    };
+    let (tone, name, icon) = match kind {
+        AuthorKindWire::Agent => (
+            "bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)]",
+            "Agent",
+            view! { <IconBot class="!w-3 !h-3" /> }.into_any(),
+        ),
+        AuthorKindWire::User => (
+            "bg-surface-hi text-text shadow-[inset_0_0_0_1px_var(--border)]",
+            "You",
+            view! { <IconUser class="!w-3 !h-3" /> }.into_any(),
+        ),
+        AuthorKindWire::Unknown => (
+            "bg-surface-hi text-text-muted shadow-[inset_0_0_0_1px_var(--border)]",
+            "Unknown",
+            view! { <IconUser class="!w-3 !h-3" /> }.into_any(),
+        ),
+    };
+    view! {
+        <span class=format!("inline-flex items-center gap-[4.5px] h-5 px-[7px] rounded-md text-[11.5px] font-[560] whitespace-nowrap flex-none max-w-[200px] overflow-hidden {tone}")>
+            {icon}
+            <span class="flex-none">{name}</span>
+            {(!trimmed.is_empty()).then(|| view! {
+                <span class="font-mono text-[11px] opacity-85 overflow-hidden text-ellipsis">{trimmed}</span>
+            })}
+        </span>
     }
 }
 

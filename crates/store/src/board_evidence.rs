@@ -65,22 +65,6 @@ pub(crate) fn insert_task_evidence(
     })
 }
 
-pub(crate) fn remove_task_evidence(
-    transaction: &Transaction<'_>,
-    id: TaskEvidenceId,
-) -> Result<bool, StoreError> {
-    let deleted = transaction
-        .execute(
-            "DELETE FROM task_evidence WHERE id = ?1;",
-            params![id.as_i64()],
-        )
-        .map_err(|source| StoreError::Query {
-            operation: "delete_task_evidence",
-            source,
-        })?;
-    Ok(deleted > 0)
-}
-
 pub(crate) fn query_task_evidence(
     transaction: &Transaction<'_>,
     project_id: &ProjectId,

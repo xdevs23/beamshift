@@ -9,14 +9,16 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
     ApiErrorResponse, AuthorKindWire, BoardSnapshot, CreateMilestoneRequest, CreateTaskRequest,
-    MilestoneLane, MilestoneRecord, PatchField, StatusBuckets, SubTaskRecord, TaskRecord,
-    TaskStatusWire, TaskTrackWire, UpdateMilestoneRequest, UpdateTaskRequest,
+    MilestoneLane, MilestoneRecord, PatchField, StatusBuckets, SubTaskRecord, TaskEvidenceKindWire,
+    TaskEvidenceRecord, TaskRecord, TaskStatusWire, TaskTrackWire, UpdateMilestoneRequest,
+    UpdateTaskRequest,
 };
 use beamshift_core::board::{
     AuthorKind, BoardStore, BoardTextRejection, FieldPatch, Milestone, MilestoneId, MilestonePatch,
     NewMilestone, NewTask, ProjectBoard, Task, TaskId, TaskPatch, TaskStatus, TaskTrack,
     validate_board_description, validate_board_title,
 };
+use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
 use beamshift_core::project::ProjectId;
 use beamshift_store::StoreError;
 use tokio::task;
@@ -24,7 +26,6 @@ use tracing::error;
 
 use crate::board_comments_api::task_comment_to_record;
 use crate::board_drafts_api::board_draft_to_record;
-use crate::board_evidence_api::task_evidence_to_record;
 use crate::board_relations_api::{milestone_dependency_to_record, task_relation_to_record};
 use crate::board_requests_api::task_request_to_record;
 use crate::board_snippets_api::task_snippet_to_record;
@@ -535,5 +536,29 @@ fn push_to_bucket(buckets: &mut StatusBuckets, status: TaskStatus, record: TaskR
         TaskStatus::InProgress => buckets.in_progress.push(record),
         TaskStatus::InReview => buckets.in_review.push(record),
         TaskStatus::Done => buckets.done.push(record),
+    }
+}
+
+fn task_evidence_to_record(evidence: TaskEvidence) -> TaskEvidenceRecord {
+    TaskEvidenceRecord {
+        id: evidence.id.as_i64(),
+        task_id: evidence.task_id.as_i64(),
+        kind: evidence_kind_to_wire(evidence.kind),
+        title: evidence.title,
+        summary: evidence.summary,
+        reference: evidence.reference,
+        author_kind: author_kind_to_wire(evidence.author.kind()),
+        author_label: evidence.author.label().to_owned(),
+        created_at: evidence.created_at,
+        updated_at: evidence.updated_at,
+    }
+}
+
+const fn evidence_kind_to_wire(kind: TaskEvidenceKind) -> TaskEvidenceKindWire {
+    match kind {
+        TaskEvidenceKind::Command => TaskEvidenceKindWire::Command,
+        TaskEvidenceKind::File => TaskEvidenceKindWire::File,
+        TaskEvidenceKind::Link => TaskEvidenceKindWire::Link,
+        TaskEvidenceKind::Note => TaskEvidenceKindWire::Note,
     }
 }

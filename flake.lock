@@ -29,11 +29,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796805134,
-        "narHash": "sha256-cX7Bjy5EAVNZDcI0o+oJoAQHfdxes6uaFYQAAV2mbsQ=",
+        "lastModified": 1796950460,
+        "narHash": "sha256-j/SvIBAPgf5Ifp094L+0ezalQX6WK3FbG3hUDO0Brc0=",
         "owner": "xdevs23",
         "repo": "claude-code-10x",
-        "rev": "b64b505df59bd6777275f9c30e799a190c61d632",
+        "rev": "47c3f777cedbbd5b13c8e65fcfca4ae848b61b78",
         "type": "gitlab"
       },
       "original": {

@@ -4,15 +4,15 @@ use std::error::Error;
 use std::fmt;
 
 use beamshift_contracts::{
-    ApiErrorResponse, BoardDraftRecord, BoardSnapshot, CreateBoardDraftRequest,
-    CreateDirectoryRequest, CreateDirectoryResponse, CreateMilestoneDependencyRequest,
-    CreateMilestoneRequest, CreateProjectRequest, CreateTaskCommentRequest,
-    CreateTaskRelationRequest, CreateTaskRequest, CreateTaskSnippetRequest,
-    DecideBoardDraftRequest, DecideHostCommandRequest, ForkManagerContinuationRequest,
-    ForkManagerConversationResponse, FsBrowseResponse, HealthStatus, HostCommandRecord,
-    HostCommandSnapshotRecord, ManagerCatalogResponse, ManagerConversationResponse,
-    ManagerConversationSettingsDto, MilestoneDependencyRecord, MilestoneRecord,
-    OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
+    ApiErrorResponse, BoardDraftRecord, BoardSnapshot, CheckPathsRequest, CheckPathsResponse,
+    CreateBoardDraftRequest, CreateDirectoryRequest, CreateDirectoryResponse,
+    CreateMilestoneDependencyRequest, CreateMilestoneRequest, CreateProjectRequest,
+    CreateTaskCommentRequest, CreateTaskRelationRequest, CreateTaskRequest,
+    CreateTaskSnippetRequest, DecideBoardDraftRequest, DecideHostCommandRequest,
+    ForkManagerContinuationRequest, ForkManagerConversationResponse, FsBrowseResponse,
+    HealthStatus, HostCommandRecord, HostCommandSnapshotRecord, ManagerCatalogResponse,
+    ManagerConversationResponse, ManagerConversationSettingsDto, MilestoneDependencyRecord,
+    MilestoneRecord, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
     ResolveTaskRequestRequest, SendManagerMessageRequest, SendManagerMessageResponse,
     StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
     TaskRequestRecord, TaskSnippetRecord, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
@@ -159,6 +159,15 @@ pub async fn close_tab(tab_id: &str) -> Result<(), ClientApiError> {
     let encoded_id = encode_path_segment(tab_id);
     let url = format!("/api/tabs/{encoded_id}");
     send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn check_tab_paths(
+    tab_id: &str,
+    paths: Vec<String>,
+) -> Result<CheckPathsResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(tab_id);
+    let url = format!("/api/tabs/{encoded_id}/paths/check");
+    receive_json("POST", &url, &CheckPathsRequest { paths }).await
 }
 
 pub async fn stop_vm(vm_id: &str) -> Result<StopVmResponse, ClientApiError> {

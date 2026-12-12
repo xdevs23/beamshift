@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashSet;
+use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{
@@ -12,8 +15,12 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use beamshift_contracts::{
+    CheckPathsRequest, CheckPathsResponse, MAX_CHECK_PATH_BYTES, MAX_CHECK_PATHS_BATCH,
+    MAX_CHECK_PATHS_TOTAL_BYTES, ResolvedPathEntry,
+};
 use beamshift_core::project::{ProjectId, ProjectStore};
-use beamshift_core::terminal::TabId;
+use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner};
 use futures_util::stream;
 use serde::Deserialize;
 use tokio::fs::File;
@@ -21,6 +28,7 @@ use tokio::task;
 use tokio_util::io::ReaderStream;
 
 use crate::routes::ServerContext;
+use crate::vm_files::VmFileFailure;
 
 const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -80,9 +88,193 @@ pub async fn open_project_file(
             {
                 return response;
             }
+            if let Some(response) =
+                try_stream_from_host_tab(&context, query.tab.as_deref(), trimmed).await
+            {
+                return response;
+            }
             text_response(host_status, host_msg)
         }
     }
+}
+
+pub async fn check_tab_paths(
+    State(context): State<Arc<ServerContext>>,
+    AxumPath(tab_id): AxumPath<String>,
+    Json(payload): Json<CheckPathsRequest>,
+) -> Response {
+    let paths = filter_check_paths(payload.paths);
+    if paths.is_empty() {
+        return Json(CheckPathsResponse {
+            existing: Vec::new(),
+        })
+        .into_response();
+    }
+
+    let tab = match context.daemon.get_tab(&TabId::new(tab_id)).await {
+        Ok(Some(tab)) => tab,
+        Ok(None) => return text_response(StatusCode::NOT_FOUND, "Terminal tab not found."),
+        Err(_) => {
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to look up terminal tab.",
+            );
+        }
+    };
+
+    let cwd = match resolve_tab_cwd(&context, &tab).await {
+        Ok(cwd) => cwd,
+        Err((status, msg)) => return text_response(status, msg),
+    };
+    match tab.kind {
+        TabKind::Vm => {
+            let Some(vm_token) = context
+                .clipboard
+                .token_for_tab(&tab.id)
+                .filter(|token| context.vm_files.has_connected_vm(token))
+            else {
+                return text_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "VM path check unavailable.",
+                );
+            };
+            match context
+                .vm_files
+                .stat_in_vm(&vm_token, cwd.as_deref(), paths)
+                .await
+            {
+                Ok(existing) => Json(CheckPathsResponse { existing }).into_response(),
+                Err(failure) => {
+                    let (status, msg) = stat_failure_to_http(failure);
+                    text_response(status, msg)
+                }
+            }
+        }
+        TabKind::Local => {
+            match task::spawn_blocking(move || check_host_paths(cwd.as_deref(), &paths)).await {
+                Ok(existing) => Json(CheckPathsResponse { existing }).into_response(),
+                Err(_) => text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to check host paths.",
+                ),
+            }
+        }
+    }
+}
+
+const fn stat_failure_to_http(failure: VmFileFailure) -> (StatusCode, &'static str) {
+    match failure {
+        VmFileFailure::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "VM path check unavailable.",
+        ),
+        VmFileFailure::Timeout => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "Timed out waiting for VM path check.",
+        ),
+        VmFileFailure::NotFound
+        | VmFileFailure::NotFile
+        | VmFileFailure::Forbidden
+        | VmFileFailure::TooLarge
+        | VmFileFailure::Internal => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to check paths in VM.",
+        ),
+    }
+}
+
+fn filter_check_paths(raw_paths: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut total_bytes = 0_usize;
+    for path in raw_paths {
+        if out.len() >= MAX_CHECK_PATHS_BATCH {
+            break;
+        }
+        if path.is_empty()
+            || path.len() > MAX_CHECK_PATH_BYTES
+            || path.chars().any(char::is_control)
+            || seen.contains(&path)
+        {
+            continue;
+        }
+        let next_total = total_bytes.saturating_add(path.len());
+        if next_total > MAX_CHECK_PATHS_TOTAL_BYTES {
+            break;
+        }
+        total_bytes = next_total;
+        if seen.insert(path.clone()) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+async fn resolve_tab_cwd(
+    context: &ServerContext,
+    tab: &TabMeta,
+) -> Result<Option<String>, (StatusCode, &'static str)> {
+    match &tab.owner {
+        TabOwner::Project(project_id) => {
+            let store = Arc::clone(&context.store);
+            let id = project_id.clone();
+            let project = task::spawn_blocking(move || store.get_project(&id))
+                .await
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Failed to look up terminal project.",
+                    )
+                })?
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Failed to look up terminal project.",
+                    )
+                })?;
+            Ok(project.map(|record| record.root_path))
+        }
+        TabOwner::Scratch(session) => Ok(session.dir.to_str().map(str::to_owned)),
+    }
+}
+
+fn check_host_paths(cwd: Option<&str>, paths: &[String]) -> Vec<ResolvedPathEntry> {
+    let home = env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let cwd_path = cwd.filter(|value| !value.is_empty()).map(Path::new);
+    let mut existing = Vec::new();
+    for raw in paths {
+        let candidate = if let Some(rest) = raw.strip_prefix("~/") {
+            let Some(home_dir) = home.as_deref() else {
+                continue;
+            };
+            home_dir.join(rest)
+        } else if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            let Some(base) = cwd_path else {
+                continue;
+            };
+            base.join(raw)
+        };
+        let Ok(canonical) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&canonical) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if let Some(resolved) = canonical.to_str() {
+            existing.push(ResolvedPathEntry {
+                raw: raw.clone(),
+                resolved: resolved.to_owned(),
+            });
+        }
+    }
+    existing
 }
 
 pub async fn serve_project_file(
@@ -105,6 +297,17 @@ pub async fn serve_project_file(
         Err((status, msg)) => return text_response(status, msg),
     };
 
+    let force_download = query.download.unwrap_or(0) != 0 || !is_inline_asset(&canonical_target);
+    stream_local_file(canonical_target, force_download).await
+}
+
+async fn stream_local_file(canonical_target: PathBuf, force_download: bool) -> Response {
+    let Ok(pre_meta) = tokio::fs::metadata(&canonical_target).await else {
+        return text_response(StatusCode::NOT_FOUND, "File not found.");
+    };
+    if !pre_meta.is_file() {
+        return text_response(StatusCode::BAD_REQUEST, "Path is not a regular file.");
+    }
     let Ok(file) = File::open(&canonical_target).await else {
         return text_response(StatusCode::NOT_FOUND, "File not found.");
     };
@@ -115,7 +318,6 @@ pub async fn serve_project_file(
         return text_response(StatusCode::BAD_REQUEST, "Path is not a regular file.");
     }
 
-    let force_download = query.download.unwrap_or(0) != 0 || !is_inline_asset(&canonical_target);
     let size = meta.len();
     if !force_download && size > MAX_PREVIEW_BYTES {
         return text_response(
@@ -141,6 +343,31 @@ pub async fn serve_project_file(
         content_type,
         force_download.then_some(filename),
     )
+}
+
+async fn try_stream_from_host_tab(
+    context: &ServerContext,
+    tab_param: Option<&str>,
+    path: &str,
+) -> Option<Response> {
+    let tab_id = tab_param.map(str::trim).filter(|id| !id.is_empty())?;
+    let tab = context
+        .daemon
+        .get_tab(&TabId::new(tab_id.to_owned()))
+        .await
+        .ok()??;
+    if tab.kind != TabKind::Local {
+        return None;
+    }
+    let target = path.to_owned();
+    let canonical = task::spawn_blocking(move || fs::canonicalize(&target))
+        .await
+        .ok()?;
+    let Ok(canonical_target) = canonical else {
+        return Some(text_response(StatusCode::NOT_FOUND, "File not found."));
+    };
+    let force_download = !is_preview_on_click(&canonical_target);
+    Some(stream_local_file(canonical_target, force_download).await)
 }
 
 async fn try_stream_from_vm(

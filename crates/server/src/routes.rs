@@ -108,6 +108,10 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
             "/api/tabs/{id}/attachments",
             post(attachments_api::upload_attachment),
         )
+        .route(
+            "/api/tabs/{id}/paths/check",
+            post(files_api::check_tab_paths),
+        )
         .route("/api/voice/status", get(voice_api::voice_status))
         .route("/api/fs/browse", get(api::browse_fs))
         .route("/api/fs/mkdir", post(api::create_fs_directory))
@@ -173,6 +177,10 @@ fn vm_bridge_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/vm-files/done/{request_id}",
             post(vm_files::receive_upload_done),
+        )
+        .route(
+            "/api/vm-files/stat/{request_id}",
+            post(vm_files::receive_stat_results),
         )
         .route(
             "/mcp",

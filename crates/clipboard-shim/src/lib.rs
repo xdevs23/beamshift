@@ -12,11 +12,13 @@ use std::time::Duration;
 
 mod mcp_client;
 mod vm_file_receive;
+mod vm_file_stat;
 
 pub use mcp_client::run_mcp_stdio;
 pub use vm_file_receive::{
     UploadFileName, VmFileWriteRequest, receive_file_from_bridge, remove_leftover_partial_uploads,
 };
+pub use vm_file_stat::{VmFileStatRequest, stat_paths_for_bridge};
 
 const DEFAULT_CONFIG_PATH: &str = "/run/isolated-vm-host/beamshift-clipboard.json";
 const CONFIG_ENV_VAR: &str = "BEAMSHIFT_CLIPBOARD_CONFIG";
@@ -26,7 +28,8 @@ const FILE_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 512;
-const MAX_POLL_BODY_BYTES: u64 = 64 * 1024;
+const MAX_POLL_BODY_BYTES: u64 = 1024 * 1024;
+const MAX_JSON_NESTING_DEPTH: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct ClipboardConfig {
@@ -59,12 +62,14 @@ pub struct VmFileRequest {
 pub enum VmFileCommand {
     Read(VmFileRequest),
     Write(VmFileWriteRequest),
+    Stat(VmFileStatRequest),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VmFileAction {
     Read,
     Write,
+    Stat,
 }
 
 impl FromStr for VmFileAction {
@@ -74,6 +79,7 @@ impl FromStr for VmFileAction {
         match raw {
             "read" => Ok(Self::Read),
             "write" => Ok(Self::Write),
+            "stat" => Ok(Self::Stat),
             other => Err(ShimError::Protocol {
                 detail: format!("poll response has unknown action {other:?}"),
             }),
@@ -384,6 +390,19 @@ fn parse_vm_file_command(text: &str) -> Result<VmFileCommand, ShimError> {
             Ok(VmFileCommand::Write(VmFileWriteRequest {
                 request_id,
                 filename,
+            }))
+        }
+        VmFileAction::Stat => {
+            let cwd = extract_json_string_field(text, "cwd");
+            let paths = extract_json_string_array_field(text, "paths").ok_or_else(|| {
+                ShimError::Protocol {
+                    detail: String::from("poll response missing paths"),
+                }
+            })?;
+            Ok(VmFileCommand::Stat(VmFileStatRequest {
+                request_id,
+                cwd,
+                paths,
             }))
         }
     }
@@ -1002,24 +1021,214 @@ fn parse_http_url(raw: &str) -> Result<ParsedUrl, ShimError> {
 }
 
 fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
+    let val_idx = find_json_field_value(json, key)?;
+    let (value, _) = parse_json_string(json, val_idx)?;
+    Some(value)
+}
+
+fn extract_json_string_array_field(json: &str, key: &str) -> Option<Vec<String>> {
     let bytes = json.as_bytes();
-    let mut idx = 0;
+    let mut idx = find_json_field_value(json, key)?;
+    if *bytes.get(idx)? != b'[' {
+        return None;
+    }
+    idx = skip_json_ws(bytes, idx + 1);
+    let mut items = Vec::new();
+    if idx < bytes.len() && bytes[idx] == b']' {
+        return Some(items);
+    }
     while idx < bytes.len() {
-        if bytes[idx] == b'"' {
-            let (parsed_key, next_idx) = parse_json_string(json, idx)?;
-            idx = skip_json_ws(bytes, next_idx);
-            if idx < bytes.len() && bytes[idx] == b':' {
-                idx = skip_json_ws(bytes, idx + 1);
-                if parsed_key == key && idx < bytes.len() && bytes[idx] == b'"' {
-                    let (value, _) = parse_json_string(json, idx)?;
-                    return Some(value);
-                }
-            }
-        } else {
-            idx += 1;
+        let (item, next_idx) = parse_json_string(json, idx)?;
+        items.push(item);
+        idx = skip_json_ws(bytes, next_idx);
+        match bytes.get(idx).copied() {
+            Some(b',') => idx = skip_json_ws(bytes, idx + 1),
+            Some(b']') => return Some(items),
+            _ => return None,
         }
     }
     None
+}
+
+fn find_json_field_value(json: &str, key: &str) -> Option<usize> {
+    let bytes = json.as_bytes();
+    let mut idx = skip_json_ws(bytes, 0);
+    if *bytes.get(idx)? != b'{' {
+        return None;
+    }
+    idx = skip_json_ws(bytes, idx + 1);
+    if idx < bytes.len() && bytes[idx] == b'}' {
+        return None;
+    }
+    while idx < bytes.len() {
+        let (parsed_key, next_idx) = parse_json_string(json, idx)?;
+        idx = skip_json_ws(bytes, next_idx);
+        if *bytes.get(idx)? != b':' {
+            return None;
+        }
+        idx = skip_json_ws(bytes, idx + 1);
+        if parsed_key == key {
+            return Some(idx);
+        }
+        idx = skip_json_value(json, idx)?;
+        idx = skip_json_ws(bytes, idx);
+        match bytes.get(idx).copied() {
+            Some(b',') => idx = skip_json_ws(bytes, idx + 1),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn skip_json_value(json: &str, start: usize) -> Option<usize> {
+    let bytes = json.as_bytes();
+    let mut idx = skip_json_ws(bytes, start);
+    let mut stack: Vec<u8> = Vec::new();
+
+    loop {
+        idx = skip_json_ws(bytes, idx);
+        match *bytes.get(idx)? {
+            b'"' => {
+                let (_, next_idx) = parse_json_string(json, idx)?;
+                idx = next_idx;
+            }
+            b'[' => {
+                if stack.len() >= MAX_JSON_NESTING_DEPTH {
+                    return None;
+                }
+                idx = skip_json_ws(bytes, idx + 1);
+                if bytes.get(idx) == Some(&b']') {
+                    idx += 1;
+                } else {
+                    stack.push(b'[');
+                    continue;
+                }
+            }
+            b'{' => {
+                if stack.len() >= MAX_JSON_NESTING_DEPTH {
+                    return None;
+                }
+                idx = skip_json_ws(bytes, idx + 1);
+                if bytes.get(idx) == Some(&b'}') {
+                    idx += 1;
+                } else {
+                    idx = skip_object_key_colon(json, bytes, idx)?;
+                    stack.push(b'{');
+                    continue;
+                }
+            }
+            b't' | b'f' | b'n' => {
+                idx = skip_json_literal(bytes, idx)?;
+            }
+            b'-' | b'0'..=b'9' => {
+                idx = skip_json_number(bytes, idx)?;
+            }
+            _ => return None,
+        }
+
+        loop {
+            let Some(&container) = stack.last() else {
+                return Some(idx);
+            };
+            idx = skip_json_ws(bytes, idx);
+            match (container, bytes.get(idx).copied()) {
+                (b'[', Some(b',')) => {
+                    idx = skip_json_ws(bytes, idx + 1);
+                    break;
+                }
+                (b'[', Some(b']')) => {
+                    if stack.pop() != Some(b'[') {
+                        return None;
+                    }
+                    idx += 1;
+                }
+                (b'{', Some(b',')) => {
+                    idx = skip_object_key_colon(json, bytes, skip_json_ws(bytes, idx + 1))?;
+                    break;
+                }
+                (b'{', Some(b'}')) => {
+                    if stack.pop() != Some(b'{') {
+                        return None;
+                    }
+                    idx += 1;
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn skip_object_key_colon(json: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    let (_, after_key) = parse_json_string(json, start)?;
+    let colon_idx = skip_json_ws(bytes, after_key);
+    if bytes.get(colon_idx) != Some(&b':') {
+        return None;
+    }
+    Some(skip_json_ws(bytes, colon_idx + 1))
+}
+
+fn skip_json_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    let rest = bytes.get(start..)?;
+    let len = if rest.starts_with(b"true") {
+        4
+    } else if rest.starts_with(b"false") {
+        5
+    } else if rest.starts_with(b"null") {
+        4
+    } else {
+        return None;
+    };
+    let end = start + len;
+    bytes
+        .get(end)
+        .is_none_or(|&byte| is_json_value_terminator(byte))
+        .then_some(end)
+}
+
+fn skip_json_number(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut idx = start;
+    if bytes.get(idx) == Some(&b'-') {
+        idx += 1;
+    }
+    match *bytes.get(idx)? {
+        b'0' => idx += 1,
+        b'1'..=b'9' => {
+            idx += 1;
+            while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+                idx += 1;
+            }
+        }
+        _ => return None,
+    }
+    if bytes.get(idx) == Some(&b'.') {
+        idx += 1;
+        if !bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+            idx += 1;
+        }
+    }
+    if matches!(bytes.get(idx), Some(b'e' | b'E')) {
+        idx += 1;
+        if matches!(bytes.get(idx), Some(b'+' | b'-')) {
+            idx += 1;
+        }
+        if !bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+            idx += 1;
+        }
+    }
+    bytes
+        .get(idx)
+        .is_none_or(|&byte| is_json_value_terminator(byte))
+        .then_some(idx)
+}
+
+const fn is_json_value_terminator(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}')
 }
 
 fn skip_json_ws(bytes: &[u8], mut idx: usize) -> usize {

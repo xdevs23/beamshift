@@ -592,6 +592,7 @@
               wantedBy = [ "multi-user.target" ];
               after = [ "isolated-vm-setup.service" "network.target" ];
               unitConfig.ConditionPathExists = "/run/isolated-vm-host/beamshift-clipboard.json";
+              environment.HOME = "/root";
               serviceConfig = {
                 ExecStart = "${shim}/bin/beamshift-vm-filesd";
                 Restart = "always";

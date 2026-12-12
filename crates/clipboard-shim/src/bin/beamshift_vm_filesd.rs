@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use beamshift_clipboard_shim::{
     ClipboardConfig, VmFileCommand, load_config, poll_vm_file_command, receive_file_from_bridge,
-    remove_leftover_partial_uploads, stream_file_to_bridge,
+    remove_leftover_partial_uploads, stat_paths_for_bridge, stream_file_to_bridge,
 };
 
 const RETRY_BACKOFF: Duration = Duration::from_secs(2);
@@ -40,6 +40,7 @@ fn run_vm_file_command(config: &ClipboardConfig, command: &VmFileCommand) {
     let outcome = match command {
         VmFileCommand::Read(request) => stream_file_to_bridge(config, request),
         VmFileCommand::Write(request) => receive_file_from_bridge(config, request),
+        VmFileCommand::Stat(request) => stat_paths_for_bridge(config, request),
     };
     if let Err(err) = outcome {
         eprintln!("beamshift-vm-filesd: {err}");

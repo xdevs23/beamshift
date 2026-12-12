@@ -163,6 +163,7 @@ impl TouchGesture {
 
     fn begin(&self, event: &TouchEvent) {
         self.cancel_long_press();
+        self.grid.borrow_mut().path_checks.clear_pending_tap_open();
         let Some((x, y)) = single_touch_point(event) else {
             self.grid.borrow_mut().touch.phase = TouchPhase::MultiTouch;
             return;

@@ -20,8 +20,10 @@ use uuid::Uuid;
 use crate::clipboard::ClipboardBroker;
 use crate::routes::ServerContext;
 
+mod stat;
 mod upload;
 
+pub use stat::receive_stat_results;
 pub use upload::{VmUploadFailure, receive_upload_done, receive_upload_stream};
 
 const POLL_HOLD_TIMEOUT: Duration = Duration::from_secs(25);
@@ -45,6 +47,12 @@ enum VmFileCommand {
     Write {
         request_id: String,
         filename: String,
+    },
+    Stat {
+        request_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        paths: Vec<String>,
     },
 }
 
@@ -101,6 +109,7 @@ pub struct VmFileBroker {
     queues: Mutex<HashMap<String, VmQueue>>,
     pending: Mutex<HashMap<String, PendingVmFile>>,
     uploads: Mutex<HashMap<String, upload::PendingVmUpload>>,
+    stats: Mutex<HashMap<String, stat::PendingVmStat>>,
 }
 
 impl Default for VmFileBroker {
@@ -116,6 +125,7 @@ impl VmFileBroker {
             queues: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             uploads: Mutex::new(HashMap::new()),
+            stats: Mutex::new(HashMap::new()),
         }
     }
 
@@ -151,14 +161,9 @@ impl VmFileBroker {
         request_id: &str,
         presented_token: &str,
     ) -> Result<PendingVmFile, StatusCode> {
-        let mut map = lock_unpoison(&self.pending);
-        let Some(entry) = map.get(request_id) else {
-            return Err(StatusCode::NOT_FOUND);
-        };
-        if !ClipboardBroker::tokens_equal(&entry.expected_token, presented_token) {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        map.remove(request_id).ok_or(StatusCode::NOT_FOUND)
+        take_authorized_entry(&self.pending, request_id, presented_token, |entry| {
+            &entry.expected_token
+        })
     }
 
     pub async fn fetch_from_vm(
@@ -207,12 +212,9 @@ pub async fn poll_requests(
     headers: HeaderMap,
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
-    let Some(token) = extract_bearer_token(&headers) else {
+    let Some(token) = authorized_vm_token(&headers, &context.clipboard) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if !context.clipboard.is_valid_token(token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
 
     let rx_arc = context.vm_files.receiver_for_vm(token);
     let mut rx = rx_arc.lock().await;
@@ -232,12 +234,10 @@ pub async fn upload_stream(
     AxumPath(request_id): AxumPath<String>,
     request: Request,
 ) -> Response {
-    let Some(token) = extract_bearer_token(request.headers()).map(str::to_owned) else {
+    let Some(token) = authorized_vm_token(request.headers(), &context.clipboard).map(str::to_owned)
+    else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if !context.clipboard.is_valid_token(&token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
 
     let pending = match context.vm_files.take_pending(&request_id, &token) {
         Ok(entry) => entry,
@@ -317,6 +317,38 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
     let token = raw.strip_prefix("Bearer ")?.trim();
     (!token.is_empty()).then_some(token)
+}
+
+fn authorized_vm_token<'headers>(
+    headers: &'headers HeaderMap,
+    clipboard: &ClipboardBroker,
+) -> Option<&'headers str> {
+    extract_bearer_token(headers).filter(|token| clipboard.is_valid_token(token))
+}
+
+fn authorize_pending_entry<T>(
+    map: &HashMap<String, T>,
+    request_id: &str,
+    presented_token: &str,
+    expected_token: impl FnOnce(&T) -> &str,
+) -> Result<(), StatusCode> {
+    let entry = map.get(request_id).ok_or(StatusCode::FORBIDDEN)?;
+    if ClipboardBroker::tokens_equal(expected_token(entry), presented_token) {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
+fn take_authorized_entry<T>(
+    mutex: &Mutex<HashMap<String, T>>,
+    request_id: &str,
+    presented_token: &str,
+    expected_token: impl FnOnce(&T) -> &str,
+) -> Result<T, StatusCode> {
+    let mut map = lock_unpoison(mutex);
+    authorize_pending_entry(&map, request_id, presented_token, expected_token)?;
+    map.remove(request_id).ok_or(StatusCode::FORBIDDEN)
 }
 
 pub(crate) fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {

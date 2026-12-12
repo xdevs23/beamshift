@@ -24,7 +24,7 @@ use crate::attachment_drop::{FileDropOverlay, FileDropZone};
 use crate::attachments::AttachmentController;
 use crate::clipboard::{self, BrowserClipboard, PasteMode};
 use crate::float_convert::{float_to_u16, float_to_u32};
-use crate::links::{self, LinkHit, LinkTarget};
+use crate::links::{self, LinkHit, LinkStyle, LinkTarget};
 use crate::mobile_keys::{
     MobileExtraKey, MobileKeyAction, MobileKeysBar, MobileModifiers, ModifierFlags,
 };
@@ -34,6 +34,7 @@ use crate::voice::VoiceController;
 
 mod canvas_cursor;
 mod osc52_copy;
+mod path_cache;
 mod pending_pastes;
 mod touch_gesture;
 mod touch_selection;
@@ -41,6 +42,7 @@ mod window_clipboard_events;
 
 use canvas_cursor::CanvasCursorState;
 use osc52_copy::Osc52ClipboardWriter;
+use path_cache::{PathCheckState, PathScanScheduler, probe_candidates, probe_tap_at_cell};
 use pending_pastes::{PendingPastes, flush_pending_pastes, queue_or_send_pasted_text};
 use touch_gesture::TouchGestureState;
 use touch_selection::{TouchSelectionLayout, TouchSelectionOverlay};
@@ -139,6 +141,9 @@ impl SelectionState {
 #[derive(Debug, Clone, Default)]
 struct LinkInteractionState {
     hovered: Option<LinkHit>,
+    pointer_cell: Option<CellPos>,
+    last_hover_cell: Option<CellPos>,
+    last_hover_shift: bool,
     pending_click: Option<(CellPos, LinkTarget)>,
     suppress_click: bool,
 }
@@ -160,6 +165,7 @@ struct TermGridState {
     last_mouse_cell: Option<CellPos>,
     selection: Option<SelectionState>,
     links: LinkInteractionState,
+    path_checks: PathCheckState,
     touch_selection_layout: RwSignal<Option<TouchSelectionLayout>>,
     canvas_cursor: CanvasCursorState,
 }
@@ -191,6 +197,7 @@ impl TermGridState {
             last_mouse_cell: None,
             selection: None,
             links: LinkInteractionState::default(),
+            path_checks: PathCheckState::default(),
             touch_selection_layout,
             canvas_cursor,
         }
@@ -202,6 +209,9 @@ impl TermGridState {
     }
 
     fn set_selection(&mut self, next: Option<SelectionState>) {
+        if next.is_some() {
+            self.path_checks.clear_pending_tap_open();
+        }
         self.selection = next;
         self.canvas_cursor
             .publish_selection_dragging(next.is_some_and(|sel| sel.dragging));
@@ -482,8 +492,7 @@ pub fn TerminalStage(
         hovered_url: set_hovered_url,
         retry_rev: set_term_retry_rev,
     };
-
-    let reconnect = setup_terminal_effects(
+    let (reconnect, path_scanner) = setup_terminal_effects(
         tab_id,
         theme,
         (reconnect_rev, term_retry_rev),
@@ -531,6 +540,7 @@ pub fn TerminalStage(
                         modifiers=modifiers
                         grid=grid
                         conn=conn
+                        path_scanner=path_scanner
                         tab_id=tab_id
                         on_backdrop_click=on_backdrop_click
                         hovered_url=hovered_url
@@ -620,6 +630,7 @@ fn TerminalCanvas(
     modifiers: MobileModifiers,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    path_scanner: StoredValue<Rc<RefCell<PathScanScheduler>>, LocalStorage>,
     tab_id: Memo<Option<String>>,
     on_backdrop_click: Callback<()>,
     hovered_url: ReadSignal<Option<String>>,
@@ -646,9 +657,13 @@ fn TerminalCanvas(
             on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
             on:wheel=move |event| handle_wheel_event(&event, canvas_ref, grid, conn)
             on:mousedown=move |event| handle_mouse_down(&event, canvas_ref, paste_ref, grid, conn)
-            on:mousemove=move |event| handle_mouse_move(&event, canvas_ref, grid, conn, set_hovered_url)
+            on:mousemove=move |event| {
+                handle_mouse_move(&event, canvas_ref, grid, conn, path_scanner, set_hovered_url);
+            }
             on:mouseleave=move |_| handle_mouse_leave(canvas_ref, grid, set_hovered_url)
-            on:click=move |event| handle_canvas_click(&event, canvas_ref, grid, tab_id, on_backdrop_click)
+            on:click=move |event| {
+                handle_canvas_click(&event, canvas_ref, grid, path_scanner, tab_id, on_backdrop_click);
+            }
             on:dblclick=move |event| handle_dblclick(&event, canvas_ref, grid)
             on:contextmenu=move |event| {
                 let owns_context_menu = grid.with_value(|state| {
@@ -734,6 +749,11 @@ fn TerminalOverlays(
     }
 }
 
+type TerminalControllers = (
+    StoredValue<Rc<RefCell<TermReconnectState>>, LocalStorage>,
+    StoredValue<Rc<RefCell<PathScanScheduler>>, LocalStorage>,
+);
+
 fn setup_terminal_effects(
     tab_id: Memo<Option<String>>,
     theme: ReadSignal<ThemeMode>,
@@ -742,13 +762,18 @@ fn setup_terminal_effects(
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
     ui: TermUiSignals,
-) -> StoredValue<Rc<RefCell<TermReconnectState>>, LocalStorage> {
+) -> TerminalControllers {
     let (reconnect_rev, term_retry_rev) = sync_revs;
     let canvas_ref = paste_ctx.canvas_ref;
     let browser_clipboard = paste_ctx.clipboard;
     let reconnect = StoredValue::new_local(TermReconnectState::new_shared(
         grid.get_value(),
         ui.retry_rev,
+    ));
+    let path_scanner = StoredValue::new_local(PathScanScheduler::new_shared(
+        canvas_ref,
+        grid.get_value(),
+        ui.hovered_url,
     ));
     let osc52_copies = StoredValue::new_local(Osc52ClipboardWriter::default());
 
@@ -776,13 +801,14 @@ fn setup_terminal_effects(
         if same_tab {
             reconnect.with_value(|state| state.borrow_mut().clear_timers());
         } else {
-            ui.exited_code.set(None);
-            ui.hovered_url.set(None);
-            reconnect.with_value(|state| state.borrow_mut().reset_for_tab());
-            paste_ctx.clear_captured_clipboard();
-            if is_touch_primary() {
-                blur_terminal_input(paste_ctx.paste_ref);
-            }
+            reset_terminal_for_tab_switch(
+                ui,
+                paste_ctx,
+                reconnect,
+                path_scanner,
+                grid,
+                current_tab.clone(),
+            );
         }
 
         conn.with_value(|slot| {
@@ -804,6 +830,7 @@ fn setup_terminal_effects(
                     is_reconnect: same_tab,
                     ui,
                     osc52_copies: osc52_copies.get_value(),
+                    path_scanner: path_scanner.get_value(),
                 },
             );
             if live.is_none() {
@@ -833,6 +860,7 @@ fn setup_terminal_effects(
 
     on_cleanup(move || {
         reconnect.with_value(|state| state.borrow_mut().teardown());
+        path_scanner.with_value(|state| state.borrow_mut().teardown());
         conn.with_value(|slot| {
             if let Some(old) = slot.borrow_mut().take() {
                 old.close();
@@ -840,7 +868,26 @@ fn setup_terminal_effects(
         });
     });
 
-    reconnect
+    (reconnect, path_scanner)
+}
+
+fn reset_terminal_for_tab_switch(
+    ui: TermUiSignals,
+    paste_ctx: PasteCtx,
+    reconnect: StoredValue<Rc<RefCell<TermReconnectState>>, LocalStorage>,
+    path_scanner: StoredValue<Rc<RefCell<PathScanScheduler>>, LocalStorage>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    next_tab: Option<String>,
+) {
+    ui.exited_code.set(None);
+    ui.hovered_url.set(None);
+    reconnect.with_value(|state| state.borrow_mut().reset_for_tab());
+    path_scanner.with_value(|state| state.borrow_mut().cancel());
+    grid.with_value(|state| state.borrow_mut().path_checks.reset_for_tab(next_tab));
+    paste_ctx.clear_captured_clipboard();
+    if is_touch_primary() {
+        blur_terminal_input(paste_ctx.paste_ref);
+    }
 }
 
 fn focus_terminal_input(paste_ref: NodeRef<html::Div>) {
@@ -1073,6 +1120,7 @@ fn send_sink_input(
         return;
     };
     let data = encode(mods);
+    grid.borrow_mut().path_checks.clear_pending_tap_open();
     clear_grid_selection(canvas_ref, &grid);
     send_or_report_dropped(&conn, &TermClientMessage::Input { data });
 }
@@ -1128,6 +1176,7 @@ fn handle_keydown_event(
         }
         event.prevent_default();
         event.stop_propagation();
+        grid.with_value(|state| state.borrow_mut().path_checks.clear_pending_tap_open());
         clear_selection_if_present(paste_ctx.canvas_ref, grid);
         send_terminal_message(conn, &TermClientMessage::Input { data: encoded });
     }
@@ -1343,6 +1392,34 @@ fn send_scroll_steps(
     send_or_report_dropped(conn, &msg);
 }
 
+fn find_interactive_link_at(state: &TermGridState, pos: CellPos) -> Option<LinkHit> {
+    inspect_interactive_link_at(state, pos).0
+}
+
+fn inspect_interactive_link_at(
+    state: &TermGridState,
+    pos: CellPos,
+) -> (Option<LinkHit>, Vec<String>) {
+    if let Some(hit) = links::find_link_at(
+        &state.lines,
+        state.cols,
+        state.modes.alt_screen(),
+        pos.row,
+        pos.col,
+    ) {
+        return (Some(hit), Vec::new());
+    }
+    let inspection = links::inspect_path_at(
+        &state.lines,
+        state.cols,
+        state.modes.alt_screen(),
+        pos.row,
+        pos.col,
+        state.path_checks.resolved(),
+    );
+    (inspection.hit, inspection.uncached_candidates)
+}
+
 fn handle_mouse_down(
     event: &MouseEvent,
     canvas_ref: NodeRef<html::Canvas>,
@@ -1359,10 +1436,11 @@ fn handle_mouse_down(
     publish_event_shift_held(event, grid);
 
     let (modes, pos, hit_link) = grid.with_value(|state| {
-        let guard = state.borrow();
+        let mut guard = state.borrow_mut();
+        guard.path_checks.clear_pending_tap_open();
         let pos = event_to_cell(&canvas, &guard, event.client_x(), event.client_y());
         let hit = if btn == 0 && !event.shift_key() {
-            links::find_link_at(&guard.lines, guard.cols, pos.row, pos.col).map(|item| item.target)
+            find_interactive_link_at(&guard, pos).map(|item| item.target)
         } else {
             None
         };
@@ -1492,52 +1570,86 @@ fn handle_mouse_move(
     canvas_ref: NodeRef<html::Canvas>,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    path_scanner: StoredValue<Rc<RefCell<PathScanScheduler>>, LocalStorage>,
     set_hovered_url: WriteSignal<Option<String>>,
 ) {
     let Some(canvas) = canvas_ref.get_untracked() else {
         return;
     };
     publish_event_shift_held(event, grid);
-    let (modes, pos, needs_paint, next_hover_url, motion_btn) = grid.with_value(|state| {
-        let mut guard = state.borrow_mut();
-        let pos = event_to_cell(&canvas, &guard, event.client_x(), event.client_y());
-        if let Some(mut sel) = guard.selection
-            && sel.dragging
-        {
-            if sel.active != pos {
-                sel.active = pos;
-                sel.has_range = sel.anchor != sel.active;
-                guard.set_selection(Some(sel));
-                guard.links.pending_click = None;
-                let hover_cleared = guard.links.hovered.take().is_some();
-                return (guard.modes, pos, true, hover_cleared.then_some(None), None);
+    let (modes, pos, needs_paint, next_hover_url, motion_btn, probe_list) =
+        grid.with_value(|state| {
+            let mut guard = state.borrow_mut();
+            let pos = event_to_cell(&canvas, &guard, event.client_x(), event.client_y());
+            let shift = event.shift_key();
+            guard.links.pointer_cell = Some(pos);
+            if let Some(mut sel) = guard.selection
+                && sel.dragging
+            {
+                guard.links.last_hover_cell = None;
+                if sel.active != pos {
+                    sel.active = pos;
+                    sel.has_range = sel.anchor != sel.active;
+                    guard.set_selection(Some(sel));
+                    guard.links.pending_click = None;
+                    let hover_cleared = guard.links.hovered.take().is_some();
+                    return (
+                        guard.modes,
+                        pos,
+                        true,
+                        hover_cleared.then_some(None),
+                        None,
+                        Vec::new(),
+                    );
+                }
+                return (guard.modes, pos, false, None, None, Vec::new());
             }
-            return (guard.modes, pos, false, None, None);
-        }
 
-        let next_link = if event.shift_key() {
-            None
-        } else {
-            links::find_link_at(&guard.lines, guard.cols, pos.row, pos.col)
-        };
-        let (hover_changed, hover_update) = if guard.links.hovered == next_link {
-            (false, None)
-        } else {
-            let label = next_link.as_ref().map(|item| item.target.display_label());
-            guard.links.hovered = next_link;
-            (true, Some(label))
-        };
+            let hover_unchanged =
+                guard.links.last_hover_cell == Some(pos) && guard.links.last_hover_shift == shift;
+            let (hover_changed, hover_update, probe_list) = if hover_unchanged {
+                (false, None, Vec::new())
+            } else {
+                guard.links.last_hover_cell = Some(pos);
+                guard.links.last_hover_shift = shift;
+                let (next_link, candidates) = if shift {
+                    (None, Vec::new())
+                } else {
+                    inspect_interactive_link_at(&guard, pos)
+                };
+                if guard.links.hovered == next_link {
+                    (false, None, candidates)
+                } else {
+                    let label = next_link.as_ref().map(|item| item.target.display_label());
+                    guard.links.hovered = next_link;
+                    (true, Some(label), candidates)
+                }
+            };
 
-        let wants_motion = guard.modes.mouse_reporting()
-            && (guard.modes.mouse_motion()
-                || (guard.modes.mouse_drag() && guard.mouse_button_down.is_some()));
-        if wants_motion && guard.last_mouse_cell != Some(pos) {
-            guard.last_mouse_cell = Some(pos);
-            let btn = guard.mouse_button_down.unwrap_or(3);
-            return (guard.modes, pos, hover_changed, hover_update, Some(btn));
-        }
-        (guard.modes, pos, hover_changed, hover_update, None)
-    });
+            let wants_motion = guard.modes.mouse_reporting()
+                && (guard.modes.mouse_motion()
+                    || (guard.modes.mouse_drag() && guard.mouse_button_down.is_some()));
+            if wants_motion && guard.last_mouse_cell != Some(pos) {
+                guard.last_mouse_cell = Some(pos);
+                let btn = guard.mouse_button_down.unwrap_or(3);
+                return (
+                    guard.modes,
+                    pos,
+                    hover_changed,
+                    hover_update,
+                    Some(btn),
+                    probe_list,
+                );
+            }
+            (
+                guard.modes,
+                pos,
+                hover_changed,
+                hover_update,
+                None,
+                probe_list,
+            )
+        });
 
     if let Some(url_opt) = next_hover_url {
         set_hovered_url.set(url_opt);
@@ -1545,6 +1657,10 @@ fn handle_mouse_move(
 
     if needs_paint {
         grid.with_value(|state| paint_canvas(&canvas, &state.borrow()));
+    }
+
+    if !probe_list.is_empty() {
+        path_scanner.with_value(|scanner| probe_candidates(scanner, probe_list));
     }
 
     if let Some(btn) = motion_btn {
@@ -1575,7 +1691,12 @@ fn handle_mouse_leave(
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     set_hovered_url: WriteSignal<Option<String>>,
 ) {
-    let cleared = grid.with_value(|state| state.borrow_mut().links.hovered.take().is_some());
+    let cleared = grid.with_value(|state| {
+        let mut guard = state.borrow_mut();
+        guard.links.pointer_cell = None;
+        guard.links.last_hover_cell = None;
+        guard.links.hovered.take().is_some()
+    });
     if cleared {
         set_hovered_url.set(None);
         if let Some(canvas) = canvas_ref.get_untracked() {
@@ -1588,34 +1709,42 @@ fn handle_canvas_click(
     event: &MouseEvent,
     canvas_ref: NodeRef<html::Canvas>,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    path_scanner: StoredValue<Rc<RefCell<PathScanScheduler>>, LocalStorage>,
     tab_id: Memo<Option<String>>,
     on_backdrop_click: Callback<()>,
 ) {
     let Some(canvas) = canvas_ref.get_untracked() else {
         return;
     };
-    let target_link = grid.with_value(|state| {
+    let (target_link, tap_probe) = grid.with_value(|state| {
         let mut guard = state.borrow_mut();
         if guard.links.suppress_click {
             guard.links.suppress_click = false;
             guard.links.pending_click = None;
-            return None;
+            return (None, None);
         }
         if event.shift_key() {
             guard.links.pending_click = None;
-            return None;
+            return (None, None);
         }
         let pos = event_to_cell(&canvas, &guard, event.client_x(), event.client_y());
         let pending = guard.links.pending_click.take();
         if let Some((down_pos, target)) = pending
             && down_pos == pos
         {
-            return Some(target);
+            return (Some(target), None);
         }
         if guard.selection.is_some_and(|sel| sel.has_range) {
-            return None;
+            return (None, None);
         }
-        links::find_link_at(&guard.lines, guard.cols, pos.row, pos.col).map(|item| item.target)
+        let (hit, candidates) = inspect_interactive_link_at(&guard, pos);
+        if let Some(item) = hit {
+            (Some(item.target), None)
+        } else if candidates.is_empty() {
+            (None, None)
+        } else {
+            (None, Some((pos, candidates)))
+        }
     });
 
     if let Some(target) = target_link {
@@ -1624,6 +1753,8 @@ fn handle_canvas_click(
         on_backdrop_click.run(());
         let active_tab = tab_id.get_untracked();
         open_link_target(&target, active_tab.as_deref());
+    } else if let Some((pos, candidates)) = tap_probe {
+        path_scanner.with_value(|scanner| probe_tap_at_cell(scanner, pos, candidates));
     }
 }
 
@@ -1929,6 +2060,7 @@ struct TermConnectOptions {
     is_reconnect: bool,
     ui: TermUiSignals,
     osc52_copies: Osc52ClipboardWriter,
+    path_scanner: Rc<RefCell<PathScanScheduler>>,
 }
 
 fn connect_terminal_socket(
@@ -1988,6 +2120,7 @@ fn connect_terminal_socket(
     let msg_grid = Rc::clone(grid_rc);
     let msg_clipboard = Rc::clone(clipboard_rc);
     let msg_reconnect = Rc::clone(reconnect_rc);
+    let msg_path_scanner = options.path_scanner;
     let osc52_copies = options.osc52_copies;
     let ui = options.ui;
     let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
@@ -2009,7 +2142,10 @@ fn connect_terminal_socket(
                 if matches!(message, TermServerMessage::Exited { .. }) {
                     msg_reconnect.borrow_mut().pending_pastes.clear();
                 }
-                apply_server_message(&msg_grid, message, ui);
+                let lines_updated = apply_server_message(&msg_grid, message, ui);
+                if lines_updated {
+                    msg_path_scanner.borrow_mut().schedule();
+                }
                 if let Some(canvas) = canvas_ref.try_get_untracked().flatten() {
                     paint_canvas(&canvas, &msg_grid.borrow());
                 }
@@ -2299,7 +2435,7 @@ fn apply_server_message(
     grid: &Rc<RefCell<TermGridState>>,
     message: TermServerMessage,
     ui: TermUiSignals,
-) {
+) -> bool {
     let mut state = grid.borrow_mut();
     match message {
         TermServerMessage::Snapshot {
@@ -2318,7 +2454,13 @@ fn apply_server_message(
             state.cursor = cursor;
             state.set_modes(modes);
             state.lines = lines;
-            refresh_hovered_link(&mut state, ui.hovered_url);
+            state.links.last_hover_cell = None;
+            state.path_checks.invalidate_missing();
+            state.path_checks.clear_pending_tap_open();
+            if let HoverUpdate::Changed(updated) = compute_next_hovered_link(&state) {
+                apply_hovered_link_update(&mut state, ui.hovered_url, updated);
+            }
+            true
         }
         TermServerMessage::Update {
             cols,
@@ -2331,8 +2473,10 @@ fn apply_server_message(
         } => {
             let viewport_moved =
                 (state.cols, state.rows, state.display_offset) != (cols, rows, display_offset);
+            let content_changed = viewport_moved || !rows_changed.is_empty();
             if viewport_moved {
                 touch_selection::release(&mut state);
+                state.path_checks.clear_pending_tap_open();
             }
             state.cols = cols;
             state.rows = rows;
@@ -2355,30 +2499,67 @@ fn apply_server_message(
                     *slot = changed;
                 }
             }
-            refresh_hovered_link(&mut state, ui.hovered_url);
+            if content_changed {
+                state.links.last_hover_cell = None;
+                state.path_checks.invalidate_missing();
+                if let HoverUpdate::Changed(updated) = compute_next_hovered_link(&state) {
+                    apply_hovered_link_update(&mut state, ui.hovered_url, updated);
+                }
+            }
+            content_changed
         }
         TermServerMessage::Exited { code } => {
             state.exited = Some(code);
             ui.exited_code.set(Some(code));
+            false
         }
         TermServerMessage::ClipboardRequest { .. }
         | TermServerMessage::ClipboardCopy { .. }
-        | TermServerMessage::Unknown => {}
+        | TermServerMessage::Unknown => false,
     }
 }
 
-fn refresh_hovered_link(state: &mut TermGridState, set_hovered_url: WriteSignal<Option<String>>) {
-    let Some(first) = state
-        .links
-        .hovered
-        .as_ref()
-        .and_then(|hit| hit.segments.first())
-    else {
-        return;
+enum HoverUpdate {
+    Unchanged,
+    Changed(Option<LinkHit>),
+}
+
+fn compute_next_hovered_link(state: &TermGridState) -> HoverUpdate {
+    let Some(pos) = state.links.pointer_cell.or_else(|| {
+        state
+            .links
+            .hovered
+            .as_ref()
+            .and_then(|hit| hit.segments.first())
+            .map(|first| CellPos {
+                row: first.row,
+                col: first.col_start,
+            })
+    }) else {
+        return HoverUpdate::Unchanged;
     };
-    let updated = links::find_link_at(&state.lines, state.cols, first.row, first.col_start);
-    if state.links.hovered != updated {
-        set_hovered_url.set(updated.as_ref().map(|item| item.target.display_label()));
+    let updated =
+        if state.selection.is_some_and(|sel| sel.dragging) || state.canvas_cursor.shift_held() {
+            None
+        } else {
+            find_interactive_link_at(state, pos)
+        };
+    if state.links.hovered == updated {
+        HoverUpdate::Unchanged
+    } else {
+        HoverUpdate::Changed(updated)
+    }
+}
+
+fn apply_hovered_link_update(
+    state: &mut TermGridState,
+    set_hovered_url: WriteSignal<Option<String>>,
+    updated: Option<LinkHit>,
+) {
+    if set_hovered_url
+        .try_set(updated.as_ref().map(|item| item.target.display_label()))
+        .is_none()
+    {
         state.links.hovered = updated;
     }
 }
@@ -2464,7 +2645,7 @@ fn paint_canvas(canvas: &HtmlCanvasElement, state: &TermGridState) {
     }
 
     if let Some(link) = &state.links.hovered {
-        paint_link_hover(&ctx, link, cell_w, palette.ansi[4]);
+        paint_link_hover(&ctx, link, &state.lines, cell_w, palette);
     }
 
     if let Some(sel) = state.selection.filter(|item| item.has_range) {
@@ -2478,14 +2659,65 @@ fn paint_canvas(canvas: &HtmlCanvasElement, state: &TermGridState) {
     touch_selection::publish_layout(state);
 }
 
-fn paint_link_hover(ctx: &CanvasRenderingContext2d, link: &LinkHit, cell_w: f64, color: &str) {
-    ctx.set_fill_style_str(color);
-    for seg in &link.segments {
-        let x = f64::from(seg.col_start) * cell_w;
-        let y = f64::from(seg.row) * CELL_HEIGHT_PX + BASELINE_OFFSET_PX + 2.0;
-        let width = f64::from(seg.col_end.saturating_sub(seg.col_start) + 1) * cell_w;
-        ctx.fill_rect(x, y, width, 1.5);
+fn paint_link_hover(
+    ctx: &CanvasRenderingContext2d,
+    link: &LinkHit,
+    lines: &[TermRow],
+    cell_w: f64,
+    palette: &Palette,
+) {
+    match link.style {
+        LinkStyle::Explicit => {
+            ctx.set_fill_style_str(palette.ansi[4]);
+            for seg in &link.segments {
+                let x = f64::from(seg.col_start) * cell_w;
+                let y = f64::from(seg.row) * CELL_HEIGHT_PX + BASELINE_OFFSET_PX + 2.0;
+                let width = f64::from(seg.col_end.saturating_sub(seg.col_start) + 1) * cell_w;
+                ctx.fill_rect(x, y, width, 1.5);
+            }
+        }
+        LinkStyle::PlainPath => {
+            let dash = js_sys::Array::of2(&JsValue::from_f64(1.0), &JsValue::from_f64(2.0));
+            ctx.save();
+            ctx.set_line_width(1.0);
+            ctx.set_global_alpha(0.75);
+            if let Err(cause) = ctx.set_line_dash(&dash) {
+                warn_terminal_failure("setting path hover underline dash", &cause);
+            }
+            for seg in &link.segments {
+                let color = resolve_cell_fg_color(lines, seg.row, seg.col_start, palette);
+                ctx.set_stroke_style_str(&color);
+                let x = f64::from(seg.col_start) * cell_w;
+                let y =
+                    (f64::from(seg.row) * CELL_HEIGHT_PX + BASELINE_OFFSET_PX + 2.0).floor() + 0.5;
+                let width = f64::from(seg.col_end.saturating_sub(seg.col_start) + 1) * cell_w;
+                ctx.begin_path();
+                ctx.move_to(x, y);
+                ctx.line_to(x + width, y);
+                ctx.stroke();
+            }
+            ctx.restore();
+        }
     }
+}
+
+fn resolve_cell_fg_color(lines: &[TermRow], row: u16, col: u16, palette: &Palette) -> String {
+    let Some(line) = lines.get(usize::from(row)) else {
+        return palette.fg.to_owned();
+    };
+    for span in &line.spans {
+        if col >= span.col && col < links::span_end_col(span) {
+            return span_ink_color(span, palette);
+        }
+    }
+    palette.fg.to_owned()
+}
+
+fn span_ink_color(span: &TermSpan, palette: &Palette) -> String {
+    let is_inverse = (span.flags & SPAN_INVERSE) != 0;
+    let is_bold = (span.flags & SPAN_BOLD) != 0;
+    let ink = if is_inverse { span.bg } else { span.fg };
+    resolve_color(ink, palette, is_bold)
 }
 
 fn paint_selection(
@@ -2538,19 +2770,14 @@ fn paint_span(
     let is_inverse = (span.flags & SPAN_INVERSE) != 0;
     let is_dim = (span.flags & SPAN_DIM) != 0;
 
-    let (ink_color, fill_color) = if is_inverse {
-        (span.bg, span.fg)
-    } else {
-        (span.fg, span.bg)
-    };
-
+    let fill_color = if is_inverse { span.fg } else { span.bg };
     let bg_color = resolve_color(fill_color, palette, false);
     if is_inverse || fill_color != TermColor::DefaultBg {
         ctx.set_fill_style_str(&bg_color);
         ctx.fill_rect(x, y, width, CELL_HEIGHT_PX);
     }
 
-    let fg_color = resolve_color(ink_color, palette, is_bold);
+    let fg_color = span_ink_color(span, palette);
     ctx.set_font(match (is_bold, is_italic) {
         (true, true) => &fonts.bold_italic,
         (true, false) => &fonts.bold,

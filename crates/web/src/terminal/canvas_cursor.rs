@@ -51,6 +51,10 @@ impl CanvasCursorState {
         publish_if_changed(self.shift_held, held);
     }
 
+    pub(super) fn shift_held(self) -> bool {
+        self.shift_held.try_get_untracked().unwrap_or(false)
+    }
+
     pub(super) fn publish_selection_dragging(self, dragging: bool) {
         publish_if_changed(self.dragging_selection, dragging);
     }

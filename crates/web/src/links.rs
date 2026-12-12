@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod paths;
+
 use beamshift_contracts::{SPAN_WIDE, TermRow, TermSpan};
+
+pub use paths::{extract_path_candidates, inspect_path_at};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkSegment {
@@ -67,21 +71,72 @@ impl LinkTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkStyle {
+    Explicit,
+    PlainPath,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkHit {
     pub target: LinkTarget,
     pub segments: Vec<LinkSegment>,
+    pub style: LinkStyle,
 }
 
 #[must_use]
-pub fn find_link_at(lines: &[TermRow], cols: u16, row: u16, col: u16) -> Option<LinkHit> {
+pub fn find_link_at(
+    lines: &[TermRow],
+    cols: u16,
+    alt_screen: bool,
+    row: u16,
+    col: u16,
+) -> Option<LinkHit> {
     if cols == 0 || usize::from(row) >= lines.len() {
         return None;
     }
     if let Some(hit) = find_osc8_link_at(lines, cols, row, col) {
         return Some(hit);
     }
-    find_plain_url_at(lines, cols, row, col)
+    if let Some(hit) = find_plain_url_at(lines, cols, row, col) {
+        return Some(hit);
+    }
+    paths::find_softwrap_url_at(lines, cols, alt_screen, row, col)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GridCell {
+    pub(super) ch: char,
+    pub(super) has_osc8: bool,
+}
+
+pub(super) fn build_row_cells(line: &TermRow, width: usize) -> Vec<GridCell> {
+    let mut row = vec![
+        GridCell {
+            ch: ' ',
+            has_osc8: false,
+        };
+        width
+    ];
+    for span in &line.spans {
+        let mut cursor_col = usize::from(span.col);
+        let is_wide = (span.flags & SPAN_WIDE) != 0;
+        let has_osc8 = span.link.is_some();
+        for ch in span.text.chars() {
+            if cursor_col < width {
+                row[cursor_col] = GridCell { ch, has_osc8 };
+            }
+            if is_wide {
+                if cursor_col + 1 < width {
+                    row[cursor_col + 1] = GridCell { ch: '\0', has_osc8 };
+                }
+                cursor_col += 2;
+            } else {
+                cursor_col += 1;
+            }
+        }
+    }
+    row
 }
 
 pub(crate) fn is_safe_http_url(raw: &str) -> bool {
@@ -197,6 +252,7 @@ fn find_osc8_link_at(lines: &[TermRow], cols: u16, row: u16, col: u16) -> Option
                     return Some(LinkHit {
                         target,
                         segments: active_segments,
+                        style: LinkStyle::Explicit,
                     });
                 }
                 active_segments.clear();
@@ -225,6 +281,7 @@ fn find_osc8_link_at(lines: &[TermRow], cols: u16, row: u16, col: u16) -> Option
         Some(LinkHit {
             target,
             segments: active_segments,
+            style: LinkStyle::Explicit,
         })
     } else {
         None
@@ -238,26 +295,10 @@ fn find_plain_url_at(lines: &[TermRow], cols: u16, row: u16, col: u16) -> Option
 
     for (row_idx, line) in lines.iter().enumerate().take(end_row + 1).skip(start_row) {
         let row_u16 = u16::try_from(row_idx).ok()?;
-        let base = cells.len();
-        for c in 0..cols {
-            cells.push((' ', row_u16, c));
-        }
-        for span in &line.spans {
-            let mut cursor_col = usize::from(span.col);
-            let is_wide = (span.flags & SPAN_WIDE) != 0;
-            for ch in span.text.chars() {
-                if cursor_col < width {
-                    cells[base + cursor_col].0 = ch;
-                }
-                if is_wide {
-                    if cursor_col + 1 < width {
-                        cells[base + cursor_col + 1].0 = '\0';
-                    }
-                    cursor_col += 2;
-                } else {
-                    cursor_col += 1;
-                }
-            }
+        let row_cells = build_row_cells(line, width);
+        for (c, cell) in row_cells.iter().enumerate() {
+            let col_u16 = u16::try_from(c).ok()?;
+            cells.push((cell.ch, row_u16, col_u16));
         }
     }
 
@@ -268,9 +309,56 @@ fn find_plain_url_at(lines: &[TermRow], cols: u16, row: u16, col: u16) -> Option
         return None;
     }
 
+    find_explicit_url_hit_in_cells(&cells, target_idx)
+}
+
+pub(super) fn find_explicit_url_hit_in_cells(
+    cells: &[(char, u16, u16)],
+    target_idx: usize,
+) -> Option<LinkHit> {
     let mut pos = 0;
+    while let Some((start, end, target)) = next_explicit_url_span(cells, pos) {
+        if target_idx >= start && target_idx < end {
+            let segments = build_segments(&cells[start..end]);
+            if !segments.is_empty() {
+                return Some(LinkHit {
+                    target,
+                    segments,
+                    style: LinkStyle::Explicit,
+                });
+            }
+        }
+        pos = end.max(start + 1);
+    }
+    None
+}
+
+pub(super) fn collect_explicit_url_ranges(cells: &[(char, u16, u16)]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut pos = 0;
+    while let Some((start, end, _)) = next_explicit_url_span(cells, pos) {
+        ranges.push((start, end));
+        pos = end.max(start + 1);
+    }
+    ranges
+}
+
+pub(super) fn mask_explicit_url_cells(cells: &mut [(char, u16, u16)]) {
+    let mut pos = 0;
+    while let Some((start, end, _)) = next_explicit_url_span(cells, pos) {
+        for cell in &mut cells[start..end] {
+            cell.0 = ' ';
+        }
+        pos = end.max(start + 1);
+    }
+}
+
+fn next_explicit_url_span(
+    cells: &[(char, u16, u16)],
+    mut pos: usize,
+) -> Option<(usize, usize, LinkTarget)> {
     while pos < cells.len() {
-        let Some(scheme_len) = match_scheme_at(&cells, pos) else {
+        let Some(scheme_len) = match_scheme_at(cells, pos) else {
             pos += 1;
             continue;
         };
@@ -282,27 +370,21 @@ fn find_plain_url_at(lines: &[TermRow], cols: u16, row: u16, col: u16) -> Option
         while end < cells.len() && is_url_body_char(cells[end].0) {
             end += 1;
         }
-        let trimmed_end = trim_url_end(&cells, pos, end);
-        if target_idx >= pos && target_idx < trimmed_end {
-            let raw_uri: String = cells[pos..trimmed_end]
-                .iter()
-                .map(|(ch, _, _)| *ch)
-                .filter(|ch| *ch != '\0')
-                .collect();
-            if let Some(target) = LinkTarget::parse_uri(&raw_uri) {
-                let segments = build_segments(&cells[pos..trimmed_end]);
-                if !segments.is_empty() {
-                    return Some(LinkHit { target, segments });
-                }
-            }
+        let trimmed_end = trim_url_end(cells, pos, end);
+        let raw_uri: String = cells[pos..trimmed_end]
+            .iter()
+            .map(|(ch, _, _)| *ch)
+            .filter(|ch| *ch != '\0')
+            .collect();
+        if let Some(target) = LinkTarget::parse_uri(&raw_uri) {
+            return Some((pos, trimmed_end, target));
         }
         pos = end.max(pos + 1);
     }
-
     None
 }
 
-fn logical_line_bounds(lines: &[TermRow], row_idx: usize) -> (usize, usize) {
+pub(super) fn logical_line_bounds(lines: &[TermRow], row_idx: usize) -> (usize, usize) {
     let mut start = row_idx;
     while start > 0 && lines.get(start - 1).is_some_and(|line| line.wrapped) {
         start -= 1;
@@ -314,7 +396,7 @@ fn logical_line_bounds(lines: &[TermRow], row_idx: usize) -> (usize, usize) {
     (start, end)
 }
 
-fn span_end_col(span: &TermSpan) -> u16 {
+pub(crate) fn span_end_col(span: &TermSpan) -> u16 {
     let char_count = u16::try_from(span.text.chars().count()).unwrap_or(u16::MAX);
     let cells = if (span.flags & SPAN_WIDE) != 0 {
         char_count.saturating_mul(2)
@@ -358,7 +440,7 @@ const fn is_scheme_blocker(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
 }
 
-fn is_url_body_char(ch: char) -> bool {
+pub(super) fn is_url_body_char(ch: char) -> bool {
     if ch == '\0' {
         return true;
     }

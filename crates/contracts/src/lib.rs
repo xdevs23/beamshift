@@ -960,6 +960,26 @@ pub struct AttachmentUploadResponse {
     pub path: String,
 }
 
+pub const MAX_CHECK_PATHS_BATCH: usize = 128;
+pub const MAX_CHECK_PATH_BYTES: usize = 4096;
+pub const MAX_CHECK_PATHS_TOTAL_BYTES: usize = 128 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckPathsRequest {
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedPathEntry {
+    pub raw: String,
+    pub resolved: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckPathsResponse {
+    pub existing: Vec<ResolvedPathEntry>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostCommandStatusWire {

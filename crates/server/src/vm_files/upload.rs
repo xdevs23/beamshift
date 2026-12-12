@@ -21,10 +21,10 @@ use uuid::Uuid;
 
 use super::{
     HEADER_FILE_STATUS, STREAM_HANDSHAKE_TIMEOUT, STREAM_PIPE_CAPACITY, VmFileBroker,
-    VmFileCommand, extract_bearer_token, header_str, lock_unpoison, percent_decode_utf8,
+    VmFileCommand, authorize_pending_entry, authorized_vm_token, header_str, lock_unpoison,
+    percent_decode_utf8, take_authorized_entry,
 };
 use crate::attachment_name::{AttachmentFileName, is_shell_safe_path_byte};
-use crate::clipboard::ClipboardBroker;
 use crate::routes::ServerContext;
 
 // After the stream ends the guest daemon flushes the file to VM storage with `sync_all` before it
@@ -170,7 +170,9 @@ impl VmFileBroker {
         presented_token: &str,
     ) -> Result<StreamHandoff, StatusCode> {
         let mut map = lock_unpoison(&self.uploads);
-        authorize_upload(&map, request_id, presented_token)?;
+        authorize_pending_entry(&map, request_id, presented_token, |entry| {
+            &entry.expected_token
+        })?;
         map.get_mut(request_id)
             .and_then(|entry| entry.handoff.take())
             .ok_or(StatusCode::CONFLICT)
@@ -181,22 +183,9 @@ impl VmFileBroker {
         request_id: &str,
         presented_token: &str,
     ) -> Result<PendingVmUpload, StatusCode> {
-        let mut map = lock_unpoison(&self.uploads);
-        authorize_upload(&map, request_id, presented_token)?;
-        map.remove(request_id).ok_or(StatusCode::NOT_FOUND)
-    }
-}
-
-fn authorize_upload(
-    map: &HashMap<String, PendingVmUpload>,
-    request_id: &str,
-    presented_token: &str,
-) -> Result<(), StatusCode> {
-    let entry = map.get(request_id).ok_or(StatusCode::NOT_FOUND)?;
-    if ClipboardBroker::tokens_equal(&entry.expected_token, presented_token) {
-        Ok(())
-    } else {
-        Err(StatusCode::FORBIDDEN)
+        take_authorized_entry(&self.uploads, request_id, presented_token, |entry| {
+            &entry.expected_token
+        })
     }
 }
 
@@ -336,13 +325,6 @@ pub async fn receive_upload_done(
         debug!(%request_id, "browser upload ended before the guest reported");
     }
     StatusCode::NO_CONTENT.into_response()
-}
-
-fn authorized_vm_token<'headers>(
-    headers: &'headers HeaderMap,
-    clipboard: &ClipboardBroker,
-) -> Option<&'headers str> {
-    extract_bearer_token(headers).filter(|token| clipboard.is_valid_token(token))
 }
 
 fn read_guest_report(headers: &HeaderMap, expected: &AttachmentFileName) -> UploadOutcome {

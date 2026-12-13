@@ -728,7 +728,12 @@
               wantedBy = [ "multi-user.target" ];
               after = [ "isolated-vm-setup.service" "network.target" ];
               unitConfig.ConditionPathExists = "/run/isolated-vm-host/beamshift-agentd.json";
-              environment.HOME = "/root";
+              environment = {
+                HOME = "/root";
+                PATH = "/run/wrappers/bin:/run/current-system/sw/bin";
+                IS_SANDBOX = "1";
+                CLAUDE_CODE_SANDBOXED = "1";
+              };
               serviceConfig = {
                 ExecStart = "${agentd}/bin/beamshift-agentd serve";
                 Restart = "always";

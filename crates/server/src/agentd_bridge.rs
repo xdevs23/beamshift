@@ -5,45 +5,41 @@ use std::env;
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::hint::black_box;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use beamshift_agent_protocol::{
-    AGENT_PROTOCOL_VERSION, AgentErrorCode, AgentdClientConfig, AgentdToHost, DiscoveredHarness,
-    HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd,
+    AGENT_PROTOCOL_VERSION, AgentErrorCode, AgentdClientConfig, AgentdToHost, AgentdToken,
+    DiscoveredHarness, HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd,
 };
 use beamshift_contracts::ManagerHarnessId;
 use beamshift_core::ledger::ReasoningEffort;
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
+use beamshift_core::terminal::{TabId, TabMeta};
 use beamshift_store::{SqliteStore, StoreError};
 use futures_util::{SinkExt, StreamExt};
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task;
-use tokio::time::timeout;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::clipboard::ClipboardBroker;
+use crate::file_share::generate_token;
 use crate::manager_catalog::{harness_to_stored, wire_to_effort};
 use crate::private_files::{PreviousAccess, create_private_dir, write_private_file_atomic};
 use crate::routes::ServerContext;
+use crate::vm_files::{extract_bearer_token, lock_unpoison};
 
 const AGENTD_BINARY_NAME: &str = "beamshift-agentd";
 const VM_AGENTD_CONFIG_FILE_NAME: &str = "beamshift-agentd.json";
-const TOKEN_BYTES: usize = 32;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug)]
 pub enum AgentdBridgeError {
@@ -68,7 +64,6 @@ pub enum AgentdBridgeError {
         message: String,
     },
     UnexpectedReply,
-    TimedOut,
     SpawnLocal {
         path: PathBuf,
         source: io::Error,
@@ -81,7 +76,9 @@ pub enum AgentdBridgeError {
         source: serde_json::Error,
     },
     Store(StoreError),
-    StorageTaskFailed,
+    StorageTaskFailed {
+        source: task::JoinError,
+    },
 }
 
 impl fmt::Display for AgentdBridgeError {
@@ -113,7 +110,6 @@ impl fmt::Display for AgentdBridgeError {
                 write!(formatter, "agentd command failed ({code:?}): {message}")
             }
             Self::UnexpectedReply => formatter.write_str("agentd returned an unexpected reply"),
-            Self::TimedOut => formatter.write_str("agentd request timed out"),
             Self::SpawnLocal { path, .. } => {
                 write!(
                     formatter,
@@ -131,7 +127,7 @@ impl fmt::Display for AgentdBridgeError {
                 formatter.write_str("failed to decode local agentd catalog output")
             }
             Self::Store(err) => write!(formatter, "failed to persist manager catalog: {err}"),
-            Self::StorageTaskFailed => {
+            Self::StorageTaskFailed { .. } => {
                 formatter.write_str("catalog storage task terminated abnormally")
             }
         }
@@ -147,24 +143,40 @@ impl Error for AgentdBridgeError {
             Self::RandomToken { source } => Some(source),
             Self::EncodeConfig { source } | Self::DecodeLocalOutput { source } => Some(source),
             Self::Store(source) => Some(source),
+            Self::StorageTaskFailed { source } => Some(source),
             Self::NoAgentdAvailable
             | Self::ConnectionClosed
             | Self::CommandFailed { .. }
             | Self::UnexpectedReply
-            | Self::TimedOut
-            | Self::LocalFailed { .. }
-            | Self::StorageTaskFailed => None,
+            | Self::LocalFailed { .. } => None,
         }
     }
 }
 
-struct ProvisionedVm {
-    token: beamshift_agent_protocol::AgentdToken,
+struct ProvisionedCredential {
+    token: AgentdToken,
     host_file: PathBuf,
+    launch_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PeerIdentity {
+    Vm(String),
+    Tab(TabId),
+}
+
+impl PeerIdentity {
+    fn label(&self) -> &str {
+        match self {
+            Self::Vm(vm_id) => vm_id.as_str(),
+            Self::Tab(tab_id) => tab_id.as_str(),
+        }
+    }
 }
 
 struct PeerHandle {
-    conn_id: Uuid,
+    vm_id: Option<String>,
+    tab_id: Option<TabId>,
     outbound_tx: mpsc::UnboundedSender<HostToAgentd>,
     pending_requests: HashMap<String, oneshot::Sender<AgentdToHost>>,
     turn_subscribers: HashMap<String, mpsc::UnboundedSender<HarnessTurnEvent>>,
@@ -172,8 +184,10 @@ struct PeerHandle {
 
 #[derive(Default)]
 struct BrokerState {
-    tokens: HashMap<String, ProvisionedVm>,
-    peers: BTreeMap<String, PeerHandle>,
+    tokens_by_vm: HashMap<String, ProvisionedCredential>,
+    tokens_by_tab: HashMap<TabId, ProvisionedCredential>,
+    tab_to_vm: HashMap<TabId, String>,
+    peers: BTreeMap<Uuid, PeerHandle>,
 }
 
 pub struct AgentdBroker {
@@ -208,26 +222,22 @@ impl AgentdBroker {
     }
 
     /// # Errors
-    pub fn provision_vm(&self, vm_id: &str) -> Result<PathBuf, AgentdBridgeError> {
-        let token = generate_token()?;
-        let config = AgentdClientConfig {
-            url: self.ws_url.clone(),
-            token: token.clone(),
-        };
-        let encoded = serde_json::to_string(&config)
-            .map_err(|source| AgentdBridgeError::EncodeConfig { source })?;
-        let target_path = self.config_path_for_vm(vm_id)?;
+    pub fn provision_tab(&self, tab_id: &TabId) -> Result<PathBuf, AgentdBridgeError> {
+        let token = mint_agentd_token()?;
+        let encoded = self.encode_client_config(&token)?;
+        let target_path = self.config_path_for_tab(tab_id)?;
         write_private_file_atomic(&target_path, encoded.as_bytes()).map_err(|source| {
             AgentdBridgeError::WriteConfig {
                 path: target_path.clone(),
                 source,
             }
         })?;
-        let replaced = lock_unpoison(&self.state).tokens.insert(
-            vm_id.to_owned(),
-            ProvisionedVm {
+        let replaced = lock_unpoison(&self.state).tokens_by_tab.insert(
+            tab_id.clone(),
+            ProvisionedCredential {
                 token,
                 host_file: target_path.clone(),
+                launch_file: Some(target_path.clone()),
             },
         );
         if let Some(previous) = replaced
@@ -238,19 +248,108 @@ impl AgentdBroker {
         Ok(target_path)
     }
 
+    /// # Errors
+    pub fn provision_vm(&self, vm_id: &str) -> Result<PathBuf, AgentdBridgeError> {
+        let token = mint_agentd_token()?;
+        let encoded = self.encode_client_config(&token)?;
+        let target_path = self.config_path_for_vm(vm_id)?;
+        write_private_file_atomic(&target_path, encoded.as_bytes()).map_err(|source| {
+            AgentdBridgeError::WriteConfig {
+                path: target_path.clone(),
+                source,
+            }
+        })?;
+        let replaced = lock_unpoison(&self.state).tokens_by_vm.insert(
+            vm_id.to_owned(),
+            ProvisionedCredential {
+                token,
+                host_file: target_path.clone(),
+                launch_file: None,
+            },
+        );
+        if let Some(previous) = replaced {
+            if previous.host_file != target_path {
+                remove_config_file(&previous.host_file);
+            }
+            if let Some(launch_file) = previous.launch_file
+                && launch_file != target_path
+            {
+                remove_config_file(&launch_file);
+            }
+        }
+        Ok(target_path)
+    }
+
+    pub fn bind_vm(&self, tab_id: &TabId, vm_id: &str) {
+        let (promoted, stale_files) = {
+            let mut guard = lock_unpoison(&self.state);
+            if let Some(mut cred) = guard.tokens_by_tab.remove(tab_id) {
+                let mut stale = Vec::new();
+                let vm_file = beamshift_pty::vm_data_dir(vm_id)
+                    .map(|dir| dir.join(VM_AGENTD_CONFIG_FILE_NAME));
+                if let Some(vm_path) = vm_file {
+                    if cred.launch_file.is_none() && cred.host_file != vm_path {
+                        cred.launch_file = Some(cred.host_file.clone());
+                    }
+                    cred.host_file = vm_path;
+                }
+                if let Some(prev) = guard.tokens_by_vm.insert(vm_id.to_owned(), cred) {
+                    if let Some(launch) = prev.launch_file {
+                        stale.push(launch);
+                    }
+                    if prev.host_file.parent() == Some(self.runtime_dir.as_path()) {
+                        stale.push(prev.host_file);
+                    }
+                }
+                if guard
+                    .tab_to_vm
+                    .insert(tab_id.clone(), vm_id.to_owned())
+                    .is_some()
+                {
+                    debug!(tab = %tab_id, %vm_id, "updated agentd tab-to-vm binding");
+                }
+                for peer in guard.peers.values_mut() {
+                    if peer.tab_id.as_ref() == Some(tab_id) {
+                        peer.vm_id = Some(vm_id.to_owned());
+                    }
+                }
+                (true, stale)
+            } else {
+                if guard
+                    .tab_to_vm
+                    .insert(tab_id.clone(), vm_id.to_owned())
+                    .is_some()
+                {
+                    debug!(tab = %tab_id, %vm_id, "updated agentd tab-to-vm binding");
+                }
+                (false, Vec::new())
+            }
+        };
+        for path in stale_files {
+            remove_config_file(&path);
+        }
+        if !promoted {
+            self.adopt_or_provision_vm(vm_id);
+        }
+    }
+
     pub fn adopt_or_provision_vm(&self, vm_id: &str) {
         if let Some(vm_dir) = beamshift_pty::vm_data_dir(vm_id) {
             let config_path = vm_dir.join(VM_AGENTD_CONFIG_FILE_NAME);
             if let Some(token) = read_persisted_token(&config_path) {
-                let replaced = lock_unpoison(&self.state).tokens.insert(
+                let replaced = lock_unpoison(&self.state).tokens_by_vm.insert(
                     vm_id.to_owned(),
-                    ProvisionedVm {
+                    ProvisionedCredential {
                         token,
                         host_file: config_path,
+                        launch_file: None,
                     },
                 );
-                if replaced.is_some() {
+                if let Some(previous) = replaced {
                     debug!(%vm_id, "refreshed adopted agentd token registration");
+                    if let Some(launch) = previous.launch_file {
+                        remove_config_file(&launch);
+                    }
                 }
                 return;
             }
@@ -264,15 +363,142 @@ impl AgentdBroker {
         }
     }
 
-    pub fn revoke_vm(&self, vm_id: &str) {
-        let removed_file = {
+    pub fn release_tab(&self, tab_id: &TabId) {
+        let files_to_remove = {
             let mut guard = lock_unpoison(&self.state);
-            if guard.peers.remove(vm_id).is_some() {
+            let mut files = Vec::new();
+            if let Some(cred) = guard.tokens_by_tab.remove(tab_id) {
+                files.push(cred.host_file);
+                if let Some(launch) = cred.launch_file {
+                    files.push(launch);
+                }
+                guard.peers.retain(|_, peer| {
+                    !(peer.tab_id.as_ref() == Some(tab_id) && peer.vm_id.is_none())
+                });
+            }
+            if let Some(vm_id) = guard.tab_to_vm.remove(tab_id)
+                && let Some(cred) = guard.tokens_by_vm.get_mut(&vm_id)
+                && let Some(launch) = cred.launch_file.take()
+            {
+                files.push(launch);
+            }
+            files
+        };
+        for path in files_to_remove {
+            remove_config_file(&path);
+        }
+    }
+
+    pub fn release_closed_tab(&self, tab_id: &TabId, is_vm_running: impl FnOnce(&str) -> bool) {
+        let (files_to_remove, vm_id) = {
+            let mut guard = lock_unpoison(&self.state);
+            let mut files = Vec::new();
+            if let Some(cred) = guard.tokens_by_tab.remove(tab_id) {
+                files.push(cred.host_file);
+                if let Some(launch) = cred.launch_file {
+                    files.push(launch);
+                }
+                guard.peers.retain(|_, peer| {
+                    !(peer.tab_id.as_ref() == Some(tab_id) && peer.vm_id.is_none())
+                });
+            }
+            let vm_id = guard.tab_to_vm.remove(tab_id);
+            if let Some(bound_vm) = vm_id.as_deref()
+                && let Some(cred) = guard.tokens_by_vm.get_mut(bound_vm)
+                && let Some(launch) = cred.launch_file.take()
+            {
+                files.push(launch);
+            }
+            (files, vm_id)
+        };
+        for path in files_to_remove {
+            remove_config_file(&path);
+        }
+        if let Some(vm_id) = vm_id
+            && !is_vm_running(&vm_id)
+        {
+            self.revoke_vm(&vm_id);
+        }
+    }
+
+    pub fn release_unbound_tab(&self, tab_id: &TabId) {
+        let files_to_remove = {
+            let mut guard = lock_unpoison(&self.state);
+            if guard.tab_to_vm.contains_key(tab_id) {
+                return;
+            }
+            let Some(cred) = guard.tokens_by_tab.remove(tab_id) else {
+                return;
+            };
+            guard
+                .peers
+                .retain(|_, peer| !(peer.tab_id.as_ref() == Some(tab_id) && peer.vm_id.is_none()));
+            let mut files = vec![cred.host_file];
+            if let Some(launch) = cred.launch_file {
+                files.push(launch);
+            }
+            files
+        };
+        for path in files_to_remove {
+            remove_config_file(&path);
+        }
+    }
+
+    pub fn reconcile_live_tabs(&self, live_tabs: &[TabMeta], keeps_tab: impl Fn(&TabId) -> bool) {
+        let stale_files = {
+            let mut guard = lock_unpoison(&self.state);
+            let mut files = Vec::new();
+            let stale_tabs: Vec<TabId> = guard
+                .tokens_by_tab
+                .keys()
+                .filter(|tab_id| !keeps_tab(tab_id))
+                .cloned()
+                .collect();
+            for tab_id in &stale_tabs {
+                if let Some(cred) = guard.tokens_by_tab.remove(tab_id) {
+                    files.push(cred.host_file);
+                    if let Some(launch) = cred.launch_file {
+                        files.push(launch);
+                    }
+                }
+            }
+            guard.peers.retain(|_, peer| {
+                peer.vm_id.is_some() || peer.tab_id.as_ref().is_none_or(&keeps_tab)
+            });
+            guard.tab_to_vm.retain(|tab_id, _| keeps_tab(tab_id));
+            files
+        };
+        for path in stale_files {
+            remove_config_file(&path);
+        }
+        for tab in live_tabs {
+            if let Some(vm_id) = tab.vm_id.as_deref() {
+                self.bind_vm(&tab.id, vm_id);
+            }
+        }
+    }
+
+    pub fn revoke_vm(&self, vm_id: &str) {
+        let files_to_remove = {
+            let mut guard = lock_unpoison(&self.state);
+            let before = guard.peers.len();
+            guard
+                .peers
+                .retain(|_, peer| peer.vm_id.as_deref() != Some(vm_id));
+            if guard.peers.len() < before {
                 debug!(%vm_id, "closed agentd peer on VM revocation");
             }
-            guard.tokens.remove(vm_id).map(|entry| entry.host_file)
+            guard.tab_to_vm.retain(|_, bound_vm| bound_vm != vm_id);
+            let mut files = Vec::new();
+            if let Some(cred) = guard.tokens_by_vm.remove(vm_id) {
+                files.push(cred.host_file);
+                if let Some(launch) = cred.launch_file {
+                    files.push(launch);
+                }
+            }
+            files
         };
-        if let Some(path) = removed_file {
+        for path in files_to_remove {
             remove_config_file(&path);
         }
         if let Some(vm_dir) = beamshift_pty::vm_data_dir(vm_id) {
@@ -285,18 +511,8 @@ impl AgentdBroker {
         &self,
         harnesses: Vec<ManagerHarnessId>,
     ) -> Result<(Vec<DiscoveredHarness>, Vec<HarnessDiscoveryError>), AgentdBridgeError> {
-        if let Some(vm_id) = self.first_connected_vm() {
-            let request_id = Uuid::new_v4().to_string();
-            let command = HostToAgentd::DiscoverCatalog {
-                request_id: request_id.clone(),
-                harnesses,
-            };
-            return match self.send_request(&vm_id, request_id, command).await? {
-                AgentdToHost::CatalogResult {
-                    harnesses, errors, ..
-                } => Ok((harnesses, errors)),
-                _ => Err(AgentdBridgeError::UnexpectedReply),
-            };
+        if let Some(conn_id) = self.first_connected_peer() {
+            return self.discover_catalog_on_conn(conn_id, harnesses).await;
         }
 
         let Some(agentd_bin) = self.agentd_bin.clone() else {
@@ -313,28 +529,51 @@ impl AgentdBroker {
     ) -> Result<Vec<HarnessDiscoveryError>, AgentdBridgeError> {
         let refresh_guard = self.refresh_lock.lock().await;
         let (discovered, errors) = self.discover_catalog(harnesses).await?;
-        let updates = build_catalog_updates(discovered);
-        if !updates.is_empty() {
-            let store = Arc::clone(store);
-            task::spawn_blocking(move || -> Result<(), AgentdBridgeError> {
-                for (stored_harness, models) in updates {
-                    store
-                        .replace_harness_models(stored_harness, &models)
-                        .map_err(AgentdBridgeError::Store)?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|_| AgentdBridgeError::StorageTaskFailed)??;
-        }
+        persist_catalog_updates(store, discovered).await?;
         drop(refresh_guard);
         Ok(errors)
     }
 
-    fn config_path_for_vm(&self, vm_id: &str) -> Result<PathBuf, AgentdBridgeError> {
-        if let Some(vm_dir) = beamshift_pty::vm_data_dir(vm_id) {
-            return Ok(vm_dir.join(VM_AGENTD_CONFIG_FILE_NAME));
+    async fn refresh_catalog_from_conn(
+        &self,
+        conn_id: Uuid,
+        store: &Arc<SqliteStore>,
+        harnesses: Vec<ManagerHarnessId>,
+    ) -> Result<Vec<HarnessDiscoveryError>, AgentdBridgeError> {
+        let refresh_guard = self.refresh_lock.lock().await;
+        let (discovered, errors) = self.discover_catalog_on_conn(conn_id, harnesses).await?;
+        persist_catalog_updates(store, discovered).await?;
+        drop(refresh_guard);
+        Ok(errors)
+    }
+
+    async fn discover_catalog_on_conn(
+        &self,
+        conn_id: Uuid,
+        harnesses: Vec<ManagerHarnessId>,
+    ) -> Result<(Vec<DiscoveredHarness>, Vec<HarnessDiscoveryError>), AgentdBridgeError> {
+        let request_id = Uuid::new_v4().to_string();
+        let command = HostToAgentd::DiscoverCatalog {
+            request_id: request_id.clone(),
+            harnesses,
+        };
+        match self.send_request(conn_id, request_id, command).await? {
+            AgentdToHost::CatalogResult {
+                harnesses, errors, ..
+            } => Ok((harnesses, errors)),
+            _ => Err(AgentdBridgeError::UnexpectedReply),
         }
+    }
+
+    fn encode_client_config(&self, token: &AgentdToken) -> Result<String, AgentdBridgeError> {
+        let config = AgentdClientConfig {
+            url: self.ws_url.clone(),
+            token: token.clone(),
+        };
+        serde_json::to_string(&config).map_err(|source| AgentdBridgeError::EncodeConfig { source })
+    }
+
+    fn ensure_runtime_dir(&self) -> Result<(), AgentdBridgeError> {
         let previous = create_private_dir(&self.runtime_dir).map_err(|source| {
             AgentdBridgeError::CreateRuntimeDir {
                 path: self.runtime_dir.clone(),
@@ -348,81 +587,123 @@ impl AgentdBroker {
                 "tightened permissions on agentd runtime directory"
             );
         }
-        let safe_id: String = vm_id
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                    ch
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        Ok(self.runtime_dir.join(format!("vm-{safe_id}.json")))
+        Ok(())
     }
 
-    fn verify_bearer(&self, headers: &HeaderMap) -> Option<String> {
+    fn config_path_for_tab(&self, tab_id: &TabId) -> Result<PathBuf, AgentdBridgeError> {
+        self.ensure_runtime_dir()?;
+        Ok(self
+            .runtime_dir
+            .join(hashed_config_filename("tab", tab_id.as_str())))
+    }
+
+    fn config_path_for_vm(&self, vm_id: &str) -> Result<PathBuf, AgentdBridgeError> {
+        if let Some(vm_dir) = beamshift_pty::vm_data_dir(vm_id) {
+            return Ok(vm_dir.join(VM_AGENTD_CONFIG_FILE_NAME));
+        }
+        self.ensure_runtime_dir()?;
+        Ok(self.runtime_dir.join(hashed_config_filename("vm", vm_id)))
+    }
+
+    fn verify_bearer(&self, headers: &HeaderMap) -> Option<PeerIdentity> {
         let candidate = extract_bearer_token(headers)?;
-        let candidate_bytes = candidate.as_bytes();
         let guard = lock_unpoison(&self.state);
-        let mut matched: Option<String> = None;
-        for (vm_id, provisioned) in &guard.tokens {
-            if constant_time_eq(provisioned.token.as_str().as_bytes(), candidate_bytes) {
-                matched = Some(vm_id.clone());
+        let mut matched: Option<PeerIdentity> = None;
+        for (vm_id, provisioned) in &guard.tokens_by_vm {
+            if ClipboardBroker::tokens_equal(provisioned.token.as_str(), candidate) {
+                matched = Some(PeerIdentity::Vm(vm_id.clone()));
+            }
+        }
+        for (tab_id, provisioned) in &guard.tokens_by_tab {
+            if ClipboardBroker::tokens_equal(provisioned.token.as_str(), candidate) {
+                matched = Some(PeerIdentity::Tab(tab_id.clone()));
             }
         }
         matched
     }
 
-    fn first_connected_vm(&self) -> Option<String> {
-        lock_unpoison(&self.state).peers.keys().next().cloned()
+    fn first_connected_peer(&self) -> Option<Uuid> {
+        let guard = lock_unpoison(&self.state);
+        guard
+            .peers
+            .iter()
+            .min_by(|(left_id, left_peer), (right_id, right_peer)| {
+                let left_key = (
+                    left_peer.vm_id.is_none(),
+                    left_peer.vm_id.as_deref(),
+                    left_peer.tab_id.as_ref().map(TabId::as_str),
+                    left_id,
+                );
+                let right_key = (
+                    right_peer.vm_id.is_none(),
+                    right_peer.vm_id.as_deref(),
+                    right_peer.tab_id.as_ref().map(TabId::as_str),
+                    right_id,
+                );
+                left_key.cmp(&right_key)
+            })
+            .map(|(conn_id, _)| *conn_id)
     }
 
     fn register_connection(
         &self,
-        vm_id: &str,
+        identity: &PeerIdentity,
         conn_id: Uuid,
         outbound_tx: mpsc::UnboundedSender<HostToAgentd>,
     ) {
-        let replaced = lock_unpoison(&self.state).peers.insert(
-            vm_id.to_owned(),
-            PeerHandle {
-                conn_id,
-                outbound_tx,
-                pending_requests: HashMap::new(),
-                turn_subscribers: HashMap::new(),
-            },
-        );
-        if replaced.is_some() {
-            debug!(%vm_id, "replaced previous agentd websocket connection");
-        }
-    }
-
-    fn unregister_connection(&self, vm_id: &str, conn_id: Uuid) {
         let mut guard = lock_unpoison(&self.state);
+        let (vm_id, tab_id) = match identity {
+            PeerIdentity::Vm(vm_id) => (Some(vm_id.clone()), None),
+            PeerIdentity::Tab(tab_id) => {
+                (guard.tab_to_vm.get(tab_id).cloned(), Some(tab_id.clone()))
+            }
+        };
+        let before = guard.peers.len();
+        guard.peers.retain(|_, peer| {
+            let same_vm = vm_id.is_some() && peer.vm_id == vm_id;
+            let same_tab = tab_id.is_some() && peer.tab_id == tab_id;
+            !(same_vm || same_tab)
+        });
+        if guard.peers.len() < before {
+            debug!(
+                peer = identity.label(),
+                "replaced previous agentd websocket connection"
+            );
+        }
         if guard
             .peers
-            .get(vm_id)
-            .is_some_and(|peer| peer.conn_id == conn_id)
-            && guard.peers.remove(vm_id).is_some()
+            .insert(
+                conn_id,
+                PeerHandle {
+                    vm_id,
+                    tab_id,
+                    outbound_tx,
+                    pending_requests: HashMap::new(),
+                    turn_subscribers: HashMap::new(),
+                },
+            )
+            .is_some()
         {
-            debug!(%vm_id, "unregistered agentd websocket connection");
+            debug!(peer = identity.label(), %conn_id, "overwrote duplicate agentd connection id");
         }
     }
 
-    fn handle_incoming(&self, vm_id: &str, conn_id: Uuid, message: AgentdToHost) {
+    fn unregister_connection(&self, peer_label: &str, conn_id: Uuid) {
         let mut guard = lock_unpoison(&self.state);
-        let Some(peer) = guard
-            .peers
-            .get_mut(vm_id)
-            .filter(|peer| peer.conn_id == conn_id)
-        else {
+        if guard.peers.remove(&conn_id).is_some() {
+            debug!(peer = peer_label, %conn_id, "unregistered agentd websocket connection");
+        }
+    }
+
+    fn handle_incoming(&self, peer_label: &str, conn_id: Uuid, message: AgentdToHost) {
+        let mut guard = lock_unpoison(&self.state);
+        let Some(peer) = guard.peers.get_mut(&conn_id) else {
             return;
         };
 
         match message {
             AgentdToHost::Hello { .. } => {
-                debug!(%vm_id, "ignoring duplicate agentd hello message");
+                debug!(peer = peer_label, "ignoring duplicate agentd hello message");
             }
             AgentdToHost::TurnEvent { turn_id, event } => {
                 let disconnected = peer
@@ -430,8 +711,20 @@ impl AgentdBroker {
                     .get(&turn_id)
                     .is_some_and(|tx| tx.send(event).is_err());
                 if disconnected && peer.turn_subscribers.remove(&turn_id).is_some() {
-                    debug!(%vm_id, %turn_id, "removed closed turn event subscriber");
+                    debug!(peer = peer_label, %turn_id, "removed closed turn event subscriber");
                 }
+            }
+            AgentdToHost::CommandError {
+                ref request_id,
+                code,
+                ref message,
+            } if request_id.is_empty() => {
+                warn!(
+                    peer = peer_label,
+                    ?code,
+                    %message,
+                    "agentd reported protocol error without request id"
+                );
             }
             reply => {
                 let Some(request_id) = reply_request_id(&reply) else {
@@ -440,7 +733,10 @@ impl AgentdBroker {
                 if let Some(waiter) = peer.pending_requests.remove(request_id)
                     && waiter.send(reply).is_err()
                 {
-                    debug!(%vm_id, "agentd reply arrived after caller stopped waiting");
+                    debug!(
+                        peer = peer_label,
+                        "agentd reply arrived after caller stopped waiting"
+                    );
                 }
             }
         }
@@ -448,14 +744,14 @@ impl AgentdBroker {
 
     async fn send_request(
         &self,
-        vm_id: &str,
+        conn_id: Uuid,
         request_id: String,
         command: HostToAgentd,
     ) -> Result<AgentdToHost, AgentdBridgeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let conn_id = {
+        {
             let mut guard = lock_unpoison(&self.state);
-            let Some(peer) = guard.peers.get_mut(vm_id) else {
+            let Some(peer) = guard.peers.get_mut(&conn_id) else {
                 return Err(AgentdBridgeError::ConnectionClosed);
             };
             if peer.outbound_tx.send(command).is_err() {
@@ -466,22 +762,19 @@ impl AgentdBroker {
                 .insert(request_id.clone(), reply_tx)
                 .is_some()
             {
-                warn!(%vm_id, %request_id, "replaced duplicate pending agentd request");
+                warn!(%conn_id, %request_id, "replaced duplicate pending agentd request");
             }
-            peer.conn_id
-        };
+        }
 
         let cleanup = PendingRequestGuard {
             broker: self,
-            vm_id: vm_id.to_owned(),
             conn_id,
             request_id,
             armed: true,
         };
 
-        let received = timeout(DISCOVERY_TIMEOUT, reply_rx)
+        let received = reply_rx
             .await
-            .map_err(|_| AgentdBridgeError::TimedOut)?
             .map_err(|_| AgentdBridgeError::ConnectionClosed)?;
         cleanup.disarm();
 
@@ -494,7 +787,6 @@ impl AgentdBroker {
 
 struct PendingRequestGuard<'a> {
     broker: &'a AgentdBroker,
-    vm_id: String,
     conn_id: Uuid,
     request_id: String,
     armed: bool,
@@ -512,13 +804,14 @@ impl Drop for PendingRequestGuard<'_> {
             return;
         }
         let mut guard = lock_unpoison(&self.broker.state);
-        if let Some(peer) = guard
-            .peers
-            .get_mut(&self.vm_id)
-            .filter(|peer| peer.conn_id == self.conn_id)
+        if let Some(peer) = guard.peers.get_mut(&self.conn_id)
             && peer.pending_requests.remove(&self.request_id).is_some()
         {
-            debug!(vm_id = %self.vm_id, request_id = %self.request_id, "cleaned up pending agentd waiter");
+            debug!(
+                conn_id = %self.conn_id,
+                request_id = %self.request_id,
+                "cleaned up pending agentd waiter"
+            );
         }
     }
 }
@@ -528,23 +821,28 @@ pub async fn connect_ws(
     ws: WebSocketUpgrade,
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
-    let Some(vm_id) = context.agentd.verify_bearer(&headers) else {
+    let Some(identity) = context.agentd.verify_bearer(&headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    ws.on_upgrade(move |socket| serve_agentd_socket(socket, vm_id, context))
+    ws.on_upgrade(move |socket| serve_agentd_socket(socket, identity, context))
 }
 
-async fn serve_agentd_socket(socket: WebSocket, vm_id: String, context: Arc<ServerContext>) {
+async fn serve_agentd_socket(
+    socket: WebSocket,
+    identity: PeerIdentity,
+    context: Arc<ServerContext>,
+) {
+    let peer_label = identity.label().to_owned();
     let (mut sink, mut stream) = socket.split();
     let shutdown = context.shutdown.clone();
 
     let hello_ok = tokio::select! {
         () = shutdown.cancelled() => false,
-        outcome = read_hello(&mut stream, &vm_id) => outcome,
+        outcome = read_hello(&mut stream, &peer_label) => outcome,
     };
     if !hello_ok {
         if let Err(err) = sink.send(Message::Close(None)).await {
-            debug!(%vm_id, %err, "failed to send close frame after agentd handshake failure");
+            debug!(peer = %peer_label, %err, "failed to send close frame after agentd handshake failure");
         }
         return;
     }
@@ -553,16 +851,20 @@ async fn serve_agentd_socket(socket: WebSocket, vm_id: String, context: Arc<Serv
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<HostToAgentd>();
     context
         .agentd
-        .register_connection(&vm_id, conn_id, outbound_tx);
-    info!(%vm_id, "agentd connected");
+        .register_connection(&identity, conn_id, outbound_tx);
+    info!(peer = %peer_label, %conn_id, "agentd connected");
 
-    let mut connect_refresh = Some(spawn_connect_catalog_refresh(&context, &vm_id));
+    let mut connect_refresh = Some(spawn_connect_catalog_refresh(
+        &context,
+        conn_id,
+        &peer_label,
+    ));
 
     loop {
         tokio::select! {
             () = shutdown.cancelled() => {
                 if let Err(err) = sink.send(Message::Close(None)).await {
-                    debug!(%vm_id, %err, "failed to send close frame on server shutdown");
+                    debug!(peer = %peer_label, %err, "failed to send close frame on server shutdown");
                 }
                 break;
             }
@@ -574,14 +876,14 @@ async fn serve_agentd_socket(socket: WebSocket, vm_id: String, context: Arc<Serv
             }, if connect_refresh.is_some() => {
                 connect_refresh = None;
                 if let Err(err) = join_outcome {
-                    warn!(%vm_id, %err, "on-connect catalog refresh task failed");
+                    warn!(peer = %peer_label, %err, "on-connect catalog refresh task failed");
                 }
             }
             outbound = outbound_rx.recv() => {
                 let Some(command) = outbound else {
                     break;
                 };
-                if !send_host_command(&mut sink, &vm_id, &command).await {
+                if !send_host_command(&mut sink, &peer_label, &command).await {
                     break;
                 }
             }
@@ -589,41 +891,42 @@ async fn serve_agentd_socket(socket: WebSocket, vm_id: String, context: Arc<Serv
                 let Some(frame_result) = incoming else {
                     break;
                 };
-                if !handle_socket_frame(&context, &mut sink, &vm_id, conn_id, frame_result).await {
+                if !handle_socket_frame(&context, &mut sink, &peer_label, conn_id, frame_result).await {
                     break;
                 }
             }
         }
     }
 
-    context.agentd.unregister_connection(&vm_id, conn_id);
+    context.agentd.unregister_connection(&peer_label, conn_id);
     if let Some(handle) = connect_refresh {
         handle.abort();
         if let Err(err) = handle.await
             && !err.is_cancelled()
         {
-            warn!(%vm_id, %err, "on-connect catalog refresh task ended abnormally");
+            warn!(peer = %peer_label, %err, "on-connect catalog refresh task ended abnormally");
         }
     }
-    info!(%vm_id, "agentd disconnected");
+    info!(peer = %peer_label, %conn_id, "agentd disconnected");
 }
 
 fn spawn_connect_catalog_refresh(
     context: &Arc<ServerContext>,
-    vm_id: &str,
+    conn_id: Uuid,
+    peer_label: &str,
 ) -> task::JoinHandle<()> {
     let context = Arc::clone(context);
-    let vm_id = vm_id.to_owned();
+    let peer_label = peer_label.to_owned();
     tokio::spawn(async move {
         match context
             .agentd
-            .refresh_catalog_into_store(&context.store, Vec::new())
+            .refresh_catalog_from_conn(conn_id, &context.store, Vec::new())
             .await
         {
             Ok(errors) => {
                 for err in errors {
                     warn!(
-                        %vm_id,
+                        peer = %peer_label,
                         harness = ?err.harness,
                         message = %err.message,
                         "on-connect manager catalog discovery reported harness error"
@@ -632,7 +935,7 @@ fn spawn_connect_catalog_refresh(
             }
             Err(err) => {
                 warn!(
-                    %vm_id,
+                    peer = %peer_label,
                     error = &err as &dyn Error,
                     "on-connect manager catalog refresh failed"
                 );
@@ -641,20 +944,41 @@ fn spawn_connect_catalog_refresh(
     })
 }
 
+async fn persist_catalog_updates(
+    store: &Arc<SqliteStore>,
+    discovered: Vec<DiscoveredHarness>,
+) -> Result<(), AgentdBridgeError> {
+    let updates = build_catalog_updates(discovered);
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let store = Arc::clone(store);
+    task::spawn_blocking(move || -> Result<(), AgentdBridgeError> {
+        for (stored_harness, models) in updates {
+            store
+                .replace_harness_models(stored_harness, &models)
+                .map_err(AgentdBridgeError::Store)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|source| AgentdBridgeError::StorageTaskFailed { source })?
+}
+
 async fn send_host_command(
     sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    vm_id: &str,
+    peer_label: &str,
     command: &HostToAgentd,
 ) -> bool {
     let encoded = match serde_json::to_string(command) {
         Ok(json) => json,
         Err(err) => {
-            warn!(%vm_id, %err, "failed to serialize host command for agentd");
+            warn!(peer = peer_label, %err, "failed to serialize host command for agentd");
             return true;
         }
     };
     if let Err(err) = sink.send(Message::Text(encoded.into())).await {
-        debug!(%vm_id, %err, "failed to send websocket message to agentd");
+        debug!(peer = peer_label, %err, "failed to send websocket message to agentd");
         return false;
     }
     true
@@ -663,21 +987,23 @@ async fn send_host_command(
 async fn handle_socket_frame(
     context: &ServerContext,
     sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    vm_id: &str,
+    peer_label: &str,
     conn_id: Uuid,
     frame_result: Result<Message, axum::Error>,
 ) -> bool {
     match frame_result {
         Ok(Message::Text(text)) => {
             match serde_json::from_str::<AgentdToHost>(text.as_str()) {
-                Ok(message) => context.agentd.handle_incoming(vm_id, conn_id, message),
-                Err(err) => warn!(%vm_id, %err, "ignoring invalid JSON frame from agentd"),
+                Ok(message) => context.agentd.handle_incoming(peer_label, conn_id, message),
+                Err(err) => {
+                    warn!(peer = peer_label, %err, "ignoring invalid JSON frame from agentd");
+                }
             }
             true
         }
         Ok(Message::Ping(payload)) => {
             if let Err(err) = sink.send(Message::Pong(payload)).await {
-                debug!(%vm_id, %err, "failed to reply to agentd ping");
+                debug!(peer = peer_label, %err, "failed to reply to agentd ping");
                 return false;
             }
             true
@@ -685,7 +1011,7 @@ async fn handle_socket_frame(
         Ok(Message::Close(_)) => false,
         Ok(Message::Binary(_) | Message::Pong(_)) => true,
         Err(err) => {
-            debug!(%vm_id, %err, "agentd websocket read ended");
+            debug!(peer = peer_label, %err, "agentd websocket read ended");
             false
         }
     }
@@ -693,18 +1019,18 @@ async fn handle_socket_frame(
 
 async fn read_hello(
     stream: &mut futures_util::stream::SplitStream<WebSocket>,
-    vm_id: &str,
+    peer_label: &str,
 ) -> bool {
-    let Ok(Some(Ok(frame))) = timeout(HANDSHAKE_TIMEOUT, stream.next()).await else {
-        warn!(%vm_id, "agentd closed or timed out before hello");
+    let Some(Ok(frame)) = stream.next().await else {
+        warn!(peer = peer_label, "agentd closed before hello");
         return false;
     };
     let Message::Text(text) = frame else {
-        warn!(%vm_id, "agentd sent non-text frame before hello");
+        warn!(peer = peer_label, "agentd sent non-text frame before hello");
         return false;
     };
     let Ok(message) = serde_json::from_str::<AgentdToHost>(text.as_str()) else {
-        warn!(%vm_id, "agentd sent malformed hello payload");
+        warn!(peer = peer_label, "agentd sent malformed hello payload");
         return false;
     };
     match message {
@@ -712,14 +1038,14 @@ async fn read_hello(
             protocol_version,
             capabilities,
         } if protocol_version == AGENT_PROTOCOL_VERSION => {
-            debug!(%vm_id, ?capabilities, "validated agentd hello");
+            debug!(peer = peer_label, ?capabilities, "validated agentd hello");
             true
         }
         AgentdToHost::Hello {
             protocol_version, ..
         } => {
             warn!(
-                %vm_id,
+                peer = peer_label,
                 protocol_version,
                 expected = AGENT_PROTOCOL_VERSION,
                 "rejecting agentd with incompatible protocol version"
@@ -727,7 +1053,10 @@ async fn read_hello(
             false
         }
         _ => {
-            warn!(%vm_id, "rejecting agentd that did not send hello first");
+            warn!(
+                peer = peer_label,
+                "rejecting agentd that did not send hello first"
+            );
             false
         }
     }
@@ -744,19 +1073,16 @@ async fn discover_catalog_local(
         .flat_map(|flag| ["--harness", flag])
         .collect();
     let mut cmd = Command::new(agentd_bin);
-    let output = timeout(
-        DISCOVERY_TIMEOUT,
-        cmd.arg("discover")
-            .args(harness_args)
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| AgentdBridgeError::TimedOut)?
-    .map_err(|source| AgentdBridgeError::SpawnLocal {
-        path: agentd_bin.to_path_buf(),
-        source,
-    })?;
+    let output = cmd
+        .arg("discover")
+        .args(harness_args)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|source| AgentdBridgeError::SpawnLocal {
+            path: agentd_bin.to_path_buf(),
+            source,
+        })?;
     if !output.status.success() {
         return Err(AgentdBridgeError::LocalFailed {
             status: output.status.code(),
@@ -862,36 +1188,17 @@ fn reply_request_id(message: &AgentdToHost) -> Option<&str> {
     }
 }
 
-fn generate_token() -> Result<beamshift_agent_protocol::AgentdToken, AgentdBridgeError> {
-    let mut bytes = [0_u8; TOKEN_BYTES];
-    getrandom::fill(&mut bytes).map_err(|source| AgentdBridgeError::RandomToken { source })?;
-    Ok(beamshift_agent_protocol::AgentdToken::new(
-        URL_SAFE_NO_PAD.encode(bytes),
-    ))
+fn mint_agentd_token() -> Result<AgentdToken, AgentdBridgeError> {
+    let token = generate_token().map_err(|source| AgentdBridgeError::RandomToken { source })?;
+    Ok(AgentdToken::new(token))
 }
 
-fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
+fn hashed_config_filename(prefix: &str, raw_id: &str) -> String {
+    let digest = Sha256::digest(raw_id.as_bytes());
+    format!("{prefix}-{digest:x}.json")
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= black_box(a ^ b);
-    }
-    black_box(diff) == 0
-}
-
-fn read_persisted_token(path: &Path) -> Option<beamshift_agent_protocol::AgentdToken> {
+fn read_persisted_token(path: &Path) -> Option<AgentdToken> {
     let raw = fs::read_to_string(path).ok()?;
     let config: AgentdClientConfig = serde_json::from_str(&raw).ok()?;
     (!config.token.as_str().trim().is_empty()).then_some(config.token)
@@ -903,8 +1210,4 @@ fn remove_config_file(path: &Path) {
     {
         warn!(path = %path.display(), %err, "failed to remove agentd credential file");
     }
-}
-
-fn lock_unpoison<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

@@ -208,11 +208,7 @@ impl DaemonEventHandler {
         let reconciled = task::spawn_blocking(move || {
             clipboard.reconcile_live_tabs(&adopted_tabs, |tab_id| kept.keeps_tab(tab_id));
             mcp_auth.reconcile_live_tabs(&adopted_tabs, |tab_id| kept.keeps_tab(tab_id));
-            for tab in &adopted_tabs {
-                if let Some(vm_id) = tab.vm_id.as_deref() {
-                    agentd.adopt_or_provision_vm(vm_id);
-                }
-            }
+            agentd.reconcile_live_tabs(&adopted_tabs, |tab_id| kept.keeps_tab(tab_id));
             scratch_cleanup::sweep_inactive_scratch_dirs(&store, |dir| kept.keeps_scratch_dir(dir));
             kept
         })
@@ -238,7 +234,7 @@ impl DaemonEventHandler {
                 run_blocking(move || {
                     clipboard.bind_vm(&tab_id, &vm_id);
                     mcp_auth.bind_vm(&tab_id, &vm_id);
-                    agentd.adopt_or_provision_vm(&vm_id);
+                    agentd.bind_vm(&tab_id, &vm_id);
                 })
                 .await;
             }
@@ -246,9 +242,11 @@ impl DaemonEventHandler {
                 self.local_attachments.release_tab(&tab_id).await;
                 let clipboard = Arc::clone(&self.clipboard);
                 let mcp_auth = Arc::clone(&self.mcp_auth);
+                let agentd = Arc::clone(&self.agentd);
                 run_blocking(move || {
                     clipboard.release_tab(&tab_id);
                     mcp_auth.release_closed_tab(&tab_id, vms::is_vm_running);
+                    agentd.release_closed_tab(&tab_id, vms::is_vm_running);
                 })
                 .await;
             }
@@ -264,6 +262,7 @@ impl DaemonEventHandler {
                         }
                     } else {
                         mcp_auth.release_unbound_tab(&meta.id);
+                        agentd.release_unbound_tab(&meta.id);
                     }
                     scratch_cleanup.tab_exited(&meta);
                 })

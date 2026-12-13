@@ -691,7 +691,7 @@ fn parse_filename(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| String::from("download"))
 }
 
-fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
     let token = raw.strip_prefix("Bearer ")?.trim();
     (!token.is_empty()).then_some(token)
@@ -764,7 +764,7 @@ const fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

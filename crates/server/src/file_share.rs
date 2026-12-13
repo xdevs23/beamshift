@@ -608,7 +608,7 @@ fn share_error_response(status: StatusCode, code: &'static str, message: &'stati
         .into_response()
 }
 
-fn generate_token() -> Result<String, getrandom::Error> {
+pub(crate) fn generate_token() -> Result<String, getrandom::Error> {
     let mut bytes = [0_u8; TOKEN_BYTES];
     getrandom::fill(&mut bytes)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))

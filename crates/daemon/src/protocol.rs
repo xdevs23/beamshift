@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use beamshift_contracts::{ClipboardOp, TermServerMessage};
 use serde::{Deserialize, Serialize};
 
-pub const DAEMON_PROTOCOL_VERSION: u32 = 4;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 5;
 pub const INPUT_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +48,7 @@ pub enum RpcRequest {
         rows: u16,
         clipboard_host_file: Option<PathBuf>,
         mcp_host_file: Option<PathBuf>,
+        agentd_host_file: Option<PathBuf>,
         toolchain: Box<VmToolchainWire>,
     },
     CloseTab {

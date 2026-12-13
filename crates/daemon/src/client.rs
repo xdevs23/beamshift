@@ -36,6 +36,7 @@ const EXTERNAL_TOOL_REPLY_LIMIT: Duration = Duration::from_secs(30);
 pub struct TabHostFiles {
     pub clipboard: Option<PathBuf>,
     pub mcp: Option<PathBuf>,
+    pub agentd: Option<PathBuf>,
 }
 
 pub struct DaemonClient {
@@ -125,6 +126,7 @@ impl DaemonClient {
             rows: size.rows(),
             clipboard_host_file: host_files.clipboard,
             mcp_host_file: host_files.mcp,
+            agentd_host_file: host_files.agentd,
             toolchain: Box::new(self.toolchain.clone()),
         };
         match self.call(request).await? {

@@ -76,6 +76,7 @@ pub trait TabExitHook: Send + Sync {
 pub struct VmHostFiles<'a> {
     pub clipboard: Option<&'a Path>,
     pub mcp: Option<&'a Path>,
+    pub agentd: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -452,6 +453,9 @@ impl PtyRuntime {
                 if let Some(file_path) = host_files.mcp {
                     cmd.env("BEAMSHIFT_MCP_HOST_FILE", file_path);
                 }
+                if let Some(file_path) = host_files.agentd {
+                    cmd.env("BEAMSHIFT_AGENTD_HOST_FILE", file_path);
+                }
                 if let Some(repo_dir) = git_repo_dir.as_ref() {
                     cmd.env("BEAMSHIFT_GIT_REPO_DIR", repo_dir);
                 }
@@ -563,6 +567,7 @@ impl TerminalBackend for PtyRuntime {
             VmHostFiles {
                 clipboard: clipboard_host_file.as_deref(),
                 mcp: None,
+                agentd: None,
             },
             &toolchain,
         )

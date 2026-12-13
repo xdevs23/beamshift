@@ -37,6 +37,7 @@ pub async fn answer(context: &DaemonContext, request: RpcRequest) -> RpcResponse
             rows,
             clipboard_host_file,
             mcp_host_file,
+            agentd_host_file,
             toolchain,
         } => {
             let Some(size) = TerminalSize::new(cols, rows) else {
@@ -53,6 +54,7 @@ pub async fn answer(context: &DaemonContext, request: RpcRequest) -> RpcResponse
                         VmHostFiles {
                             clipboard: clipboard_host_file.as_deref(),
                             mcp: mcp_host_file.as_deref(),
+                            agentd: agentd_host_file.as_deref(),
                         },
                         &toolchain,
                     )

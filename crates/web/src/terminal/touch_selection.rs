@@ -10,13 +10,19 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlCanvasElement, MouseEvent, PointerEvent};
 
+use super::link_copy::{
+    LinkCopyController, LinkCopyState, show_paste_failure, show_terminal_toast,
+};
 use super::{
     CELL_HEIGHT_PX, CellPos, LiveTermConn, SelectionOrigin, SelectionState, TermGridState,
     clear_grid_selection, extract_selection_text, float_to_u16, paint_canvas, send_pasted_text,
     warn_terminal_failure, widen_to_whole_glyphs,
 };
-use crate::clipboard::{self, BrowserClipboard, ClipboardReadError};
-use crate::icons::{IconClipboardPaste, IconClose, IconCopy};
+use crate::clipboard::{self, BrowserClipboard};
+use crate::icons::{
+    IconCheck, IconClipboardPaste, IconClose, IconCopy, IconLink, IconLoaderCircle,
+};
+use crate::links::LinkTarget;
 use crate::styles::POP_SHEET;
 
 // Product choice: the visible teardrop of a selection handle.
@@ -30,7 +36,13 @@ const ACTION_BAR_HEIGHT_PX: f64 = HANDLE_HIT_PX + 2.0 * ACTION_BAR_PADDING_PX;
 const ACTION_BAR_GAP_PX: f64 = 8.0;
 
 const ACTION_BUTTON: &str = "h-full px-3.5 inline-flex items-center gap-2 whitespace-nowrap rounded-[10px] text-[13.5px] font-medium text-text-strong hover:bg-hover active:bg-active transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus";
+const LINK_ICON_BUTTON_BASE: &str = "h-full aspect-square min-w-[44px] grid place-items-center rounded-[10px] transition-colors cursor-pointer disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus";
+const LINK_ICON_BUTTON_IDLE: &str = "text-text-strong hover:bg-hover active:bg-active";
+const LINK_ICON_BUTTON_LOADING: &str = "text-text-muted";
+const LINK_ICON_BUTTON_COPIED: &str =
+    "text-done bg-live-bg shadow-[inset_0_0_0_1px_var(--live-ring)]";
 const CLOSE_BUTTON: &str = "h-full aspect-square grid place-items-center rounded-[10px] text-text-muted hover:bg-hover hover:text-text-strong active:bg-active transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus";
+const LINK_COPIED_RESET_MS: i32 = 2_400;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct OverlayPoint {
@@ -44,15 +56,16 @@ struct ActionBarAnchor {
     top_px: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct TouchSelectionLayout {
     start_handle: OverlayPoint,
     end_handle: OverlayPoint,
     action_bar: ActionBarAnchor,
+    link: Option<LinkTarget>,
 }
 
 impl TouchSelectionLayout {
-    fn of(selection: SelectionState, cell_width: f64, cols: u16) -> Self {
+    fn of(selection: SelectionState, cell_width: f64, cols: u16, link: Option<LinkTarget>) -> Self {
         let (start, end) = selection.ordered();
         let start_handle = CellBoundary::before(start).point(cell_width);
         let end_handle = CellBoundary::after(end).point(cell_width);
@@ -74,6 +87,7 @@ impl TouchSelectionLayout {
                 center_x_px,
                 top_px,
             },
+            link,
         }
     }
 }
@@ -162,7 +176,31 @@ pub(super) fn select_range(state: &mut TermGridState, start: CellPos, end: CellP
         origin: SelectionOrigin::Touch,
     };
     let changed = state.selection != Some(next);
+    if changed {
+        state.set_selection(Some(next));
+    }
+    state.links.pending_click = None;
+    changed
+}
+
+pub(super) fn select_link_range(
+    state: &mut TermGridState,
+    start: CellPos,
+    end: CellPos,
+    target: LinkTarget,
+) -> bool {
+    let (start, end) = widen_to_whole_glyphs(state, start, end);
+    let next = SelectionState {
+        anchor: start,
+        active: end,
+        dragging: false,
+        has_range: true,
+        origin: SelectionOrigin::Touch,
+    };
+    let changed =
+        state.selection != Some(next) || state.touch_selected_link.as_ref() != Some(&target);
     state.set_selection(Some(next));
+    state.touch_selected_link = Some(target);
     state.links.pending_click = None;
     changed
 }
@@ -200,8 +238,14 @@ pub(super) fn dismiss_highlight(canvas: &HtmlCanvasElement, grid: &RefCell<TermG
 }
 
 pub(super) fn publish_layout(state: &TermGridState) {
-    let next = touch_selection(state)
-        .map(|selection| TouchSelectionLayout::of(selection, state.cell_width, state.cols));
+    let next = touch_selection(state).map(|selection| {
+        TouchSelectionLayout::of(
+            selection,
+            state.cell_width,
+            state.cols,
+            state.touch_selected_link.clone(),
+        )
+    });
     state.touch_selection_layout.maybe_update(|current| {
         let changed = *current != next;
         if changed {
@@ -384,7 +428,7 @@ impl SelectionTarget {
         };
         let Some(text) = selected else {
             self.clear();
-            show_toast_while_mounted(on_toast, "Nothing selected", false);
+            show_terminal_toast(on_toast, "Nothing selected", false);
             return;
         };
         self.clipboard.with_value(|cb| cb.clear_capture());
@@ -396,11 +440,11 @@ impl SelectionTarget {
             match clipboard::write_text_to_clipboard(&window, &text).await {
                 Ok(()) => {
                     clear_selection_if_unchanged(canvas_ref, &grid, copied_selection);
-                    show_toast_while_mounted(on_toast, "Copied", false);
+                    show_terminal_toast(on_toast, "Copied", false);
                 }
                 Err(failure) => {
                     failure.report();
-                    show_toast_while_mounted(on_toast, "Copy failed", true);
+                    show_terminal_toast(on_toast, "Copy failed", true);
                 }
             }
         });
@@ -433,7 +477,7 @@ impl SelectionTarget {
             match pending.finish().await {
                 Ok(text) if text.is_empty() => {
                     clear_selection_if_unchanged(canvas_ref, &grid, pasted_selection);
-                    show_toast_while_mounted(on_toast, "Clipboard is empty", false);
+                    show_terminal_toast(on_toast, "Clipboard is empty", false);
                 }
                 Ok(text) => {
                     if tab_id.try_get_untracked().as_ref() != Some(&pasting_tab) {
@@ -443,7 +487,7 @@ impl SelectionTarget {
                     } else if send_pasted_text(&grid, &conn, text) {
                         clear_selection_if_unchanged(canvas_ref, &grid, pasted_selection);
                     } else {
-                        show_toast_while_mounted(on_toast, "Terminal disconnected", true);
+                        show_terminal_toast(on_toast, "Terminal disconnected", true);
                     }
                 }
                 Err(failure) => show_paste_failure(on_toast, &failure),
@@ -461,28 +505,6 @@ fn clear_selection_if_unchanged(
     let unchanged = grid.borrow().selection == expected;
     if unchanged {
         clear_grid_selection(canvas_ref, grid);
-    }
-}
-
-fn show_paste_failure(on_toast: Callback<(String, bool)>, failure: &ClipboardReadError) {
-    failure.report();
-    let message = match failure {
-        ClipboardReadError::Unavailable => "Paste needs HTTPS",
-        ClipboardReadError::Unsupported(_) => "Paste not supported by this browser",
-        ClipboardReadError::Rejected(_) => "Paste blocked by browser",
-        ClipboardReadError::NonString => "Paste failed",
-    };
-    show_toast_while_mounted(on_toast, message, true);
-}
-
-fn show_toast_while_mounted(on_toast: Callback<(String, bool)>, message: &str, is_error: bool) {
-    if on_toast
-        .try_run((String::from(message), is_error))
-        .is_none()
-    {
-        web_sys::console::debug_1(&JsValue::from_str(
-            "terminal: skipped a selection toast because the page closed it",
-        ));
     }
 }
 
@@ -538,7 +560,7 @@ pub(super) fn TouchSelectionOverlay(
             >
                 <SelectionHandleGrip handle=SelectionHandle::Start target=target />
                 <SelectionHandleGrip handle=SelectionHandle::End target=target />
-                <SelectionActionBar target=target on_toast=on_toast />
+                <SelectionActionBar layout=layout target=target on_toast=on_toast />
             </div>
         </Show>
     }
@@ -567,12 +589,38 @@ fn SelectionHandleGrip(handle: SelectionHandle, target: SelectionTarget) -> impl
 
 #[component]
 fn SelectionActionBar(
+    layout: RwSignal<Option<TouchSelectionLayout>>,
     target: SelectionTarget,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
+    let selected_link = Memo::new(move |_| {
+        layout.with(|current| current.as_ref().and_then(|item| item.link.clone()))
+    });
+    let link_copy = LinkCopyController::new(None);
+    let reset_on_link_change = Effect::new(move |_| {
+        selected_link.track();
+        link_copy.reset();
+    });
+    on_cleanup(move || reset_on_link_change.stop());
+
     let bar_class = format!(
-        "{POP_SHEET} absolute left-[var(--sel-bar-x)] top-[var(--sel-bar-y)] h-[var(--sel-bar-h)] translate-x-[clamp(calc(0px_-_var(--sel-bar-x)),-50%,calc(100cqw_-_var(--sel-bar-x)_-_100%))] translate-y-[min(0px,calc(100cqh_-_var(--sel-bar-y)_-_100%))] p-[var(--sel-bar-pad)] flex items-center gap-0.5 pointer-events-auto touch-manipulation"
+        "{POP_SHEET} absolute left-[var(--sel-bar-x)] top-[var(--sel-bar-y)] h-[var(--sel-bar-h)] translate-x-[clamp(calc(10px_-_var(--sel-bar-x)),-50%,calc(100cqw_-_var(--sel-bar-x)_-_100%_-_10px))] translate-y-[min(0px,calc(100cqh_-_var(--sel-bar-y)_-_100%))] p-[var(--sel-bar-pad)] flex items-center gap-0.5 pointer-events-auto touch-manipulation"
     );
+    let link_btn_class = move || {
+        let variant = match link_copy.state() {
+            LinkCopyState::Idle => LINK_ICON_BUTTON_IDLE,
+            LinkCopyState::Loading => LINK_ICON_BUTTON_LOADING,
+            LinkCopyState::Copied => LINK_ICON_BUTTON_COPIED,
+        };
+        format!("{LINK_ICON_BUTTON_BASE} {variant}")
+    };
+    let link_label = move || {
+        selected_link.with(|current| match current {
+            Some(LinkTarget::LocalFile { .. }) => "Copy download link",
+            Some(LinkTarget::ExternalUrl(_)) | None => "Copy link",
+        })
+    };
+
     view! {
         <div
             class=bar_class
@@ -589,6 +637,36 @@ fn SelectionActionBar(
                 <IconClipboardPaste />
                 <span>"Paste"</span>
             </button>
+            <Show when=move || selected_link.with(Option::is_some)>
+                <span class="w-px h-[22px] flex-none bg-divider mx-0.5" aria-hidden="true"></span>
+                <button
+                    type="button"
+                    class=link_btn_class
+                    aria-label=link_label
+                    title=link_label
+                    disabled=move || link_copy.state() == LinkCopyState::Loading
+                    on:click=move |_| {
+                        if let Some(link) = selected_link.get_untracked() {
+                            link_copy.copy_link(
+                                link,
+                                target.clipboard,
+                                target.tab_id,
+                                on_toast,
+                                LINK_COPIED_RESET_MS,
+                            );
+                        }
+                    }
+                >
+                    {move || match link_copy.state() {
+                        LinkCopyState::Idle => view! { <IconLink /> }.into_any(),
+                        LinkCopyState::Loading => {
+                            view! { <IconLoaderCircle class="motion-safe:animate-spin" /> }
+                                .into_any()
+                        }
+                        LinkCopyState::Copied => view! { <IconCheck /> }.into_any(),
+                    }}
+                </button>
+            </Show>
             <button
                 type="button"
                 class=CLOSE_BUTTON

@@ -113,6 +113,25 @@ pub async fn open_project_file(
     }
 }
 
+pub(crate) fn canonicalize_regular_file(
+    raw_path: &str,
+) -> Result<PathBuf, (StatusCode, &'static str)> {
+    let canonical =
+        fs::canonicalize(raw_path).map_err(|_| (StatusCode::NOT_FOUND, "File not found."))?;
+    let meta = fs::metadata(&canonical).map_err(|_| (StatusCode::NOT_FOUND, "File not found."))?;
+    if !meta.is_file() {
+        return Err((StatusCode::BAD_REQUEST, "Path is not a regular file."));
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn path_basename(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("download")
+}
+
 pub async fn check_tab_paths(
     State(context): State<Arc<ServerContext>>,
     AxumPath(tab_id): AxumPath<String>,
@@ -434,11 +453,7 @@ pub(crate) async fn stream_local_file(
         return build_not_modified_response(&validators, true);
     }
 
-    let filename = canonical_target
-        .file_name()
-        .and_then(|value| value.to_str())
-        .filter(|value| !value.is_empty())
-        .unwrap_or("download");
+    let filename = path_basename(&canonical_target);
     let content_type = if force_download {
         "application/octet-stream"
     } else {
@@ -571,7 +586,29 @@ async fn try_stream_from_vm(
         return None;
     }
 
-    let is_preview = is_preview_on_click(Path::new(path));
+    let force_download = !is_preview_on_click(Path::new(path));
+    Some(
+        stream_from_vm_token(
+            context,
+            method,
+            req_headers,
+            &vm_token,
+            path,
+            force_download,
+        )
+        .await,
+    )
+}
+
+pub(crate) async fn stream_from_vm_token(
+    context: &ServerContext,
+    method: &Method,
+    req_headers: &HeaderMap,
+    vm_token: &str,
+    path: &str,
+    force_download: bool,
+) -> Response {
+    let is_preview = !force_download;
     let preview_limit = is_preview.then_some(MAX_PREVIEW_BYTES);
     let conditions = FileRequestConditions::from_request(method, req_headers);
     let options = VmFileReadOptions {
@@ -581,7 +618,7 @@ async fn try_stream_from_vm(
 
     match context
         .vm_files
-        .fetch_from_vm(&vm_token, path, options)
+        .fetch_from_vm(vm_token, path, options)
         .await
     {
         Ok(VmFileFetchOutcome::Full(head)) => {
@@ -590,7 +627,7 @@ async fn try_stream_from_vm(
             let body_stream = stream::unfold(head.chunks, |mut rx| async move {
                 rx.recv().await.map(|item| (item, rx))
             });
-            Some(build_file_response(
+            build_file_response(
                 StatusCode::OK,
                 Body::from_stream(body_stream),
                 &FileResponseMeta {
@@ -601,14 +638,14 @@ async fn try_stream_from_vm(
                     validators: &head.validators,
                     accept_ranges,
                 },
-            ))
+            )
         }
         Ok(VmFileFetchOutcome::Partial { head, range }) => {
             let (content_type, download_name) = vm_file_presentation(is_preview, &head.filename);
             let body_stream = stream::unfold(head.chunks, |mut rx| async move {
                 rx.recv().await.map(|item| (item, rx))
             });
-            Some(build_file_response(
+            build_file_response(
                 StatusCode::PARTIAL_CONTENT,
                 Body::from_stream(body_stream),
                 &FileResponseMeta {
@@ -619,7 +656,7 @@ async fn try_stream_from_vm(
                     validators: &head.validators,
                     accept_ranges: true,
                 },
-            ))
+            )
         }
         Ok(VmFileFetchOutcome::Head {
             size,
@@ -628,7 +665,7 @@ async fn try_stream_from_vm(
         }) => {
             let (content_type, download_name) = vm_file_presentation(is_preview, &filename);
             let accept_ranges = validators.etag.is_some();
-            Some(build_file_response(
+            build_file_response(
                 StatusCode::OK,
                 Body::empty(),
                 &FileResponseMeta {
@@ -639,22 +676,19 @@ async fn try_stream_from_vm(
                     validators: &validators,
                     accept_ranges,
                 },
-            ))
+            )
         }
         Ok(VmFileFetchOutcome::NotModified { validators }) => {
             let accept_ranges = validators.etag.is_some();
-            Some(build_not_modified_response(&validators, accept_ranges))
+            build_not_modified_response(&validators, accept_ranges)
         }
         Ok(VmFileFetchOutcome::RangeNotSatisfiable {
             total_size,
             validators,
-        }) => Some(build_range_not_satisfiable_response(
-            total_size,
-            &validators,
-        )),
+        }) => build_range_not_satisfiable_response(total_size, &validators),
         Err(failure) => {
             let (status, msg) = failure.to_http();
-            Some(text_response(status, msg))
+            text_response(status, msg)
         }
     }
 }
@@ -759,12 +793,18 @@ fn build_range_not_satisfiable_response(total_size: u64, validators: &FileValida
     (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response()
 }
 
-enum RedirectTarget {
+pub(crate) enum RedirectTarget {
     Project(String),
     Worktree {
         project_id: String,
         worktree_id: String,
     },
+}
+
+pub(crate) struct RegisteredFile {
+    pub(crate) owner: RedirectTarget,
+    pub(crate) rel_path: PathBuf,
+    pub(crate) canonical_target: PathBuf,
 }
 
 fn consider_redirect_root(
@@ -787,17 +827,11 @@ fn consider_redirect_root(
     }
 }
 
-fn resolve_project_redirect(
+pub(crate) fn resolve_registered_file(
     store: &SqliteStore,
     raw_path: &str,
-) -> Result<String, (StatusCode, &'static str)> {
-    let canonical_target =
-        fs::canonicalize(raw_path).map_err(|_| (StatusCode::NOT_FOUND, "File not found."))?;
-    let meta =
-        fs::metadata(&canonical_target).map_err(|_| (StatusCode::NOT_FOUND, "File not found."))?;
-    if !meta.is_file() {
-        return Err((StatusCode::BAD_REQUEST, "Path is not a regular file."));
-    }
+) -> Result<RegisteredFile, (StatusCode, &'static str)> {
+    let canonical_target = canonicalize_regular_file(raw_path)?;
 
     let projects = store.list_projects().map_err(|_| {
         (
@@ -843,15 +877,27 @@ fn resolve_project_redirect(
         });
     }
 
-    let Some((_, target, rel_path)) = best_match else {
+    let Some((_, owner, rel_path)) = best_match else {
         return Err((
             StatusCode::FORBIDDEN,
             "Only files inside registered Beamshift projects can be opened in the browser.",
         ));
     };
 
-    let encoded_rel = encode_rel_path(&rel_path)?;
-    let base_url = match target {
+    Ok(RegisteredFile {
+        owner,
+        rel_path,
+        canonical_target,
+    })
+}
+
+fn resolve_project_redirect(
+    store: &SqliteStore,
+    raw_path: &str,
+) -> Result<String, (StatusCode, &'static str)> {
+    let file = resolve_registered_file(store, raw_path)?;
+    let encoded_rel = encode_rel_path(&file.rel_path)?;
+    let base_url = match file.owner {
         RedirectTarget::Project(project_id) => {
             let encoded_id = encode_segment(&project_id);
             format!("/api/projects/{encoded_id}/files/{encoded_rel}")
@@ -865,7 +911,7 @@ fn resolve_project_redirect(
             format!("/api/projects/{encoded_id}/worktrees/{encoded_wt}/files/{encoded_rel}")
         }
     };
-    if is_preview_on_click(&canonical_target) {
+    if is_preview_on_click(&file.canonical_target) {
         Ok(base_url)
     } else {
         Ok(format!("{base_url}?download=1"))
@@ -889,10 +935,10 @@ pub(crate) fn validate_relative_file_path(
 }
 
 pub(crate) fn resolve_file_under_root(
-    root_path: &str,
+    root_path: impl AsRef<Path>,
     rel: &Path,
 ) -> Result<PathBuf, (StatusCode, &'static str)> {
-    let canonical_root = fs::canonicalize(root_path).map_err(|_| {
+    let canonical_root = fs::canonicalize(root_path.as_ref()).map_err(|_| {
         (
             StatusCode::NOT_FOUND,
             "Project directory is not available on the server.",
@@ -910,7 +956,7 @@ pub(crate) fn resolve_file_under_root(
     Ok(canonical_target)
 }
 
-fn resolve_project_file_path(
+pub(crate) fn resolve_project_file_path(
     store: &SqliteStore,
     project_id: &str,
     rel_path: &str,
@@ -932,7 +978,7 @@ fn resolve_project_file_path(
     }
 }
 
-fn resolve_worktree_file_path(
+pub(crate) fn resolve_worktree_file_path(
     store: &SqliteStore,
     project_id: &str,
     worktree_id: &str,
@@ -1023,7 +1069,7 @@ fn encode_rel_path(rel: &Path) -> Result<String, (StatusCode, &'static str)> {
     Ok(parts.join("/"))
 }
 
-fn encode_segment(input: &str) -> String {
+pub(crate) fn encode_segment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');

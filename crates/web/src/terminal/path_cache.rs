@@ -14,18 +14,26 @@ use crate::links;
 use crate::timer::BrowserTimer;
 
 use super::{
-    CellPos, HoverUpdate, TermGridState, apply_hovered_link_update, compute_next_hovered_link,
-    find_interactive_link_at, open_link_target, paint_canvas, warn_terminal_failure,
+    CellPos, HoverUpdate, SelectionState, TermGridState, apply_hovered_link_update,
+    compute_next_hovered_link, find_interactive_link_at, link_hit_bounds, open_link_target,
+    paint_canvas, touch_selection, warn_terminal_failure,
 };
 
 const PATH_SCAN_INTERVAL_MS: i32 = 120;
 const MAX_CACHED_PATHS: usize = 512;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingProbeAction {
+    OpenLink,
+    AttachTouchSelection(SelectionState),
+}
+
 #[derive(Debug, Clone)]
-struct PendingTapOpen {
+struct PendingCellProbe {
     generation: u64,
     pos: CellPos,
     candidates: Vec<String>,
+    action: PendingProbeAction,
 }
 
 struct PathCheckBatch {
@@ -42,7 +50,7 @@ pub(super) struct PathCheckState {
     resolved: HashMap<String, String>,
     missing: HashSet<String>,
     in_flight: HashSet<String>,
-    pending_tap_open: Option<PendingTapOpen>,
+    pending_tap_open: Option<PendingCellProbe>,
 }
 
 impl PathCheckState {
@@ -67,14 +75,20 @@ impl PathCheckState {
         self.pending_tap_open = None;
     }
 
-    fn arm_pending_tap_open(&mut self, pos: CellPos, candidates: Vec<String>) {
+    fn arm_pending_probe(
+        &mut self,
+        pos: CellPos,
+        candidates: Vec<String>,
+        action: PendingProbeAction,
+    ) {
         if candidates.is_empty() {
             return;
         }
-        self.pending_tap_open = Some(PendingTapOpen {
+        self.pending_tap_open = Some(PendingCellProbe {
             generation: self.generation,
             pos,
             candidates,
+            action,
         });
     }
 
@@ -171,7 +185,10 @@ impl PathCheckState {
         }
     }
 
-    fn take_ready_tap_open(&mut self, generation: u64) -> Option<(String, CellPos)> {
+    fn take_ready_probe(
+        &mut self,
+        generation: u64,
+    ) -> Option<(String, CellPos, PendingProbeAction)> {
         let pending = self.pending_tap_open.as_ref()?;
         if pending.generation != generation {
             return None;
@@ -182,7 +199,10 @@ impl PathCheckState {
             .any(|cand| self.resolved.contains_key(cand))
         {
             let ready = self.pending_tap_open.take()?;
-            return self.tab_id.clone().map(|tab_id| (tab_id, ready.pos));
+            return self
+                .tab_id
+                .clone()
+                .map(|tab_id| (tab_id, ready.pos, ready.action));
         }
         if !pending
             .candidates
@@ -281,6 +301,29 @@ pub(super) fn probe_tap_at_cell(
     pos: CellPos,
     candidates: Vec<String>,
 ) {
+    probe_cell_with_action(scheduler, pos, candidates, PendingProbeAction::OpenLink);
+}
+
+pub(super) fn probe_touch_selection_at_cell(
+    scheduler: &Rc<RefCell<PathScanScheduler>>,
+    pos: CellPos,
+    expected_selection: SelectionState,
+    candidates: Vec<String>,
+) {
+    probe_cell_with_action(
+        scheduler,
+        pos,
+        candidates,
+        PendingProbeAction::AttachTouchSelection(expected_selection),
+    );
+}
+
+fn probe_cell_with_action(
+    scheduler: &Rc<RefCell<PathScanScheduler>>,
+    pos: CellPos,
+    candidates: Vec<String>,
+    action: PendingProbeAction,
+) {
     if candidates.is_empty() {
         return;
     }
@@ -293,7 +336,7 @@ pub(super) fn probe_tap_at_cell(
             .grid
             .borrow_mut()
             .path_checks
-            .arm_pending_tap_open(pos, candidates.clone());
+            .arm_pending_probe(pos, candidates.clone(), action);
     }
     dispatch_path_candidates(scheduler, candidates, true);
 }
@@ -342,19 +385,33 @@ fn dispatch_path_candidates(
                     result.existing,
                 );
                 if applied {
-                    let paint =
+                    let mut paint =
                         if let HoverUpdate::Changed(updated) = compute_next_hovered_link(&guard) {
                             apply_hovered_link_update(&mut guard, set_hovered_url, updated);
                             true
                         } else {
                             false
                         };
-                    let open = guard
-                        .path_checks
-                        .take_ready_tap_open(batch.generation)
-                        .and_then(|(tab_id, pos)| {
+                    let open = match guard.path_checks.take_ready_probe(batch.generation) {
+                        Some((tab_id, pos, PendingProbeAction::OpenLink)) => {
                             find_interactive_link_at(&guard, pos).map(|hit| (tab_id, hit.target))
-                        });
+                        }
+                        Some((_, pos, PendingProbeAction::AttachTouchSelection(expected))) => {
+                            if guard.selection == Some(expected)
+                                && let Some(hit) = find_interactive_link_at(&guard, pos)
+                                && let Some((start, end)) = link_hit_bounds(&hit)
+                            {
+                                guard.touch.update_selecting_bounds(start, end);
+                                if touch_selection::select_link_range(
+                                    &mut guard, start, end, hit.target,
+                                ) {
+                                    paint = true;
+                                }
+                            }
+                            None
+                        }
+                        None => None,
+                    };
                     (paint, batch.has_more, open)
                 } else {
                     (false, false, None)

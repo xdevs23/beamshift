@@ -34,7 +34,7 @@ enum ServeWriteError {
 
 /// Why `navigator.clipboard.write` did not store a non-text blob.
 #[derive(Debug)]
-enum BlobWriteError {
+pub(super) enum BlobWriteError {
     ClipboardItemUnavailable,
     ItemNotBuilt(JsValue),
     ItemEntryRefused,
@@ -191,17 +191,17 @@ async fn read_body(body: Result<Promise, JsValue>) -> Result<JsValue, ServeWrite
         .map_err(ServeWriteError::BodyNotRead)
 }
 
-async fn write_blob_via_api(
+pub(super) fn start_clipboard_item_write(
     window: &Window,
     mime: &str,
-    blob: &Blob,
-) -> Result<(), BlobWriteError> {
+    value: &JsValue,
+) -> Result<Promise, BlobWriteError> {
     let ctor = Reflect::get(window, &JsValue::from_str("ClipboardItem"))
         .ok()
         .and_then(|val| val.dyn_into::<Function>().ok())
         .ok_or(BlobWriteError::ClipboardItemUnavailable)?;
     let entry_map = Object::new();
-    if !Reflect::set(&entry_map, &JsValue::from_str(mime), blob)
+    if !Reflect::set(&entry_map, &JsValue::from_str(mime), value)
         .map_err(BlobWriteError::ItemNotBuilt)?
     {
         return Err(BlobWriteError::ItemEntryRefused);
@@ -209,17 +209,26 @@ async fn write_blob_via_api(
     let ctor_args = Array::of1(&entry_map);
     let item = Reflect::construct(&ctor, &ctor_args).map_err(BlobWriteError::ItemNotBuilt)?;
 
-    let clipboard = window.navigator().clipboard();
+    let clipboard = super::optional_navigator::async_clipboard(window)
+        .ok_or(BlobWriteError::WriteUnavailable)?;
     let write_fn = Reflect::get(&clipboard, &JsValue::from_str("write"))
         .ok()
         .and_then(|val| val.dyn_into::<Function>().ok())
         .ok_or(BlobWriteError::WriteUnavailable)?;
     let items = Array::of1(&item);
-    let promise = write_fn
+    write_fn
         .call1(&clipboard, &items)
         .map_err(BlobWriteError::WriteNotCalled)?
         .dyn_into::<Promise>()
-        .map_err(|_| BlobWriteError::WriteNotPromise)?;
+        .map_err(|_| BlobWriteError::WriteNotPromise)
+}
+
+async fn write_blob_via_api(
+    window: &Window,
+    mime: &str,
+    blob: &Blob,
+) -> Result<(), BlobWriteError> {
+    let promise = start_clipboard_item_write(window, mime, blob)?;
     JsFuture::from(promise)
         .await
         .map(drop)

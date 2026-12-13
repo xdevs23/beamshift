@@ -31,6 +31,7 @@ use crate::board_snippets_api;
 use crate::bus::ChangeHub;
 use crate::clipboard::{self, ClipboardBroker};
 use crate::dashboard::{self, DashboardHub};
+use crate::file_share::{self, FileShareBroker};
 use crate::files_api;
 use crate::hostdo_api;
 use crate::local_attachments::LocalAttachmentStore;
@@ -59,6 +60,7 @@ pub struct ServerContext {
     pub clipboard: Arc<ClipboardBroker>,
     pub mcp_auth: Arc<McpTokenBroker>,
     pub vm_files: Arc<VmFileBroker>,
+    pub file_shares: Arc<FileShareBroker>,
     pub dashboard: Arc<DashboardHub>,
     pub local_attachments: Arc<LocalAttachmentStore>,
     pub opening_tabs: Arc<OpeningTabs>,
@@ -118,6 +120,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
             get(files_api::serve_project_file),
         )
         .route("/api/files/open", get(files_api::open_project_file))
+        .route("/api/files/share", post(file_share::create_file_share_link))
         .merge(board_routes())
         .merge(manager_routes())
         .route("/api/tabs", get(api::list_tabs))
@@ -170,6 +173,14 @@ fn public_routes() -> Router<Arc<ServerContext>> {
     Router::new()
         .route("/health", get(health))
         .route("/auth/redeem", get(auth::redeem))
+        .route(
+            "/api/files/shared/{token}",
+            get(file_share::serve_shared_file),
+        )
+        .route(
+            "/api/files/shared/{token}/{filename}",
+            get(file_share::serve_shared_file_with_name),
+        )
         .merge(vm_bridge_routes())
 }
 

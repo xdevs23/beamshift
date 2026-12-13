@@ -6,18 +6,18 @@ use std::fmt;
 use beamshift_contracts::{
     ApiErrorResponse, BoardDraftRecord, BoardSnapshot, CheckPathsRequest, CheckPathsResponse,
     CreateBoardDraftRequest, CreateDirectoryRequest, CreateDirectoryResponse,
-    CreateMilestoneDependencyRequest, CreateMilestoneRequest, CreateProjectRequest,
-    CreateTaskCommentRequest, CreateTaskRelationRequest, CreateTaskRequest,
+    CreateFileShareLinkRequest, CreateMilestoneDependencyRequest, CreateMilestoneRequest,
+    CreateProjectRequest, CreateTaskCommentRequest, CreateTaskRelationRequest, CreateTaskRequest,
     CreateTaskSnippetRequest, CreateWorktreeRequest, DashboardSnapshot, DecideBoardDraftRequest,
-    DecideHostCommandRequest, ForkManagerContinuationRequest, ForkManagerConversationResponse,
-    FsBrowseResponse, HealthStatus, HostCommandRecord, HostCommandSnapshotRecord,
-    ManagerCatalogResponse, ManagerConversationResponse, ManagerConversationSettingsDto,
-    MilestoneDependencyRecord, MilestoneRecord, OpenScratchTabRequest, OpenTabRequest,
-    OpenTabResponse, ProjectRecord, ProjectWorktreeRecord, ResolveTaskRequestRequest,
-    SendManagerMessageRequest, SendManagerMessageResponse, StopVmResponse, TabSummary,
-    TaskCommentRecord, TaskRecord, TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord,
-    UpdateManagerSettingsRequest, UpdateMilestoneRequest, UpdateProjectRequest, UpdateTaskRequest,
-    VmCatalogResponse, VoiceStatusResponse,
+    DecideHostCommandRequest, FileShareLinkResponse, ForkManagerContinuationRequest,
+    ForkManagerConversationResponse, FsBrowseResponse, HealthStatus, HostCommandRecord,
+    HostCommandSnapshotRecord, ManagerCatalogResponse, ManagerConversationResponse,
+    ManagerConversationSettingsDto, MilestoneDependencyRecord, MilestoneRecord,
+    OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, ProjectWorktreeRecord,
+    ResolveTaskRequestRequest, SendManagerMessageRequest, SendManagerMessageResponse,
+    StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
+    TaskRequestRecord, TaskSnippetRecord, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
+    UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
 };
 use http::StatusCode;
 use serde::Serialize;
@@ -224,6 +224,17 @@ pub async fn check_tab_paths(
     let encoded_id = encode_path_segment(tab_id);
     let url = format!("/api/tabs/{encoded_id}/paths/check");
     receive_json("POST", &url, &CheckPathsRequest { paths }).await
+}
+
+pub async fn create_file_share_link(
+    path: &str,
+    tab_id: Option<&str>,
+) -> Result<FileShareLinkResponse, ClientApiError> {
+    let payload = CreateFileShareLinkRequest {
+        path: path.to_owned(),
+        tab: tab_id.map(str::to_owned),
+    };
+    receive_json("POST", "/api/files/share", &payload).await
 }
 
 pub async fn stop_vm(vm_id: &str) -> Result<StopVmResponse, ClientApiError> {

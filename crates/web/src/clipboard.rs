@@ -19,7 +19,10 @@ use web_sys::{Blob, BlobPropertyBag, ClipboardEvent, VisibilityState, Window};
 use reply::{RendezvousEndpoint, post_blob_stream, post_error_status, post_reply_status};
 use stream_write::{serve_clear, serve_write};
 pub use text_read::{ClipboardReadError, start_clipboard_text_read};
-pub use text_write::write_text_to_clipboard;
+pub use text_write::{
+    ClipboardWriteError, DeferredClipboardWriteError, start_deferred_text_write,
+    write_text_to_clipboard,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasteMode {

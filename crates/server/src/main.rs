@@ -19,6 +19,7 @@ mod daemon_events;
 mod dashboard;
 mod draft_storage;
 mod error;
+mod file_share;
 mod files_api;
 mod fs_browse;
 mod git_repos;
@@ -57,7 +58,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::Router;
-use beamshift_core::store::Database;
+use beamshift_core::store::{Database, StoreStatus};
 use beamshift_daemon::client::{DaemonClient, DaemonClientError, resolve_daemon_bin};
 use beamshift_daemon::run_dir::default_data_dir;
 use beamshift_ledger::reactivity::DeferSignal;
@@ -81,6 +82,7 @@ use clipboard::ClipboardBroker;
 use daemon_events::DaemonEventHandler;
 use dashboard::DashboardHub;
 use error::ServerError;
+use file_share::FileShareBroker;
 use local_attachments::LocalAttachmentStore;
 use mcp_auth::{McpTokenBroker, load_or_create_signing_key};
 use opening_tabs::OpeningTabs;
@@ -199,6 +201,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
         clipboard: Arc::clone(&clipboard),
         mcp_auth,
         vm_files: Arc::new(VmFileBroker::new()),
+        file_shares: Arc::new(FileShareBroker::new()),
         dashboard: Arc::new(DashboardHub::new()),
         local_attachments,
         opening_tabs,
@@ -212,14 +215,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
         vm_bridge_listener.map(|bridge| bridge.spawn(Arc::clone(&context), shutdown.clone()));
     let router = build_router(Arc::clone(&context));
 
-    info!(
-        %local_addr,
-        scheme = if tls_config.is_some() { "https" } else { "http" },
-        store = %store.path().display(),
-        schema_version = status.schema_version.as_u32(),
-        wal = status.wal_enabled,
-        "beamshift-server listening"
-    );
+    log_server_listening(local_addr, tls_config.is_some(), &store, status);
 
     let serve_result = serve_router(listener, tls_config, router, shutdown.clone()).await;
     shutdown.cancel();
@@ -236,6 +232,22 @@ async fn run(args: Args) -> Result<(), ServerError> {
     join_background_task(shutdown_watcher, "shutdown signal watcher").await;
     drain_task_tracker(host_command_tasks, "host command decision").await;
     serve_result
+}
+
+fn log_server_listening(
+    local_addr: SocketAddr,
+    tls_enabled: bool,
+    store: &SqliteStore,
+    status: StoreStatus,
+) {
+    info!(
+        %local_addr,
+        scheme = if tls_enabled { "https" } else { "http" },
+        store = %store.path().display(),
+        schema_version = status.schema_version.as_u32(),
+        wal = status.wal_enabled,
+        "beamshift-server listening"
+    );
 }
 
 async fn join_background_task(task: task::JoinHandle<()>, name: &'static str) {

@@ -33,6 +33,8 @@ use crate::timer::BrowserTimer;
 use crate::voice::VoiceController;
 
 mod canvas_cursor;
+mod link_context_menu;
+mod link_copy;
 mod osc52_copy;
 mod path_cache;
 mod pending_pastes;
@@ -41,6 +43,7 @@ mod touch_selection;
 mod window_clipboard_events;
 
 use canvas_cursor::CanvasCursorState;
+use link_context_menu::{LinkContextMenuOverlay, LinkContextMenuState};
 use osc52_copy::Osc52ClipboardWriter;
 use path_cache::{PathCheckState, PathScanScheduler, probe_candidates, probe_tap_at_cell};
 use pending_pastes::{PendingPastes, flush_pending_pastes, queue_or_send_pasted_text};
@@ -164,6 +167,7 @@ struct TermGridState {
     mouse_button_down: Option<u8>,
     last_mouse_cell: Option<CellPos>,
     selection: Option<SelectionState>,
+    touch_selected_link: Option<LinkTarget>,
     links: LinkInteractionState,
     path_checks: PathCheckState,
     touch_selection_layout: RwSignal<Option<TouchSelectionLayout>>,
@@ -196,6 +200,7 @@ impl TermGridState {
             mouse_button_down: None,
             last_mouse_cell: None,
             selection: None,
+            touch_selected_link: None,
             links: LinkInteractionState::default(),
             path_checks: PathCheckState::default(),
             touch_selection_layout,
@@ -213,6 +218,7 @@ impl TermGridState {
             self.path_checks.clear_pending_tap_open();
         }
         self.selection = next;
+        self.touch_selected_link = None;
         self.canvas_cursor
             .publish_selection_dragging(next.is_some_and(|sel| sel.dragging));
     }
@@ -298,6 +304,7 @@ struct AttachedEventListener {
     target: EventTarget,
     event_name: &'static str,
     callback: Rc<Closure<dyn FnMut(Event)>>,
+    capture: bool,
 }
 
 impl AttachedEventListener {
@@ -311,7 +318,18 @@ impl AttachedEventListener {
             event_name,
             callback,
             &AddEventListenerOptions::new(),
+            false,
         )
+    }
+
+    fn attach_capture(
+        target: EventTarget,
+        event_name: &'static str,
+        callback: &Rc<Closure<dyn FnMut(Event)>>,
+    ) -> Option<Self> {
+        let options = AddEventListenerOptions::new();
+        options.set_capture(true);
+        Self::attach_with_options(target, event_name, callback, &options, true)
     }
 
     /// Browsers ignore `preventDefault` in passive listeners, so touch handlers that take over
@@ -323,7 +341,7 @@ impl AttachedEventListener {
     ) -> Option<Self> {
         let options = AddEventListenerOptions::new();
         options.set_passive(false);
-        Self::attach_with_options(target, event_name, callback, &options)
+        Self::attach_with_options(target, event_name, callback, &options, false)
     }
 
     fn attach_with_options(
@@ -331,6 +349,7 @@ impl AttachedEventListener {
         event_name: &'static str,
         callback: &Rc<Closure<dyn FnMut(Event)>>,
         options: &AddEventListenerOptions,
+        capture: bool,
     ) -> Option<Self> {
         if let Err(cause) = target.add_event_listener_with_callback_and_add_event_listener_options(
             event_name,
@@ -344,15 +363,17 @@ impl AttachedEventListener {
             target,
             event_name,
             callback: Rc::clone(callback),
+            capture,
         })
     }
 }
 
 impl Drop for AttachedEventListener {
     fn drop(&mut self) {
-        if let Err(cause) = self.target.remove_event_listener_with_callback(
+        if let Err(cause) = self.target.remove_event_listener_with_callback_and_bool(
             self.event_name,
             (*self.callback).as_ref().unchecked_ref(),
+            self.capture,
         ) {
             warn_terminal_failure(&format!("removing {} listener", self.event_name), &cause);
         }
@@ -459,6 +480,7 @@ struct TermUiSignals {
     exited_code: WriteSignal<Option<i32>>,
     hovered_url: WriteSignal<Option<String>>,
     retry_rev: WriteSignal<u64>,
+    link_context_menu: RwSignal<Option<LinkContextMenuState>>,
 }
 
 #[component]
@@ -477,6 +499,7 @@ pub fn TerminalStage(
     let modifiers = MobileModifiers::new();
     let (keys_collapsed, set_keys_collapsed) = signal(false);
     let touch_selection_layout = RwSignal::new(Option::<TouchSelectionLayout>::None);
+    let link_context_menu = RwSignal::new(Option::<LinkContextMenuState>::None);
     let canvas_cursor = CanvasCursorState::new();
     canvas_cursor.track_shift_key();
     let grid = StoredValue::new_local(Rc::new(RefCell::new(TermGridState::new(
@@ -491,6 +514,7 @@ pub fn TerminalStage(
         exited_code: set_exited_code,
         hovered_url: set_hovered_url,
         retry_rev: set_term_retry_rev,
+        link_context_menu,
     };
     let (reconnect, path_scanner) = setup_terminal_effects(
         tab_id,
@@ -545,10 +569,12 @@ pub fn TerminalStage(
                         on_backdrop_click=on_backdrop_click
                         hovered_url=hovered_url
                         set_hovered_url=set_hovered_url
+                        link_context_menu=link_context_menu
                         on_focus_change=on_focus_change
                     />
-                    <TouchSelectionOverlay
-                        layout=touch_selection_layout
+                    <TerminalSelectionOverlays
+                        touch_layout=touch_selection_layout
+                        link_menu=link_context_menu
                         canvas_ref=canvas_ref
                         grid=grid
                         conn=conn
@@ -570,6 +596,38 @@ pub fn TerminalStage(
             <TerminalOverlays hovered_url=hovered_url exited_code=exited_code />
             <FileDropOverlay active=file_drop.active />
         </main>
+    }
+}
+
+#[component]
+fn TerminalSelectionOverlays(
+    touch_layout: RwSignal<Option<TouchSelectionLayout>>,
+    link_menu: RwSignal<Option<LinkContextMenuState>>,
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    clipboard: StoredValue<Rc<BrowserClipboard>, LocalStorage>,
+    tab_id: Memo<Option<String>>,
+    on_toast: Callback<(String, bool)>,
+) -> impl IntoView {
+    view! {
+        <TouchSelectionOverlay
+            layout=touch_layout
+            canvas_ref=canvas_ref
+            grid=grid
+            conn=conn
+            clipboard=clipboard
+            tab_id=tab_id
+            on_toast=on_toast
+        />
+        <LinkContextMenuOverlay
+            menu=link_menu
+            grid=grid
+            conn=conn
+            clipboard=clipboard
+            tab_id=tab_id
+            on_toast=on_toast
+        />
     }
 }
 
@@ -635,6 +693,7 @@ fn TerminalCanvas(
     on_backdrop_click: Callback<()>,
     hovered_url: ReadSignal<Option<String>>,
     set_hovered_url: WriteSignal<Option<String>>,
+    link_context_menu: RwSignal<Option<LinkContextMenuState>>,
     on_focus_change: Callback<bool>,
 ) -> impl IntoView {
     let canvas_ref = paste_ctx.canvas_ref;
@@ -666,17 +725,57 @@ fn TerminalCanvas(
             }
             on:dblclick=move |event| handle_dblclick(&event, canvas_ref, grid)
             on:contextmenu=move |event| {
-                let owns_context_menu = grid.with_value(|state| {
-                    let state = state.borrow();
-                    state.modes.mouse_reporting() || state.touch.is_tracking()
-                });
-                if owns_context_menu {
-                    event.prevent_default();
-                }
+                handle_context_menu(&event, canvas_ref, grid, link_context_menu);
             }
             on:focus=move |_| notify_focus_change(on_focus_change, true)
             on:blur=move |_| notify_focus_change(on_focus_change, false)
         />
+    }
+}
+
+enum ContextMenuOutcome {
+    TerminalOwned,
+    Link(LinkContextMenuState),
+    BrowserDefault,
+}
+
+fn handle_context_menu(
+    event: &MouseEvent,
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    link_context_menu: RwSignal<Option<LinkContextMenuState>>,
+) {
+    let outcome = grid.with_value(|state| {
+        let guard = state.borrow();
+        if guard.modes.mouse_reporting() || guard.touch.is_tracking() {
+            return ContextMenuOutcome::TerminalOwned;
+        }
+        let Some(canvas) = canvas_ref.try_get_untracked().flatten() else {
+            return ContextMenuOutcome::BrowserDefault;
+        };
+        let pos = event_to_cell(&canvas, &guard, event.client_x(), event.client_y());
+        match find_interactive_link_at(&guard, pos) {
+            Some(hit) => ContextMenuOutcome::Link(LinkContextMenuState::from_context_event(
+                &canvas,
+                event.client_x(),
+                &hit,
+                pos.row,
+            )),
+            None => ContextMenuOutcome::BrowserDefault,
+        }
+    });
+    match outcome {
+        ContextMenuOutcome::TerminalOwned => {
+            event.prevent_default();
+            link_context_menu.set(None);
+        }
+        ContextMenuOutcome::Link(menu) => {
+            event.prevent_default();
+            link_context_menu.set(Some(menu));
+        }
+        ContextMenuOutcome::BrowserDefault => {
+            link_context_menu.set(None);
+        }
     }
 }
 
@@ -842,15 +941,17 @@ fn setup_terminal_effects(
         current_tab
     });
 
-    install_resize_listener(canvas_ref, grid.get_value(), conn.get_value());
-    observe_canvas_size(canvas_ref, grid.get_value(), conn.get_value());
-    touch_gesture::install_touch_gesture_listeners(canvas_ref, grid.get_value(), conn.get_value());
-    install_term_lifecycle_listeners(
-        &reconnect.get_value(),
-        &grid.get_value(),
-        &conn.get_value(),
-        ui.retry_rev,
+    let grid_rc = grid.get_value();
+    let conn_rc = conn.get_value();
+    install_resize_listener(canvas_ref, Rc::clone(&grid_rc), Rc::clone(&conn_rc));
+    observe_canvas_size(canvas_ref, Rc::clone(&grid_rc), Rc::clone(&conn_rc));
+    touch_gesture::install_touch_gesture_listeners(
+        canvas_ref,
+        Rc::clone(&grid_rc),
+        Rc::clone(&conn_rc),
+        path_scanner.get_value(),
     );
+    install_term_lifecycle_listeners(&reconnect.get_value(), &grid_rc, &conn_rc, ui.retry_rev);
     reconnect.with_value(|state| {
         state
             .borrow_mut()
@@ -881,6 +982,7 @@ fn reset_terminal_for_tab_switch(
 ) {
     ui.exited_code.set(None);
     ui.hovered_url.set(None);
+    ui.link_context_menu.set(None);
     reconnect.with_value(|state| state.borrow_mut().reset_for_tab());
     path_scanner.with_value(|state| state.borrow_mut().cancel());
     grid.with_value(|state| state.borrow_mut().path_checks.reset_for_tab(next_tab));
@@ -1390,6 +1492,21 @@ fn send_scroll_steps(
     };
 
     send_or_report_dropped(conn, &msg);
+}
+
+fn link_hit_bounds(hit: &LinkHit) -> Option<(CellPos, CellPos)> {
+    let first = hit.segments.first()?;
+    let last = hit.segments.last()?;
+    Some((
+        CellPos {
+            row: first.row,
+            col: first.col_start,
+        },
+        CellPos {
+            row: last.row,
+            col: last.col_end,
+        },
+    ))
 }
 
 fn find_interactive_link_at(state: &TermGridState, pos: CellPos) -> Option<LinkHit> {
@@ -2448,6 +2565,9 @@ fn apply_server_message(
             ..
         } => {
             touch_selection::release(&mut state);
+            if !ui.link_context_menu.is_disposed() {
+                ui.link_context_menu.set(None);
+            }
             state.cols = cols;
             state.rows = rows;
             state.display_offset = display_offset;
@@ -2476,6 +2596,9 @@ fn apply_server_message(
             let content_changed = viewport_moved || !rows_changed.is_empty();
             if viewport_moved {
                 touch_selection::release(&mut state);
+                if !ui.link_context_menu.is_disposed() {
+                    ui.link_context_menu.set(None);
+                }
                 state.path_checks.clear_pending_tap_open();
             }
             state.cols = cols;

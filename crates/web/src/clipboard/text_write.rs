@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::fmt;
+use std::future::Future;
+use std::rc::Rc;
 
+use js_sys::Promise;
 use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::JsFuture;
+use wasm_bindgen_futures::{JsFuture, future_to_promise};
 use web_sys::{HtmlDocument, HtmlTextAreaElement, Window};
 
 use super::optional_navigator::NavigatorOptionalApis;
 use super::saved_focus::{SavedFocus, focus_options_without_scrolling};
-use super::{js_err_string, page_has_focus};
+use super::stream_write::start_clipboard_item_write;
+use super::{js_err_string, page_has_focus, text_to_blob};
 
 const HIDDEN_TEXT_AREA_CLASSES: &str =
     "fixed top-0 left-0 w-px h-px opacity-0 pointer-events-none text-[16px]";
@@ -120,6 +125,83 @@ impl Error for TextAreaCopyError {}
 impl Error for ClipboardWriteError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&self.fallback)
+    }
+}
+
+#[derive(Debug)]
+pub enum DeferredClipboardWriteError<E> {
+    Producer(E),
+    Clipboard(ClipboardWriteError),
+    MissingValue,
+}
+
+pub struct DeferredTextClipboardWrite<E> {
+    window: Window,
+    produced: Rc<RefCell<Option<Result<String, E>>>>,
+    blob_promise: Promise,
+    write_promise: Option<Promise>,
+}
+
+pub fn start_deferred_text_write<F, E>(
+    window: &Window,
+    produce_text: F,
+) -> DeferredTextClipboardWrite<E>
+where
+    F: Future<Output = Result<String, E>> + 'static,
+    E: 'static,
+{
+    let produced = Rc::new(RefCell::new(None));
+    let produced_for_future = Rc::clone(&produced);
+    let blob_promise = future_to_promise(async move {
+        let result = produce_text.await;
+        let js_outcome = match &result {
+            Ok(text) => text_to_blob(text, "text/plain")
+                .map(JsValue::from)
+                .ok_or_else(|| JsValue::from_str("Failed to construct clipboard Blob")),
+            Err(_) => Err(JsValue::from_str("Deferred clipboard text producer failed")),
+        };
+        *produced_for_future.borrow_mut() = Some(result);
+        js_outcome
+    });
+    let write_promise = start_clipboard_item_write(window, "text/plain", &blob_promise).ok();
+    DeferredTextClipboardWrite {
+        window: window.clone(),
+        produced,
+        blob_promise,
+        write_promise,
+    }
+}
+
+impl<E> DeferredTextClipboardWrite<E> {
+    /// # Errors
+    pub async fn finish(self) -> Result<(), DeferredClipboardWriteError<E>> {
+        if let Some(write_promise) = self.write_promise
+            && JsFuture::from(write_promise).await.is_ok()
+        {
+            if let Some(Err(err)) = self.produced.borrow_mut().take() {
+                return Err(DeferredClipboardWriteError::Producer(err));
+            }
+            return Ok(());
+        }
+        let blob_settled = JsFuture::from(self.blob_promise).await;
+        let produced = self.produced.borrow_mut().take();
+        match produced {
+            Some(Ok(text)) => write_text_to_clipboard(&self.window, &text)
+                .await
+                .map_err(DeferredClipboardWriteError::Clipboard),
+            Some(Err(err)) => Err(DeferredClipboardWriteError::Producer(err)),
+            None => {
+                if let Err(cause) = blob_settled {
+                    web_sys::console::warn_2(
+                        &JsValue::from_str(
+                            "clipboard: deferred text promise settled without value",
+                        ),
+                        &cause,
+                    );
+                }
+                Err(DeferredClipboardWriteError::MissingValue)
+            }
+        }
     }
 }
 

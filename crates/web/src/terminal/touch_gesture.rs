@@ -13,10 +13,11 @@ use web_sys::{Event, HtmlCanvasElement, TouchEvent};
 
 use crate::timer::BrowserTimer;
 
+use super::path_cache::{PathScanScheduler, probe_touch_selection_at_cell};
 use super::{
     AttachedEventListener, CellPos, LiveTermConn, TermGridState, client_point_to_cell,
-    float_to_u32, paint_canvas, send_scroll_steps, touch_selection, warn_terminal_failure,
-    word_cells_at,
+    float_to_u32, inspect_interactive_link_at, link_hit_bounds, paint_canvas, send_scroll_steps,
+    touch_selection, warn_terminal_failure, word_cells_at,
 };
 
 const TOUCH_PIXELS_PER_STEP: f64 = 20.0;
@@ -56,6 +57,15 @@ impl TouchGestureState {
     pub(super) const fn is_tracking(&self) -> bool {
         !matches!(self.phase, TouchPhase::Idle)
     }
+
+    pub(super) const fn update_selecting_bounds(&mut self, word_start: CellPos, word_end: CellPos) {
+        if matches!(self.phase, TouchPhase::Selecting { .. }) {
+            self.phase = TouchPhase::Selecting {
+                word_start,
+                word_end,
+            };
+        }
+    }
 }
 
 type TouchHandler = fn(&TouchGesture, &TouchEvent);
@@ -77,10 +87,12 @@ impl LongPressTimer {
     fn new_shared(
         canvas: &HtmlCanvasElement,
         grid: &Rc<RefCell<TermGridState>>,
+        path_scanner: &Rc<RefCell<PathScanScheduler>>,
     ) -> Rc<RefCell<Self>> {
         let window = web_sys::window();
         let canvas = canvas.clone();
         let grid = Rc::clone(grid);
+        let path_scanner = Rc::clone(path_scanner);
         Rc::new_cyclic(|long_press| {
             RefCell::new(Self {
                 point: None,
@@ -92,7 +104,7 @@ impl LongPressTimer {
                         move |long_press| {
                             let point = long_press.borrow_mut().point.take();
                             if let Some((x, y)) = point {
-                                select_word_under_press(&canvas, &grid, x, y);
+                                select_word_under_press(&canvas, &grid, &path_scanner, x, y);
                             }
                         },
                     )
@@ -121,9 +133,10 @@ pub(super) fn install_touch_gesture_listeners(
     canvas_ref: NodeRef<html::Canvas>,
     grid: Rc<RefCell<TermGridState>>,
     conn: Rc<RefCell<Option<LiveTermConn>>>,
+    path_scanner: Rc<RefCell<PathScanScheduler>>,
 ) {
     canvas_ref.on_load(move |canvas| {
-        let long_press = LongPressTimer::new_shared(&canvas, &grid);
+        let long_press = LongPressTimer::new_shared(&canvas, &grid, &path_scanner);
         let gesture = TouchGesture {
             canvas,
             grid,
@@ -307,23 +320,49 @@ impl TouchGesture {
 fn select_word_under_press(
     canvas: &HtmlCanvasElement,
     grid: &RefCell<TermGridState>,
+    path_scanner: &Rc<RefCell<PathScanScheduler>>,
     x: f64,
     y: f64,
 ) {
-    {
+    let pending_probe = {
         let mut state = grid.borrow_mut();
         if !matches!(state.touch.phase, TouchPhase::Pressing { .. }) {
             return;
         }
         let cell = client_point_to_cell(canvas, &state, x, y);
-        let (word_start, word_end) = word_cells_at(&state, cell).unwrap_or((cell, cell));
+        let (hit, candidates) = inspect_interactive_link_at(&state, cell);
+        let (word_start, word_end, link_target) = if let Some(hit) = hit
+            && let Some((start, end)) = link_hit_bounds(&hit)
+        {
+            (start, end, Some(hit.target))
+        } else {
+            let (start, end) = word_cells_at(&state, cell).unwrap_or((cell, cell));
+            (start, end, None)
+        };
         state.touch.phase = TouchPhase::Selecting {
             word_start,
             word_end,
         };
-        if touch_selection::select_range(&mut state, word_start, word_end) {
+        let has_link = link_target.is_some();
+        let changed = match link_target {
+            Some(target) => {
+                touch_selection::select_link_range(&mut state, word_start, word_end, target)
+            }
+            None => touch_selection::select_range(&mut state, word_start, word_end),
+        };
+        if changed {
             paint_canvas(canvas, &state);
         }
+        if !has_link && !candidates.is_empty() {
+            state
+                .selection
+                .map(|selection| (cell, selection, candidates))
+        } else {
+            None
+        }
+    };
+    if let Some((cell, selection, candidates)) = pending_probe {
+        probe_touch_selection_at_cell(path_scanner, cell, selection, candidates);
     }
     pulse_long_press_haptic();
 }

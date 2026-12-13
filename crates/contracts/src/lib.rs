@@ -1046,6 +1046,19 @@ pub struct CheckPathsResponse {
     pub existing: Vec<ResolvedPathEntry>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateFileShareLinkRequest {
+    pub path: String,
+    #[serde(default)]
+    pub tab: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileShareLinkResponse {
+    pub url: String,
+    pub expires_in_secs: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostCommandStatusWire {

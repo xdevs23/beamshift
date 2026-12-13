@@ -69,22 +69,14 @@ fn event_target_is_button(event: &KeyboardEvent) -> bool {
         .is_some()
 }
 
-pub const fn effort_level(effort: ReasoningEffortLevel) -> u8 {
-    match effort {
-        ReasoningEffortLevel::None | ReasoningEffortLevel::Unknown => 0,
-        ReasoningEffortLevel::Low => 1,
-        ReasoningEffortLevel::Medium => 2,
-        ReasoningEffortLevel::High => 3,
-        ReasoningEffortLevel::Maximum => 4,
-    }
-}
-
 pub const fn effort_label(effort: ReasoningEffortLevel) -> &'static str {
     match effort {
         ReasoningEffortLevel::None => "None",
+        ReasoningEffortLevel::Minimal => "Minimal",
         ReasoningEffortLevel::Low => "Low",
         ReasoningEffortLevel::Medium => "Medium",
         ReasoningEffortLevel::High => "High",
+        ReasoningEffortLevel::XHigh => "Extra high",
         ReasoningEffortLevel::Maximum => "Maximum",
         ReasoningEffortLevel::Unknown => "Default",
     }
@@ -93,9 +85,11 @@ pub const fn effort_label(effort: ReasoningEffortLevel) -> &'static str {
 pub const fn effort_short_label(effort: ReasoningEffortLevel) -> &'static str {
     match effort {
         ReasoningEffortLevel::None => "None",
+        ReasoningEffortLevel::Minimal => "Min",
         ReasoningEffortLevel::Low => "Low",
         ReasoningEffortLevel::Medium => "Med",
         ReasoningEffortLevel::High => "High",
+        ReasoningEffortLevel::XHigh => "XHigh",
         ReasoningEffortLevel::Maximum => "Max",
         ReasoningEffortLevel::Unknown => "Def",
     }
@@ -105,17 +99,19 @@ pub const fn effort_short_label(effort: ReasoningEffortLevel) -> &'static str {
 pub fn EffortMeter(level: u8) -> impl IntoView {
     let bar_cls = |threshold: u8, height: &'static str| {
         if level >= threshold {
-            format!("w-[2.5px] {height} rounded-[1px] bg-brand transition-colors")
+            format!("w-[2px] {height} rounded-[1px] bg-brand transition-colors")
         } else {
-            format!("w-[2.5px] {height} rounded-[1px] bg-bar-track transition-colors")
+            format!("w-[2px] {height} rounded-[1px] bg-bar-track transition-colors")
         }
     };
     view! {
-        <span class="inline-flex items-end gap-[2px] h-3 flex-none" aria-hidden="true">
-            <span class=bar_cls(1, "h-1/4")></span>
-            <span class=bar_cls(2, "h-2/4")></span>
-            <span class=bar_cls(3, "h-3/4")></span>
-            <span class=bar_cls(4, "h-full")></span>
+        <span class="inline-flex items-end gap-[1.5px] h-3 flex-none" aria-hidden="true">
+            <span class=bar_cls(1, "h-[18%]")></span>
+            <span class=bar_cls(2, "h-[34%]")></span>
+            <span class=bar_cls(3, "h-[50%]")></span>
+            <span class=bar_cls(4, "h-[66%]")></span>
+            <span class=bar_cls(5, "h-[82%]")></span>
+            <span class=bar_cls(6, "h-full")></span>
         </span>
     }
 }
@@ -531,12 +527,10 @@ fn ModelPickerRow(
                 .find(|h| h.id == harness_id)
                 .map_or_else(String::new, |h| h.label.clone())
         });
-        context_str.with_value(|ctx| {
-            if label.is_empty() {
-                format!("{ctx} context")
-            } else {
-                format!("{label} · {ctx} context")
-            }
+        context_str.with_value(|ctx| match ctx.as_deref() {
+            Some(ctx) if label.is_empty() => format!("{ctx} context"),
+            Some(ctx) => format!("{label} · {ctx} context"),
+            None => label,
         })
     });
 
@@ -574,15 +568,19 @@ fn ModelPickerRow(
                 </span>
             </div>
             <div class="flex items-center gap-1.5 flex-none">
-                <span class=move || {
-                    if is_selected.get() {
-                        "h-5 px-1.5 rounded-[6px] bg-surface-hi font-mono text-[11px] font-medium text-text inline-flex items-center justify-center whitespace-nowrap flex-none tabular-nums"
-                    } else {
-                        "h-5 px-1.5 rounded-[6px] bg-hover font-mono text-[11px] font-medium text-text-muted inline-flex items-center justify-center whitespace-nowrap flex-none tabular-nums"
+                {model.context.map(|ctx| {
+                    view! {
+                        <span class=move || {
+                            if is_selected.get() {
+                                "h-5 px-1.5 rounded-[6px] bg-surface-hi font-mono text-[11px] font-medium text-text inline-flex items-center justify-center whitespace-nowrap flex-none tabular-nums"
+                            } else {
+                                "h-5 px-1.5 rounded-[6px] bg-hover font-mono text-[11px] font-medium text-text-muted inline-flex items-center justify-center whitespace-nowrap flex-none tabular-nums"
+                            }
+                        }>
+                            {ctx}
+                        </span>
                     }
-                }>
-                    {model.context}
-                </span>
+                })}
                 <button
                     type="button"
                     aria-pressed=move || if is_starred.get() { "true" } else { "false" }
@@ -732,7 +730,7 @@ fn render_effort_option(
     hi_index: RwSignal<usize>,
     on_select: Callback<ReasoningEffortLevel>,
 ) -> impl IntoView {
-    let level = effort_level(effort);
+    let level = effort.rank();
     let label = effort_label(effort);
     view! {
         <button
@@ -826,7 +824,10 @@ fn filter_model_sections(
                 || model.id.to_lowercase().contains(&q)
                 || harness_label.to_lowercase().contains(&q)
                 || harness_short.to_lowercase().contains(&q)
-                || model.context.to_lowercase().contains(&q)
+                || model
+                    .context
+                    .as_deref()
+                    .is_some_and(|ctx| ctx.to_lowercase().contains(&q))
         })
         .cloned()
         .collect();

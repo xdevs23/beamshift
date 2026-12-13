@@ -66,16 +66,18 @@ impl StoredSpelling for BlockKind {
 
 impl StoredSpelling for ReasoningEffort {
     const COLUMN: &'static str = "block_conversation_config.reasoning_effort";
-    const ALL: &'static [Self] = &[
-        Self::None,
-        Self::Low,
-        Self::Medium,
-        Self::High,
-        Self::Maximum,
-    ];
+    const ALL: &'static [Self] = Self::ALL;
 
     fn spelling(self) -> &'static str {
-        self.as_str()
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Maximum => "maximum",
+        }
     }
 }
 

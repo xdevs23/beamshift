@@ -57,12 +57,30 @@ pub enum ManagerStreamKind {
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffortLevel {
     None,
+    Minimal,
     Low,
     Medium,
     High,
+    #[serde(rename = "xhigh")]
+    XHigh,
     Maximum,
     #[serde(other)]
     Unknown,
+}
+
+impl ReasoningEffortLevel {
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::None | Self::Unknown => 0,
+            Self::Minimal => 1,
+            Self::Low => 2,
+            Self::Medium => 3,
+            Self::High => 4,
+            Self::XHigh => 5,
+            Self::Maximum => 6,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -273,7 +291,8 @@ pub struct ManagerModelDto {
     pub id: String,
     pub name: String,
     pub harness: ManagerHarnessId,
-    pub context: String,
+    #[serde(default)]
+    pub context: Option<String>,
     pub default_effort: ReasoningEffortLevel,
     pub supported_efforts: Vec<ReasoningEffortLevel>,
 }

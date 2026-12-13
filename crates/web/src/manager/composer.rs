@@ -17,7 +17,7 @@ use crate::icons::{
 use crate::manager::dictate::{DictatePhase, ManagerDictation, format_elapsed};
 use crate::manager::pickers::{
     EffortMeter, EffortPickerPopover, ModelPickerPopover, attach_window_escape, effort_label,
-    effort_level, effort_short_label,
+    effort_short_label,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,15 +464,20 @@ fn ModelTriggerButton(
                         })
                     }}
                 </span>
-                <span class="text-[11.5px] text-text-muted whitespace-nowrap flex-none max-sm:hidden">
-                    {move || {
-                        active_model.with(|m| {
-                            m.as_ref()
-                                .map(|item| format!("· {}", item.context))
-                                .unwrap_or_default()
-                        })
-                    }}
-                </span>
+                {move || {
+                    active_model.with(|m| {
+                        m.as_ref()
+                            .and_then(|item| item.context.as_deref())
+                            .map(|ctx| {
+                                let label = format!("· {ctx}");
+                                view! {
+                                    <span class="text-[11.5px] text-text-muted whitespace-nowrap flex-none max-sm:hidden">
+                                        {label}
+                                    </span>
+                                }
+                            })
+                    })
+                }}
                 <IconChevronDown class="!w-[13px] !h-[13px] text-text-muted flex-none" />
             </button>
             <Show when=move || signals.open_popover.get() == ComposerPopover::Model>
@@ -517,7 +522,7 @@ fn EffortTriggerButton(
                 class=move || trigger_class(signals.open_popover.get() == ComposerPopover::Effort)
                 on:click=move |_| on_toggle.run(())
             >
-                {move || view! { <EffortMeter level=effort_level(signals.selected_effort.get()) /> }}
+                {move || view! { <EffortMeter level=signals.selected_effort.get().rank() /> }}
                 <span class="text-[12.5px] font-medium text-text max-sm:hidden">
                     {move || effort_label(signals.selected_effort.get())}
                 </span>

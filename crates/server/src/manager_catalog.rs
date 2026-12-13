@@ -23,18 +23,10 @@ struct ModelSpec {
     id: &'static str,
     name: &'static str,
     harness: ManagerHarnessId,
-    context: &'static str,
+    context: Option<&'static str>,
     default_effort: ReasoningEffort,
     supported_efforts: &'static [ReasoningEffort],
 }
-
-const ALL_EFFORTS: &[ReasoningEffort] = &[
-    ReasoningEffort::None,
-    ReasoningEffort::Low,
-    ReasoningEffort::Medium,
-    ReasoningEffort::High,
-    ReasoningEffort::Maximum,
-];
 
 const HARNESSES: &[HarnessSpec] = &[
     HarnessSpec {
@@ -59,65 +51,65 @@ const MODELS: &[ModelSpec] = &[
         id: "claude-opus-5.5",
         name: "Claude Opus 5.5",
         harness: ManagerHarnessId::Cc,
-        context: "1M",
+        context: None,
         default_effort: ReasoningEffort::High,
-        supported_efforts: ALL_EFFORTS,
+        supported_efforts: ReasoningEffort::ALL,
     },
     ModelSpec {
         id: "claude-sonnet-5.5",
         name: "Claude Sonnet 5.5",
         harness: ManagerHarnessId::Cc,
-        context: "1M",
+        context: None,
         default_effort: ReasoningEffort::Medium,
-        supported_efforts: ALL_EFFORTS,
+        supported_efforts: ReasoningEffort::ALL,
     },
     ModelSpec {
         id: "gemini-4-neon",
         name: "Gemini 4 Neon",
         harness: ManagerHarnessId::Agy,
-        context: "2M",
+        context: None,
         default_effort: ReasoningEffort::High,
-        supported_efforts: ALL_EFFORTS,
+        supported_efforts: ReasoningEffort::ALL,
     },
     ModelSpec {
         id: "claude-opus-5.5-ext",
         name: "Claude Opus 5.5 (Extended Context)",
         harness: ManagerHarnessId::Cc,
-        context: "2M",
+        context: None,
         default_effort: ReasoningEffort::Maximum,
-        supported_efforts: ALL_EFFORTS,
+        supported_efforts: ReasoningEffort::ALL,
     },
     ModelSpec {
         id: "claude-haiku-5.5",
         name: "Claude Haiku 5.5",
         harness: ManagerHarnessId::Cc,
-        context: "200K",
+        context: None,
         default_effort: ReasoningEffort::Low,
-        supported_efforts: ALL_EFFORTS,
+        supported_efforts: ReasoningEffort::ALL,
     },
     ModelSpec {
         id: "gemini-4-carbon",
         name: "Gemini 4 Carbon",
         harness: ManagerHarnessId::Agy,
-        context: "2M",
+        context: None,
         default_effort: ReasoningEffort::Medium,
-        supported_efforts: ALL_EFFORTS,
+        supported_efforts: ReasoningEffort::ALL,
     },
     ModelSpec {
         id: "gemini-4-hydrogen",
         name: "Gemini 4 Hydrogen",
         harness: ManagerHarnessId::Agy,
-        context: "1M",
+        context: None,
         default_effort: ReasoningEffort::Low,
-        supported_efforts: ALL_EFFORTS,
+        supported_efforts: ReasoningEffort::ALL,
     },
     ModelSpec {
         id: "gpt-5.4-codex",
         name: "GPT-5.4 Codex",
         harness: ManagerHarnessId::Pi,
-        context: "200K",
+        context: Some("200K"),
         default_effort: ReasoningEffort::High,
-        supported_efforts: ALL_EFFORTS,
+        supported_efforts: ReasoningEffort::ALL,
     },
 ];
 
@@ -134,9 +126,11 @@ pub enum CatalogSelectionError {
 pub const fn effort_to_wire(effort: ReasoningEffort) -> ReasoningEffortLevel {
     match effort {
         ReasoningEffort::None => ReasoningEffortLevel::None,
+        ReasoningEffort::Minimal => ReasoningEffortLevel::Minimal,
         ReasoningEffort::Low => ReasoningEffortLevel::Low,
         ReasoningEffort::Medium => ReasoningEffortLevel::Medium,
         ReasoningEffort::High => ReasoningEffortLevel::High,
+        ReasoningEffort::XHigh => ReasoningEffortLevel::XHigh,
         ReasoningEffort::Maximum => ReasoningEffortLevel::Maximum,
     }
 }
@@ -146,9 +140,11 @@ pub const fn wire_to_effort(
 ) -> Result<ReasoningEffort, CatalogSelectionError> {
     match effort {
         ReasoningEffortLevel::None => Ok(ReasoningEffort::None),
+        ReasoningEffortLevel::Minimal => Ok(ReasoningEffort::Minimal),
         ReasoningEffortLevel::Low => Ok(ReasoningEffort::Low),
         ReasoningEffortLevel::Medium => Ok(ReasoningEffort::Medium),
         ReasoningEffortLevel::High => Ok(ReasoningEffort::High),
+        ReasoningEffortLevel::XHigh => Ok(ReasoningEffort::XHigh),
         ReasoningEffortLevel::Maximum => Ok(ReasoningEffort::Maximum),
         ReasoningEffortLevel::Unknown => Err(CatalogSelectionError::UnknownReasoningEffort),
     }
@@ -190,7 +186,7 @@ pub fn catalog_response() -> ManagerCatalogResponse {
                 id: model.id.to_owned(),
                 name: model.name.to_owned(),
                 harness: model.harness,
-                context: model.context.to_owned(),
+                context: model.context.map(str::to_owned),
                 default_effort: effort_to_wire(model.default_effort),
                 supported_efforts: model
                     .supported_efforts

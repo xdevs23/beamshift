@@ -510,4 +510,20 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: "ALTER TABLE board_drafts ADD COLUMN stored_file TEXT CHECK (stored_file IS NULL OR (length(trim(stored_file)) > 0 AND length(stored_file) <= 128 AND instr(stored_file, '/') = 0 AND instr(stored_file, '\\') = 0 AND instr(stored_file, '..') = 0));",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(16),
+        name: "expand_reasoning_effort_levels",
+        sql: "CREATE TABLE block_conversation_config_next (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
+            model TEXT NOT NULL CHECK (length(trim(model)) > 0),
+            reasoning_effort TEXT NOT NULL CHECK (reasoning_effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum'))
+        ) STRICT;
+        INSERT INTO block_conversation_config_next (block_id, harness, model, reasoning_effort)
+        SELECT block_id, harness, model, reasoning_effort
+        FROM block_conversation_config;
+        DROP TABLE block_conversation_config;
+        ALTER TABLE block_conversation_config_next RENAME TO block_conversation_config;",
+        disables_foreign_keys: false,
+    },
 ];

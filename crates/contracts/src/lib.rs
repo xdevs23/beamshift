@@ -26,7 +26,7 @@ pub use manager::{
 };
 
 // Product contract: bumped whenever wire messages change incompatibly between server and web client.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 pub const SPAN_BOLD: u8 = 1 << 0;
 pub const SPAN_ITALIC: u8 = 1 << 1;

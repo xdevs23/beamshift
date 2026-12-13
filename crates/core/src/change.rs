@@ -7,6 +7,7 @@ pub enum ChangeTopic {
     Tabs,
     Board,
     Ledger,
+    Catalog,
     Hostdo,
     Voice,
 }

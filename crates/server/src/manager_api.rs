@@ -226,23 +226,31 @@ pub async fn get_catalog(
 pub async fn refresh_catalog(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<ManagerCatalogResponse>, ManagerApiError> {
-    let refresh_outcome = context
+    let report = match context
         .agentd
         .refresh_catalog_into_store(&context.store, Vec::new())
-        .await;
-    match &refresh_outcome {
-        Ok(errors) => {
-            for err in errors {
-                warn!(
-                    harness = ?err.harness,
-                    message = %err.message,
-                    "manager catalog refresh reported harness error"
-                );
-            }
-        }
+        .await
+    {
+        Ok(report) => report,
         Err(err) => {
-            warn!(error = err as &dyn Error, "manager catalog refresh failed");
+            warn!(error = &err as &dyn Error, "manager catalog refresh failed");
+            return Err(match err {
+                AgentdBridgeError::NoAgentdAvailable => {
+                    ManagerApiError::InvalidSelection(CatalogSelectionError::CatalogUnavailable)
+                }
+                _ => ManagerApiError::CatalogRefreshFailed,
+            });
         }
+    };
+    for err in &report.errors {
+        warn!(
+            harness = ?err.harness,
+            message = %err.message,
+            "manager catalog refresh reported harness error"
+        );
+    }
+    if !report.errors.is_empty() && report.updated_harnesses == 0 {
+        return Err(ManagerApiError::CatalogRefreshFailed);
     }
     let models = run_storage(&context.store, |store| {
         store
@@ -250,16 +258,6 @@ pub async fn refresh_catalog(
             .map_err(|err| ManagerApiError::from_store(&err))
     })
     .await?;
-    if models.is_empty()
-        && let Err(err) = refresh_outcome
-    {
-        return Err(match err {
-            AgentdBridgeError::NoAgentdAvailable => {
-                ManagerApiError::InvalidSelection(CatalogSelectionError::CatalogUnavailable)
-            }
-            _ => ManagerApiError::CatalogRefreshFailed,
-        });
-    }
     Ok(Json(catalog_response(&models)))
 }
 

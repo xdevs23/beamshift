@@ -420,7 +420,7 @@ struct ModelRowSignals {
     keyboard_scroll_tick: RwSignal<u64>,
     list_ref: NodeRef<Div>,
     on_select: Callback<ManagerModelDto>,
-    toggle_star: Callback<String>,
+    toggle_star: Callback<(ManagerHarnessId, String)>,
 }
 
 #[component]
@@ -438,9 +438,9 @@ fn ModelPickerList(
     on_select: Callback<ManagerModelDto>,
 ) -> impl IntoView {
     let list_ref = NodeRef::<Div>::new();
-    let toggle_star = Callback::new(move |model_id: String| {
+    let toggle_star = Callback::new(move |(harness, model_id): (ManagerHarnessId, String)| {
         prefs.update(|current| {
-            let starred = current.toggle_star(&model_id);
+            let starred = current.toggle_star(harness, &model_id);
             if starred && rail.get_untracked() == RailFilter::Starred {
                 hi_index.set(0);
             }
@@ -554,8 +554,9 @@ fn ModelPickerRow(
         signals.selected_harness.get() == harness_id
             && model_id.with_value(|id| signals.selected_model_id.with(|sel| sel == id))
     });
-    let is_starred =
-        Memo::new(move |_| model_id.with_value(|id| signals.prefs.with(|p| p.is_starred(id))));
+    let is_starred = Memo::new(move |_| {
+        model_id.with_value(|id| signals.prefs.with(|p| p.is_starred(harness_id, id)))
+    });
     let is_highlighted = Memo::new(move |_| {
         let active = signals.hi_index.get();
         model_id.with_value(|id| {
@@ -651,7 +652,7 @@ fn ModelPickerRow(
                     }
                     on:click=move |event| {
                         event.stop_propagation();
-                        signals.toggle_star.run(model_id.get_value());
+                        signals.toggle_star.run((harness_id, model_id.get_value()));
                     }
                 >
                     <Show
@@ -873,7 +874,7 @@ fn filter_model_sections(
         .iter()
         .filter(|model| match rail {
             RailFilter::All => true,
-            RailFilter::Starred => prefs.is_starred(&model.id),
+            RailFilter::Starred => prefs.is_starred(model.harness, &model.id),
             RailFilter::Harness(id) => model.harness == id,
         })
         .filter(|model| {
@@ -899,7 +900,13 @@ fn filter_model_sections(
         prefs
             .recent()
             .iter()
-            .filter_map(|recent_id| all.iter().find(|model| model.id == *recent_id).cloned())
+            .filter_map(|recent_key| {
+                all.iter()
+                    .find(|model| {
+                        ManagerModelPrefs::model_key(model.harness, &model.id) == *recent_key
+                    })
+                    .cloned()
+            })
             .collect()
     } else {
         Vec::new()

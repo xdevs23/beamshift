@@ -70,6 +70,7 @@ pub struct RevSignals {
     pub tabs: WriteSignal<u64>,
     pub board: WriteSignal<u64>,
     pub ledger: WriteSignal<u64>,
+    pub catalog: WriteSignal<u64>,
     pub hostdo: WriteSignal<u64>,
     pub voice: WriteSignal<u64>,
     pub terminal_sync: WriteSignal<u64>,
@@ -624,69 +625,47 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
                 protocol_version,
                 schema_version,
             });
-            revs.projects.update(|rev| *rev = rev.wrapping_add(1));
-            revs.tabs.update(|rev| *rev = rev.wrapping_add(1));
-            revs.board.update(|rev| *rev = rev.wrapping_add(1));
-            revs.ledger.update(|rev| *rev = rev.wrapping_add(1));
-            revs.hostdo.update(|rev| *rev = rev.wrapping_add(1));
-            revs.voice.update(|rev| *rev = rev.wrapping_add(1));
+            revs.bump_all();
             if greeting == ServerGreeting::Reconnected {
-                revs.terminal_sync.update(|rev| *rev = rev.wrapping_add(1));
+                bump_rev(revs.terminal_sync);
             }
         }
-        ServerMessage::Changed {
-            topic: ChangeTopic::System,
-        } => {
+        ServerMessage::Changed { topic } => {
             let revs = handle.controller.borrow().revs;
-            revs.projects.update(|rev| *rev = rev.wrapping_add(1));
-            revs.tabs.update(|rev| *rev = rev.wrapping_add(1));
-            revs.board.update(|rev| *rev = rev.wrapping_add(1));
-            revs.ledger.update(|rev| *rev = rev.wrapping_add(1));
-            revs.hostdo.update(|rev| *rev = rev.wrapping_add(1));
-            revs.voice.update(|rev| *rev = rev.wrapping_add(1));
+            revs.bump_topic(topic);
         }
-        ServerMessage::Changed {
-            topic: ChangeTopic::Projects,
-        } => {
-            let projects = handle.controller.borrow().revs.projects;
-            projects.update(|rev| *rev = rev.wrapping_add(1));
-        }
-        ServerMessage::Changed {
-            topic: ChangeTopic::Tabs,
-        } => {
-            let tabs = handle.controller.borrow().revs.tabs;
-            tabs.update(|rev| *rev = rev.wrapping_add(1));
-        }
-        ServerMessage::Changed {
-            topic: ChangeTopic::Board,
-        } => {
-            let board = handle.controller.borrow().revs.board;
-            board.update(|rev| *rev = rev.wrapping_add(1));
-        }
-        ServerMessage::Changed {
-            topic: ChangeTopic::Ledger,
-        } => {
-            let ledger = handle.controller.borrow().revs.ledger;
-            ledger.update(|rev| *rev = rev.wrapping_add(1));
-        }
-        ServerMessage::Changed {
-            topic: ChangeTopic::Hostdo,
-        } => {
-            let hostdo = handle.controller.borrow().revs.hostdo;
-            hostdo.update(|rev| *rev = rev.wrapping_add(1));
-        }
-        ServerMessage::Changed {
-            topic: ChangeTopic::Voice,
-        } => {
-            let voice = handle.controller.borrow().revs.voice;
-            voice.update(|rev| *rev = rev.wrapping_add(1));
-        }
-        ServerMessage::Changed {
-            topic: ChangeTopic::Unknown,
-        }
-        | ServerMessage::Pong { .. }
-        | ServerMessage::Unknown => {}
+        ServerMessage::Pong { .. } | ServerMessage::Unknown => {}
     }
+}
+
+impl RevSignals {
+    fn bump_all(self) {
+        bump_rev(self.projects);
+        bump_rev(self.tabs);
+        bump_rev(self.board);
+        bump_rev(self.ledger);
+        bump_rev(self.catalog);
+        bump_rev(self.hostdo);
+        bump_rev(self.voice);
+    }
+
+    fn bump_topic(self, topic: ChangeTopic) {
+        match topic {
+            ChangeTopic::System => self.bump_all(),
+            ChangeTopic::Projects => bump_rev(self.projects),
+            ChangeTopic::Tabs => bump_rev(self.tabs),
+            ChangeTopic::Board => bump_rev(self.board),
+            ChangeTopic::Ledger => bump_rev(self.ledger),
+            ChangeTopic::Catalog => bump_rev(self.catalog),
+            ChangeTopic::Hostdo => bump_rev(self.hostdo),
+            ChangeTopic::Voice => bump_rev(self.voice),
+            ChangeTopic::Unknown => {}
+        }
+    }
+}
+
+fn bump_rev(signal: WriteSignal<u64>) {
+    signal.update(|rev| *rev = rev.wrapping_add(1));
 }
 
 pub fn same_origin_websocket_url(window: &Window, path: &str) -> Result<String, SocketInitError> {

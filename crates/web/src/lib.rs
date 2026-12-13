@@ -136,6 +136,7 @@ fn App() -> impl IntoView {
     let (tabs_rev, set_tabs_rev) = signal(1_u64);
     let (board_rev, set_board_rev) = signal(1_u64);
     let (ledger_rev, set_ledger_rev) = signal(1_u64);
+    let (catalog_rev, set_catalog_rev) = signal(1_u64);
     let (hostdo_rev, set_hostdo_rev) = signal(1_u64);
     let (voice_rev, set_voice_rev) = signal(1_u64);
     let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
@@ -166,6 +167,7 @@ fn App() -> impl IntoView {
             tabs: set_tabs_rev,
             board: set_board_rev,
             ledger: set_ledger_rev,
+            catalog: set_catalog_rev,
             hostdo: set_hostdo_rev,
             voice: set_voice_rev,
             terminal_sync: set_terminal_sync_rev,
@@ -570,6 +572,7 @@ fn App() -> impl IntoView {
         has_detached_vms,
         board,
         ledger_rev,
+        catalog_rev,
         terminal_sync_rev,
         theme,
         host_commands,
@@ -633,6 +636,7 @@ struct WorkspaceStageDeps {
     has_detached_vms: Memo<bool>,
     board: ReadSignal<Option<BoardSnapshot>>,
     ledger_rev: ReadSignal<u64>,
+    catalog_rev: ReadSignal<u64>,
     terminal_sync_rev: ReadSignal<u64>,
     theme: ReadSignal<ThemeMode>,
     host_commands: HostCommandsCtx,
@@ -680,6 +684,7 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
                         projects=deps.recent_projects
                         active_project=deps.active_project
                         ledger_rev=deps.ledger_rev
+                        catalog_rev=deps.catalog_rev
                         set_url_state=deps.set_url_state
                         show_toast=deps.show_toast
                         voice_model=deps.voice.model

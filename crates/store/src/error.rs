@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::time::SystemTimeError;
 
 use beamshift_core::board::{TaskStatus, TaskTrack};
+use beamshift_core::manager_catalog::{CatalogHarness, ParseCatalogHarnessError};
 use beamshift_core::project::UnknownProjectSourceKind;
 
 use crate::board_link_error::BoardLinkError;
@@ -92,6 +93,7 @@ pub enum StoredValueError {
     DraftStatus { raw: String },
     DraftTarget { id: i64 },
     ProjectSourceKind(UnknownProjectSourceKind),
+    CatalogHarness(ParseCatalogHarnessError),
 }
 
 impl fmt::Display for StoredValueError {
@@ -130,6 +132,9 @@ impl fmt::Display for StoredValueError {
             Self::ProjectSourceKind(err) => {
                 write!(formatter, "stored {err}")
             }
+            Self::CatalogHarness(err) => {
+                write!(formatter, "stored {err}")
+            }
         }
     }
 }
@@ -138,6 +143,7 @@ impl Error for StoredValueError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::ProjectSourceKind(source) => Some(source),
+            Self::CatalogHarness(source) => Some(source),
             Self::TaskStatus { .. }
             | Self::TaskTrack { .. }
             | Self::AuthorKind { .. }
@@ -172,6 +178,70 @@ impl fmt::Display for ManagedGitStoreError {
 }
 
 impl Error for ManagedGitStoreError {}
+
+#[derive(Debug)]
+pub enum CatalogStoreError {
+    BlankModelId {
+        harness: CatalogHarness,
+    },
+    BlankModelName {
+        harness: CatalogHarness,
+        model_id: String,
+    },
+    DuplicateModelId {
+        harness: CatalogHarness,
+        model_id: String,
+    },
+    HarnessMismatch {
+        expected: CatalogHarness,
+        actual: CatalogHarness,
+        model_id: String,
+    },
+    EmptySupportedEfforts {
+        harness: CatalogHarness,
+        model_id: String,
+    },
+}
+
+impl fmt::Display for CatalogStoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BlankModelId { harness } => {
+                write!(
+                    formatter,
+                    "catalog model for harness {harness} has a blank id"
+                )
+            }
+            Self::BlankModelName { harness, model_id } => {
+                write!(
+                    formatter,
+                    "catalog model {harness}:{model_id} has a blank name"
+                )
+            }
+            Self::DuplicateModelId { harness, model_id } => {
+                write!(formatter, "duplicate catalog model id {harness}:{model_id}")
+            }
+            Self::HarnessMismatch {
+                expected,
+                actual,
+                model_id,
+            } => {
+                write!(
+                    formatter,
+                    "catalog model {model_id} belongs to harness {actual}, expected {expected}"
+                )
+            }
+            Self::EmptySupportedEfforts { harness, model_id } => {
+                write!(
+                    formatter,
+                    "catalog model {harness}:{model_id} has no supported reasoning efforts"
+                )
+            }
+        }
+    }
+}
+
+impl Error for CatalogStoreError {}
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -273,6 +343,7 @@ pub enum StoreError {
     },
     Writer(WriterError),
     Ledger(LedgerError),
+    Catalog(CatalogStoreError),
 }
 
 impl fmt::Display for StoreError {
@@ -374,6 +445,7 @@ impl fmt::Display for StoreError {
             }
             Self::Writer(_) => formatter.write_str("SQLite writer failed"),
             Self::Ledger(_) => formatter.write_str("ledger operation failed"),
+            Self::Catalog(err) => err.fmt(formatter),
         }
     }
 }
@@ -415,6 +487,7 @@ impl Error for StoreError {
             Self::InvalidCount { source, .. } => Some(source),
             Self::Writer(source) => Some(source),
             Self::Ledger(source) => Some(source),
+            Self::Catalog(source) => Some(source),
             Self::ForeignKeyViolation(source) => Some(source),
             Self::TaskWriteRefused(source) => Some(source),
             Self::InvalidStoredValue(source) => Some(source),
@@ -481,5 +554,11 @@ impl From<ManagedGitStoreError> for StoreError {
 impl From<WriterError> for StoreError {
     fn from(error: WriterError) -> Self {
         Self::Writer(error)
+    }
+}
+
+impl From<CatalogStoreError> for StoreError {
+    fn from(error: CatalogStoreError) -> Self {
+        Self::Catalog(error)
     }
 }

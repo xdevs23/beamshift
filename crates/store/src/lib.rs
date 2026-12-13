@@ -37,7 +37,8 @@ pub use board_link_error::BoardLinkError;
 pub use change_feed::{RowAction, TableChange};
 pub use dashboard::DashboardStoreData;
 pub use error::{
-    ForeignKeyViolation, ManagedGitStoreError, StoreError, StoredValueError, TaskWriteRefusal,
+    CatalogStoreError, ForeignKeyViolation, ManagedGitStoreError, StoreError, StoredValueError,
+    TaskWriteRefusal,
 };
 pub use host_command_error::HostCommandStoreError;
 pub use ledger::LedgerError;

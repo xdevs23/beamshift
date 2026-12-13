@@ -3,10 +3,11 @@
 use std::collections::{HashMap, HashSet};
 
 use beamshift_core::ledger::ReasoningEffort;
-use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
-use rusqlite::{Connection, Transaction, params};
+use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+use rusqlite::{Transaction, params};
 use tracing::debug;
 
+use crate::error::{CatalogStoreError, StoredValueError};
 use crate::ledger::StoredSpelling;
 use crate::{SqliteStore, StoreError, unix_millis_now};
 
@@ -14,18 +15,17 @@ impl ManagerCatalogStore for SqliteStore {
     type Error = StoreError;
 
     fn list_catalog_models(&self) -> Result<Vec<CatalogModel>, Self::Error> {
-        self.with_connection(|connection| query_catalog_models(connection))
+        self.transact(query_catalog_models)
     }
 
     fn replace_harness_models(
         &self,
-        harness: &str,
+        harness: CatalogHarness,
         models: &[CatalogModel],
     ) -> Result<(), Self::Error> {
-        let harness = harness.to_owned();
         let models = models.to_vec();
         let now = unix_millis_now()?;
-        self.transact(move |tx| replace_harness_models_tx(tx, &harness, &models, now))
+        self.transact(move |tx| replace_harness_models_tx(tx, harness, &models, now))
     }
 }
 
@@ -37,9 +37,9 @@ struct RawCatalogModelRow {
     default_effort: String,
 }
 
-fn query_catalog_models(connection: &Connection) -> Result<Vec<CatalogModel>, StoreError> {
-    let mut efforts = query_model_efforts(connection)?;
-    let mut stmt = connection
+fn query_catalog_models(tx: &Transaction<'_>) -> Result<Vec<CatalogModel>, StoreError> {
+    let mut efforts = query_model_efforts(tx)?;
+    let mut stmt = tx
         .prepare(
             "SELECT harness, model_id, name, context, default_effort
              FROM manager_catalog_models
@@ -70,12 +70,16 @@ fn query_catalog_models(connection: &Connection) -> Result<Vec<CatalogModel>, St
             operation: "read catalog model row",
             source,
         })?;
+        let harness: CatalogHarness = raw
+            .harness
+            .parse()
+            .map_err(StoredValueError::CatalogHarness)?;
         let default_effort = ReasoningEffort::parse_stored(&raw.default_effort)?;
         let supported_efforts = efforts
-            .remove(&(raw.harness.clone(), raw.id.clone()))
+            .remove(&(harness, raw.id.clone()))
             .unwrap_or_default();
         models.push(CatalogModel {
-            harness: raw.harness,
+            harness,
             id: raw.id,
             name: raw.name,
             context: raw.context,
@@ -87,9 +91,9 @@ fn query_catalog_models(connection: &Connection) -> Result<Vec<CatalogModel>, St
 }
 
 fn query_model_efforts(
-    connection: &Connection,
-) -> Result<HashMap<(String, String), Vec<ReasoningEffort>>, StoreError> {
-    let mut stmt = connection
+    tx: &Transaction<'_>,
+) -> Result<HashMap<(CatalogHarness, String), Vec<ReasoningEffort>>, StoreError> {
+    let mut stmt = tx
         .prepare(
             "SELECT harness, model_id, effort
              FROM manager_catalog_model_efforts
@@ -112,12 +116,15 @@ fn query_model_efforts(
             source,
         })?;
 
-    let mut grouped: HashMap<(String, String), Vec<ReasoningEffort>> = HashMap::new();
+    let mut grouped: HashMap<(CatalogHarness, String), Vec<ReasoningEffort>> = HashMap::new();
     for row in rows {
-        let (harness, model_id, raw_effort) = row.map_err(|source| StoreError::Query {
+        let (raw_harness, model_id, raw_effort) = row.map_err(|source| StoreError::Query {
             operation: "read catalog model effort row",
             source,
         })?;
+        let harness: CatalogHarness = raw_harness
+            .parse()
+            .map_err(StoredValueError::CatalogHarness)?;
         let effort = ReasoningEffort::parse_stored(&raw_effort)?;
         grouped.entry((harness, model_id)).or_default().push(effort);
     }
@@ -126,20 +133,24 @@ fn query_model_efforts(
 
 fn replace_harness_models_tx(
     tx: &Transaction<'_>,
-    harness: &str,
+    harness: CatalogHarness,
     models: &[CatalogModel],
     now: i64,
 ) -> Result<(), StoreError> {
+    let harness_str = harness.as_str();
     let deleted = tx
         .execute(
             "DELETE FROM manager_catalog_models WHERE harness = ?1;",
-            params![harness],
+            params![harness_str],
         )
         .map_err(|source| StoreError::Query {
             operation: "delete harness catalog models",
             source,
         })?;
-    debug!(harness, deleted, "cleared prior harness catalog models");
+    debug!(
+        harness = harness_str,
+        deleted, "cleared prior harness catalog models"
+    );
 
     let mut insert_model = tx
         .prepare(
@@ -163,13 +174,8 @@ fn replace_harness_models_tx(
         })?;
 
     let mut seen_models = HashSet::new();
-    let mut sort_order: i64 = 0;
-    for model in models {
-        let model_id = model.id.trim();
-        let name = model.name.trim();
-        if model_id.is_empty() || name.is_empty() || !seen_models.insert(model_id.to_owned()) {
-            continue;
-        }
+    for (sort_order, model) in (0_i64..).zip(models.iter()) {
+        let (model_id, name) = validate_catalog_model(harness, model, &mut seen_models)?;
         let context = model
             .context
             .as_deref()
@@ -177,7 +183,7 @@ fn replace_harness_models_tx(
             .filter(|value| !value.is_empty());
         let inserted = insert_model
             .execute(params![
-                harness,
+                harness_str,
                 model_id,
                 name,
                 context,
@@ -196,29 +202,89 @@ fn replace_harness_models_tx(
                 actual: inserted,
             });
         }
-        sort_order += 1;
+        insert_model_efforts(
+            &mut insert_effort,
+            harness_str,
+            model_id,
+            &model.supported_efforts,
+        )?;
+    }
+    Ok(())
+}
 
-        let mut seen_efforts = HashSet::new();
-        let mut effort_order: i64 = 0;
-        for &effort in &model.supported_efforts {
-            if !seen_efforts.insert(effort) {
-                continue;
-            }
-            let effort_inserted = insert_effort
-                .execute(params![harness, model_id, effort.spelling(), effort_order])
-                .map_err(|source| StoreError::Query {
-                    operation: "insert catalog model effort",
-                    source,
-                })?;
-            if effort_inserted != 1 {
-                return Err(StoreError::UnexpectedRowCount {
-                    operation: "insert catalog model effort",
-                    expected: 1,
-                    actual: effort_inserted,
-                });
-            }
-            effort_order += 1;
+fn validate_catalog_model<'a>(
+    harness: CatalogHarness,
+    model: &'a CatalogModel,
+    seen_models: &mut HashSet<String>,
+) -> Result<(&'a str, &'a str), StoreError> {
+    let model_id = model.id.trim();
+    let name = model.name.trim();
+    if model.harness != harness {
+        return Err(CatalogStoreError::HarnessMismatch {
+            expected: harness,
+            actual: model.harness,
+            model_id: model_id.to_owned(),
         }
+        .into());
+    }
+    if model_id.is_empty() {
+        return Err(CatalogStoreError::BlankModelId { harness }.into());
+    }
+    if name.is_empty() {
+        return Err(CatalogStoreError::BlankModelName {
+            harness,
+            model_id: model_id.to_owned(),
+        }
+        .into());
+    }
+    if !seen_models.insert(model_id.to_owned()) {
+        return Err(CatalogStoreError::DuplicateModelId {
+            harness,
+            model_id: model_id.to_owned(),
+        }
+        .into());
+    }
+    if model.supported_efforts.is_empty() {
+        return Err(CatalogStoreError::EmptySupportedEfforts {
+            harness,
+            model_id: model_id.to_owned(),
+        }
+        .into());
+    }
+    Ok((model_id, name))
+}
+
+fn insert_model_efforts(
+    insert_effort: &mut rusqlite::Statement<'_>,
+    harness_str: &str,
+    model_id: &str,
+    supported_efforts: &[ReasoningEffort],
+) -> Result<(), StoreError> {
+    let mut seen_efforts = HashSet::new();
+    let mut effort_order: i64 = 0;
+    for &effort in supported_efforts {
+        if !seen_efforts.insert(effort) {
+            continue;
+        }
+        let effort_inserted = insert_effort
+            .execute(params![
+                harness_str,
+                model_id,
+                effort.spelling(),
+                effort_order
+            ])
+            .map_err(|source| StoreError::Query {
+                operation: "insert catalog model effort",
+                source,
+            })?;
+        if effort_inserted != 1 {
+            return Err(StoreError::UnexpectedRowCount {
+                operation: "insert catalog model effort",
+                expected: 1,
+                actual: effort_inserted,
+            });
+        }
+        effort_order += 1;
     }
     Ok(())
 }

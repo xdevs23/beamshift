@@ -51,6 +51,7 @@ impl ChangeBus for ChangeHub {
             | ChangeTopic::Projects
             | ChangeTopic::Board
             | ChangeTopic::Ledger
+            | ChangeTopic::Catalog
             | ChangeTopic::Hostdo
             | ChangeTopic::Voice => self.push(signal.topic),
         }

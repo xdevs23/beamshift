@@ -89,7 +89,7 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
             || !signals.quotes.with(Vec::is_empty)
             || !signals.attached_files.with(Vec::is_empty)
     });
-    let has_model = Memo::new(move |_| !signals.selected_model_id.with(String::is_empty));
+    let has_model = Memo::new(move |_| active_model.with(Option::is_some));
 
     let on_keydown = move |event: KeyboardEvent| {
         if event.key() == "Enter"
@@ -173,8 +173,6 @@ fn derive_active_model(signals: ComposerSignals) -> Memo<Option<ManagerModelDto>
                     .models
                     .iter()
                     .find(|model| model.harness == wanted_harness && model.id == wanted_id)
-                    .or_else(|| catalog.models.iter().find(|model| model.id == wanted_id))
-                    .or_else(|| catalog.models.first())
                     .cloned()
             })
         })

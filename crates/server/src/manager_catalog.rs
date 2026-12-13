@@ -5,7 +5,7 @@ use beamshift_contracts::{
     ReasoningEffortLevel,
 };
 use beamshift_core::ledger::{BlockPayload, NewBlock, ReasoningEffort};
-use beamshift_core::manager_catalog::CatalogModel;
+use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationConfig {
@@ -77,23 +77,37 @@ pub const fn wire_to_effort(
 }
 
 #[must_use]
-pub fn harness_from_stored(raw: &str) -> ManagerHarnessId {
-    match raw {
-        "cc" => ManagerHarnessId::Cc,
-        "agy" => ManagerHarnessId::Agy,
-        "pi" => ManagerHarnessId::Pi,
-        _ => ManagerHarnessId::Unknown,
+pub const fn catalog_to_harness(harness: CatalogHarness) -> ManagerHarnessId {
+    match harness {
+        CatalogHarness::Cc => ManagerHarnessId::Cc,
+        CatalogHarness::Agy => ManagerHarnessId::Agy,
+        CatalogHarness::Pi => ManagerHarnessId::Pi,
     }
+}
+
+pub const fn harness_to_catalog(
+    id: ManagerHarnessId,
+) -> Result<CatalogHarness, CatalogSelectionError> {
+    match id {
+        ManagerHarnessId::Cc => Ok(CatalogHarness::Cc),
+        ManagerHarnessId::Agy => Ok(CatalogHarness::Agy),
+        ManagerHarnessId::Pi => Ok(CatalogHarness::Pi),
+        ManagerHarnessId::Unknown => Err(CatalogSelectionError::UnknownHarness),
+    }
+}
+
+#[must_use]
+pub fn harness_from_stored(raw: &str) -> ManagerHarnessId {
+    raw.parse::<CatalogHarness>()
+        .map_or(ManagerHarnessId::Unknown, catalog_to_harness)
 }
 
 pub const fn harness_to_stored(
     id: ManagerHarnessId,
 ) -> Result<&'static str, CatalogSelectionError> {
-    match id {
-        ManagerHarnessId::Cc => Ok("cc"),
-        ManagerHarnessId::Agy => Ok("agy"),
-        ManagerHarnessId::Pi => Ok("pi"),
-        ManagerHarnessId::Unknown => Err(CatalogSelectionError::UnknownHarness),
+    match harness_to_catalog(id) {
+        Ok(harness) => Ok(harness.as_str()),
+        Err(err) => Err(err),
     }
 }
 
@@ -110,24 +124,18 @@ pub fn catalog_response(models: &[CatalogModel]) -> ManagerCatalogResponse {
             .collect(),
         models: models
             .iter()
-            .filter_map(|model| {
-                let harness = harness_from_stored(&model.harness);
-                if harness == ManagerHarnessId::Unknown {
-                    return None;
-                }
-                Some(ManagerModelDto {
-                    id: model.id.clone(),
-                    name: model.name.clone(),
-                    harness,
-                    context: model.context.clone(),
-                    default_effort: effort_to_wire(model.default_effort),
-                    supported_efforts: model
-                        .supported_efforts
-                        .iter()
-                        .copied()
-                        .map(effort_to_wire)
-                        .collect(),
-                })
+            .map(|model| ManagerModelDto {
+                id: model.id.clone(),
+                name: model.name.clone(),
+                harness: catalog_to_harness(model.harness),
+                context: model.context.clone(),
+                default_effort: effort_to_wire(model.default_effort),
+                supported_efforts: model
+                    .supported_efforts
+                    .iter()
+                    .copied()
+                    .map(effort_to_wire)
+                    .collect(),
             })
             .collect(),
     }
@@ -183,13 +191,16 @@ pub fn resolve_config(
         (Some(model_id), req_harness) => find_model(models, req_harness, model_id)?,
         (None, Some(harness_id)) => existing
             .and_then(|current| find_model(models, Some(current.harness), &current.model).ok())
-            .filter(|current| harness_from_stored(&current.harness) == harness_id)
+            .filter(|current| catalog_to_harness(current.harness) == harness_id)
             .or_else(|| default_model_for_harness(models, harness_id))
             .ok_or(CatalogSelectionError::CatalogUnavailable)?,
-        (None, None) => existing
-            .and_then(|current| find_model(models, Some(current.harness), &current.model).ok())
-            .or_else(|| models.first())
-            .ok_or(CatalogSelectionError::CatalogUnavailable)?,
+        (None, None) => match existing {
+            Some(current) => find_model(models, Some(current.harness), &current.model)
+                .map_err(|_| CatalogSelectionError::UnknownModel)?,
+            None => models
+                .first()
+                .ok_or(CatalogSelectionError::CatalogUnavailable)?,
+        },
     };
     let effort = match reasoning_effort {
         Some(requested) => wire_to_effort(requested)?,
@@ -202,7 +213,7 @@ pub fn resolve_config(
         return Err(CatalogSelectionError::UnsupportedReasoningEffort);
     }
     Ok(ConversationConfig {
-        harness: harness_from_stored(&spec.harness),
+        harness: catalog_to_harness(spec.harness),
         model: spec.id.clone(),
         reasoning_effort: effort,
     })
@@ -224,10 +235,10 @@ fn find_model<'a>(
 ) -> Result<&'a CatalogModel, CatalogSelectionError> {
     match harness {
         Some(harness_id) => {
-            let stored = harness_to_stored(harness_id)?;
+            let expected = harness_to_catalog(harness_id)?;
             if let Some(found) = models
                 .iter()
-                .find(|spec| spec.harness == stored && spec.id == id)
+                .find(|spec| spec.harness == expected && spec.id == id)
             {
                 return Ok(found);
             }
@@ -248,6 +259,6 @@ fn default_model_for_harness(
     models: &[CatalogModel],
     harness_id: ManagerHarnessId,
 ) -> Option<&CatalogModel> {
-    let stored = harness_to_stored(harness_id).ok()?;
-    models.iter().find(|spec| spec.harness == stored)
+    let expected = harness_to_catalog(harness_id).ok()?;
+    models.iter().find(|spec| spec.harness == expected)
 }

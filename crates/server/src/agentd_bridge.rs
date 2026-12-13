@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::error::Error;
 use std::fmt;
@@ -19,8 +19,7 @@ use beamshift_agent_protocol::{
     DiscoveredHarness, HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd,
 };
 use beamshift_contracts::ManagerHarnessId;
-use beamshift_core::ledger::ReasoningEffort;
-use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
 use beamshift_core::terminal::{TabId, TabMeta};
 use beamshift_store::{SqliteStore, StoreError};
 use futures_util::{SinkExt, StreamExt};
@@ -33,7 +32,7 @@ use uuid::Uuid;
 
 use crate::clipboard::ClipboardBroker;
 use crate::file_share::generate_token;
-use crate::manager_catalog::{harness_to_stored, wire_to_effort};
+use crate::manager_catalog::{harness_to_catalog, wire_to_effort};
 use crate::private_files::{PreviousAccess, create_private_dir, write_private_file_atomic};
 use crate::routes::ServerContext;
 use crate::vm_files::{extract_bearer_token, lock_unpoison};
@@ -188,6 +187,11 @@ struct BrokerState {
     tokens_by_tab: HashMap<TabId, ProvisionedCredential>,
     tab_to_vm: HashMap<TabId, String>,
     peers: BTreeMap<Uuid, PeerHandle>,
+}
+
+pub struct CatalogRefreshReport {
+    pub updated_harnesses: usize,
+    pub errors: Vec<HarnessDiscoveryError>,
 }
 
 pub struct AgentdBroker {
@@ -526,12 +530,15 @@ impl AgentdBroker {
         &self,
         store: &Arc<SqliteStore>,
         harnesses: Vec<ManagerHarnessId>,
-    ) -> Result<Vec<HarnessDiscoveryError>, AgentdBridgeError> {
+    ) -> Result<CatalogRefreshReport, AgentdBridgeError> {
         let refresh_guard = self.refresh_lock.lock().await;
         let (discovered, errors) = self.discover_catalog(harnesses).await?;
-        persist_catalog_updates(store, discovered).await?;
+        let updated_harnesses = persist_catalog_updates(store, discovered).await?;
         drop(refresh_guard);
-        Ok(errors)
+        Ok(CatalogRefreshReport {
+            updated_harnesses,
+            errors,
+        })
     }
 
     async fn refresh_catalog_from_conn(
@@ -539,12 +546,15 @@ impl AgentdBroker {
         conn_id: Uuid,
         store: &Arc<SqliteStore>,
         harnesses: Vec<ManagerHarnessId>,
-    ) -> Result<Vec<HarnessDiscoveryError>, AgentdBridgeError> {
+    ) -> Result<CatalogRefreshReport, AgentdBridgeError> {
         let refresh_guard = self.refresh_lock.lock().await;
         let (discovered, errors) = self.discover_catalog_on_conn(conn_id, harnesses).await?;
-        persist_catalog_updates(store, discovered).await?;
+        let updated_harnesses = persist_catalog_updates(store, discovered).await?;
         drop(refresh_guard);
-        Ok(errors)
+        Ok(CatalogRefreshReport {
+            updated_harnesses,
+            errors,
+        })
     }
 
     async fn discover_catalog_on_conn(
@@ -923,8 +933,8 @@ fn spawn_connect_catalog_refresh(
             .refresh_catalog_from_conn(conn_id, &context.store, Vec::new())
             .await
         {
-            Ok(errors) => {
-                for err in errors {
+            Ok(report) => {
+                for err in report.errors {
                     warn!(
                         peer = %peer_label,
                         harness = ?err.harness,
@@ -947,22 +957,24 @@ fn spawn_connect_catalog_refresh(
 async fn persist_catalog_updates(
     store: &Arc<SqliteStore>,
     discovered: Vec<DiscoveredHarness>,
-) -> Result<(), AgentdBridgeError> {
+) -> Result<usize, AgentdBridgeError> {
     let updates = build_catalog_updates(discovered);
+    let updated_harnesses = updates.len();
     if updates.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let store = Arc::clone(store);
     task::spawn_blocking(move || -> Result<(), AgentdBridgeError> {
-        for (stored_harness, models) in updates {
+        for (harness, models) in updates {
             store
-                .replace_harness_models(stored_harness, &models)
+                .replace_harness_models(harness, &models)
                 .map_err(AgentdBridgeError::Store)?;
         }
         Ok(())
     })
     .await
-    .map_err(|source| AgentdBridgeError::StorageTaskFailed { source })?
+    .map_err(|source| AgentdBridgeError::StorageTaskFailed { source })??;
+    Ok(updated_harnesses)
 }
 
 async fn send_host_command(
@@ -1129,49 +1141,98 @@ fn is_executable_file(path: &Path) -> bool {
 
 fn build_catalog_updates(
     discovered: Vec<DiscoveredHarness>,
-) -> Vec<(&'static str, Vec<CatalogModel>)> {
+) -> Vec<(CatalogHarness, Vec<CatalogModel>)> {
     let mut updates = Vec::new();
     for harness in discovered {
         if harness.models.is_empty() {
             continue;
         }
-        let Ok(stored_harness) = harness_to_stored(harness.id) else {
+        let Ok(catalog_harness) = harness_to_catalog(harness.id) else {
+            warn!(harness = ?harness.id, "ignoring catalog models for unknown harness");
             continue;
         };
-        let models: Vec<CatalogModel> = harness
-            .models
-            .into_iter()
-            .map(|model| {
-                let default_effort =
-                    wire_to_effort(model.default_effort).unwrap_or(ReasoningEffort::Medium);
-                let supported_efforts: Vec<ReasoningEffort> = model
-                    .supported_efforts
-                    .into_iter()
-                    .filter_map(|effort| wire_to_effort(effort).ok())
-                    .collect();
-                CatalogModel {
-                    harness: stored_harness.to_owned(),
-                    id: model.id,
-                    name: model.name,
-                    context: model.context,
-                    default_effort,
-                    supported_efforts,
+        let mut seen_ids = HashSet::new();
+        let mut models = Vec::with_capacity(harness.models.len());
+        for model in harness.models {
+            let model_id = model.id.trim().to_owned();
+            let name = model.name.trim().to_owned();
+            if model_id.is_empty() || name.is_empty() {
+                warn!(
+                    harness = %catalog_harness,
+                    raw_id = %model.id,
+                    "skipping discovered catalog model with blank id or name"
+                );
+                continue;
+            }
+            if !seen_ids.insert(model_id.clone()) {
+                warn!(
+                    harness = %catalog_harness,
+                    %model_id,
+                    "skipping duplicate discovered catalog model id"
+                );
+                continue;
+            }
+            let mut seen_efforts = HashSet::new();
+            let mut supported_efforts = Vec::with_capacity(model.supported_efforts.len());
+            for raw_effort in model.supported_efforts {
+                match wire_to_effort(raw_effort) {
+                    Ok(effort) => {
+                        if seen_efforts.insert(effort) {
+                            supported_efforts.push(effort);
+                        }
+                    }
+                    Err(_) => {
+                        warn!(
+                            harness = %catalog_harness,
+                            %model_id,
+                            effort = ?raw_effort,
+                            "filtering unrecognized reasoning effort from discovered model"
+                        );
+                    }
                 }
-            })
-            .collect();
+            }
+            let Some(&fallback_effort) = supported_efforts.first() else {
+                warn!(
+                    harness = %catalog_harness,
+                    %model_id,
+                    "skipping discovered catalog model without valid supported reasoning efforts"
+                );
+                continue;
+            };
+            let default_effort = match wire_to_effort(model.default_effort) {
+                Ok(effort) if supported_efforts.contains(&effort) => effort,
+                other => {
+                    warn!(
+                        harness = %catalog_harness,
+                        %model_id,
+                        requested_default = ?model.default_effort,
+                        parsed = ?other,
+                        fallback = ?fallback_effort,
+                        "discovered default reasoning effort is invalid or unsupported; deriving from supported efforts"
+                    );
+                    fallback_effort
+                }
+            };
+            models.push(CatalogModel {
+                harness: catalog_harness,
+                id: model_id,
+                name,
+                context: model.context,
+                default_effort,
+                supported_efforts,
+            });
+        }
         if !models.is_empty() {
-            updates.push((stored_harness, models));
+            updates.push((catalog_harness, models));
         }
     }
     updates
 }
 
 const fn harness_cli_arg(harness: ManagerHarnessId) -> Option<&'static str> {
-    match harness {
-        ManagerHarnessId::Agy => Some("agy"),
-        ManagerHarnessId::Cc => Some("cc"),
-        ManagerHarnessId::Pi => Some("pi"),
-        ManagerHarnessId::Unknown => None,
+    match harness_to_catalog(harness) {
+        Ok(catalog_harness) => Some(catalog_harness.as_str()),
+        Err(_) => None,
     }
 }
 

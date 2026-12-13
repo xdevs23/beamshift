@@ -40,12 +40,12 @@ impl TableChange {
             | "task_evidence"
             | "task_requests" => Some(ChangeTopic::Board),
             "host_command_requests" => Some(ChangeTopic::Hostdo),
-            "conversations"
-            | "blocks"
-            | "conversation_blocks"
-            | "standing_grants"
-            | "manager_catalog_models"
-            | "manager_catalog_model_efforts" => Some(ChangeTopic::Ledger),
+            "conversations" | "blocks" | "conversation_blocks" | "standing_grants" => {
+                Some(ChangeTopic::Ledger)
+            }
+            "manager_catalog_models" | "manager_catalog_model_efforts" => {
+                Some(ChangeTopic::Catalog)
+            }
             table if table.starts_with("block_") => Some(ChangeTopic::Ledger),
             _ => None,
         }

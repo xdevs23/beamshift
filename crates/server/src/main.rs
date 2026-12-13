@@ -331,8 +331,8 @@ fn spawn_initial_catalog_refresh(
             outcome = agentd.refresh_catalog_into_store(&store, Vec::new()) => outcome,
         };
         match outcome {
-            Ok(errors) => {
-                for err in errors {
+            Ok(report) => {
+                for err in report.errors {
                     warn!(
                         harness = ?err.harness,
                         message = %err.message,

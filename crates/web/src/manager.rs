@@ -139,6 +139,7 @@ impl ActionCtx {
     fn init(
         active_project: Memo<Option<ProjectRecord>>,
         ledger_rev: ReadSignal<u64>,
+        catalog_rev: ReadSignal<u64>,
         voice_model: VoiceModelStatus,
         show_toast: Callback<(String, bool)>,
     ) -> (Self, ManagerDictation) {
@@ -192,7 +193,7 @@ impl ActionCtx {
             thread_target,
             spine_ui,
         };
-        setup_catalog_loader(catalog, set_catalog, ledger_rev, model, show_toast);
+        setup_catalog_loader(set_catalog, catalog_rev, model, show_toast);
         setup_project_reset(project_id, dictation, reset_targets);
         setup_conversation_loader(
             project_id,
@@ -249,12 +250,19 @@ impl ActionCtx {
 pub fn ManagerChatView(
     active_project: Memo<Option<ProjectRecord>>,
     ledger_rev: ReadSignal<u64>,
+    catalog_rev: ReadSignal<u64>,
     set_url_state: WriteSignal<UrlState>,
     show_toast: Callback<(String, bool)>,
     voice_model: VoiceModelStatus,
     on_edit_project: Callback<ProjectRecord>,
 ) -> impl IntoView {
-    let (ctx, dictation) = ActionCtx::init(active_project, ledger_rev, voice_model, show_toast);
+    let (ctx, dictation) = ActionCtx::init(
+        active_project,
+        ledger_rev,
+        catalog_rev,
+        voice_model,
+        show_toast,
+    );
     let composer_actions = ctx.build_composer_actions(dictation);
     let spine_callbacks = ctx.build_spine_callbacks(set_url_state);
     let on_withdraw_queued =
@@ -351,17 +359,56 @@ fn apply_loaded_catalog(
     set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
     model_state: ManagerModelState,
 ) {
-    let Some(current_model) = model_state.model_id.try_get_untracked() else {
+    let (Some(current_harness), Some(current_model), Some(current_effort)) = (
+        model_state.harness.try_get_untracked(),
+        model_state.model_id.try_get_untracked(),
+        model_state.effort.try_get_untracked(),
+    ) else {
         return;
     };
-    if current_model.is_empty()
-        && let Some(first) = loaded.models.first()
-        && (model_state.set_harness.try_set(first.harness).is_some()
-            || model_state.set_model_id.try_set(first.id.clone()).is_some()
-            || model_state
+    let existing = loaded
+        .models
+        .iter()
+        .find(|model| model.harness == current_harness && model.id == current_model);
+    if let Some(matched) = existing {
+        if !matched.supported_efforts.is_empty()
+            && !matched.supported_efforts.contains(&current_effort)
+            && model_state
                 .set_effort
-                .try_set(first.default_effort)
-                .is_some())
+                .try_set(matched.default_effort)
+                .is_some()
+        {
+            return;
+        }
+    } else if let Some(replacement) = loaded
+        .models
+        .iter()
+        .find(|model| model.harness == current_harness)
+        .or_else(|| loaded.models.first())
+    {
+        let next_effort = if replacement.supported_efforts.contains(&current_effort) {
+            current_effort
+        } else {
+            replacement.default_effort
+        };
+        if model_state
+            .set_harness
+            .try_set(replacement.harness)
+            .is_some()
+            || model_state
+                .set_model_id
+                .try_set(replacement.id.clone())
+                .is_some()
+            || model_state.set_effort.try_set(next_effort).is_some()
+        {
+            return;
+        }
+    } else if (!current_model.is_empty() || current_harness != ManagerHarnessId::Unknown)
+        && (model_state
+            .set_harness
+            .try_set(ManagerHarnessId::Unknown)
+            .is_some()
+            || model_state.set_model_id.try_set(String::new()).is_some())
     {
         return;
     }
@@ -372,21 +419,22 @@ fn apply_loaded_catalog(
 }
 
 fn setup_catalog_loader(
-    catalog: ReadSignal<Option<ManagerCatalogResponse>>,
     set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
-    ledger_rev: ReadSignal<u64>,
+    catalog_rev: ReadSignal<u64>,
     model_state: ManagerModelState,
     show_toast: Callback<(String, bool)>,
 ) {
-    let load_catalog = Effect::new(move |initialized: Option<bool>| {
-        ledger_rev.track();
-        let catalog_empty = catalog
-            .with_untracked(|current| current.as_ref().is_none_or(|cat| cat.models.is_empty()));
-        if initialized.is_some() && !catalog_empty {
-            return true;
-        }
+    let req_seq = RwSignal::new(0_u64);
+    let load_catalog = Effect::new(move |_| {
+        catalog_rev.track();
+        let request = req_seq.get_untracked().wrapping_add(1);
+        req_seq.set(request);
         spawn_local(async move {
-            match api::fetch_manager_catalog().await {
+            let outcome = api::fetch_manager_catalog().await;
+            if req_seq.try_get_untracked() != Some(request) {
+                return;
+            }
+            match outcome {
                 Ok(loaded) => apply_loaded_catalog(loaded, set_catalog, model_state),
                 Err(err) => {
                     if model_state.model_id.try_get_untracked().is_some() {
@@ -395,7 +443,6 @@ fn setup_catalog_loader(
                 }
             }
         });
-        true
     });
     on_cleanup(move || load_catalog.stop());
 }
@@ -685,7 +732,9 @@ impl ActionCtx {
             model.set_harness.set(picked.harness);
             model.set_model_id.set(picked.id.clone());
             model.set_effort.set(next_effort);
-            model.prefs.update(|prefs| prefs.record_recent(&picked.id));
+            model
+                .prefs
+                .update(|prefs| prefs.record_recent(picked.harness, &picked.id));
             open_popover.set(ComposerPopover::None);
             persist_conversation_settings(
                 thread,

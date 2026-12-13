@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{Path as AxumPath, State};
@@ -11,18 +10,20 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::VmGuestProcess;
 use serde::Deserialize;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use uuid::Uuid;
 
 use super::{
-    VmFileBroker, VmFileCommand, VmFileFailure, authorized_vm_token, lock_unpoison,
-    take_authorized_entry,
+    VM_QUEUE_CAPACITY, VmFileBroker, VmFileCommand, VmPollState, authorized_vm_token,
+    lock_unpoison, take_authorized_entry,
 };
 use crate::routes::ServerContext;
 
-const TELEMETRY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const TELEMETRY_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const TELEMETRY_CACHE_TTL: Duration = Duration::from_secs(10);
 const MAX_TELEMETRY_BODY_BYTES: usize = 64 * 1024;
 const MAX_TOP_PROCESSES: usize = 3;
 const MAX_PROCESS_NAME_CHARS: usize = 64;
@@ -44,19 +45,68 @@ pub struct GuestTelemetryReport {
     pub top_processes: Vec<VmGuestProcess>,
 }
 
+pub enum TelemetryProbeOutcome {
+    NotConnected,
+    Unsupported,
+    Ok(GuestTelemetryReport),
+    Timeout,
+    Failed,
+}
+
+pub(super) enum CachedTelemetryOutcome {
+    Ok {
+        report: GuestTelemetryReport,
+        recorded_at: Instant,
+    },
+    Timeout {
+        recorded_at: Instant,
+    },
+    Failed {
+        recorded_at: Instant,
+    },
+}
+
+impl CachedTelemetryOutcome {
+    const fn recorded_at(&self) -> Instant {
+        match self {
+            Self::Ok { recorded_at, .. }
+            | Self::Timeout { recorded_at }
+            | Self::Failed { recorded_at } => *recorded_at,
+        }
+    }
+
+    fn to_probe_outcome(&self) -> TelemetryProbeOutcome {
+        match self {
+            Self::Ok { report, .. } => TelemetryProbeOutcome::Ok(report.clone()),
+            Self::Timeout { .. } => TelemetryProbeOutcome::Timeout,
+            Self::Failed { .. } => TelemetryProbeOutcome::Failed,
+        }
+    }
+}
+
+struct TelemetryInFlightGuard {
+    state: Arc<Mutex<VmPollState>>,
+}
+
+impl Drop for TelemetryInFlightGuard {
+    fn drop(&mut self) {
+        lock_unpoison(&self.state).telemetry_in_flight = false;
+    }
+}
+
 pub struct PendingVmTelemetry {
     expected_token: String,
     reply_tx: oneshot::Sender<GuestTelemetryReport>,
 }
 
-struct PendingTelemetryGuard<'broker> {
-    telemetry: &'broker Mutex<HashMap<String, PendingVmTelemetry>>,
+struct PendingTelemetryGuard {
+    broker: Arc<VmFileBroker>,
     request_id: String,
 }
 
-impl Drop for PendingTelemetryGuard<'_> {
+impl Drop for PendingTelemetryGuard {
     fn drop(&mut self) {
-        if lock_unpoison(self.telemetry)
+        if lock_unpoison(&self.broker.telemetry)
             .remove(&self.request_id)
             .is_some()
         {
@@ -69,45 +119,67 @@ impl Drop for PendingTelemetryGuard<'_> {
 }
 
 impl VmFileBroker {
-    pub async fn telemetry_from_vm(
-        &self,
+    pub(super) fn has_pending_telemetry(&self, request_id: &str) -> bool {
+        lock_unpoison(&self.telemetry).contains_key(request_id)
+    }
+
+    pub fn sample_vm_telemetry(
+        self: &Arc<Self>,
         vm_token: &str,
-    ) -> Result<GuestTelemetryReport, VmFileFailure> {
-        let Some(tx) = self.telemetry_sender_for_vm(vm_token) else {
-            return Err(VmFileFailure::Unavailable);
+        shutdown: &CancellationToken,
+    ) -> TelemetryProbeOutcome {
+        let Some((tx, state)) = self.telemetry_queue_for_vm(vm_token) else {
+            return TelemetryProbeOutcome::NotConnected;
         };
-
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let entry = PendingVmTelemetry {
-            expected_token: vm_token.to_owned(),
-            reply_tx,
-        };
-        let request_id = {
-            let mut pending = lock_unpoison(&self.telemetry);
-            match pending.entry(Uuid::new_v4().simple().to_string()) {
-                Entry::Vacant(slot) => slot.insert_entry(entry).key().clone(),
-                Entry::Occupied(_) => return Err(VmFileFailure::Internal),
+        let now = Instant::now();
+        let (outcome, in_flight_guard) = {
+            let mut poll_state = lock_unpoison(&state);
+            if !poll_state.is_connected(now) {
+                poll_state.last_outcome = None;
+                return TelemetryProbeOutcome::NotConnected;
             }
-        };
-        let guard = PendingTelemetryGuard {
-            telemetry: &self.telemetry,
-            request_id: request_id.clone(),
+            if !poll_state.supports_telemetry {
+                return TelemetryProbeOutcome::Unsupported;
+            }
+
+            let guard = if !poll_state.telemetry_in_flight
+                && !shutdown.is_cancelled()
+                && tx.capacity() == VM_QUEUE_CAPACITY
+            {
+                poll_state.telemetry_in_flight = true;
+                Some(TelemetryInFlightGuard {
+                    state: Arc::clone(&state),
+                })
+            } else {
+                None
+            };
+
+            let outcome = match poll_state.last_outcome.as_ref() {
+                Some(cached)
+                    if now.saturating_duration_since(cached.recorded_at())
+                        <= TELEMETRY_CACHE_TTL =>
+                {
+                    cached.to_probe_outcome()
+                }
+                Some(_) => {
+                    poll_state.last_outcome = None;
+                    TelemetryProbeOutcome::NotConnected
+                }
+                None => TelemetryProbeOutcome::NotConnected,
+            };
+            (outcome, guard)
         };
 
-        let command = VmFileCommand::Telemetry { request_id };
-        if tx.try_send(command).is_err() {
-            drop(guard);
-            return Err(VmFileFailure::Unavailable);
+        if let Some(in_flight_guard) = in_flight_guard {
+            let broker = Arc::clone(self);
+            let token = vm_token.to_owned();
+            let shutdown = shutdown.clone();
+            drop(self.tasks.spawn(async move {
+                run_telemetry_probe(broker, token, tx, state, in_flight_guard, shutdown).await;
+            }));
         }
 
-        let outcome = timeout(TELEMETRY_PROBE_TIMEOUT, reply_rx).await;
-        drop(guard);
-
-        match outcome {
-            Ok(Ok(report)) => Ok(report),
-            Ok(Err(_)) => Err(VmFileFailure::Internal),
-            Err(_) => Err(VmFileFailure::Timeout),
-        }
+        outcome
     }
 
     fn take_telemetry(
@@ -118,6 +190,81 @@ impl VmFileBroker {
         take_authorized_entry(&self.telemetry, request_id, presented_token, |entry| {
             &entry.expected_token
         })
+    }
+}
+
+async fn run_telemetry_probe(
+    broker: Arc<VmFileBroker>,
+    vm_token: String,
+    tx: mpsc::Sender<VmFileCommand>,
+    state: Arc<Mutex<VmPollState>>,
+    in_flight_guard: TelemetryInFlightGuard,
+    shutdown: CancellationToken,
+) {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let entry = PendingVmTelemetry {
+        expected_token: vm_token,
+        reply_tx,
+    };
+    let request_id = {
+        let mut pending = lock_unpoison(&broker.telemetry);
+        match pending.entry(Uuid::new_v4().simple().to_string()) {
+            Entry::Vacant(slot) => slot.insert_entry(entry).key().clone(),
+            Entry::Occupied(_) => {
+                let now = Instant::now();
+                record_telemetry_outcome(
+                    &state,
+                    now,
+                    CachedTelemetryOutcome::Failed { recorded_at: now },
+                );
+                drop(in_flight_guard);
+                return;
+            }
+        }
+    };
+    let pending_guard = PendingTelemetryGuard {
+        broker,
+        request_id: request_id.clone(),
+    };
+
+    let command = VmFileCommand::Telemetry { request_id };
+    if tx.try_send(command).is_err() {
+        drop(pending_guard);
+        drop(in_flight_guard);
+        return;
+    }
+
+    let probe_result = tokio::select! {
+        () = shutdown.cancelled() => {
+            drop(pending_guard);
+            drop(in_flight_guard);
+            return;
+        }
+        outcome = timeout(TELEMETRY_PROBE_TIMEOUT, reply_rx) => outcome,
+    };
+    drop(pending_guard);
+
+    let now = Instant::now();
+    let cached = match probe_result {
+        Ok(Ok(report)) => CachedTelemetryOutcome::Ok {
+            report,
+            recorded_at: now,
+        },
+        Ok(Err(_)) => CachedTelemetryOutcome::Failed { recorded_at: now },
+        Err(_) => CachedTelemetryOutcome::Timeout { recorded_at: now },
+    };
+    record_telemetry_outcome(&state, now, cached);
+    drop(in_flight_guard);
+}
+
+fn record_telemetry_outcome(
+    state: &Mutex<VmPollState>,
+    now: Instant,
+    outcome: CachedTelemetryOutcome,
+) {
+    let mut poll_state = lock_unpoison(state);
+    if poll_state.is_connected(now) && poll_state.supports_telemetry {
+        poll_state.last_outcome = Some(outcome);
     }
 }
 

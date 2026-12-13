@@ -2,9 +2,8 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::{Body, Bytes};
@@ -16,6 +15,7 @@ use futures_util::StreamExt;
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::time::timeout;
+use tokio_util::task::TaskTracker;
 use tracing::debug;
 use uuid::Uuid;
 
@@ -31,13 +31,17 @@ mod upload;
 
 pub use stat::receive_stat_results;
 pub(crate) use telemetry::sanitize_untrusted_text;
-pub use telemetry::{GuestTelemetryReport, receive_telemetry_results};
+pub use telemetry::{GuestTelemetryReport, TelemetryProbeOutcome, receive_telemetry_results};
 pub use upload::{VmUploadFailure, receive_upload_done, receive_upload_stream};
 
 const POLL_HOLD_TIMEOUT: Duration = Duration::from_secs(25);
+const POLL_RECONNECT_GRACE: Duration = Duration::from_secs(3);
 const STREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const VM_QUEUE_CAPACITY: usize = 16;
 const STREAM_PIPE_CAPACITY: usize = 4;
+
+const HEADER_VM_FILES_CAPABILITIES: &str = "x-beamshift-vm-files-capabilities";
+const CAPABILITY_TELEMETRY: &str = "telemetry";
 
 const HEADER_FILE_STATUS: &str = "x-beamshift-file-status";
 const HEADER_FILE_SIZE: &str = "x-beamshift-file-size";
@@ -79,32 +83,65 @@ enum VmFileCommand {
     },
 }
 
+struct VmPollState {
+    active_pollers: usize,
+    last_poll_activity: Option<Instant>,
+    supports_telemetry: bool,
+    telemetry_in_flight: bool,
+    last_outcome: Option<telemetry::CachedTelemetryOutcome>,
+}
+
+impl VmPollState {
+    const fn new() -> Self {
+        Self {
+            active_pollers: 0,
+            last_poll_activity: None,
+            supports_telemetry: false,
+            telemetry_in_flight: false,
+            last_outcome: None,
+        }
+    }
+
+    fn is_connected(&self, now: Instant) -> bool {
+        self.active_pollers > 0
+            || self
+                .last_poll_activity
+                .is_some_and(|last| now.saturating_duration_since(last) <= POLL_RECONNECT_GRACE)
+    }
+}
+
 struct VmQueue {
     tx: mpsc::Sender<VmFileCommand>,
     rx: Arc<AsyncMutex<mpsc::Receiver<VmFileCommand>>>,
-    active_pollers: Arc<AtomicUsize>,
+    state: Arc<Mutex<VmPollState>>,
 }
 
 struct ActivePollerGuard {
-    counter: Arc<AtomicUsize>,
+    state: Arc<Mutex<VmPollState>>,
 }
 
 impl ActivePollerGuard {
-    fn enter(counter: &Arc<AtomicUsize>) -> Self {
-        if counter.fetch_add(1, Ordering::AcqRel) == usize::MAX {
-            tracing::warn!("active VM poller counter overflowed");
+    fn enter(state: &Arc<Mutex<VmPollState>>, supports_telemetry: bool) -> Self {
+        {
+            let mut guard = lock_unpoison(state);
+            guard.supports_telemetry = supports_telemetry;
+            if !supports_telemetry {
+                guard.last_outcome = None;
+            }
+            guard.last_poll_activity = Some(Instant::now());
+            guard.active_pollers = guard.active_pollers.saturating_add(1);
         }
         Self {
-            counter: Arc::clone(counter),
+            state: Arc::clone(state),
         }
     }
 }
 
 impl Drop for ActivePollerGuard {
     fn drop(&mut self) {
-        if self.counter.fetch_sub(1, Ordering::AcqRel) == 0 {
-            tracing::warn!("active VM poller counter underflowed");
-        }
+        let mut guard = lock_unpoison(&self.state);
+        guard.last_poll_activity = Some(Instant::now());
+        guard.active_pollers = guard.active_pollers.saturating_sub(1);
     }
 }
 
@@ -205,6 +242,7 @@ pub struct VmFileBroker {
     uploads: Mutex<HashMap<String, upload::PendingVmUpload>>,
     stats: Mutex<HashMap<String, stat::PendingVmStat>>,
     telemetry: Mutex<HashMap<String, telemetry::PendingVmTelemetry>>,
+    tasks: TaskTracker,
 }
 
 impl Default for VmFileBroker {
@@ -222,7 +260,15 @@ impl VmFileBroker {
             uploads: Mutex::new(HashMap::new()),
             stats: Mutex::new(HashMap::new()),
             telemetry: Mutex::new(HashMap::new()),
+            tasks: TaskTracker::new(),
         }
+    }
+
+    pub async fn shutdown(&self) {
+        if !self.tasks.close() {
+            debug!("VM file broker task tracker was already closed before shutdown");
+        }
+        self.tasks.wait().await;
     }
 
     pub fn has_connected_vm(&self, vm_token: &str) -> bool {
@@ -234,7 +280,7 @@ impl VmFileBroker {
         vm_token: &str,
     ) -> (
         Arc<AsyncMutex<mpsc::Receiver<VmFileCommand>>>,
-        Arc<AtomicUsize>,
+        Arc<Mutex<VmPollState>>,
     ) {
         let mut map = lock_unpoison(&self.queues);
         let queue = map.entry(vm_token.to_owned()).or_insert_with(|| {
@@ -242,10 +288,10 @@ impl VmFileBroker {
             VmQueue {
                 tx,
                 rx: Arc::new(AsyncMutex::new(rx)),
-                active_pollers: Arc::new(AtomicUsize::new(0)),
+                state: Arc::new(Mutex::new(VmPollState::new())),
             }
         });
-        (Arc::clone(&queue.rx), Arc::clone(&queue.active_pollers))
+        (Arc::clone(&queue.rx), Arc::clone(&queue.state))
     }
 
     fn sender_for_vm(&self, vm_token: &str) -> Option<mpsc::Sender<VmFileCommand>> {
@@ -254,16 +300,13 @@ impl VmFileBroker {
             .map(|queue| queue.tx.clone())
     }
 
-    fn telemetry_sender_for_vm(&self, vm_token: &str) -> Option<mpsc::Sender<VmFileCommand>> {
+    fn telemetry_queue_for_vm(
+        &self,
+        vm_token: &str,
+    ) -> Option<(mpsc::Sender<VmFileCommand>, Arc<Mutex<VmPollState>>)> {
         let map = lock_unpoison(&self.queues);
         let queue = map.get(vm_token)?;
-        if queue.active_pollers.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        if queue.tx.capacity() < VM_QUEUE_CAPACITY {
-            return None;
-        }
-        Some(queue.tx.clone())
+        Some((queue.tx.clone(), Arc::clone(&queue.state)))
     }
 
     fn take_pending(
@@ -354,21 +397,37 @@ pub async fn poll_requests(
         return StatusCode::UNAUTHORIZED.into_response();
     };
 
-    let (rx_arc, active_pollers) = context.vm_files.poll_handle_for_vm(token);
-    let active_guard = ActivePollerGuard::enter(&active_pollers);
+    let supports_telemetry = request_supports_telemetry(&headers);
+    let (rx_arc, poll_state) = context.vm_files.poll_handle_for_vm(token);
+    let active_guard = ActivePollerGuard::enter(&poll_state, supports_telemetry);
     let mut rx = rx_arc.lock().await;
 
-    let response = tokio::select! {
-        () = context.shutdown.cancelled() => StatusCode::NO_CONTENT.into_response(),
-        () = tokio::time::sleep(POLL_HOLD_TIMEOUT) => StatusCode::NO_CONTENT.into_response(),
-        maybe_cmd = rx.recv() => match maybe_cmd {
-            Some(cmd) => (StatusCode::OK, Json(cmd)).into_response(),
-            None => StatusCode::NO_CONTENT.into_response(),
-        },
+    let deadline = tokio::time::Instant::now() + POLL_HOLD_TIMEOUT;
+    let response = loop {
+        tokio::select! {
+            () = context.shutdown.cancelled() => break StatusCode::NO_CONTENT.into_response(),
+            () = tokio::time::sleep_until(deadline) => break StatusCode::NO_CONTENT.into_response(),
+            maybe_cmd = rx.recv() => match maybe_cmd {
+                Some(VmFileCommand::Telemetry { ref request_id })
+                    if !supports_telemetry
+                        || !context.vm_files.has_pending_telemetry(request_id) => {}
+                Some(cmd) => break (StatusCode::OK, Json(cmd)).into_response(),
+                None => break StatusCode::NO_CONTENT.into_response(),
+            },
+        }
     };
     drop(rx);
     drop(active_guard);
     response
+}
+
+fn request_supports_telemetry(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(HEADER_VM_FILES_CAPABILITIES)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|raw| raw.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case(CAPABILITY_TELEMETRY))
 }
 
 enum ValidatedVmReply {

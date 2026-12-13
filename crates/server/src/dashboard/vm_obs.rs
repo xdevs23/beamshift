@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
@@ -15,7 +15,6 @@ use beamshift_contracts::{
 use beamshift_core::project::Project;
 use beamshift_core::terminal::{TabMeta, TabOwner};
 use beamshift_core::worktree::ProjectWorktree;
-use futures_util::future::join_all;
 use nix::fcntl::OFlag;
 use nix::unistd::{SysconfVar, sysconf};
 use tracing::warn;
@@ -24,7 +23,7 @@ use super::vitals::parse_proc_kib_field;
 use crate::fs_browse;
 use crate::mcp_auth::McpTokenBroker;
 use crate::routes::ServerContext;
-use crate::vm_files::{GuestTelemetryReport, VmFileFailure, sanitize_untrusted_text};
+use crate::vm_files::{GuestTelemetryReport, TelemetryProbeOutcome, sanitize_untrusted_text};
 use crate::vms::{self, RunningVmRecord};
 
 const KIB_BYTES: u64 = 1024;
@@ -33,6 +32,7 @@ const MAX_DIAGNOSTIC_LINES: usize = 8;
 const MAX_DIAGNOSTIC_LINE_CHARS: usize = 256;
 const MEMORY_PRESSURE_AVAILABLE_PERCENT: u64 = 10;
 const STORAGE_WARNING_USED_PERCENT: u64 = 85;
+const MAX_PROCESS_TREE_PIDS: usize = 128;
 
 const HUNG_PATTERNS: &[&str] = &[
     "blocked for more than",
@@ -48,18 +48,46 @@ struct VmProcessKey {
     start_ticks: u64,
 }
 
+struct PidCpuSample {
+    pid: u32,
+    start_ticks: u64,
+    cpu_ticks: u64,
+}
+
 #[derive(Default)]
 pub struct VmCpuTracker {
     samples: HashMap<VmProcessKey, (u64, Instant)>,
 }
 
 impl VmCpuTracker {
-    fn sample_cpu_percent(
+    fn sample_tree_cpu_percent(
+        &mut self,
+        vm_id: &str,
+        samples: &[PidCpuSample],
+        now: Instant,
+    ) -> Option<f64> {
+        let mut total_tenths: u32 = 0;
+        let mut matched_any = false;
+        for sample in samples {
+            let key = VmProcessKey {
+                vm_id: vm_id.to_owned(),
+                pid: sample.pid,
+                start_ticks: sample.start_ticks,
+            };
+            if let Some(tenths) = self.sample_pid_cpu_tenths(key, sample.cpu_ticks, now) {
+                total_tenths = total_tenths.saturating_add(tenths);
+                matched_any = true;
+            }
+        }
+        matched_any.then(|| f64::from(total_tenths) / 10.0)
+    }
+
+    fn sample_pid_cpu_tenths(
         &mut self,
         key: VmProcessKey,
         cpu_ticks: u64,
         now: Instant,
-    ) -> Option<f64> {
+    ) -> Option<u32> {
         let prev = self.samples.insert(key, (cpu_ticks, now));
         let (prev_ticks, prev_at) = prev?;
         let elapsed_ms = now.saturating_duration_since(prev_at).as_millis();
@@ -73,8 +101,7 @@ impl VmCpuTracker {
             return None;
         }
         let tenths = u128::from(delta_ticks).saturating_mul(1_000_000) / denom;
-        let clamped = u32::try_from(tenths).unwrap_or(u32::MAX);
-        Some(f64::from(clamped) / 10.0)
+        Some(u32::try_from(tenths).unwrap_or(u32::MAX))
     }
 
     fn retain_keys(&mut self, live_keys: &HashSet<VmProcessKey>) {
@@ -88,6 +115,7 @@ impl VmCpuTracker {
 
 struct RawProcStat {
     state_char: char,
+    ppid: Option<u32>,
     cpu_ticks: u64,
     start_ticks: Option<u64>,
 }
@@ -97,8 +125,7 @@ struct RawHostProc {
     pss_bytes: Option<u64>,
     shared_bytes: Option<u64>,
     state_char: Option<char>,
-    cpu_ticks: Option<u64>,
-    start_ticks: Option<u64>,
+    cpu_samples: Vec<PidCpuSample>,
     uptime_seconds: Option<u64>,
 }
 
@@ -109,8 +136,7 @@ impl RawHostProc {
             pss_bytes: None,
             shared_bytes: None,
             state_char: None,
-            cpu_ticks: None,
-            start_ticks: None,
+            cpu_samples: Vec::new(),
             uptime_seconds: None,
         }
     }
@@ -185,17 +211,11 @@ impl GuestMemoryFields {
                 top_processes: report.top_processes,
             },
             TelemetryProbeOutcome::NotConnected
+            | TelemetryProbeOutcome::Unsupported
             | TelemetryProbeOutcome::Timeout
             | TelemetryProbeOutcome::Failed => Self::default(),
         }
     }
-}
-
-pub enum TelemetryProbeOutcome {
-    NotConnected,
-    Ok(GuestTelemetryReport),
-    Timeout,
-    Failed,
 }
 
 struct TrustedVmRoots {
@@ -281,25 +301,21 @@ pub fn read_raw_vm_host_data(records: &[RunningVmRecord], host_uptime: u64) -> V
         .collect()
 }
 
-pub async fn probe_vm_telemetry(
+pub fn sample_vm_telemetry(
     records: &[RunningVmRecord],
     context: &ServerContext,
 ) -> Vec<TelemetryProbeOutcome> {
-    let probe_futures = records.iter().map(|record| {
-        let token = context.clipboard.token_for_vm(&record.id);
-        async move {
-            let Some(token) = token else {
+    records
+        .iter()
+        .map(|record| {
+            let Some(token) = context.clipboard.token_for_vm(&record.id) else {
                 return TelemetryProbeOutcome::NotConnected;
             };
-            match context.vm_files.telemetry_from_vm(&token).await {
-                Ok(report) => TelemetryProbeOutcome::Ok(report),
-                Err(VmFileFailure::Timeout) => TelemetryProbeOutcome::Timeout,
-                Err(VmFileFailure::Unavailable) => TelemetryProbeOutcome::NotConnected,
-                Err(_) => TelemetryProbeOutcome::Failed,
-            }
-        }
-    });
-    join_all(probe_futures).await
+            context
+                .vm_files
+                .sample_vm_telemetry(&token, &context.shutdown)
+        })
+        .collect()
 }
 
 pub struct VmAssembleInputs<'a> {
@@ -320,11 +336,11 @@ pub fn assemble_vm_records(
         .records
         .iter()
         .zip(&inputs.host_data)
-        .filter_map(|(rec, raw)| {
-            Some(VmProcessKey {
+        .flat_map(|(rec, raw)| {
+            raw.proc_info.cpu_samples.iter().map(|sample| VmProcessKey {
                 vm_id: rec.id.clone(),
-                pid: rec.pid?,
-                start_ticks: raw.proc_info.start_ticks?,
+                pid: sample.pid,
+                start_ticks: sample.start_ticks,
             })
         })
         .collect();
@@ -370,22 +386,11 @@ fn build_vm_record(
     ctx: &VmAssembleContext<'_>,
     cpu_tracker: &mut VmCpuTracker,
 ) -> VmObservabilityRecord {
-    let host_cpu_percent = match (
-        record.pid,
-        raw_host.proc_info.start_ticks,
-        raw_host.proc_info.cpu_ticks,
-    ) {
-        (Some(pid), Some(start_ticks), Some(cpu_ticks)) => cpu_tracker.sample_cpu_percent(
-            VmProcessKey {
-                vm_id: record.id.clone(),
-                pid,
-                start_ticks,
-            },
-            cpu_ticks,
-            raw_host.sampled_at,
-        ),
-        _ => None,
-    };
+    let host_cpu_percent = cpu_tracker.sample_tree_cpu_percent(
+        &record.id,
+        &raw_host.proc_info.cpu_samples,
+        raw_host.sampled_at,
+    );
 
     let matching_tab = ctx
         .tabs
@@ -647,6 +652,11 @@ fn check_vm_files(probe: &TelemetryProbeOutcome) -> VmSubsystemCheck {
             state: SubsystemStateWire::Ok,
             detail: String::from("Connected"),
         },
+        TelemetryProbeOutcome::Unsupported => VmSubsystemCheck {
+            kind: VmSubsystemKindWire::VmFiles,
+            state: SubsystemStateWire::Ok,
+            detail: String::from("Connected (legacy shim)"),
+        },
         TelemetryProbeOutcome::Timeout => VmSubsystemCheck {
             kind: VmSubsystemKindWire::VmFiles,
             state: SubsystemStateWire::Failed,
@@ -731,7 +741,7 @@ fn classify_health(
                 String::from("Guest telemetry probe failed"),
             );
         }
-        TelemetryProbeOutcome::NotConnected => {}
+        TelemetryProbeOutcome::NotConnected | TelemetryProbeOutcome::Unsupported => {}
         TelemetryProbeOutcome::Ok(report) => {
             if raw_host.serial.has_oom() || is_guest_under_memory_pressure(report) {
                 return (
@@ -816,7 +826,16 @@ fn is_store_nearly_full(report: &GuestTelemetryReport) -> bool {
     total > 0 && used.saturating_mul(100) > total.saturating_mul(STORAGE_WARNING_USED_PERCENT)
 }
 
-fn read_host_proc(pid: u32, host_uptime: u64) -> RawHostProc {
+struct SingleProcSample {
+    rss_bytes: Option<u64>,
+    pss_bytes: Option<u64>,
+    shared_bytes: Option<u64>,
+    state_char: Option<char>,
+    cpu_ticks: Option<u64>,
+    start_ticks: Option<u64>,
+}
+
+fn read_single_proc(pid: u32) -> SingleProcSample {
     let proc_dir = Path::new("/proc").join(pid.to_string());
     let (rss_bytes, status_state) = read_proc_status(&proc_dir.join("status"));
     let (pss_bytes, shared_bytes) = read_proc_smaps_rollup(&proc_dir.join("smaps_rollup"));
@@ -824,18 +843,120 @@ fn read_host_proc(pid: u32, host_uptime: u64) -> RawHostProc {
     let state_char = stat.as_ref().map(|entry| entry.state_char).or(status_state);
     let cpu_ticks = stat.as_ref().map(|entry| entry.cpu_ticks);
     let start_ticks = stat.as_ref().and_then(|entry| entry.start_ticks);
-    let uptime_seconds = match (start_ticks, host_clk_tck()) {
-        (Some(ticks), Some(clk_tck)) => Some(host_uptime.saturating_sub(ticks / clk_tck)),
-        _ => None,
-    };
-
-    RawHostProc {
+    SingleProcSample {
         rss_bytes,
         pss_bytes,
         shared_bytes,
         state_char,
         cpu_ticks,
         start_ticks,
+    }
+}
+
+fn read_proc_ppid(pid: u32) -> Option<u32> {
+    let stat_path = Path::new("/proc").join(pid.to_string()).join("stat");
+    read_proc_stat(&stat_path)?.ppid
+}
+
+fn collect_process_tree_pids(root_pid: u32) -> Vec<u32> {
+    let mut result = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    if visited.insert(root_pid) {
+        queue.push_back(root_pid);
+    }
+    while let Some(pid) = queue.pop_front() {
+        result.push(pid);
+        if result.len() >= MAX_PROCESS_TREE_PIDS {
+            break;
+        }
+        let task_dir = Path::new("/proc").join(pid.to_string()).join("task");
+        let Ok(tasks) = fs::read_dir(&task_dir) else {
+            continue;
+        };
+        let mut child_pids = Vec::new();
+        for task_entry in tasks.flatten() {
+            let Ok(raw_children) = fs::read_to_string(task_entry.path().join("children")) else {
+                continue;
+            };
+            for token in raw_children.split_whitespace() {
+                if let Ok(child_pid) = token.parse::<u32>() {
+                    child_pids.push(child_pid);
+                }
+            }
+        }
+        child_pids.sort_unstable();
+        child_pids.dedup();
+        for child_pid in child_pids {
+            if visited.len() >= MAX_PROCESS_TREE_PIDS {
+                break;
+            }
+            if visited.contains(&child_pid) {
+                continue;
+            }
+            if read_proc_ppid(child_pid) != Some(pid) {
+                continue;
+            }
+            if visited.insert(child_pid) {
+                queue.push_back(child_pid);
+            }
+        }
+    }
+    result
+}
+
+const fn sum_optional_bytes(acc: &mut Option<u64>, value: Option<u64>) {
+    if let Some(val) = value {
+        *acc = Some(match *acc {
+            Some(existing) => existing.saturating_add(val),
+            None => val,
+        });
+    }
+}
+
+fn read_host_proc(root_pid: u32, host_uptime: u64) -> RawHostProc {
+    let root = read_single_proc(root_pid);
+    let mut primary_rss_bytes = root.rss_bytes;
+    let mut primary_shared_bytes = root.shared_bytes;
+    let mut pss_bytes = root.pss_bytes;
+    let state_char = root.state_char;
+    let mut cpu_samples = Vec::new();
+    if let (Some(start_ticks), Some(cpu_ticks)) = (root.start_ticks, root.cpu_ticks) {
+        cpu_samples.push(PidCpuSample {
+            pid: root_pid,
+            start_ticks,
+            cpu_ticks,
+        });
+    }
+    let uptime_seconds = match (root.start_ticks, host_clk_tck()) {
+        (Some(ticks), Some(clk_tck)) => Some(host_uptime.saturating_sub(ticks / clk_tck)),
+        _ => None,
+    };
+
+    for child_pid in collect_process_tree_pids(root_pid).into_iter().skip(1) {
+        let child = read_single_proc(child_pid);
+        sum_optional_bytes(&mut pss_bytes, child.pss_bytes);
+        if let Some(child_rss) = child.rss_bytes
+            && primary_rss_bytes.is_none_or(|best_rss| child_rss > best_rss)
+        {
+            primary_rss_bytes = Some(child_rss);
+            primary_shared_bytes = child.shared_bytes;
+        }
+        if let (Some(start_ticks), Some(cpu_ticks)) = (child.start_ticks, child.cpu_ticks) {
+            cpu_samples.push(PidCpuSample {
+                pid: child_pid,
+                start_ticks,
+                cpu_ticks,
+            });
+        }
+    }
+
+    RawHostProc {
+        rss_bytes: primary_rss_bytes,
+        pss_bytes,
+        shared_bytes: primary_shared_bytes,
+        state_char,
+        cpu_samples,
         uptime_seconds,
     }
 }
@@ -877,11 +998,13 @@ fn read_proc_stat(path: &Path) -> Option<RawProcStat> {
     let (_, after_comm) = raw.rsplit_once(')')?;
     let fields: Vec<&str> = after_comm.split_whitespace().collect();
     let state_char = fields.first()?.chars().next()?;
+    let ppid = fields.get(1).and_then(|val| val.parse::<u32>().ok());
     let utime = fields.get(11)?.parse::<u64>().ok()?;
     let stime = fields.get(12)?.parse::<u64>().ok()?;
     let start_ticks = fields.get(19).and_then(|val| val.parse::<u64>().ok());
     Some(RawProcStat {
         state_char,
+        ppid,
         cpu_ticks: utime.saturating_add(stime),
         start_ticks,
     })

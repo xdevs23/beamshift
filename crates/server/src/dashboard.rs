@@ -29,13 +29,14 @@ use tracing::{debug, error, warn};
 
 use crate::routes::ServerContext;
 use crate::scratch::ProjectRoots;
+use crate::vm_files::TelemetryProbeOutcome;
 use crate::vms::{self, RunningVmRecord};
 use vitals::{
     ModernUxdState, RawHostVitals, VitalsCollector, read_raw_host_vitals, run_modern_uxd_listener,
 };
 use vm_obs::{
-    RawVmHostData, TelemetryProbeOutcome, VmAssembleInputs, VmCpuTracker, assemble_vm_records,
-    probe_vm_telemetry, read_raw_vm_host_data,
+    RawVmHostData, VmAssembleInputs, VmCpuTracker, assemble_vm_records, read_raw_vm_host_data,
+    sample_vm_telemetry,
 };
 
 const DASHBOARD_TICK_INTERVAL: Duration = Duration::from_secs(1);
@@ -216,11 +217,8 @@ async fn collect_raw_dashboard_inputs(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let (tabs_result, vm_probes) = tokio::join!(
-        context.daemon.list_tabs(None),
-        probe_vm_telemetry(&vm_records, context),
-    );
-    let tabs = match tabs_result {
+    let vm_probes = sample_vm_telemetry(&vm_records, context);
+    let tabs = match context.daemon.list_tabs(None).await {
         Ok(tabs) => tabs,
         Err(err) => {
             warn!(%err, "failed to list terminal tabs for dashboard snapshot");

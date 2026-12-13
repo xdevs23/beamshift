@@ -186,7 +186,6 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let voice_reaper = voice.spawn_idle_reaper(shutdown.clone());
 
     let host_command_tasks = TaskTracker::new();
-    let dashboard = Arc::new(DashboardHub::new());
     let context = Arc::new(ServerContext {
         data_dir,
         store: Arc::clone(&store),
@@ -200,7 +199,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
         clipboard: Arc::clone(&clipboard),
         mcp_auth,
         vm_files: Arc::new(VmFileBroker::new()),
-        dashboard: Arc::clone(&dashboard),
+        dashboard: Arc::new(DashboardHub::new()),
         local_attachments,
         opening_tabs,
         voice,
@@ -211,7 +210,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
     });
     let vm_bridge_server =
         vm_bridge_listener.map(|bridge| bridge.spawn(Arc::clone(&context), shutdown.clone()));
-    let router = build_router(context);
+    let router = build_router(Arc::clone(&context));
 
     info!(
         %local_addr,
@@ -226,7 +225,8 @@ async fn run(args: Args) -> Result<(), ServerError> {
     shutdown.cancel();
 
     clipboard.clear_pending();
-    dashboard.shutdown().await;
+    context.dashboard.shutdown().await;
+    context.vm_files.shutdown().await;
     join_background_task(daemon_event_relay, "terminal daemon event").await;
     join_background_task(change_bridge, "change bridge").await;
     join_background_task(voice_reaper, "voice recognizer reaper").await;

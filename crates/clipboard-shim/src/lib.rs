@@ -35,6 +35,8 @@ const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 512;
 const MAX_POLL_BODY_BYTES: u64 = 1024 * 1024;
 const MAX_JSON_NESTING_DEPTH: usize = 64;
+const HEADER_VM_FILES_CAPABILITIES: &str = "X-Beamshift-Vm-Files-Capabilities";
+const VM_FILES_CAPABILITIES: &str = "telemetry";
 
 #[derive(Debug, Clone)]
 pub struct ClipboardConfig {
@@ -344,6 +346,7 @@ pub fn poll_vm_file_command(config: &ClipboardConfig) -> Result<Option<VmFileCom
         "GET {full_path} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
          Authorization: Bearer {}\r\n\
+         {HEADER_VM_FILES_CAPABILITIES}: {VM_FILES_CAPABILITIES}\r\n\
          Connection: close\r\n\r\n",
         config.token
     );

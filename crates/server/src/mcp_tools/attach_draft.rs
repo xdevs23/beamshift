@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use beamshift_clipboard_shim::{OpenRegularFileError, open_regular_file};
 use beamshift_core::board::{BoardStore, TaskId};
 use beamshift_core::board_draft::{
     BoardDraftRejection, DraftKind, MAX_DRAFT_FILE_PATH_CHARS, NewBoardDraft,
@@ -16,7 +16,6 @@ use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpSubject};
 use beamshift_core::project::{Project, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::terminal::TabKind;
 use beamshift_store::{StoreError, TaskWriteRefusal};
-use nix::fcntl::OFlag;
 use serde_json::Value;
 use tokio::task;
 use tokio::time::timeout;
@@ -493,23 +492,19 @@ async fn copy_draft_from_local_project(
             return Err(ToolCallError::DraftFile(DraftFileError::OutsideProject));
         }
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOCTTY | OFlag::O_NOFOLLOW).bits())
-            .open(&canonical_target)
-            .map_err(|err| {
-                if err.kind() == io::ErrorKind::NotFound {
+        let (mut file, meta) =
+            open_regular_file(&canonical_target, true).map_err(|err| match err {
+                OpenRegularFileError::NotFound => {
                     ToolCallError::DraftFile(DraftFileError::NotFound)
-                } else {
-                    ToolCallError::DraftFile(DraftFileError::ReadIo(err))
+                }
+                OpenRegularFileError::NotRegular => {
+                    ToolCallError::DraftFile(DraftFileError::NotRegular)
+                }
+                OpenRegularFileError::PermissionDenied(io_err)
+                | OpenRegularFileError::Io(io_err) => {
+                    ToolCallError::DraftFile(DraftFileError::ReadIo(io_err))
                 }
             })?;
-        let meta = file
-            .metadata()
-            .map_err(|err| ToolCallError::DraftFile(DraftFileError::ReadIo(err)))?;
-        if !meta.is_file() {
-            return Err(ToolCallError::DraftFile(DraftFileError::NotRegular));
-        }
         if meta.len() > MAX_DRAFT_FILE_BYTES {
             return Err(ToolCallError::DraftFile(DraftFileError::TooLarge));
         }

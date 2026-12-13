@@ -12,12 +12,14 @@ use std::time::Duration;
 
 pub mod http_range;
 mod mcp_client;
+mod regular_file;
 mod vm_file_read;
 mod vm_file_receive;
 mod vm_file_stat;
 mod vm_telemetry;
 
 pub use mcp_client::run_mcp_stdio;
+pub use regular_file::{OpenRegularFileError, open_regular_file};
 pub use vm_file_read::{VmFileRequest, VmReadMode, stream_file_to_bridge};
 pub use vm_file_receive::{
     UploadFileName, VmFileWriteRequest, receive_file_from_bridge, remove_leftover_partial_uploads,

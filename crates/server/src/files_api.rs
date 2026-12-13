@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::SeekFrom;
+use std::io::{self, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use beamshift_clipboard_shim::OpenRegularFileError;
 use beamshift_contracts::{
     CheckPathsRequest, CheckPathsResponse, MAX_CHECK_PATH_BYTES, MAX_CHECK_PATHS_BATCH,
     MAX_CHECK_PATHS_TOTAL_BYTES, ResolvedPathEntry,
@@ -25,13 +26,12 @@ use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner};
 use beamshift_core::worktree::{WorktreeId, WorktreeStore};
 use beamshift_store::SqliteStore;
 use futures_util::stream;
-use nix::fcntl::OFlag;
 use serde::Deserialize;
-use tokio::fs::{File, OpenOptions};
+use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::task;
 use tokio_util::io::ReaderStream;
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::http_ranges::{
     FileRequestConditions, FileValidators, RangeResolution, ResolvedRange, set_header,
@@ -109,6 +109,34 @@ pub async fn open_project_file(
                 return response;
             }
             text_response(host_status, host_msg)
+        }
+    }
+}
+
+async fn open_regular_file(path: PathBuf) -> Result<(File, fs::Metadata), OpenRegularFileError> {
+    let (file, meta) =
+        task::spawn_blocking(move || beamshift_clipboard_shim::open_regular_file(&path, false))
+            .await
+            .map_err(|err| OpenRegularFileError::Io(io::Error::other(err)))??;
+    Ok((File::from_std(file), meta))
+}
+
+fn map_open_regular_file_error(
+    err: &OpenRegularFileError,
+    path: &Path,
+) -> (StatusCode, &'static str) {
+    match err {
+        OpenRegularFileError::NotFound => (StatusCode::NOT_FOUND, "File not found."),
+        OpenRegularFileError::NotRegular => {
+            (StatusCode::BAD_REQUEST, "Path is not a regular file.")
+        }
+        OpenRegularFileError::PermissionDenied(io_err) => {
+            warn!(%io_err, path = %path.display(), "local file access denied");
+            (StatusCode::FORBIDDEN, "File cannot be read.")
+        }
+        OpenRegularFileError::Io(io_err) => {
+            warn!(%io_err, path = %path.display(), "failed to open local file");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file.")
         }
     }
 }
@@ -415,26 +443,13 @@ pub(crate) async fn stream_local_file(
     method: &Method,
     req_headers: &HeaderMap,
 ) -> Response {
-    let Ok(pre_meta) = tokio::fs::metadata(&canonical_target).await else {
-        return text_response(StatusCode::NOT_FOUND, "File not found.");
+    let (file, meta) = match open_regular_file(canonical_target.clone()).await {
+        Ok(opened) => opened,
+        Err(err) => {
+            let (status, msg) = map_open_regular_file_error(&err, &canonical_target);
+            return text_response(status, msg);
+        }
     };
-    if !pre_meta.is_file() {
-        return text_response(StatusCode::BAD_REQUEST, "Path is not a regular file.");
-    }
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOCTTY).bits())
-        .open(&canonical_target)
-        .await
-    else {
-        return text_response(StatusCode::NOT_FOUND, "File not found.");
-    };
-    let Ok(meta) = file.metadata().await else {
-        return text_response(StatusCode::NOT_FOUND, "File not found.");
-    };
-    if !meta.is_file() {
-        return text_response(StatusCode::BAD_REQUEST, "Path is not a regular file.");
-    }
 
     let size = meta.len();
     if !force_download && size > MAX_PREVIEW_BYTES {

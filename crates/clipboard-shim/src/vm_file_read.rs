@@ -1,35 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use crate::http_range::{
     ConditionalRange, RangeResolution, ResolvedRange, etag_matches_if_none_match, format_etag,
 };
+use crate::{OpenRegularFileError, open_regular_file};
 
 use super::{
     ClipboardConfig, FILE_STREAM_CHUNK_BYTES, FILE_STREAM_TIMEOUT, ShimError, connect_bridge,
     connect_bridge_with_timeout, format_host_header, join_vm_files_path, percent_encode,
     read_error_detail, read_response_head,
 };
-
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "x86",
-        target_arch = "arm",
-        target_arch = "riscv64",
-    )
-))]
-const OPEN_NONBLOCK_NOCTTY: i32 = 0o4000 | 0o400;
-
-#[cfg(target_os = "macos")]
-const OPEN_NONBLOCK_NOCTTY: i32 = 0x0004 | 0x2_0000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VmReadMode {
@@ -71,33 +57,18 @@ pub fn stream_file_to_bridge(
         return post_vm_file_status(config, &req.request_id, "forbidden");
     }
 
-    let pre_meta = match fs::metadata(&path) {
-        Ok(meta) => meta,
-        Err(err) => {
-            return post_vm_file_status(config, &req.request_id, io_error_status(&err));
-        }
-    };
-    if !pre_meta.is_file() {
-        return post_vm_file_status(config, &req.request_id, "not_file");
-    }
-
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(OPEN_NONBLOCK_NOCTTY)
-        .open(&path)
-    {
+    let (mut file, meta) = match open_regular_file(&path, false) {
         Ok(opened) => opened,
         Err(err) => {
-            return post_vm_file_status(config, &req.request_id, io_error_status(&err));
+            let status = match err {
+                OpenRegularFileError::NotFound => "not_found",
+                OpenRegularFileError::NotRegular => "not_file",
+                OpenRegularFileError::PermissionDenied(_) => "forbidden",
+                OpenRegularFileError::Io(_) => "error",
+            };
+            return post_vm_file_status(config, &req.request_id, status);
         }
     };
-
-    let Ok(meta) = file.metadata() else {
-        return post_vm_file_status(config, &req.request_id, "error");
-    };
-    if !meta.is_file() {
-        return post_vm_file_status(config, &req.request_id, "not_file");
-    }
     let total_size = meta.len();
     if req.max_bytes.is_some_and(|limit| total_size > limit) {
         return post_vm_file_status(config, &req.request_id, "too_large");
@@ -130,14 +101,6 @@ pub fn stream_file_to_bridge(
         mtime_secs,
     };
     send_file_stream_response(config, &req.request_id, &stream_meta, &plan, &mut file)
-}
-
-fn io_error_status(err: &io::Error) -> &'static str {
-    match err.kind() {
-        io::ErrorKind::NotFound => "not_found",
-        io::ErrorKind::PermissionDenied => "forbidden",
-        _ => "error",
-    }
 }
 
 fn decide_stream_plan(req: &VmFileRequest, total_size: u64, etag: &str) -> FileStreamPlan {

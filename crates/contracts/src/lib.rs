@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+mod dashboard;
 mod manager;
 
 use std::fmt;
@@ -8,6 +9,12 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+pub use dashboard::{
+    DashboardSnapshot, HostCpuVitals, HostDiskVitals, HostMemoryVitals, HostNetworkVitals,
+    HostSystemPill, HostVitalsSnapshot, SubsystemStateWire, VitalsHistoryPoint, VitalsSourceWire,
+    VmGuestProcess, VmHealthStatusWire, VmObservabilityRecord, VmSubsystemCheck,
+    VmSubsystemKindWire, WorkspaceAttentionSummary,
+};
 pub use manager::{
     ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,
     ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCatalogResponse,

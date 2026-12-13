@@ -401,6 +401,7 @@ dependencies = [
  "beamshift-contracts",
  "beamshift-core",
  "beamshift-daemon",
+ "beamshift-host-memory",
  "beamshift-ledger",
  "beamshift-pty",
  "beamshift-store",

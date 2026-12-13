@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use beamshift_contracts::{RunningVmSummary, VmCatalogResponse, VmEntrypoint};
+use beamshift_contracts::{RunningVmSummary, ScratchSummary, VmCatalogResponse, VmEntrypoint};
 use serde::Deserialize;
 
 use crate::fs_browse;
@@ -17,6 +17,21 @@ pub enum VmUsageCheck {
     Idle,
     InUse,
     Undetermined,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunningVmRecord {
+    pub id: String,
+    pub pid: Option<u32>,
+    pub launcher: Option<String>,
+    pub entrypoint: Option<String>,
+    pub project_path: Option<String>,
+    pub vm_dir: Option<PathBuf>,
+    pub file_server: Option<String>,
+    pub voidport_namespace: Option<String>,
+    pub voidport_control: Option<PathBuf>,
+    pub uptime_secs: Option<u64>,
+    pub scratch: Option<ScratchSummary>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -30,6 +45,14 @@ struct RawVmRecord {
     cwd: Option<String>,
     entrypoint: Option<String>,
     launcher: Option<String>,
+    #[serde(rename = "vmDir")]
+    vm_dir: Option<String>,
+    #[serde(rename = "fileServer")]
+    file_server: Option<String>,
+    #[serde(rename = "voidportNamespace")]
+    voidport_namespace: Option<String>,
+    #[serde(rename = "voidportControl")]
+    voidport_control: Option<String>,
     started_at: Option<u64>,
 }
 
@@ -213,7 +236,7 @@ fn path_matches_any(actual: &str, allowed: &[String]) -> bool {
         .any(|candidate| fs_browse::paths_match(actual, canonical_actual.as_deref(), candidate))
 }
 
-fn read_running_vms(project_roots: &ProjectRoots) -> Vec<RunningVmSummary> {
+pub fn discover_running_vm_records(project_roots: &ProjectRoots) -> Vec<RunningVmRecord> {
     let Some(registry_dir) = isolated_vm_registry_dir() else {
         return Vec::new();
     };
@@ -225,17 +248,32 @@ fn read_running_vms(project_roots: &ProjectRoots) -> Vec<RunningVmSummary> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
 
-    entries
+    let mut records: Vec<RunningVmRecord> = entries
         .filter_map(Result::ok)
-        .filter_map(|entry| summarize_vm_record(&entry.path(), now_secs, project_roots))
+        .filter_map(|entry| parse_vm_record(&entry.path(), now_secs, project_roots))
+        .collect();
+    records.sort_by(|left, right| left.id.cmp(&right.id));
+    records
+}
+
+fn read_running_vms(project_roots: &ProjectRoots) -> Vec<RunningVmSummary> {
+    discover_running_vm_records(project_roots)
+        .into_iter()
+        .map(|record| RunningVmSummary {
+            id: record.id,
+            project_path: record.project_path,
+            entrypoint: record.entrypoint.or(record.launcher),
+            uptime_secs: record.uptime_secs,
+            scratch: record.scratch,
+        })
         .collect()
 }
 
-fn summarize_vm_record(
+fn parse_vm_record(
     path: &Path,
     now_secs: u64,
     project_roots: &ProjectRoots,
-) -> Option<RunningVmSummary> {
+) -> Option<RunningVmRecord> {
     if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
         return None;
     }
@@ -283,10 +321,25 @@ fn summarize_vm_record(
         .or(file_started_secs)
         .map(|started| now_secs.saturating_sub(started));
 
-    Some(RunningVmSummary {
+    let vm_dir = record
+        .vm_dir
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let voidport_control = record
+        .voidport_control
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+
+    Some(RunningVmRecord {
         id,
+        pid: record.pid,
+        launcher: record.launcher.filter(|value| !value.is_empty()),
+        entrypoint: record.entrypoint.filter(|value| !value.is_empty()),
         project_path: vm_project_path,
-        entrypoint: record.entrypoint.or(record.launcher),
+        vm_dir,
+        file_server: record.file_server.filter(|value| !value.is_empty()),
+        voidport_namespace: record.voidport_namespace.filter(|value| !value.is_empty()),
+        voidport_control,
         uptime_secs,
         scratch,
     })
@@ -304,7 +357,7 @@ fn isolated_vm_registry_path() -> Option<PathBuf> {
     Some(base.join("isolated-vm/vms"))
 }
 
-fn isolated_vm_registry_dir() -> Option<PathBuf> {
+pub fn isolated_vm_registry_dir() -> Option<PathBuf> {
     isolated_vm_registry_path().filter(|dir| dir.is_dir())
 }
 

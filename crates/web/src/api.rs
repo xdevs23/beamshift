@@ -8,7 +8,7 @@ use beamshift_contracts::{
     CreateBoardDraftRequest, CreateDirectoryRequest, CreateDirectoryResponse,
     CreateMilestoneDependencyRequest, CreateMilestoneRequest, CreateProjectRequest,
     CreateTaskCommentRequest, CreateTaskRelationRequest, CreateTaskRequest,
-    CreateTaskSnippetRequest, CreateWorktreeRequest, DecideBoardDraftRequest,
+    CreateTaskSnippetRequest, CreateWorktreeRequest, DashboardSnapshot, DecideBoardDraftRequest,
     DecideHostCommandRequest, ForkManagerContinuationRequest, ForkManagerConversationResponse,
     FsBrowseResponse, HealthStatus, HostCommandRecord, HostCommandSnapshotRecord,
     ManagerCatalogResponse, ManagerConversationResponse, ManagerConversationSettingsDto,
@@ -164,6 +164,10 @@ pub async fn create_fs_directory(
         name: name.to_owned(),
     };
     receive_json("POST", "/api/fs/mkdir", &payload).await
+}
+
+pub async fn fetch_dashboard() -> Result<DashboardSnapshot, ClientApiError> {
+    get_json("/api/dashboard").await
 }
 
 pub async fn fetch_vms(project_id: Option<&str>) -> Result<VmCatalogResponse, ClientApiError> {

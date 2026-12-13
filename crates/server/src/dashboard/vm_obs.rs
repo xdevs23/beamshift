@@ -1,0 +1,983 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use beamshift_contracts::{
+    SubsystemStateWire, VmGuestProcess, VmHealthStatusWire, VmObservabilityRecord,
+    VmSubsystemCheck, VmSubsystemKindWire,
+};
+use beamshift_core::project::Project;
+use beamshift_core::terminal::{TabMeta, TabOwner};
+use beamshift_core::worktree::ProjectWorktree;
+use futures_util::future::join_all;
+use nix::fcntl::OFlag;
+use nix::unistd::{SysconfVar, sysconf};
+use tracing::warn;
+
+use super::vitals::parse_proc_kib_field;
+use crate::fs_browse;
+use crate::mcp_auth::McpTokenBroker;
+use crate::routes::ServerContext;
+use crate::vm_files::{GuestTelemetryReport, VmFileFailure, sanitize_untrusted_text};
+use crate::vms::{self, RunningVmRecord};
+
+const KIB_BYTES: u64 = 1024;
+const SERIAL_TAIL_MAX_BYTES: u64 = 16 * 1024;
+const MAX_DIAGNOSTIC_LINES: usize = 8;
+const MAX_DIAGNOSTIC_LINE_CHARS: usize = 256;
+const MEMORY_PRESSURE_AVAILABLE_PERCENT: u64 = 10;
+const STORAGE_WARNING_USED_PERCENT: u64 = 85;
+
+const HUNG_PATTERNS: &[&str] = &[
+    "blocked for more than",
+    "soft lockup",
+    "rcu_sched self-detected stall",
+];
+const OOM_PATTERNS: &[&str] = &["Out of memory: Killed process", "oom-killer"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VmProcessKey {
+    vm_id: String,
+    pid: u32,
+    start_ticks: u64,
+}
+
+#[derive(Default)]
+pub struct VmCpuTracker {
+    samples: HashMap<VmProcessKey, (u64, Instant)>,
+}
+
+impl VmCpuTracker {
+    fn sample_cpu_percent(
+        &mut self,
+        key: VmProcessKey,
+        cpu_ticks: u64,
+        now: Instant,
+    ) -> Option<f64> {
+        let prev = self.samples.insert(key, (cpu_ticks, now));
+        let (prev_ticks, prev_at) = prev?;
+        let elapsed_ms = now.saturating_duration_since(prev_at).as_millis();
+        if elapsed_ms == 0 {
+            return None;
+        }
+        let clk_tck = u128::from(host_clk_tck()?);
+        let delta_ticks = cpu_ticks.saturating_sub(prev_ticks);
+        let denom = clk_tck.saturating_mul(elapsed_ms);
+        if denom == 0 {
+            return None;
+        }
+        let tenths = u128::from(delta_ticks).saturating_mul(1_000_000) / denom;
+        let clamped = u32::try_from(tenths).unwrap_or(u32::MAX);
+        Some(f64::from(clamped) / 10.0)
+    }
+
+    fn retain_keys(&mut self, live_keys: &HashSet<VmProcessKey>) {
+        self.samples.retain(|key, _| live_keys.contains(key));
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+}
+
+struct RawProcStat {
+    state_char: char,
+    cpu_ticks: u64,
+    start_ticks: Option<u64>,
+}
+
+struct RawHostProc {
+    rss_bytes: Option<u64>,
+    pss_bytes: Option<u64>,
+    shared_bytes: Option<u64>,
+    state_char: Option<char>,
+    cpu_ticks: Option<u64>,
+    start_ticks: Option<u64>,
+    uptime_seconds: Option<u64>,
+}
+
+impl RawHostProc {
+    const fn empty() -> Self {
+        Self {
+            rss_bytes: None,
+            pss_bytes: None,
+            shared_bytes: None,
+            state_char: None,
+            cpu_ticks: None,
+            start_ticks: None,
+            uptime_seconds: None,
+        }
+    }
+}
+
+pub struct RawVmHostData {
+    sampled_at: Instant,
+    proc_info: RawHostProc,
+    serial: SerialDiagnostics,
+    handed_off: bool,
+    voidport_alive: bool,
+    canonical_project_path: Option<PathBuf>,
+}
+
+struct SerialDiagnostics {
+    lines: Vec<String>,
+}
+
+impl SerialDiagnostics {
+    const fn empty() -> Self {
+        Self { lines: Vec::new() }
+    }
+
+    fn has_hung(&self) -> bool {
+        self.lines
+            .iter()
+            .any(|line| HUNG_PATTERNS.iter().any(|pattern| line.contains(pattern)))
+    }
+
+    fn has_oom(&self) -> bool {
+        self.lines
+            .iter()
+            .any(|line| OOM_PATTERNS.iter().any(|pattern| line.contains(pattern)))
+    }
+
+    fn mentions_voidport(&self) -> bool {
+        self.lines
+            .iter()
+            .any(|line| line.contains("voidport") || line.contains("virtio_fs"))
+    }
+
+    fn mentions_guest_svc(&self) -> bool {
+        self.lines
+            .iter()
+            .any(|line| line.contains("isolated-vm-gue"))
+    }
+}
+
+#[derive(Default)]
+struct GuestMemoryFields {
+    anon_bytes: Option<u64>,
+    cache_bytes: Option<u64>,
+    tmpfs_bytes: Option<u64>,
+    balloon_held_bytes: Option<u64>,
+    mem_launched_bytes: Option<u64>,
+    store_used_bytes: Option<u64>,
+    store_total_bytes: Option<u64>,
+    top_processes: Vec<VmGuestProcess>,
+}
+
+impl GuestMemoryFields {
+    fn from_probe(probe: TelemetryProbeOutcome) -> Self {
+        match probe {
+            TelemetryProbeOutcome::Ok(report) => Self {
+                anon_bytes: report.anon_bytes,
+                cache_bytes: report.cache_bytes,
+                tmpfs_bytes: report.tmpfs_bytes.or(report.shmem_bytes),
+                balloon_held_bytes: report.balloon_held_bytes,
+                mem_launched_bytes: report.mem_launched_bytes.or(report.mem_total_bytes),
+                store_used_bytes: report.store_used_bytes,
+                store_total_bytes: report.store_total_bytes,
+                top_processes: report.top_processes,
+            },
+            TelemetryProbeOutcome::NotConnected
+            | TelemetryProbeOutcome::Timeout
+            | TelemetryProbeOutcome::Failed => Self::default(),
+        }
+    }
+}
+
+pub enum TelemetryProbeOutcome {
+    NotConnected,
+    Ok(GuestTelemetryReport),
+    Timeout,
+    Failed,
+}
+
+struct TrustedVmRoots {
+    registry_root: PathBuf,
+    runtime_root: PathBuf,
+}
+
+fn resolve_trusted_vm_roots() -> Option<TrustedVmRoots> {
+    let raw_registry = vms::isolated_vm_registry_dir()?;
+    let registry_root = fs::canonicalize(&raw_registry).ok()?;
+    let runtime_root = registry_root
+        .parent()
+        .filter(|parent| parent.file_name().and_then(|name| name.to_str()) == Some("isolated-vm"))
+        .map_or_else(|| registry_root.clone(), Path::to_path_buf);
+    Some(TrustedVmRoots {
+        registry_root,
+        runtime_root,
+    })
+}
+
+fn confine_existing_path(candidate: &Path, canonical_root: &Path) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(candidate).ok()?;
+    canonical.starts_with(canonical_root).then_some(canonical)
+}
+
+pub fn read_raw_vm_host_data(records: &[RunningVmRecord], host_uptime: u64) -> Vec<RawVmHostData> {
+    let sampled_at = Instant::now();
+    let trusted_roots = resolve_trusted_vm_roots();
+
+    records
+        .iter()
+        .map(|record| {
+            let proc_info = record
+                .pid
+                .map_or_else(RawHostProc::empty, |pid| read_host_proc(pid, host_uptime));
+
+            let confined_vm_dir = trusted_roots.as_ref().and_then(|roots| {
+                record
+                    .vm_dir
+                    .as_deref()
+                    .and_then(|dir| confine_existing_path(dir, &roots.registry_root))
+            });
+
+            let serial = confined_vm_dir
+                .as_deref()
+                .map_or_else(SerialDiagnostics::empty, |dir| {
+                    read_serial_diagnostics(&dir.join("serial.log"))
+                });
+
+            let handed_off = confined_vm_dir.as_deref().is_some_and(|dir| {
+                fs::symlink_metadata(dir.join("handed-off"))
+                    .is_ok_and(|meta| meta.file_type().is_file())
+            });
+
+            let voidport_alive = trusted_roots.as_ref().is_some_and(|roots| {
+                let control_ok = record
+                    .voidport_control
+                    .as_deref()
+                    .and_then(|path| confine_existing_path(path, &roots.runtime_root))
+                    .is_some();
+                let server_ok = record
+                    .file_server
+                    .as_deref()
+                    .and_then(|path| confine_existing_path(Path::new(path), &roots.runtime_root))
+                    .is_some();
+                control_ok || server_ok
+            });
+
+            let canonical_project_path = record
+                .project_path
+                .as_deref()
+                .and_then(|path| fs::canonicalize(path).ok());
+
+            RawVmHostData {
+                sampled_at,
+                proc_info,
+                serial,
+                handed_off,
+                voidport_alive,
+                canonical_project_path,
+            }
+        })
+        .collect()
+}
+
+pub async fn probe_vm_telemetry(
+    records: &[RunningVmRecord],
+    context: &ServerContext,
+) -> Vec<TelemetryProbeOutcome> {
+    let probe_futures = records.iter().map(|record| {
+        let token = context.clipboard.token_for_vm(&record.id);
+        async move {
+            let Some(token) = token else {
+                return TelemetryProbeOutcome::NotConnected;
+            };
+            match context.vm_files.telemetry_from_vm(&token).await {
+                Ok(report) => TelemetryProbeOutcome::Ok(report),
+                Err(VmFileFailure::Timeout) => TelemetryProbeOutcome::Timeout,
+                Err(VmFileFailure::Unavailable) => TelemetryProbeOutcome::NotConnected,
+                Err(_) => TelemetryProbeOutcome::Failed,
+            }
+        }
+    });
+    join_all(probe_futures).await
+}
+
+pub struct VmAssembleInputs<'a> {
+    pub records: Vec<RunningVmRecord>,
+    pub host_data: Vec<RawVmHostData>,
+    pub probes: Vec<TelemetryProbeOutcome>,
+    pub projects: &'a [Project],
+    pub worktrees: &'a [ProjectWorktree],
+    pub tabs: &'a [TabMeta],
+    pub mcp_auth: &'a McpTokenBroker,
+}
+
+pub fn assemble_vm_records(
+    inputs: VmAssembleInputs<'_>,
+    cpu_tracker: &mut VmCpuTracker,
+) -> Vec<VmObservabilityRecord> {
+    let live_keys: HashSet<VmProcessKey> = inputs
+        .records
+        .iter()
+        .zip(&inputs.host_data)
+        .filter_map(|(rec, raw)| {
+            Some(VmProcessKey {
+                vm_id: rec.id.clone(),
+                pid: rec.pid?,
+                start_ticks: raw.proc_info.start_ticks?,
+            })
+        })
+        .collect();
+    cpu_tracker.retain_keys(&live_keys);
+
+    let project_by_id: HashMap<&str, &Project> = inputs
+        .projects
+        .iter()
+        .map(|project| (project.id.as_str(), project))
+        .collect();
+
+    let ctx = VmAssembleContext {
+        projects: inputs.projects,
+        worktrees: inputs.worktrees,
+        project_by_id: &project_by_id,
+        tabs: inputs.tabs,
+        mcp_auth: inputs.mcp_auth,
+    };
+
+    inputs
+        .records
+        .into_iter()
+        .zip(inputs.host_data)
+        .zip(inputs.probes)
+        .map(|((record, raw_host), probe)| {
+            build_vm_record(record, raw_host, probe, &ctx, cpu_tracker)
+        })
+        .collect()
+}
+
+struct VmAssembleContext<'a> {
+    projects: &'a [Project],
+    worktrees: &'a [ProjectWorktree],
+    project_by_id: &'a HashMap<&'a str, &'a Project>,
+    tabs: &'a [TabMeta],
+    mcp_auth: &'a McpTokenBroker,
+}
+
+fn build_vm_record(
+    record: RunningVmRecord,
+    raw_host: RawVmHostData,
+    probe: TelemetryProbeOutcome,
+    ctx: &VmAssembleContext<'_>,
+    cpu_tracker: &mut VmCpuTracker,
+) -> VmObservabilityRecord {
+    let host_cpu_percent = match (
+        record.pid,
+        raw_host.proc_info.start_ticks,
+        raw_host.proc_info.cpu_ticks,
+    ) {
+        (Some(pid), Some(start_ticks), Some(cpu_ticks)) => cpu_tracker.sample_cpu_percent(
+            VmProcessKey {
+                vm_id: record.id.clone(),
+                pid,
+                start_ticks,
+            },
+            cpu_ticks,
+            raw_host.sampled_at,
+        ),
+        _ => None,
+    };
+
+    let matching_tab = ctx
+        .tabs
+        .iter()
+        .find(|tab| tab.vm_id.as_deref() == Some(record.id.as_str()));
+
+    let (project_id, project_name, branch, scratch_name) = resolve_workspace_identity(
+        &record,
+        raw_host.canonical_project_path.as_deref(),
+        matching_tab,
+        ctx.projects,
+        ctx.worktrees,
+        ctx.project_by_id,
+    );
+
+    let entrypoint = record
+        .entrypoint
+        .clone()
+        .or_else(|| matching_tab.and_then(|tab| tab.entrypoint.clone()));
+    let launcher_version = record
+        .launcher
+        .as_deref()
+        .and_then(extract_launcher_version);
+    let uptime_seconds = record.uptime_secs.or(raw_host.proc_info.uptime_seconds);
+    let has_mcp = ctx.mcp_auth.has_vm_session(&record.id);
+
+    let subsystems =
+        build_subsystem_checks(&record, &raw_host, &probe, has_mcp, scratch_name.is_some());
+
+    let (health, health_summary) = classify_health(&record, &raw_host, &probe, &subsystems);
+    let guest = GuestMemoryFields::from_probe(probe);
+
+    VmObservabilityRecord {
+        id: record.id,
+        pid: record.pid,
+        project_id,
+        project_name,
+        branch,
+        scratch_name,
+        entrypoint,
+        launcher_version,
+        tab_id: matching_tab.map(|tab| tab.id.as_str().to_owned()),
+        uptime_seconds,
+        health,
+        health_summary,
+        host_rss_bytes: raw_host.proc_info.rss_bytes,
+        host_pss_bytes: raw_host.proc_info.pss_bytes,
+        host_shared_bytes: raw_host.proc_info.shared_bytes,
+        host_cpu_percent,
+        guest_anon_bytes: guest.anon_bytes,
+        guest_cache_bytes: guest.cache_bytes,
+        guest_tmpfs_bytes: guest.tmpfs_bytes,
+        guest_balloon_held_bytes: guest.balloon_held_bytes,
+        guest_mem_launched_bytes: guest.mem_launched_bytes,
+        store_used_bytes: guest.store_used_bytes,
+        store_total_bytes: guest.store_total_bytes,
+        top_processes: guest.top_processes,
+        subsystems,
+        diagnostic_lines: raw_host.serial.lines,
+    }
+}
+
+fn resolve_workspace_identity(
+    record: &RunningVmRecord,
+    canonical_actual: Option<&Path>,
+    matching_tab: Option<&TabMeta>,
+    projects: &[Project],
+    worktrees: &[ProjectWorktree],
+    project_by_id: &HashMap<&str, &Project>,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    if let Some(scratch) = &record.scratch {
+        return (None, None, None, Some(scratch.name.clone()));
+    }
+    if let Some(actual_path) = record.project_path.as_deref() {
+        if let Some(worktree) = worktrees
+            .iter()
+            .find(|wt| fs_browse::paths_match(actual_path, canonical_actual, &wt.path))
+        {
+            let project_name = project_by_id
+                .get(worktree.project_id.as_str())
+                .map(|project| project.name.clone());
+            return (
+                Some(worktree.project_id.as_str().to_owned()),
+                project_name,
+                worktree.branch.clone(),
+                None,
+            );
+        }
+        if let Some(project) = projects
+            .iter()
+            .find(|proj| fs_browse::paths_match(actual_path, canonical_actual, &proj.root_path))
+        {
+            return (
+                Some(project.id.as_str().to_owned()),
+                Some(project.name.clone()),
+                None,
+                None,
+            );
+        }
+    }
+    if let Some(tab) = matching_tab {
+        match &tab.owner {
+            TabOwner::Project(project_id) => {
+                let project_name = project_by_id
+                    .get(project_id.as_str())
+                    .map(|project| project.name.clone());
+                return (
+                    Some(project_id.as_str().to_owned()),
+                    project_name,
+                    None,
+                    None,
+                );
+            }
+            TabOwner::Scratch(scratch) => {
+                return (None, None, None, Some(scratch.name.clone()));
+            }
+        }
+    }
+    (None, None, None, None)
+}
+
+fn build_subsystem_checks(
+    record: &RunningVmRecord,
+    raw_host: &RawVmHostData,
+    probe: &TelemetryProbeOutcome,
+    has_mcp: bool,
+    is_scratch: bool,
+) -> Vec<VmSubsystemCheck> {
+    vec![
+        check_hypervisor(record.pid, raw_host.proc_info.state_char),
+        check_guest_svc(&raw_host.serial, probe, raw_host.handed_off),
+        check_voidport(record, raw_host.voidport_alive, &raw_host.serial),
+        check_vm_files(probe),
+        check_mcp(has_mcp, is_scratch),
+    ]
+}
+
+fn check_hypervisor(pid: Option<u32>, state_char: Option<char>) -> VmSubsystemCheck {
+    match (pid, state_char) {
+        (Some(pid), Some('D')) => VmSubsystemCheck {
+            kind: VmSubsystemKindWire::Hypervisor,
+            state: SubsystemStateWire::Failed,
+            detail: format!("PID {pid} blocked in D-state"),
+        },
+        (Some(pid), Some('Z')) => VmSubsystemCheck {
+            kind: VmSubsystemKindWire::Hypervisor,
+            state: SubsystemStateWire::Failed,
+            detail: format!("PID {pid} is a zombie"),
+        },
+        (Some(pid), Some('X' | 'x')) => VmSubsystemCheck {
+            kind: VmSubsystemKindWire::Hypervisor,
+            state: SubsystemStateWire::Failed,
+            detail: format!("PID {pid} is dead"),
+        },
+        (Some(pid), Some('T' | 't')) => VmSubsystemCheck {
+            kind: VmSubsystemKindWire::Hypervisor,
+            state: SubsystemStateWire::Warn,
+            detail: format!("PID {pid} is stopped"),
+        },
+        (Some(pid), Some('R' | 'S' | 'I')) => VmSubsystemCheck {
+            kind: VmSubsystemKindWire::Hypervisor,
+            state: SubsystemStateWire::Ok,
+            detail: format!("PID {pid} running"),
+        },
+        (Some(pid), Some(other)) => VmSubsystemCheck {
+            kind: VmSubsystemKindWire::Hypervisor,
+            state: SubsystemStateWire::Warn,
+            detail: format!("PID {pid} in state {other}"),
+        },
+        (Some(pid), None) => VmSubsystemCheck {
+            kind: VmSubsystemKindWire::Hypervisor,
+            state: SubsystemStateWire::Failed,
+            detail: format!("PID {pid} not readable"),
+        },
+        (None, _) => VmSubsystemCheck {
+            kind: VmSubsystemKindWire::Hypervisor,
+            state: SubsystemStateWire::Unknown,
+            detail: String::from("PID unavailable"),
+        },
+    }
+}
+
+fn check_guest_svc(
+    serial: &SerialDiagnostics,
+    probe: &TelemetryProbeOutcome,
+    handed_off: bool,
+) -> VmSubsystemCheck {
+    let has_guest_resources = matches!(
+        probe,
+        TelemetryProbeOutcome::Ok(report)
+            if report.mem_launched_bytes.is_some() || report.store_total_bytes.is_some()
+    );
+    if serial.mentions_guest_svc() {
+        VmSubsystemCheck {
+            kind: VmSubsystemKindWire::GuestService,
+            state: SubsystemStateWire::Failed,
+            detail: String::from("Guest service lockup or OOM in serial.log"),
+        }
+    } else if has_guest_resources {
+        VmSubsystemCheck {
+            kind: VmSubsystemKindWire::GuestService,
+            state: SubsystemStateWire::Ok,
+            detail: String::from("Telemetry active"),
+        }
+    } else if handed_off {
+        VmSubsystemCheck {
+            kind: VmSubsystemKindWire::GuestService,
+            state: SubsystemStateWire::Ok,
+            detail: String::from("Handed off"),
+        }
+    } else {
+        VmSubsystemCheck {
+            kind: VmSubsystemKindWire::GuestService,
+            state: SubsystemStateWire::Unknown,
+            detail: String::from("Booting or not handed off"),
+        }
+    }
+}
+
+fn check_voidport(
+    record: &RunningVmRecord,
+    voidport_alive: bool,
+    serial: &SerialDiagnostics,
+) -> VmSubsystemCheck {
+    if serial.mentions_voidport() {
+        VmSubsystemCheck {
+            kind: VmSubsystemKindWire::Voidport,
+            state: SubsystemStateWire::Failed,
+            detail: String::from("Hung task in serial.log"),
+        }
+    } else if voidport_alive {
+        let detail = record.voidport_namespace.as_deref().map_or_else(
+            || String::from("File server active"),
+            |ns| format!("Namespace {}", short_prefix(ns, 8)),
+        );
+        VmSubsystemCheck {
+            kind: VmSubsystemKindWire::Voidport,
+            state: SubsystemStateWire::Ok,
+            detail,
+        }
+    } else {
+        VmSubsystemCheck {
+            kind: VmSubsystemKindWire::Voidport,
+            state: SubsystemStateWire::Unknown,
+            detail: String::from("Not configured"),
+        }
+    }
+}
+
+fn check_vm_files(probe: &TelemetryProbeOutcome) -> VmSubsystemCheck {
+    match probe {
+        TelemetryProbeOutcome::Ok(_) => VmSubsystemCheck {
+            kind: VmSubsystemKindWire::VmFiles,
+            state: SubsystemStateWire::Ok,
+            detail: String::from("Connected"),
+        },
+        TelemetryProbeOutcome::Timeout => VmSubsystemCheck {
+            kind: VmSubsystemKindWire::VmFiles,
+            state: SubsystemStateWire::Failed,
+            detail: String::from("Probe timed out"),
+        },
+        TelemetryProbeOutcome::Failed => VmSubsystemCheck {
+            kind: VmSubsystemKindWire::VmFiles,
+            state: SubsystemStateWire::Failed,
+            detail: String::from("Probe failed"),
+        },
+        TelemetryProbeOutcome::NotConnected => VmSubsystemCheck {
+            kind: VmSubsystemKindWire::VmFiles,
+            state: SubsystemStateWire::Unknown,
+            detail: String::from("Not connected"),
+        },
+    }
+}
+
+fn check_mcp(has_mcp: bool, is_scratch: bool) -> VmSubsystemCheck {
+    if has_mcp {
+        VmSubsystemCheck {
+            kind: VmSubsystemKindWire::Mcp,
+            state: SubsystemStateWire::Ok,
+            detail: String::from("Board connected"),
+        }
+    } else if is_scratch {
+        VmSubsystemCheck {
+            kind: VmSubsystemKindWire::Mcp,
+            state: SubsystemStateWire::Unknown,
+            detail: String::from("Not attached (scratch)"),
+        }
+    } else {
+        VmSubsystemCheck {
+            kind: VmSubsystemKindWire::Mcp,
+            state: SubsystemStateWire::Unknown,
+            detail: String::from("Not attached"),
+        }
+    }
+}
+
+fn classify_hypervisor_failure(state_char: Option<char>) -> Option<(VmHealthStatusWire, String)> {
+    let summary = match state_char {
+        Some('D') => "Hypervisor process blocked in D-state",
+        Some('Z') => "Hypervisor process is a zombie",
+        Some('X' | 'x') => "Hypervisor process is dead",
+        Some('T' | 't') => "Hypervisor process is stopped",
+        None => "Hypervisor process state unavailable",
+        Some(_) => return None,
+    };
+    Some((VmHealthStatusWire::Unresponsive, String::from(summary)))
+}
+
+fn classify_health(
+    record: &RunningVmRecord,
+    raw_host: &RawVmHostData,
+    probe: &TelemetryProbeOutcome,
+    subsystems: &[VmSubsystemCheck],
+) -> (VmHealthStatusWire, String) {
+    if record.pid.is_some()
+        && let Some(failure) = classify_hypervisor_failure(raw_host.proc_info.state_char)
+    {
+        return failure;
+    }
+
+    if raw_host.serial.has_hung() {
+        return (
+            VmHealthStatusWire::Unresponsive,
+            String::from("Kernel lockup or stall in serial.log"),
+        );
+    }
+
+    match probe {
+        TelemetryProbeOutcome::Timeout => {
+            return (
+                VmHealthStatusWire::Unresponsive,
+                String::from("Guest telemetry probe timed out"),
+            );
+        }
+        TelemetryProbeOutcome::Failed => {
+            return (
+                VmHealthStatusWire::Unresponsive,
+                String::from("Guest telemetry probe failed"),
+            );
+        }
+        TelemetryProbeOutcome::NotConnected => {}
+        TelemetryProbeOutcome::Ok(report) => {
+            if raw_host.serial.has_oom() || is_guest_under_memory_pressure(report) {
+                return (
+                    VmHealthStatusWire::MemoryPressure,
+                    String::from("Guest memory pressure"),
+                );
+            }
+            if is_store_nearly_full(report) {
+                return (
+                    VmHealthStatusWire::StorageWarning,
+                    String::from("/nix/.rw-store above 85%"),
+                );
+            }
+        }
+    }
+
+    if raw_host.serial.has_oom() {
+        return (
+            VmHealthStatusWire::MemoryPressure,
+            String::from("OOM event in serial.log"),
+        );
+    }
+
+    if record.pid.is_none() {
+        return (
+            VmHealthStatusWire::Unknown,
+            String::from("Hypervisor PID unavailable"),
+        );
+    }
+
+    if matches!(probe, TelemetryProbeOutcome::NotConnected) {
+        let summary = if raw_host.handed_off {
+            String::from("Guest telemetry not connected")
+        } else {
+            String::from("Booting; guest telemetry not connected")
+        };
+        return (VmHealthStatusWire::Unknown, summary);
+    }
+
+    if subsystems
+        .iter()
+        .all(|check| check.state == SubsystemStateWire::Ok)
+    {
+        (
+            VmHealthStatusWire::Healthy,
+            String::from("All subsystems healthy"),
+        )
+    } else {
+        (
+            VmHealthStatusWire::Healthy,
+            String::from("Core subsystems healthy"),
+        )
+    }
+}
+
+fn is_guest_under_memory_pressure(report: &GuestTelemetryReport) -> bool {
+    let available = report.vm_available_bytes.or(report.mem_available_bytes);
+    let total = report.mem_launched_bytes.or(report.mem_total_bytes);
+    if let (Some(avail), Some(total)) = (available, total)
+        && total > 0
+        && avail.saturating_mul(100) < total.saturating_mul(MEMORY_PRESSURE_AVAILABLE_PERCENT)
+    {
+        return true;
+    }
+    if let (Some(avail), Some(tmpfs), Some(balloon)) = (
+        available,
+        report.tmpfs_bytes.or(report.shmem_bytes),
+        report.balloon_held_bytes,
+    ) && balloon > 0
+        && avail > 0
+        && tmpfs.saturating_mul(2) > avail
+    {
+        return true;
+    }
+    false
+}
+
+fn is_store_nearly_full(report: &GuestTelemetryReport) -> bool {
+    let (Some(used), Some(total)) = (report.store_used_bytes, report.store_total_bytes) else {
+        return false;
+    };
+    total > 0 && used.saturating_mul(100) > total.saturating_mul(STORAGE_WARNING_USED_PERCENT)
+}
+
+fn read_host_proc(pid: u32, host_uptime: u64) -> RawHostProc {
+    let proc_dir = Path::new("/proc").join(pid.to_string());
+    let (rss_bytes, status_state) = read_proc_status(&proc_dir.join("status"));
+    let (pss_bytes, shared_bytes) = read_proc_smaps_rollup(&proc_dir.join("smaps_rollup"));
+    let stat = read_proc_stat(&proc_dir.join("stat"));
+    let state_char = stat.as_ref().map(|entry| entry.state_char).or(status_state);
+    let cpu_ticks = stat.as_ref().map(|entry| entry.cpu_ticks);
+    let start_ticks = stat.as_ref().and_then(|entry| entry.start_ticks);
+    let uptime_seconds = match (start_ticks, host_clk_tck()) {
+        (Some(ticks), Some(clk_tck)) => Some(host_uptime.saturating_sub(ticks / clk_tck)),
+        _ => None,
+    };
+
+    RawHostProc {
+        rss_bytes,
+        pss_bytes,
+        shared_bytes,
+        state_char,
+        cpu_ticks,
+        start_ticks,
+        uptime_seconds,
+    }
+}
+
+fn read_proc_status(path: &Path) -> (Option<u64>, Option<char>) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let rss_bytes = parse_proc_kib_field(&raw, "VmRSS").map(|kib| kib.saturating_mul(KIB_BYTES));
+    let state_char = raw.lines().find_map(|line| {
+        let value = line.strip_prefix("State:")?.trim();
+        value.chars().next()
+    });
+    (rss_bytes, state_char)
+}
+
+fn read_proc_smaps_rollup(path: &Path) -> (Option<u64>, Option<u64>) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let pss_bytes = parse_proc_kib_field(&raw, "Pss").map(|kib| kib.saturating_mul(KIB_BYTES));
+    let shared_clean = parse_proc_kib_field(&raw, "Shared_Clean");
+    let shared_dirty = parse_proc_kib_field(&raw, "Shared_Dirty");
+    let shared_bytes = if shared_clean.is_some() || shared_dirty.is_some() {
+        Some(
+            shared_clean
+                .unwrap_or(0)
+                .saturating_add(shared_dirty.unwrap_or(0))
+                .saturating_mul(KIB_BYTES),
+        )
+    } else {
+        None
+    };
+    (pss_bytes, shared_bytes)
+}
+
+fn read_proc_stat(path: &Path) -> Option<RawProcStat> {
+    let raw = fs::read_to_string(path).ok()?;
+    let (_, after_comm) = raw.rsplit_once(')')?;
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    let state_char = fields.first()?.chars().next()?;
+    let utime = fields.get(11)?.parse::<u64>().ok()?;
+    let stime = fields.get(12)?.parse::<u64>().ok()?;
+    let start_ticks = fields.get(19).and_then(|val| val.parse::<u64>().ok());
+    Some(RawProcStat {
+        state_char,
+        cpu_ticks: utime.saturating_add(stime),
+        start_ticks,
+    })
+}
+
+fn host_clk_tck() -> Option<u64> {
+    static CLK_TCK: OnceLock<Option<u64>> = OnceLock::new();
+    *CLK_TCK.get_or_init(|| match sysconf(SysconfVar::CLK_TCK) {
+        Ok(Some(val)) => match u64::try_from(val) {
+            Ok(ticks) if ticks > 0 => Some(ticks),
+            _ => {
+                warn!(val, "sysconf(CLK_TCK) returned a non-positive value");
+                None
+            }
+        },
+        Ok(None) => {
+            warn!("sysconf(CLK_TCK) returned no value");
+            None
+        }
+        Err(err) => {
+            warn!(%err, "sysconf(CLK_TCK) failed");
+            None
+        }
+    })
+}
+
+fn read_serial_diagnostics(path: &Path) -> SerialDiagnostics {
+    let flags = (OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_NOCTTY).bits();
+    let Ok(mut file) = OpenOptions::new().read(true).custom_flags(flags).open(path) else {
+        return SerialDiagnostics::empty();
+    };
+    let Ok(meta) = file.metadata() else {
+        return SerialDiagnostics::empty();
+    };
+    if !meta.is_file() {
+        return SerialDiagnostics::empty();
+    }
+    let file_len = meta.len();
+    if file_len > SERIAL_TAIL_MAX_BYTES {
+        let start = file_len.saturating_sub(SERIAL_TAIL_MAX_BYTES);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return SerialDiagnostics::empty();
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut limited = file.take(SERIAL_TAIL_MAX_BYTES);
+    if limited.read_to_end(&mut bytes).is_err() {
+        return SerialDiagnostics::empty();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = Vec::new();
+    for raw_line in text.lines() {
+        let cleaned = sanitize_untrusted_text(raw_line, MAX_DIAGNOSTIC_LINE_CHARS);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let is_hung = HUNG_PATTERNS
+            .iter()
+            .any(|pattern| cleaned.contains(pattern));
+        let is_oom = OOM_PATTERNS.iter().any(|pattern| cleaned.contains(pattern));
+        if is_hung || is_oom {
+            lines.push(cleaned);
+        }
+    }
+    if lines.len() > MAX_DIAGNOSTIC_LINES {
+        let keep_from = lines.len() - MAX_DIAGNOSTIC_LINES;
+        lines = lines.split_off(keep_from);
+    }
+    SerialDiagnostics { lines }
+}
+
+fn extract_launcher_version(launcher: &str) -> Option<String> {
+    let trimmed = launcher.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after_store) = trimmed.strip_prefix("/nix/store/") {
+        let store_entry = after_store.split('/').next()?;
+        if let Some((hash, name)) = store_entry.split_once('-')
+            && !hash.is_empty()
+            && !name.is_empty()
+        {
+            return Some(format!("{name} @ {}", short_prefix(hash, 8)));
+        }
+        return Some(short_prefix(store_entry, 24).to_owned());
+    }
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+fn short_prefix(value: &str, max_chars: usize) -> &str {
+    match value.char_indices().nth(max_chars) {
+        Some((idx, _)) => &value[..idx],
+        None => value,
+    }
+}

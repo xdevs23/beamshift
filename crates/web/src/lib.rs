@@ -32,6 +32,7 @@ mod board_subtasks;
 mod browser;
 mod client_state;
 mod clipboard;
+mod dashboard;
 mod float_convert;
 mod host_command_card;
 mod host_commands;
@@ -78,6 +79,7 @@ use attachments::AttachmentController;
 use board::BoardStage;
 use browser::ProjectFormSheet;
 use client_state::setup_project_ui_tracking;
+use dashboard::{DashboardDeps, DashboardStage};
 use host_commands::{HostCommandsCtx, setup_host_commands_loader};
 use session_actions::{
     SessionActionDeps, build_close_tab_callback, build_open_session_callback,
@@ -100,7 +102,7 @@ use switcher::{
 use terminal::TerminalStage;
 use theme::ThemeMode;
 use url_state::{
-    SheetView, Stage, UrlState, order_projects_by_recent, promote_recent_project,
+    SheetView, Stage, UrlState, WorkspaceTarget, order_projects_by_recent, promote_recent_project,
     recall_recent_projects, remember_recent_projects,
 };
 use voice::VoiceController;
@@ -418,7 +420,7 @@ fn App() -> impl IntoView {
     let attachments = AttachmentController::new(current_stage, active_tab_id, show_toast);
     install_voice_hotkey(voice, url_state, active_tab_id);
 
-    setup_title_sync(workspace, active_scratch);
+    setup_title_sync(url_state, workspace, active_scratch);
     install_window_listeners(
         open_popover,
         set_open_popover,
@@ -470,6 +472,14 @@ fn App() -> impl IntoView {
     };
 
     let open_switcher = Callback::new(move |()| switcher.open_at(SwitcherPane::Main));
+    let on_open_sessions = Callback::new(move |()| {
+        set_open_popover.set(PopoverKind::None);
+        if sessions.with_untracked(Vec::is_empty) {
+            switcher.open_at(SwitcherPane::Main);
+        } else {
+            switcher_dialog.set(Some(SwitcherDialog::AllSessions));
+        }
+    });
     let toggle_new_tab = build_toggle_new_tab(open_popover, set_open_popover, workspace, switcher);
     let on_open_tab = build_open_tab_callback(active_project, set_open_popover, open_session);
     let on_attach_vm = Callback::new(move |vm_id: String| {
@@ -546,71 +556,43 @@ fn App() -> impl IntoView {
         close_tab: on_close_tab,
     };
 
+    let stage_deps = WorkspaceStageDeps {
+        url_state,
+        set_url_state,
+        current_stage,
+        projects_loaded,
+        recent_projects,
+        active_project,
+        active_project_id,
+        active_tab_id,
+        has_project,
+        is_managed_git_project,
+        has_detached_vms,
+        board,
+        ledger_rev,
+        terminal_sync_rev,
+        theme,
+        host_commands,
+        session_deps,
+        worktree_launcher,
+        voice,
+        attachments,
+        close_popovers,
+        select_project,
+        open_switcher,
+        on_open_sessions,
+        open_add_project,
+        open_edit_project,
+        open_session,
+        toggle_new_tab,
+        show_toast,
+    };
+
     view! {
         <div class="fixed inset-0 z-0 pointer-events-none bg-canvas" aria-hidden="true"></div>
 
         <WorkspaceSplit host_commands=host_commands>
-            {move || match current_stage.get() {
-                Stage::Manager => view! {
-                    <ManagerStage
-                        projects_loaded=projects_loaded
-                        projects=recent_projects
-                        active_project=active_project
-                        ledger_rev=ledger_rev
-                        set_url_state=set_url_state
-                        show_toast=show_toast
-                        voice_model=voice.model
-                        on_backdrop_click=close_popovers
-                        on_select_project=select_project
-                        on_open_switcher=open_switcher
-                        on_add_project=open_add_project
-                        on_edit_project=open_edit_project
-                    />
-                }
-                .into_any(),
-                Stage::Board => view! {
-                    <BoardStage
-                        board=board
-                        projects_loaded=projects_loaded
-                        active_project=active_project
-                        url_state=url_state
-                        set_url_state=set_url_state
-                        on_backdrop_click=close_popovers
-                        show_toast=show_toast
-                    />
-                }
-                .into_any(),
-                Stage::Supervision => view! {
-                    <SupervisionStage on_backdrop_click=close_popovers />
-                }
-                .into_any(),
-                Stage::Terminal => view! {
-                    <Show
-                        when=move || active_tab_id.get().is_some()
-                        fallback=move || view! {
-                            <TerminalEmptyStage
-                                has_project=has_project
-                                is_managed_git_project=is_managed_git_project
-                                has_detached_vms=has_detached_vms
-                                worktree_launcher=worktree_launcher
-                                on_toggle_new_tab=toggle_new_tab
-                                on_backdrop_click=close_popovers
-                            />
-                        }
-                    >
-                        <TerminalStage
-                            tab_id=active_tab_id
-                            theme=theme
-                            reconnect_rev=terminal_sync_rev
-                            on_backdrop_click=close_popovers
-                            on_toast=show_toast
-                            voice=voice
-                            attachments=attachments
-                        />
-                    </Show>
-                }
-                .into_any(),
-            }}
+            <ActiveWorkspaceStage deps=stage_deps />
 
             <TopIslands ctx=top_ctx switcher=switcher />
             <TerminalTabsBar
@@ -633,6 +615,126 @@ fn App() -> impl IntoView {
         <SwitcherDialogs ctx=switcher />
 
         <ToastBanner toast=toast url_state=url_state />
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WorkspaceStageDeps {
+    url_state: ReadSignal<UrlState>,
+    set_url_state: WriteSignal<UrlState>,
+    current_stage: Memo<Stage>,
+    projects_loaded: ReadSignal<bool>,
+    recent_projects: Memo<Vec<ProjectRecord>>,
+    active_project: Memo<Option<ProjectRecord>>,
+    active_project_id: Memo<Option<String>>,
+    active_tab_id: Memo<Option<String>>,
+    has_project: Memo<bool>,
+    is_managed_git_project: Memo<bool>,
+    has_detached_vms: Memo<bool>,
+    board: ReadSignal<Option<BoardSnapshot>>,
+    ledger_rev: ReadSignal<u64>,
+    terminal_sync_rev: ReadSignal<u64>,
+    theme: ReadSignal<ThemeMode>,
+    host_commands: HostCommandsCtx,
+    session_deps: SessionActionDeps,
+    worktree_launcher: WorktreeLauncherCtx,
+    voice: VoiceController,
+    attachments: AttachmentController,
+    close_popovers: Callback<()>,
+    select_project: Callback<String>,
+    open_switcher: Callback<()>,
+    on_open_sessions: Callback<()>,
+    open_add_project: Callback<()>,
+    open_edit_project: Callback<ProjectRecord>,
+    open_session: Callback<SessionRequest>,
+    toggle_new_tab: Callback<()>,
+    show_toast: Callback<(String, bool)>,
+}
+
+#[component]
+fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
+    let is_overview = Memo::new(move |_| {
+        deps.url_state
+            .with(|state| matches!(state.target, WorkspaceTarget::None))
+    });
+    let dashboard_deps = DashboardDeps {
+        active_project_id: deps.active_project_id,
+        theme: deps.theme,
+        host_commands: deps.host_commands,
+        session_deps: deps.session_deps,
+        on_backdrop_click: deps.close_popovers,
+        on_open_switcher: deps.open_switcher,
+        on_open_sessions: deps.on_open_sessions,
+        on_open_session: deps.open_session,
+    };
+
+    view! {
+        {move || {
+            if is_overview.get() {
+                return view! { <DashboardStage deps=dashboard_deps /> }.into_any();
+            }
+            match deps.current_stage.get() {
+                Stage::Manager => view! {
+                    <ManagerStage
+                        projects_loaded=deps.projects_loaded
+                        projects=deps.recent_projects
+                        active_project=deps.active_project
+                        ledger_rev=deps.ledger_rev
+                        set_url_state=deps.set_url_state
+                        show_toast=deps.show_toast
+                        voice_model=deps.voice.model
+                        on_backdrop_click=deps.close_popovers
+                        on_select_project=deps.select_project
+                        on_open_switcher=deps.open_switcher
+                        on_add_project=deps.open_add_project
+                        on_edit_project=deps.open_edit_project
+                    />
+                }
+                .into_any(),
+                Stage::Board => view! {
+                    <BoardStage
+                        board=deps.board
+                        projects_loaded=deps.projects_loaded
+                        active_project=deps.active_project
+                        url_state=deps.url_state
+                        set_url_state=deps.set_url_state
+                        on_backdrop_click=deps.close_popovers
+                        show_toast=deps.show_toast
+                    />
+                }
+                .into_any(),
+                Stage::Supervision => view! {
+                    <SupervisionStage on_backdrop_click=deps.close_popovers />
+                }
+                .into_any(),
+                Stage::Terminal => view! {
+                    <Show
+                        when=move || deps.active_tab_id.get().is_some()
+                        fallback=move || view! {
+                            <TerminalEmptyStage
+                                has_project=deps.has_project
+                                is_managed_git_project=deps.is_managed_git_project
+                                has_detached_vms=deps.has_detached_vms
+                                worktree_launcher=deps.worktree_launcher
+                                on_toggle_new_tab=deps.toggle_new_tab
+                                on_backdrop_click=deps.close_popovers
+                            />
+                        }
+                    >
+                        <TerminalStage
+                            tab_id=deps.active_tab_id
+                            theme=deps.theme
+                            reconnect_rev=deps.terminal_sync_rev
+                            on_backdrop_click=deps.close_popovers
+                            on_toast=deps.show_toast
+                            voice=deps.voice
+                            attachments=deps.attachments
+                        />
+                    </Show>
+                }
+                .into_any(),
+            }
+        }}
     }
 }
 
@@ -1036,20 +1138,26 @@ fn setup_board_loader(
     });
 }
 
-fn setup_title_sync(workspace: Memo<Workspace>, active_scratch: Memo<Option<ScratchSummary>>) {
+fn setup_title_sync(
+    url_state: ReadSignal<UrlState>,
+    workspace: Memo<Workspace>,
+    active_scratch: Memo<Option<ScratchSummary>>,
+) {
     let _sync = Effect::new(move |_| {
         if let Some(window) = web_sys::window()
             && let Some(document) = window.document()
         {
-            let place = match workspace.get() {
-                Workspace::Project(project) => Some(project.name),
-                Workspace::Scratch => active_scratch.get().map(|scratch| scratch.name),
-                Workspace::Empty => None,
+            let title = match url_state.with(|state| state.target.clone()) {
+                WorkspaceTarget::None => String::from("Overview · Beamshift"),
+                WorkspaceTarget::Project { .. } => match workspace.get() {
+                    Workspace::Project(project) => format!("{} · Beamshift", project.name),
+                    Workspace::Scratch | Workspace::Empty => String::from("Beamshift"),
+                },
+                WorkspaceTarget::Scratch { .. } => active_scratch.get().map_or_else(
+                    || String::from("Beamshift"),
+                    |scratch| format!("{} · Beamshift", scratch.name),
+                ),
             };
-            let title = place.map_or_else(
-                || String::from("Beamshift"),
-                |name| format!("{name} · Beamshift"),
-            );
             document.set_title(&title);
         }
     });

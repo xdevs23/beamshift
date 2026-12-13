@@ -11,6 +11,7 @@ mod board_relations;
 mod board_requests;
 mod board_snippets;
 mod change_feed;
+mod dashboard;
 mod error;
 mod host_command_error;
 mod host_commands;
@@ -33,6 +34,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, param
 
 pub use board_link_error::BoardLinkError;
 pub use change_feed::{RowAction, TableChange};
+pub use dashboard::DashboardStoreData;
 pub use error::{
     ForeignKeyViolation, ManagedGitStoreError, StoreError, StoredValueError, TaskWriteRefusal,
 };
@@ -166,33 +168,7 @@ impl ProjectStore for SqliteStore {
     type Error = StoreError;
 
     fn list_projects(&self) -> Result<Vec<Project>, Self::Error> {
-        self.with_connection(move |connection| {
-            let mut stmt = connection
-                .prepare(
-                    "SELECT id, name, root_path, source_kind, remote_url, created_at, updated_at
-                     FROM projects
-                     ORDER BY created_at ASC, id ASC;",
-                )
-                .map_err(|source| StoreError::Query {
-                    operation: "prepare list_projects",
-                    source,
-                })?;
-            let rows =
-                stmt.query_map([], read_raw_project_row)
-                    .map_err(|source| StoreError::Query {
-                        operation: "list_projects",
-                        source,
-                    })?;
-            let mut projects = Vec::new();
-            for row in rows {
-                let raw = row.map_err(|source| StoreError::Query {
-                    operation: "read project row",
-                    source,
-                })?;
-                projects.push(parse_raw_project(raw)?);
-            }
-            Ok(projects)
-        })
+        self.with_connection(|connection| query_all_projects(connection))
     }
 
     fn get_project(&self, id: &ProjectId) -> Result<Option<Project>, Self::Error> {
@@ -344,6 +320,34 @@ impl ProjectStore for SqliteStore {
             Ok(deleted > 0)
         })
     }
+}
+
+pub(crate) fn query_all_projects(connection: &Connection) -> Result<Vec<Project>, StoreError> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT id, name, root_path, source_kind, remote_url, created_at, updated_at
+             FROM projects
+             ORDER BY created_at ASC, id ASC;",
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "prepare list_projects",
+            source,
+        })?;
+    let rows = stmt
+        .query_map([], read_raw_project_row)
+        .map_err(|source| StoreError::Query {
+            operation: "list_projects",
+            source,
+        })?;
+    let mut projects = Vec::new();
+    for row in rows {
+        let raw = row.map_err(|source| StoreError::Query {
+            operation: "read project row",
+            source,
+        })?;
+        projects.push(parse_raw_project(raw)?);
+    }
+    Ok(projects)
 }
 
 struct RawProjectRow {

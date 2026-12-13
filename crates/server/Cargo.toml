@@ -21,6 +21,7 @@ beamshift-clipboard-shim.workspace = true
 beamshift-contracts.workspace = true
 beamshift-core.workspace = true
 beamshift-daemon.workspace = true
+beamshift-host-memory.workspace = true
 beamshift-ledger.workspace = true
 beamshift-pty.workspace = true
 beamshift-store.workspace = true
@@ -30,7 +31,7 @@ getrandom.workspace = true
 httpdate.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
-nix = { workspace = true, features = ["fs", "hostname", "net"] }
+nix = { workspace = true, features = ["feature", "fs", "hostname", "net"] }
 rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12", "logging"] }
 serde = { workspace = true, features = ["derive"] }

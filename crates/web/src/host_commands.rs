@@ -57,6 +57,10 @@ impl HostCommandsCtx {
             .with(|rail| rail.visibility != RailVisibility::Closed)
     }
 
+    pub fn open_rail(self) {
+        self.show_rail_manually();
+    }
+
     pub fn toggle_rail(self) {
         if self
             .rail

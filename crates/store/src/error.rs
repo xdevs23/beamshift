@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
+use std::num::TryFromIntError;
 use std::path::PathBuf;
 use std::time::SystemTimeError;
 
@@ -213,6 +214,11 @@ pub enum StoreError {
     InvalidTimestamp {
         raw: u128,
     },
+    InvalidCount {
+        operation: &'static str,
+        raw: i64,
+        source: TryFromIntError,
+    },
     DuplicateRootPath {
         root_path: String,
     },
@@ -321,6 +327,9 @@ impl fmt::Display for StoreError {
             Self::InvalidTimestamp { raw } => {
                 write!(formatter, "timestamp {raw} ms exceeds SQLite integer range")
             }
+            Self::InvalidCount { operation, raw, .. } => {
+                write!(formatter, "SQLite {operation} returned invalid count {raw}")
+            }
             Self::DuplicateRootPath { root_path } => {
                 write!(formatter, "a project already exists for {root_path}")
             }
@@ -395,6 +404,7 @@ impl Error for StoreError {
             | Self::Migration { source, .. }
             | Self::Query { source, .. } => Some(source),
             Self::Clock { source } => Some(source),
+            Self::InvalidCount { source, .. } => Some(source),
             Self::Writer(source) => Some(source),
             Self::Ledger(source) => Some(source),
             Self::ForeignKeyViolation(source) => Some(source),

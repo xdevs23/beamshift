@@ -30,6 +30,7 @@ use crate::board_requests_api;
 use crate::board_snippets_api;
 use crate::bus::ChangeHub;
 use crate::clipboard::{self, ClipboardBroker};
+use crate::dashboard::{self, DashboardHub};
 use crate::files_api;
 use crate::hostdo_api;
 use crate::local_attachments::LocalAttachmentStore;
@@ -58,6 +59,7 @@ pub struct ServerContext {
     pub clipboard: Arc<ClipboardBroker>,
     pub mcp_auth: Arc<McpTokenBroker>,
     pub vm_files: Arc<VmFileBroker>,
+    pub dashboard: Arc<DashboardHub>,
     pub local_attachments: Arc<LocalAttachmentStore>,
     pub opening_tabs: Arc<OpeningTabs>,
     pub voice: Arc<VoiceRuntime>,
@@ -77,6 +79,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/assets/voice-worklet.js", get(assets::voice_worklet))
         .route("/assets/fonts/{file_name}", get(assets::font))
         .route("/ws", get(ws::upgrade))
+        .route("/ws/dashboard", get(dashboard::upgrade_ws))
         .route("/ws/terminal/{tab_id}", get(term_ws::upgrade))
         .route("/ws/manager/dictate", get(voice_ws::upgrade_dictate))
         .route("/ws/voice/{tab_id}", get(voice_ws::upgrade))
@@ -130,6 +133,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/api/voice/status", get(voice_api::voice_status))
         .route("/api/fs/browse", get(api::browse_fs))
         .route("/api/fs/mkdir", post(api::create_fs_directory))
+        .route("/api/dashboard", get(dashboard::get_dashboard))
         .route("/api/vms", get(api::list_vms))
         .route("/api/vms/{vm_id}/stop", post(api::stop_vm))
         .route("/api/host-commands", get(hostdo_api::list_host_commands))
@@ -196,6 +200,10 @@ fn vm_bridge_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/vm-files/stat/{request_id}",
             post(vm_files::receive_stat_results),
+        )
+        .route(
+            "/api/vm-files/telemetry/{request_id}",
+            post(vm_files::receive_telemetry_results),
         )
         .route(
             "/mcp",

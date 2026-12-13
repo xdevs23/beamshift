@@ -305,6 +305,11 @@ impl ClipboardBroker {
         reg.token_by_tab.get(tab_id).cloned()
     }
 
+    pub fn token_for_vm(&self, vm_id: &str) -> Option<String> {
+        let reg = lock_unpoison(&self.tokens);
+        reg.token_by_vm.get(vm_id).cloned()
+    }
+
     pub fn is_valid_token(&self, token: &str) -> bool {
         let reg = lock_unpoison(&self.tokens);
         reg.by_token

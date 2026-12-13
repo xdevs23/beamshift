@@ -10,8 +10,8 @@ use crate::attachments::AttachmentController;
 use crate::attachments_ui::AttachFilesDesktop;
 use crate::host_commands::{HostCommandRail, HostCommandsCtx};
 use crate::icons::{
-    IconChevronDown, IconClose, IconColumns, IconMessageSquare, IconMonitor, IconMoon, IconPlus,
-    IconRadar, IconShield, IconSquareDashed, IconStop, IconSun, IconTerminal,
+    IconChevronDown, IconClose, IconColumns, IconHome, IconMessageSquare, IconMonitor, IconMoon,
+    IconPlus, IconRadar, IconShield, IconSquareDashed, IconStop, IconSun, IconTerminal,
 };
 use crate::project_display::{
     BranchPill, BranchPillStyle, find_tab_worktree_branch, find_worktree_for_path,
@@ -27,7 +27,7 @@ use crate::styles::{
 use crate::switcher::{Switcher, SwitcherCtx};
 use crate::theme::ThemeMode;
 use crate::tiles::{ScratchPill, ScratchTile, TileSize, project_tile};
-use crate::url_state::{Stage, UrlState};
+use crate::url_state::{Stage, UrlState, WorkspaceTarget};
 use crate::voice::VoiceController;
 use crate::voice_ui::VoiceCompanionDesktop;
 use crate::worktree_launcher::{WorktreeLauncherCtx, WorktreeLauncherPopover};
@@ -147,16 +147,47 @@ pub fn TopIslands(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
     }
 }
 
+fn navigate_to_overview(ctx: TopIslandsCtx) {
+    ctx.set_open_popover.set(PopoverKind::None);
+    ctx.set_url_state.update(|current| {
+        current.close_sheet();
+        current.switch_project(None);
+    });
+}
+
 #[component]
 fn ProjectIsland(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
+    let on_overview = Memo::new(move |_| {
+        ctx.url_state
+            .with(|state| matches!(state.target, WorkspaceTarget::None))
+    });
+
     view! {
-        <div class="relative pointer-events-auto flex-none">
-            <div class=format!("flex items-center p-[5px] {ISLAND}")>
+        <div class="relative pointer-events-auto min-w-0">
+            <div class=format!("flex items-center gap-1 p-[5px] min-w-0 {ISLAND}")>
+                <button
+                    type="button"
+                    aria-label="Overview"
+                    title="Overview"
+                    aria-current=move || on_overview.get().then_some("page")
+                    class=move || {
+                        if on_overview.get() {
+                            "h-9 w-9 @[76rem]:w-auto @[76rem]:px-2.5 rounded-[9px] inline-flex items-center justify-center gap-1.5 text-[13px] whitespace-nowrap transition-colors cursor-pointer flex-none bg-active text-text-strong font-semibold shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                        } else {
+                            "h-9 w-9 @[76rem]:w-auto @[76rem]:px-2.5 rounded-[9px] inline-flex items-center justify-center gap-1.5 text-[13px] whitespace-nowrap transition-colors cursor-pointer flex-none text-text-muted hover:bg-hover hover:text-text-strong font-medium focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                        }
+                    }
+                    on:click=move |_| navigate_to_overview(ctx)
+                >
+                    <IconHome class="!w-3.5 !h-3.5" />
+                    <span class="hidden @[76rem]:inline">"Overview"</span>
+                </button>
+                <span class="w-px h-4 bg-border-strong mx-0.5 flex-none" aria-hidden="true"></span>
                 <button
                     type="button"
                     aria-label="Switch project or session"
                     aria-expanded=move || if ctx.open_popover.get() == PopoverKind::Projects { "true" } else { "false" }
-                    class="h-9 pl-1.5 pr-2.5 rounded-[10px] bg-hover hover:bg-active aria-[expanded=true]:bg-active flex items-center gap-2 min-w-0 max-w-[280px] transition-colors cursor-pointer"
+                    class="h-9 pl-1.5 pr-2.5 rounded-[10px] bg-hover hover:bg-active aria-[expanded=true]:bg-active flex items-center gap-2 min-w-0 max-w-[190px] @top-islands-label:max-w-[210px] @[80rem]:max-w-[260px] transition-colors cursor-pointer"
                     on:click=move |_| switcher.toggle()
                 >
                     {move || match ctx.workspace.get() {
@@ -253,12 +284,34 @@ fn MobileTopIsland(
     switcher: SwitcherCtx,
     active_vm_id: Memo<Option<String>>,
 ) -> impl IntoView {
+    let on_overview = Memo::new(move |_| {
+        ctx.url_state
+            .with(|state| matches!(state.target, WorkspaceTarget::None))
+    });
+
     view! {
         <div class=move || {
             let layer = ctx.open_popover.get().top_bar_layer();
             format!("flex @top-islands:hidden fixed inset-x-2.5 @compact-bar:mx-auto @compact-bar:w-max top-2.5 {layer} items-center gap-1 p-1")
         }>
             <div class=format!("w-full flex items-center gap-1 p-1 {ISLAND}")>
+                <button
+                    type="button"
+                    aria-label="Overview"
+                    title="Overview"
+                    aria-current=move || on_overview.get().then_some("page")
+                    class=move || {
+                        if on_overview.get() {
+                            "w-9 h-10 rounded-[10px] grid place-items-center flex-none cursor-pointer bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors"
+                        } else {
+                            "w-9 h-10 rounded-[10px] grid place-items-center flex-none cursor-pointer text-text-muted hover:bg-hover hover:text-text-strong transition-colors"
+                        }
+                    }
+                    on:click=move |_| navigate_to_overview(ctx)
+                >
+                    <IconHome />
+                </button>
+
                 <button
                     type="button"
                     aria-label="Switch project or session"
@@ -276,12 +329,23 @@ fn MobileTopIsland(
                     }}
                 </button>
 
-                <nav
-                    aria-label="Workspace views"
-                    class="flex-1 @compact-bar:flex-initial min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] pr-2 [mask-image:linear-gradient(to_right,#000_86%,transparent_100%)] @compact-bar:[mask-image:none]"
+                <Show
+                    when=move || !on_overview.get()
+                    fallback=|| view! {
+                        <div class="flex-1 @compact-bar:flex-initial min-w-0 flex items-center px-1.5">
+                            <span class="font-display text-[13px] font-semibold text-text-strong truncate">
+                                "Overview"
+                            </span>
+                        </div>
+                    }
                 >
-                    <StageNavButtons ctx=ctx />
-                </nav>
+                    <nav
+                        aria-label="Workspace views"
+                        class="flex-1 @compact-bar:flex-initial min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] pr-2 [mask-image:linear-gradient(to_right,#000_86%,transparent_100%)] @compact-bar:[mask-image:none]"
+                    >
+                        <StageNavButtons ctx=ctx />
+                    </nav>
+                </Show>
 
                 <Show when=move || active_vm_id.get().is_some()>
                     <StopVmTrigger
@@ -365,21 +429,28 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
         });
     };
 
+    let stage_active = move |target: Stage| {
+        let allowed = match target {
+            Stage::Terminal => has_project.get() || in_scratch.get(),
+            Stage::Manager | Stage::Board | Stage::Supervision => has_project.get(),
+        };
+        allowed && ctx.url_state.with(UrlState::stage) == target
+    };
+
     let pill_cls = move |target: Stage| {
-        if ctx.url_state.with(UrlState::stage) == target {
+        if stage_active(target) {
             NAV_PILL_ACTIVE
         } else {
             NAV_PILL_IDLE
         }
     };
 
-    let current_attr =
-        move |target: Stage| (ctx.url_state.with(UrlState::stage) == target).then_some("page");
+    let current_attr = move |target: Stage| stage_active(target).then_some("page");
 
     view! {
         <button
             type="button"
-            disabled=move || in_scratch.get()
+            disabled=move || !has_project.get()
             class=move || pill_cls(Stage::Manager)
             aria-current=move || current_attr(Stage::Manager)
             on:click=move |_| pick_stage(Stage::Manager)

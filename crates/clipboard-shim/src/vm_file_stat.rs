@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::env;
-use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufReader, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use super::{
-    ClipboardConfig, ShimError, connect_bridge, format_host_header, join_vm_files_path,
-    percent_encode, read_error_detail, read_response_head,
-};
+use super::{ClipboardConfig, ShimError, percent_encode, post_vm_files_json, push_json_string};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmFileStatRequest {
@@ -39,7 +34,8 @@ pub fn stat_paths_for_bridge(
     }
 
     let body = encode_stat_entries(&existing);
-    post_stat_results(config, &req.request_id, body.as_bytes())
+    let encoded_id = percent_encode(&req.request_id);
+    post_vm_files_json(config, &format!("/stat/{encoded_id}"), body.as_bytes())
 }
 
 fn resolve_home_dir() -> Option<PathBuf> {
@@ -89,63 +85,4 @@ fn encode_stat_entries(entries: &[(&str, String)]) -> String {
     }
     out.push(']');
     out
-}
-
-fn push_json_string(out: &mut String, input: &str) {
-    out.push('"');
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                if write!(out, "\\u{:04x}", c as u32).is_err() {
-                    out.push('?');
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-}
-
-fn post_stat_results(
-    config: &ClipboardConfig,
-    request_id: &str,
-    body: &[u8],
-) -> Result<(), ShimError> {
-    let encoded_id = percent_encode(request_id);
-    let full_path = join_vm_files_path(&config.url.base_path, &format!("/stat/{encoded_id}"));
-    let host_header = format_host_header(&config.url);
-    let mut stream = connect_bridge(&config.url)?;
-    let header = format!(
-        "POST {full_path} HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         Authorization: Bearer {}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        config.token,
-        body.len(),
-    );
-    stream
-        .write_all(header.as_bytes())
-        .and_then(|()| stream.write_all(body))
-        .and_then(|()| stream.flush())
-        .map_err(|source| ShimError::Io { source })?;
-
-    let mut reader = BufReader::new(stream);
-    let head = read_response_head(&mut reader)?;
-    if head.status >= 400 {
-        let detail = read_error_detail(&mut reader, &head);
-        return Err(ShimError::Server {
-            status: head.status,
-            detail,
-        });
-    }
-    Ok(())
 }

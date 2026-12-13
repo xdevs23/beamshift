@@ -2,7 +2,7 @@
 
 use beamshift_core::project::ProjectId;
 use beamshift_core::worktree::{NewProjectWorktree, ProjectWorktree, WorktreeId, WorktreeStore};
-use rusqlite::{ErrorCode, OptionalExtension, Row, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
 use crate::{ManagedGitStoreError, SqliteStore, StoreError, unix_millis_now};
 
@@ -41,32 +41,7 @@ impl WorktreeStore for SqliteStore {
     }
 
     fn list_all_worktrees(&self) -> Result<Vec<ProjectWorktree>, Self::Error> {
-        self.with_connection(move |connection| {
-            let mut stmt = connection
-                .prepare(
-                    "SELECT id, project_id, name, branch, path, created_at, updated_at
-                     FROM project_worktrees
-                     ORDER BY updated_at DESC, id ASC;",
-                )
-                .map_err(|source| StoreError::Query {
-                    operation: "prepare list_all_worktrees",
-                    source,
-                })?;
-            let rows =
-                stmt.query_map([], map_worktree_row)
-                    .map_err(|source| StoreError::Query {
-                        operation: "list_all_worktrees",
-                        source,
-                    })?;
-            let mut worktrees = Vec::new();
-            for row in rows {
-                worktrees.push(row.map_err(|source| StoreError::Query {
-                    operation: "read worktree row",
-                    source,
-                })?);
-            }
-            Ok(worktrees)
-        })
+        self.with_connection(|connection| query_all_worktrees(connection))
     }
 
     fn get_worktree(&self, id: &WorktreeId) -> Result<Option<ProjectWorktree>, Self::Error> {
@@ -182,6 +157,35 @@ impl WorktreeStore for SqliteStore {
             Ok(deleted > 0)
         })
     }
+}
+
+pub(crate) fn query_all_worktrees(
+    connection: &Connection,
+) -> Result<Vec<ProjectWorktree>, StoreError> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT id, project_id, name, branch, path, created_at, updated_at
+             FROM project_worktrees
+             ORDER BY updated_at DESC, id ASC;",
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "prepare list_all_worktrees",
+            source,
+        })?;
+    let rows = stmt
+        .query_map([], map_worktree_row)
+        .map_err(|source| StoreError::Query {
+            operation: "list_all_worktrees",
+            source,
+        })?;
+    let mut worktrees = Vec::new();
+    for row in rows {
+        worktrees.push(row.map_err(|source| StoreError::Query {
+            operation: "read worktree row",
+            source,
+        })?);
+    }
+    Ok(worktrees)
 }
 
 fn map_worktree_row(row: &Row<'_>) -> rusqlite::Result<ProjectWorktree> {

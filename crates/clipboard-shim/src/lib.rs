@@ -15,6 +15,7 @@ mod mcp_client;
 mod vm_file_read;
 mod vm_file_receive;
 mod vm_file_stat;
+mod vm_telemetry;
 
 pub use mcp_client::run_mcp_stdio;
 pub use vm_file_read::{VmFileRequest, VmReadMode, stream_file_to_bridge};
@@ -22,6 +23,7 @@ pub use vm_file_receive::{
     UploadFileName, VmFileWriteRequest, receive_file_from_bridge, remove_leftover_partial_uploads,
 };
 pub use vm_file_stat::{VmFileStatRequest, stat_paths_for_bridge};
+pub use vm_telemetry::TelemetryProbeGuard;
 
 const DEFAULT_CONFIG_PATH: &str = "/run/isolated-vm-host/beamshift-clipboard.json";
 const CONFIG_ENV_VAR: &str = "BEAMSHIFT_CLIPBOARD_CONFIG";
@@ -59,6 +61,7 @@ pub enum VmFileCommand {
     Read(VmFileRequest),
     Write(VmFileWriteRequest),
     Stat(VmFileStatRequest),
+    Telemetry { request_id: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +69,7 @@ enum VmFileAction {
     Read,
     Write,
     Stat,
+    Telemetry,
 }
 
 impl FromStr for VmFileAction {
@@ -76,6 +80,7 @@ impl FromStr for VmFileAction {
             "read" => Ok(Self::Read),
             "write" => Ok(Self::Write),
             "stat" => Ok(Self::Stat),
+            "telemetry" => Ok(Self::Telemetry),
             other => Err(ShimError::Protocol {
                 detail: format!("poll response has unknown action {other:?}"),
             }),
@@ -427,6 +432,7 @@ fn parse_vm_file_command(text: &str) -> Result<VmFileCommand, ShimError> {
                 paths,
             }))
         }
+        VmFileAction::Telemetry => Ok(VmFileCommand::Telemetry { request_id }),
     }
 }
 
@@ -434,6 +440,66 @@ fn require_poll_field(text: &str, key: &str) -> Result<String, ShimError> {
     extract_json_string_field(text, key).ok_or_else(|| ShimError::Protocol {
         detail: format!("poll response missing {key}"),
     })
+}
+
+pub(crate) fn post_vm_files_json(
+    config: &ClipboardConfig,
+    suffix: &str,
+    body: &[u8],
+) -> Result<(), ShimError> {
+    let full_path = join_vm_files_path(&config.url.base_path, suffix);
+    let host_header = format_host_header(&config.url);
+    let mut stream = connect_bridge(&config.url)?;
+    let header = format!(
+        "POST {full_path} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Authorization: Bearer {}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        config.token,
+        body.len(),
+    );
+    stream
+        .write_all(header.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .and_then(|()| stream.flush())
+        .map_err(|source| ShimError::Io { source })?;
+
+    let mut reader = BufReader::new(stream);
+    let head = read_response_head(&mut reader)?;
+    if head.status >= 400 {
+        let detail = read_error_detail(&mut reader, &head);
+        return Err(ShimError::Server {
+            status: head.status,
+            detail,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn push_json_string(out: &mut String, input: &str) {
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let code = c as usize;
+                out.push_str("\\u00");
+                out.push(char::from(HEX[(code >> 4) & 0x0f]));
+                out.push(char::from(HEX[code & 0x0f]));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
 }
 
 fn join_vm_files_path(clipboard_base: &str, suffix: &str) -> String {
@@ -907,7 +973,7 @@ fn parse_http_url(raw: &str) -> Result<ParsedUrl, ShimError> {
     })
 }
 
-fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
+pub(crate) fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
     let val_idx = find_json_field_value(json, key)?;
     let (value, _) = parse_json_string(json, val_idx)?;
     Some(value)
@@ -931,6 +997,18 @@ fn extract_json_bool_field(json: &str, key: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+pub(crate) fn extract_json_u64_field(json: &str, key: &str) -> Option<u64> {
+    let val_idx = find_json_field_value(json, key)?;
+    let end_idx = skip_json_number(json.as_bytes(), val_idx)?;
+    json.get(val_idx..end_idx)?.parse::<u64>().ok()
+}
+
+pub(crate) fn extract_json_value_slice<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let val_idx = find_json_field_value(json, key)?;
+    let end_idx = skip_json_value(json, val_idx)?;
+    json.get(val_idx..end_idx)
 }
 
 fn extract_json_string_array_field(json: &str, key: &str) -> Option<Vec<String>> {
@@ -987,7 +1065,7 @@ fn find_json_field_value(json: &str, key: &str) -> Option<usize> {
     None
 }
 
-fn skip_json_value(json: &str, start: usize) -> Option<usize> {
+pub(crate) fn skip_json_value(json: &str, start: usize) -> Option<usize> {
     let bytes = json.as_bytes();
     let mut idx = skip_json_ws(bytes, start);
     let mut stack: Vec<u8> = Vec::new();
@@ -1138,7 +1216,7 @@ const fn is_json_value_terminator(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}')
 }
 
-fn skip_json_ws(bytes: &[u8], mut idx: usize) -> usize {
+pub(crate) fn skip_json_ws(bytes: &[u8], mut idx: usize) -> usize {
     while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t' | b'\r' | b'\n') {
         idx += 1;
     }

@@ -5,8 +5,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use beamshift_clipboard_shim::{
-    ClipboardConfig, VmFileCommand, load_config, poll_vm_file_command, receive_file_from_bridge,
-    remove_leftover_partial_uploads, stat_paths_for_bridge, stream_file_to_bridge,
+    ClipboardConfig, TelemetryProbeGuard, VmFileCommand, load_config, poll_vm_file_command,
+    receive_file_from_bridge, remove_leftover_partial_uploads, stat_paths_for_bridge,
+    stream_file_to_bridge,
 };
 
 const RETRY_BACKOFF: Duration = Duration::from_secs(2);
@@ -23,15 +24,34 @@ fn main() {
             continue;
         };
         match poll_vm_file_command(&config) {
-            Ok(Some(command)) => {
-                workers.push(thread::spawn(move || {
-                    run_vm_file_command(&config, &command);
-                }));
-            }
+            Ok(Some(command)) => dispatch_command(&mut workers, config, command),
             Ok(None) => {}
             Err(_) => {
                 thread::sleep(RETRY_BACKOFF);
             }
+        }
+    }
+}
+
+fn dispatch_command(
+    workers: &mut Vec<JoinHandle<()>>,
+    config: ClipboardConfig,
+    command: VmFileCommand,
+) {
+    match command {
+        VmFileCommand::Telemetry { request_id } => {
+            if let Some(probe) = TelemetryProbeGuard::try_acquire() {
+                workers.push(thread::spawn(move || {
+                    if let Err(err) = probe.collect_and_post(&config, &request_id) {
+                        eprintln!("beamshift-vm-filesd: {err}");
+                    }
+                }));
+            }
+        }
+        other => {
+            workers.push(thread::spawn(move || {
+                run_vm_file_command(&config, &other);
+            }));
         }
     }
 }
@@ -41,6 +61,7 @@ fn run_vm_file_command(config: &ClipboardConfig, command: &VmFileCommand) {
         VmFileCommand::Read(request) => stream_file_to_bridge(config, request),
         VmFileCommand::Write(request) => receive_file_from_bridge(config, request),
         VmFileCommand::Stat(request) => stat_paths_for_bridge(config, request),
+        VmFileCommand::Telemetry { .. } => Ok(()),
     };
     if let Err(err) = outcome {
         eprintln!("beamshift-vm-filesd: {err}");

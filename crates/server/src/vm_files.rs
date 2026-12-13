@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,9 +26,12 @@ use crate::http_ranges::{
 use crate::routes::ServerContext;
 
 mod stat;
+mod telemetry;
 mod upload;
 
 pub use stat::receive_stat_results;
+pub(crate) use telemetry::sanitize_untrusted_text;
+pub use telemetry::{GuestTelemetryReport, receive_telemetry_results};
 pub use upload::{VmUploadFailure, receive_upload_done, receive_upload_stream};
 
 const POLL_HOLD_TIMEOUT: Duration = Duration::from_secs(25);
@@ -70,11 +74,38 @@ enum VmFileCommand {
         cwd: Option<String>,
         paths: Vec<String>,
     },
+    Telemetry {
+        request_id: String,
+    },
 }
 
 struct VmQueue {
     tx: mpsc::Sender<VmFileCommand>,
     rx: Arc<AsyncMutex<mpsc::Receiver<VmFileCommand>>>,
+    active_pollers: Arc<AtomicUsize>,
+}
+
+struct ActivePollerGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActivePollerGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        if counter.fetch_add(1, Ordering::AcqRel) == usize::MAX {
+            tracing::warn!("active VM poller counter overflowed");
+        }
+        Self {
+            counter: Arc::clone(counter),
+        }
+    }
+}
+
+impl Drop for ActivePollerGuard {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::AcqRel) == 0 {
+            tracing::warn!("active VM poller counter underflowed");
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +204,7 @@ pub struct VmFileBroker {
     pending: Mutex<HashMap<String, PendingVmFile>>,
     uploads: Mutex<HashMap<String, upload::PendingVmUpload>>,
     stats: Mutex<HashMap<String, stat::PendingVmStat>>,
+    telemetry: Mutex<HashMap<String, telemetry::PendingVmTelemetry>>,
 }
 
 impl Default for VmFileBroker {
@@ -189,6 +221,7 @@ impl VmFileBroker {
             pending: Mutex::new(HashMap::new()),
             uploads: Mutex::new(HashMap::new()),
             stats: Mutex::new(HashMap::new()),
+            telemetry: Mutex::new(HashMap::new()),
         }
     }
 
@@ -196,22 +229,41 @@ impl VmFileBroker {
         lock_unpoison(&self.queues).contains_key(vm_token)
     }
 
-    fn receiver_for_vm(&self, vm_token: &str) -> Arc<AsyncMutex<mpsc::Receiver<VmFileCommand>>> {
+    fn poll_handle_for_vm(
+        &self,
+        vm_token: &str,
+    ) -> (
+        Arc<AsyncMutex<mpsc::Receiver<VmFileCommand>>>,
+        Arc<AtomicUsize>,
+    ) {
         let mut map = lock_unpoison(&self.queues);
         let queue = map.entry(vm_token.to_owned()).or_insert_with(|| {
             let (tx, rx) = mpsc::channel(VM_QUEUE_CAPACITY);
             VmQueue {
                 tx,
                 rx: Arc::new(AsyncMutex::new(rx)),
+                active_pollers: Arc::new(AtomicUsize::new(0)),
             }
         });
-        Arc::clone(&queue.rx)
+        (Arc::clone(&queue.rx), Arc::clone(&queue.active_pollers))
     }
 
     fn sender_for_vm(&self, vm_token: &str) -> Option<mpsc::Sender<VmFileCommand>> {
         lock_unpoison(&self.queues)
             .get(vm_token)
             .map(|queue| queue.tx.clone())
+    }
+
+    fn telemetry_sender_for_vm(&self, vm_token: &str) -> Option<mpsc::Sender<VmFileCommand>> {
+        let map = lock_unpoison(&self.queues);
+        let queue = map.get(vm_token)?;
+        if queue.active_pollers.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        if queue.tx.capacity() < VM_QUEUE_CAPACITY {
+            return None;
+        }
+        Some(queue.tx.clone())
     }
 
     fn take_pending(
@@ -302,17 +354,21 @@ pub async fn poll_requests(
         return StatusCode::UNAUTHORIZED.into_response();
     };
 
-    let rx_arc = context.vm_files.receiver_for_vm(token);
+    let (rx_arc, active_pollers) = context.vm_files.poll_handle_for_vm(token);
+    let active_guard = ActivePollerGuard::enter(&active_pollers);
     let mut rx = rx_arc.lock().await;
 
-    tokio::select! {
+    let response = tokio::select! {
         () = context.shutdown.cancelled() => StatusCode::NO_CONTENT.into_response(),
         () = tokio::time::sleep(POLL_HOLD_TIMEOUT) => StatusCode::NO_CONTENT.into_response(),
         maybe_cmd = rx.recv() => match maybe_cmd {
             Some(cmd) => (StatusCode::OK, Json(cmd)).into_response(),
             None => StatusCode::NO_CONTENT.into_response(),
         },
-    }
+    };
+    drop(rx);
+    drop(active_guard);
+    response
 }
 
 enum ValidatedVmReply {

@@ -16,6 +16,7 @@ mod bus;
 mod change_bridge;
 mod clipboard;
 mod daemon_events;
+mod dashboard;
 mod error;
 mod files_api;
 mod fs_browse;
@@ -77,6 +78,7 @@ use uuid::Uuid;
 use bus::ChangeHub;
 use clipboard::ClipboardBroker;
 use daemon_events::DaemonEventHandler;
+use dashboard::DashboardHub;
 use error::ServerError;
 use local_attachments::LocalAttachmentStore;
 use mcp_auth::{McpTokenBroker, load_or_create_signing_key};
@@ -135,11 +137,10 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let fonts_dir = args.fonts_dir.or_else(default_fonts_dir);
 
     let (listener, local_addr) = bind_tcp_listener(args.bind).await?;
-    let tls_config = if args.tls {
-        Some(tls::prepare_server_config(&data_dir, args.bind.ip()).map_err(ServerError::Tls)?)
-    } else {
-        None
-    };
+    let tls_config = args
+        .tls
+        .then(|| tls::prepare_server_config(&data_dir, args.bind.ip()).map_err(ServerError::Tls))
+        .transpose()?;
 
     let store = Arc::new(SqliteStore::open(&data_dir).map_err(ServerError::Store)?);
     let status = store.status().map_err(ServerError::Store)?;
@@ -184,6 +185,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let voice_reaper = voice.spawn_idle_reaper(shutdown.clone());
 
     let host_command_tasks = TaskTracker::new();
+    let dashboard = Arc::new(DashboardHub::new());
     let context = Arc::new(ServerContext {
         data_dir,
         store: Arc::clone(&store),
@@ -197,6 +199,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
         clipboard: Arc::clone(&clipboard),
         mcp_auth,
         vm_files: Arc::new(VmFileBroker::new()),
+        dashboard: Arc::clone(&dashboard),
         local_attachments,
         opening_tabs,
         voice,
@@ -222,6 +225,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
     shutdown.cancel();
 
     clipboard.clear_pending();
+    dashboard.shutdown().await;
     join_background_task(daemon_event_relay, "terminal daemon event").await;
     join_background_task(change_bridge, "change bridge").await;
     join_background_task(voice_reaper, "voice recognizer reaper").await;

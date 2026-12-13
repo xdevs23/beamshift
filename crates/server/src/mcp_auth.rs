@@ -694,6 +694,10 @@ impl McpTokenBroker {
         self.remove_host_files_of_other_tabs(keeps_tab);
     }
 
+    pub fn has_vm_session(&self, vm_id: &str) -> bool {
+        lock_unpoison(&self.registry).jti_by_vm.contains_key(vm_id)
+    }
+
     pub fn authenticate(&self, bearer_token: &str) -> Result<McpPrincipal, McpAuthError> {
         let principal = verify_jwt(&self.signing_key, bearer_token)?;
         let active = {

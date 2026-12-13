@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
     OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, RunningVmSummary,
-    TabSummary, VmCatalogResponse,
+    StopVmResponse, TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -125,6 +125,61 @@ pub fn build_close_tab_callback(deps: SessionActionDeps) -> Callback<String> {
     })
 }
 
+pub async fn stop_vm_and_cleanup(
+    deps: SessionActionDeps,
+    vm_id: &str,
+    project_id: Option<&str>,
+) -> Result<StopVmResponse, ClientApiError> {
+    let viewed_scratch_tab = deps
+        .url_state
+        .with_untracked(|state| state.scratch_tab().map(str::to_owned))
+        .filter(|viewed_id| {
+            deps.all_tabs.with_untracked(|tabs| {
+                tabs.iter()
+                    .any(|tab| tab.id == *viewed_id && tab.vm_id.as_deref() == Some(vm_id))
+            })
+        });
+    let closing = collect_tabs(deps, |tab| tab.vm_id.as_deref() == Some(vm_id));
+    let response = api::stop_vm(vm_id).await?;
+    let message = response.deleted_scratch.as_ref().map_or_else(
+        || format!("Stopped VM {vm_id}"),
+        |deleted| format!("Stopped {} and deleted {}", deleted.name, deleted.path),
+    );
+    deps.show_toast.run((message, false));
+    forget_closed_tabs(deps, &closing);
+    let mut projects_to_clean = HashSet::<String>::new();
+    if let Some(pid) = project_id {
+        projects_to_clean.extend(std::iter::once(pid.to_owned()));
+    }
+    if let Some(pid) = deps
+        .url_state
+        .with_untracked(|state| state.project_id().map(str::to_owned))
+    {
+        projects_to_clean.extend(std::iter::once(pid));
+    }
+    for tab in &closing {
+        if let Some(pid) = tab.owner.project_id() {
+            projects_to_clean.extend(std::iter::once(pid.to_owned()));
+        }
+    }
+    for pid in projects_to_clean {
+        ProjectUiState::update(&pid, |state| state.forget_vm(vm_id));
+    }
+    deps.set_tabs_rev.update(|rev| *rev = rev.wrapping_add(1));
+    let still_viewed = viewed_scratch_tab.is_some_and(|viewed_id| {
+        deps.url_state
+            .with_untracked(|state| state.scratch_tab() == Some(viewed_id.as_str()))
+    }) || deps.url_state.with_untracked(|state| {
+        state
+            .scratch_tab()
+            .is_some_and(|current_tab| closing.iter().any(|tab| tab.id == current_tab))
+    });
+    if still_viewed {
+        leave_scratch(deps);
+    }
+    Ok(response)
+}
+
 pub fn build_stop_vm_callback(
     deps: SessionActionDeps,
     stopping_vm: ReadSignal<bool>,
@@ -135,44 +190,12 @@ pub fn build_stop_vm_callback(
             return;
         }
         set_stopping_vm.set(true);
-        let viewed_scratch_tab = deps
-            .url_state
-            .with_untracked(|state| state.scratch_tab().map(str::to_owned))
-            .filter(|viewed_id| {
-                deps.all_tabs.with_untracked(|tabs| {
-                    tabs.iter().any(|tab| {
-                        tab.id == *viewed_id && tab.vm_id.as_deref() == Some(vm_id.as_str())
-                    })
-                })
-            });
-        let closing = collect_tabs(deps, |tab| tab.vm_id.as_deref() == Some(vm_id.as_str()));
         spawn_local(async move {
-            let result = api::stop_vm(&vm_id).await;
+            let result = stop_vm_and_cleanup(deps, &vm_id, None).await;
             set_stopping_vm.set(false);
             deps.set_open_popover.set(PopoverKind::None);
-            match result {
-                Ok(response) => {
-                    let message = response.deleted_scratch.map_or_else(
-                        || format!("Stopped VM {vm_id}"),
-                        |deleted| format!("Stopped {} and deleted {}", deleted.name, deleted.path),
-                    );
-                    deps.show_toast.run((message, false));
-                    forget_closed_tabs(deps, &closing);
-                    if let Some(project_id) = deps
-                        .url_state
-                        .with_untracked(|state| state.project_id().map(str::to_owned))
-                    {
-                        ProjectUiState::update(&project_id, |state| state.forget_vm(&vm_id));
-                    }
-                    let still_viewed = viewed_scratch_tab.is_some_and(|viewed_id| {
-                        deps.url_state
-                            .with_untracked(|state| state.scratch_tab() == Some(&viewed_id))
-                    });
-                    if still_viewed {
-                        leave_scratch(deps);
-                    }
-                }
-                Err(err) => deps.show_toast.run((err.to_string(), true)),
+            if let Err(err) = result {
+                deps.show_toast.run((err.to_string(), true));
             }
         });
     })

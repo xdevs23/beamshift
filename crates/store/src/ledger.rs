@@ -17,10 +17,10 @@ use beamshift_ledger::agency::{active_queued_count, is_prefix_settled};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 pub use error::LedgerError;
+pub(crate) use spelling::StoredSpelling;
 
 use crate::board::ensure_project_exists;
 use crate::ledger::rows::{execute, query_rows};
-use crate::ledger::spelling::StoredSpelling;
 use crate::{SqliteStore, StoreError, unix_millis_now};
 
 impl LedgerStore for SqliteStore {

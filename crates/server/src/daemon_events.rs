@@ -20,6 +20,7 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use crate::agentd_bridge::AgentdBroker;
 use crate::bus::ChangeHub;
 use crate::clipboard::ClipboardBroker;
 use crate::hostdo_reconcile;
@@ -37,6 +38,7 @@ pub struct DaemonEventHandler {
     pub store: Arc<SqliteStore>,
     pub clipboard: Arc<ClipboardBroker>,
     pub mcp_auth: Arc<McpTokenBroker>,
+    pub agentd: Arc<AgentdBroker>,
     pub scratch_cleanup: Arc<ScratchCleanup>,
     pub local_attachments: Arc<LocalAttachmentStore>,
     pub opening_tabs: Arc<OpeningTabs>,
@@ -201,10 +203,16 @@ impl DaemonEventHandler {
         let adopted_tabs: Vec<TabMeta> = live_tabs.into_iter().chain(background_boots).collect();
         let clipboard = Arc::clone(&self.clipboard);
         let mcp_auth = Arc::clone(&self.mcp_auth);
+        let agentd = Arc::clone(&self.agentd);
         let store = Arc::clone(&self.store);
         let reconciled = task::spawn_blocking(move || {
             clipboard.reconcile_live_tabs(&adopted_tabs, |tab_id| kept.keeps_tab(tab_id));
             mcp_auth.reconcile_live_tabs(&adopted_tabs, |tab_id| kept.keeps_tab(tab_id));
+            for tab in &adopted_tabs {
+                if let Some(vm_id) = tab.vm_id.as_deref() {
+                    agentd.adopt_or_provision_vm(vm_id);
+                }
+            }
             scratch_cleanup::sweep_inactive_scratch_dirs(&store, |dir| kept.keeps_scratch_dir(dir));
             kept
         })
@@ -226,9 +234,11 @@ impl DaemonEventHandler {
             DaemonEvent::TabVmBound { tab_id, vm_id } => {
                 let clipboard = Arc::clone(&self.clipboard);
                 let mcp_auth = Arc::clone(&self.mcp_auth);
+                let agentd = Arc::clone(&self.agentd);
                 run_blocking(move || {
                     clipboard.bind_vm(&tab_id, &vm_id);
                     mcp_auth.bind_vm(&tab_id, &vm_id);
+                    agentd.adopt_or_provision_vm(&vm_id);
                 })
                 .await;
             }
@@ -245,10 +255,12 @@ impl DaemonEventHandler {
             DaemonEvent::TabExited { meta } => {
                 let scratch_cleanup = Arc::clone(&self.scratch_cleanup);
                 let mcp_auth = Arc::clone(&self.mcp_auth);
+                let agentd = Arc::clone(&self.agentd);
                 run_blocking(move || {
                     if let Some(vm_id) = meta.vm_id.as_deref() {
                         if !vms::is_vm_running(vm_id) {
                             mcp_auth.revoke_vm(vm_id);
+                            agentd.revoke_vm(vm_id);
                         }
                     } else {
                         mcp_auth.release_unbound_tab(&meta.id);

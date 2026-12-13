@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+mod agentd_bridge;
 mod api;
 mod assets;
 mod attachment_name;
@@ -58,6 +59,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::Router;
+use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::store::{Database, StoreStatus};
 use beamshift_daemon::client::{DaemonClient, DaemonClientError, resolve_daemon_bin};
 use beamshift_daemon::run_dir::default_data_dir;
@@ -73,10 +75,11 @@ use tokio::sync::Mutex;
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
+use agentd_bridge::{AgentdBroker, resolve_agentd_bin};
 use bus::ChangeHub;
 use clipboard::ClipboardBroker;
 use daemon_events::DaemonEventHandler;
@@ -116,6 +119,8 @@ struct Args {
     #[arg(long)]
     daemon_bin: Option<PathBuf>,
     #[arg(long)]
+    agentd_bin: Option<PathBuf>,
+    #[arg(long)]
     tls: bool,
 }
 
@@ -132,41 +137,71 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(args: Args) -> Result<(), ServerError> {
-    let toolchain = resolve_toolchain(&args);
-    let daemon_bin =
-        resolve_daemon_bin(args.daemon_bin.or_else(|| env_path("BEAMSHIFT_DAEMON_BIN")));
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
-    let fonts_dir = args.fonts_dir.or_else(default_fonts_dir);
+struct RuntimePaths {
+    toolchain: VmToolchain,
+    daemon_bin: PathBuf,
+    agentd_bin: Option<PathBuf>,
+    data_dir: PathBuf,
+    fonts_dir: Option<PathBuf>,
+}
 
+fn resolve_runtime_paths(args: &Args) -> RuntimePaths {
+    RuntimePaths {
+        toolchain: resolve_toolchain(args),
+        daemon_bin: resolve_daemon_bin(
+            args.daemon_bin
+                .clone()
+                .or_else(|| env_path("BEAMSHIFT_DAEMON_BIN")),
+        ),
+        agentd_bin: resolve_agentd_bin(
+            args.agentd_bin
+                .clone()
+                .or_else(|| env_path("BEAMSHIFT_AGENTD_BIN")),
+        ),
+        data_dir: args.data_dir.clone().unwrap_or_else(default_data_dir),
+        fonts_dir: args.fonts_dir.clone().or_else(default_fonts_dir),
+    }
+}
+
+async fn run(args: Args) -> Result<(), ServerError> {
+    let paths = resolve_runtime_paths(&args);
     let (listener, local_addr) = bind_tcp_listener(args.bind).await?;
     let tls_config = args
         .tls
-        .then(|| tls::prepare_server_config(&data_dir, args.bind.ip()).map_err(ServerError::Tls))
+        .then(|| {
+            tls::prepare_server_config(&paths.data_dir, args.bind.ip()).map_err(ServerError::Tls)
+        })
         .transpose()?;
 
-    let store = Arc::new(SqliteStore::open(&data_dir).map_err(ServerError::Store)?);
+    let store = Arc::new(SqliteStore::open(&paths.data_dir).map_err(ServerError::Store)?);
     let status = store.status().map_err(ServerError::Store)?;
     let (bus, tabs_changed) = ChangeHub::new();
     let bus = Arc::new(bus);
 
-    let (clipboard, mcp_auth, vm_bridge_listener) =
-        init_vm_brokers(local_addr, tls_config.is_some(), &data_dir).await?;
+    let brokers = init_vm_brokers(
+        local_addr,
+        tls_config.is_some(),
+        &paths.data_dir,
+        paths.agentd_bin,
+    )
+    .await?;
     let scratch_cleanup = Arc::new(ScratchCleanup::new(Arc::clone(&store)));
     let local_attachments = Arc::new(
-        LocalAttachmentStore::open(data_dir.join("uploads")).map_err(ServerError::Attachments)?,
+        LocalAttachmentStore::open(paths.data_dir.join("uploads"))
+            .map_err(ServerError::Attachments)?,
     );
     let opening_tabs = Arc::new(OpeningTabs::default());
     let boot_id = Uuid::new_v4().to_string();
     let shutdown = CancellationToken::new();
     let host_command_conclusions = Arc::new(Mutex::new(()));
     let (daemon, daemon_event_relay) = connect_daemon(
-        DaemonClient::connect_or_spawn(data_dir.clone(), daemon_bin, toolchain),
+        DaemonClient::connect_or_spawn(paths.data_dir.clone(), paths.daemon_bin, paths.toolchain),
         DaemonEventHandler {
             server_id: boot_id.clone(),
             store: Arc::clone(&store),
-            clipboard: Arc::clone(&clipboard),
-            mcp_auth: Arc::clone(&mcp_auth),
+            clipboard: Arc::clone(&brokers.clipboard),
+            mcp_auth: Arc::clone(&brokers.mcp_auth),
+            agentd: Arc::clone(&brokers.agentd),
             scratch_cleanup: Arc::clone(&scratch_cleanup),
             local_attachments: Arc::clone(&local_attachments),
             opening_tabs: Arc::clone(&opening_tabs),
@@ -177,7 +212,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
     )
     .await?;
     let shutdown_watcher = tokio::spawn(watch_shutdown_signal(shutdown.clone())?);
-    let voice = Arc::new(VoiceRuntime::new(&data_dir));
+    let voice = Arc::new(VoiceRuntime::new(&paths.data_dir));
     let change_bridge = spawn_change_bridge(
         &store,
         tabs_changed,
@@ -186,12 +221,11 @@ async fn run(args: Args) -> Result<(), ServerError> {
         shutdown.clone(),
     );
     let voice_reaper = voice.spawn_idle_reaper(shutdown.clone());
-
     let host_command_tasks = TaskTracker::new();
     let dashboard = Arc::new(DashboardHub::new());
     dashboard.start_background_vitals(&shutdown);
     let context = Arc::new(ServerContext {
-        data_dir,
+        data_dir: paths.data_dir,
         store: Arc::clone(&store),
         daemon,
         vm_attach_lock: Arc::new(Mutex::new(())),
@@ -200,60 +234,117 @@ async fn run(args: Args) -> Result<(), ServerError> {
         host_command_tasks: host_command_tasks.clone(),
         scratch_cleanup,
         bus,
-        clipboard: Arc::clone(&clipboard),
-        mcp_auth,
+        clipboard: brokers.clipboard,
+        mcp_auth: brokers.mcp_auth,
+        agentd: Arc::clone(&brokers.agentd),
         vm_files: Arc::new(VmFileBroker::new()),
         file_shares: Arc::new(FileShareBroker::new()),
         dashboard,
         local_attachments,
         opening_tabs,
         voice,
-        fonts_dir,
+        fonts_dir: paths.fonts_dir,
         tls_enabled: tls_config.is_some(),
         boot_id,
         shutdown: shutdown.clone(),
     });
-    let vm_bridge_server =
-        vm_bridge_listener.map(|bridge| bridge.spawn(Arc::clone(&context), shutdown.clone()));
-    let router = build_router(Arc::clone(&context));
-    log_server_listening(local_addr, tls_config.is_some(), &store, status);
-
-    let serve_result = serve_router(listener, tls_config, router, shutdown.clone()).await;
-    shutdown.cancel();
-
-    shutdown_background_tasks(
-        &context,
+    let tasks = BackgroundTasks {
         daemon_event_relay,
         change_bridge,
         voice_reaper,
-        vm_bridge_server,
+        vm_bridge_server: brokers
+            .listener
+            .map(|bridge| bridge.spawn(Arc::clone(&context), shutdown.clone())),
+        startup_catalog_refresh: spawn_initial_catalog_refresh(
+            &store,
+            &brokers.agentd,
+            shutdown.clone(),
+        ),
         shutdown_watcher,
         host_command_tasks,
-    )
-    .await;
+    };
+    serve_and_shutdown(listener, local_addr, tls_config, &context, status, tasks).await
+}
+
+async fn serve_and_shutdown(
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    tls_config: Option<Arc<ServerConfig>>,
+    context: &Arc<ServerContext>,
+    status: StoreStatus,
+    tasks: BackgroundTasks,
+) -> Result<(), ServerError> {
+    let router = build_router(Arc::clone(context));
+    log_server_listening(local_addr, tls_config.is_some(), &context.store, status);
+    let serve_result = serve_router(listener, tls_config, router, context.shutdown.clone()).await;
+    context.shutdown.cancel();
+    shutdown_background_tasks(context, tasks).await;
     serve_result
 }
 
-async fn shutdown_background_tasks(
-    context: &ServerContext,
+struct BackgroundTasks {
     daemon_event_relay: task::JoinHandle<()>,
     change_bridge: task::JoinHandle<()>,
     voice_reaper: task::JoinHandle<()>,
     vm_bridge_server: Option<task::JoinHandle<()>>,
+    startup_catalog_refresh: Option<task::JoinHandle<()>>,
     shutdown_watcher: task::JoinHandle<()>,
     host_command_tasks: TaskTracker,
-) {
+}
+
+async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTasks) {
     context.clipboard.clear_pending();
+    context.agentd.shutdown();
     context.dashboard.shutdown().await;
     context.vm_files.shutdown().await;
-    join_background_task(daemon_event_relay, "terminal daemon event").await;
-    join_background_task(change_bridge, "change bridge").await;
-    join_background_task(voice_reaper, "voice recognizer reaper").await;
-    if let Some(vm_bridge_server) = vm_bridge_server {
+    join_background_task(tasks.daemon_event_relay, "terminal daemon event").await;
+    join_background_task(tasks.change_bridge, "change bridge").await;
+    join_background_task(tasks.voice_reaper, "voice recognizer reaper").await;
+    if let Some(vm_bridge_server) = tasks.vm_bridge_server {
         join_background_task(vm_bridge_server, "VM bridge server").await;
     }
-    join_background_task(shutdown_watcher, "shutdown signal watcher").await;
-    drain_task_tracker(host_command_tasks, "host command decision").await;
+    if let Some(startup_catalog_refresh) = tasks.startup_catalog_refresh {
+        join_background_task(startup_catalog_refresh, "initial manager catalog refresh").await;
+    }
+    join_background_task(tasks.shutdown_watcher, "shutdown signal watcher").await;
+    drain_task_tracker(tasks.host_command_tasks, "host command decision").await;
+}
+
+fn spawn_initial_catalog_refresh(
+    store: &Arc<SqliteStore>,
+    agentd: &Arc<AgentdBroker>,
+    shutdown: CancellationToken,
+) -> Option<task::JoinHandle<()>> {
+    match store.list_catalog_models() {
+        Ok(models) if !models.is_empty() => return None,
+        Ok(_) => {}
+        Err(err) => {
+            warn!(%err, "failed to inspect cached manager catalog on startup");
+            return None;
+        }
+    }
+    let store = Arc::clone(store);
+    let agentd = Arc::clone(agentd);
+    Some(tokio::spawn(async move {
+        let outcome = tokio::select! {
+            () = shutdown.cancelled() => return,
+            outcome = agentd.refresh_catalog_into_store(&store, Vec::new()) => outcome,
+        };
+        match outcome {
+            Ok(errors) => {
+                for err in errors {
+                    warn!(
+                        harness = ?err.harness,
+                        message = %err.message,
+                        "startup manager catalog discovery reported harness error"
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(%err, "startup manager catalog refresh did not populate models");
+            }
+        }
+    }))
 }
 
 fn log_server_listening(
@@ -329,38 +420,49 @@ async fn serve_router(
 }
 
 struct VmBridgeUrls {
-    clipboard_base_url: String,
-    mcp_url: String,
+    clipboard_base: String,
+    mcp: String,
+    agentd_ws: String,
+}
+
+struct VmBrokers {
+    clipboard: Arc<ClipboardBroker>,
+    mcp_auth: Arc<McpTokenBroker>,
+    agentd: Arc<AgentdBroker>,
+    listener: Option<VmBridgeListener>,
 }
 
 async fn init_vm_brokers(
     local_addr: SocketAddr,
     tls_enabled: bool,
     data_dir: &Path,
-) -> Result<
-    (
-        Arc<ClipboardBroker>,
-        Arc<McpTokenBroker>,
-        Option<VmBridgeListener>,
-    ),
-    ServerError,
-> {
-    let (bridge_urls, vm_bridge_listener) =
-        resolve_vm_bridge_urls(local_addr, tls_enabled, data_dir).await?;
+    agentd_bin: Option<PathBuf>,
+) -> Result<VmBrokers, ServerError> {
+    let (bridge_urls, listener) = resolve_vm_bridge_urls(local_addr, tls_enabled, data_dir).await?;
     let clipboard = Arc::new(ClipboardBroker::new(
-        bridge_urls.clipboard_base_url,
+        bridge_urls.clipboard_base,
         data_dir.join("clipboard-runtime"),
     ));
     let mcp_signing_key = load_or_create_signing_key(data_dir).map_err(ServerError::McpAuth)?;
     let mcp_auth = Arc::new(
         McpTokenBroker::new(
-            bridge_urls.mcp_url,
+            bridge_urls.mcp,
             data_dir.join("mcp-runtime"),
             mcp_signing_key,
         )
         .map_err(ServerError::McpAuth)?,
     );
-    Ok((clipboard, mcp_auth, vm_bridge_listener))
+    let agentd = Arc::new(AgentdBroker::new(
+        bridge_urls.agentd_ws,
+        data_dir.join("agentd-runtime"),
+        agentd_bin,
+    ));
+    Ok(VmBrokers {
+        clipboard,
+        mcp_auth,
+        agentd,
+        listener,
+    })
 }
 
 async fn resolve_vm_bridge_urls(
@@ -370,7 +472,9 @@ async fn resolve_vm_bridge_urls(
 ) -> Result<(VmBridgeUrls, Option<VmBridgeListener>), ServerError> {
     let clipboard_override = env_non_empty("BEAMSHIFT_CLIPBOARD_BASE_URL");
     let mcp_override = env_non_empty("BEAMSHIFT_MCP_URL");
-    let needs_default_bridge = clipboard_override.is_none() || mcp_override.is_none();
+    let agentd_override = env_non_empty("BEAMSHIFT_AGENTD_URL");
+    let needs_default_bridge =
+        clipboard_override.is_none() || mcp_override.is_none() || agentd_override.is_none();
     let vm_bridge_listener = if needs_default_bridge && tls_enabled {
         Some(VmBridgeListener::bind(data_dir).await?)
     } else {
@@ -380,9 +484,11 @@ async fn resolve_vm_bridge_urls(
         .as_ref()
         .map_or(local_addr.port(), VmBridgeListener::port);
     let urls = VmBridgeUrls {
-        clipboard_base_url: clipboard_override
+        clipboard_base: clipboard_override
             .unwrap_or_else(|| format!("http://host.internal:{port}/api/clipboard")),
-        mcp_url: mcp_override.unwrap_or_else(|| format!("http://host.internal:{port}/mcp")),
+        mcp: mcp_override.unwrap_or_else(|| format!("http://host.internal:{port}/mcp")),
+        agentd_ws: agentd_override
+            .unwrap_or_else(|| format!("ws://host.internal:{port}/api/agentd/connect")),
     };
     Ok((urls, vm_bridge_listener))
 }

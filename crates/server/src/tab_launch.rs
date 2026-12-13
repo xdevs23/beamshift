@@ -225,6 +225,13 @@ async fn bind_attached_vm_credentials(
         clipboard.bind_vm(&bound_tab, &vm_id);
     })
     .await?;
+    let agentd = Arc::clone(&context.agentd);
+    let agentd_vm_id = credentials.vm_id.clone();
+    task::spawn_blocking(move || {
+        agentd.adopt_or_provision_vm(&agentd_vm_id);
+    })
+    .await
+    .map_err(|_| ApiError::internal("agentd credential task failed"))?;
     if let Some((project_id, author_label)) = credentials.project_mcp {
         let bound_tab = tab_id.clone();
         let vm_id = credentials.vm_id;

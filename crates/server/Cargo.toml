@@ -17,6 +17,7 @@ path = "src/bin/beamshift_authorize.rs"
 axum = { workspace = true, features = ["ws"] }
 base64.workspace = true
 clap = { workspace = true, features = ["derive"] }
+beamshift-agent-protocol.workspace = true
 beamshift-clipboard-shim.workspace = true
 beamshift-contracts.workspace = true
 beamshift-core.workspace = true
@@ -38,7 +39,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { workspace = true, features = ["ring", "tls12", "logging"] }
 tokio-util = { workspace = true, features = ["io", "rt"] }
 tracing.workspace = true

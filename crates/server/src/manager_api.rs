@@ -18,13 +18,15 @@ use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, BlockRef, CasOutcome, Conversation, ConversationId,
     ForkContinuation, LedgerStore, NewBlock, ObservedState, Role,
 };
+use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_ledger::agency::{queued_state, send_admissible};
 use beamshift_store::{LedgerError, SqliteStore, StoreError};
 use serde::Deserialize;
 use tokio::task;
-use tracing::error;
+use tracing::{error, warn};
 
+use crate::agentd_bridge::AgentdBridgeError;
 use crate::manager_catalog::{
     CatalogSelectionError, catalog_response, config_block, resolve_config, validate_selection,
 };
@@ -49,6 +51,7 @@ pub enum ManagerApiError {
     EmptyMessage,
     InvalidForkTarget { block_id: i64 },
     InvalidSelection(CatalogSelectionError),
+    CatalogRefreshFailed,
     UnsettledForkPrefix { conversation_id: i64, block_id: i64 },
     QueueFull,
     QueuedNotWaiting { block_id: i64 },
@@ -121,9 +124,14 @@ impl IntoResponse for ManagerApiError {
                 format!("Block {block_id} is not a valid fork target."),
             ),
             Self::InvalidSelection(err) => {
-                let (code, message) = selection_error_details(err);
-                (StatusCode::BAD_REQUEST, code, String::from(message))
+                let (status, code, message) = selection_error_details(err);
+                (status, code, String::from(message))
             }
+            Self::CatalogRefreshFailed => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "catalog_refresh_failed",
+                String::from("Failed to refresh manager models. Start a VM or retry."),
+            ),
             Self::UnsettledForkPrefix {
                 conversation_id,
                 block_id,
@@ -166,27 +174,93 @@ impl IntoResponse for ManagerApiError {
     }
 }
 
-const fn selection_error_details(err: CatalogSelectionError) -> (&'static str, &'static str) {
+const fn selection_error_details(
+    err: CatalogSelectionError,
+) -> (StatusCode, &'static str, &'static str) {
     match err {
-        CatalogSelectionError::UnknownHarness => ("unknown_harness", "Unknown manager harness."),
-        CatalogSelectionError::UnknownModel => ("unknown_model", "Unknown manager model."),
+        CatalogSelectionError::CatalogUnavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "catalog_unavailable",
+            "No manager models are available yet. Start a VM or refresh the model catalog.",
+        ),
+        CatalogSelectionError::UnknownHarness => (
+            StatusCode::BAD_REQUEST,
+            "unknown_harness",
+            "Unknown manager harness.",
+        ),
+        CatalogSelectionError::UnknownModel => (
+            StatusCode::BAD_REQUEST,
+            "unknown_model",
+            "Unknown manager model.",
+        ),
         CatalogSelectionError::ModelHarnessMismatch => (
+            StatusCode::BAD_REQUEST,
             "model_harness_mismatch",
             "Selected model does not belong to the selected harness.",
         ),
         CatalogSelectionError::UnknownReasoningEffort => (
+            StatusCode::BAD_REQUEST,
             "unknown_reasoning_effort",
             "Unknown reasoning effort level.",
         ),
         CatalogSelectionError::UnsupportedReasoningEffort => (
+            StatusCode::BAD_REQUEST,
             "unsupported_reasoning_effort",
             "Selected model does not support the requested reasoning effort.",
         ),
     }
 }
 
-pub async fn get_catalog() -> Json<ManagerCatalogResponse> {
-    Json(catalog_response())
+pub async fn get_catalog(
+    State(context): State<Arc<ServerContext>>,
+) -> Result<Json<ManagerCatalogResponse>, ManagerApiError> {
+    let models = run_storage(&context.store, |store| {
+        store
+            .list_catalog_models()
+            .map_err(|err| ManagerApiError::from_store(&err))
+    })
+    .await?;
+    Ok(Json(catalog_response(&models)))
+}
+
+pub async fn refresh_catalog(
+    State(context): State<Arc<ServerContext>>,
+) -> Result<Json<ManagerCatalogResponse>, ManagerApiError> {
+    let refresh_outcome = context
+        .agentd
+        .refresh_catalog_into_store(&context.store, Vec::new())
+        .await;
+    match &refresh_outcome {
+        Ok(errors) => {
+            for err in errors {
+                warn!(
+                    harness = ?err.harness,
+                    message = %err.message,
+                    "manager catalog refresh reported harness error"
+                );
+            }
+        }
+        Err(err) => {
+            warn!(error = err as &dyn Error, "manager catalog refresh failed");
+        }
+    }
+    let models = run_storage(&context.store, |store| {
+        store
+            .list_catalog_models()
+            .map_err(|err| ManagerApiError::from_store(&err))
+    })
+    .await?;
+    if models.is_empty()
+        && let Err(err) = refresh_outcome
+    {
+        return Err(match err {
+            AgentdBridgeError::NoAgentdAvailable => {
+                ManagerApiError::InvalidSelection(CatalogSelectionError::CatalogUnavailable)
+            }
+            _ => ManagerApiError::CatalogRefreshFailed,
+        });
+    }
+    Ok(Json(catalog_response(&models)))
 }
 
 pub async fn get_conversation(
@@ -270,12 +344,6 @@ pub async fn send_message(
     if trimmed.is_empty() {
         return Err(ManagerApiError::EmptyMessage);
     }
-    validate_selection(
-        payload.harness,
-        payload.model.as_deref(),
-        payload.reasoning_effort,
-    )
-    .map_err(ManagerApiError::InvalidSelection)?;
 
     let message_text = trimmed.to_owned();
     let project_id = ProjectId::new(project_id);
@@ -286,42 +354,56 @@ pub async fn send_message(
         reasoning_effort: payload.reasoning_effort,
     };
 
-    let response = run_storage(&context.store, move |store| match conversation_id {
-        None => {
-            let initial_config = resolve_config(
-                None,
-                selection.harness,
-                selection.model.as_deref(),
-                selection.reasoning_effort,
-            )
-            .map_err(ManagerApiError::InvalidSelection)?;
-            let batch = [
-                config_block(initial_config).map_err(ManagerApiError::InvalidSelection)?,
-                NewBlock::visible(BlockPayload::Text {
-                    role: Role::User,
-                    content: message_text,
-                    queued_from: None,
-                }),
-            ];
-            let (conversation, ids) = store
-                .create_conversation_with_blocks(&project_id, &batch)
-                .map_err(|err| ManagerApiError::from_store(&err))?;
-            let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
-            Ok(SendManagerMessageResponse {
-                conversation_id: conversation.id.as_i64(),
-                block_id: block_id.as_i64(),
-                queued: false,
-            })
-        }
-        Some(raw_cid) => {
-            ensure_project_exists(store, &project_id)?;
-            append_or_queue_user_message(
-                store,
-                &project_id,
-                ConversationId::new(raw_cid),
-                &message_text,
-                &selection,
-            )
+    let response = run_storage(&context.store, move |store| {
+        let models = store
+            .list_catalog_models()
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        validate_selection(
+            &models,
+            selection.harness,
+            selection.model.as_deref(),
+            selection.reasoning_effort,
+        )
+        .map_err(ManagerApiError::InvalidSelection)?;
+        match conversation_id {
+            None => {
+                let initial_config = resolve_config(
+                    &models,
+                    None,
+                    selection.harness,
+                    selection.model.as_deref(),
+                    selection.reasoning_effort,
+                )
+                .map_err(ManagerApiError::InvalidSelection)?;
+                let batch = [
+                    config_block(initial_config).map_err(ManagerApiError::InvalidSelection)?,
+                    NewBlock::visible(BlockPayload::Text {
+                        role: Role::User,
+                        content: message_text,
+                        queued_from: None,
+                    }),
+                ];
+                let (conversation, ids) = store
+                    .create_conversation_with_blocks(&project_id, &batch)
+                    .map_err(|err| ManagerApiError::from_store(&err))?;
+                let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
+                Ok(SendManagerMessageResponse {
+                    conversation_id: conversation.id.as_i64(),
+                    block_id: block_id.as_i64(),
+                    queued: false,
+                })
+            }
+            Some(raw_cid) => {
+                ensure_project_exists(store, &project_id)?;
+                append_or_queue_user_message(
+                    store,
+                    &models,
+                    &project_id,
+                    ConversationId::new(raw_cid),
+                    &message_text,
+                    &selection,
+                )
+            }
         }
     })
     .await?;
@@ -351,19 +433,22 @@ pub async fn update_settings(
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
     Json(payload): Json<UpdateManagerSettingsRequest>,
 ) -> Result<Json<ManagerConversationSettingsDto>, ManagerApiError> {
-    let validated = resolve_config(
-        None,
-        Some(payload.harness),
-        Some(&payload.model),
-        Some(payload.reasoning_effort),
-    )
-    .map_err(ManagerApiError::InvalidSelection)?;
-    let block = config_block(validated.clone()).map_err(ManagerApiError::InvalidSelection)?;
     let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
-    let dto = config_to_dto(validated);
 
-    run_storage(&context.store, move |store| {
+    let dto = run_storage(&context.store, move |store| {
+        let models = store
+            .list_catalog_models()
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let validated = resolve_config(
+            &models,
+            None,
+            Some(payload.harness),
+            Some(&payload.model),
+            Some(payload.reasoning_effort),
+        )
+        .map_err(ManagerApiError::InvalidSelection)?;
+        let block = config_block(validated.clone()).map_err(ManagerApiError::InvalidSelection)?;
         ensure_project_exists(store, &project_id)?;
         let conversation = load_project_conversation(store, &project_id, conv_id)?;
         let ids = store
@@ -372,7 +457,7 @@ pub async fn update_settings(
         if ids.is_empty() {
             return Err(ManagerApiError::Storage);
         }
-        Ok(())
+        Ok(config_to_dto(validated))
     })
     .await?;
 
@@ -384,13 +469,6 @@ pub async fn fork_conversation(
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
     Json(payload): Json<ForkManagerContinuationRequest>,
 ) -> Result<(StatusCode, Json<ForkManagerConversationResponse>), ManagerApiError> {
-    validate_selection(
-        payload.harness,
-        payload.model.as_deref(),
-        payload.reasoning_effort,
-    )
-    .map_err(ManagerApiError::InvalidSelection)?;
-
     let fork_plan = parse_fork_request(payload.kind)?;
     let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
@@ -401,13 +479,23 @@ pub async fn fork_conversation(
     };
 
     let (forked, appended_ids) = run_storage(&context.store, move |store| {
+        let models = store
+            .list_catalog_models()
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        validate_selection(
+            &models,
+            selection.harness,
+            selection.model.as_deref(),
+            selection.reasoning_effort,
+        )
+        .map_err(ManagerApiError::InvalidSelection)?;
         ensure_project_exists(store, &project_id)?;
         let parent = load_project_conversation(store, &project_id, conv_id)?;
         let parent_blocks = store
             .list_blocks(parent.id)
             .map_err(|err| ManagerApiError::from_store(&err))?;
         let continuation =
-            build_fork_continuation(parent.id, &parent_blocks, fork_plan, &selection)?;
+            build_fork_continuation(&models, parent.id, &parent_blocks, fork_plan, &selection)?;
         store
             .fork_continuation(parent.id, continuation)
             .map_err(|err| ManagerApiError::from_store(&err))
@@ -511,6 +599,7 @@ fn parse_fork_request(
 }
 
 fn build_fork_continuation(
+    models: &[CatalogModel],
     parent_id: ConversationId,
     parent_blocks: &[Block],
     plan: ParsedForkPlan,
@@ -561,6 +650,7 @@ fn build_fork_continuation(
             active_conversation_config(&parent_blocks[..prefix_len])
         });
         let resolved = resolve_config(
+            models,
             existing_config.as_ref(),
             selection.harness,
             selection.model.as_deref(),
@@ -610,6 +700,7 @@ fn build_fork_continuation(
 
 fn append_or_queue_user_message(
     store: &SqliteStore,
+    models: &[CatalogModel],
     project_id: &ProjectId,
     conv_id: ConversationId,
     content: &str,
@@ -625,6 +716,7 @@ fn append_or_queue_user_message(
         if has_config_override {
             let existing_config = active_conversation_config(&blocks);
             let resolved = resolve_config(
+                models,
                 existing_config.as_ref(),
                 selection.harness,
                 selection.model.as_deref(),

@@ -526,4 +526,28 @@ pub const MIGRATIONS: &[Migration] = &[
         ALTER TABLE block_conversation_config_next RENAME TO block_conversation_config;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(17),
+        name: "create_manager_catalog_tables",
+        sql: "CREATE TABLE manager_catalog_models (
+            harness TEXT NOT NULL CHECK (harness IN ('cc', 'agy', 'pi')),
+            model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
+            name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+            context TEXT CHECK (context IS NULL OR length(trim(context)) > 0),
+            default_effort TEXT NOT NULL CHECK (default_effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum')),
+            sort_order INTEGER NOT NULL CHECK (sort_order >= 0),
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (harness, model_id)
+        ) STRICT;
+        CREATE TABLE manager_catalog_model_efforts (
+            harness TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            effort TEXT NOT NULL CHECK (effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum')),
+            sort_order INTEGER NOT NULL CHECK (sort_order >= 0),
+            PRIMARY KEY (harness, model_id, effort),
+            FOREIGN KEY (harness, model_id) REFERENCES manager_catalog_models(harness, model_id) ON DELETE CASCADE
+        ) STRICT;
+        CREATE INDEX idx_manager_catalog_models_order ON manager_catalog_models(harness, sort_order, model_id);",
+        disables_foreign_keys: false,
+    },
 ];

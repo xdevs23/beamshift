@@ -425,6 +425,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "beamshift-agent-protocol",
  "beamshift-clipboard-shim",
  "beamshift-contracts",
  "beamshift-core",

@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::error;
 
+use crate::agentd_bridge::{self, AgentdBroker};
 use crate::api;
 use crate::assets;
 use crate::attachments_api;
@@ -59,6 +60,7 @@ pub struct ServerContext {
     pub bus: Arc<ChangeHub>,
     pub clipboard: Arc<ClipboardBroker>,
     pub mcp_auth: Arc<McpTokenBroker>,
+    pub agentd: Arc<AgentdBroker>,
     pub vm_files: Arc<VmFileBroker>,
     pub file_shares: Arc<FileShareBroker>,
     pub dashboard: Arc<DashboardHub>,
@@ -216,6 +218,7 @@ fn vm_bridge_routes() -> Router<Arc<ServerContext>> {
             "/api/vm-files/telemetry/{request_id}",
             post(vm_files::receive_telemetry_results),
         )
+        .route("/api/agentd/connect", get(agentd_bridge::connect_ws))
         .route(
             "/mcp",
             post(mcp_server::handle_post).get(mcp_server::method_not_allowed),
@@ -304,6 +307,10 @@ fn board_routes() -> Router<Arc<ServerContext>> {
 fn manager_routes() -> Router<Arc<ServerContext>> {
     Router::new()
         .route("/api/manager/catalog", get(manager_api::get_catalog))
+        .route(
+            "/api/manager/catalog/refresh",
+            post(manager_api::refresh_catalog),
+        )
         .route(
             "/api/projects/{id}/manager",
             get(manager_api::get_conversation),

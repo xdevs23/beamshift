@@ -62,7 +62,9 @@ pub struct HostDiskVitals {
 pub struct VitalsHistoryPoint {
     pub timestamp_ms: i64,
     pub cpu_percent: f64,
+    pub cpu_temp_celsius: Option<f64>,
     pub memory_percent: f64,
+    pub memory_used_bytes: u64,
     pub net_rx_bps: u64,
     pub net_tx_bps: u64,
     pub disk_read_bps: u64,
@@ -77,6 +79,7 @@ pub struct HostVitalsSnapshot {
     pub memory: HostMemoryVitals,
     pub network: HostNetworkVitals,
     pub disk: HostDiskVitals,
+    pub history_capacity: u32,
     pub history: Vec<VitalsHistoryPoint>,
 }
 

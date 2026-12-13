@@ -32,7 +32,7 @@ use crate::scratch::ProjectRoots;
 use crate::vm_files::TelemetryProbeOutcome;
 use crate::vms::{self, RunningVmRecord};
 use vitals::{
-    ModernUxdState, RawHostVitals, VitalsCollector, read_raw_host_vitals, run_modern_uxd_listener,
+    BaseHostVitals, ModernUxdState, VitalsCollector, read_raw_host_vitals, run_modern_uxd_listener,
 };
 use vm_obs::{
     RawVmHostData, VmAssembleInputs, VmCpuTracker, assemble_vm_records, read_raw_vm_host_data,
@@ -52,12 +52,13 @@ struct HubState {
     next_gen: u64,
     active_gen: Option<u64>,
     poller: Option<ActivePoller>,
+    vitals_shutdown: Option<CancellationToken>,
+    latest_vitals: Option<watch::Receiver<Option<BaseHostVitals>>>,
+    shut_down: bool,
 }
 
 pub struct DashboardHub {
     state: Mutex<HubState>,
-    vitals: Arc<Mutex<VitalsCollector>>,
-    modern_uxd: Arc<Mutex<ModernUxdState>>,
     vm_cpu: Arc<Mutex<VmCpuTracker>>,
     latest: watch::Sender<Option<Arc<DashboardSnapshot>>>,
     tasks: TaskTracker,
@@ -74,31 +75,79 @@ impl DashboardHub {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(HubState::default()),
-            vitals: Arc::new(Mutex::new(VitalsCollector::default())),
-            modern_uxd: Arc::new(Mutex::new(ModernUxdState::default())),
             vm_cpu: Arc::new(Mutex::new(VmCpuTracker::default())),
             latest: watch::Sender::new(None),
             tasks: TaskTracker::new(),
         }
     }
 
+    pub fn start_background_vitals(&self, shutdown: &CancellationToken) {
+        let mut state = lock_unpoison(&self.state);
+        if state.shut_down || state.vitals_shutdown.is_some() || self.tasks.is_closed() {
+            return;
+        }
+        let child = shutdown.child_token();
+        let (vitals_tx, vitals_rx) = watch::channel(None);
+        state.vitals_shutdown = Some(child.clone());
+        state.latest_vitals = Some(vitals_rx);
+        drop(self.tasks.spawn(async move {
+            run_background_vitals(vitals_tx, child).await;
+        }));
+    }
+
     pub fn latest_snapshot(&self) -> Option<Arc<DashboardSnapshot>> {
         self.latest.borrow().clone()
+    }
+
+    fn subscribe_vitals(&self) -> Option<watch::Receiver<Option<BaseHostVitals>>> {
+        let state = lock_unpoison(&self.state);
+        if state.shut_down {
+            return None;
+        }
+        state.latest_vitals.clone()
+    }
+
+    async fn latest_host_vitals(
+        &self,
+        shutdown: &CancellationToken,
+    ) -> Result<BaseHostVitals, StatusCode> {
+        if shutdown.is_cancelled() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let mut rx = self
+            .subscribe_vitals()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let current = rx.borrow_and_update().clone();
+        if rx.has_changed().is_err() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if let Some(snapshot) = current {
+            return Ok(snapshot);
+        }
+        let ready = tokio::select! {
+            () = shutdown.cancelled() => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            result = rx.wait_for(Option::is_some) => result,
+        };
+        ready
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
     }
 
     pub fn subscribe(self: &Arc<Self>, context: Arc<ServerContext>) -> DashboardSubscription {
         let rx = self.latest.subscribe();
         let mut state = lock_unpoison(&self.state);
         state.subscribers = state.subscribers.saturating_add(1);
-        let needs_poller = state
-            .poller
-            .as_ref()
-            .is_none_or(|poller| poller.handle.is_finished());
+        let needs_poller = !state.shut_down
+            && !self.tasks.is_closed()
+            && state
+                .poller
+                .as_ref()
+                .is_none_or(|poller| poller.handle.is_finished());
         if needs_poller {
             state.next_gen = state.next_gen.saturating_add(1);
             let session_gen = state.next_gen;
             state.active_gen = Some(session_gen);
-            lock_unpoison(&self.modern_uxd).start_session(session_gen);
             let (stop_tx, stop_rx) = watch::channel(false);
             let hub = Arc::clone(self);
             let handle = self.tasks.spawn(async move {
@@ -114,11 +163,16 @@ impl DashboardHub {
     }
 
     pub async fn shutdown(&self) {
-        let poller = {
+        let (poller, vitals_shutdown) = {
             let mut state = lock_unpoison(&self.state);
+            state.shut_down = true;
             state.active_gen = None;
-            state.poller.take()
+            state.latest_vitals = None;
+            (state.poller.take(), state.vitals_shutdown.take())
         };
+        if let Some(token) = vitals_shutdown {
+            token.cancel();
+        }
         if let Some(poller) = poller
             && poller.stop_tx.send(true).is_err()
         {
@@ -142,18 +196,10 @@ impl DashboardHub {
         }
         let snapshot = {
             let mut vm_cpu = lock_unpoison(&self.vm_cpu);
-            let modern_uxd = lock_unpoison(&self.modern_uxd);
-            let mut collector = lock_unpoison(&self.vitals);
-            assemble_snapshot(
-                inputs,
-                context,
-                &mut vm_cpu,
-                &mut collector,
-                &modern_uxd,
-                true,
-            )
+            assemble_snapshot(inputs, context, &mut vm_cpu)
         };
-        drop(self.latest.send_replace(Some(Arc::new(snapshot))));
+        self.latest
+            .send_modify(|slot| *slot = Some(Arc::new(snapshot)));
         drop(state);
         true
     }
@@ -176,9 +222,7 @@ impl Drop for DashboardSubscription {
                 debug!("dashboard poller had already exited before last subscriber dropped");
             }
             lock_unpoison(&self.hub.vm_cpu).clear();
-            lock_unpoison(&self.hub.modern_uxd).reset_all();
-            lock_unpoison(&self.hub.vitals).clear_history();
-            drop(self.hub.latest.send_replace(None));
+            self.hub.latest.send_modify(|slot| *slot = None);
         }
     }
 }
@@ -189,11 +233,49 @@ struct RawDashboardInputs {
     vm_records: Vec<RunningVmRecord>,
     vm_host_data: Vec<RawVmHostData>,
     vm_probes: Vec<TelemetryProbeOutcome>,
-    raw_vitals: RawHostVitals,
+    vitals: BaseHostVitals,
+}
+
+async fn run_background_vitals(
+    latest_vitals: watch::Sender<Option<BaseHostVitals>>,
+    shutdown: CancellationToken,
+) {
+    let modern_uxd = Arc::new(Mutex::new(ModernUxdState::default()));
+    let modern_uxd_task = run_modern_uxd_listener(Arc::clone(&modern_uxd), shutdown.clone());
+    let sample_task = async {
+        let mut collector = VitalsCollector::default();
+        let mut ticker = interval(DASHBOARD_TICK_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                _ = ticker.tick() => {
+                    let raw = tokio::select! {
+                        () = shutdown.cancelled() => break,
+                        result = task::spawn_blocking(read_raw_host_vitals) => match result {
+                            Ok(raw) => raw,
+                            Err(err) => {
+                                error!(%err, "background host vitals collection task failed");
+                                continue;
+                            }
+                        }
+                    };
+                    let timestamp_ms = unix_millis_now();
+                    let snapshot = {
+                        let modern_uxd = lock_unpoison(&modern_uxd);
+                        collector.build_snapshot(timestamp_ms, &raw, &modern_uxd)
+                    };
+                    latest_vitals.send_modify(|slot| *slot = Some(snapshot));
+                }
+            }
+        }
+    };
+    tokio::join!(modern_uxd_task, sample_task);
 }
 
 async fn collect_raw_dashboard_inputs(
     context: &ServerContext,
+    vitals: BaseHostVitals,
 ) -> Result<RawDashboardInputs, StatusCode> {
     let store = Arc::clone(&context.store);
     let (store_data, vm_records) = task::spawn_blocking(move || {
@@ -227,16 +309,16 @@ async fn collect_raw_dashboard_inputs(
     };
 
     let records_for_host = vm_records.clone();
-    let (raw_vitals, vm_host_data) = task::spawn_blocking(move || {
-        let raw_vitals = read_raw_host_vitals();
-        let vm_host_data = read_raw_vm_host_data(&records_for_host, raw_vitals.uptime_seconds);
-        (raw_vitals, vm_host_data)
-    })
-    .await
-    .map_err(|err| {
-        error!(%err, "dashboard host vitals collection task failed");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let vm_host_data = if records_for_host.is_empty() {
+        Vec::new()
+    } else {
+        task::spawn_blocking(move || read_raw_vm_host_data(&records_for_host))
+            .await
+            .map_err(|err| {
+                error!(%err, "dashboard VM host metrics collection task failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?
+    };
 
     Ok(RawDashboardInputs {
         store_data,
@@ -244,7 +326,7 @@ async fn collect_raw_dashboard_inputs(
         vm_records,
         vm_host_data,
         vm_probes,
-        raw_vitals,
+        vitals,
     })
 }
 
@@ -252,9 +334,6 @@ fn assemble_snapshot(
     inputs: RawDashboardInputs,
     context: &ServerContext,
     vm_cpu: &mut VmCpuTracker,
-    collector: &mut VitalsCollector,
-    modern_uxd: &ModernUxdState,
-    record_history: bool,
 ) -> DashboardSnapshot {
     let vms = assemble_vm_records(
         VmAssembleInputs {
@@ -272,14 +351,8 @@ fn assemble_snapshot(
         .iter()
         .filter_map(|vm| vm.host_rss_bytes)
         .fold(0_u64, u64::saturating_add);
+    let vitals = inputs.vitals.into_snapshot(vms_rss_bytes);
     let timestamp_ms = unix_millis_now();
-    let vitals = collector.build_snapshot(
-        timestamp_ms,
-        vms_rss_bytes,
-        &inputs.raw_vitals,
-        modern_uxd,
-        record_history,
-    );
     let attention = build_attention_summary(&inputs.store_data, &inputs.tabs, &vms);
     DashboardSnapshot {
         timestamp_ms,
@@ -290,15 +363,32 @@ fn assemble_snapshot(
 }
 
 async fn wait_for_stop(stop_rx: &mut watch::Receiver<bool>, shutdown: &CancellationToken) {
-    if *stop_rx.borrow() || shutdown.is_cancelled() {
-        return;
-    }
     tokio::select! {
         () = shutdown.cancelled() => {}
-        changed = stop_rx.changed() => {
-            if changed.is_ok() && !*stop_rx.borrow() {
-                std::future::pending::<()>().await;
+        stopped = stop_rx.wait_for(|&stopped| stopped) => {
+            if stopped.is_err() {
+                debug!("dashboard poller stop channel closed");
             }
+        }
+    }
+}
+
+async fn publish_poller_tick(
+    hub: &DashboardHub,
+    context: &ServerContext,
+    session_gen: u64,
+    vitals: BaseHostVitals,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    let collected = tokio::select! {
+        () = wait_for_stop(stop_rx, &context.shutdown) => return false,
+        result = collect_raw_dashboard_inputs(context, vitals) => result,
+    };
+    match collected {
+        Ok(inputs) => hub.commit_poller_snapshot(session_gen, context, inputs),
+        Err(status) => {
+            warn!(%status, "dashboard snapshot collection failed");
+            true
         }
     }
 }
@@ -309,38 +399,35 @@ async fn run_dashboard_poller(
     session_gen: u64,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let modern_uxd_task = run_modern_uxd_listener(
-        Arc::clone(&hub.modern_uxd),
-        session_gen,
-        stop_rx.clone(),
-        context.shutdown.clone(),
-    );
-    let sample_task = async {
-        let mut ticker = interval(DASHBOARD_TICK_INTERVAL);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                () = wait_for_stop(&mut stop_rx, &context.shutdown) => break,
-                _ = ticker.tick() => {
-                    let collected = tokio::select! {
-                        () = wait_for_stop(&mut stop_rx, &context.shutdown) => break,
-                        result = collect_raw_dashboard_inputs(&context) => result,
-                    };
-                    match collected {
-                        Ok(inputs) => {
-                            if !hub.commit_poller_snapshot(session_gen, &context, inputs) {
-                                break;
-                            }
-                        }
-                        Err(status) => {
-                            warn!(%status, "dashboard snapshot collection failed");
-                        }
-                    }
+    let Some(mut vitals_rx) = hub.subscribe_vitals() else {
+        return;
+    };
+    let initial_vitals = vitals_rx.borrow_and_update().clone();
+    if vitals_rx.has_changed().is_err() {
+        return;
+    }
+    if let Some(vitals) = initial_vitals
+        && !publish_poller_tick(&hub, &context, session_gen, vitals, &mut stop_rx).await
+    {
+        return;
+    }
+    loop {
+        let next_vitals = tokio::select! {
+            () = wait_for_stop(&mut stop_rx, &context.shutdown) => break,
+            changed = vitals_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                match vitals_rx.borrow_and_update().clone() {
+                    Some(vitals) => vitals,
+                    None => continue,
                 }
             }
+        };
+        if !publish_poller_tick(&hub, &context, session_gen, next_vitals, &mut stop_rx).await {
+            break;
         }
-    };
-    tokio::join!(modern_uxd_task, sample_task);
+    }
 }
 
 pub async fn get_dashboard(
@@ -349,18 +436,13 @@ pub async fn get_dashboard(
     if let Some(snapshot) = context.dashboard.latest_snapshot() {
         return Ok(Json((*snapshot).clone()));
     }
-    let inputs = collect_raw_dashboard_inputs(&context).await?;
+    let vitals = context
+        .dashboard
+        .latest_host_vitals(&context.shutdown)
+        .await?;
+    let inputs = collect_raw_dashboard_inputs(&context, vitals).await?;
     let mut local_vm_cpu = VmCpuTracker::default();
-    let mut local_vitals = VitalsCollector::default();
-    let empty_modern_uxd = ModernUxdState::default();
-    let snapshot = assemble_snapshot(
-        inputs,
-        &context,
-        &mut local_vm_cpu,
-        &mut local_vitals,
-        &empty_modern_uxd,
-        false,
-    );
+    let snapshot = assemble_snapshot(inputs, &context, &mut local_vm_cpu);
     Ok(Json(snapshot))
 }
 

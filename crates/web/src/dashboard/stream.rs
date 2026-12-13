@@ -67,6 +67,7 @@ pub(super) struct DashboardSignals {
     pub memory: RwSignal<HostMemoryVitals>,
     pub network: RwSignal<HostNetworkVitals>,
     pub disk: RwSignal<HostDiskVitals>,
+    pub history_capacity: RwSignal<u32>,
     pub history: RwSignal<Vec<VitalsHistoryPoint>>,
     pub attention: RwSignal<WorkspaceAttentionSummary>,
     pub vms: RwSignal<Vec<VmObservabilityRecord>>,
@@ -81,6 +82,7 @@ impl DashboardSignals {
             memory: RwSignal::new(snapshot.vitals.memory),
             network: RwSignal::new(snapshot.vitals.network),
             disk: RwSignal::new(snapshot.vitals.disk),
+            history_capacity: RwSignal::new(snapshot.vitals.history_capacity),
             history: RwSignal::new(snapshot.vitals.history),
             attention: RwSignal::new(snapshot.attention),
             vms: RwSignal::new(snapshot.vms),
@@ -100,6 +102,8 @@ impl DashboardSignals {
             .maybe_update(|cur| replace_if_changed(cur, next.vitals.network));
         self.disk
             .maybe_update(|cur| replace_if_changed(cur, next.vitals.disk));
+        self.history_capacity
+            .maybe_update(|cur| replace_if_changed(cur, next.vitals.history_capacity));
         self.history
             .maybe_update(|cur| replace_if_changed(cur, next.vitals.history));
         self.attention

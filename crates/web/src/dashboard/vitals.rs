@@ -2,6 +2,7 @@
 
 use beamshift_contracts::{
     HostCpuVitals, HostDiskVitals, HostMemoryVitals, HostNetworkVitals, HostSystemPill,
+    VitalsHistoryPoint,
 };
 use leptos::prelude::*;
 
@@ -151,23 +152,92 @@ pub(super) fn HostVitalsGrid(
         })
     });
 
+    let cpu_tooltip = history_tooltip(signals.history, format_cpu_history_tooltip);
+    let mem_tooltip = history_tooltip(signals.history, format_memory_history_tooltip);
+    let net_tooltip = history_tooltip(signals.history, format_network_history_tooltip);
+    let disk_tooltip = history_tooltip(signals.history, format_disk_history_tooltip);
+    let history_capacity = signals.history_capacity.read_only();
+
     view! {
         <section
             aria-label="Host vitals"
             class="grid grid-cols-1 @[36rem]:grid-cols-2 @[56rem]:grid-cols-4 gap-3 max-md:gap-2.5"
         >
-            <CpuVitalCard cpu=signals.cpu series=cpu_series theme=theme />
-            <MemoryVitalCard memory=signals.memory pressure_vms=pressure_vms series=mem_series theme=theme />
-            <NetworkVitalCard network=signals.network series=net_series theme=theme />
-            <DiskVitalCard disk=signals.disk series=disk_series theme=theme />
+            <CpuVitalCard
+                cpu=signals.cpu
+                series=cpu_series
+                history_capacity=history_capacity
+                tooltip_for=cpu_tooltip
+                theme=theme
+            />
+            <MemoryVitalCard
+                memory=signals.memory
+                pressure_vms=pressure_vms
+                series=mem_series
+                history_capacity=history_capacity
+                tooltip_for=mem_tooltip
+                theme=theme
+            />
+            <NetworkVitalCard
+                network=signals.network
+                series=net_series
+                history_capacity=history_capacity
+                tooltip_for=net_tooltip
+                theme=theme
+            />
+            <DiskVitalCard
+                disk=signals.disk
+                series=disk_series
+                history_capacity=history_capacity
+                tooltip_for=disk_tooltip
+                theme=theme
+            />
         </section>
     }
+}
+
+fn history_tooltip(
+    history: RwSignal<Vec<VitalsHistoryPoint>>,
+    format_point: fn(&VitalsHistoryPoint) -> String,
+) -> Callback<usize, Option<String>> {
+    Callback::new(move |index: usize| history.with(|points| points.get(index).map(format_point)))
+}
+
+fn format_cpu_history_tooltip(point: &VitalsHistoryPoint) -> String {
+    let pct = format_whole_percent(point.cpu_percent);
+    match point.cpu_temp_celsius.filter(|temp| temp.is_finite()) {
+        Some(temp) => format!("{pct}% · {temp:.0} °C"),
+        None => format!("{pct}%"),
+    }
+}
+
+fn format_memory_history_tooltip(point: &VitalsHistoryPoint) -> String {
+    let pct = format_whole_percent(point.memory_percent);
+    format!("{pct}% · {}", format_bytes(point.memory_used_bytes))
+}
+
+fn format_network_history_tooltip(point: &VitalsHistoryPoint) -> String {
+    format!(
+        "↓ {} · ↑ {}",
+        format_rate(point.net_rx_bps),
+        format_rate(point.net_tx_bps)
+    )
+}
+
+fn format_disk_history_tooltip(point: &VitalsHistoryPoint) -> String {
+    format!(
+        "R {} · W {}",
+        format_rate(point.disk_read_bps),
+        format_rate(point.disk_write_bps)
+    )
 }
 
 #[component]
 fn CpuVitalCard(
     cpu: RwSignal<HostCpuVitals>,
     series: Signal<Vec<f64>>,
+    history_capacity: ReadSignal<u32>,
+    tooltip_for: Callback<usize, Option<String>>,
     theme: ReadSignal<ThemeMode>,
 ) -> impl IntoView {
     let is_hot = Memo::new(move |_| {
@@ -229,10 +299,12 @@ fn CpuVitalCard(
 
             <SingleSparkline
                 values=series
+                history_capacity=history_capacity
                 max_value=100.0
                 stroke_var="--warn"
                 theme=theme
                 aria_label="CPU usage trend"
+                tooltip_for=tooltip_for
             />
 
             <div class="mt-auto pt-1 flex items-center justify-between gap-2 text-[11px] text-text-muted font-mono tabular-nums">
@@ -256,6 +328,8 @@ fn MemoryVitalCard(
     memory: RwSignal<HostMemoryVitals>,
     pressure_vms: Memo<usize>,
     series: Signal<Vec<f64>>,
+    history_capacity: ReadSignal<u32>,
+    tooltip_for: Callback<usize, Option<String>>,
     theme: ReadSignal<ThemeMode>,
 ) -> impl IntoView {
     let has_ksm = Memo::new(move |_| memory.with(|data| data.ksm_saved_bytes > 0));
@@ -301,10 +375,12 @@ fn MemoryVitalCard(
 
             <SingleSparkline
                 values=series
+                history_capacity=history_capacity
                 max_value=100.0
                 stroke_var="--info"
                 theme=theme
                 aria_label="Memory usage trend"
+                tooltip_for=tooltip_for
             />
 
             <MemoryMicroBreakdown memory=memory />
@@ -389,6 +465,8 @@ fn MemoryMicroBreakdown(memory: RwSignal<HostMemoryVitals>) -> impl IntoView {
 fn NetworkVitalCard(
     network: RwSignal<HostNetworkVitals>,
     series: Signal<(Vec<f64>, Vec<f64>)>,
+    history_capacity: ReadSignal<u32>,
+    tooltip_for: Callback<usize, Option<String>>,
     theme: ReadSignal<ThemeMode>,
 ) -> impl IntoView {
     view! {
@@ -463,10 +541,12 @@ fn NetworkVitalCard(
 
             <DualSparkline
                 series_pair=series
+                history_capacity=history_capacity
                 color_a="--live"
                 color_b="--warn"
                 theme=theme
                 aria_label="Network traffic trend"
+                tooltip_for=tooltip_for
             />
 
             <div class="mt-auto pt-1 flex items-center justify-between gap-2 text-[11px] text-text-muted font-mono tabular-nums">
@@ -497,6 +577,8 @@ fn NetworkVitalCard(
 fn DiskVitalCard(
     disk: RwSignal<HostDiskVitals>,
     series: Signal<(Vec<f64>, Vec<f64>)>,
+    history_capacity: ReadSignal<u32>,
+    tooltip_for: Callback<usize, Option<String>>,
     theme: ReadSignal<ThemeMode>,
 ) -> impl IntoView {
     view! {
@@ -527,10 +609,12 @@ fn DiskVitalCard(
 
             <DualSparkline
                 series_pair=series
+                history_capacity=history_capacity
                 color_a="--info"
                 color_b="--review"
                 theme=theme
                 aria_label="Disk I/O trend"
+                tooltip_for=tooltip_for
             />
 
             <div class="mt-auto pt-1 flex items-center justify-between gap-2 text-[11px] text-text-muted font-mono tabular-nums">

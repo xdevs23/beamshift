@@ -188,6 +188,8 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let voice_reaper = voice.spawn_idle_reaper(shutdown.clone());
 
     let host_command_tasks = TaskTracker::new();
+    let dashboard = Arc::new(DashboardHub::new());
+    dashboard.start_background_vitals(&shutdown);
     let context = Arc::new(ServerContext {
         data_dir,
         store: Arc::clone(&store),
@@ -202,7 +204,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
         mcp_auth,
         vm_files: Arc::new(VmFileBroker::new()),
         file_shares: Arc::new(FileShareBroker::new()),
-        dashboard: Arc::new(DashboardHub::new()),
+        dashboard,
         local_attachments,
         opening_tabs,
         voice,
@@ -214,13 +216,34 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let vm_bridge_server =
         vm_bridge_listener.map(|bridge| bridge.spawn(Arc::clone(&context), shutdown.clone()));
     let router = build_router(Arc::clone(&context));
-
     log_server_listening(local_addr, tls_config.is_some(), &store, status);
 
     let serve_result = serve_router(listener, tls_config, router, shutdown.clone()).await;
     shutdown.cancel();
 
-    clipboard.clear_pending();
+    shutdown_background_tasks(
+        &context,
+        daemon_event_relay,
+        change_bridge,
+        voice_reaper,
+        vm_bridge_server,
+        shutdown_watcher,
+        host_command_tasks,
+    )
+    .await;
+    serve_result
+}
+
+async fn shutdown_background_tasks(
+    context: &ServerContext,
+    daemon_event_relay: task::JoinHandle<()>,
+    change_bridge: task::JoinHandle<()>,
+    voice_reaper: task::JoinHandle<()>,
+    vm_bridge_server: Option<task::JoinHandle<()>>,
+    shutdown_watcher: task::JoinHandle<()>,
+    host_command_tasks: TaskTracker,
+) {
+    context.clipboard.clear_pending();
     context.dashboard.shutdown().await;
     context.vm_files.shutdown().await;
     join_background_task(daemon_event_relay, "terminal daemon event").await;
@@ -231,7 +254,6 @@ async fn run(args: Args) -> Result<(), ServerError> {
     }
     join_background_task(shutdown_watcher, "shutdown signal watcher").await;
     drain_task_tracker(host_command_tasks, "host command decision").await;
-    serve_result
 }
 
 fn log_server_listening(

@@ -19,7 +19,7 @@ use nix::fcntl::OFlag;
 use nix::unistd::{SysconfVar, sysconf};
 use tracing::warn;
 
-use super::vitals::parse_proc_kib_field;
+use super::vitals::{parse_proc_kib_field, read_host_uptime_seconds};
 use crate::fs_browse;
 use crate::mcp_auth::McpTokenBroker;
 use crate::routes::ServerContext;
@@ -241,8 +241,9 @@ fn confine_existing_path(candidate: &Path, canonical_root: &Path) -> Option<Path
     canonical.starts_with(canonical_root).then_some(canonical)
 }
 
-pub fn read_raw_vm_host_data(records: &[RunningVmRecord], host_uptime: u64) -> Vec<RawVmHostData> {
+pub fn read_raw_vm_host_data(records: &[RunningVmRecord]) -> Vec<RawVmHostData> {
     let sampled_at = Instant::now();
+    let host_uptime = read_host_uptime_seconds();
     let trusted_roots = resolve_trusted_vm_roots();
 
     records

@@ -16,14 +16,13 @@ use nix::unistd::{SysconfVar, sysconf};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::watch;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 const KIB_BYTES: u64 = 1024;
 const SECTOR_BYTES: u64 = 512;
-const HISTORY_CAPACITY: usize = 60;
+pub(super) const HISTORY_CAPACITY: usize = 60;
 const MODERN_UXD_SOCKET_NAME: &str = "modern-uxd.sock";
 const MODERN_UXD_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MODERN_UXD_STALE_AFTER: Duration = Duration::from_secs(5);
@@ -33,7 +32,6 @@ const MAX_MODERN_UXD_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Default)]
 pub struct ModernUxdState {
-    session_gen: Option<u64>,
     connected: bool,
     last_event_at: Option<Instant>,
     cpu: Option<ModernUxdCpu>,
@@ -44,32 +42,11 @@ pub struct ModernUxdState {
 }
 
 impl ModernUxdState {
-    pub fn start_session(&mut self, session_gen: u64) {
-        self.clear_fields();
-        self.session_gen = Some(session_gen);
+    fn mark_connected(&mut self) {
+        self.connected = true;
     }
 
-    pub fn reset_all(&mut self) {
-        self.clear_fields();
-        self.session_gen = None;
-    }
-
-    fn reset_if_gen(&mut self, session_gen: u64) {
-        if self.session_gen == Some(session_gen) {
-            self.clear_fields();
-        }
-    }
-
-    fn mark_connected_if_gen(&mut self, session_gen: u64) {
-        if self.session_gen == Some(session_gen) {
-            self.connected = true;
-        }
-    }
-
-    fn apply_event_if_gen(&mut self, session_gen: u64, event: ModernUxdEvent, now: Instant) {
-        if self.session_gen != Some(session_gen) {
-            return;
-        }
+    fn apply_event(&mut self, event: ModernUxdEvent, now: Instant) {
         self.connected = true;
         self.last_event_at = Some(now);
         match event {
@@ -195,50 +172,31 @@ struct ModernUxdSystem {
 
 pub async fn run_modern_uxd_listener(
     state: Arc<Mutex<ModernUxdState>>,
-    session_gen: u64,
-    mut stop_rx: watch::Receiver<bool>,
     shutdown: CancellationToken,
 ) {
     loop {
-        if *stop_rx.borrow() || shutdown.is_cancelled() {
+        if shutdown.is_cancelled() {
             break;
         }
         if let Some(socket_path) = modern_uxd_socket_path() {
-            run_modern_uxd_session(&socket_path, &state, session_gen, &mut stop_rx, &shutdown)
-                .await;
+            run_modern_uxd_session(&socket_path, &state, &shutdown).await;
         }
-        lock_unpoison(&state).reset_if_gen(session_gen);
+        lock_unpoison(&state).clear_fields();
         tokio::select! {
-            () = wait_for_listener_stop(&mut stop_rx, &shutdown) => break,
+            () = shutdown.cancelled() => break,
             () = sleep(MODERN_UXD_RETRY_DELAY) => {}
         }
     }
-    lock_unpoison(&state).reset_if_gen(session_gen);
-}
-
-async fn wait_for_listener_stop(stop_rx: &mut watch::Receiver<bool>, shutdown: &CancellationToken) {
-    if *stop_rx.borrow() || shutdown.is_cancelled() {
-        return;
-    }
-    tokio::select! {
-        () = shutdown.cancelled() => {}
-        changed = stop_rx.changed() => {
-            if changed.is_ok() && !*stop_rx.borrow() {
-                std::future::pending::<()>().await;
-            }
-        }
-    }
+    lock_unpoison(&state).clear_fields();
 }
 
 async fn run_modern_uxd_session(
     socket_path: &Path,
     state: &Arc<Mutex<ModernUxdState>>,
-    session_gen: u64,
-    stop_rx: &mut watch::Receiver<bool>,
     shutdown: &CancellationToken,
 ) {
     let stream = tokio::select! {
-        () = wait_for_listener_stop(stop_rx, shutdown) => return,
+        () = shutdown.cancelled() => return,
         connected = UnixStream::connect(socket_path) => match connected {
             Ok(stream) => stream,
             Err(err) => {
@@ -275,7 +233,7 @@ async fn run_modern_uxd_session(
         line.clear();
         let mut limited = (&mut reader).take(read_limit);
         let read_result = tokio::select! {
-            () = wait_for_listener_stop(stop_rx, shutdown) => break,
+            () = shutdown.cancelled() => break,
             bytes = limited.read_line(&mut line) => bytes,
         };
         match read_result {
@@ -289,7 +247,7 @@ async fn run_modern_uxd_session(
                 if trimmed.is_empty() {
                     continue;
                 }
-                if !handle_modern_uxd_line(trimmed, state, session_gen) {
+                if !handle_modern_uxd_line(trimmed, state) {
                     break;
                 }
             }
@@ -301,11 +259,7 @@ async fn run_modern_uxd_session(
     }
 }
 
-fn handle_modern_uxd_line(
-    trimmed: &str,
-    state: &Arc<Mutex<ModernUxdState>>,
-    session_gen: u64,
-) -> bool {
+fn handle_modern_uxd_line(trimmed: &str, state: &Arc<Mutex<ModernUxdState>>) -> bool {
     match serde_json::from_str::<ModernUxdMessage>(trimmed) {
         Ok(ModernUxdMessage::Error { error }) => {
             warn!(%error, "modern-uxd returned an error response");
@@ -313,18 +267,18 @@ fn handle_modern_uxd_line(
         }
         Ok(ModernUxdMessage::Notification { method, params }) => {
             if method.as_deref().is_none_or(|name| name == "event") {
-                lock_unpoison(state).apply_event_if_gen(session_gen, params, Instant::now());
+                lock_unpoison(state).apply_event(params, Instant::now());
             }
             true
         }
         Ok(ModernUxdMessage::Event(event)) => {
-            lock_unpoison(state).apply_event_if_gen(session_gen, event, Instant::now());
+            lock_unpoison(state).apply_event(event, Instant::now());
             true
         }
         Ok(ModernUxdMessage::ResultAck { id, result }) => {
             if id == MODERN_UXD_SUBSCRIBE_ID {
                 debug!(id, %result, "modern-uxd acknowledged subscribe");
-                lock_unpoison(state).mark_connected_if_gen(session_gen);
+                lock_unpoison(state).mark_connected();
             }
             true
         }
@@ -375,7 +329,7 @@ pub struct RawHostVitals {
     net_connected: bool,
     disk_counters: Option<DiskCounters>,
     disk_pressure_avg10: f64,
-    pub uptime_seconds: u64,
+    uptime_seconds: u64,
     running_threads: u64,
     total_threads: u64,
     process_count: u64,
@@ -423,6 +377,57 @@ pub fn read_raw_host_vitals() -> RawHostVitals {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BaseHostMemory {
+    used_bytes: u64,
+    total_bytes: u64,
+    percent: f64,
+    pressure_avg10: f64,
+    cache_bytes: u64,
+    ksm_saved_bytes: u64,
+}
+
+impl BaseHostMemory {
+    const fn into_wire(self, vms_rss_bytes: u64) -> HostMemoryVitals {
+        HostMemoryVitals {
+            used_bytes: self.used_bytes,
+            total_bytes: self.total_bytes,
+            percent: self.percent,
+            pressure_avg10: self.pressure_avg10,
+            vms_rss_bytes,
+            cache_bytes: self.cache_bytes,
+            ksm_saved_bytes: self.ksm_saved_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct BaseHostVitals {
+    source: VitalsSourceWire,
+    system: HostSystemPill,
+    cpu: HostCpuVitals,
+    memory: BaseHostMemory,
+    network: HostNetworkVitals,
+    disk: HostDiskVitals,
+    history: Vec<VitalsHistoryPoint>,
+}
+
+impl BaseHostVitals {
+    pub(super) fn into_snapshot(self, vms_rss_bytes: u64) -> HostVitalsSnapshot {
+        let history_capacity = u32::try_from(HISTORY_CAPACITY).unwrap_or(u32::MAX);
+        HostVitalsSnapshot {
+            source: self.source,
+            system: self.system,
+            cpu: self.cpu,
+            memory: self.memory.into_wire(vms_rss_bytes),
+            network: self.network,
+            disk: self.disk,
+            history_capacity,
+            history: self.history,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct VitalsCollector {
     prev_cpu: Option<CpuCounters>,
@@ -432,21 +437,18 @@ pub struct VitalsCollector {
 }
 
 impl VitalsCollector {
-    pub fn build_snapshot(
+    pub(super) fn build_snapshot(
         &mut self,
         timestamp_ms: i64,
-        vms_rss_bytes: u64,
         raw: &RawHostVitals,
         modern_uxd: &ModernUxdState,
-        record_history: bool,
-    ) -> HostVitalsSnapshot {
+    ) -> BaseHostVitals {
         let proc_cpu = self.compute_cpu(raw);
-        let proc_memory = HostMemoryVitals {
+        let proc_memory = BaseHostMemory {
             used_bytes: raw.mem_used_bytes,
             total_bytes: raw.mem_total_bytes,
             percent: ratio_percent_u64(raw.mem_used_bytes, raw.mem_total_bytes),
             pressure_avg10: raw.mem_pressure_avg10,
-            vms_rss_bytes,
             cache_bytes: raw.mem_cache_bytes,
             ksm_saved_bytes: raw.ksm_saved_bytes,
         };
@@ -487,28 +489,23 @@ impl VitalsCollector {
         let point = VitalsHistoryPoint {
             timestamp_ms,
             cpu_percent: cpu.usage_percent,
+            cpu_temp_celsius: cpu.temp_celsius,
             memory_percent: memory.percent,
+            memory_used_bytes: memory.used_bytes,
             net_rx_bps: network.download_bytes_per_sec,
             net_tx_bps: network.upload_bytes_per_sec,
             disk_read_bps: disk.read_bytes_per_sec,
             disk_write_bps: disk.write_bytes_per_sec,
         };
 
-        if record_history {
-            if self.history.len() >= HISTORY_CAPACITY {
-                self.history.rotate_left(1);
-                self.history.truncate(HISTORY_CAPACITY - 1);
-            }
-            self.history.push_back(point);
+        if self.history.len() == HISTORY_CAPACITY && self.history.pop_front().is_none() {
+            warn!("vitals history ring buffer could not evict oldest sample");
         }
+        self.history.push_back(point);
 
-        let history = if self.history.is_empty() {
-            vec![point]
-        } else {
-            self.history.iter().copied().collect()
-        };
+        let history = self.history.iter().copied().collect();
 
-        HostVitalsSnapshot {
+        BaseHostVitals {
             source,
             system,
             cpu,
@@ -517,13 +514,6 @@ impl VitalsCollector {
             disk,
             history,
         }
-    }
-
-    pub fn clear_history(&mut self) {
-        self.history.clear();
-        self.prev_cpu = None;
-        self.prev_net = None;
-        self.prev_disk = None;
     }
 
     fn compute_cpu(&mut self, raw: &RawHostVitals) -> HostCpuVitals {
@@ -629,7 +619,7 @@ fn merge_cpu(base: HostCpuVitals, overlay: Option<&ModernUxdCpu>) -> HostCpuVita
     }
 }
 
-fn merge_memory(base: HostMemoryVitals, overlay: Option<&ModernUxdMemory>) -> HostMemoryVitals {
+fn merge_memory(base: BaseHostMemory, overlay: Option<&ModernUxdMemory>) -> BaseHostMemory {
     let Some(ext) = overlay else {
         return base;
     };
@@ -643,7 +633,7 @@ fn merge_memory(base: HostMemoryVitals, overlay: Option<&ModernUxdMemory>) -> Ho
         }
         _ => (base.used_bytes, base.total_bytes, base.percent),
     };
-    HostMemoryVitals {
+    BaseHostMemory {
         used_bytes,
         total_bytes,
         percent,
@@ -651,7 +641,6 @@ fn merge_memory(base: HostMemoryVitals, overlay: Option<&ModernUxdMemory>) -> Ho
             .pressure_avg10
             .filter(|value| value.is_finite())
             .unwrap_or(base.pressure_avg10),
-        vms_rss_bytes: base.vms_rss_bytes,
         cache_bytes: ext.cache_bytes.unwrap_or(base.cache_bytes),
         ksm_saved_bytes: base.ksm_saved_bytes,
     }
@@ -727,7 +716,7 @@ fn host_page_size() -> Option<u64> {
     })
 }
 
-fn read_host_uptime_seconds() -> u64 {
+pub(super) fn read_host_uptime_seconds() -> u64 {
     let Ok(raw) = fs::read_to_string("/proc/uptime") else {
         return 0;
     };

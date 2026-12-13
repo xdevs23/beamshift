@@ -129,6 +129,8 @@ struct ActionCtx {
     pinned_to_bottom: RwSignal<bool>,
     set_sending: WriteSignal<bool>,
     set_stopping: WriteSignal<bool>,
+    set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
+    set_catalog_refreshing: WriteSignal<bool>,
     set_local_refresh: WriteSignal<u64>,
     show_toast: Callback<(String, bool)>,
 }
@@ -151,6 +153,7 @@ impl ActionCtx {
         });
 
         let (catalog, set_catalog) = signal(Option::<ManagerCatalogResponse>::None);
+        let (catalog_refreshing, set_catalog_refreshing) = signal(false);
         let (snapshot, set_snapshot) = signal(Option::<ManagerConversationResponse>::None);
         let (local_refresh, set_local_refresh) = signal(0_u64);
         let (sending, set_sending) = signal(false);
@@ -189,7 +192,7 @@ impl ActionCtx {
             thread_target,
             spine_ui,
         };
-        setup_catalog_loader(set_catalog, model, show_toast);
+        setup_catalog_loader(catalog, set_catalog, ledger_rev, model, show_toast);
         setup_project_reset(project_id, dictation, reset_targets);
         setup_conversation_loader(
             project_id,
@@ -208,6 +211,8 @@ impl ActionCtx {
         let composer = ComposerSignals {
             project_root,
             catalog,
+            catalog_refreshing,
+            selected_harness: model.harness,
             selected_model_id: model.model_id,
             selected_effort: model.effort,
             model_prefs: model.prefs,
@@ -231,6 +236,8 @@ impl ActionCtx {
             pinned_to_bottom,
             set_sending,
             set_stopping,
+            set_catalog,
+            set_catalog_refreshing,
             set_local_refresh,
             show_toast,
         };
@@ -339,34 +346,48 @@ fn build_transcript_callback(draft_text: RwSignal<String>) -> Callback<String> {
     })
 }
 
-fn setup_catalog_loader(
+fn apply_loaded_catalog(
+    loaded: ManagerCatalogResponse,
     set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
+    model_state: ManagerModelState,
+) {
+    let Some(current_model) = model_state.model_id.try_get_untracked() else {
+        return;
+    };
+    if current_model.is_empty()
+        && let Some(first) = loaded.models.first()
+        && (model_state.set_harness.try_set(first.harness).is_some()
+            || model_state.set_model_id.try_set(first.id.clone()).is_some()
+            || model_state
+                .set_effort
+                .try_set(first.default_effort)
+                .is_some())
+    {
+        return;
+    }
+    if set_catalog.is_disposed() {
+        return;
+    }
+    set_catalog.set(Some(loaded));
+}
+
+fn setup_catalog_loader(
+    catalog: ReadSignal<Option<ManagerCatalogResponse>>,
+    set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
+    ledger_rev: ReadSignal<u64>,
     model_state: ManagerModelState,
     show_toast: Callback<(String, bool)>,
 ) {
-    let load_catalog = Effect::new(move |_| {
+    let load_catalog = Effect::new(move |initialized: Option<bool>| {
+        ledger_rev.track();
+        let catalog_empty = catalog
+            .with_untracked(|current| current.as_ref().is_none_or(|cat| cat.models.is_empty()));
+        if initialized.is_some() && !catalog_empty {
+            return true;
+        }
         spawn_local(async move {
             match api::fetch_manager_catalog().await {
-                Ok(loaded) => {
-                    let Some(current_model) = model_state.model_id.try_get_untracked() else {
-                        return;
-                    };
-                    if current_model.is_empty()
-                        && let Some(first) = loaded.models.first()
-                        && (model_state.set_harness.try_set(first.harness).is_some()
-                            || model_state.set_model_id.try_set(first.id.clone()).is_some()
-                            || model_state
-                                .set_effort
-                                .try_set(first.default_effort)
-                                .is_some())
-                    {
-                        return;
-                    }
-                    if set_catalog.is_disposed() {
-                        return;
-                    }
-                    set_catalog.set(Some(loaded));
-                }
+                Ok(loaded) => apply_loaded_catalog(loaded, set_catalog, model_state),
                 Err(err) => {
                     if model_state.model_id.try_get_untracked().is_some() {
                         show_toast.run((err.to_string(), true));
@@ -374,6 +395,7 @@ fn setup_catalog_loader(
                 }
             }
         });
+        true
     });
     on_cleanup(move || load_catalog.stop());
 }
@@ -692,10 +714,35 @@ impl ActionCtx {
             }
         });
 
+        let set_catalog = self.set_catalog;
+        let catalog_refreshing = self.composer.catalog_refreshing;
+        let set_catalog_refreshing = self.set_catalog_refreshing;
+        let refresh_catalog = Callback::new(move |()| {
+            if catalog_refreshing.get_untracked() {
+                return;
+            }
+            set_catalog_refreshing.set(true);
+            spawn_local(async move {
+                let outcome = api::refresh_manager_catalog().await;
+                if !set_catalog_refreshing.is_disposed() {
+                    set_catalog_refreshing.set(false);
+                }
+                match outcome {
+                    Ok(loaded) => apply_loaded_catalog(loaded, set_catalog, model),
+                    Err(err) => {
+                        if !set_catalog.is_disposed() {
+                            show_toast.run((err.to_string(), true));
+                        }
+                    }
+                }
+            });
+        });
+
         ComposerActions {
             dictation,
             select_model,
             select_effort,
+            refresh_catalog,
             send: self.build_send_callback(),
             stop: self.build_stop_callback(),
             show_toast,

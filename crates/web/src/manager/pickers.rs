@@ -11,7 +11,7 @@ use wasm_bindgen::closure::Closure;
 use web_sys::{Element, EventTarget, HtmlElement, KeyboardEvent};
 
 use crate::client_state::ManagerModelPrefs;
-use crate::icons::{IconCheck, IconClose, IconLayers, IconSearch, IconStar};
+use crate::icons::{IconCheck, IconClose, IconLayers, IconRefreshCw, IconSearch, IconStar};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RailFilter {
@@ -119,9 +119,12 @@ pub fn EffortMeter(level: u8) -> impl IntoView {
 #[component]
 pub fn ModelPickerPopover(
     catalog: ReadSignal<Option<ManagerCatalogResponse>>,
+    catalog_refreshing: ReadSignal<bool>,
+    selected_harness: ReadSignal<ManagerHarnessId>,
     selected_model_id: ReadSignal<String>,
     prefs: RwSignal<ManagerModelPrefs>,
     on_select: Callback<ManagerModelDto>,
+    on_refresh: Callback<()>,
     on_close: Callback<()>,
 ) -> impl IntoView {
     let rail = RwSignal::new(RailFilter::All);
@@ -138,6 +141,10 @@ pub fn ModelPickerPopover(
         {
             web_sys::console::warn_2(&"model search focus failed".into(), &err);
         }
+    });
+
+    let catalog_has_models = Memo::new(move |_| {
+        catalog.with(|cat| cat.as_ref().is_some_and(|item| !item.models.is_empty()))
     });
 
     let harnesses = Memo::new(move |_| {
@@ -192,11 +199,19 @@ pub fn ModelPickerPopover(
         >
             <ModelPickerRail rail=rail hi_index=hi_index harnesses=harnesses />
             <div class="flex-1 min-w-0 flex flex-col min-h-0">
-                <ModelPickerSearch search_ref=search_ref query=query hi_index=hi_index />
+                <ModelPickerSearch
+                    search_ref=search_ref
+                    query=query
+                    hi_index=hi_index
+                    catalog_refreshing=catalog_refreshing
+                    on_refresh=on_refresh
+                />
                 <ModelPickerList
                     sections=sections
+                    catalog_has_models=catalog_has_models
                     rail=rail
                     query=query
+                    selected_harness=selected_harness
                     selected_model_id=selected_model_id
                     prefs=prefs
                     harnesses=harnesses
@@ -204,23 +219,30 @@ pub fn ModelPickerPopover(
                     keyboard_scroll_tick=keyboard_scroll_tick
                     on_select=on_select
                 />
-                <Show when=move || !query.with(|q| q.trim().is_empty())>
-                    <div
-                        class="flex-none px-3.5 py-2 border-t border-divider text-[11.5px] font-medium text-text-muted tabular-nums"
-                        aria-live="polite"
-                    >
-                        {move || {
-                            let count = sections.with(|sec| sec.all.len());
-                            if count == 1 {
-                                String::from("1 match")
-                            } else {
-                                format!("{count} matches")
-                            }
-                        }}
-                    </div>
-                </Show>
+                <ModelPickerMatchCount query=query sections=sections />
             </div>
         </div>
+    }
+}
+
+#[component]
+fn ModelPickerMatchCount(query: RwSignal<String>, sections: Memo<ModelSections>) -> impl IntoView {
+    view! {
+        <Show when=move || !query.with(|q| q.trim().is_empty())>
+            <div
+                class="flex-none px-3.5 py-2 border-t border-divider text-[11.5px] font-medium text-text-muted tabular-nums"
+                aria-live="polite"
+            >
+                {move || {
+                    let count = sections.with(|sec| sec.all.len());
+                    if count == 1 {
+                        String::from("1 match")
+                    } else {
+                        format!("{count} matches")
+                    }
+                }}
+            </div>
+        </Show>
     }
 }
 
@@ -336,6 +358,8 @@ fn ModelPickerSearch(
     search_ref: NodeRef<Input>,
     query: RwSignal<String>,
     hi_index: RwSignal<usize>,
+    catalog_refreshing: ReadSignal<bool>,
+    on_refresh: Callback<()>,
 ) -> impl IntoView {
     view! {
         <div class="flex-none flex items-center gap-2 px-3.5 py-2.5 max-md:px-3 border-b border-divider text-text-muted focus-within:text-text-strong transition-colors">
@@ -367,6 +391,21 @@ fn ModelPickerSearch(
                     <IconClose class="!w-3 !h-3 [stroke-width:2]" />
                 </button>
             </Show>
+            <button
+                type="button"
+                disabled=move || catalog_refreshing.get()
+                aria-label="Refresh models"
+                title="Refresh models"
+                class="w-[24px] h-[24px] rounded-[6px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong disabled:opacity-50 disabled:cursor-default flex-none cursor-pointer transition-colors"
+                on:click=move |_| on_refresh.run(())
+            >
+                <Show
+                    when=move || catalog_refreshing.get()
+                    fallback=|| view! { <IconRefreshCw class="!w-3.5 !h-3.5" /> }
+                >
+                    <IconRefreshCw class="!w-3.5 !h-3.5 animate-spin" />
+                </Show>
+            </button>
         </div>
     }
 }
@@ -374,6 +413,7 @@ fn ModelPickerSearch(
 #[derive(Clone, Copy)]
 struct ModelRowSignals {
     sections: Memo<ModelSections>,
+    selected_harness: ReadSignal<ManagerHarnessId>,
     selected_model_id: ReadSignal<String>,
     prefs: RwSignal<ManagerModelPrefs>,
     hi_index: RwSignal<usize>,
@@ -386,8 +426,10 @@ struct ModelRowSignals {
 #[component]
 fn ModelPickerList(
     sections: Memo<ModelSections>,
+    catalog_has_models: Memo<bool>,
     rail: RwSignal<RailFilter>,
     query: RwSignal<String>,
+    selected_harness: ReadSignal<ManagerHarnessId>,
     selected_model_id: ReadSignal<String>,
     prefs: RwSignal<ManagerModelPrefs>,
     harnesses: Memo<Vec<ManagerHarnessDto>>,
@@ -407,6 +449,7 @@ fn ModelPickerList(
 
     let row_signals = ModelRowSignals {
         sections,
+        selected_harness,
         selected_model_id,
         prefs,
         hi_index,
@@ -431,7 +474,11 @@ fn ModelPickerList(
                 when=move || !is_empty.get()
                 fallback=move || {
                     let empty_text = move || {
-                        if rail.get() == RailFilter::Starred && query.with(|q| q.trim().is_empty()) {
+                        if !catalog_has_models.get() {
+                            "No models discovered yet"
+                        } else if rail.get() == RailFilter::Starred
+                            && query.with(|q| q.trim().is_empty())
+                        {
                             "No starred models"
                         } else {
                             "No matching models"
@@ -448,7 +495,11 @@ fn ModelPickerList(
                     <div class="flex items-baseline gap-1.5 px-2.5 pt-1 pb-1 text-[11.5px] font-medium text-text-muted">
                         <span>"Recent"</span>
                     </div>
-                    <For each=move || recent_models.get() key=|m| format!("r:{}", m.id) let:model>
+                    <For
+                        each=move || recent_models.get()
+                        key=|m| format!("r:{:?}:{}", m.harness, m.id)
+                        let:model
+                    >
                         <ModelPickerRow
                             model=model
                             in_recent=true
@@ -469,7 +520,11 @@ fn ModelPickerList(
                         {move || all_models.with(Vec::len)}
                     </span>
                 </div>
-                <For each=move || all_models.get() key=|m| format!("a:{}", m.id) let:model>
+                <For
+                    each=move || all_models.get()
+                    key=|m| format!("a:{:?}:{}", m.harness, m.id)
+                    let:model
+                >
                     <ModelPickerRow
                         model=model
                         in_recent=false
@@ -496,7 +551,8 @@ fn ModelPickerRow(
     let context_str = StoredValue::new(model.context.clone());
 
     let is_selected = Memo::new(move |_| {
-        model_id.with_value(|id| signals.selected_model_id.with(|sel| sel == id))
+        signals.selected_harness.get() == harness_id
+            && model_id.with_value(|id| signals.selected_model_id.with(|sel| sel == id))
     });
     let is_starred =
         Memo::new(move |_| model_id.with_value(|id| signals.prefs.with(|p| p.is_starred(id))));
@@ -505,7 +561,7 @@ fn ModelPickerRow(
         model_id.with_value(|id| {
             signals
                 .sections
-                .with(|sec| sec.index_of(in_recent, id) == Some(active))
+                .with(|sec| sec.index_of(in_recent, harness_id, id) == Some(active))
         })
     });
 
@@ -544,7 +600,7 @@ fn ModelPickerRow(
                 let idx = model_id.with_value(|id| {
                     signals
                         .sections
-                        .with_untracked(|sec| sec.index_of(in_recent, id))
+                        .with_untracked(|sec| sec.index_of(in_recent, harness_id, id))
                 });
                 if let Some(pos) = idx {
                     signals.hi_index.set(pos);
@@ -786,13 +842,20 @@ impl ModelSections {
         }
     }
 
-    fn index_of(&self, in_recent: bool, model_id: &str) -> Option<usize> {
+    fn index_of(
+        &self,
+        in_recent: bool,
+        harness: ManagerHarnessId,
+        model_id: &str,
+    ) -> Option<usize> {
         if in_recent {
-            self.recent.iter().position(|item| item.id == model_id)
+            self.recent
+                .iter()
+                .position(|item| item.harness == harness && item.id == model_id)
         } else {
             self.all
                 .iter()
-                .position(|item| item.id == model_id)
+                .position(|item| item.harness == harness && item.id == model_id)
                 .map(|idx| self.recent.len() + idx)
         }
     }

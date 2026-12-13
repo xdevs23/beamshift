@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    FsBrowseResponse, FsEntryKind, ManagerCatalogResponse, ManagerModelDto, ReasoningEffortLevel,
+    FsBrowseResponse, FsEntryKind, ManagerCatalogResponse, ManagerHarnessId, ManagerModelDto,
+    ReasoningEffortLevel,
 };
 use leptos::html::{Button, Textarea};
 use leptos::prelude::*;
@@ -32,6 +33,8 @@ pub enum ComposerPopover {
 pub struct ComposerSignals {
     pub project_root: Memo<String>,
     pub catalog: ReadSignal<Option<ManagerCatalogResponse>>,
+    pub catalog_refreshing: ReadSignal<bool>,
+    pub selected_harness: ReadSignal<ManagerHarnessId>,
     pub selected_model_id: ReadSignal<String>,
     pub selected_effort: ReadSignal<ReasoningEffortLevel>,
     pub model_prefs: RwSignal<ManagerModelPrefs>,
@@ -49,6 +52,7 @@ pub struct ComposerActions {
     pub dictation: ManagerDictation,
     pub select_model: Callback<ManagerModelDto>,
     pub select_effort: Callback<ReasoningEffortLevel>,
+    pub refresh_catalog: Callback<()>,
     pub send: Callback<()>,
     pub stop: Callback<()>,
     pub show_toast: Callback<(String, bool)>,
@@ -63,19 +67,7 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
         resize_textarea(&textarea_ref);
     });
 
-    let active_model = Memo::new(move |_| {
-        let wanted = signals.selected_model_id.get();
-        signals.catalog.with(|cat| {
-            cat.as_ref().and_then(|catalog| {
-                catalog
-                    .models
-                    .iter()
-                    .find(|model| model.id == wanted)
-                    .or_else(|| catalog.models.first())
-                    .cloned()
-            })
-        })
-    });
+    let active_model = derive_active_model(signals);
 
     let close_unsupported_effort = Effect::new(move |_| {
         let supports_effort = active_model.with(|m| {
@@ -97,6 +89,7 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
             || !signals.quotes.with(Vec::is_empty)
             || !signals.attached_files.with(Vec::is_empty)
     });
+    let has_model = Memo::new(move |_| !signals.selected_model_id.with(String::is_empty));
 
     let on_keydown = move |event: KeyboardEvent| {
         if event.key() == "Enter"
@@ -107,7 +100,10 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
             && !event.alt_key()
         {
             event.prevent_default();
-            if has_payload.get_untracked() && !signals.sending.get_untracked() {
+            if has_payload.get_untracked()
+                && has_model.get_untracked()
+                && !signals.sending.get_untracked()
+            {
                 actions.send.run(());
             }
         } else if event.key() == "Escape"
@@ -156,6 +152,7 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
                 <ComposerRightBar
                     is_running=signals.is_running
                     has_payload=has_payload
+                    has_model=has_model
                     sending=signals.sending
                     stopping=signals.stopping
                     on_send=actions.send
@@ -164,6 +161,24 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
             </div>
         </div>
     }
+}
+
+fn derive_active_model(signals: ComposerSignals) -> Memo<Option<ManagerModelDto>> {
+    Memo::new(move |_| {
+        let wanted_harness = signals.selected_harness.get();
+        let wanted_id = signals.selected_model_id.get();
+        signals.catalog.with(|cat| {
+            cat.as_ref().and_then(|catalog| {
+                catalog
+                    .models
+                    .iter()
+                    .find(|model| model.harness == wanted_harness && model.id == wanted_id)
+                    .or_else(|| catalog.models.iter().find(|model| model.id == wanted_id))
+                    .or_else(|| catalog.models.first())
+                    .cloned()
+            })
+        })
+    })
 }
 
 fn resize_textarea(textarea_ref: &NodeRef<Textarea>) {
@@ -356,6 +371,7 @@ fn ComposerLeftBar(
                 textarea_ref=textarea_ref
                 on_toggle=Callback::new(move |()| toggle_popover(ComposerPopover::Model))
                 on_select=actions.select_model
+                on_refresh=actions.refresh_catalog
             />
 
             <Show when=move || has_efforts.get()>
@@ -428,6 +444,7 @@ fn ModelTriggerButton(
     textarea_ref: NodeRef<Textarea>,
     on_toggle: Callback<()>,
     on_select: Callback<ManagerModelDto>,
+    on_refresh: Callback<()>,
 ) -> impl IntoView {
     let trigger_ref = NodeRef::<Button>::new();
     let on_pick_model = Callback::new(move |model: ManagerModelDto| {
@@ -459,8 +476,16 @@ fn ModelTriggerButton(
                 <span class="font-semibold text-text-strong truncate max-w-[210px] max-sm:max-w-[118px] min-w-0">
                     {move || {
                         active_model.with(|m| {
-                            m.as_ref()
-                                .map_or_else(|| String::from("Model"), |item| item.name.clone())
+                            if let Some(item) = m.as_ref() {
+                                item.name.clone()
+                            } else if signals
+                                .catalog
+                                .with(|cat| cat.as_ref().is_some_and(|c| c.models.is_empty()))
+                            {
+                                String::from("No models")
+                            } else {
+                                String::from("Select model")
+                            }
                         })
                     }}
                 </span>
@@ -483,9 +508,12 @@ fn ModelTriggerButton(
             <Show when=move || signals.open_popover.get() == ComposerPopover::Model>
                 <ModelPickerPopover
                     catalog=signals.catalog
+                    catalog_refreshing=signals.catalog_refreshing
+                    selected_harness=signals.selected_harness
                     selected_model_id=signals.selected_model_id
                     prefs=signals.model_prefs
                     on_select=on_pick_model
+                    on_refresh=on_refresh
                     on_close=on_close
                 />
             </Show>
@@ -560,6 +588,7 @@ fn EffortTriggerButton(
 fn ComposerRightBar(
     is_running: Memo<bool>,
     has_payload: Memo<bool>,
+    has_model: Memo<bool>,
     sending: ReadSignal<bool>,
     stopping: ReadSignal<bool>,
     on_send: Callback<()>,
@@ -573,7 +602,7 @@ fn ComposerRightBar(
                     view! {
                         <button
                             type="button"
-                            disabled=move || !has_payload.get() || sending.get()
+                            disabled=move || !has_payload.get() || !has_model.get() || sending.get()
                             aria-label="Send message"
                             title="Send message"
                             class="w-8 h-8 rounded-[8px] grid place-items-center bg-brand text-on-brand hover:opacity-90 disabled:bg-hover disabled:text-text-muted disabled:opacity-55 flex-none cursor-pointer disabled:cursor-default transition-all"

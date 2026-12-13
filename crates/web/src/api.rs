@@ -415,6 +415,10 @@ pub async fn fetch_manager_catalog() -> Result<ManagerCatalogResponse, ClientApi
     get_json("/api/manager/catalog").await
 }
 
+pub async fn refresh_manager_catalog() -> Result<ManagerCatalogResponse, ClientApiError> {
+    request_json("POST", "/api/manager/catalog/refresh").await
+}
+
 pub async fn fetch_manager_conversation(
     project_id: &str,
     conversation_id: Option<i64>,

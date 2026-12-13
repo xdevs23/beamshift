@@ -397,6 +397,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "beamshift-clipboard-shim",
  "beamshift-contracts",
  "beamshift-core",
  "beamshift-daemon",
@@ -407,6 +408,7 @@ dependencies = [
  "clap",
  "futures-util",
  "getrandom 0.3.4",
+ "httpdate",
  "hyper",
  "hyper-util",
  "nix",

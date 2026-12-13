@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io::SeekFrom;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,10 +11,10 @@ use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, LOCATION,
-    X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    LOCATION, X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
     CheckPathsRequest, CheckPathsResponse, MAX_CHECK_PATH_BYTES, MAX_CHECK_PATHS_BATCH,
@@ -24,14 +25,20 @@ use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner};
 use beamshift_core::worktree::{WorktreeId, WorktreeStore};
 use beamshift_store::SqliteStore;
 use futures_util::stream;
+use nix::fcntl::OFlag;
 use serde::Deserialize;
-use tokio::fs::File;
+use tokio::fs::{File, OpenOptions};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::task;
 use tokio_util::io::ReaderStream;
 
+use crate::http_ranges::{
+    FileRequestConditions, FileValidators, RangeResolution, ResolvedRange, set_header,
+    unsatisfiable_content_range,
+};
 use crate::routes::ServerContext;
 use crate::scratch_cleanup::load_project_roots;
-use crate::vm_files::VmFileFailure;
+use crate::vm_files::{VmFileFailure, VmFileFetchOutcome, VmFileReadOptions};
 use crate::vms;
 
 const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
@@ -49,6 +56,8 @@ pub struct ServeFileQuery {
 }
 
 pub async fn open_project_file(
+    method: Method,
+    headers: HeaderMap,
     State(context): State<Arc<ServerContext>>,
     Query(query): Query<OpenFileQuery>,
 ) -> Response {
@@ -88,12 +97,13 @@ pub async fn open_project_file(
         },
         Err((host_status, host_msg)) => {
             if let Some(response) =
-                try_stream_from_vm(&context, query.tab.as_deref(), trimmed).await
+                try_stream_from_vm(&context, &method, &headers, query.tab.as_deref(), trimmed).await
             {
                 return response;
             }
             if let Some(response) =
-                try_stream_from_host_tab(&context, query.tab.as_deref(), trimmed).await
+                try_stream_from_host_tab(&context, &method, &headers, query.tab.as_deref(), trimmed)
+                    .await
             {
                 return response;
             }
@@ -317,6 +327,8 @@ fn check_host_paths(cwd: Option<&str>, paths: &[String]) -> Vec<ResolvedPathEntr
 }
 
 pub async fn serve_project_file(
+    method: Method,
+    headers: HeaderMap,
     State(context): State<Arc<ServerContext>>,
     AxumPath((project_id, rel_path)): AxumPath<(String, String)>,
     Query(query): Query<ServeFileQuery>,
@@ -337,10 +349,12 @@ pub async fn serve_project_file(
     };
 
     let force_download = query.download.unwrap_or(0) != 0 || !is_inline_asset(&canonical_target);
-    stream_local_file(canonical_target, force_download).await
+    stream_local_file(canonical_target, force_download, &method, &headers).await
 }
 
 pub async fn serve_worktree_file(
+    method: Method,
+    headers: HeaderMap,
     State(context): State<Arc<ServerContext>>,
     AxumPath((project_id, worktree_id, rel_path)): AxumPath<(String, String, String)>,
     Query(query): Query<ServeFileQuery>,
@@ -361,17 +375,27 @@ pub async fn serve_worktree_file(
     };
 
     let force_download = query.download.unwrap_or(0) != 0 || !is_inline_asset(&canonical_target);
-    stream_local_file(canonical_target, force_download).await
+    stream_local_file(canonical_target, force_download, &method, &headers).await
 }
 
-async fn stream_local_file(canonical_target: PathBuf, force_download: bool) -> Response {
+async fn stream_local_file(
+    canonical_target: PathBuf,
+    force_download: bool,
+    method: &Method,
+    req_headers: &HeaderMap,
+) -> Response {
     let Ok(pre_meta) = tokio::fs::metadata(&canonical_target).await else {
         return text_response(StatusCode::NOT_FOUND, "File not found.");
     };
     if !pre_meta.is_file() {
         return text_response(StatusCode::BAD_REQUEST, "Path is not a regular file.");
     }
-    let Ok(file) = File::open(&canonical_target).await else {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOCTTY).bits())
+        .open(&canonical_target)
+        .await
+    else {
         return text_response(StatusCode::NOT_FOUND, "File not found.");
     };
     let Ok(meta) = file.metadata().await else {
@@ -389,6 +413,15 @@ async fn stream_local_file(canonical_target: PathBuf, force_download: bool) -> R
         );
     }
 
+    let validators = FileValidators::from_metadata(&meta);
+    let conditions = FileRequestConditions::from_request(method, req_headers);
+    if conditions
+        .if_none_match()
+        .is_some_and(|header| validators.matches_if_none_match(header))
+    {
+        return build_not_modified_response(&validators, true);
+    }
+
     let filename = canonical_target
         .file_name()
         .and_then(|value| value.to_str())
@@ -399,17 +432,95 @@ async fn stream_local_file(canonical_target: PathBuf, force_download: bool) -> R
     } else {
         content_type_for_path(&canonical_target)
     };
-    let stream = ReaderStream::with_capacity(file, FILE_STREAM_CHUNK_BYTES);
-    build_file_stream_response(
+    let download_name = force_download.then_some(filename);
+
+    match conditions {
+        FileRequestConditions::Head { .. } => build_file_response(
+            StatusCode::OK,
+            Body::empty(),
+            &FileResponseMeta {
+                content_length: size,
+                content_range: None,
+                content_type,
+                download_filename: download_name,
+                validators: &validators,
+                accept_ranges: true,
+            },
+        ),
+        FileRequestConditions::Get {
+            range: Some(conditional),
+            ..
+        } if conditional
+            .if_range_etag
+            .as_deref()
+            .is_none_or(|expected| validators.matches_if_range_etag(expected)) =>
+        {
+            match conditional.spec.resolve(size) {
+                RangeResolution::NotSatisfiable { total_size } => {
+                    build_range_not_satisfiable_response(total_size, &validators)
+                }
+                RangeResolution::Satisfiable(resolved) => {
+                    serve_local_file_range(file, resolved, content_type, download_name, &validators)
+                        .await
+                }
+            }
+        }
+        FileRequestConditions::Get { .. } => {
+            let stream = ReaderStream::with_capacity(file.take(size), FILE_STREAM_CHUNK_BYTES);
+            build_file_response(
+                StatusCode::OK,
+                Body::from_stream(stream),
+                &FileResponseMeta {
+                    content_length: size,
+                    content_range: None,
+                    content_type,
+                    download_filename: download_name,
+                    validators: &validators,
+                    accept_ranges: true,
+                },
+            )
+        }
+    }
+}
+
+async fn serve_local_file_range(
+    mut file: File,
+    resolved: ResolvedRange,
+    content_type: &'static str,
+    download_name: Option<&str>,
+    validators: &FileValidators,
+) -> Response {
+    let Ok(landed) = file.seek(SeekFrom::Start(resolved.start)).await else {
+        return text_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to seek file for byte range.",
+        );
+    };
+    if landed != resolved.start {
+        return text_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to seek file for byte range.",
+        );
+    }
+    let stream = ReaderStream::with_capacity(file.take(resolved.length), FILE_STREAM_CHUNK_BYTES);
+    build_file_response(
+        StatusCode::PARTIAL_CONTENT,
         Body::from_stream(stream),
-        size,
-        content_type,
-        force_download.then_some(filename),
+        &FileResponseMeta {
+            content_length: resolved.length,
+            content_range: Some(resolved),
+            content_type,
+            download_filename: download_name,
+            validators,
+            accept_ranges: true,
+        },
     )
 }
 
 async fn try_stream_from_host_tab(
     context: &ServerContext,
+    method: &Method,
+    req_headers: &HeaderMap,
     tab_param: Option<&str>,
     path: &str,
 ) -> Option<Response> {
@@ -430,11 +541,13 @@ async fn try_stream_from_host_tab(
         return Some(text_response(StatusCode::NOT_FOUND, "File not found."));
     };
     let force_download = !is_preview_on_click(&canonical_target);
-    Some(stream_local_file(canonical_target, force_download).await)
+    Some(stream_local_file(canonical_target, force_download, method, req_headers).await)
 }
 
 async fn try_stream_from_vm(
     context: &ServerContext,
+    method: &Method,
+    req_headers: &HeaderMap,
     tab_param: Option<&str>,
     path: &str,
 ) -> Option<Response> {
@@ -448,28 +561,85 @@ async fn try_stream_from_vm(
 
     let is_preview = is_preview_on_click(Path::new(path));
     let preview_limit = is_preview.then_some(MAX_PREVIEW_BYTES);
+    let conditions = FileRequestConditions::from_request(method, req_headers);
+    let options = VmFileReadOptions {
+        preview_max_bytes: preview_limit,
+        conditions,
+    };
+
     match context
         .vm_files
-        .fetch_from_vm(&vm_token, path, preview_limit)
+        .fetch_from_vm(&vm_token, path, options)
         .await
     {
-        Ok(head) => {
-            let content_type = if is_preview {
-                content_type_for_path(Path::new(&head.filename))
-            } else {
-                "application/octet-stream"
-            };
-            let download_name = (!is_preview).then_some(head.filename.as_str());
+        Ok(VmFileFetchOutcome::Full(head)) => {
+            let (content_type, download_name) = vm_file_presentation(is_preview, &head.filename);
+            let accept_ranges = head.validators.etag.is_some();
             let body_stream = stream::unfold(head.chunks, |mut rx| async move {
                 rx.recv().await.map(|item| (item, rx))
             });
-            Some(build_file_stream_response(
+            Some(build_file_response(
+                StatusCode::OK,
                 Body::from_stream(body_stream),
-                head.size,
-                content_type,
-                download_name,
+                &FileResponseMeta {
+                    content_length: head.size,
+                    content_range: None,
+                    content_type,
+                    download_filename: download_name,
+                    validators: &head.validators,
+                    accept_ranges,
+                },
             ))
         }
+        Ok(VmFileFetchOutcome::Partial { head, range }) => {
+            let (content_type, download_name) = vm_file_presentation(is_preview, &head.filename);
+            let body_stream = stream::unfold(head.chunks, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            Some(build_file_response(
+                StatusCode::PARTIAL_CONTENT,
+                Body::from_stream(body_stream),
+                &FileResponseMeta {
+                    content_length: range.length,
+                    content_range: Some(range),
+                    content_type,
+                    download_filename: download_name,
+                    validators: &head.validators,
+                    accept_ranges: true,
+                },
+            ))
+        }
+        Ok(VmFileFetchOutcome::Head {
+            size,
+            filename,
+            validators,
+        }) => {
+            let (content_type, download_name) = vm_file_presentation(is_preview, &filename);
+            let accept_ranges = validators.etag.is_some();
+            Some(build_file_response(
+                StatusCode::OK,
+                Body::empty(),
+                &FileResponseMeta {
+                    content_length: size,
+                    content_range: None,
+                    content_type,
+                    download_filename: download_name,
+                    validators: &validators,
+                    accept_ranges,
+                },
+            ))
+        }
+        Ok(VmFileFetchOutcome::NotModified { validators }) => {
+            let accept_ranges = validators.etag.is_some();
+            Some(build_not_modified_response(&validators, accept_ranges))
+        }
+        Ok(VmFileFetchOutcome::RangeNotSatisfiable {
+            total_size,
+            validators,
+        }) => Some(build_range_not_satisfiable_response(
+            total_size,
+            &validators,
+        )),
         Err(failure) => {
             let (status, msg) = failure.to_http();
             Some(text_response(status, msg))
@@ -477,25 +647,104 @@ async fn try_stream_from_vm(
     }
 }
 
-fn build_file_stream_response(
-    body: Body,
-    size: u64,
-    content_type: &'static str,
-    download_filename: Option<&str>,
-) -> Response {
-    let mut headers = HeaderMap::new();
-    let _ct = headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    let _cc = headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    let _nosniff = headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    if let Ok(len_val) = HeaderValue::from_str(&size.to_string()) {
-        let _cl = headers.insert(CONTENT_LENGTH, len_val);
+fn vm_file_presentation(is_preview: bool, filename: &str) -> (&'static str, Option<&str>) {
+    if is_preview {
+        (content_type_for_path(Path::new(filename)), None)
+    } else {
+        ("application/octet-stream", Some(filename))
     }
-    if let Some(filename) = download_filename
+}
+
+struct FileResponseMeta<'a> {
+    content_length: u64,
+    content_range: Option<ResolvedRange>,
+    content_type: &'static str,
+    download_filename: Option<&'a str>,
+    validators: &'a FileValidators,
+    accept_ranges: bool,
+}
+
+fn build_file_response(status: StatusCode, body: Body, meta: &FileResponseMeta<'_>) -> Response {
+    let mut headers = HeaderMap::new();
+    set_header(
+        &mut headers,
+        CONTENT_TYPE,
+        HeaderValue::from_static(meta.content_type),
+    );
+    set_header(
+        &mut headers,
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    set_header(
+        &mut headers,
+        X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if meta.accept_ranges {
+        set_header(
+            &mut headers,
+            ACCEPT_RANGES,
+            HeaderValue::from_static("bytes"),
+        );
+    }
+    if let Ok(len_val) = HeaderValue::from_str(&meta.content_length.to_string()) {
+        set_header(&mut headers, CONTENT_LENGTH, len_val);
+    }
+    if let Some(range) = meta.content_range
+        && let Ok(range_val) = HeaderValue::from_str(&range.content_range_header())
+    {
+        set_header(&mut headers, CONTENT_RANGE, range_val);
+    }
+    meta.validators.apply_headers(&mut headers);
+    if let Some(filename) = meta.download_filename
         && let Some(disp) = content_disposition_attachment(filename)
     {
-        let _cd = headers.insert(CONTENT_DISPOSITION, disp);
+        set_header(&mut headers, CONTENT_DISPOSITION, disp);
     }
-    (StatusCode::OK, headers, body).into_response()
+    (status, headers, body).into_response()
+}
+
+fn build_not_modified_response(validators: &FileValidators, accept_ranges: bool) -> Response {
+    let mut headers = HeaderMap::new();
+    set_header(
+        &mut headers,
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    if accept_ranges {
+        set_header(
+            &mut headers,
+            ACCEPT_RANGES,
+            HeaderValue::from_static("bytes"),
+        );
+    }
+    validators.apply_headers(&mut headers);
+    (StatusCode::NOT_MODIFIED, headers, Body::empty()).into_response()
+}
+
+fn build_range_not_satisfiable_response(total_size: u64, validators: &FileValidators) -> Response {
+    let mut headers = HeaderMap::new();
+    set_header(
+        &mut headers,
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    set_header(
+        &mut headers,
+        X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    set_header(
+        &mut headers,
+        ACCEPT_RANGES,
+        HeaderValue::from_static("bytes"),
+    );
+    if let Ok(range_val) = HeaderValue::from_str(&unsatisfiable_content_range(total_size)) {
+        set_header(&mut headers, CONTENT_RANGE, range_val);
+    }
+    validators.apply_headers(&mut headers);
+    (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response()
 }
 
 enum RedirectTarget {

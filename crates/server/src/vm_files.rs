@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
@@ -15,9 +15,13 @@ use futures_util::StreamExt;
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::time::timeout;
+use tracing::debug;
 use uuid::Uuid;
 
 use crate::clipboard::ClipboardBroker;
+use crate::http_ranges::{
+    ConditionalRange, FileRequestConditions, FileValidators, RangeResolution, ResolvedRange,
+};
 use crate::routes::ServerContext;
 
 mod stat;
@@ -34,6 +38,10 @@ const STREAM_PIPE_CAPACITY: usize = 4;
 const HEADER_FILE_STATUS: &str = "x-beamshift-file-status";
 const HEADER_FILE_SIZE: &str = "x-beamshift-file-size";
 const HEADER_FILE_NAME: &str = "x-beamshift-file-name";
+const HEADER_FILE_ETAG: &str = "x-beamshift-file-etag";
+const HEADER_FILE_MTIME_SECS: &str = "x-beamshift-file-mtime-secs";
+const HEADER_FILE_RANGE_START: &str = "x-beamshift-file-range-start";
+const HEADER_FILE_RANGE_END: &str = "x-beamshift-file-range-end";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -43,6 +51,14 @@ enum VmFileCommand {
         path: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         max_bytes: Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        head_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        range: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        if_range_etag: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        if_none_match: Option<String>,
     },
     Write {
         request_id: String,
@@ -61,10 +77,37 @@ struct VmQueue {
     rx: Arc<AsyncMutex<mpsc::Receiver<VmFileCommand>>>,
 }
 
-pub struct VmFileStreamHead {
-    pub size: u64,
-    pub filename: String,
-    pub chunks: mpsc::Receiver<Result<Bytes, io::Error>>,
+#[derive(Debug, Clone)]
+pub(crate) struct VmFileReadOptions {
+    pub(crate) preview_max_bytes: Option<u64>,
+    pub(crate) conditions: FileRequestConditions,
+}
+
+pub(crate) struct VmFileStreamHead {
+    pub(crate) size: u64,
+    pub(crate) filename: String,
+    pub(crate) validators: FileValidators,
+    pub(crate) chunks: mpsc::Receiver<Result<Bytes, io::Error>>,
+}
+
+pub(crate) enum VmFileFetchOutcome {
+    Full(VmFileStreamHead),
+    Partial {
+        head: VmFileStreamHead,
+        range: ResolvedRange,
+    },
+    Head {
+        size: u64,
+        filename: String,
+        validators: FileValidators,
+    },
+    NotModified {
+        validators: FileValidators,
+    },
+    RangeNotSatisfiable {
+        total_size: u64,
+        validators: FileValidators,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +145,27 @@ impl VmFileFailure {
 
 struct PendingVmFile {
     expected_token: String,
-    head_tx: oneshot::Sender<Result<VmFileStreamHead, VmFileFailure>>,
+    conditions: FileRequestConditions,
+    head_tx: oneshot::Sender<Result<VmFileFetchOutcome, VmFileFailure>>,
+}
+
+struct PendingFileGuard<'broker> {
+    pending: &'broker Mutex<HashMap<String, PendingVmFile>>,
+    request_id: String,
+}
+
+impl Drop for PendingFileGuard<'_> {
+    fn drop(&mut self) {
+        if lock_unpoison(self.pending)
+            .remove(&self.request_id)
+            .is_some()
+        {
+            debug!(
+                request_id = %self.request_id,
+                "VM file request ended before the guest replied"
+            );
+        }
+    }
 }
 
 pub struct VmFileBroker {
@@ -135,19 +198,14 @@ impl VmFileBroker {
 
     fn receiver_for_vm(&self, vm_token: &str) -> Arc<AsyncMutex<mpsc::Receiver<VmFileCommand>>> {
         let mut map = lock_unpoison(&self.queues);
-        if let Some(existing) = map.get(vm_token) {
-            return Arc::clone(&existing.rx);
-        }
-        let (tx, rx) = mpsc::channel(VM_QUEUE_CAPACITY);
-        let shared_rx = Arc::new(AsyncMutex::new(rx));
-        let _prev = map.insert(
-            vm_token.to_owned(),
+        let queue = map.entry(vm_token.to_owned()).or_insert_with(|| {
+            let (tx, rx) = mpsc::channel(VM_QUEUE_CAPACITY);
             VmQueue {
                 tx,
-                rx: Arc::clone(&shared_rx),
-            },
-        );
-        shared_rx
+                rx: Arc::new(AsyncMutex::new(rx)),
+            }
+        });
+        Arc::clone(&queue.rx)
     }
 
     fn sender_for_vm(&self, vm_token: &str) -> Option<mpsc::Sender<VmFileCommand>> {
@@ -166,39 +224,67 @@ impl VmFileBroker {
         })
     }
 
-    pub async fn fetch_from_vm(
+    pub(crate) async fn fetch_from_vm(
         &self,
         vm_token: &str,
         path: &str,
-        preview_max_bytes: Option<u64>,
-    ) -> Result<VmFileStreamHead, VmFileFailure> {
+        options: VmFileReadOptions,
+    ) -> Result<VmFileFetchOutcome, VmFileFailure> {
         let Some(tx) = self.sender_for_vm(vm_token) else {
             return Err(VmFileFailure::Unavailable);
         };
 
         let request_id = Uuid::new_v4().simple().to_string();
         let (head_tx, head_rx) = oneshot::channel();
-        let _prev = lock_unpoison(&self.pending).insert(
-            request_id.clone(),
-            PendingVmFile {
-                expected_token: vm_token.to_owned(),
-                head_tx,
-            },
-        );
+        if lock_unpoison(&self.pending)
+            .insert(
+                request_id.clone(),
+                PendingVmFile {
+                    expected_token: vm_token.to_owned(),
+                    conditions: options.conditions.clone(),
+                    head_tx,
+                },
+            )
+            .is_some()
+        {
+            return Err(VmFileFailure::Internal);
+        }
+        let guard = PendingFileGuard {
+            pending: &self.pending,
+            request_id: request_id.clone(),
+        };
+
+        let (head_only, range, if_range_etag, if_none_match) = match options.conditions {
+            FileRequestConditions::Head { if_none_match } => (true, None, None, if_none_match),
+            FileRequestConditions::Get {
+                if_none_match,
+                range,
+            } => {
+                let (range_wire, if_range_etag) = match range {
+                    Some(cond) => (Some(cond.spec.to_wire_string()), cond.if_range_etag),
+                    None => (None, None),
+                };
+                (false, range_wire, if_range_etag, if_none_match)
+            }
+        };
 
         let command = VmFileCommand::Read {
-            request_id: request_id.clone(),
+            request_id,
             path: path.to_owned(),
-            max_bytes: preview_max_bytes.map(|limit| limit.to_string()),
+            max_bytes: options.preview_max_bytes.map(|limit| limit.to_string()),
+            head_only,
+            range,
+            if_range_etag,
+            if_none_match,
         };
 
         if tx.try_send(command).is_err() {
-            let _removed = lock_unpoison(&self.pending).remove(&request_id);
+            drop(guard);
             return Err(VmFileFailure::Internal);
         }
 
         let outcome = timeout(STREAM_HANDSHAKE_TIMEOUT, head_rx).await;
-        let _cleanup = lock_unpoison(&self.pending).remove(&request_id);
+        drop(guard);
 
         match outcome {
             Ok(Ok(result)) => result,
@@ -229,6 +315,16 @@ pub async fn poll_requests(
     }
 }
 
+enum ValidatedVmReply {
+    Immediate(Result<VmFileFetchOutcome, VmFileFailure>),
+    Stream {
+        size: u64,
+        filename: String,
+        validators: FileValidators,
+        range: Option<ResolvedRange>,
+    },
+}
+
 pub async fn upload_stream(
     State(context): State<Arc<ServerContext>>,
     AxumPath(request_id): AxumPath<String>,
@@ -244,42 +340,187 @@ pub async fn upload_stream(
         Err(status) => return status.into_response(),
     };
 
-    let status_tag = header_str(request.headers(), HEADER_FILE_STATUS).unwrap_or("error");
-    if status_tag != "ok" {
-        let failure = match status_tag {
-            "not_found" => VmFileFailure::NotFound,
-            "not_file" => VmFileFailure::NotFile,
-            "forbidden" => VmFileFailure::Forbidden,
-            "too_large" => VmFileFailure::TooLarge,
-            _ => VmFileFailure::Internal,
-        };
-        let _sent = pending.head_tx.send(Err(failure));
-        return StatusCode::NO_CONTENT.into_response();
-    }
-
-    let Some(size) =
-        header_str(request.headers(), HEADER_FILE_SIZE).and_then(|value| value.parse::<u64>().ok())
-    else {
-        let _sent = pending.head_tx.send(Err(VmFileFailure::Internal));
-        return StatusCode::BAD_REQUEST.into_response();
+    let Some(reply) = validate_vm_reply(request.headers(), &pending.conditions) else {
+        return reject_vm_reply(pending.head_tx, &request_id);
     };
 
-    let filename = header_str(request.headers(), HEADER_FILE_NAME)
-        .and_then(percent_decode_utf8)
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| String::from("download"));
+    match reply {
+        ValidatedVmReply::Immediate(outcome) => {
+            send_head_outcome(pending.head_tx, &request_id, outcome);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        ValidatedVmReply::Stream {
+            size,
+            filename,
+            validators,
+            range,
+        } => {
+            let expected_body_len = range.map_or(size, |resolved| resolved.length);
+            let (chunk_tx, chunk_rx) =
+                mpsc::channel::<Result<Bytes, io::Error>>(STREAM_PIPE_CAPACITY);
+            let head = VmFileStreamHead {
+                size,
+                filename,
+                validators,
+                chunks: chunk_rx,
+            };
+            let outcome = match range {
+                Some(resolved) => VmFileFetchOutcome::Partial {
+                    head,
+                    range: resolved,
+                },
+                None => VmFileFetchOutcome::Full(head),
+            };
+            if pending.head_tx.send(Ok(outcome)).is_err() {
+                debug!(%request_id, "VM file caller stopped waiting before stream started");
+                return StatusCode::NO_CONTENT.into_response();
+            }
 
-    let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, io::Error>>(STREAM_PIPE_CAPACITY);
-    let head = VmFileStreamHead {
-        size,
-        filename,
-        chunks: chunk_rx,
-    };
-    if pending.head_tx.send(Ok(head)).is_err() {
-        return StatusCode::NO_CONTENT.into_response();
+            forward_vm_stream_body(request.into_body(), expected_body_len, chunk_tx)
+                .await
+                .into_response()
+        }
     }
+}
 
-    let mut body_stream = request.into_body().into_data_stream();
+fn validate_vm_reply(
+    headers: &HeaderMap,
+    conditions: &FileRequestConditions,
+) -> Option<ValidatedVmReply> {
+    let status_tag = header_str(headers, HEADER_FILE_STATUS).unwrap_or("error");
+    let etag = header_str(headers, HEADER_FILE_ETAG).map(str::to_owned);
+    let mtime_secs =
+        header_str(headers, HEADER_FILE_MTIME_SECS).and_then(|value| value.parse::<i64>().ok());
+    let validators = FileValidators::from_vm_parts(etag, mtime_secs);
+
+    match status_tag {
+        "not_modified" => {
+            let allowed = conditions
+                .if_none_match()
+                .is_some_and(|header| validators.matches_if_none_match(header));
+            allowed.then_some(ValidatedVmReply::Immediate(Ok(
+                VmFileFetchOutcome::NotModified { validators },
+            )))
+        }
+        "range_not_satisfiable" => {
+            let total_size = parse_header_u64(headers, HEADER_FILE_SIZE)?;
+            let cond = matching_conditional_range(conditions, &validators)?;
+            (cond.spec.resolve(total_size) == RangeResolution::NotSatisfiable { total_size })
+                .then_some(ValidatedVmReply::Immediate(Ok(
+                    VmFileFetchOutcome::RangeNotSatisfiable {
+                        total_size,
+                        validators,
+                    },
+                )))
+        }
+        "head" => {
+            if !matches!(conditions, FileRequestConditions::Head { .. }) {
+                return None;
+            }
+            let size = parse_header_u64(headers, HEADER_FILE_SIZE)?;
+            Some(ValidatedVmReply::Immediate(Ok(VmFileFetchOutcome::Head {
+                size,
+                filename: parse_filename(headers),
+                validators,
+            })))
+        }
+        "ok" => {
+            let size = parse_header_u64(headers, HEADER_FILE_SIZE)?;
+            let filename = parse_filename(headers);
+            if matches!(conditions, FileRequestConditions::Head { .. }) {
+                return Some(ValidatedVmReply::Immediate(Ok(VmFileFetchOutcome::Head {
+                    size,
+                    filename,
+                    validators,
+                })));
+            }
+            Some(ValidatedVmReply::Stream {
+                size,
+                filename,
+                validators,
+                range: None,
+            })
+        }
+        "partial" => {
+            let size = parse_header_u64(headers, HEADER_FILE_SIZE)?;
+            let cond = matching_conditional_range(conditions, &validators)?;
+            let RangeResolution::Satisfiable(expected) = cond.spec.resolve(size) else {
+                return None;
+            };
+            let reported = parse_header_u64(headers, HEADER_FILE_RANGE_START)
+                .zip(parse_header_u64(headers, HEADER_FILE_RANGE_END))
+                .and_then(|(start, end)| ResolvedRange::from_bounds(start, end, size))?;
+            if reported != expected {
+                return None;
+            }
+            Some(ValidatedVmReply::Stream {
+                size,
+                filename: parse_filename(headers),
+                validators,
+                range: Some(expected),
+            })
+        }
+        other => {
+            let failure = match other {
+                "not_found" => VmFileFailure::NotFound,
+                "not_file" => VmFileFailure::NotFile,
+                "forbidden" => VmFileFailure::Forbidden,
+                "too_large" => VmFileFailure::TooLarge,
+                _ => VmFileFailure::Internal,
+            };
+            Some(ValidatedVmReply::Immediate(Err(failure)))
+        }
+    }
+}
+
+fn matching_conditional_range<'a>(
+    conditions: &'a FileRequestConditions,
+    validators: &FileValidators,
+) -> Option<&'a ConditionalRange> {
+    match conditions {
+        FileRequestConditions::Get {
+            range: Some(cond), ..
+        } if cond
+            .if_range_etag
+            .as_deref()
+            .is_none_or(|etag| validators.matches_if_range_etag(etag)) =>
+        {
+            Some(cond)
+        }
+        FileRequestConditions::Head { .. } | FileRequestConditions::Get { .. } => None,
+    }
+}
+
+fn reject_vm_reply(
+    head_tx: oneshot::Sender<Result<VmFileFetchOutcome, VmFileFailure>>,
+    request_id: &str,
+) -> Response {
+    send_head_outcome(head_tx, request_id, Err(VmFileFailure::Internal));
+    StatusCode::BAD_REQUEST.into_response()
+}
+
+fn send_head_outcome(
+    head_tx: oneshot::Sender<Result<VmFileFetchOutcome, VmFileFailure>>,
+    request_id: &str,
+    outcome: Result<VmFileFetchOutcome, VmFileFailure>,
+) {
+    if head_tx.send(outcome).is_err() {
+        debug!(%request_id, "VM file caller stopped waiting before guest replied");
+    }
+}
+
+async fn send_stream_error(chunk_tx: &mpsc::Sender<Result<Bytes, io::Error>>, error: io::Error) {
+    if chunk_tx.send(Err(error)).await.is_err() {
+        debug!("VM file consumer dropped before stream error was delivered");
+    }
+}
+
+async fn forward_vm_stream_body(
+    body: Body,
+    expected_body_len: u64,
+    chunk_tx: mpsc::Sender<Result<Bytes, io::Error>>,
+) -> StatusCode {
+    let mut body_stream = body.into_data_stream();
     let mut forwarded = 0_u64;
     while let Some(chunk_res) = body_stream.next().await {
         match chunk_res {
@@ -287,30 +528,52 @@ pub async fn upload_stream(
                 if bytes.is_empty() {
                     continue;
                 }
-                forwarded =
+                let next_forwarded =
                     forwarded.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                if next_forwarded > expected_body_len {
+                    send_stream_error(
+                        &chunk_tx,
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "VM file stream exceeded expected length",
+                        ),
+                    )
+                    .await;
+                    return StatusCode::BAD_REQUEST;
+                }
+                forwarded = next_forwarded;
                 if chunk_tx.send(Ok(bytes)).await.is_err() {
-                    return StatusCode::NO_CONTENT.into_response();
+                    return StatusCode::NO_CONTENT;
                 }
             }
             Err(err) => {
-                let _sent = chunk_tx.send(Err(io::Error::other(err.to_string()))).await;
-                return StatusCode::BAD_REQUEST.into_response();
+                send_stream_error(&chunk_tx, io::Error::other(err.to_string())).await;
+                return StatusCode::BAD_REQUEST;
             }
         }
     }
 
-    if forwarded != size {
-        let _sent = chunk_tx
-            .send(Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "VM file stream ended early",
-            )))
-            .await;
-        return StatusCode::BAD_REQUEST.into_response();
+    if forwarded != expected_body_len {
+        send_stream_error(
+            &chunk_tx,
+            io::Error::new(io::ErrorKind::UnexpectedEof, "VM file stream ended early"),
+        )
+        .await;
+        return StatusCode::BAD_REQUEST;
     }
 
-    StatusCode::NO_CONTENT.into_response()
+    StatusCode::NO_CONTENT
+}
+
+fn parse_header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {
+    header_str(headers, name).and_then(|value| value.parse::<u64>().ok())
+}
+
+fn parse_filename(headers: &HeaderMap) -> String {
+    header_str(headers, HEADER_FILE_NAME)
+        .and_then(percent_decode_utf8)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| String::from("download"))
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {

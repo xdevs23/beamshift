@@ -23,6 +23,7 @@ license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 beamshift-core = { path = "crates/core" }
+beamshift-clipboard-shim = { path = "crates/clipboard-shim" }
 beamshift-contracts = { path = "crates/contracts" }
 beamshift-ledger = { path = "crates/ledger" }
 beamshift-store = { path = "crates/store" }
@@ -40,6 +41,7 @@ console_error_panic_hook = "=0.1.7"
 futures-util = "=0.3.34"
 getrandom = "=0.3.4"
 http = "=1.5.0"
+httpdate = "=1.0.3"
 hyper = "=1.13.0"
 hyper-util = "=0.1.21"
 js-sys = "=0.3.106"

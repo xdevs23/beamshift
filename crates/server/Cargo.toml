@@ -17,6 +17,7 @@ path = "src/bin/beamshift_authorize.rs"
 axum = { workspace = true, features = ["ws"] }
 base64.workspace = true
 clap = { workspace = true, features = ["derive"] }
+beamshift-clipboard-shim.workspace = true
 beamshift-contracts.workspace = true
 beamshift-core.workspace = true
 beamshift-daemon.workspace = true
@@ -26,9 +27,10 @@ beamshift-store.workspace = true
 beamshift-voice.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
+httpdate.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
-nix = { workspace = true, features = ["hostname", "net"] }
+nix = { workspace = true, features = ["fs", "hostname", "net"] }
 rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12", "logging"] }
 serde = { workspace = true, features = ["derive"] }

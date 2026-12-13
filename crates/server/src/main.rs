@@ -22,6 +22,7 @@ mod fs_browse;
 mod git_repos;
 mod hostdo_api;
 mod hostdo_reconcile;
+mod http_ranges;
 mod local_attachments;
 mod manager_api;
 mod manager_catalog;

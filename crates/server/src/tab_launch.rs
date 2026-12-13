@@ -27,11 +27,16 @@ pub async fn open_terminal_tab(
     spec: LaunchSpec,
     size: TerminalSize,
 ) -> Result<TabMeta, ApiError> {
-    complete_detached(async move {
-        let opening = context.opening_tabs.begin(new_tab_id());
-        open_reserved_tab(&context, &opening, spec, size).await
-    })
-    .await
+    complete_detached(async move { open_reserved_project_tab(&context, spec, size).await }).await
+}
+
+pub async fn open_reserved_project_tab(
+    context: &ServerContext,
+    spec: LaunchSpec,
+    size: TerminalSize,
+) -> Result<TabMeta, ApiError> {
+    let opening = context.opening_tabs.begin(new_tab_id());
+    open_reserved_tab(context, &opening, spec, size).await
 }
 
 pub async fn launch_scratch_tab(
@@ -88,6 +93,7 @@ async fn open_scratch_launch_tab(
     let spec = LaunchSpec::LaunchVm {
         owner: TabOwner::Scratch(session),
         workdir,
+        git_repo_dir: None,
         entrypoint,
         label,
     };

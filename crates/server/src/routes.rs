@@ -42,12 +42,15 @@ use crate::term_ws;
 use crate::vm_files::{self, VmFileBroker};
 use crate::voice_api;
 use crate::voice_ws;
+use crate::worktrees_api;
 use crate::ws;
 
 pub struct ServerContext {
+    pub data_dir: PathBuf,
     pub store: Arc<SqliteStore>,
     pub daemon: Arc<DaemonClient>,
     pub vm_attach_lock: Arc<Mutex<()>>,
+    pub project_lifecycle_lock: Arc<Mutex<()>>,
     pub host_command_conclusions: Arc<Mutex<()>>,
     pub host_command_tasks: TaskTracker,
     pub scratch_cleanup: Arc<ScratchCleanup>,
@@ -92,6 +95,18 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route(
             "/api/projects/{id}",
             patch(api::update_project).delete(api::delete_project),
+        )
+        .route(
+            "/api/projects/{id}/worktrees",
+            get(worktrees_api::list_worktrees).post(worktrees_api::create_worktree),
+        )
+        .route(
+            "/api/projects/{id}/worktrees/{worktree_id}",
+            delete(worktrees_api::delete_worktree),
+        )
+        .route(
+            "/api/projects/{id}/worktrees/{worktree_id}/files/{*rel_path}",
+            get(files_api::serve_worktree_file),
         )
         .route("/api/projects/{id}/tabs", post(api::open_tab))
         .route("/api/scratch/tabs", post(api::open_scratch_tab))

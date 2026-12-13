@@ -1,0 +1,806 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use beamshift_contracts::{
+    CreateWorktreeRequest, ProjectWorktreeRecord, RunningVmSummary, TabStateWire, TabSummary,
+    VmCatalogResponse,
+};
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::api;
+use crate::icons::{
+    IconClock, IconClose, IconGitBranch, IconLoaderCircle, IconPlus, IconTerminal, IconTrash,
+};
+use crate::project_display::{
+    find_tab_worktree, find_worktree_for_path, format_worktree_count, host_shell_label,
+    is_non_shell_entrypoint, worktree_branch_label,
+};
+use crate::sessions::{format_relative_age, use_minute_clock};
+use crate::shell::OpenTabAction;
+use crate::styles::{
+    BTN, BTN_DANGER, FIELD, POP_SHEET, SEGMENT_GROUP, SEGMENT_OPTION, STAGE_CARD, STAGE_ICON_BOX,
+};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum LauncherTab {
+    #[default]
+    NewWorktree,
+    Existing,
+}
+
+#[derive(Clone, Copy)]
+pub struct WorktreeLauncherCtx {
+    pub project_id: Memo<Option<String>>,
+    pub project_name: Memo<String>,
+    pub worktrees: Memo<Vec<ProjectWorktreeRecord>>,
+    pub worktrees_loading: Memo<bool>,
+    pub worktrees_error: Memo<Option<String>>,
+    pub tabs: Memo<Vec<TabSummary>>,
+    pub detached_vms: Memo<Vec<RunningVmSummary>>,
+    pub vm_catalog: ReadSignal<Option<VmCatalogResponse>>,
+    pub vm_loading: ReadSignal<bool>,
+    pub open_tab: Callback<OpenTabAction>,
+    pub on_worktrees_changed: Callback<()>,
+    pub show_toast: Callback<(String, bool)>,
+}
+
+#[component]
+pub fn WorktreeLauncherPopover(ctx: WorktreeLauncherCtx, placement: &'static str) -> impl IntoView {
+    view! {
+        <section
+            class=format!("{POP_SHEET} {placement} p-2 flex flex-col gap-1.5 overflow-hidden")
+            aria-label="Open terminal worktree"
+            on:click=move |event| event.stop_propagation()
+        >
+            <div class="flex items-center justify-between gap-2 px-1.5 pt-0.5 min-w-0">
+                <span class="font-display text-[13.5px] font-semibold text-text-strong whitespace-nowrap">
+                    "New terminal"
+                </span>
+                <span class="inline-flex items-center gap-1 font-mono text-[11px] text-text-faint min-w-0">
+                    <IconGitBranch class="!w-3 !h-3 flex-none" />
+                    <span class="truncate">{move || ctx.project_name.get()}</span>
+                </span>
+            </div>
+            <WorktreeLauncherBody ctx=ctx />
+        </section>
+    }
+}
+
+#[component]
+pub fn WorktreeLauncherCard(ctx: WorktreeLauncherCtx) -> impl IntoView {
+    let summary_label = move || {
+        let count = ctx.worktrees.with(Vec::len);
+        if count == 0 && ctx.worktrees_error.with(Option::is_some) {
+            String::from("Worktrees unavailable")
+        } else if count == 0 && ctx.worktrees_loading.get() {
+            String::from("Loading worktrees…")
+        } else {
+            format_worktree_count(count)
+        }
+    };
+
+    view! {
+        <div
+            class=format!("{STAGE_CARD} !w-[min(420px,100%)] !p-5 max-md:!p-4 !text-left !items-stretch gap-3")
+            on:click=move |event| event.stop_propagation()
+        >
+            <div class="flex flex-col items-center text-center gap-1.5">
+                <div class=STAGE_ICON_BOX aria-hidden="true">
+                    <IconTerminal />
+                </div>
+                <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">
+                    "No open terminals"
+                </h1>
+                <div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-well shadow-[inset_0_0_0_1px_var(--border)] text-xs text-text-muted">
+                    <IconGitBranch class="!w-3 !h-3 flex-none" />
+                    <span class="tabular-nums">{summary_label}</span>
+                </div>
+            </div>
+            <WorktreeLauncherBody ctx=ctx />
+        </div>
+    }
+}
+
+#[component]
+fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
+    let tab = RwSignal::new(LauncherTab::NewWorktree);
+    let branch_draft = RwSignal::new(String::new());
+    let selected_wt_id = RwSignal::new(Option::<String>::None);
+    let confirm_delete_id = RwSignal::new(Option::<String>::None);
+    let creating_wt = RwSignal::new(false);
+    let deleting_wt_id = RwSignal::new(Option::<String>::None);
+    let now_secs = use_minute_clock();
+
+    let sync_selection = Effect::new(move |_| {
+        let list = ctx.worktrees.get();
+        let current = selected_wt_id.get_untracked();
+        let still_present = current
+            .as_deref()
+            .is_some_and(|id| list.iter().any(|wt| wt.id == id));
+        if !still_present {
+            selected_wt_id.set(list.first().map(|wt| wt.id.clone()));
+        }
+        if let Some(confirm_id) = confirm_delete_id.get_untracked()
+            && list.iter().all(|wt| wt.id != confirm_id)
+        {
+            confirm_delete_id.set(None);
+        }
+    });
+    on_cleanup(move || sync_selection.stop());
+
+    let on_created = Callback::new(move |(project_id, wt_id): (String, String)| {
+        if tab.is_disposed() {
+            return;
+        }
+        if ctx.project_id.get_untracked().as_deref() != Some(project_id.as_str()) {
+            return;
+        }
+        branch_draft.set(String::new());
+        selected_wt_id.set(Some(wt_id));
+        tab.set(LauncherTab::Existing);
+    });
+
+    let existing_tab_label = move || {
+        let count = ctx.worktrees.with(Vec::len);
+        if count == 0 && (ctx.worktrees_error.with(Option::is_some) || ctx.worktrees_loading.get())
+        {
+            String::from("Existing")
+        } else {
+            format!("Existing ({count})")
+        }
+    };
+
+    view! {
+        <div class="flex flex-col gap-1.5 min-h-0 flex-1">
+            <div class=SEGMENT_GROUP role="radiogroup" aria-label="Worktree mode">
+                <button
+                    type="button"
+                    role="radio"
+                    aria-checked=move || if tab.get() == LauncherTab::NewWorktree { "true" } else { "false" }
+                    disabled=move || creating_wt.get()
+                    class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5 px-2 disabled:opacity-45 disabled:cursor-default")
+                    on:click=move |_| {
+                        confirm_delete_id.set(None);
+                        tab.set(LauncherTab::NewWorktree);
+                    }
+                >
+                    <IconPlus class="!w-3.5 !h-3.5 flex-none" />
+                    <span class="truncate">"New worktree"</span>
+                </button>
+                <button
+                    type="button"
+                    role="radio"
+                    aria-checked=move || if tab.get() == LauncherTab::Existing { "true" } else { "false" }
+                    disabled=move || creating_wt.get()
+                    class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5 px-2 disabled:opacity-45 disabled:cursor-default")
+                    on:click=move |_| {
+                        confirm_delete_id.set(None);
+                        tab.set(LauncherTab::Existing);
+                    }
+                >
+                    <IconClock class="!w-3.5 !h-3.5 flex-none" />
+                    <span class="truncate tabular-nums">{existing_tab_label}</span>
+                </button>
+            </div>
+
+            {move || match tab.get() {
+                LauncherTab::NewWorktree => view! {
+                    <NewWorktreePane
+                        ctx=ctx
+                        branch_draft=branch_draft
+                        creating_wt=creating_wt
+                        on_created=on_created
+                    />
+                }
+                .into_any(),
+                LauncherTab::Existing => view! {
+                    <ExistingWorktreesPane
+                        ctx=ctx
+                        selected_wt_id=selected_wt_id
+                        confirm_delete_id=confirm_delete_id
+                        deleting_wt_id=deleting_wt_id
+                        now_secs=now_secs
+                    />
+                }
+                .into_any(),
+            }}
+        </div>
+    }
+}
+
+#[component]
+fn NewWorktreePane(
+    ctx: WorktreeLauncherCtx,
+    branch_draft: RwSignal<String>,
+    creating_wt: RwSignal<bool>,
+    on_created: Callback<(String, String)>,
+) -> impl IntoView {
+    let create_only = move || {
+        if creating_wt.get_untracked() {
+            return;
+        }
+        let Some(project_id) = ctx.project_id.get_untracked() else {
+            return;
+        };
+        let raw_branch = branch_draft.get_untracked();
+        let trimmed = raw_branch.trim();
+        let branch = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        creating_wt.set(true);
+        spawn_local(async move {
+            let result = api::create_project_worktree(
+                &project_id,
+                &CreateWorktreeRequest { name: None, branch },
+            )
+            .await;
+            let ui_alive = !creating_wt.is_disposed();
+            if ui_alive {
+                creating_wt.set(false);
+            }
+            match result {
+                Ok(created) => {
+                    let label = worktree_branch_label(&created).to_owned();
+                    ctx.on_worktrees_changed.run(());
+                    if ui_alive {
+                        on_created.run((project_id, created.id));
+                    }
+                    ctx.show_toast
+                        .run((format!("Created worktree {label}"), false));
+                }
+                Err(err) => ctx.show_toast.run((err.to_string(), true)),
+            }
+        });
+    };
+
+    let draft_branch_arg = move || {
+        let raw = branch_draft.get_untracked();
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+
+    view! {
+        <div class="flex flex-col gap-1.5 min-h-0">
+            <form
+                class="px-1 pt-1 pb-0.5 flex flex-col gap-[5px]"
+                on:submit=move |event| {
+                    event.prevent_default();
+                    create_only();
+                }
+            >
+                <div class="flex items-baseline justify-between gap-2">
+                    <label for="wt-new-branch-input" class="text-[12px] font-medium text-text-muted">
+                        "Branch name"
+                    </label>
+                    <span class="text-[11px] text-text-faint">"optional"</span>
+                </div>
+                <div class="relative flex items-center gap-1.5 min-w-0">
+                    <div class="relative flex-1 min-w-0 flex items-center">
+                        <IconGitBranch class="!w-3.5 !h-3.5 absolute left-2.5 text-text-faint" />
+                        <input
+                            id="wt-new-branch-input"
+                            type="text"
+                            class=format!("{FIELD} w-full h-9 max-md:h-11 pl-8 pr-2.5 rounded-[7px] border-0 font-mono [font-variant-ligatures:none] !text-[12.5px] max-md:!text-base")
+                            placeholder="Auto (session/…)"
+                            aria-label="New worktree branch name"
+                            autocomplete="off"
+                            spellcheck="false"
+                            disabled=move || creating_wt.get()
+                            prop:value=move || branch_draft.get()
+                            on:input=move |event| branch_draft.set(event_target_value(&event))
+                        />
+                    </div>
+                    <button
+                        type="submit"
+                        class="w-9 h-9 max-md:w-11 max-md:h-11 flex-none grid place-items-center rounded-[7px] bg-surface-hi hover:enabled:bg-active text-text-muted hover:enabled:text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
+                        title="Create worktree without launching"
+                        aria-label="Create worktree"
+                        disabled=move || creating_wt.get()
+                    >
+                        {move || if creating_wt.get() {
+                            view! { <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" /> }.into_any()
+                        } else {
+                            view! { <IconPlus class="!w-3.5 !h-3.5" /> }.into_any()
+                        }}
+                    </button>
+                </div>
+            </form>
+
+            <div class="h-px mx-1.5 bg-border flex-none"></div>
+
+            <div class="flex flex-col gap-0.5 overflow-y-auto overscroll-contain max-h-[260px] [scrollbar-width:thin]">
+                {move || {
+                    let catalog = ctx.vm_catalog.get();
+                    let shell_label = host_shell_label(catalog.as_ref());
+                    let shell_flag = format!("{shell_label} on host");
+                    let vm_section = match catalog {
+                        Some(catalog) => catalog
+                            .entrypoints
+                            .into_iter()
+                            .map(|ep| {
+                                let label = ep.label.clone();
+                                let ep_opt = is_non_shell_entrypoint(&ep.id).then_some(ep.id);
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="w-full min-h-[38px] max-md:min-h-11 px-2.5 rounded-[9px] flex items-center gap-2.5 text-left hover:enabled:bg-hover transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
+                                        disabled=move || creating_wt.get()
+                                        on:click=move |_| {
+                                            if creating_wt.get_untracked() {
+                                                return;
+                                            }
+                                            let branch = draft_branch_arg();
+                                            branch_draft.set(String::new());
+                                            ctx.open_tab.run(OpenTabAction::Launch {
+                                                entrypoint: ep_opt.clone(),
+                                                label: label.clone(),
+                                                worktree_id: None,
+                                                branch,
+                                            });
+                                        }
+                                    >
+                                        <span class="flex-1 min-w-0 text-[13.5px] font-medium text-text-strong truncate">
+                                            {ep.label}
+                                        </span>
+                                        <span class="flex-none font-mono text-[11.5px] text-text-muted whitespace-nowrap">
+                                            {ep.flag}
+                                        </span>
+                                    </button>
+                                }
+                            })
+                            .collect_view()
+                            .into_any(),
+                        None if ctx.vm_loading.get() => view! {
+                            <p class="py-1.5 px-2.5 text-xs text-text-faint">"Checking server VMs…"</p>
+                        }
+                        .into_any(),
+                        None => view! {
+                            <p class="py-1.5 px-2.5 text-xs text-text-faint">"No VM information available."</p>
+                        }
+                        .into_any(),
+                    };
+                    view! {
+                        <>
+                            {vm_section}
+                            <button
+                                type="button"
+                                class="w-full min-h-[38px] max-md:min-h-11 px-2.5 rounded-[9px] flex items-center gap-2.5 text-left hover:enabled:bg-hover transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
+                                disabled=move || creating_wt.get()
+                                on:click=move |_| {
+                                    if creating_wt.get_untracked() {
+                                        return;
+                                    }
+                                    let branch = draft_branch_arg();
+                                    branch_draft.set(String::new());
+                                    ctx.open_tab.run(OpenTabAction::Local {
+                                        label: shell_label.clone(),
+                                        worktree_id: None,
+                                        branch,
+                                    });
+                                }
+                            >
+                                <span class="flex-1 min-w-0 text-[13.5px] font-medium text-text-strong truncate">
+                                    "Local shell"
+                                </span>
+                                <span class="flex-none font-mono text-[11.5px] text-text-muted whitespace-nowrap">
+                                    {shell_flag}
+                                </span>
+                            </button>
+                        </>
+                    }
+                }}
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn ExistingWorktreesPane(
+    ctx: WorktreeLauncherCtx,
+    selected_wt_id: RwSignal<Option<String>>,
+    confirm_delete_id: RwSignal<Option<String>>,
+    deleting_wt_id: RwSignal<Option<String>>,
+    now_secs: ReadSignal<u64>,
+) -> impl IntoView {
+    let delete_worktree = Callback::new(
+        move |(wt_id, branch_label, force): (String, String, bool)| {
+            if deleting_wt_id.get_untracked().is_some() {
+                return;
+            }
+            let Some(project_id) = ctx.project_id.get_untracked() else {
+                return;
+            };
+            deleting_wt_id.set(Some(wt_id.clone()));
+            spawn_local(async move {
+                let result = api::delete_project_worktree(&project_id, &wt_id, force).await;
+                if !deleting_wt_id.is_disposed() {
+                    deleting_wt_id.set(None);
+                    confirm_delete_id.set(None);
+                }
+                match result {
+                    Ok(()) => {
+                        ctx.on_worktrees_changed.run(());
+                        ctx.show_toast
+                            .run((format!("Deleted worktree {branch_label}"), false));
+                    }
+                    Err(err) => ctx.show_toast.run((err.to_string(), true)),
+                }
+            });
+        },
+    );
+
+    let worktree_ids = Memo::new(move |_| {
+        ctx.worktrees
+            .with(|list| list.iter().map(|wt| wt.id.clone()).collect::<Vec<String>>())
+    });
+
+    let has_selected = Memo::new(move |_| {
+        let Some(selected_id) = selected_wt_id.get() else {
+            return false;
+        };
+        ctx.worktrees
+            .with(|list| list.iter().any(|wt| wt.id == selected_id))
+    });
+
+    view! {
+        <div class="flex flex-col gap-1.5 min-h-0">
+            <div class="flex flex-col gap-0.5 max-h-[212px] overflow-y-auto overscroll-contain [scrollbar-width:thin]">
+                <Show when=move || ctx.worktrees_error.with(Option::is_some)>
+                    <div
+                        class="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-danger-bg text-danger-text text-xs"
+                        role="alert"
+                    >
+                        <span class="min-w-0 truncate">
+                            {move || ctx.worktrees_error.get().unwrap_or_default()}
+                        </span>
+                        <button
+                            type="button"
+                            class=format!("{BTN} !min-h-7 !px-2 !text-xs flex-none")
+                            disabled=move || ctx.worktrees_loading.get()
+                            on:click=move |_| ctx.on_worktrees_changed.run(())
+                        >
+                            {move || if ctx.worktrees_loading.get() { "Retrying…" } else { "Retry" }}
+                        </button>
+                    </div>
+                </Show>
+
+                <Show when=move || ctx.worktrees.with(Vec::is_empty) && ctx.worktrees_error.with(Option::is_none)>
+                    <p class="px-2 py-3 text-[12.5px] text-text-faint">
+                        {move || if ctx.worktrees_loading.get() {
+                            "Loading worktrees…"
+                        } else {
+                            "No persisted worktrees yet"
+                        }}
+                    </p>
+                </Show>
+
+                <For
+                    each=move || worktree_ids.get()
+                    key=|wt_id| wt_id.clone()
+                    let:wt_id
+                >
+                    <ExistingWorktreeRow
+                        ctx=ctx
+                        wt_id=wt_id
+                        now_secs=now_secs
+                        selected_wt_id=selected_wt_id
+                        confirm_delete_id=confirm_delete_id
+                        deleting_wt_id=deleting_wt_id
+                        on_delete=delete_worktree
+                    />
+                </For>
+            </div>
+
+            <Show when=move || has_selected.get()>
+                <div class="h-px mx-1.5 bg-border flex-none"></div>
+                <SelectedWorktreeHarnessBar
+                    ctx=ctx
+                    selected_wt_id=selected_wt_id
+                    deleting_wt_id=deleting_wt_id
+                />
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn ExistingWorktreeRow(
+    ctx: WorktreeLauncherCtx,
+    wt_id: String,
+    now_secs: ReadSignal<u64>,
+    selected_wt_id: RwSignal<Option<String>>,
+    confirm_delete_id: RwSignal<Option<String>>,
+    deleting_wt_id: RwSignal<Option<String>>,
+    on_delete: Callback<(String, String, bool)>,
+) -> impl IntoView {
+    let wt_id_lookup = wt_id.clone();
+    let wt_id_select = wt_id.clone();
+    let wt_id_selected = wt_id.clone();
+    let wt_id_confirm = wt_id.clone();
+    let wt_id_deleting = wt_id.clone();
+    let wt_id_request = wt_id.clone();
+    let wt_id_exec = wt_id;
+
+    let worktree = Memo::new(move |_| {
+        ctx.worktrees
+            .with(|list| list.iter().find(|wt| wt.id == wt_id_lookup).cloned())
+    });
+    let branch_label = Memo::new(move |_| {
+        worktree.with(|wt| {
+            wt.as_ref().map_or_else(String::new, |record| {
+                worktree_branch_label(record).to_owned()
+            })
+        })
+    });
+    let is_dirty = Memo::new(move |_| worktree.with(|wt| wt.as_ref().is_some_and(|r| r.dirty)));
+    let updated_at =
+        Memo::new(move |_| worktree.with(|wt| wt.as_ref().map_or(0, |r| r.updated_at)));
+    let relative_age = Memo::new(move |_| format_relative_age(updated_at.get(), now_secs.get()));
+    let is_open = Memo::new(move |_| {
+        worktree.with(|wt| {
+            let Some(record) = wt.as_ref() else {
+                return false;
+            };
+            ctx.tabs.with(|tabs| {
+                ctx.detached_vms.with(|detached| {
+                    ctx.vm_catalog.with(|catalog| {
+                        let running_vms = catalog
+                            .as_ref()
+                            .map_or(&[][..], |info| info.running.as_slice());
+                        worktree_has_live_session(record, tabs, detached, running_vms)
+                    })
+                })
+            })
+        })
+    });
+    let is_selected = Memo::new(move |_| {
+        selected_wt_id.with(|sel| sel.as_deref() == Some(wt_id_selected.as_str()))
+    });
+    let is_confirming = Memo::new(move |_| {
+        confirm_delete_id.with(|id| id.as_deref() == Some(wt_id_confirm.as_str()))
+    });
+    let is_deleting = Memo::new(move |_| {
+        deleting_wt_id.with(|id| id.as_deref() == Some(wt_id_deleting.as_str()))
+    });
+
+    let row_cls = move || {
+        if is_selected.get() {
+            "flex items-center gap-1 rounded-[9px] p-0.5 bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors"
+        } else {
+            "flex items-center gap-1 rounded-[9px] p-0.5 hover:bg-hover transition-colors"
+        }
+    };
+
+    view! {
+        <div class=row_cls>
+            <button
+                type="button"
+                class="flex-1 min-w-0 min-h-11 px-2 py-[5px] rounded-[7px] flex flex-col justify-center gap-0.5 text-left cursor-pointer"
+                aria-pressed=move || if is_selected.get() { "true" } else { "false" }
+                on:click=move |_| {
+                    confirm_delete_id.set(None);
+                    selected_wt_id.set(Some(wt_id_select.clone()));
+                }
+            >
+                <span class="flex items-center gap-1.5 min-w-0">
+                    <IconGitBranch class="!w-3 !h-3 flex-none text-text-faint" />
+                    <span class="font-mono text-[12.5px] font-medium text-text-strong truncate">
+                        {move || branch_label.get()}
+                    </span>
+                </span>
+                <span class="flex items-center gap-1.5 text-[11.5px] text-text-muted min-w-0">
+                    <Show
+                        when=move || is_dirty.get()
+                        fallback=|| view! { <span class="text-text-faint">"Clean"</span> }
+                    >
+                        <span class="inline-flex items-center gap-1 text-warn font-medium">
+                            <span class="w-1.5 h-1.5 rounded-full bg-warn flex-none" aria-hidden="true"></span>
+                            <span>"dirty"</span>
+                        </span>
+                    </Show>
+                    <span aria-hidden="true">"·"</span>
+                    <span class="tabular-nums whitespace-nowrap">{move || relative_age.get()}</span>
+                </span>
+            </button>
+
+            <Show
+                when=move || is_open.get()
+                fallback=move || {
+                    let exec_id = wt_id_exec.clone();
+                    let req_id = wt_id_request.clone();
+                    view! {
+                        <Show
+                            when=move || is_confirming.get()
+                            fallback=move || {
+                                let req_id = req_id.clone();
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="w-8 h-8 max-md:w-11 max-md:h-11 mr-0.5 flex-none rounded-[7px] grid place-items-center text-text-faint hover:bg-danger-bg hover:text-danger-text transition-colors cursor-pointer"
+                                        aria-label=move || format!("Delete {}", branch_label.get())
+                                        title=move || {
+                                            if is_dirty.get() {
+                                                "Delete worktree (has uncommitted changes)"
+                                            } else {
+                                                "Delete worktree"
+                                            }
+                                        }
+                                        on:click=move |_| confirm_delete_id.set(Some(req_id.clone()))
+                                    >
+                                        <IconTrash class="!w-3.5 !h-3.5" />
+                                    </button>
+                                }
+                            }
+                        >
+                            {
+                                let exec_id = exec_id.clone();
+                                view! {
+                                    <span class="flex items-center gap-1 mr-1 flex-none">
+                                        <button
+                                            type="button"
+                                            class=format!("{BTN_DANGER} !min-h-8 max-md:!min-h-11 !px-2.5 !text-xs")
+                                            disabled=move || is_deleting.get()
+                                            on:click=move |_| {
+                                                on_delete.run((
+                                                    exec_id.clone(),
+                                                    branch_label.get_untracked(),
+                                                    is_dirty.get_untracked(),
+                                                ));
+                                            }
+                                        >
+                                            {move || {
+                                                if is_deleting.get() {
+                                                    "Deleting…"
+                                                } else if is_dirty.get() {
+                                                    "Force discard?"
+                                                } else {
+                                                    "Confirm?"
+                                                }
+                                            }}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="w-7 h-7 max-md:w-11 max-md:h-11 flex-none rounded-[7px] grid place-items-center text-text-faint hover:bg-hover hover:text-text-strong cursor-pointer"
+                                            aria-label="Cancel delete"
+                                            disabled=move || is_deleting.get()
+                                            on:click=move |_| confirm_delete_id.set(None)
+                                        >
+                                            <IconClose class="!w-3 !h-3" />
+                                        </button>
+                                    </span>
+                                }
+                            }
+                        </Show>
+                    }
+                }
+            >
+                <span class="flex-none px-1.5 py-0.5 mr-1 rounded-[5px] bg-live-bg text-live text-[11px] font-semibold">
+                    "Open"
+                </span>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn SelectedWorktreeHarnessBar(
+    ctx: WorktreeLauncherCtx,
+    selected_wt_id: RwSignal<Option<String>>,
+    deleting_wt_id: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let branch_label = Memo::new(move |_| {
+        let selected_id = selected_wt_id.get()?;
+        ctx.worktrees.with(|list| {
+            list.iter()
+                .find(|wt| wt.id == selected_id)
+                .map(|wt| worktree_branch_label(wt).to_owned())
+        })
+    });
+    let is_deleting_selected = Memo::new(move |_| {
+        let Some(selected_id) = selected_wt_id.get() else {
+            return false;
+        };
+        deleting_wt_id.with(|deleting| deleting.as_deref() == Some(selected_id.as_str()))
+    });
+
+    view! {
+        <div class="flex flex-col gap-1.5 p-0.5">
+            <div class="flex items-center gap-1.5 px-1 text-[11.5px] text-text-muted min-w-0">
+                <span class="flex-none">"Launch in"</span>
+                <span class="font-mono font-medium text-text-strong truncate">
+                    {move || branch_label.get().unwrap_or_default()}
+                </span>
+            </div>
+            {move || {
+                if ctx.vm_loading.get() && ctx.vm_catalog.with(Option::is_none) {
+                    Some(view! {
+                        <p class="px-1 text-xs text-text-faint">"Checking server VMs…"</p>
+                    })
+                } else if ctx.vm_catalog.with(Option::is_none) {
+                    Some(view! {
+                        <p class="px-1 text-xs text-text-faint">"No VM information available."</p>
+                    })
+                } else {
+                    None
+                }
+            }}
+            <div class="grid grid-cols-3 gap-1">
+                {move || {
+                    let catalog = ctx.vm_catalog.get();
+                    let shell_label = host_shell_label(catalog.as_ref());
+                    let entrypoints = catalog.map_or_else(Vec::new, |info| info.entrypoints);
+                    view! {
+                        <>
+                            {entrypoints
+                                .into_iter()
+                                .map(|ep| {
+                                    let button_text = ep.id.clone();
+                                    let launch_label = ep.label.clone();
+                                    let ep_opt = is_non_shell_entrypoint(&ep.id).then_some(ep.id);
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="min-w-0 overflow-hidden min-h-[34px] max-md:min-h-11 px-1.5 rounded-lg bg-surface-hi hover:enabled:bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] font-mono text-xs font-medium text-text-strong grid place-items-center transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
+                                            title=ep.label
+                                            disabled=move || is_deleting_selected.get()
+                                            on:click=move |_| {
+                                                let Some(wt_id) = selected_wt_id.get_untracked() else {
+                                                    return;
+                                                };
+                                                ctx.open_tab.run(OpenTabAction::Launch {
+                                                    entrypoint: ep_opt.clone(),
+                                                    label: launch_label.clone(),
+                                                    worktree_id: Some(wt_id),
+                                                    branch: None,
+                                                });
+                                            }
+                                        >
+                                            <span class="truncate max-w-full min-w-0">{button_text}</span>
+                                        </button>
+                                    }
+                                })
+                                .collect_view()}
+                            <button
+                                type="button"
+                                class="min-w-0 overflow-hidden min-h-[34px] max-md:min-h-11 px-1.5 rounded-lg bg-surface-hi hover:enabled:bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] font-mono text-xs font-medium text-text-strong grid place-items-center transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
+                                title=format!("Local shell ({shell_label})")
+                                disabled=move || is_deleting_selected.get()
+                                on:click=move |_| {
+                                    let Some(wt_id) = selected_wt_id.get_untracked() else {
+                                        return;
+                                    };
+                                    ctx.open_tab.run(OpenTabAction::Local {
+                                        label: shell_label.clone(),
+                                        worktree_id: Some(wt_id),
+                                        branch: None,
+                                    });
+                                }
+                            >
+                                <span class="truncate max-w-full min-w-0">"host"</span>
+                            </button>
+                        </>
+                    }
+                }}
+            </div>
+        </div>
+    }
+}
+
+fn worktree_has_live_session(
+    worktree: &ProjectWorktreeRecord,
+    tabs: &[TabSummary],
+    detached_vms: &[RunningVmSummary],
+    running_vms: &[RunningVmSummary],
+) -> bool {
+    let list = std::slice::from_ref(worktree);
+    let has_tab = tabs.iter().any(|tab| {
+        !matches!(tab.state, TabStateWire::Exited { .. })
+            && find_tab_worktree(tab, running_vms, list).is_some()
+    });
+    if has_tab {
+        return true;
+    }
+    detached_vms.iter().chain(running_vms.iter()).any(|vm| {
+        vm.project_path
+            .as_deref()
+            .is_some_and(|dir| find_worktree_for_path(list, dir).is_some())
+    })
+}

@@ -16,20 +16,26 @@ mod host_command_error;
 mod host_commands;
 mod ledger;
 mod migrations;
+mod worktrees;
 mod writer;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use beamshift_core::project::{NewProject, Project, ProjectId, ProjectStore, ProjectUpdate};
+use beamshift_core::project::{
+    NewProject, Project, ProjectId, ProjectSourceKind, ProjectStore, ProjectUpdate,
+};
 use beamshift_core::store::{Database, Migration, SchemaVersion, StoreStatus};
 use beamshift_ledger::reactivity::ChangeLog;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, params};
 
 pub use board_link_error::BoardLinkError;
 pub use change_feed::{RowAction, TableChange};
-pub use error::{ForeignKeyViolation, StoreError, StoredValueError, TaskWriteRefusal};
+pub use error::{
+    ForeignKeyViolation, ManagedGitStoreError, StoreError, StoredValueError, TaskWriteRefusal,
+};
 pub use host_command_error::HostCommandStoreError;
 pub use ledger::LedgerError;
 pub use writer::WriterError;
@@ -163,7 +169,7 @@ impl ProjectStore for SqliteStore {
         self.with_connection(move |connection| {
             let mut stmt = connection
                 .prepare(
-                    "SELECT id, name, root_path, created_at, updated_at
+                    "SELECT id, name, root_path, source_kind, remote_url, created_at, updated_at
                      FROM projects
                      ORDER BY created_at ASC, id ASC;",
                 )
@@ -171,18 +177,19 @@ impl ProjectStore for SqliteStore {
                     operation: "prepare list_projects",
                     source,
                 })?;
-            let rows = stmt
-                .query_map([], map_project_row)
-                .map_err(|source| StoreError::Query {
-                    operation: "list_projects",
-                    source,
-                })?;
+            let rows =
+                stmt.query_map([], read_raw_project_row)
+                    .map_err(|source| StoreError::Query {
+                        operation: "list_projects",
+                        source,
+                    })?;
             let mut projects = Vec::new();
             for row in rows {
-                projects.push(row.map_err(|source| StoreError::Query {
+                let raw = row.map_err(|source| StoreError::Query {
                     operation: "read project row",
                     source,
-                })?);
+                })?;
+                projects.push(parse_raw_project(raw)?);
             }
             Ok(projects)
         })
@@ -191,19 +198,20 @@ impl ProjectStore for SqliteStore {
     fn get_project(&self, id: &ProjectId) -> Result<Option<Project>, Self::Error> {
         let id = id.clone();
         self.with_connection(move |connection| {
-            connection
+            let raw = connection
                 .query_row(
-                    "SELECT id, name, root_path, created_at, updated_at
+                    "SELECT id, name, root_path, source_kind, remote_url, created_at, updated_at
                      FROM projects
                      WHERE id = ?1;",
                     params![id.as_str()],
-                    map_project_row,
+                    read_raw_project_row,
                 )
                 .optional()
                 .map_err(|source| StoreError::Query {
                     operation: "get_project",
                     source,
-                })
+                })?;
+            raw.map(parse_raw_project).transpose()
         })
     }
 
@@ -213,12 +221,14 @@ impl ProjectStore for SqliteStore {
         self.transact(move |transaction| {
             let rows = transaction
                 .execute(
-                    "INSERT INTO projects (id, name, root_path, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5);",
+                    "INSERT INTO projects (id, name, root_path, source_kind, remote_url, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
                     params![
                         input.id.as_str(),
                         input.name.as_str(),
                         input.root_path.as_str(),
+                        input.source_kind.as_str(),
+                        input.remote_url.as_deref(),
                         now,
                         now,
                     ],
@@ -237,6 +247,8 @@ impl ProjectStore for SqliteStore {
                 id: input.id.clone(),
                 name: input.name.clone(),
                 root_path: input.root_path.clone(),
+                source_kind: input.source_kind,
+                remote_url: input.remote_url.clone(),
                 created_at: now,
                 updated_at: now,
             })
@@ -247,37 +259,76 @@ impl ProjectStore for SqliteStore {
         let now = unix_millis_now()?;
         let input = input.clone();
         self.transact(move |transaction| {
-            let updated = transaction
-                .execute(
-                    "UPDATE projects
-                     SET name = ?2, root_path = ?3, updated_at = ?4
-                     WHERE id = ?1;",
-                    params![
-                        input.id.as_str(),
-                        input.name.as_str(),
-                        input.root_path.as_str(),
-                        now,
-                    ],
-                )
-                .map_err(|source| {
-                    map_project_write_error("update_project", &input.root_path, source)
-                })?;
-            if updated == 0 {
-                return Ok(None);
-            }
-            transaction
+            let existing = transaction
                 .query_row(
-                    "SELECT id, name, root_path, created_at, updated_at
+                    "SELECT source_kind, root_path FROM projects WHERE id = ?1;",
+                    params![input.id.as_str()],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()
+                .map_err(|source| StoreError::Query {
+                    operation: "read project before update",
+                    source,
+                })?;
+            let Some((raw_source_kind, current_root_path)) = existing else {
+                return Ok(None);
+            };
+            let source_kind = ProjectSourceKind::from_str(&raw_source_kind)
+                .map_err(StoredValueError::ProjectSourceKind)?;
+            match (source_kind, input.root_path.as_deref()) {
+                (ProjectSourceKind::ManagedGit, Some(new_root))
+                    if new_root != current_root_path =>
+                {
+                    return Err(StoreError::from(ManagedGitStoreError::RootPathImmutable {
+                        id: input.id.as_str().to_owned(),
+                    }));
+                }
+                (ProjectSourceKind::Local, Some(new_root)) => {
+                    let updated = transaction
+                        .execute(
+                            "UPDATE projects
+                             SET name = ?2, root_path = ?3, updated_at = ?4
+                             WHERE id = ?1;",
+                            params![input.id.as_str(), input.name.as_str(), new_root, now],
+                        )
+                        .map_err(|source| {
+                            map_project_write_error("update_project", new_root, source)
+                        })?;
+                    if updated == 0 {
+                        return Ok(None);
+                    }
+                }
+                (ProjectSourceKind::Local, None) | (ProjectSourceKind::ManagedGit, _) => {
+                    let updated = transaction
+                        .execute(
+                            "UPDATE projects
+                             SET name = ?2, updated_at = ?3
+                             WHERE id = ?1;",
+                            params![input.id.as_str(), input.name.as_str(), now],
+                        )
+                        .map_err(|source| StoreError::Query {
+                            operation: "update_project",
+                            source,
+                        })?;
+                    if updated == 0 {
+                        return Ok(None);
+                    }
+                }
+            }
+            let raw = transaction
+                .query_row(
+                    "SELECT id, name, root_path, source_kind, remote_url, created_at, updated_at
                      FROM projects
                      WHERE id = ?1;",
                     params![input.id.as_str()],
-                    map_project_row,
+                    read_raw_project_row,
                 )
                 .optional()
                 .map_err(|source| StoreError::Query {
                     operation: "read updated project",
                     source,
-                })
+                })?;
+            raw.map(parse_raw_project).transpose()
         })
     }
 
@@ -295,18 +346,39 @@ impl ProjectStore for SqliteStore {
     }
 }
 
-fn map_project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
-    let id: String = row.get(0)?;
-    let name: String = row.get(1)?;
-    let root_path: String = row.get(2)?;
-    let created_at: i64 = row.get(3)?;
-    let updated_at: i64 = row.get(4)?;
+struct RawProjectRow {
+    id: String,
+    name: String,
+    root_path: String,
+    source_kind: String,
+    remote_url: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+fn read_raw_project_row(row: &Row<'_>) -> rusqlite::Result<RawProjectRow> {
+    Ok(RawProjectRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        root_path: row.get(2)?,
+        source_kind: row.get(3)?,
+        remote_url: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+
+fn parse_raw_project(raw: RawProjectRow) -> Result<Project, StoreError> {
+    let source_kind = ProjectSourceKind::from_str(&raw.source_kind)
+        .map_err(StoredValueError::ProjectSourceKind)?;
     Ok(Project {
-        id: ProjectId::new(id),
-        name,
-        root_path,
-        created_at,
-        updated_at,
+        id: ProjectId::new(raw.id),
+        name: raw.name,
+        root_path: raw.root_path,
+        source_kind,
+        remote_url: raw.remote_url,
+        created_at: raw.created_at,
+        updated_at: raw.updated_at,
     })
 }
 

@@ -115,6 +115,7 @@ pub struct TabMeta {
     pub label: String,
     pub entrypoint: Option<String>,
     pub vm_id: Option<String>,
+    pub workdir: Option<String>,
     pub title: Option<String>,
     pub state: TabState,
     pub created_at: i64,
@@ -125,6 +126,7 @@ pub enum LaunchSpec {
     LaunchVm {
         owner: TabOwner,
         workdir: String,
+        git_repo_dir: Option<PathBuf>,
         entrypoint: Option<String>,
         label: String,
     },

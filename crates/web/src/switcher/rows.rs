@@ -5,6 +5,10 @@ use leptos::prelude::*;
 
 use super::SwitcherCtx;
 use crate::icons::{IconCheck, IconChevronRight, IconPencil, IconSearch};
+use crate::project_display::{
+    BranchPill, BranchPillStyle, ProjectSubtitleRow, is_managed_git, project_hover_title,
+    project_subtitle,
+};
 use crate::sessions::{SessionEntry, SessionPlace, SessionStatus, format_uptime};
 use crate::styles::ROW_BTN;
 use crate::tiles::{ScratchPill, ScratchTile, TileSize, project_tile};
@@ -64,23 +68,26 @@ pub fn ProjectRow(ctx: SwitcherCtx, project: ProjectRecord, fit: RowFit) -> impl
     let select_id = project.id.clone();
     let edit_target = project.clone();
     let active_id = project.id.clone();
+    let wt_project_id = project.id.clone();
     let is_active = move || ctx.is_active_project(&active_id);
     let edit_label = format!("Edit {}", project.name);
-    let hover_path = project.root_path.clone();
+    let hover_title = project_hover_title(&project);
+    let subtitle = project_subtitle(&project);
+    let worktree_count = Signal::derive(move || ctx.worktree_count(&wt_project_id));
     view! {
         <div class="flex items-center gap-0.5" data-fit-row=fit.row_marker()>
             <button
                 type="button"
                 data-nav=""
                 class=ROW_BTN
-                title=hover_path
+                title=hover_title
                 aria-current=move || is_active().then_some("true")
                 on:click=move |_| ctx.select_project.run(select_id.clone())
             >
                 {project_tile(&project.id, &project.name, TileSize::Regular)}
                 <span class="flex-1 min-w-0 flex flex-col">
                     <span class="text-[13.5px] leading-[18px] font-medium text-text-strong truncate">{project.name}</span>
-                    <span class="font-mono text-[11px] leading-[15px] text-text-muted truncate">{project.root_path}</span>
+                    <ProjectSubtitleRow subtitle=subtitle worktree_count=worktree_count />
                 </span>
                 <Show when=is_active.clone()>
                     <IconCheck class="text-brand-text" />
@@ -104,22 +111,33 @@ pub fn SessionRow(ctx: SwitcherCtx, entry: SessionEntry, fit: RowFit) -> impl In
     let active_entry = entry.clone();
     let is_active = move || ctx.is_active_session(&active_entry);
     let label = entry.label();
+    let branch = entry.branch.clone();
     let uptime = entry.uptime_secs.map(format_uptime);
     let dot = status_dot_class(entry.status);
     let (tile, hover_title, body) = match entry.place.clone() {
-        SessionPlace::Project(project) => (
-            project_tile(&project.id, &project.name, TileSize::Regular).into_any(),
-            format!("Open {label} · {}", project.root_path),
-            view! {
-                <span class="flex items-center gap-1.5 min-w-0">
-                    <span class=dot aria-hidden="true"></span>
-                    <span class="font-mono text-[12.5px] leading-[18px] font-medium text-text-strong whitespace-nowrap">{label.clone()}</span>
-                    <Uptime uptime=uptime />
-                </span>
-                <span class="text-xs leading-[15px] text-text-muted truncate">{project.name}</span>
-            }
-            .into_any(),
-        ),
+        SessionPlace::Project(project) => {
+            let place_hint = project_hover_title(&project);
+            let tooltip = match &branch {
+                Some(branch_name) => format!("Open {label} · {branch_name} · {place_hint}"),
+                None => format!("Open {label} · {place_hint}"),
+            };
+            (
+                project_tile(&project.id, &project.name, TileSize::Regular).into_any(),
+                tooltip,
+                view! {
+                    <span class="flex items-center gap-1.5 min-w-0">
+                        <span class=dot aria-hidden="true"></span>
+                        <span class="font-mono text-[12.5px] leading-[18px] font-medium text-text-strong whitespace-nowrap">{label.clone()}</span>
+                        {branch.map(|branch_name| view! {
+                            <BranchPill branch=branch_name style=BranchPillStyle::SessionRow />
+                        })}
+                        <Uptime uptime=uptime />
+                    </span>
+                    <span class="text-xs leading-[15px] text-text-muted truncate">{project.name}</span>
+                }
+                .into_any(),
+            )
+        }
         SessionPlace::Scratch(scratch) => (
             view! { <ScratchTile size=TileSize::Regular /> }.into_any(),
             format!("Open {} · {}", scratch.name, scratch.path),
@@ -216,8 +234,21 @@ pub fn FilterInput(
 }
 
 pub fn project_matches(project: &ProjectRecord, needle: &str) -> bool {
-    project.name.to_lowercase().contains(needle)
-        || project.root_path.to_lowercase().contains(needle)
+    if project.name.to_lowercase().contains(needle) {
+        return true;
+    }
+    if is_managed_git(project) {
+        project_subtitle(project)
+            .as_str()
+            .to_lowercase()
+            .contains(needle)
+            || project
+                .remote_url
+                .as_deref()
+                .is_some_and(|url| url.to_lowercase().contains(needle))
+    } else {
+        project.root_path.to_lowercase().contains(needle)
+    }
 }
 
 pub fn no_projects_match_message(query: &str) -> String {

@@ -198,7 +198,7 @@ impl ClipboardLifecycle for ServerEventRelay {
 impl TabExitHook for ServerEventRelay {
     fn tab_exited(&self, meta: &TabMeta) {
         self.relay_if_attached(ServerEvent::TabExited {
-            meta: meta.clone().into(),
+            meta: Box::new(meta.clone().into()),
         });
     }
 }

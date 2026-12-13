@@ -2,16 +2,21 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use beamshift_contracts::{
-    ProjectRecord, RunningVmSummary, ScratchSummary, TabKindWire, TabOwnerWire, TabStateWire,
-    TabSummary,
+    ProjectRecord, ProjectWorktreeRecord, RunningVmSummary, ScratchSummary, TabKindWire,
+    TabOwnerWire, TabStateWire, TabSummary,
 };
 use leptos::prelude::*;
 use wasm_bindgen::JsValue;
 
 use crate::float_convert::float_to_u32;
+use crate::project_display::{
+    find_tab_worktree_branch, find_worktree_for_path, is_managed_git, project_subtitle,
+    worktree_branch_label,
+};
 use crate::timer::BrowserTimer;
 
 const SECS_PER_MINUTE: u64 = 60;
@@ -34,15 +39,22 @@ impl Workspace {
         }
     }
 
-    pub fn owns_vm(&self, vm: &RunningVmSummary) -> bool {
+    pub fn owns_vm(&self, vm: &RunningVmSummary, worktrees: &[ProjectWorktreeRecord]) -> bool {
         match self {
             Self::Empty => false,
             Self::Project(project) => {
-                vm.scratch.is_none()
-                    && vm
+                if vm.scratch.is_some() {
+                    return false;
+                }
+                if is_managed_git(project) {
+                    return vm
                         .project_path
                         .as_deref()
-                        .is_none_or(|path| path == project.root_path)
+                        .is_some_and(|path| find_worktree_for_path(worktrees, path).is_some());
+                }
+                vm.project_path
+                    .as_deref()
+                    .is_none_or(|path| path == project.root_path)
             }
             Self::Scratch => vm.scratch.is_some(),
         }
@@ -69,6 +81,8 @@ pub enum SessionRequest {
         owner: SessionOwner,
         entrypoint: Option<String>,
         label: String,
+        worktree_id: Option<String>,
+        branch: Option<String>,
     },
     AttachVm {
         owner: SessionOwner,
@@ -77,6 +91,8 @@ pub enum SessionRequest {
     HostShell {
         project_id: String,
         label: String,
+        worktree_id: Option<String>,
+        branch: Option<String>,
     },
 }
 
@@ -139,19 +155,13 @@ pub struct SessionEntry {
     pub harness: String,
     pub runtime: SessionRuntime,
     pub status: SessionStatus,
+    pub branch: Option<String>,
     pub uptime_secs: Option<u64>,
 }
 
 impl SessionEntry {
     pub fn label(&self) -> String {
         format!("{} · {}", self.harness, self.runtime.label())
-    }
-
-    pub fn path(&self) -> &str {
-        match &self.place {
-            SessionPlace::Project(project) => &project.root_path,
-            SessionPlace::Scratch(scratch) => &scratch.path,
-        }
     }
 
     pub fn is_scratch(&self) -> bool {
@@ -166,13 +176,21 @@ impl SessionEntry {
     }
 
     pub fn matches_query(&self, query: &str) -> bool {
-        let place_name = match &self.place {
-            SessionPlace::Project(project) => project.name.as_str(),
-            SessionPlace::Scratch(scratch) => scratch.name.as_str(),
+        let (place_name, subtitle) = match &self.place {
+            SessionPlace::Project(project) => (
+                project.name.as_str(),
+                project_subtitle(project).as_str().to_owned(),
+            ),
+            SessionPlace::Scratch(scratch) => (scratch.name.as_str(), scratch.path.clone()),
         };
-        [place_name, self.label().as_str(), self.path()]
+        let label = self.label();
+        [place_name, label.as_str(), subtitle.as_str()]
             .iter()
             .any(|text| text.to_lowercase().contains(query))
+            || self
+                .branch
+                .as_deref()
+                .is_some_and(|branch| branch.to_lowercase().contains(query))
     }
 }
 
@@ -192,15 +210,16 @@ pub fn collect_sessions(
     tabs: &[TabSummary],
     vms: &[RunningVmSummary],
     projects: &[ProjectRecord],
+    worktrees_by_project: &HashMap<String, Vec<ProjectWorktreeRecord>>,
     now_secs: u64,
 ) -> Vec<SessionEntry> {
     let open = tabs
         .iter()
-        .filter_map(|tab| tab_entry(tab, vms, projects, now_secs));
+        .filter_map(|tab| tab_entry(tab, vms, projects, worktrees_by_project, now_secs));
     let detached = vms
         .iter()
         .filter(|vm| is_vm_detached(vm, tabs))
-        .filter_map(|vm| detached_vm_entry(vm, projects));
+        .filter_map(|vm| detached_vm_entry(vm, projects, worktrees_by_project));
     let mut entries: Vec<SessionEntry> = open.chain(detached).collect();
     entries.sort_by(compare_most_recent_first);
     entries
@@ -300,6 +319,7 @@ fn tab_entry(
     tab: &TabSummary,
     vms: &[RunningVmSummary],
     projects: &[ProjectRecord],
+    worktrees_by_project: &HashMap<String, Vec<ProjectWorktreeRecord>>,
     now_secs: u64,
 ) -> Option<SessionEntry> {
     let place = match &tab.owner {
@@ -331,6 +351,12 @@ fn tab_entry(
         TabStateWire::Booting => SessionStatus::Booting,
         TabStateWire::Exited { .. } | TabStateWire::Unknown => SessionStatus::Ended,
     };
+    let branch = match &place {
+        SessionPlace::Project(project) if is_managed_git(project) => worktrees_by_project
+            .get(&project.id)
+            .and_then(|list| find_tab_worktree_branch(tab, vms, list)),
+        SessionPlace::Project(_) | SessionPlace::Scratch(_) => None,
+    };
     let tab_age = u64::try_from(tab.created_at / i64::from(MILLIS_PER_SEC))
         .ok()
         .map(|created_secs| now_secs.saturating_sub(created_secs));
@@ -340,21 +366,39 @@ fn tab_entry(
         harness,
         runtime,
         status,
+        branch,
         uptime_secs: vm.and_then(|vm| vm.uptime_secs).or(tab_age),
     })
 }
 
-fn detached_vm_entry(vm: &RunningVmSummary, projects: &[ProjectRecord]) -> Option<SessionEntry> {
-    let place = if let Some(scratch) = &vm.scratch {
-        SessionPlace::Scratch(scratch.clone())
+fn detached_vm_entry(
+    vm: &RunningVmSummary,
+    projects: &[ProjectRecord],
+    worktrees_by_project: &HashMap<String, Vec<ProjectWorktreeRecord>>,
+) -> Option<SessionEntry> {
+    let (place, branch) = if let Some(scratch) = &vm.scratch {
+        (SessionPlace::Scratch(scratch.clone()), None)
     } else {
         let path = vm.project_path.as_deref()?;
-        SessionPlace::Project(
-            projects
+        if let Some(project) = projects
+            .iter()
+            .find(|project| !is_managed_git(project) && project.root_path == path)
+        {
+            (SessionPlace::Project(project.clone()), None)
+        } else {
+            let (project, worktree) = projects
                 .iter()
-                .find(|project| project.root_path == path)?
-                .clone(),
-        )
+                .filter(|project| is_managed_git(project))
+                .find_map(|project| {
+                    let list = worktrees_by_project.get(&project.id)?;
+                    let wt = find_worktree_for_path(list, path)?;
+                    Some((project.clone(), wt))
+                })?;
+            let branch = Some(worktree_branch_label(worktree))
+                .filter(|label| !label.is_empty())
+                .map(str::to_owned);
+            (SessionPlace::Project(project), branch)
+        }
     };
     Some(SessionEntry {
         target: SessionTarget::DetachedVm(vm.id.clone()),
@@ -365,6 +409,7 @@ fn detached_vm_entry(vm: &RunningVmSummary, projects: &[ProjectRecord]) -> Optio
             .unwrap_or_else(|| String::from("shell")),
         runtime: SessionRuntime::Vm,
         status: SessionStatus::Live,
+        branch,
         uptime_secs: vm.uptime_secs,
     })
 }

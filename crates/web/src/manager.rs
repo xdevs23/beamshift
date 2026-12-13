@@ -1226,9 +1226,9 @@ fn ManagerEmptyState(
                     <span class="text-text-faint" aria-hidden="true">"·"</span>
                     <span
                         class="max-w-full px-2 py-0.5 rounded-md bg-well shadow-[inset_0_0_0_1px_var(--border)] font-mono text-xs text-text-muted truncate"
-                        title=move || active_project.with(|item| item.as_ref().map_or_else(String::new, |p| p.root_path.clone()))
+                        title=move || active_project.with(|item| item.as_ref().map_or_else(String::new, crate::project_display::project_hover_title))
                     >
-                        {move || active_project.with(|item| item.as_ref().map_or_else(String::new, |p| p.root_path.clone()))}
+                        {move || active_project.with(|item| item.as_ref().map_or_else(String::new, |project| crate::project_display::project_subtitle(project).as_str().to_owned()))}
                     </span>
                 </div>
             </div>

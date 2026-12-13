@@ -13,6 +13,7 @@
     {"component": "IconFolderPlus", "lucide_name": "folder-plus"},
     {"component": "IconFile", "lucide_name": "file"},
     {"component": "IconGitBranch", "lucide_name": "git-branch"},
+    {"component": "IconClock", "lucide_name": "clock"},
     {"component": "IconMessageSquare", "lucide_name": "message-square"},
     {"component": "IconColumns", "lucide_name": "kanban"},
     {"component": "IconTerminal", "lucide_name": "terminal"},

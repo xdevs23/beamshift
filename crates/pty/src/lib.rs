@@ -417,6 +417,7 @@ impl PtyRuntime {
         match spec {
             LaunchSpec::LaunchVm {
                 workdir,
+                git_repo_dir,
                 entrypoint,
                 ..
             } => {
@@ -450,6 +451,9 @@ impl PtyRuntime {
                 }
                 if let Some(file_path) = host_files.mcp {
                     cmd.env("BEAMSHIFT_MCP_HOST_FILE", file_path);
+                }
+                if let Some(repo_dir) = git_repo_dir.as_ref() {
+                    cmd.env("BEAMSHIFT_GIT_REPO_DIR", repo_dir);
                 }
                 if let Some(socket_path) = toolchain.approval_socket.as_ref() {
                     cmd.env("ULTRA_VM_APPROVAL_SOCKET", socket_path);
@@ -1177,6 +1181,7 @@ fn build_initial_meta(spec: LaunchSpec, id: TabId, created_at: i64) -> (TabMeta,
             workdir,
             entrypoint,
             label,
+            ..
         } => (
             TabMeta {
                 id,
@@ -1185,6 +1190,7 @@ fn build_initial_meta(spec: LaunchSpec, id: TabId, created_at: i64) -> (TabMeta,
                 label,
                 entrypoint,
                 vm_id: None,
+                workdir: Some(workdir.clone()),
                 title: None,
                 state: TabState::Booting,
                 created_at,
@@ -1203,6 +1209,7 @@ fn build_initial_meta(spec: LaunchSpec, id: TabId, created_at: i64) -> (TabMeta,
                 label,
                 entrypoint: None,
                 vm_id: Some(vm_id),
+                workdir: None,
                 title: None,
                 state: TabState::Running,
                 created_at,
@@ -1210,7 +1217,9 @@ fn build_initial_meta(spec: LaunchSpec, id: TabId, created_at: i64) -> (TabMeta,
             None,
         ),
         LaunchSpec::LocalShell {
-            project_id, label, ..
+            project_id,
+            project_path,
+            label,
         } => (
             TabMeta {
                 id,
@@ -1219,6 +1228,7 @@ fn build_initial_meta(spec: LaunchSpec, id: TabId, created_at: i64) -> (TabMeta,
                 label,
                 entrypoint: None,
                 vm_id: None,
+                workdir: Some(project_path),
                 title: None,
                 state: TabState::Running,
                 created_at,

@@ -2,6 +2,8 @@
 
 use std::error::Error;
 use std::fmt;
+use std::path::Path;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProjectId(String);
@@ -35,13 +37,74 @@ impl AsRef<str> for ProjectId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProjectSourceKind {
+    Local,
+    ManagedGit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownProjectSourceKind {
+    pub raw: String,
+}
+
+impl fmt::Display for UnknownProjectSourceKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "unknown project source kind: {}", self.raw)
+    }
+}
+
+impl Error for UnknownProjectSourceKind {}
+
+impl ProjectSourceKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::ManagedGit => "managed_git",
+        }
+    }
+}
+
+impl fmt::Display for ProjectSourceKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProjectSourceKind {
+    type Err = UnknownProjectSourceKind;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "local" => Ok(Self::Local),
+            "managed_git" => Ok(Self::ManagedGit),
+            other => Err(UnknownProjectSourceKind {
+                raw: other.to_owned(),
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
     pub id: ProjectId,
     pub name: String,
     pub root_path: String,
+    pub source_kind: ProjectSourceKind,
+    pub remote_url: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl Project {
+    #[must_use]
+    pub fn managed_git_dir(&self) -> Option<&Path> {
+        match self.source_kind {
+            ProjectSourceKind::ManagedGit => Some(Path::new(&self.root_path)),
+            ProjectSourceKind::Local => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,13 +112,15 @@ pub struct NewProject {
     pub id: ProjectId,
     pub name: String,
     pub root_path: String,
+    pub source_kind: ProjectSourceKind,
+    pub remote_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectUpdate {
     pub id: ProjectId,
     pub name: String,
-    pub root_path: String,
+    pub root_path: Option<String>,
 }
 
 pub trait ProjectStore: Send + Sync {

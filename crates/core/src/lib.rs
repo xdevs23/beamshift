@@ -15,3 +15,4 @@ pub mod project;
 pub mod store;
 pub mod task_snippet;
 pub mod terminal;
+pub mod worktree;

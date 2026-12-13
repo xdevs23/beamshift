@@ -80,25 +80,74 @@ pub struct HealthStatus {
     pub boot_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSourceKindWire {
+    #[default]
+    Local,
+    ManagedGit,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRecord {
     pub id: String,
     pub name: String,
     pub root_path: String,
+    #[serde(default)]
+    pub source_kind: ProjectSourceKindWire,
+    #[serde(default)]
+    pub remote_url: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateProjectRequest {
-    pub name: String,
-    pub root_path: String,
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CreateProjectRequest {
+    Local {
+        name: String,
+        root_path: String,
+    },
+    InitGit {
+        name: String,
+        #[serde(default)]
+        default_branch: Option<String>,
+    },
+    CloneGit {
+        name: String,
+        remote_url: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateProjectRequest {
     pub name: String,
-    pub root_path: String,
+    #[serde(default)]
+    pub root_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectWorktreeRecord {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    pub current_branch: Option<String>,
+    pub dirty: bool,
+    pub path: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateWorktreeRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +300,8 @@ pub struct TabSummary {
     pub label: String,
     pub entrypoint: Option<String>,
     pub vm_id: Option<String>,
+    #[serde(default)]
+    pub workdir: Option<String>,
     pub title: Option<String>,
     pub state: TabStateWire,
     pub created_at: i64,
@@ -261,6 +312,10 @@ pub struct TabSummary {
 pub enum OpenTabRequest {
     Launch {
         entrypoint: Option<String>,
+        #[serde(default)]
+        worktree_id: Option<String>,
+        #[serde(default)]
+        branch: Option<String>,
         cols: u16,
         rows: u16,
     },
@@ -270,6 +325,10 @@ pub enum OpenTabRequest {
         rows: u16,
     },
     Local {
+        #[serde(default)]
+        worktree_id: Option<String>,
+        #[serde(default)]
+        branch: Option<String>,
         cols: u16,
         rows: u16,
     },

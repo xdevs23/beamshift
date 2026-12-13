@@ -7,10 +7,12 @@ use crate::icons::{
     IconChevronRight, IconFolder, IconMessageSquare, IconPlus, IconRadar, IconSearch, IconTerminal,
 };
 use crate::manager::ManagerChatView;
+use crate::project_display::{ProjectSubtitleRow, project_hover_title, project_subtitle};
 use crate::styles::{BTN, BTN_PRIMARY, ROW_BTN, STAGE_CARD, STAGE_ICON_BOX};
 use crate::tiles::{TileSize, project_tile};
 use crate::url_state::UrlState;
 use crate::voice_model_status::VoiceModelStatus;
+use crate::worktree_launcher::{WorktreeLauncherCard, WorktreeLauncherCtx};
 
 const LANDING_RECENT_PROJECT_COUNT: usize = 3;
 
@@ -99,7 +101,7 @@ fn NoProjectsCard(on_add_project: Callback<()>) -> impl IntoView {
                     <IconMessageSquare />
                 </div>
                 <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No projects yet"</h1>
-                <p class="text-[13.5px] text-text-muted max-w-[36ch] leading-relaxed">"Browse a folder on the server to add your first project."</p>
+                <p class="text-[13.5px] text-text-muted max-w-[36ch] leading-relaxed">"Create a Git repository, clone a URL, or browse a local folder to add your first project."</p>
                 <div class="mt-2">
                     <button
                         type="button"
@@ -179,12 +181,13 @@ fn ChooseProjectCard(
 #[component]
 fn LandingProjectRow(project: ProjectRecord, on_select_project: Callback<String>) -> impl IntoView {
     let select_id = project.id.clone();
-    let hover_path = project.root_path.clone();
+    let hover_title = project_hover_title(&project);
+    let subtitle = project_subtitle(&project);
     view! {
         <button
             type="button"
             class=ROW_BTN
-            title=hover_path
+            title=hover_title
             on:click=move |event| {
                 event.stop_propagation();
                 on_select_project.run(select_id.clone());
@@ -193,7 +196,7 @@ fn LandingProjectRow(project: ProjectRecord, on_select_project: Callback<String>
             {project_tile(&project.id, &project.name, TileSize::Regular)}
             <span class="flex-1 min-w-0 flex flex-col">
                 <span class="text-[13.5px] leading-[18px] font-medium text-text-strong truncate">{project.name}</span>
-                <span class="font-mono text-[11px] leading-[15px] text-text-muted truncate">{project.root_path}</span>
+                <ProjectSubtitleRow subtitle=subtitle />
             </span>
             <IconChevronRight class="!w-3.5 !h-3.5 text-text-faint" />
         </button>
@@ -273,7 +276,9 @@ pub fn SupervisionStage(on_backdrop_click: Callback<()>) -> impl IntoView {
 #[component]
 pub fn TerminalEmptyStage(
     has_project: Memo<bool>,
+    is_managed_git_project: Memo<bool>,
     has_detached_vms: Memo<bool>,
+    worktree_launcher: WorktreeLauncherCtx,
     on_toggle_new_tab: Callback<()>,
     on_backdrop_click: Callback<()>,
 ) -> impl IntoView {
@@ -282,33 +287,40 @@ pub fn TerminalEmptyStage(
             class="fixed inset-0 z-[1] grid place-items-center px-6 pt-20 pb-24 max-md:px-4 max-md:pt-18 max-md:pb-20 overflow-y-auto"
             on:click=move |_| on_backdrop_click.run(())
         >
-            <div class=STAGE_CARD>
-                <div class=STAGE_ICON_BOX aria-hidden="true">
-                    <IconTerminal />
-                </div>
-                <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No open terminals"</h1>
-                <p class="text-[13.5px] text-text-muted max-w-[34ch] leading-relaxed">
-                    {move || if has_detached_vms.get() {
-                        "Pick a running VM below to attach, or start a new terminal for this project."
-                    } else {
-                        "Start a local shell or launch an isolated microVM session for this project."
-                    }}
-                </p>
-                <div class="mt-2">
-                    <button
-                        type="button"
-                        class=BTN_PRIMARY
-                        disabled=move || !has_project.get()
-                        on:click=move |event| {
-                            event.stop_propagation();
-                            on_toggle_new_tab.run(());
-                        }
-                    >
-                        <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
-                        <span>"New terminal"</span>
-                    </button>
-                </div>
-            </div>
+            <Show
+                when=move || is_managed_git_project.get()
+                fallback=move || view! {
+                    <div class=STAGE_CARD>
+                        <div class=STAGE_ICON_BOX aria-hidden="true">
+                            <IconTerminal />
+                        </div>
+                        <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No open terminals"</h1>
+                        <p class="text-[13.5px] text-text-muted max-w-[34ch] leading-relaxed">
+                            {move || if has_detached_vms.get() {
+                                "Pick a running VM below to attach, or start a new terminal for this project."
+                            } else {
+                                "Start a local shell or launch an isolated microVM session for this project."
+                            }}
+                        </p>
+                        <div class="mt-2">
+                            <button
+                                type="button"
+                                class=BTN_PRIMARY
+                                disabled=move || !has_project.get()
+                                on:click=move |event| {
+                                    event.stop_propagation();
+                                    on_toggle_new_tab.run(());
+                                }
+                            >
+                                <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
+                                <span>"New terminal"</span>
+                            </button>
+                        </div>
+                    </div>
+                }
+            >
+                <WorktreeLauncherCard ctx=worktree_launcher />
+            </Show>
         </main>
     }
 }

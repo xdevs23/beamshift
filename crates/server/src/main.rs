@@ -19,6 +19,7 @@ mod daemon_events;
 mod error;
 mod files_api;
 mod fs_browse;
+mod git_repos;
 mod hostdo_api;
 mod hostdo_reconcile;
 mod local_attachments;
@@ -42,6 +43,7 @@ mod vm_files;
 mod vms;
 mod voice_api;
 mod voice_ws;
+mod worktrees_api;
 mod ws;
 
 use std::env;
@@ -182,9 +184,11 @@ async fn run(args: Args) -> Result<(), ServerError> {
 
     let host_command_tasks = TaskTracker::new();
     let context = Arc::new(ServerContext {
+        data_dir,
         store: Arc::clone(&store),
         daemon,
         vm_attach_lock: Arc::new(Mutex::new(())),
+        project_lifecycle_lock: Arc::new(Mutex::new(())),
         host_command_conclusions,
         host_command_tasks: host_command_tasks.clone(),
         scratch_cleanup,

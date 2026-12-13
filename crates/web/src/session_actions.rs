@@ -26,6 +26,7 @@ pub struct SessionActionDeps {
     pub all_tabs: ReadSignal<Vec<TabSummary>>,
     pub recent_projects: Memo<Vec<ProjectRecord>>,
     pub set_tabs_rev: WriteSignal<u64>,
+    pub set_worktrees_rev: WriteSignal<u64>,
     pub show_toast: Callback<(String, bool)>,
     pub closed_tab_ids: StoredValue<HashSet<String>>,
     pub reattaching_vm_ids: StoredValue<HashSet<String>>,
@@ -40,6 +41,9 @@ pub fn build_open_session_callback(deps: SessionActionDeps) -> Callback<SessionR
         spawn_local(async move {
             match send_session_request(&request, cols, rows).await {
                 Ok(opened) => {
+                    if deps.set_url_state.is_disposed() {
+                        return;
+                    }
                     deps.set_url_state
                         .update(|current| match request_owner(&request) {
                             SessionOwner::Project(project_id) => {
@@ -49,9 +53,17 @@ pub fn build_open_session_callback(deps: SessionActionDeps) -> Callback<SessionR
                         });
                     close_overlays(deps);
                     deps.set_tabs_rev.update(|rev| *rev = rev.wrapping_add(1));
+                    if matches!(request_owner(&request), SessionOwner::Project(_)) {
+                        deps.set_worktrees_rev
+                            .update(|rev| *rev = rev.wrapping_add(1));
+                    }
                     deps.show_toast.run((progress_message(&request), false));
                 }
-                Err(err) => deps.show_toast.run((err.to_string(), true)),
+                Err(err) => {
+                    if !deps.set_url_state.is_disposed() {
+                        deps.show_toast.run((err.to_string(), true));
+                    }
+                }
             }
         });
     })
@@ -503,10 +515,14 @@ async fn send_session_request(
         SessionRequest::LaunchVm {
             owner: SessionOwner::Project(project_id),
             entrypoint,
+            worktree_id,
+            branch,
             ..
         } => {
             let payload = OpenTabRequest::Launch {
                 entrypoint: entrypoint.clone(),
+                worktree_id: worktree_id.clone(),
+                branch: branch.clone(),
                 cols,
                 rows,
             };
@@ -546,8 +562,22 @@ async fn send_session_request(
             };
             api::open_scratch_tab(&payload).await
         }
-        SessionRequest::HostShell { project_id, .. } => {
-            api::open_tab(project_id, &OpenTabRequest::Local { cols, rows }).await
+        SessionRequest::HostShell {
+            project_id,
+            worktree_id,
+            branch,
+            ..
+        } => {
+            api::open_tab(
+                project_id,
+                &OpenTabRequest::Local {
+                    worktree_id: worktree_id.clone(),
+                    branch: branch.clone(),
+                    cols,
+                    rows,
+                },
+            )
+            .await
         }
     }
 }

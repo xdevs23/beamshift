@@ -8,15 +8,16 @@ use beamshift_contracts::{
     CreateBoardDraftRequest, CreateDirectoryRequest, CreateDirectoryResponse,
     CreateMilestoneDependencyRequest, CreateMilestoneRequest, CreateProjectRequest,
     CreateTaskCommentRequest, CreateTaskRelationRequest, CreateTaskRequest,
-    CreateTaskSnippetRequest, DecideBoardDraftRequest, DecideHostCommandRequest,
-    ForkManagerContinuationRequest, ForkManagerConversationResponse, FsBrowseResponse,
-    HealthStatus, HostCommandRecord, HostCommandSnapshotRecord, ManagerCatalogResponse,
-    ManagerConversationResponse, ManagerConversationSettingsDto, MilestoneDependencyRecord,
-    MilestoneRecord, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
-    ResolveTaskRequestRequest, SendManagerMessageRequest, SendManagerMessageResponse,
-    StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
-    TaskRequestRecord, TaskSnippetRecord, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
-    UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
+    CreateTaskSnippetRequest, CreateWorktreeRequest, DecideBoardDraftRequest,
+    DecideHostCommandRequest, ForkManagerContinuationRequest, ForkManagerConversationResponse,
+    FsBrowseResponse, HealthStatus, HostCommandRecord, HostCommandSnapshotRecord,
+    ManagerCatalogResponse, ManagerConversationResponse, ManagerConversationSettingsDto,
+    MilestoneDependencyRecord, MilestoneRecord, OpenScratchTabRequest, OpenTabRequest,
+    OpenTabResponse, ProjectRecord, ProjectWorktreeRecord, ResolveTaskRequestRequest,
+    SendManagerMessageRequest, SendManagerMessageResponse, StopVmResponse, TabSummary,
+    TaskCommentRecord, TaskRecord, TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord,
+    UpdateManagerSettingsRequest, UpdateMilestoneRequest, UpdateProjectRequest, UpdateTaskRequest,
+    VmCatalogResponse, VoiceStatusResponse,
 };
 use http::StatusCode;
 use serde::Serialize;
@@ -31,7 +32,11 @@ pub enum ClientApiError {
     RequestBuild,
     Network,
     InvalidResponse,
-    Server { status: u16, message: String },
+    Server {
+        status: u16,
+        code: Option<String>,
+        message: String,
+    },
 }
 
 impl fmt::Display for ClientApiError {
@@ -56,6 +61,17 @@ impl ClientApiError {
                 if StatusCode::from_u16(*status).is_ok_and(|code| code.is_client_error())
         )
     }
+
+    pub fn is_server_code(&self, expected_status: u16, expected_code: &str) -> bool {
+        matches!(
+            self,
+            Self::Server {
+                status,
+                code: Some(code),
+                ..
+            } if *status == expected_status && code == expected_code
+        )
+    }
 }
 
 pub async fn fetch_projects() -> Result<Vec<ProjectRecord>, ClientApiError> {
@@ -77,9 +93,45 @@ pub async fn update_project(
     send_json("PATCH", &url, Some(payload)).await
 }
 
-pub async fn delete_project(id: &str) -> Result<(), ClientApiError> {
+pub async fn delete_project(id: &str, force: bool) -> Result<(), ClientApiError> {
     let encoded_id = encode_path_segment(id);
-    let url = format!("/api/projects/{encoded_id}");
+    let url = if force {
+        format!("/api/projects/{encoded_id}?force=1")
+    } else {
+        format!("/api/projects/{encoded_id}")
+    };
+    send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn list_project_worktrees(
+    project_id: &str,
+) -> Result<Vec<ProjectWorktreeRecord>, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/worktrees");
+    get_json(&url).await
+}
+
+pub async fn create_project_worktree(
+    project_id: &str,
+    request: &CreateWorktreeRequest,
+) -> Result<ProjectWorktreeRecord, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/worktrees");
+    receive_json("POST", &url, request).await
+}
+
+pub async fn delete_project_worktree(
+    project_id: &str,
+    worktree_id: &str,
+    force: bool,
+) -> Result<(), ClientApiError> {
+    let encoded_project = encode_path_segment(project_id);
+    let encoded_worktree = encode_path_segment(worktree_id);
+    let url = if force {
+        format!("/api/projects/{encoded_project}/worktrees/{encoded_worktree}?force=1")
+    } else {
+        format!("/api/projects/{encoded_project}/worktrees/{encoded_worktree}")
+    };
     send_json::<()>("DELETE", &url, None).await
 }
 
@@ -507,11 +559,18 @@ async fn read_text(response: &Response) -> Result<String, ClientApiError> {
 }
 
 pub(crate) fn parse_server_error(status: u16, body: &str) -> ClientApiError {
-    let message = serde_json::from_str::<ApiErrorResponse>(body).map_or_else(
-        |_| format!("Request failed with status {status}."),
-        |err| err.message,
-    );
-    ClientApiError::Server { status, message }
+    match serde_json::from_str::<ApiErrorResponse>(body) {
+        Ok(err) => ClientApiError::Server {
+            status,
+            code: (!err.code.is_empty()).then_some(err.code),
+            message: err.message,
+        },
+        Err(_) => ClientApiError::Server {
+            status,
+            code: None,
+            message: format!("Request failed with status {status}."),
+        },
+    }
 }
 
 pub(crate) fn encode_path_segment(value: &str) -> String {

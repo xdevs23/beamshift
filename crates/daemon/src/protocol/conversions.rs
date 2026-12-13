@@ -20,6 +20,7 @@ impl From<TabMeta> for TabMetaWire {
             label: meta.label,
             entrypoint: meta.entrypoint,
             vm_id: meta.vm_id,
+            workdir: meta.workdir,
             title: meta.title,
             state: meta.state.into(),
             created_at: meta.created_at,
@@ -36,6 +37,7 @@ impl From<TabMetaWire> for TabMeta {
             label: wire.label,
             entrypoint: wire.entrypoint,
             vm_id: wire.vm_id,
+            workdir: wire.workdir,
             title: wire.title,
             state: wire.state.into(),
             created_at: wire.created_at,
@@ -110,11 +112,13 @@ impl From<LaunchSpec> for LaunchSpecWire {
             LaunchSpec::LaunchVm {
                 owner,
                 workdir,
+                git_repo_dir,
                 entrypoint,
                 label,
             } => Self::LaunchVm {
                 owner: owner.into(),
                 workdir,
+                git_repo_dir,
                 entrypoint,
                 label,
             },
@@ -146,11 +150,13 @@ impl From<LaunchSpecWire> for LaunchSpec {
             LaunchSpecWire::LaunchVm {
                 owner,
                 workdir,
+                git_repo_dir,
                 entrypoint,
                 label,
             } => Self::LaunchVm {
                 owner: owner.into(),
                 workdir,
+                git_repo_dir,
                 entrypoint,
                 label,
             },

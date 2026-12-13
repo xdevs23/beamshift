@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::SystemTimeError;
 
 use beamshift_core::board::{TaskStatus, TaskTrack};
+use beamshift_core::project::UnknownProjectSourceKind;
 
 use crate::board_link_error::BoardLinkError;
 use crate::host_command_error::HostCommandStoreError;
@@ -81,6 +82,7 @@ pub enum StoredValueError {
     DraftKind { raw: String },
     DraftStatus { raw: String },
     DraftTarget { id: i64 },
+    ProjectSourceKind(UnknownProjectSourceKind),
 }
 
 impl fmt::Display for StoredValueError {
@@ -116,11 +118,51 @@ impl fmt::Display for StoredValueError {
                     "stored draft {id} must target exactly one task or milestone"
                 )
             }
+            Self::ProjectSourceKind(err) => {
+                write!(formatter, "stored {err}")
+            }
         }
     }
 }
 
-impl Error for StoredValueError {}
+impl Error for StoredValueError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ProjectSourceKind(source) => Some(source),
+            Self::TaskStatus { .. }
+            | Self::TaskTrack { .. }
+            | Self::AuthorKind { .. }
+            | Self::TaskEvidenceKind { .. }
+            | Self::TaskRequestStatus { .. }
+            | Self::TaskRelationKind { .. }
+            | Self::DraftKind { .. }
+            | Self::DraftStatus { .. }
+            | Self::DraftTarget { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ManagedGitStoreError {
+    RootPathImmutable { id: String },
+    DuplicateWorktreePath { path: String },
+}
+
+impl fmt::Display for ManagedGitStoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RootPathImmutable { id } => write!(
+                formatter,
+                "cannot change root path of managed Git project {id}"
+            ),
+            Self::DuplicateWorktreePath { path } => {
+                write!(formatter, "a worktree already exists at {path}")
+            }
+        }
+    }
+}
+
+impl Error for ManagedGitStoreError {}
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -174,6 +216,7 @@ pub enum StoreError {
     DuplicateRootPath {
         root_path: String,
     },
+    ManagedGit(ManagedGitStoreError),
     ProjectNotFound {
         id: String,
     },
@@ -281,6 +324,7 @@ impl fmt::Display for StoreError {
             Self::DuplicateRootPath { root_path } => {
                 write!(formatter, "a project already exists for {root_path}")
             }
+            Self::ManagedGit(err) => err.fmt(formatter),
             Self::ProjectNotFound { id } => write!(formatter, "project {id} not found"),
             Self::MilestoneNotFound { id } => write!(formatter, "milestone M{id} not found"),
             Self::TaskNotFound { id } => write!(formatter, "task #{id} not found"),
@@ -297,19 +341,13 @@ impl fmt::Display for StoreError {
                 write!(formatter, "parent task #{id} not found in this project")
             }
             Self::CannotNestSelf { id } => {
-                write!(formatter, "task #{id} cannot be nested under itself")
+                fmt_nesting_refusal(NestingRefusal::SelfParent(*id), formatter)
             }
             Self::CannotNestUnderSubtask { parent_id } => {
-                write!(
-                    formatter,
-                    "cannot nest under sub-task #{parent_id}; nesting is one level deep"
-                )
+                fmt_nesting_refusal(NestingRefusal::UnderSubtask(*parent_id), formatter)
             }
             Self::CannotNestTaskWithChildren { id } => {
-                write!(
-                    formatter,
-                    "task #{id} already has sub-tasks and cannot be nested"
-                )
+                fmt_nesting_refusal(NestingRefusal::HasChildren(*id), formatter)
             }
             Self::InvalidStoredValue(err) => err.fmt(formatter),
             Self::BoardLink(refusal) => refusal.fmt(formatter),
@@ -320,6 +358,29 @@ impl fmt::Display for StoreError {
             Self::Writer(_) => formatter.write_str("SQLite writer failed"),
             Self::Ledger(_) => formatter.write_str("ledger operation failed"),
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NestingRefusal {
+    SelfParent(i64),
+    UnderSubtask(i64),
+    HasChildren(i64),
+}
+
+fn fmt_nesting_refusal(refusal: NestingRefusal, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match refusal {
+        NestingRefusal::SelfParent(id) => {
+            write!(formatter, "task #{id} cannot be nested under itself")
+        }
+        NestingRefusal::UnderSubtask(parent_id) => write!(
+            formatter,
+            "cannot nest under sub-task #{parent_id}; nesting is one level deep"
+        ),
+        NestingRefusal::HasChildren(id) => write!(
+            formatter,
+            "task #{id} already has sub-tasks and cannot be nested"
+        ),
     }
 }
 
@@ -341,6 +402,7 @@ impl Error for StoreError {
             Self::InvalidStoredValue(source) => Some(source),
             Self::BoardLink(refusal) => refusal.source(),
             Self::HostCommand(refusal) => refusal.source(),
+            Self::ManagedGit(source) => Some(source),
             Self::VerifyPragma { .. }
             | Self::UnexpectedRowCount { .. }
             | Self::InvalidSchemaVersion { .. }
@@ -389,6 +451,12 @@ impl From<BoardLinkError> for StoreError {
 impl From<HostCommandStoreError> for StoreError {
     fn from(error: HostCommandStoreError) -> Self {
         Self::HostCommand(error)
+    }
+}
+
+impl From<ManagedGitStoreError> for StoreError {
+    fn from(error: ManagedGitStoreError) -> Self {
+        Self::ManagedGit(error)
     }
 }
 

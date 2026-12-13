@@ -25,7 +25,7 @@ pub enum DaemonEvent {
     TabsChanged,
     TabVmBound { tab_id: TabId, vm_id: String },
     TabReleased { tab_id: TabId },
-    TabExited { meta: TabMeta },
+    TabExited { meta: Box<TabMeta> },
     HostCommandPending(Box<NewHostCommandRequest>),
     HostCommandCancelled { id: HostCommandId },
 }
@@ -96,7 +96,9 @@ impl ServerEventStream {
             ServerEvent::TabReleased { tab_id } => DaemonEvent::TabReleased {
                 tab_id: TabId::new(tab_id),
             },
-            ServerEvent::TabExited { meta } => DaemonEvent::TabExited { meta: meta.into() },
+            ServerEvent::TabExited { meta } => DaemonEvent::TabExited {
+                meta: Box::new((*meta).into()),
+            },
             ServerEvent::HostCommandPending(request) => {
                 DaemonEvent::HostCommandPending(Box::new(parse_host_command(*request)?))
             }

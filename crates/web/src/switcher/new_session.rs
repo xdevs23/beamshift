@@ -10,7 +10,10 @@ use super::rows::{
     project_matches,
 };
 use super::{LaunchTarget, PaneEntry, SwitcherCtx, SwitcherPane};
-use crate::icons::{IconArrowLeft, IconChevronDown};
+use crate::icons::{IconArrowLeft, IconChevronDown, IconGitBranch};
+use crate::project_display::{
+    host_shell_label, is_managed_git, project_hover_title, project_subtitle,
+};
 use crate::sessions::SessionRequest;
 use crate::tiles::{ScratchPill, ScratchTile, TileSize, project_tile};
 
@@ -129,14 +132,17 @@ pub fn ChooseProjectPane(ctx: SwitcherCtx) -> impl IntoView {
 #[component]
 fn CompactProjectRow(ctx: SwitcherCtx, project: ProjectRecord) -> impl IntoView {
     let is_current = ctx.is_active_project(&project.id);
-    let hover_path = project.root_path.clone();
+    let managed = is_managed_git(&project);
+    let hover_title = project_hover_title(&project);
+    let subtitle = project_subtitle(&project).as_str().to_owned();
+    let wt_project_id = project.id.clone();
     let target = project.clone();
     view! {
         <button
             type="button"
             data-nav=""
             class=COMPACT_ROW
-            title=hover_path
+            title=hover_title
             on:click=move |_| {
                 ctx.go(
                     SwitcherPane::ChooseHarness(LaunchTarget::Project(target.clone())),
@@ -148,9 +154,23 @@ fn CompactProjectRow(ctx: SwitcherCtx, project: ProjectRecord) -> impl IntoView 
             <span class="flex-none max-w-[62%] text-[13px] font-medium text-text-strong truncate">{project.name}</span>
             {if is_current {
                 view! { <span class="ml-auto flex-none text-[11.5px] text-text-muted">"Current"</span> }.into_any()
+            } else if managed {
+                view! {
+                    <span class="ml-auto min-w-0 inline-flex items-center gap-1 text-[11px] text-text-faint">
+                        <IconGitBranch class="!w-3 !h-3 flex-none" />
+                        <span class="font-mono truncate">
+                            {move || {
+                                ctx.worktree_count(&wt_project_id)
+                                    .filter(|&count| count > 0)
+                                    .map_or_else(|| subtitle.clone(), |count| format!("{count} wt"))
+                            }}
+                        </span>
+                    </span>
+                }
+                .into_any()
             } else {
                 view! {
-                    <span class="ml-auto min-w-0 font-mono text-[11px] text-text-faint text-right truncate">{project.root_path}</span>
+                    <span class="ml-auto min-w-0 font-mono text-[11px] text-text-faint text-right truncate">{subtitle}</span>
                 }
                 .into_any()
             }}
@@ -161,14 +181,21 @@ fn CompactProjectRow(ctx: SwitcherCtx, project: ProjectRecord) -> impl IntoView 
 #[component]
 pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoView {
     let (chip, folder) = match &target {
-        LaunchTarget::Project(project) => (
-            view! {
-                {project_tile(&project.id, &project.name, TileSize::Small)}
-                <span class="truncate">{project.name.clone()}</span>
-            }
-            .into_any(),
-            project.root_path.clone(),
-        ),
+        LaunchTarget::Project(project) => {
+            let note = if is_managed_git(project) {
+                format!("New worktree · {}", project_subtitle(project).as_str())
+            } else {
+                project.root_path.clone()
+            };
+            (
+                view! {
+                    {project_tile(&project.id, &project.name, TileSize::Small)}
+                    <span class="truncate">{project.name.clone()}</span>
+                }
+                .into_any(),
+                note,
+            )
+        }
         LaunchTarget::Scratch => (
             view! {
                 <ScratchTile size=TileSize::Small />
@@ -236,21 +263,21 @@ fn harness_options(catalog: &VmCatalogResponse, target: &LaunchTarget) -> Vec<Ha
             owner: target.owner(),
             entrypoint: Some(entrypoint.id.clone()),
             label: entrypoint.label.clone(),
+            worktree_id: None,
+            branch: None,
         },
     });
     let host_option = match target {
         LaunchTarget::Project(project) => {
-            let shell = catalog
-                .host_shell
-                .clone()
-                .filter(|shell| !shell.is_empty())
-                .unwrap_or_else(|| String::from("host shell"));
+            let shell = host_shell_label(Some(catalog));
             Some(HarnessOption {
                 label: String::from("Host shell"),
                 flag: format!("{shell} on host"),
                 request: SessionRequest::HostShell {
                     project_id: project.id.clone(),
                     label: shell,
+                    worktree_id: None,
+                    branch: None,
                 },
             })
         }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    RunningVmSummary, ScratchSummary, TabKindWire, TabOwnerWire, TabStateWire, TabSummary,
-    VmCatalogResponse,
+    ProjectWorktreeRecord, RunningVmSummary, ScratchSummary, TabKindWire, TabOwnerWire,
+    TabStateWire, TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 
@@ -12,6 +12,10 @@ use crate::host_commands::{HostCommandRail, HostCommandsCtx};
 use crate::icons::{
     IconChevronDown, IconClose, IconColumns, IconMessageSquare, IconMonitor, IconMoon, IconPlus,
     IconRadar, IconShield, IconSquareDashed, IconStop, IconSun, IconTerminal,
+};
+use crate::project_display::{
+    BranchPill, BranchPillStyle, find_tab_worktree_branch, find_worktree_for_path,
+    host_shell_label, is_non_shell_entrypoint, worktree_branch_label,
 };
 use crate::session_actions::pick_project_tab;
 use crate::sessions::Workspace;
@@ -26,6 +30,7 @@ use crate::tiles::{ScratchPill, ScratchTile, TileSize, project_tile};
 use crate::url_state::{Stage, UrlState};
 use crate::voice::VoiceController;
 use crate::voice_ui::VoiceCompanionDesktop;
+use crate::worktree_launcher::{WorktreeLauncherCtx, WorktreeLauncherPopover};
 
 const MIDDLE_MOUSE_BUTTON: i16 = 1;
 
@@ -52,9 +57,13 @@ pub enum OpenTabAction {
     Launch {
         entrypoint: Option<String>,
         label: String,
+        worktree_id: Option<String>,
+        branch: Option<String>,
     },
     Local {
         label: String,
+        worktree_id: Option<String>,
+        branch: Option<String>,
     },
 }
 
@@ -81,6 +90,8 @@ pub struct TopIslandsCtx {
 
 #[derive(Clone, Copy)]
 pub struct TerminalBarCtx {
+    pub active_is_managed_git: Memo<bool>,
+    pub active_worktrees: Memo<Vec<ProjectWorktreeRecord>>,
     pub can_open_session: Memo<bool>,
     pub tabs: Memo<Vec<TabSummary>>,
     pub active_tab: Memo<Option<TabSummary>>,
@@ -427,22 +438,33 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
 #[component]
 pub fn TerminalTabsBar(
     ctx: TerminalBarCtx,
+    worktree_launcher: WorktreeLauncherCtx,
     attachments: AttachmentController,
     voice: VoiceController,
 ) -> impl IntoView {
     let active_tab_id = Memo::new(move |_| ctx.active_tab.get().map(|tab| tab.id));
     let active_vm_id = Memo::new(move |_| ctx.active_tab.get().and_then(|tab| tab.vm_id));
+    let desktop_bar_cls = move || {
+        if ctx.open_popover.get() == PopoverKind::NewTab {
+            "max-md:hidden fixed left-1/2 bottom-[calc(1rem+var(--kb-inset,0px))] -translate-x-1/2 z-40 max-w-[min(max(50vw,440px),calc(100cqw-24px))] flex items-center gap-2"
+        } else {
+            "max-md:hidden fixed left-1/2 bottom-4 -translate-x-1/2 z-40 max-w-[min(max(50vw,440px),calc(100cqw-24px))] [[data-kb=open]_&]:hidden flex items-center gap-2"
+        }
+    };
 
     view! {
         <Show when=move || ctx.url_state.with(UrlState::stage) == Stage::Terminal>
-            <div data-switcher-floor="" class="max-md:hidden fixed left-1/2 bottom-4 -translate-x-1/2 z-40 max-w-[min(max(50vw,440px),calc(100cqw-24px))] [[data-kb=open]_&]:hidden flex items-center gap-2">
+            <div data-switcher-floor="" class=desktop_bar_cls>
                 <div class="relative min-w-0 flex-1">
                     <Show when=move || ctx.open_popover.get() == PopoverKind::NewTab>
-                        <VmPickerPopover
+                        <NewTabLauncherPopover
+                            is_managed_git_project=ctx.active_is_managed_git
+                            worktree_launcher=worktree_launcher
                             vm_catalog=ctx.vm_catalog
                             vm_loading=ctx.vm_loading
                             on_open_tab=ctx.open_tab
-                            placement="absolute right-0 bottom-[calc(100%+10px)] w-[310px] z-50"
+                            worktree_placement="absolute right-0 bottom-[calc(100%+10px)] w-[368px] max-h-[calc(100vh-180px-var(--kb-inset,0px))] z-50"
+                            local_placement="absolute right-0 bottom-[calc(100%+10px)] w-[310px] z-50"
                         />
                     </Show>
 
@@ -458,6 +480,8 @@ pub fn TerminalTabsBar(
                             <TabListItems
                                 tabs=ctx.tabs
                                 detached_vms=ctx.detached_vms
+                                active_worktrees=ctx.active_worktrees
+                                vm_catalog=ctx.vm_catalog
                                 active_tab_id=active_tab_id
                                 set_url_state=ctx.set_url_state
                                 on_attach_vm=ctx.attach_vm
@@ -485,54 +509,117 @@ pub fn TerminalTabsBar(
                 </Show>
             </div>
 
-            <div data-switcher-floor="" class="hidden max-md:flex fixed inset-x-2.5 bottom-2.5 z-40 [[data-kb=open]_&]:hidden">
-                <div class=format!("relative w-full flex items-center gap-1 p-1 {ISLAND}")>
-                    <Show when=move || ctx.open_popover.get() == PopoverKind::NewTab>
-                        <VmPickerPopover
-                            vm_catalog=ctx.vm_catalog
-                            vm_loading=ctx.vm_loading
-                            on_open_tab=ctx.open_tab
-                            placement="absolute right-0 bottom-[calc(100%+10px)] w-[min(310px,calc(100vw-20px))] z-50"
-                        />
-                    </Show>
-
-                    <div
-                        class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] pr-2 [mask-image:linear-gradient(to_right,#000_86%,transparent_100%)]"
-                        role="tablist"
-                        aria-label="Terminal tabs"
-                    >
-                        <TabListItems
-                            tabs=ctx.tabs
-                            detached_vms=ctx.detached_vms
-                            active_tab_id=active_tab_id
-                            set_url_state=ctx.set_url_state
-                            on_attach_vm=ctx.attach_vm
-                            on_close_tab=ctx.close_tab
-                        />
-                    </div>
-
-                    <Show when=move || active_vm_id.get().is_some()>
-                        <StopVmTrigger
-                            open_popover=ctx.open_popover
-                            set_open_popover=ctx.set_open_popover
-                            compact=true
-                            class=""
-                        />
-                    </Show>
-
-                    <button
-                        type="button"
-                        aria-label="Open terminal tab"
-                        disabled=move || !ctx.can_open_session.get()
-                        aria-expanded=move || if ctx.open_popover.get() == PopoverKind::NewTab { "true" } else { "false" }
-                        class="w-10 h-10 rounded-[10px] grid place-items-center text-text-muted hover:bg-active hover:text-text-strong disabled:opacity-45 flex-none cursor-pointer disabled:cursor-default"
-                        on:click=move |_| ctx.toggle_new_tab.run(())
-                    >
-                        <IconPlus class="[stroke-width:1.9]" />
-                    </button>
-                </div>
-            </div>
+            <MobileTerminalBar
+                ctx=ctx
+                worktree_launcher=worktree_launcher
+                active_tab_id=active_tab_id
+                active_vm_id=active_vm_id
+            />
         </Show>
+    }
+}
+
+#[component]
+fn MobileTerminalBar(
+    ctx: TerminalBarCtx,
+    worktree_launcher: WorktreeLauncherCtx,
+    active_tab_id: Memo<Option<String>>,
+    active_vm_id: Memo<Option<String>>,
+) -> impl IntoView {
+    let mobile_bar_cls = move || {
+        if ctx.open_popover.get() == PopoverKind::NewTab {
+            "hidden max-md:flex fixed inset-x-2.5 bottom-[calc(0.625rem+var(--kb-inset,0px))] z-40"
+        } else {
+            "hidden max-md:flex fixed inset-x-2.5 bottom-2.5 z-40 [[data-kb=open]_&]:hidden"
+        }
+    };
+
+    view! {
+        <div data-switcher-floor="" class=mobile_bar_cls>
+            <div class=format!("relative w-full flex items-center gap-1 p-1 {ISLAND}")>
+                <Show when=move || ctx.open_popover.get() == PopoverKind::NewTab>
+                    <NewTabLauncherPopover
+                        is_managed_git_project=ctx.active_is_managed_git
+                        worktree_launcher=worktree_launcher
+                        vm_catalog=ctx.vm_catalog
+                        vm_loading=ctx.vm_loading
+                        on_open_tab=ctx.open_tab
+                        worktree_placement="absolute inset-x-0 bottom-[calc(100%+8px)] w-full max-h-[calc(100vh-150px-var(--kb-inset,0px))] z-50 !bg-surface"
+                        local_placement="absolute right-0 bottom-[calc(100%+10px)] w-[min(310px,calc(100vw-20px))] z-50"
+                    />
+                </Show>
+
+                <div
+                    class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] pr-2 [mask-image:linear-gradient(to_right,#000_86%,transparent_100%)]"
+                    role="tablist"
+                    aria-label="Terminal tabs"
+                >
+                    <TabListItems
+                        tabs=ctx.tabs
+                        detached_vms=ctx.detached_vms
+                        active_worktrees=ctx.active_worktrees
+                        vm_catalog=ctx.vm_catalog
+                        active_tab_id=active_tab_id
+                        set_url_state=ctx.set_url_state
+                        on_attach_vm=ctx.attach_vm
+                        on_close_tab=ctx.close_tab
+                    />
+                </div>
+
+                <Show when=move || active_vm_id.get().is_some()>
+                    <StopVmTrigger
+                        open_popover=ctx.open_popover
+                        set_open_popover=ctx.set_open_popover
+                        compact=true
+                        class=""
+                    />
+                </Show>
+
+                <button
+                    type="button"
+                    aria-label="Open terminal tab"
+                    disabled=move || !ctx.can_open_session.get()
+                    aria-expanded=move || if ctx.open_popover.get() == PopoverKind::NewTab { "true" } else { "false" }
+                    class="w-10 h-10 rounded-[10px] grid place-items-center text-text-muted hover:bg-active hover:text-text-strong disabled:opacity-45 flex-none cursor-pointer disabled:cursor-default"
+                    on:click=move |_| ctx.toggle_new_tab.run(())
+                >
+                    <IconPlus class="[stroke-width:1.9]" />
+                </button>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn NewTabLauncherPopover(
+    is_managed_git_project: Memo<bool>,
+    worktree_launcher: WorktreeLauncherCtx,
+    vm_catalog: ReadSignal<Option<VmCatalogResponse>>,
+    vm_loading: ReadSignal<bool>,
+    on_open_tab: Callback<OpenTabAction>,
+    worktree_placement: &'static str,
+    local_placement: &'static str,
+) -> impl IntoView {
+    move || {
+        if is_managed_git_project.get() {
+            view! {
+                <WorktreeLauncherPopover
+                    ctx=worktree_launcher
+                    placement=worktree_placement
+                />
+            }
+            .into_any()
+        } else {
+            view! {
+                <VmPickerPopover
+                    vm_catalog=vm_catalog
+                    vm_loading=vm_loading
+                    on_open_tab=on_open_tab
+                    placement=local_placement
+                />
+            }
+            .into_any()
+        }
     }
 }
 
@@ -540,6 +627,8 @@ pub fn TerminalTabsBar(
 fn TabListItems(
     tabs: Memo<Vec<TabSummary>>,
     detached_vms: Memo<Vec<RunningVmSummary>>,
+    active_worktrees: Memo<Vec<ProjectWorktreeRecord>>,
+    vm_catalog: ReadSignal<Option<VmCatalogResponse>>,
     active_tab_id: Memo<Option<String>>,
     set_url_state: WriteSignal<UrlState>,
     on_attach_vm: Callback<String>,
@@ -548,6 +637,10 @@ fn TabListItems(
     move || {
         let list = tabs.get();
         let vms = detached_vms.get();
+        let worktrees = active_worktrees.get();
+        let running_vms = vm_catalog
+            .get()
+            .map_or_else(Vec::new, |catalog| catalog.running);
         let current_id = active_tab_id.get();
         if list.is_empty() && vms.is_empty() {
             return view! {
@@ -558,11 +651,29 @@ fn TabListItems(
         let show_divider = !list.is_empty() && !vms.is_empty();
         let open_views = list
             .into_iter()
-            .map(|tab| render_open_tab(tab, current_id.as_deref(), set_url_state, on_close_tab))
+            .map(|tab| {
+                let branch = find_tab_worktree_branch(&tab, &running_vms, &worktrees);
+                render_open_tab(
+                    tab,
+                    branch,
+                    current_id.as_deref(),
+                    set_url_state,
+                    on_close_tab,
+                )
+            })
             .collect_view();
         let vm_views = vms
             .into_iter()
-            .map(|vm| render_detached_vm(vm, on_attach_vm))
+            .map(|vm| {
+                let branch = vm
+                    .project_path
+                    .as_deref()
+                    .and_then(|path| find_worktree_for_path(&worktrees, path))
+                    .map(worktree_branch_label)
+                    .filter(|label| !label.is_empty())
+                    .map(str::to_owned);
+                render_detached_vm(vm, branch, on_attach_vm)
+            })
             .collect_view();
         view! {
             <>
@@ -577,8 +688,19 @@ fn TabListItems(
     }
 }
 
+const fn tab_state_dot_class(state: TabStateWire) -> &'static str {
+    match state {
+        TabStateWire::Running => "w-[6px] h-[6px] rounded-full flex-none bg-live",
+        TabStateWire::Booting => "w-[6px] h-[6px] rounded-full flex-none bg-warn",
+        TabStateWire::Exited { .. } | TabStateWire::Unknown => {
+            "w-[6px] h-[6px] rounded-full flex-none bg-text-faint"
+        }
+    }
+}
+
 fn render_open_tab(
     tab: TabSummary,
+    branch: Option<String>,
     current_id: Option<&str>,
     set_url_state: WriteSignal<UrlState>,
     on_close_tab: Callback<String>,
@@ -592,16 +714,16 @@ fn render_open_tab(
         .owner
         .scratch()
         .map_or_else(|| tab.label.clone(), |scratch| scratch.name.clone());
-    let owner = tab.owner.clone();
-    let dot_cls = match tab.state {
-        TabStateWire::Running => "w-[6px] h-[6px] rounded-full flex-none bg-live",
-        TabStateWire::Booting => "w-[6px] h-[6px] rounded-full flex-none bg-warn",
-        TabStateWire::Exited { .. } | TabStateWire::Unknown => {
-            "w-[6px] h-[6px] rounded-full flex-none bg-text-faint"
-        }
+    let tab_title = match &branch {
+        Some(branch_name) => format!("{shown_label} · {branch_name}"),
+        None => shown_label.clone(),
     };
+    let owner = tab.owner.clone();
+    let dot_cls = tab_state_dot_class(tab.state);
     let secondary_tag = if tab.kind == TabKindWire::Local {
         Some(String::from("host"))
+    } else if branch.is_some() {
+        None
     } else {
         tab.vm_id
             .filter(|id| !tab.label.contains(id.as_str()))
@@ -644,6 +766,7 @@ fn render_open_tab(
                 type="button"
                 class=sel_cls
                 role="tab"
+                title=tab_title
                 aria-selected=if is_active { "true" } else { "false" }
                 on:click=move |_| {
                     let chosen = select_id.clone();
@@ -659,6 +782,14 @@ fn render_open_tab(
                 <span class=dot_cls aria-hidden="true"></span>
                 <ScratchMark visible=is_scratch />
                 <span class="font-mono text-[12.5px]">{shown_label}</span>
+                {branch.map(|branch_name| {
+                    let style = if is_active {
+                        BranchPillStyle::TabActive
+                    } else {
+                        BranchPillStyle::TabInactive
+                    };
+                    view! { <BranchPill branch=branch_name style=style /> }
+                })}
                 {secondary_tag.map(|tag| view! {
                     <span class="font-mono text-[11px] text-text-faint">{tag}</span>
                 })}
@@ -676,13 +807,24 @@ fn render_open_tab(
     }
 }
 
-fn render_detached_vm(vm: RunningVmSummary, on_attach_vm: Callback<String>) -> impl IntoView {
+fn render_detached_vm(
+    vm: RunningVmSummary,
+    branch: Option<String>,
+    on_attach_vm: Callback<String>,
+) -> impl IntoView {
     let vm_id = vm.id.clone();
     let short_id: String = vm.id.chars().take(4).collect();
     let entry_label = vm.entrypoint.unwrap_or_else(|| String::from("vm"));
-    let title = format!("Attach to running VM {} ({entry_label})", vm.id);
+    let title = match &branch {
+        Some(branch_name) => format!(
+            "Attach to running VM {} ({entry_label} · {branch_name})",
+            vm.id
+        ),
+        None => format!("Attach to running VM {} ({entry_label})", vm.id),
+    };
     let is_scratch = vm.scratch.is_some();
     let shown_label = vm.scratch.map_or(entry_label, |scratch| scratch.name);
+    let show_short_id = branch.is_none();
     view! {
         <button
             type="button"
@@ -693,7 +835,12 @@ fn render_detached_vm(vm: RunningVmSummary, on_attach_vm: Callback<String>) -> i
             <span class="w-[6px] h-[6px] rounded-full flex-none bg-live" aria-hidden="true"></span>
             <ScratchMark visible=is_scratch />
             <span class="font-mono text-[12.5px]">{shown_label}</span>
-            <span class="font-mono text-[11px] text-text-faint">{short_id}</span>
+            {branch.map(|branch_name| view! {
+                <BranchPill branch=branch_name style=BranchPillStyle::TabInactive />
+            })}
+            {show_short_id.then(|| view! {
+                <span class="font-mono text-[11px] text-text-faint">{short_id}</span>
+            })}
         </button>
     }
 }
@@ -1008,13 +1155,7 @@ fn VmPickerPopover(
     on_open_tab: Callback<OpenTabAction>,
     placement: &'static str,
 ) -> impl IntoView {
-    let host_shell_label = move || {
-        vm_catalog
-            .get()
-            .and_then(|catalog| catalog.host_shell)
-            .filter(|shell| !shell.is_empty())
-            .unwrap_or_else(|| String::from("host shell"))
-    };
+    let shell_label = move || vm_catalog.with(|catalog| host_shell_label(catalog.as_ref()));
 
     view! {
         <section class=format!("{POP_SHEET} {placement} p-2 flex flex-col gap-0.5") aria-label="Open terminal tab">
@@ -1024,7 +1165,9 @@ fn VmPickerPopover(
                 class="w-full px-2.5 py-2 rounded-[9px] flex items-center justify-between gap-2.5 text-left hover:bg-hover cursor-pointer"
                 on:click=move |_| {
                     on_open_tab.run(OpenTabAction::Local {
-                        label: host_shell_label(),
+                        label: shell_label(),
+                        worktree_id: None,
+                        branch: None,
                     });
                 }
             >
@@ -1032,7 +1175,7 @@ fn VmPickerPopover(
                     <span class="text-[13.5px] font-medium text-text-strong">"Terminal"</span>
                     <span class="text-xs text-text-muted">"Login shell in project root"</span>
                 </span>
-                <span class="font-mono text-xs text-text-muted">{host_shell_label}</span>
+                <span class="font-mono text-xs text-text-muted">{shell_label}</span>
             </button>
             <VmCatalogGroups
                 vm_catalog=vm_catalog
@@ -1074,7 +1217,7 @@ fn VmCatalogGroups(
                     .into_iter()
                     .map(|ep| {
                         let label = ep.label.clone();
-                        let ep_opt = (ep.id != "shell").then_some(ep.id);
+                        let ep_opt = is_non_shell_entrypoint(&ep.id).then_some(ep.id);
                         view! {
                             <button
                                 type="button"
@@ -1083,6 +1226,8 @@ fn VmCatalogGroups(
                                     on_open_tab.run(OpenTabAction::Launch {
                                         entrypoint: ep_opt.clone(),
                                         label: label.clone(),
+                                        worktree_id: None,
+                                        branch: None,
                                     });
                                 }
                             >

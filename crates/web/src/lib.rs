@@ -40,6 +40,7 @@ mod links;
 mod manager;
 mod markdown;
 mod mobile_keys;
+mod project_display;
 mod server_identity;
 mod session_actions;
 mod sessions;
@@ -58,11 +59,13 @@ mod voice_capture;
 mod voice_hotkey;
 mod voice_model_status;
 mod voice_ui;
+mod worktree_launcher;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    BoardSnapshot, ProjectRecord, RunningVmSummary, ScratchSummary, TabSummary, VmCatalogResponse,
+    BoardSnapshot, ProjectRecord, ProjectWorktreeRecord, RunningVmSummary, ScratchSummary,
+    TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -102,6 +105,7 @@ use url_state::{
 };
 use voice::VoiceController;
 use voice_hotkey::install_voice_hotkey;
+use worktree_launcher::WorktreeLauncherCtx;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ToastMessage {
@@ -135,6 +139,12 @@ fn App() -> impl IntoView {
     let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
     let (projects, set_projects) = signal(Vec::<ProjectRecord>::new());
     let (projects_loaded, set_projects_loaded) = signal(false);
+    let (worktrees_rev, set_worktrees_rev) = signal(1_u64);
+    let (worktrees_by_project, set_worktrees_by_project) =
+        signal(HashMap::<String, Vec<ProjectWorktreeRecord>>::new());
+    let worktrees_error_by_project = RwSignal::new(HashMap::<String, String>::new());
+    let worktrees_loading_projects = RwSignal::new(HashSet::<String>::new());
+    let project_form_submitting = RwSignal::new(false);
     let recent_project_ids = RwSignal::new(recall_recent_projects());
     let (all_tabs, set_all_tabs) = signal(Vec::<TabSummary>::new());
     let tabs_fresh = RwSignal::new(false);
@@ -226,6 +236,7 @@ fn App() -> impl IntoView {
         all_tabs,
         recent_projects,
         set_tabs_rev,
+        set_worktrees_rev,
         show_toast,
         closed_tab_ids: StoredValue::new(HashSet::new()),
         reattaching_vm_ids: StoredValue::new(HashSet::new()),
@@ -252,7 +263,61 @@ fn App() -> impl IntoView {
         show_toast,
     );
     setup_board_loader(board_rev, active_project, set_board, show_toast);
+    setup_worktrees_loader(WorktreesLoaderDeps {
+        projects_rev,
+        worktrees_rev,
+        projects,
+        active_project,
+        open_popover,
+        switcher_dialog,
+        set_worktrees_by_project,
+        worktrees_error_by_project,
+        worktrees_loading_projects,
+    });
     setup_recent_project_tracking(active_project, projects, recent_project_ids);
+
+    let active_worktrees = Memo::new(move |_| {
+        let Some(project) = active_project.get() else {
+            return Vec::new();
+        };
+        if !project_display::is_managed_git(&project) {
+            return Vec::new();
+        }
+        worktrees_by_project.with(|map| map.get(&project.id).cloned().unwrap_or_default())
+    });
+    let active_worktrees_loading = Memo::new(move |_| {
+        let Some(project) = active_project.get() else {
+            return false;
+        };
+        if !project_display::is_managed_git(&project) {
+            return false;
+        }
+        worktrees_loading_projects.with(|set| set.contains(&project.id))
+    });
+    let active_worktrees_error = Memo::new(move |_| {
+        let project = active_project.get()?;
+        if !project_display::is_managed_git(&project) {
+            return None;
+        }
+        worktrees_error_by_project.with(|map| map.get(&project.id).cloned())
+    });
+    let is_managed_git_project = Memo::new(move |_| {
+        active_project.with(|project| {
+            project
+                .as_ref()
+                .is_some_and(project_display::is_managed_git)
+        })
+    });
+    let active_project_id = Memo::new(move |_| {
+        active_project.with(|project| project.as_ref().map(|record| record.id.clone()))
+    });
+    let active_project_name = Memo::new(move |_| {
+        active_project.with(|project| {
+            project
+                .as_ref()
+                .map_or_else(String::new, |record| record.name.clone())
+        })
+    });
 
     let open_task_count = Memo::new(move |_| {
         board.get().map_or(0, |snapshot| {
@@ -300,15 +365,19 @@ fn App() -> impl IntoView {
     let can_open_session = Memo::new(move |_| workspace.get() != Workspace::Empty);
     let detached_vms = Memo::new(move |_| {
         workspace.with(|current| {
-            all_tabs.with(|open_tabs| {
-                all_vms.with(|catalog| {
-                    catalog.as_ref().map_or_else(Vec::new, |catalog| {
-                        catalog
-                            .running
-                            .iter()
-                            .filter(|vm| current.owns_vm(vm) && is_vm_detached(vm, open_tabs))
-                            .cloned()
-                            .collect::<Vec<RunningVmSummary>>()
+            active_worktrees.with(|worktrees| {
+                all_tabs.with(|open_tabs| {
+                    all_vms.with(|catalog| {
+                        catalog.as_ref().map_or_else(Vec::new, |catalog| {
+                            catalog
+                                .running
+                                .iter()
+                                .filter(|vm| {
+                                    current.owns_vm(vm, worktrees) && is_vm_detached(vm, open_tabs)
+                                })
+                                .cloned()
+                                .collect::<Vec<RunningVmSummary>>()
+                        })
                     })
                 })
             })
@@ -326,12 +395,20 @@ fn App() -> impl IntoView {
     );
     let sessions = Memo::new(move |_| {
         projects.with(|project_list| {
-            all_tabs.with(|tab_list| {
-                all_vms.with(|catalog| {
-                    let running = catalog
-                        .as_ref()
-                        .map_or(&[][..], |catalog| catalog.running.as_slice());
-                    collect_sessions(tab_list, running, project_list, current_unix_secs())
+            worktrees_by_project.with(|wt_map| {
+                all_tabs.with(|tab_list| {
+                    all_vms.with(|catalog| {
+                        let running = catalog
+                            .as_ref()
+                            .map_or(&[][..], |catalog| catalog.running.as_slice());
+                        collect_sessions(
+                            tab_list,
+                            running,
+                            project_list,
+                            wt_map,
+                            current_unix_secs(),
+                        )
+                    })
                 })
             })
         })
@@ -348,6 +425,7 @@ fn App() -> impl IntoView {
         switcher_dialog,
         url_state,
         set_url_state,
+        project_form_submitting,
     );
 
     let open_add_project = Callback::new(move |()| {
@@ -373,6 +451,7 @@ fn App() -> impl IntoView {
 
     let switcher = SwitcherCtx {
         projects: recent_projects,
+        worktrees_by_project,
         sessions,
         active_project,
         active_tab_id,
@@ -429,7 +508,28 @@ fn App() -> impl IntoView {
         stop_vm: on_stop_vm,
     };
 
+    let on_worktrees_changed = Callback::new(move |()| {
+        set_worktrees_rev.update(|rev| *rev = rev.wrapping_add(1));
+    });
+
+    let worktree_launcher = WorktreeLauncherCtx {
+        project_id: active_project_id,
+        project_name: active_project_name,
+        worktrees: active_worktrees,
+        worktrees_loading: active_worktrees_loading,
+        worktrees_error: active_worktrees_error,
+        tabs,
+        detached_vms,
+        vm_catalog: all_vms,
+        vm_loading,
+        open_tab: on_open_tab,
+        on_worktrees_changed,
+        show_toast,
+    };
+
     let term_bar_ctx = TerminalBarCtx {
+        active_is_managed_git: is_managed_git_project,
+        active_worktrees,
         can_open_session,
         tabs,
         active_tab,
@@ -490,7 +590,9 @@ fn App() -> impl IntoView {
                         fallback=move || view! {
                             <TerminalEmptyStage
                                 has_project=has_project
+                                is_managed_git_project=is_managed_git_project
                                 has_detached_vms=has_detached_vms
+                                worktree_launcher=worktree_launcher
                                 on_toggle_new_tab=toggle_new_tab
                                 on_backdrop_click=close_popovers
                             />
@@ -511,13 +613,19 @@ fn App() -> impl IntoView {
             }}
 
             <TopIslands ctx=top_ctx switcher=switcher />
-            <TerminalTabsBar ctx=term_bar_ctx attachments=attachments voice=voice />
+            <TerminalTabsBar
+                ctx=term_bar_ctx
+                worktree_launcher=worktree_launcher
+                attachments=attachments
+                voice=voice
+            />
         </WorkspaceSplit>
 
         <ProjectFormSheet
             url_state=url_state
             set_url_state=set_url_state
             projects=projects
+            submitting=project_form_submitting
             on_project_created=on_project_created
             on_toast=show_toast
         />
@@ -766,6 +874,146 @@ fn setup_vms_loader(
     });
 }
 
+#[derive(Clone, Copy)]
+struct WorktreesLoaderDeps {
+    projects_rev: ReadSignal<u64>,
+    worktrees_rev: ReadSignal<u64>,
+    projects: ReadSignal<Vec<ProjectRecord>>,
+    active_project: Memo<Option<ProjectRecord>>,
+    open_popover: ReadSignal<PopoverKind>,
+    switcher_dialog: RwSignal<Option<SwitcherDialog>>,
+    set_worktrees_by_project: WriteSignal<HashMap<String, Vec<ProjectWorktreeRecord>>>,
+    worktrees_error_by_project: RwSignal<HashMap<String, String>>,
+    worktrees_loading_projects: RwSignal<HashSet<String>>,
+}
+
+fn setup_worktrees_loader(deps: WorktreesLoaderDeps) {
+    let managed_ids = Memo::new(move |_| {
+        deps.projects.with(|list| {
+            list.iter()
+                .filter(|project| project_display::is_managed_git(project))
+                .map(|project| project.id.clone())
+                .collect::<Vec<String>>()
+        })
+    });
+    let active_managed_id = Memo::new(move |_| {
+        deps.active_project.with(|current| {
+            current
+                .as_ref()
+                .filter(|project| project_display::is_managed_git(project))
+                .map(|project| project.id.clone())
+        })
+    });
+    let req_seqs = StoredValue::new(HashMap::<String, u64>::new());
+
+    let prune_removed = Effect::new(move |_| {
+        let ids = managed_ids.get();
+        deps.set_worktrees_by_project.update(|map| {
+            map.retain(|project_id, _| ids.iter().any(|known| known == project_id));
+        });
+        deps.worktrees_error_by_project.update(|map| {
+            map.retain(|project_id, _| ids.iter().any(|known| known == project_id));
+        });
+        deps.worktrees_loading_projects.update(|set| {
+            set.retain(|project_id| ids.iter().any(|known| known == project_id));
+        });
+        req_seqs.update_value(|seqs| {
+            seqs.retain(|project_id, _| ids.iter().any(|known| known == project_id));
+        });
+    });
+    on_cleanup(move || prune_removed.stop());
+
+    let active_loader = Effect::new(move |_| {
+        deps.projects_rev.track();
+        deps.worktrees_rev.track();
+        if let Some(project_id) = active_managed_id.get() {
+            spawn_worktrees_fetch(deps, req_seqs, project_id);
+        }
+    });
+    on_cleanup(move || active_loader.stop());
+
+    let popover_refresh = Effect::new(move |previous: Option<PopoverKind>| {
+        let current = deps.open_popover.get();
+        if previous != Some(current) {
+            match current {
+                PopoverKind::NewTab => {
+                    if let Some(project_id) = active_managed_id.get_untracked() {
+                        spawn_worktrees_fetch(deps, req_seqs, project_id);
+                    }
+                }
+                PopoverKind::Projects => {
+                    for project_id in managed_ids.get_untracked() {
+                        spawn_worktrees_fetch(deps, req_seqs, project_id);
+                    }
+                }
+                PopoverKind::None | PopoverKind::Connection | PopoverKind::StopVm => {}
+            }
+        }
+        current
+    });
+    on_cleanup(move || popover_refresh.stop());
+
+    let dialog_refresh = Effect::new(move |previous: Option<Option<SwitcherDialog>>| {
+        let current = deps.switcher_dialog.get();
+        if current.is_some() && previous.flatten() != current {
+            for project_id in managed_ids.get_untracked() {
+                spawn_worktrees_fetch(deps, req_seqs, project_id);
+            }
+        }
+        current
+    });
+    on_cleanup(move || dialog_refresh.stop());
+}
+
+fn spawn_worktrees_fetch(
+    deps: WorktreesLoaderDeps,
+    req_seqs: StoredValue<HashMap<String, u64>>,
+    project_id: String,
+) {
+    let mut seq = 0_u64;
+    req_seqs.update_value(|seqs| {
+        let entry = seqs.entry(project_id.clone()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        seq = *entry;
+    });
+    deps.worktrees_loading_projects.update(|set| {
+        set.extend(std::iter::once(project_id.clone()));
+    });
+    deps.worktrees_error_by_project.update(|map| {
+        map.retain(|id, _| id != &project_id);
+    });
+    spawn_local(async move {
+        let fetched = api::list_project_worktrees(&project_id).await;
+        let is_latest = req_seqs
+            .try_with_value(|seqs| seqs.get(&project_id).copied() == Some(seq))
+            .unwrap_or(false);
+        if !is_latest {
+            return;
+        }
+        deps.worktrees_loading_projects.update(|set| {
+            set.retain(|id| id != &project_id);
+        });
+        match fetched {
+            Ok(list) => {
+                deps.worktrees_error_by_project.update(|map| {
+                    map.retain(|id, _| id != &project_id);
+                });
+                deps.set_worktrees_by_project.update(|map| {
+                    *map.entry(project_id).or_default() = list;
+                });
+            }
+            Err(err) => {
+                leptos::logging::warn!(
+                    "could not refresh worktrees for project {project_id}: {err}"
+                );
+                deps.worktrees_error_by_project.update(|map| {
+                    *map.entry(project_id).or_default() = err.to_string();
+                });
+            }
+        }
+    });
+}
+
 fn setup_board_loader(
     board_rev: ReadSignal<u64>,
     active_project: Memo<Option<ProjectRecord>>,
@@ -838,14 +1086,27 @@ fn build_open_tab_callback(
             return;
         };
         let request = match action {
-            OpenTabAction::Launch { entrypoint, label } => SessionRequest::LaunchVm {
+            OpenTabAction::Launch {
+                entrypoint,
+                label,
+                worktree_id,
+                branch,
+            } => SessionRequest::LaunchVm {
                 owner: sessions::SessionOwner::Project(project.id),
                 entrypoint,
                 label,
+                worktree_id,
+                branch,
             },
-            OpenTabAction::Local { label } => SessionRequest::HostShell {
+            OpenTabAction::Local {
+                label,
+                worktree_id,
+                branch,
+            } => SessionRequest::HostShell {
                 project_id: project.id,
                 label,
+                worktree_id,
+                branch,
             },
         };
         open_session.run(request);
@@ -858,6 +1119,7 @@ fn install_window_listeners(
     switcher_dialog: RwSignal<Option<SwitcherDialog>>,
     url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
+    project_form_submitting: RwSignal<bool>,
 ) {
     let Some(window) = web_sys::window() else {
         return;
@@ -871,7 +1133,9 @@ fn install_window_listeners(
             switcher_dialog.set(None);
         } else if open_popover.get_untracked() != PopoverKind::None {
             set_open_popover.set(PopoverKind::None);
-        } else if url_state.with_untracked(|state| state.view != SheetView::None) {
+        } else if url_state.with_untracked(|state| state.view != SheetView::None)
+            && !project_form_submitting.get_untracked()
+        {
             set_url_state.update(UrlState::close_sheet);
         }
     });

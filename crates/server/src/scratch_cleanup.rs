@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use beamshift_contracts::ScratchSummary;
 use beamshift_core::project::ProjectStore;
 use beamshift_core::terminal::{ScratchSession, TabMeta, TabOwner};
+use beamshift_core::worktree::WorktreeStore;
 use beamshift_pty::TabExitHook;
 use beamshift_store::{SqliteStore, StoreError};
 use tracing::{debug, error, warn};
@@ -90,9 +91,12 @@ impl TabExitHook for ScratchCleanup {
 
 pub fn load_project_roots(store: &SqliteStore) -> Result<ProjectRoots, StoreError> {
     let projects = store.list_projects()?;
-    Ok(ProjectRoots::from_root_paths(
-        projects.iter().map(|project| project.root_path.as_str()),
-    ))
+    let worktrees = store.list_all_worktrees()?;
+    let paths = projects
+        .iter()
+        .map(|project| project.root_path.as_str())
+        .chain(worktrees.iter().map(|worktree| worktree.path.as_str()));
+    Ok(ProjectRoots::from_root_paths(paths))
 }
 
 pub fn sweep_inactive_scratch_dirs(store: &SqliteStore, is_kept: impl Fn(&Path) -> bool) {

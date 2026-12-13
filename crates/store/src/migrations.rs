@@ -487,4 +487,21 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX idx_task_requests_task ON task_requests(task_id, id);",
         disables_foreign_keys: true,
     },
+    Migration {
+        version: SchemaVersion::new(14),
+        name: "add_managed_git_projects_and_worktrees",
+        sql: "ALTER TABLE projects ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'local' CHECK (source_kind IN ('local', 'managed_git'));
+        ALTER TABLE projects ADD COLUMN remote_url TEXT CHECK (remote_url IS NULL OR length(trim(remote_url)) > 0);
+        CREATE TABLE project_worktrees (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+            branch TEXT CHECK (branch IS NULL OR length(trim(branch)) > 0),
+            path TEXT NOT NULL UNIQUE CHECK (length(trim(path)) > 0),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_project_worktrees_project ON project_worktrees(project_id, updated_at DESC);",
+        disables_foreign_keys: false,
+    },
 ];

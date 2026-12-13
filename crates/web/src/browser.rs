@@ -12,27 +12,53 @@ use crate::icons::{
     IconArrowLeft, IconArrowUp, IconChevronRight, IconClose, IconFile, IconFolder, IconFolderPlus,
     IconGitBranch, IconHome, IconPencil, IconSearch, IconServer,
 };
+use crate::project_display::is_managed_git;
 use crate::styles::{BTN, BTN_DANGER, BTN_DANGER_GHOST, BTN_PRIMARY, GLASS_SHEET, ICON_BTN, RISE};
 use crate::url_state::{SheetView, UrlState};
 
+mod git_modes;
 mod new_folder;
 
+use git_modes::{
+    CloneGitProjectForm, CreateSourceMode, EditManagedGitForm, GitFormDraft, NewGitProjectForm,
+    SourceModeTabs,
+};
 use new_folder::{NewFolderForm, NewFolderRow};
 
 const NAV_BTN: &str = "w-[34px] h-[34px] flex-none grid place-items-center rounded-md text-text-muted hover:enabled:bg-glass-hover hover:enabled:text-text disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default";
 const COARSE_TOUCH_TARGET: &str = "[@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:h-11";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DialogBodyKind {
+    None,
+    NewGit,
+    CloneGit,
+    LocalBrowser,
+    EditManagedGit,
+    LoadingProject,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum DeleteConfirmState {
+    #[default]
+    Idle,
+    Confirm,
+    ConfirmForce,
+}
 
 #[derive(Clone, Copy)]
 struct BrowserState {
     url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
     editing_project: Memo<Option<ProjectRecord>>,
+    git: RwSignal<GitFormDraft>,
+    body_kind: Memo<DialogBodyKind>,
     dir: RwSignal<Option<String>>,
     show_hidden: RwSignal<bool>,
     listing: RwSignal<Option<FsBrowseResponse>>,
     loading: RwSignal<bool>,
     browse_error: RwSignal<Option<String>>,
-    req_seq: RwSignal<u64>,
+    submit_seq: RwSignal<u64>,
     history: RwSignal<Vec<String>>,
     filter: RwSignal<String>,
     editing_path: RwSignal<bool>,
@@ -41,8 +67,7 @@ struct BrowserState {
     name_touched: RwSignal<bool>,
     form_error: RwSignal<Option<String>>,
     submitting: RwSignal<bool>,
-    confirm_delete: RwSignal<bool>,
-    initialized_key: RwSignal<Option<String>>,
+    delete_confirm: RwSignal<DeleteConfirmState>,
     new_folder: RwSignal<NewFolderForm>,
 }
 
@@ -51,6 +76,7 @@ impl BrowserState {
         url_state: ReadSignal<UrlState>,
         set_url_state: WriteSignal<UrlState>,
         projects: ReadSignal<Vec<ProjectRecord>>,
+        submitting: RwSignal<bool>,
     ) -> Self {
         let editing_project = Memo::new(move |_| {
             let state = url_state.get();
@@ -63,16 +89,33 @@ impl BrowserState {
                 .into_iter()
                 .find(|project| project.id == target_id)
         });
+        let git = RwSignal::new(GitFormDraft::default());
+        let source_mode = Memo::new(move |_| git.with(|draft| draft.source_mode));
+        let body_kind = Memo::new(move |_| match url_state.with(|state| state.view) {
+            SheetView::None => DialogBodyKind::None,
+            SheetView::AddProject => match source_mode.get() {
+                CreateSourceMode::NewGit => DialogBodyKind::NewGit,
+                CreateSourceMode::CloneGit => DialogBodyKind::CloneGit,
+                CreateSourceMode::Local => DialogBodyKind::LocalBrowser,
+            },
+            SheetView::EditProject => editing_project.with(|project| match project {
+                Some(record) if is_managed_git(record) => DialogBodyKind::EditManagedGit,
+                Some(_) => DialogBodyKind::LocalBrowser,
+                None => DialogBodyKind::LoadingProject,
+            }),
+        });
         Self {
             url_state,
             set_url_state,
             editing_project,
+            git,
+            body_kind,
             dir: RwSignal::new(None),
             show_hidden: RwSignal::new(false),
             listing: RwSignal::new(None),
             loading: RwSignal::new(false),
             browse_error: RwSignal::new(None),
-            req_seq: RwSignal::new(0),
+            submit_seq: RwSignal::new(0),
             history: RwSignal::new(Vec::new()),
             filter: RwSignal::new(String::new()),
             editing_path: RwSignal::new(false),
@@ -80,11 +123,31 @@ impl BrowserState {
             name_input: RwSignal::new(String::new()),
             name_touched: RwSignal::new(false),
             form_error: RwSignal::new(None),
-            submitting: RwSignal::new(false),
-            confirm_delete: RwSignal::new(false),
-            initialized_key: RwSignal::new(None),
+            submitting,
+            delete_confirm: RwSignal::new(DeleteConfirmState::Idle),
             new_folder: RwSignal::new(NewFolderForm::default()),
         }
+    }
+
+    fn shows_local_browser(self) -> bool {
+        self.body_kind.get() == DialogBodyKind::LocalBrowser
+    }
+
+    pub(super) fn begin_submit(self) -> u64 {
+        let attempt = self.submit_seq.get_untracked().wrapping_add(1);
+        self.submit_seq.set(attempt);
+        self.form_error.set(None);
+        self.submitting.set(true);
+        attempt
+    }
+
+    pub(super) fn is_current_submit(self, attempt: u64) -> bool {
+        !self.submit_seq.is_disposed() && self.submit_seq.get_untracked() == attempt
+    }
+
+    fn invalidate_submit(self) {
+        self.submit_seq.update(|seq| *seq = seq.wrapping_add(1));
+        self.submitting.set(false);
     }
 
     fn discard_new_folder_draft(self) {
@@ -99,24 +162,90 @@ pub fn ProjectFormSheet(
     url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
     projects: ReadSignal<Vec<ProjectRecord>>,
+    submitting: RwSignal<bool>,
     on_project_created: Callback<ProjectRecord>,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
-    let st = BrowserState::new(url_state, set_url_state, projects);
+    let st = BrowserState::new(url_state, set_url_state, projects, submitting);
     setup_reset_effects(st);
     setup_browse_effect(st);
 
-    let close_sheet = Callback::new(move |()| {
+    let close_sheet = build_close_sheet_callback(st);
+    let navigate_to = build_navigate_callback(st);
+    let go_back = build_back_callback(st);
+    let on_submit = Callback::new(move |()| {
+        submit_project_form(st, close_sheet, on_project_created, on_toast);
+    });
+    let on_delete = Callback::new(move |force: bool| delete_editing_project(st, force, on_toast));
+
+    let is_open = Memo::new(move |_| {
+        matches!(
+            url_state.get().view,
+            SheetView::AddProject | SheetView::EditProject
+        )
+    });
+
+    let dialog_cls = move || {
+        if st.shows_local_browser() {
+            format!(
+                "{GLASS_SHEET} {RISE} pointer-events-auto w-[min(920px,100%)] max-w-full h-[min(640px,100%)] max-h-full max-sm:w-full max-sm:h-full max-sm:rounded-none min-w-0 min-h-0 overflow-hidden flex flex-col"
+            )
+        } else {
+            format!(
+                "{GLASS_SHEET} {RISE} pointer-events-auto w-[min(548px,100%)] max-w-full max-h-full max-sm:w-full max-sm:h-full max-sm:rounded-none min-w-0 min-h-0 overflow-hidden flex flex-col"
+            )
+        }
+    };
+
+    view! {
+        <Show when=move || is_open.get()>
+            <div class="fixed z-[35] inset-x-4 top-20 bottom-[88px] max-sm:inset-0 max-sm:bottom-[var(--kb-inset,0px)] grid place-items-center pointer-events-none">
+                <section
+                    class=dialog_cls
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="project-form-title"
+                    on:click=move |event| event.stop_propagation()
+                >
+                    <BrowserHeader st=st on_close=close_sheet />
+                    <Show when=move || st.url_state.get().view == SheetView::AddProject>
+                        <SourceModeTabs st=st />
+                    </Show>
+                    <ProjectDialogBody
+                        st=st
+                        on_close=close_sheet
+                        on_navigate=navigate_to
+                        on_back=go_back
+                        on_submit=on_submit
+                        on_delete=on_delete
+                        on_project_created=on_project_created
+                        on_toast=on_toast
+                    />
+                </section>
+            </div>
+        </Show>
+    }
+}
+
+fn build_close_sheet_callback(st: BrowserState) -> Callback<()> {
+    Callback::new(move |()| {
+        if st.submitting.get_untracked() {
+            return;
+        }
+        st.invalidate_submit();
         st.discard_new_folder_draft();
+        st.delete_confirm.set(DeleteConfirmState::Idle);
         st.dir.set(None);
         st.show_hidden.set(false);
-        set_url_state.update(|state| {
+        st.set_url_state.update(|state| {
             state.view = SheetView::None;
             state.edit_project = None;
         });
-    });
+    })
+}
 
-    let navigate_to = Callback::new(move |target: String| {
+fn build_navigate_callback(st: BrowserState) -> Callback<String> {
+    Callback::new(move |target: String| {
         if let Some(prev) = st.listing.get_untracked().map(|data| data.current_path)
             && prev != target
         {
@@ -140,9 +269,11 @@ pub fn ProjectFormSheet(
         }
         st.discard_new_folder_draft();
         st.dir.set(Some(target));
-    });
+    })
+}
 
-    let go_back = Callback::new(move |()| {
+fn build_back_callback(st: BrowserState) -> Callback<()> {
+    Callback::new(move |()| {
         let mut prev_dir = None;
         st.history.update(|stack| prev_dir = stack.pop());
         if let Some(target) = prev_dir {
@@ -152,53 +283,94 @@ pub fn ProjectFormSheet(
             st.discard_new_folder_draft();
             st.dir.set(Some(target));
         }
-    });
+    })
+}
 
-    let on_submit = Callback::new(move |()| {
-        submit_project_form(st, close_sheet, on_project_created, on_toast);
-    });
-    let on_delete = Callback::new(move |()| delete_editing_project(st, on_toast));
+#[component]
+fn ProjectDialogBody(
+    st: BrowserState,
+    on_close: Callback<()>,
+    on_navigate: Callback<String>,
+    on_back: Callback<()>,
+    on_submit: Callback<()>,
+    on_delete: Callback<bool>,
+    on_project_created: Callback<ProjectRecord>,
+    on_toast: Callback<(String, bool)>,
+) -> impl IntoView {
+    move || match st.body_kind.get() {
+        DialogBodyKind::NewGit => view! {
+            <NewGitProjectForm
+                st=st
+                on_close=on_close
+                on_project_created=on_project_created
+                on_toast=on_toast
+            />
+        }
+        .into_any(),
+        DialogBodyKind::CloneGit => view! {
+            <CloneGitProjectForm
+                st=st
+                on_close=on_close
+                on_project_created=on_project_created
+                on_toast=on_toast
+            />
+        }
+        .into_any(),
+        DialogBodyKind::LocalBrowser => view! {
+            <LocalBrowserPane
+                st=st
+                on_close=on_close
+                on_navigate=on_navigate
+                on_back=on_back
+                on_submit=on_submit
+                on_delete=on_delete
+            />
+        }
+        .into_any(),
+        DialogBodyKind::EditManagedGit => view! {
+            <EditManagedGitForm
+                st=st
+                on_close=on_close
+                on_delete=on_delete
+                on_toast=on_toast
+            />
+        }
+        .into_any(),
+        DialogBodyKind::LoadingProject => view! {
+            <div class="px-5 py-6 text-[13px] text-text-faint">"Loading project…"</div>
+        }
+        .into_any(),
+        DialogBodyKind::None => ().into_any(),
+    }
+}
 
-    let is_open = Memo::new(move |_| {
-        matches!(
-            url_state.get().view,
-            SheetView::AddProject | SheetView::EditProject
-        )
-    });
-
-    let dialog_cls = format!(
-        "{GLASS_SHEET} {RISE} pointer-events-auto w-[min(920px,100%)] max-w-full h-[min(640px,100%)] max-h-full max-sm:w-full max-sm:h-full max-sm:rounded-none min-w-0 min-h-0 overflow-hidden grid grid-cols-[minmax(0,1fr)] grid-rows-[auto_auto_minmax(0,1fr)_auto]"
-    );
-
+#[component]
+fn LocalBrowserPane(
+    st: BrowserState,
+    on_close: Callback<()>,
+    on_navigate: Callback<String>,
+    on_back: Callback<()>,
+    on_submit: Callback<()>,
+    on_delete: Callback<bool>,
+) -> impl IntoView {
     view! {
-        <Show when=move || is_open.get()>
-            <div class="fixed z-[35] inset-x-4 top-20 bottom-[88px] max-sm:inset-0 max-sm:bottom-[var(--kb-inset,0px)] grid place-items-center pointer-events-none">
-                <section
-                    class=dialog_cls.clone()
-                    role="dialog"
-                    aria-modal="true"
-                    aria-labelledby="project-form-title"
-                    on:click=move |event| event.stop_propagation()
-                >
-                    <BrowserHeader st=st on_close=close_sheet />
-                    <BrowserToolbar st=st on_navigate=navigate_to on_back=go_back />
-                    <BrowserBody st=st on_navigate=navigate_to />
-                    <ProjectFormFooter
-                        st=st
-                        on_close=close_sheet
-                        on_submit=on_submit
-                        on_delete=on_delete
-                    />
-                </section>
-            </div>
-        </Show>
+        <div class="flex-1 min-h-0 min-w-0 grid grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)_auto]">
+            <BrowserToolbar st=st on_navigate=on_navigate on_back=on_back />
+            <BrowserBody st=st on_navigate=on_navigate />
+            <ProjectFormFooter
+                st=st
+                on_close=on_close
+                on_submit=on_submit
+                on_delete=on_delete
+            />
+        </div>
     }
 }
 
 #[component]
 fn BrowserHeader(st: BrowserState, on_close: Callback<()>) -> impl IntoView {
     view! {
-        <header class="flex items-center gap-3 pt-3.5 pr-3.5 pb-2.5 pl-5 max-sm:grid max-sm:grid-cols-[minmax(0,1fr)_auto] max-sm:pt-2.5 max-sm:pr-2 max-sm:pb-2 max-sm:pl-3.5 max-sm:gap-y-1 max-sm:gap-x-2 min-w-0">
+        <header class="flex-none flex items-center gap-3 pt-3.5 pr-3.5 pb-2.5 pl-5 max-sm:grid max-sm:grid-cols-[minmax(0,1fr)_auto] max-sm:pt-2.5 max-sm:pr-2 max-sm:pb-2 max-sm:pl-3.5 max-sm:gap-y-1 max-sm:gap-x-2 min-w-0">
             <h2 id="project-form-title" class="font-display text-[17px] font-semibold tracking-[-0.012em] max-sm:col-start-1 max-sm:row-start-1">
                 {move || if st.url_state.get().view == SheetView::EditProject {
                     "Edit project"
@@ -206,35 +378,40 @@ fn BrowserHeader(st: BrowserState, on_close: Callback<()>) -> impl IntoView {
                     "Add project"
                 }}
             </h2>
-            <span class="flex items-center gap-[7px] h-7 px-2.5 rounded-md bg-well text-[12.5px] text-text-muted whitespace-nowrap max-sm:col-start-1 max-sm:row-start-2 max-sm:justify-self-start max-sm:max-w-full max-sm:overflow-hidden max-sm:text-ellipsis">
-                <IconServer class="!w-[15px] !h-[15px]" />
-                "Server: "
-                <b class="font-semibold text-text">
-                    {move || st.listing.get().map_or_else(
-                        || String::from("…"),
-                        |data| data.host_name,
-                    )}
-                </b>
-            </span>
-            <span class="flex-1 max-sm:hidden"></span>
-            <button
-                type="button"
-                class="group flex items-center gap-2.5 h-9 px-2.5 rounded-[7px] text-[13px] text-text-muted hover:bg-glass-hover hover:text-text whitespace-nowrap cursor-pointer max-sm:col-start-2 max-sm:row-start-2 max-sm:justify-self-end"
-                role="switch"
-                aria-checked=move || if st.show_hidden.get() { "true" } else { "false" }
-                on:click=move |_| {
-                    st.show_hidden.update(|flag| *flag = !*flag);
-                }
-            >
-                <span>"Hidden files"</span>
-                <span class="w-8 h-[18px] rounded-[5px] bg-trail group-aria-[checked=true]:bg-accent relative transition-colors" aria-hidden="true">
-                    <span class="block absolute top-0.5 left-0.5 w-3.5 h-3.5 rounded-[3px] bg-text group-aria-[checked=true]:translate-x-3.5 group-aria-[checked=true]:bg-on-accent transition-transform"></span>
+            <Show when=move || st.shows_local_browser()>
+                <span class="flex items-center gap-[7px] h-7 px-2.5 rounded-md bg-well text-[12.5px] text-text-muted whitespace-nowrap max-sm:col-start-1 max-sm:row-start-2 max-sm:justify-self-start max-sm:max-w-full max-sm:overflow-hidden max-sm:text-ellipsis">
+                    <IconServer class="!w-[15px] !h-[15px]" />
+                    "Server: "
+                    <b class="font-semibold text-text">
+                        {move || st.listing.get().map_or_else(
+                            || String::from("…"),
+                            |data| data.host_name,
+                        )}
+                    </b>
                 </span>
-            </button>
+            </Show>
+            <span class="flex-1 max-sm:hidden"></span>
+            <Show when=move || st.shows_local_browser()>
+                <button
+                    type="button"
+                    class="group flex items-center gap-2.5 h-9 px-2.5 rounded-[7px] text-[13px] text-text-muted hover:bg-glass-hover hover:text-text whitespace-nowrap cursor-pointer max-sm:col-start-2 max-sm:row-start-2 max-sm:justify-self-end"
+                    role="switch"
+                    aria-checked=move || if st.show_hidden.get() { "true" } else { "false" }
+                    on:click=move |_| {
+                        st.show_hidden.update(|flag| *flag = !*flag);
+                    }
+                >
+                    <span>"Hidden files"</span>
+                    <span class="w-8 h-[18px] rounded-[5px] bg-trail group-aria-[checked=true]:bg-accent relative transition-colors" aria-hidden="true">
+                        <span class="block absolute top-0.5 left-0.5 w-3.5 h-3.5 rounded-[3px] bg-text group-aria-[checked=true]:translate-x-3.5 group-aria-[checked=true]:bg-on-accent transition-transform"></span>
+                    </span>
+                </button>
+            </Show>
             <button
                 type="button"
-                class=format!("{ICON_BTN} max-sm:col-start-2 max-sm:row-start-1 max-sm:justify-self-end")
+                class=format!("{ICON_BTN} disabled:opacity-45 disabled:cursor-default max-sm:col-start-2 max-sm:row-start-1 max-sm:justify-self-end")
                 aria-label="Close"
+                disabled=move || st.submitting.get()
                 on:click=move |_| on_close.run(())
             >
                 <IconClose />
@@ -588,7 +765,7 @@ fn ProjectFormFooter(
     st: BrowserState,
     on_close: Callback<()>,
     on_submit: Callback<()>,
-    on_delete: Callback<()>,
+    on_delete: Callback<bool>,
 ) -> impl IntoView {
     view! {
         <form
@@ -629,40 +806,7 @@ fn ProjectFormFooter(
 
                 <div class="ml-auto max-sm:ml-0 flex items-center justify-end gap-2">
                     <Show when=move || st.url_state.get().view == SheetView::EditProject>
-                        {move || if st.confirm_delete.get() {
-                            view! {
-                                <span class="inline-flex items-center gap-2 py-0.5 pr-1.5 pl-2.5 rounded-[7px] bg-well text-[13px] text-text-muted">
-                                    <span>"Remove project?"</span>
-                                    <button
-                                        type="button"
-                                        class=BTN
-                                        disabled=move || st.submitting.get()
-                                        on:click=move |_| st.confirm_delete.set(false)
-                                    >
-                                        "Keep"
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class=BTN_DANGER
-                                        disabled=move || st.submitting.get()
-                                        on:click=move |_| on_delete.run(())
-                                    >
-                                        "Remove"
-                                    </button>
-                                </span>
-                            }.into_any()
-                        } else {
-                            view! {
-                                <button
-                                    type="button"
-                                    class=BTN_DANGER_GHOST
-                                    disabled=move || st.submitting.get()
-                                    on:click=move |_| st.confirm_delete.set(true)
-                                >
-                                    "Remove project"
-                                </button>
-                            }.into_any()
-                        }}
+                        <ProjectDeleteControls st=st on_delete=on_delete />
                     </Show>
 
                     <button
@@ -702,21 +846,22 @@ fn ProjectFormFooter(
 }
 
 fn setup_reset_effects(st: BrowserState) {
-    let _reset = Effect::new(move |_| {
+    let initialized_key = RwSignal::new(Option::<String>::None);
+    let reset = Effect::new(move |_| {
         let state = st.url_state.get();
         let next_key = match state.view {
             SheetView::AddProject => Some(String::from("add")),
             SheetView::EditProject => state.edit_project.as_ref().map(|id| format!("edit:{id}")),
             SheetView::None => None,
         };
-        if next_key == st.initialized_key.get_untracked() {
+        if next_key == initialized_key.get_untracked() {
             return;
         }
-        st.initialized_key.set(next_key);
+        initialized_key.set(next_key);
+        st.invalidate_submit();
         st.form_error.set(None);
         st.browse_error.set(None);
-        st.confirm_delete.set(false);
-        st.submitting.set(false);
+        st.delete_confirm.set(DeleteConfirmState::Idle);
         st.filter.set(String::new());
         st.editing_path.set(false);
         st.discard_new_folder_draft();
@@ -725,6 +870,7 @@ fn setup_reset_effects(st: BrowserState) {
 
         match state.view {
             SheetView::AddProject => {
+                st.git.set(GitFormDraft::default());
                 st.name_input.set(String::new());
                 st.name_touched.set(false);
                 st.dir.set(None);
@@ -733,7 +879,11 @@ fn setup_reset_effects(st: BrowserState) {
                 if let Some(project) = st.editing_project.get() {
                     st.name_input.set(project.name.clone());
                     st.name_touched.set(true);
-                    st.dir.set(Some(project.root_path));
+                    if is_managed_git(&project) {
+                        st.dir.set(None);
+                    } else {
+                        st.dir.set(Some(project.root_path));
+                    }
                 } else {
                     st.dir.set(None);
                 }
@@ -744,39 +894,111 @@ fn setup_reset_effects(st: BrowserState) {
         }
     });
 
-    let _hydrate = Effect::new(move |_| {
+    on_cleanup(move || reset.stop());
+
+    let hydrate = Effect::new(move |_| {
         if let Some(project) = st.editing_project.get()
             && !st.name_touched.get_untracked()
         {
             st.name_input.set(project.name.clone());
             st.name_touched.set(true);
-            if st.dir.get_untracked().is_none() {
+            if !is_managed_git(&project) && st.dir.get_untracked().is_none() {
                 st.dir.set(Some(project.root_path));
             }
         }
     });
+    on_cleanup(move || hydrate.stop());
+}
+
+#[component]
+fn ProjectDeleteControls(st: BrowserState, on_delete: Callback<bool>) -> impl IntoView {
+    move || {
+        match st.delete_confirm.get() {
+        DeleteConfirmState::Idle => view! {
+            <button
+                type="button"
+                class=BTN_DANGER_GHOST
+                disabled=move || st.submitting.get()
+                on:click=move |_| {
+                    st.form_error.set(None);
+                    st.delete_confirm.set(DeleteConfirmState::Confirm);
+                }
+            >
+                "Remove project"
+            </button>
+        }
+        .into_any(),
+        DeleteConfirmState::Confirm => view! {
+            <span class="inline-flex items-center gap-2 py-0.5 pr-1.5 pl-2.5 rounded-[7px] bg-well text-[13px] text-text-muted">
+                <span>"Remove project?"</span>
+                <button
+                    type="button"
+                    class=BTN
+                    disabled=move || st.submitting.get()
+                    on:click=move |_| st.delete_confirm.set(DeleteConfirmState::Idle)
+                >
+                    "Keep"
+                </button>
+                <button
+                    type="button"
+                    class=BTN_DANGER
+                    disabled=move || st.submitting.get()
+                    on:click=move |_| on_delete.run(false)
+                >
+                    {move || if st.submitting.get() { "Removing…" } else { "Remove" }}
+                </button>
+            </span>
+        }
+        .into_any(),
+        DeleteConfirmState::ConfirmForce => view! {
+            <span class="inline-flex items-center gap-2 py-0.5 pr-1.5 pl-2.5 rounded-[7px] bg-well text-[13px] text-text-muted">
+                <span>"Force delete all?"</span>
+                <button
+                    type="button"
+                    class=BTN
+                    disabled=move || st.submitting.get()
+                    on:click=move |_| {
+                        st.form_error.set(None);
+                        st.delete_confirm.set(DeleteConfirmState::Idle);
+                    }
+                >
+                    "Keep"
+                </button>
+                <button
+                    type="button"
+                    class=BTN_DANGER
+                    disabled=move || st.submitting.get()
+                    on:click=move |_| on_delete.run(true)
+                >
+                    {move || if st.submitting.get() { "Deleting…" } else { "Force delete all" }}
+                </button>
+            </span>
+        }
+        .into_any(),
+    }
+    }
 }
 
 fn setup_browse_effect(st: BrowserState) {
+    let req_seq = RwSignal::new(0_u64);
     let query = Memo::new(move |_| {
-        let state = st.url_state.get();
-        matches!(state.view, SheetView::AddProject | SheetView::EditProject)
+        st.shows_local_browser()
             .then_some((st.dir.get(), st.show_hidden.get()))
     });
 
-    let _loader = Effect::new(move |_| {
+    let loader = Effect::new(move |_| {
         let Some((dir, show_hidden)) = query.get() else {
             return;
         };
-        let seq = st.req_seq.get_untracked().wrapping_add(1);
-        st.req_seq.set(seq);
+        let seq = req_seq.get_untracked().wrapping_add(1);
+        req_seq.set(seq);
         st.loading.set(true);
         st.browse_error.set(None);
 
         spawn_local(async move {
             match api::browse_fs(dir.as_deref(), show_hidden).await {
                 Ok(data) => {
-                    if st.req_seq.get_untracked() != seq {
+                    if req_seq.is_disposed() || req_seq.get_untracked() != seq {
                         return;
                     }
                     let suggested = folder_basename(&data.current_path);
@@ -787,7 +1009,7 @@ fn setup_browse_effect(st: BrowserState) {
                     }
                 }
                 Err(err) => {
-                    if st.req_seq.get_untracked() != seq {
+                    if req_seq.is_disposed() || req_seq.get_untracked() != seq {
                         return;
                     }
                     st.loading.set(false);
@@ -796,6 +1018,7 @@ fn setup_browse_effect(st: BrowserState) {
             }
         });
     });
+    on_cleanup(move || loader.stop());
 }
 
 enum SubmittedProject {
@@ -830,8 +1053,7 @@ fn submit_project_form(
         return;
     }
 
-    st.form_error.set(None);
-    st.submitting.set(true);
+    let attempt_id = st.begin_submit();
     let view = st.url_state.get_untracked().view;
     let edit_id = st.url_state.get_untracked().edit_project;
 
@@ -841,12 +1063,12 @@ fn submit_project_form(
                 &id,
                 &UpdateProjectRequest {
                     name: trimmed_name.clone(),
-                    root_path: current_dir,
+                    root_path: Some(current_dir),
                 },
             )
             .await
             .map(|()| SubmittedProject::Saved),
-            _ => api::create_project(&CreateProjectRequest {
+            _ => api::create_project(&CreateProjectRequest::Local {
                 name: trimmed_name.clone(),
                 root_path: current_dir,
             })
@@ -854,6 +1076,9 @@ fn submit_project_form(
             .map(SubmittedProject::Added),
         };
 
+        if !st.is_current_submit(attempt_id) {
+            return;
+        }
         st.submitting.set(false);
         match result {
             Ok(SubmittedProject::Saved) => {
@@ -873,7 +1098,7 @@ fn submit_project_form(
     });
 }
 
-fn delete_editing_project(st: BrowserState, on_toast: Callback<(String, bool)>) {
+fn delete_editing_project(st: BrowserState, force: bool, on_toast: Callback<(String, bool)>) {
     let Some(id) = st.url_state.get_untracked().edit_project else {
         return;
     };
@@ -884,14 +1109,17 @@ fn delete_editing_project(st: BrowserState, on_toast: Callback<(String, bool)>) 
         .editing_project
         .get_untracked()
         .map_or_else(|| String::from("project"), |project| project.name);
-    st.submitting.set(true);
-    st.form_error.set(None);
+    let attempt_id = st.begin_submit();
 
     spawn_local(async move {
-        let result = api::delete_project(&id).await;
+        let result = api::delete_project(&id, force).await;
+        if !st.is_current_submit(attempt_id) {
+            return;
+        }
         st.submitting.set(false);
         match result {
             Ok(()) => {
+                st.delete_confirm.set(DeleteConfirmState::Idle);
                 st.dir.set(None);
                 st.show_hidden.set(false);
                 st.set_url_state.update(|state| {
@@ -904,7 +1132,11 @@ fn delete_editing_project(st: BrowserState, on_toast: Callback<(String, bool)>) 
                 on_toast.run((format!("Removed {removed_name}"), false));
             }
             Err(err) => {
-                st.confirm_delete.set(false);
+                if !force && err.is_server_code(409, "project_has_dirty_worktrees") {
+                    st.delete_confirm.set(DeleteConfirmState::ConfirmForce);
+                } else {
+                    st.delete_confirm.set(DeleteConfirmState::Idle);
+                }
                 st.form_error.set(Some(err.to_string()));
             }
         }

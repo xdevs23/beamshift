@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use beamshift_contracts::{ClipboardOp, TermServerMessage};
 use serde::{Deserialize, Serialize};
 
-pub const DAEMON_PROTOCOL_VERSION: u32 = 3;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 4;
 pub const INPUT_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,7 +140,7 @@ pub enum ServerEvent {
         tab_id: String,
     },
     TabExited {
-        meta: TabMetaWire,
+        meta: Box<TabMetaWire>,
     },
     HostCommandPending(Box<HostCommandRequestWire>),
     HostCommandCancelled {
@@ -206,6 +206,7 @@ pub struct TabMetaWire {
     pub label: String,
     pub entrypoint: Option<String>,
     pub vm_id: Option<String>,
+    pub workdir: Option<String>,
     pub title: Option<String>,
     pub state: TabStateWire,
     pub created_at: i64,
@@ -235,6 +236,7 @@ pub enum LaunchSpecWire {
     LaunchVm {
         owner: TabOwnerWire,
         workdir: String,
+        git_repo_dir: Option<PathBuf>,
         entrypoint: Option<String>,
         label: String,
     },

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::{ProjectRecord, VmCatalogResponse};
+use std::collections::HashMap;
+
+use beamshift_contracts::{ProjectRecord, ProjectWorktreeRecord, VmCatalogResponse};
 use leptos::ev;
 use leptos::html;
 use leptos::prelude::*;
@@ -77,6 +79,7 @@ impl PaneView {
 #[derive(Clone, Copy)]
 pub struct SwitcherCtx {
     pub projects: Memo<Vec<ProjectRecord>>,
+    pub worktrees_by_project: ReadSignal<HashMap<String, Vec<ProjectWorktreeRecord>>>,
     pub sessions: Memo<Vec<SessionEntry>>,
     pub active_project: Memo<Option<ProjectRecord>>,
     pub active_tab_id: Memo<Option<String>>,
@@ -145,6 +148,11 @@ impl SwitcherCtx {
     fn is_active_session(self, entry: &SessionEntry) -> bool {
         self.active_tab_id
             .with(|active| active.is_some() && active.as_deref() == entry.tab_id())
+    }
+
+    fn worktree_count(self, project_id: &str) -> Option<usize> {
+        self.worktrees_by_project
+            .with(|map| map.get(project_id).map(Vec::len))
     }
 }
 

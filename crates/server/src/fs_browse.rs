@@ -10,6 +10,8 @@ use std::path::{Component, Path, PathBuf};
 
 use beamshift_contracts::{FsBreadcrumb, FsBrowseResponse, FsEntry, FsEntryKind, FsPlace};
 
+use crate::git_repos;
+
 // UI bound: cap single directory listings so gigantic store trees stay responsive in the browser.
 const MAX_DIRECTORY_ENTRIES: usize = 1000;
 const COMMON_WORKSPACE_DIRS: &[&str] = &["Projects", "projects", "workspace", "Code", "dev", "src"];
@@ -20,6 +22,7 @@ pub enum FsBrowseError {
     NotAbsolute { path: String },
     NotFound { path: String },
     NotDirectory { path: String },
+    ManagedStorageOverlap,
     PermissionDenied { path: String },
     InvalidName,
     AlreadyExists,
@@ -36,6 +39,9 @@ impl fmt::Display for FsBrowseError {
             }
             Self::NotFound { path } => write!(formatter, "folder does not exist: {path}"),
             Self::NotDirectory { path } => write!(formatter, "path is not a folder: {path}"),
+            Self::ManagedStorageOverlap => formatter.write_str(
+                "folder cannot equal, be inside, or contain Beamshift managed Git storage",
+            ),
             Self::PermissionDenied { path } => {
                 write!(formatter, "permission denied accessing folder: {path}")
             }
@@ -57,6 +63,7 @@ impl Error for FsBrowseError {
             | Self::NotAbsolute { .. }
             | Self::NotFound { .. }
             | Self::NotDirectory { .. }
+            | Self::ManagedStorageOverlap
             | Self::PermissionDenied { .. }
             | Self::InvalidName
             | Self::AlreadyExists => None,
@@ -64,7 +71,10 @@ impl Error for FsBrowseError {
     }
 }
 
-pub fn validate_project_directory(raw_path: &str) -> Result<String, FsBrowseError> {
+pub fn validate_project_directory(
+    raw_path: &str,
+    data_dir: &Path,
+) -> Result<String, FsBrowseError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err(FsBrowseError::EmptyPath);
@@ -76,7 +86,25 @@ pub fn validate_project_directory(raw_path: &str) -> Result<String, FsBrowseErro
         });
     }
     let canonical = canonicalize_dir(path)?;
+    for managed_dir in git_repos::managed_storage_dirs(data_dir) {
+        if canonical == managed_dir
+            || canonical.starts_with(&managed_dir)
+            || managed_dir.starts_with(&canonical)
+        {
+            return Err(FsBrowseError::ManagedStorageOverlap);
+        }
+    }
     Ok(path_to_string(&canonical))
+}
+
+pub fn paths_match(left: &str, left_canonical: Option<&Path>, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left_canonical, fs::canonicalize(right).ok()) {
+        (Some(left_canon), Some(right_canon)) => left_canon == right_canon.as_path(),
+        _ => false,
+    }
 }
 
 pub fn browse(

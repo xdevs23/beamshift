@@ -19,8 +19,10 @@ use beamshift_contracts::{
     CheckPathsRequest, CheckPathsResponse, MAX_CHECK_PATH_BYTES, MAX_CHECK_PATHS_BATCH,
     MAX_CHECK_PATHS_TOTAL_BYTES, ResolvedPathEntry,
 };
-use beamshift_core::project::{ProjectId, ProjectStore};
+use beamshift_core::project::{ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner};
+use beamshift_core::worktree::{WorktreeId, WorktreeStore};
+use beamshift_store::SqliteStore;
 use futures_util::stream;
 use serde::Deserialize;
 use tokio::fs::File;
@@ -28,7 +30,9 @@ use tokio::task;
 use tokio_util::io::ReaderStream;
 
 use crate::routes::ServerContext;
+use crate::scratch_cleanup::load_project_roots;
 use crate::vm_files::VmFileFailure;
+use crate::vms;
 
 const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -214,6 +218,39 @@ async fn resolve_tab_cwd(
     context: &ServerContext,
     tab: &TabMeta,
 ) -> Result<Option<String>, (StatusCode, &'static str)> {
+    if let Some(workdir) = tab
+        .workdir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(Some(workdir.to_owned()));
+    }
+    if let Some(vm_id) = tab.vm_id.clone() {
+        let store = Arc::clone(&context.store);
+        let vm_path = task::spawn_blocking(
+            move || -> Result<Option<String>, beamshift_store::StoreError> {
+                let project_roots = load_project_roots(&store)?;
+                Ok(vms::find_running_vm(&vm_id, &project_roots).and_then(|vm| vm.project_path))
+            },
+        )
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to look up terminal VM.",
+            )
+        })?
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to look up terminal VM.",
+            )
+        })?;
+        if vm_path.is_some() {
+            return Ok(vm_path);
+        }
+    }
     match &tab.owner {
         TabOwner::Project(project_id) => {
             let store = Arc::clone(&context.store);
@@ -232,7 +269,9 @@ async fn resolve_tab_cwd(
                         "Failed to look up terminal project.",
                     )
                 })?;
-            Ok(project.map(|record| record.root_path))
+            Ok(project
+                .filter(|record| record.source_kind == ProjectSourceKind::Local)
+                .map(|record| record.root_path))
         }
         TabOwner::Scratch(session) => Ok(session.dir.to_str().map(str::to_owned)),
     }
@@ -290,6 +329,30 @@ pub async fn serve_project_file(
     .unwrap_or(Err((
         StatusCode::INTERNAL_SERVER_ERROR,
         "Failed to resolve project file.",
+    )));
+
+    let canonical_target = match resolved {
+        Ok(path) => path,
+        Err((status, msg)) => return text_response(status, msg),
+    };
+
+    let force_download = query.download.unwrap_or(0) != 0 || !is_inline_asset(&canonical_target);
+    stream_local_file(canonical_target, force_download).await
+}
+
+pub async fn serve_worktree_file(
+    State(context): State<Arc<ServerContext>>,
+    AxumPath((project_id, worktree_id, rel_path)): AxumPath<(String, String, String)>,
+    Query(query): Query<ServeFileQuery>,
+) -> Response {
+    let store = Arc::clone(&context.store);
+    let resolved = task::spawn_blocking(move || {
+        resolve_worktree_file_path(store.as_ref(), &project_id, &worktree_id, &rel_path)
+    })
+    .await
+    .unwrap_or(Err((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Failed to resolve worktree file.",
     )));
 
     let canonical_target = match resolved {
@@ -435,8 +498,36 @@ fn build_file_stream_response(
     (StatusCode::OK, headers, body).into_response()
 }
 
+enum RedirectTarget {
+    Project(String),
+    Worktree {
+        project_id: String,
+        worktree_id: String,
+    },
+}
+
+fn consider_redirect_root(
+    best_match: &mut Option<(usize, RedirectTarget, PathBuf)>,
+    canonical_target: &Path,
+    root_path: &str,
+    target: impl FnOnce() -> RedirectTarget,
+) {
+    let Ok(canonical_root) = fs::canonicalize(root_path) else {
+        return;
+    };
+    if let Ok(rel) = canonical_target.strip_prefix(&canonical_root) {
+        let depth = canonical_root.components().count();
+        if best_match
+            .as_ref()
+            .is_none_or(|(best_depth, _, _)| depth > *best_depth)
+        {
+            *best_match = Some((depth, target(), rel.to_path_buf()));
+        }
+    }
+}
+
 fn resolve_project_redirect(
-    store: &impl ProjectStore,
+    store: &SqliteStore,
     raw_path: &str,
 ) -> Result<String, (StatusCode, &'static str)> {
     let canonical_target =
@@ -453,51 +544,74 @@ fn resolve_project_redirect(
             "Failed to list registered projects.",
         )
     })?;
+    let worktrees = store.list_all_worktrees().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to list project worktrees.",
+        )
+    })?;
 
-    let mut best_match: Option<(usize, String, PathBuf)> = None;
+    let managed_project_ids: HashSet<ProjectId> = projects
+        .iter()
+        .filter(|project| project.source_kind == ProjectSourceKind::ManagedGit)
+        .map(|project| project.id.clone())
+        .collect();
+    let mut best_match: Option<(usize, RedirectTarget, PathBuf)> = None;
     for project in projects {
-        let Ok(canonical_root) = fs::canonicalize(&project.root_path) else {
-            continue;
-        };
-        if let Ok(rel) = canonical_target.strip_prefix(&canonical_root) {
-            let depth = canonical_root.components().count();
-            if best_match
-                .as_ref()
-                .is_none_or(|(best_depth, _, _)| depth > *best_depth)
-            {
-                best_match = Some((depth, project.id.into_inner(), rel.to_path_buf()));
-            }
+        if project.source_kind == ProjectSourceKind::Local {
+            let project_id = project.id.into_inner();
+            consider_redirect_root(
+                &mut best_match,
+                &canonical_target,
+                &project.root_path,
+                || RedirectTarget::Project(project_id),
+            );
         }
     }
+    for worktree in worktrees {
+        if !managed_project_ids.contains(&worktree.project_id) {
+            continue;
+        }
+        let project_id = worktree.project_id.into_inner();
+        let worktree_id = worktree.id.into_inner();
+        consider_redirect_root(&mut best_match, &canonical_target, &worktree.path, || {
+            RedirectTarget::Worktree {
+                project_id,
+                worktree_id,
+            }
+        });
+    }
 
-    let Some((_, project_id, rel_path)) = best_match else {
+    let Some((_, target, rel_path)) = best_match else {
         return Err((
             StatusCode::FORBIDDEN,
             "Only files inside registered Beamshift projects can be opened in the browser.",
         ));
     };
 
-    let encoded_id = encode_segment(&project_id);
     let encoded_rel = encode_rel_path(&rel_path)?;
+    let base_url = match target {
+        RedirectTarget::Project(project_id) => {
+            let encoded_id = encode_segment(&project_id);
+            format!("/api/projects/{encoded_id}/files/{encoded_rel}")
+        }
+        RedirectTarget::Worktree {
+            project_id,
+            worktree_id,
+        } => {
+            let encoded_id = encode_segment(&project_id);
+            let encoded_wt = encode_segment(&worktree_id);
+            format!("/api/projects/{encoded_id}/worktrees/{encoded_wt}/files/{encoded_rel}")
+        }
+    };
     if is_preview_on_click(&canonical_target) {
-        Ok(format!("/api/projects/{encoded_id}/files/{encoded_rel}"))
+        Ok(base_url)
     } else {
-        Ok(format!(
-            "/api/projects/{encoded_id}/files/{encoded_rel}?download=1"
-        ))
+        Ok(format!("{base_url}?download=1"))
     }
 }
 
-fn resolve_project_file_path(
-    store: &impl ProjectStore,
-    project_id: &str,
-    rel_path: &str,
-) -> Result<PathBuf, (StatusCode, &'static str)> {
-    let project = store
-        .get_project(&ProjectId::new(project_id.to_owned()))
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load project."))?
-        .ok_or((StatusCode::NOT_FOUND, "Project not found."))?;
-
+fn validate_relative_file_path(rel_path: &str) -> Result<&Path, (StatusCode, &'static str)> {
     let trimmed = rel_path.trim_start_matches('/');
     if trimmed.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "File path cannot be empty."));
@@ -508,8 +622,14 @@ fn resolve_project_file_path(
             return Err((StatusCode::FORBIDDEN, "Invalid file path."));
         }
     }
+    Ok(rel)
+}
 
-    let canonical_root = fs::canonicalize(&project.root_path).map_err(|_| {
+fn resolve_file_under_root(
+    root_path: &str,
+    rel: &Path,
+) -> Result<PathBuf, (StatusCode, &'static str)> {
+    let canonical_root = fs::canonicalize(root_path).map_err(|_| {
         (
             StatusCode::NOT_FOUND,
             "Project directory is not available on the server.",
@@ -524,8 +644,58 @@ fn resolve_project_file_path(
             "File is outside the project directory.",
         ));
     }
-
     Ok(canonical_target)
+}
+
+fn resolve_project_file_path(
+    store: &SqliteStore,
+    project_id: &str,
+    rel_path: &str,
+) -> Result<PathBuf, (StatusCode, &'static str)> {
+    let project = store
+        .get_project(&ProjectId::new(project_id.to_owned()))
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load project."))?
+        .ok_or((StatusCode::NOT_FOUND, "Project not found."))?;
+
+    match project.source_kind {
+        ProjectSourceKind::Local => {
+            let rel = validate_relative_file_path(rel_path)?;
+            resolve_file_under_root(&project.root_path, rel)
+        }
+        ProjectSourceKind::ManagedGit => Err((
+            StatusCode::BAD_REQUEST,
+            "Managed Git project files must be accessed through a worktree.",
+        )),
+    }
+}
+
+fn resolve_worktree_file_path(
+    store: &SqliteStore,
+    project_id: &str,
+    worktree_id: &str,
+    rel_path: &str,
+) -> Result<PathBuf, (StatusCode, &'static str)> {
+    let pid = ProjectId::new(project_id.to_owned());
+    let project = store
+        .get_project(&pid)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load project."))?
+        .ok_or((StatusCode::NOT_FOUND, "Project not found."))?;
+    if project.source_kind != ProjectSourceKind::ManagedGit {
+        return Err((StatusCode::NOT_FOUND, "Worktree not found."));
+    }
+    let worktree = store
+        .get_worktree(&WorktreeId::new(worktree_id.to_owned()))
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to load worktree.",
+            )
+        })?
+        .filter(|item| item.project_id == pid)
+        .ok_or((StatusCode::NOT_FOUND, "Worktree not found."))?;
+
+    let rel = validate_relative_file_path(rel_path)?;
+    resolve_file_under_root(&worktree.path, rel)
 }
 
 fn is_preview_on_click(path: &Path) -> bool {

@@ -495,6 +495,7 @@
             install -m 755 /build/target/release/beamshift-daemon "$out/bin/beamshift-daemon"
             install -Dm 644 ${lucide-src}/LICENSE "$out/share/licenses/lucide/LICENSE"
             wrapProgram "$out/bin/beamshift-server" \
+              --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.git ]}" \
               --set-default BEAMSHIFT_FONTS_DIR "${beamshiftFonts}" \
               --set-default BEAMSHIFT_DAEMON_BIN "$out/bin/beamshift-daemon" \
               ${if hasVmLib then ''
@@ -578,6 +579,21 @@
                 fi
                 chmod 600 "$PI_MERGED_MCP"
                 emit rule ro "$PI_AGENT_DIR/mcp.json" "$PI_MERGED_MCP"
+              fi
+            '';
+          };
+          gitRepoLaunchExt = pkgs.writeShellApplication {
+            name = "beamshift-git-repo-launch";
+            runtimeInputs = [ ];
+            text = ''
+              if [ -n "''${BEAMSHIFT_GIT_REPO_DIR-}" ] && [ -d "$BEAMSHIFT_GIT_REPO_DIR" ]; then
+                printf 'share\t%s\t%s\trw\n' "$BEAMSHIFT_GIT_REPO_DIR" "$BEAMSHIFT_GIT_REPO_DIR"
+                if [ -d "$BEAMSHIFT_GIT_REPO_DIR/hooks" ]; then
+                  printf 'rule\tro\t%s/hooks\t%s/hooks\n' "$BEAMSHIFT_GIT_REPO_DIR" "$BEAMSHIFT_GIT_REPO_DIR"
+                fi
+                if [ -f "$BEAMSHIFT_GIT_REPO_DIR/config" ]; then
+                  printf 'rule\tro\t%s/config\t%s/config\n' "$BEAMSHIFT_GIT_REPO_DIR" "$BEAMSHIFT_GIT_REPO_DIR"
+                fi
               fi
             '';
           };
@@ -707,7 +723,7 @@
             beamshiftPromptGuestModule
             mcpGuestModule
           ] ++ pkgs.lib.optional (cc10xBase != null) cc10xGuestModule;
-          launchExtensions = [ clipboardLaunchExt mcpLaunchExt ];
+          launchExtensions = [ clipboardLaunchExt mcpLaunchExt gitRepoLaunchExt ];
         }).launcher;
 
       beamshiftCheckWebDepsFor = pkgs:

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::child_io::ChildProcess;
@@ -26,14 +26,6 @@ pub struct ClaudeDriver;
 impl HarnessDriver for ClaudeDriver {
     fn harness_id(&self) -> ManagerHarnessId {
         ManagerHarnessId::Cc
-    }
-
-    fn label(&self) -> &'static str {
-        "Claude Code"
-    }
-
-    fn short(&self) -> &'static str {
-        "CC"
     }
 
     fn discover_models(&self) -> BoxFuture<'_, Result<Vec<DiscoveredModel>, DriverError>> {
@@ -198,6 +190,8 @@ struct ClaudeMessageBlock {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
     tool_use_id: Option<String>,
     #[serde(default)]
     content: Option<Value>,
@@ -244,17 +238,8 @@ async fn discover_claude_models() -> Result<Vec<DiscoveredModel>, DriverError> {
     }
 
     let response = wait_control_response(&mut child, &init_id).await;
-    let payload = match response {
-        Ok((payload, _)) => payload,
-        Err(err) => {
-            child.terminate().await;
-            return Err(err);
-        }
-    };
-
-    if let Err(err) = child.wait_exit().await {
-        debug!(error = %err, "claude discovery exit wait reported error");
-    }
+    child.terminate().await;
+    let (payload, _) = response?;
 
     let models = payload
         .map(|data| data.models)
@@ -337,6 +322,7 @@ async fn wait_control_response(
 
 fn spawn_claude_live(
     spec: &StartSessionSpec,
+    initial_session_id: Option<&str>,
     fork_session: bool,
 ) -> Result<ChildProcess, DriverError> {
     let mut command = Command::new(CLAUDE_PROGRAM);
@@ -383,6 +369,9 @@ fn spawn_claude_live(
         if fork_session {
             args.push("--fork-session".to_owned());
         }
+    } else if let Some(session_id) = initial_session_id {
+        args.push("--session-id".to_owned());
+        args.push(session_id.to_owned());
     }
     let configured = command.args(args).current_dir(&spec.cwd);
     ChildProcess::spawn(CLAUDE_PROGRAM, configured, CLAUDE_HARNESS_NAME)
@@ -392,7 +381,11 @@ async fn start_claude_session(
     spec: StartSessionSpec,
     events: mpsc::UnboundedSender<AgentdToHost>,
 ) -> Result<StartedSession, DriverError> {
-    let mut child = spawn_claude_live(&spec, false)?;
+    let generated_session_id = spec
+        .resume_session_id
+        .is_none()
+        .then(|| Uuid::new_v4().to_string());
+    let mut child = spawn_claude_live(&spec, generated_session_id.as_deref(), false)?;
     let init_id = "init-1".to_owned();
     let request = ControlRequestOut {
         kind: "control_request",
@@ -415,8 +408,12 @@ async fn start_claude_session(
     };
 
     let session_id = seen_session_id
+        .filter(|sid| !sid.is_empty())
         .or_else(|| spec.resume_session_id.clone())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+        .or(generated_session_id)
+        .ok_or_else(|| DriverError::Protocol {
+            message: "claude session did not yield a session id".to_owned(),
+        })?;
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let actor = ClaudeSessionActor {
@@ -565,10 +562,10 @@ impl ClaudeSessionActor {
             }
             SessionCommand::ForkSession {
                 source_session_id,
+                target_entry_id,
                 reply,
-                ..
             } => {
-                let outcome = self.fork_session(source_session_id).await;
+                let outcome = self.fork_session(source_session_id, target_entry_id).await;
                 reply_oneshot(reply, outcome);
                 false
             }
@@ -592,10 +589,21 @@ impl ClaudeSessionActor {
         if self.active_turn.is_some() {
             return Err(DriverError::TurnAlreadyRunning);
         }
-        if let Some(model) = request.model
-            && !model.is_empty()
-            && model != self.spec.model
+        let next_model = request
+            .model
+            .filter(|model| !model.is_empty() && model != &self.spec.model);
+        if let Some(effort) = request.reasoning_effort
+            && effort != self.spec.reasoning_effort
         {
+            let mut resumed_spec = self.spec.clone();
+            resumed_spec.reasoning_effort = effort;
+            if let Some(model) = next_model {
+                resumed_spec.model = model;
+            }
+            resumed_spec.resume_session_id = Some(self.session_id.clone());
+            self.restart_with_spec(resumed_spec, false, Some(&request.turn_id))
+                .await?;
+        } else if let Some(model) = next_model {
             let req_id = self.alloc_control_id();
             let control = ControlRequestOut {
                 kind: "control_request",
@@ -608,12 +616,9 @@ impl ClaudeSessionActor {
             self.child.send_json(&control)?;
             let (_, seen_sid) = wait_control_response(&mut self.child, &req_id).await?;
             if let Some(sid) = seen_sid {
-                self.session_id = sid;
+                self.update_session_id(sid, Some(&request.turn_id));
             }
             self.spec.model = model;
-        }
-        if let Some(effort) = request.reasoning_effort {
-            self.spec.reasoning_effort = effort;
         }
 
         let user_msg = UserMessageOut {
@@ -664,9 +669,19 @@ impl ClaudeSessionActor {
         Ok(())
     }
 
-    async fn fork_session(&mut self, source_session_id: String) -> Result<String, DriverError> {
+    async fn fork_session(
+        &mut self,
+        source_session_id: String,
+        target_entry_id: Option<String>,
+    ) -> Result<String, DriverError> {
         if self.active_turn.is_some() {
             return Err(DriverError::TurnAlreadyRunning);
+        }
+        if target_entry_id.is_some() {
+            return Err(DriverError::ForkUnsupported {
+                harness: ManagerHarnessId::Cc,
+                reason: "forking at a specific entry id is not supported",
+            });
         }
         let resume_id = if source_session_id.is_empty() {
             self.session_id.clone()
@@ -675,8 +690,18 @@ impl ClaudeSessionActor {
         };
         let mut forked_spec = self.spec.clone();
         forked_spec.resume_session_id = Some(resume_id);
-        let mut new_child = spawn_claude_live(&forked_spec, true)?;
-        let req_id = "init-fork".to_owned();
+        self.restart_with_spec(forked_spec, true, None).await?;
+        Ok(self.session_id.clone())
+    }
+
+    async fn restart_with_spec(
+        &mut self,
+        next_spec: StartSessionSpec,
+        fork_session: bool,
+        turn_id: Option<&str>,
+    ) -> Result<(), DriverError> {
+        let mut new_child = spawn_claude_live(&next_spec, None, fork_session)?;
+        let req_id = self.alloc_control_id();
         let control = ControlRequestOut {
             kind: "control_request",
             request_id: req_id.clone(),
@@ -697,10 +722,25 @@ impl ClaudeSessionActor {
         };
         let mut old_child = std::mem::replace(&mut self.child, new_child);
         old_child.terminate().await;
-        let new_session_id = seen_sid.unwrap_or_else(|| Uuid::new_v4().to_string());
-        self.spec = forked_spec;
-        self.session_id.clone_from(&new_session_id);
-        Ok(new_session_id)
+        self.spec = next_spec;
+        if let Some(sid) = seen_sid {
+            self.update_session_id(sid, turn_id);
+        }
+        Ok(())
+    }
+
+    fn update_session_id(&mut self, sid: String, turn_id: Option<&str>) {
+        if sid.is_empty() || sid == self.session_id {
+            return;
+        }
+        self.session_id.clone_from(&sid);
+        emit_event(
+            &self.events,
+            AgentdToHost::TurnEvent {
+                turn_id: turn_id.unwrap_or_default().to_owned(),
+                event: HarnessTurnEvent::SessionUpdated { session_id: sid },
+            },
+        );
     }
 
     async fn compact_session(
@@ -740,7 +780,7 @@ impl ClaudeSessionActor {
             let incoming: ClaudeIncoming = serde_json::from_str(&line)
                 .map_err(|source| DriverError::Deserialize { source })?;
             if let Some(sid) = incoming.session_id {
-                self.session_id = sid;
+                self.update_session_id(sid, None);
             }
             if incoming.kind == "stream_event"
                 && let Some(event) = incoming.event
@@ -1051,9 +1091,7 @@ impl ClaudeSessionActor {
         }
         for (idx, block) in message.content.into_iter().enumerate() {
             if block.kind == "text"
-                && let Some(text) = block
-                    .content
-                    .and_then(|val| val.as_str().map(str::to_owned))
+                && let Some(text) = block.text
             {
                 let stream_id = format!("{}-text-{idx}", turn.turn_id);
                 emit_event(

@@ -66,8 +66,6 @@ pub struct DiscoveredModel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredHarness {
     pub id: ManagerHarnessId,
-    pub label: String,
-    pub short: String,
     pub models: Vec<DiscoveredModel>,
 }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::process::{ExitStatus, Stdio};
+use std::process::Stdio;
 
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -96,16 +96,6 @@ impl ChildProcess {
             .map_err(|source| DriverError::SignalFailed { source })
     }
 
-    pub async fn wait_exit(mut self) -> Result<ExitStatus, DriverError> {
-        self.close_stdin();
-        let status = self.child.wait().await.map_err(|source| DriverError::Io {
-            context: "wait for harness child process",
-            source,
-        })?;
-        self.join_io_tasks().await;
-        Ok(status)
-    }
-
     pub async fn terminate(&mut self) {
         self.close_stdin();
         if let Err(err) = self.child.start_kill() {
@@ -114,24 +104,24 @@ impl ChildProcess {
         if let Err(err) = self.child.wait().await {
             warn!(error = %err, "failed to reap terminated harness child process");
         }
-        self.join_io_tasks().await;
+        self.abort_io_tasks().await;
     }
 
-    async fn join_io_tasks(&mut self) {
-        if let Some(task) = self.stdin_task.take()
-            && let Err(err) = task.await
+    async fn abort_io_tasks(&mut self) {
+        for task in [
+            self.stdin_task.take(),
+            self.stdout_task.take(),
+            self.stderr_task.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
-            debug!(error = %err, "stdin writer task ended abnormally");
-        }
-        if let Some(task) = self.stdout_task.take()
-            && let Err(err) = task.await
-        {
-            debug!(error = %err, "stdout reader task ended abnormally");
-        }
-        if let Some(task) = self.stderr_task.take()
-            && let Err(err) = task.await
-        {
-            debug!(error = %err, "stderr drain task ended abnormally");
+            task.abort();
+            if let Err(err) = task.await
+                && !err.is_cancelled()
+            {
+                debug!(error = %err, "child io task ended abnormally");
+            }
         }
     }
 }

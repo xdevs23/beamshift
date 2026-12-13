@@ -9,13 +9,13 @@ use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
-use uuid::Uuid;
 
 use crate::child_io::ChildProcess;
 use crate::driver::{
     BoxFuture, DriverError, HarnessDriver, LiveSessionHandle, SessionCommand, StartedSession,
     TurnRequest, emit_event, reply_oneshot,
 };
+use crate::drivers::pick_preferred_effort;
 
 const PI_PROGRAM: &str = "pi";
 const PI_HARNESS_NAME: &str = "pi";
@@ -35,14 +35,6 @@ pub struct PiDriver;
 impl HarnessDriver for PiDriver {
     fn harness_id(&self) -> ManagerHarnessId {
         ManagerHarnessId::Pi
-    }
-
-    fn label(&self) -> &'static str {
-        "Pi"
-    }
-
-    fn short(&self) -> &'static str {
-        "PI"
     }
 
     fn discover_models(&self) -> BoxFuture<'_, Result<Vec<DiscoveredModel>, DriverError>> {
@@ -278,14 +270,7 @@ fn derive_pi_efforts(entry: &PiModelEntry) -> (Vec<ReasoningEffortLevel>, Reason
     if supported.is_empty() {
         supported.push(ReasoningEffortLevel::None);
     }
-    let default_effort = if supported.contains(&ReasoningEffortLevel::High) {
-        ReasoningEffortLevel::High
-    } else {
-        supported
-            .last()
-            .copied()
-            .unwrap_or(ReasoningEffortLevel::None)
-    };
+    let default_effort = pick_preferred_effort(&supported, None);
     (supported, default_effort)
 }
 
@@ -342,17 +327,9 @@ async fn discover_pi_models() -> Result<Vec<DiscoveredModel>, DriverError> {
         return Err(err);
     }
 
-    let data = match wait_pi_response(&mut child, &req_id).await {
-        Ok(data) => data,
-        Err(err) => {
-            child.terminate().await;
-            return Err(err);
-        }
-    };
-
-    if let Err(err) = child.wait_exit().await {
-        debug!(error = %err, "pi discovery exit wait reported error");
-    }
+    let response = wait_pi_response(&mut child, &req_id).await;
+    child.terminate().await;
+    let data = response?;
 
     let parsed: PiAvailableModelsData = match data {
         Some(value) => {
@@ -460,7 +437,10 @@ async fn start_pi_session(
     } else if let Some(resume_id) = spec.resume_session_id {
         resume_id
     } else {
-        Uuid::new_v4().to_string()
+        child.terminate().await;
+        return Err(DriverError::Protocol {
+            message: "pi get_state response did not contain sessionId".to_owned(),
+        });
     };
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();

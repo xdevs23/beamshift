@@ -44,6 +44,10 @@ pub enum DriverError {
     },
     SessionClosed,
     TurnAlreadyRunning,
+    ForkUnsupported {
+        harness: ManagerHarnessId,
+        reason: &'static str,
+    },
     CompactUnsupported {
         harness: ManagerHarnessId,
     },
@@ -57,6 +61,7 @@ impl DriverError {
     pub const fn error_code(&self) -> AgentErrorCode {
         match self {
             Self::SpawnFailed { .. } => AgentErrorCode::HarnessUnavailable,
+            Self::ForkUnsupported { .. } => AgentErrorCode::ForkUnsupported,
             Self::CompactUnsupported { .. } => AgentErrorCode::CompactUnsupported,
             Self::SessionClosed => AgentErrorCode::SessionNotActive,
             Self::TurnAlreadyRunning => AgentErrorCode::InvalidRequest,
@@ -92,6 +97,12 @@ impl fmt::Display for DriverError {
             Self::Protocol { message } => write!(formatter, "protocol error: {message}"),
             Self::SessionClosed => formatter.write_str("harness session is closed"),
             Self::TurnAlreadyRunning => formatter.write_str("a turn is already running"),
+            Self::ForkUnsupported { harness, reason } => {
+                write!(
+                    formatter,
+                    "session fork is not supported by {harness:?}: {reason}"
+                )
+            }
             Self::CompactUnsupported { harness } => {
                 write!(formatter, "session compact is not supported by {harness:?}")
             }
@@ -112,6 +123,7 @@ impl Error for DriverError {
             Self::Protocol { .. }
             | Self::SessionClosed
             | Self::TurnAlreadyRunning
+            | Self::ForkUnsupported { .. }
             | Self::CompactUnsupported { .. } => None,
         }
     }
@@ -162,22 +174,16 @@ impl LiveSessionHandle {
         }
     }
 
+    #[must_use]
+    pub fn commands_sender(&self) -> mpsc::UnboundedSender<SessionCommand> {
+        self.commands.clone()
+    }
+
     pub async fn run_turn(&self, request: TurnRequest) -> Result<(), DriverError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.commands
             .send(SessionCommand::RunTurn {
                 request,
-                reply: reply_tx,
-            })
-            .map_err(|_| DriverError::SessionClosed)?;
-        reply_rx.await.map_err(|_| DriverError::SessionClosed)?
-    }
-
-    pub async fn cancel_turn(&self, turn_id: String) -> Result<(), DriverError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.commands
-            .send(SessionCommand::CancelTurn {
-                turn_id,
                 reply: reply_tx,
             })
             .map_err(|_| DriverError::SessionClosed)?;
@@ -259,8 +265,6 @@ pub struct StartedSession {
 
 pub trait HarnessDriver: Send + Sync {
     fn harness_id(&self) -> ManagerHarnessId;
-    fn label(&self) -> &'static str;
-    fn short(&self) -> &'static str;
     fn discover_models(&self) -> BoxFuture<'_, Result<Vec<DiscoveredModel>, DriverError>>;
     fn start_session(
         &self,
@@ -323,8 +327,6 @@ impl DriverRegistry {
                 match driver.discover_models().await {
                     Ok(models) => Ok(DiscoveredHarness {
                         id: driver.harness_id(),
-                        label: driver.label().to_owned(),
-                        short: driver.short().to_owned(),
                         models,
                     }),
                     Err(err) => Err(HarnessDiscoveryError {

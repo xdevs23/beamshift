@@ -1,30 +1,38 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use beamshift_agent_protocol::{
-    AGENT_PROTOCOL_VERSION, AgentErrorCode, AgentdClientConfig, AgentdToHost, HostToAgentd,
+    AGENT_PROTOCOL_VERSION, AgentErrorCode, AgentdClientConfig, AgentdToHost, DiscoveredHarness,
+    HarnessDiscoveryError, HostToAgentd, StartSessionSpec,
 };
+use beamshift_contracts::ManagerHarnessId;
 use futures_util::{SinkExt, StreamExt};
 use http::HeaderValue;
 use http::header::AUTHORIZATION;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::{debug, info, warn};
 
-use crate::driver::{DriverRegistry, LiveSessionHandle, TurnRequest, emit_event};
+use crate::driver::{
+    DriverError, DriverRegistry, LiveSessionHandle, SessionCommand, TurnRequest, emit_event,
+};
 
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+
+type DiscoveryOutcome = (Vec<DiscoveredHarness>, Vec<HarnessDiscoveryError>);
+type ActiveSessionSender = Arc<StdMutex<Option<mpsc::UnboundedSender<SessionCommand>>>>;
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -83,6 +91,161 @@ impl Error for ClientError {
     }
 }
 
+struct InFlightDiscovery {
+    waiters: Vec<oneshot::Sender<DiscoveryOutcome>>,
+    task: Option<JoinHandle<()>>,
+}
+
+struct DiscoveryCoalescer {
+    registry: Arc<DriverRegistry>,
+    in_flight: Arc<StdMutex<HashMap<Vec<ManagerHarnessId>, InFlightDiscovery>>>,
+}
+
+impl DiscoveryCoalescer {
+    fn new(registry: Arc<DriverRegistry>) -> Self {
+        Self {
+            registry,
+            in_flight: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    async fn discover(&self, requested: Vec<ManagerHarnessId>) -> Option<DiscoveryOutcome> {
+        let key = normalize_harness_targets(&self.registry, requested);
+        let (waiter_tx, waiter_rx) = oneshot::channel();
+        let should_spawn = {
+            let mut guard = lock_unpoison(&self.in_flight);
+            if let Some(entry) = guard.get_mut(&key) {
+                entry.waiters.push(waiter_tx);
+                false
+            } else {
+                if guard
+                    .insert(
+                        key.clone(),
+                        InFlightDiscovery {
+                            waiters: vec![waiter_tx],
+                            task: None,
+                        },
+                    )
+                    .is_some()
+                {
+                    debug!("replaced existing discovery entry for normalized key");
+                }
+                true
+            }
+        };
+
+        if should_spawn {
+            let registry = Arc::clone(&self.registry);
+            let in_flight = Arc::clone(&self.in_flight);
+            let task_key = key.clone();
+            let handle = tokio::spawn(async move {
+                let mut guard = DiscoveryKeyGuard {
+                    in_flight: Arc::clone(&in_flight),
+                    key: task_key.clone(),
+                    armed: true,
+                };
+                let outcome = registry.discover(&task_key).await;
+                let waiters = {
+                    let mut map = lock_unpoison(&in_flight);
+                    guard.armed = false;
+                    map.remove(&task_key)
+                        .map(|entry| entry.waiters)
+                        .unwrap_or_default()
+                };
+                for waiter in waiters {
+                    if waiter.send(outcome.clone()).is_err() {
+                        debug!("discovery waiter dropped before result arrived");
+                    }
+                }
+            });
+            let mut guard = lock_unpoison(&self.in_flight);
+            if let Some(entry) = guard.get_mut(&key) {
+                entry.task = Some(handle);
+            }
+        }
+
+        waiter_rx.await.ok()
+    }
+
+    async fn abort_all(&self) {
+        let tasks: Vec<JoinHandle<()>> = {
+            let mut guard = lock_unpoison(&self.in_flight);
+            guard.drain().filter_map(|(_, entry)| entry.task).collect()
+        };
+        for task in tasks {
+            task.abort();
+            if let Err(err) = task.await
+                && !err.is_cancelled()
+            {
+                debug!(error = %err, "aborted discovery task ended abnormally");
+            }
+        }
+    }
+}
+
+struct DiscoveryKeyGuard {
+    in_flight: Arc<StdMutex<HashMap<Vec<ManagerHarnessId>, InFlightDiscovery>>>,
+    key: Vec<ManagerHarnessId>,
+    armed: bool,
+}
+
+impl Drop for DiscoveryKeyGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if lock_unpoison(&self.in_flight).remove(&self.key).is_some() {
+            debug!("cleaned up aborted in-flight discovery slot");
+        }
+    }
+}
+
+fn normalize_harness_targets(
+    registry: &DriverRegistry,
+    requested: Vec<ManagerHarnessId>,
+) -> Vec<ManagerHarnessId> {
+    let mut targets = if requested.is_empty() {
+        registry.harness_ids()
+    } else {
+        requested
+    };
+    targets.sort_by_key(|id| harness_sort_key(*id));
+    targets.dedup();
+    targets
+}
+
+const fn harness_sort_key(id: ManagerHarnessId) -> u8 {
+    match id {
+        ManagerHarnessId::Cc => 0,
+        ManagerHarnessId::Agy => 1,
+        ManagerHarnessId::Pi => 2,
+        ManagerHarnessId::Unknown => 3,
+    }
+}
+
+enum SessionWorkerCommand {
+    StartSession {
+        request_id: String,
+        spec: StartSessionSpec,
+    },
+    RunTurn {
+        request_id: String,
+        request: TurnRequest,
+    },
+    ForkSession {
+        request_id: String,
+        source_session_id: String,
+        target_entry_id: Option<String>,
+    },
+    CompactSession {
+        request_id: String,
+        instructions: Option<String>,
+    },
+    CloseSession {
+        request_id: String,
+    },
+}
+
 pub async fn run_client(
     config_path: &Path,
     registry: Arc<DriverRegistry>,
@@ -99,6 +262,7 @@ pub async fn run_client(
             source,
         })?;
 
+    let coalescer = Arc::new(DiscoveryCoalescer::new(Arc::clone(&registry)));
     let mut sigterm =
         signal(SignalKind::terminate()).map_err(|source| ClientError::SignalSetup { source })?;
     let mut backoff = INITIAL_RECONNECT_DELAY;
@@ -110,10 +274,12 @@ pub async fn run_client(
             res = connect_async(request) => res,
             _ = tokio::signal::ctrl_c() => {
                 info!("received SIGINT during connect, exiting");
+                coalescer.abort_all().await;
                 return Ok(());
             }
             _ = sigterm.recv() => {
                 info!("received SIGTERM during connect, exiting");
+                coalescer.abort_all().await;
                 return Ok(());
             }
         };
@@ -122,8 +288,15 @@ pub async fn run_client(
             Ok((stream, _response)) => {
                 backoff = INITIAL_RECONNECT_DELAY;
                 info!(url = %config.url, "connected to beamshift host");
-                let shutdown = run_connection(stream, Arc::clone(&registry), &mut sigterm).await;
+                let shutdown = run_connection(
+                    stream,
+                    Arc::clone(&registry),
+                    Arc::clone(&coalescer),
+                    &mut sigterm,
+                )
+                .await;
                 if shutdown {
+                    coalescer.abort_all().await;
                     return Ok(());
                 }
                 warn!("disconnected from beamshift host, reconnecting");
@@ -137,10 +310,12 @@ pub async fn run_client(
             () = tokio::time::sleep(backoff) => {}
             _ = tokio::signal::ctrl_c() => {
                 info!("received SIGINT during reconnect wait, exiting");
+                coalescer.abort_all().await;
                 return Ok(());
             }
             _ = sigterm.recv() => {
                 info!("received SIGTERM during reconnect wait, exiting");
+                coalescer.abort_all().await;
                 return Ok(());
             }
         }
@@ -171,6 +346,7 @@ fn build_ws_request(config: &AgentdClientConfig) -> Result<http::Request<()>, Cl
 async fn run_connection<S>(
     stream: tokio_tungstenite::WebSocketStream<S>,
     registry: Arc<DriverRegistry>,
+    coalescer: Arc<DiscoveryCoalescer>,
     sigterm: &mut tokio::signal::unix::Signal,
 ) -> bool
 where
@@ -178,24 +354,22 @@ where
 {
     let (mut ws_tx, mut ws_rx) = stream.split();
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<AgentdToHost>();
-    let mut discovery_tasks = JoinSet::new();
-    let mut active_session: Option<LiveSessionHandle> = None;
+    let (session_tx, session_rx) = mpsc::unbounded_channel::<SessionWorkerCommand>();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let active_sender: ActiveSessionSender = Arc::new(StdMutex::new(None));
+    let mut async_tasks = JoinSet::new();
 
-    emit_event(
-        &outbound_tx,
-        AgentdToHost::Hello {
-            protocol_version: AGENT_PROTOCOL_VERSION,
-            capabilities: vec![
-                "discover".to_owned(),
-                "session".to_owned(),
-                "fork".to_owned(),
-                "compact".to_owned(),
-            ],
-        },
-    );
+    let session_worker = tokio::spawn(run_session_worker(
+        session_rx,
+        registry,
+        outbound_tx.clone(),
+        Arc::clone(&active_sender),
+        cancel_rx,
+    ));
+
+    emit_hello(&outbound_tx);
 
     let mut shutdown_requested = false;
-
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -208,70 +382,51 @@ where
                 shutdown_requested = true;
                 break;
             }
-            Some(join_res) = discovery_tasks.join_next(), if !discovery_tasks.is_empty() => {
+            Some(join_res) = async_tasks.join_next(), if !async_tasks.is_empty() => {
                 if let Err(err) = join_res {
-                    warn!(error = %err, "catalog discovery task failed");
+                    warn!(error = %err, "async agentd command task failed");
                 }
             }
             outbound = outbound_rx.recv() => {
                 let Some(message) = outbound else {
                     break;
                 };
-                let encoded = match serde_json::to_string(&message) {
-                    Ok(json) => json,
-                    Err(err) => {
-                        warn!(error = %err, "failed to serialize outbound agentd message");
-                        continue;
-                    }
-                };
-                if let Err(err) = ws_tx.send(Message::Text(encoded.into())).await {
-                    warn!(error = %err, "failed to send websocket text frame");
+                if !send_outbound_message(&mut ws_tx, &message).await {
                     break;
                 }
             }
             incoming = ws_rx.next() => {
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        handle_host_text(
-                            text.as_str(),
-                            &registry,
-                            &outbound_tx,
-                            &mut discovery_tasks,
-                            &mut active_session,
-                        )
-                        .await;
-                    }
-                    Some(Ok(Message::Ping(payload))) => {
-                        if let Err(err) = ws_tx.send(Message::Pong(payload)).await {
-                            warn!(error = %err, "failed to reply to websocket ping");
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) => {
-                        info!("host closed websocket connection");
-                        break;
-                    }
-                    Some(Ok(Message::Binary(_) | Message::Pong(_) | Message::Frame(_))) => {}
-                    Some(Err(err)) => {
-                        warn!(error = %err, "websocket read error");
-                        break;
-                    }
-                    None => break,
+                if !handle_ws_incoming(
+                    incoming,
+                    &mut ws_tx,
+                    &coalescer,
+                    &outbound_tx,
+                    &session_tx,
+                    &active_sender,
+                    &mut async_tasks,
+                )
+                .await
+                {
+                    break;
                 }
             }
         }
     }
 
-    discovery_tasks.abort_all();
-    while let Some(res) = discovery_tasks.join_next().await {
-        if let Err(err) = res {
-            debug!(error = %err, "aborted discovery task on disconnect");
+    if cancel_tx.send(true).is_err() {
+        debug!("session worker exited before disconnect cancellation");
+    }
+    drop(session_tx);
+    async_tasks.abort_all();
+    while let Some(res) = async_tasks.join_next().await {
+        if let Err(err) = res
+            && !err.is_cancelled()
+        {
+            debug!(error = %err, "aborted async command task on disconnect");
         }
     }
-    if let Some(session) = active_session.take()
-        && let Err(err) = session.close().await
-    {
-        warn!(error = %err, "failed to close active session on disconnect");
+    if let Err(err) = session_worker.await {
+        warn!(error = %err, "session worker task ended abnormally");
     }
     if let Err(err) = ws_tx.close().await {
         debug!(error = %err, "websocket close frame send ended with error");
@@ -280,12 +435,93 @@ where
     shutdown_requested
 }
 
-async fn handle_host_text(
-    text: &str,
-    registry: &Arc<DriverRegistry>,
+fn emit_hello(outbound_tx: &mpsc::UnboundedSender<AgentdToHost>) {
+    emit_event(
+        outbound_tx,
+        AgentdToHost::Hello {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            capabilities: vec![
+                "discover".to_owned(),
+                "session".to_owned(),
+                "fork".to_owned(),
+                "compact".to_owned(),
+            ],
+        },
+    );
+}
+
+async fn send_outbound_message<S>(
+    ws_tx: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
+    message: &AgentdToHost,
+) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let encoded = match serde_json::to_string(message) {
+        Ok(json) => json,
+        Err(err) => {
+            warn!(error = %err, "failed to serialize outbound agentd message");
+            return true;
+        }
+    };
+    if let Err(err) = ws_tx.send(Message::Text(encoded.into())).await {
+        warn!(error = %err, "failed to send websocket text frame");
+        return false;
+    }
+    true
+}
+
+async fn handle_ws_incoming<S>(
+    incoming: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+    ws_tx: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
+    coalescer: &Arc<DiscoveryCoalescer>,
     outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
-    discovery_tasks: &mut JoinSet<()>,
-    active_session: &mut Option<LiveSessionHandle>,
+    session_tx: &mpsc::UnboundedSender<SessionWorkerCommand>,
+    active_sender: &ActiveSessionSender,
+    async_tasks: &mut JoinSet<()>,
+) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    match incoming {
+        Some(Ok(Message::Text(text))) => {
+            dispatch_host_text(
+                text.as_str(),
+                coalescer,
+                outbound_tx,
+                session_tx,
+                active_sender,
+                async_tasks,
+            );
+            true
+        }
+        Some(Ok(Message::Ping(payload))) => {
+            if let Err(err) = ws_tx.send(Message::Pong(payload)).await {
+                warn!(error = %err, "failed to reply to websocket ping");
+                return false;
+            }
+            true
+        }
+        Some(Ok(Message::Close(_))) => {
+            info!("host closed websocket connection");
+            false
+        }
+        Some(Ok(Message::Binary(_) | Message::Pong(_) | Message::Frame(_))) => true,
+        Some(Err(err)) => {
+            warn!(error = %err, "websocket read error");
+            false
+        }
+        None => false,
+    }
+}
+
+fn dispatch_host_text(
+    text: &str,
+    coalescer: &Arc<DiscoveryCoalescer>,
+    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+    session_tx: &mpsc::UnboundedSender<SessionWorkerCommand>,
+    active_sender: &ActiveSessionSender,
+    async_tasks: &mut JoinSet<()>,
 ) {
     let command: HostToAgentd = match serde_json::from_str(text) {
         Ok(cmd) => cmd,
@@ -306,51 +542,189 @@ async fn handle_host_text(
             request_id,
             harnesses,
         } => {
-            let reg = Arc::clone(registry);
+            let coalescer = Arc::clone(coalescer);
             let tx = outbound_tx.clone();
-            let handle = discovery_tasks.spawn(async move {
-                let (discovered, errors) = reg.discover(&harnesses).await;
-                emit_event(
-                    &tx,
-                    AgentdToHost::CatalogResult {
-                        request_id,
-                        harnesses: discovered,
-                        errors,
-                    },
-                );
+            let handle = async_tasks.spawn(async move {
+                if let Some((discovered, errors)) = coalescer.discover(harnesses).await {
+                    emit_event(
+                        &tx,
+                        AgentdToHost::CatalogResult {
+                            request_id,
+                            harnesses: discovered,
+                            errors,
+                        },
+                    );
+                }
             });
-            debug!(?handle, "spawned catalog discovery task");
+            debug!(?handle, "dispatched coalesced catalog discovery task");
         }
-        HostToAgentd::StartSession { request_id, spec } => {
-            handle_start_session(request_id, spec, registry, outbound_tx, active_session).await;
+        HostToAgentd::CancelTurn {
+            request_id,
+            turn_id,
+        } => {
+            let sender = lock_unpoison(active_sender).clone();
+            let tx = outbound_tx.clone();
+            let handle = async_tasks.spawn(async move {
+                handle_cancel_turn(request_id, turn_id, &tx, sender).await;
+            });
+            debug!(?handle, "dispatched turn cancel task");
         }
+        other => dispatch_session_command(other, session_tx, outbound_tx),
+    }
+}
+
+fn dispatch_session_command(
+    command: HostToAgentd,
+    session_tx: &mpsc::UnboundedSender<SessionWorkerCommand>,
+    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+) {
+    let (request_id, worker_cmd) = match command {
+        HostToAgentd::StartSession { request_id, spec } => (
+            request_id.clone(),
+            SessionWorkerCommand::StartSession { request_id, spec },
+        ),
         HostToAgentd::RunTurn {
             request_id,
             turn_id,
             prompt,
             model,
             reasoning_effort,
-        } => {
-            handle_run_turn(
+        } => (
+            request_id.clone(),
+            SessionWorkerCommand::RunTurn {
                 request_id,
-                TurnRequest {
+                request: TurnRequest {
                     turn_id,
                     prompt,
                     model,
                     reasoning_effort,
                 },
+            },
+        ),
+        HostToAgentd::ForkSession {
+            request_id,
+            source_session_id,
+            target_entry_id,
+        } => (
+            request_id.clone(),
+            SessionWorkerCommand::ForkSession {
+                request_id,
+                source_session_id,
+                target_entry_id,
+            },
+        ),
+        HostToAgentd::CompactSession {
+            request_id,
+            instructions,
+        } => (
+            request_id.clone(),
+            SessionWorkerCommand::CompactSession {
+                request_id,
+                instructions,
+            },
+        ),
+        HostToAgentd::CloseSession { request_id } => (
+            request_id.clone(),
+            SessionWorkerCommand::CloseSession { request_id },
+        ),
+        HostToAgentd::DiscoverCatalog { .. } | HostToAgentd::CancelTurn { .. } => return,
+    };
+    enqueue_session_command(session_tx, outbound_tx, &request_id, worker_cmd);
+}
+
+fn enqueue_session_command(
+    session_tx: &mpsc::UnboundedSender<SessionWorkerCommand>,
+    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+    request_id: &str,
+    command: SessionWorkerCommand,
+) {
+    if session_tx.send(command).is_err() {
+        emit_command_error(
+            outbound_tx,
+            request_id.to_owned(),
+            AgentErrorCode::Internal,
+            "session worker is not running".to_owned(),
+        );
+    }
+}
+
+async fn run_session_worker(
+    mut rx: mpsc::UnboundedReceiver<SessionWorkerCommand>,
+    registry: Arc<DriverRegistry>,
+    outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
+    active_sender: ActiveSessionSender,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let mut active_session: Option<LiveSessionHandle> = None;
+
+    loop {
+        let next_cmd = tokio::select! {
+            () = wait_cancelled(&mut cancel_rx) => None,
+            cmd = rx.recv() => cmd,
+        };
+        let Some(cmd) = next_cmd else {
+            break;
+        };
+        let cancelled = tokio::select! {
+            () = wait_cancelled(&mut cancel_rx) => true,
+            () = process_session_command(
+                cmd,
+                &registry,
+                &outbound_tx,
+                &active_sender,
+                &mut active_session,
+            ) => false,
+        };
+        if cancelled {
+            break;
+        }
+    }
+
+    *lock_unpoison(&active_sender) = None;
+    if let Some(session) = active_session.take()
+        && let Err(err) = session.close().await
+    {
+        warn!(error = %err, "failed to close active session on disconnect");
+    }
+}
+
+async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    while cancel_rx.changed().await.is_ok() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn process_session_command(
+    command: SessionWorkerCommand,
+    registry: &Arc<DriverRegistry>,
+    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+    active_sender: &ActiveSessionSender,
+    active_session: &mut Option<LiveSessionHandle>,
+) {
+    match command {
+        SessionWorkerCommand::StartSession { request_id, spec } => {
+            handle_start_session(
+                request_id,
+                spec,
+                registry,
                 outbound_tx,
-                active_session.as_ref(),
+                active_sender,
+                active_session,
             )
             .await;
         }
-        HostToAgentd::CancelTurn {
+        SessionWorkerCommand::RunTurn {
             request_id,
-            turn_id,
+            request,
         } => {
-            handle_cancel_turn(request_id, turn_id, outbound_tx, active_session.as_ref()).await;
+            handle_run_turn(request_id, request, outbound_tx, active_session.as_ref()).await;
         }
-        HostToAgentd::ForkSession {
+        SessionWorkerCommand::ForkSession {
             request_id,
             source_session_id,
             target_entry_id,
@@ -364,7 +738,7 @@ async fn handle_host_text(
             )
             .await;
         }
-        HostToAgentd::CompactSession {
+        SessionWorkerCommand::CompactSession {
             request_id,
             instructions,
         } => {
@@ -376,8 +750,8 @@ async fn handle_host_text(
             )
             .await;
         }
-        HostToAgentd::CloseSession { request_id } => {
-            handle_close_session(request_id, outbound_tx, active_session).await;
+        SessionWorkerCommand::CloseSession { request_id } => {
+            handle_close_session(request_id, outbound_tx, active_sender, active_session).await;
         }
     }
 }
@@ -400,11 +774,13 @@ fn emit_command_error(
 
 async fn handle_start_session(
     request_id: String,
-    spec: beamshift_agent_protocol::StartSessionSpec,
+    spec: StartSessionSpec,
     registry: &Arc<DriverRegistry>,
     outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+    active_sender: &ActiveSessionSender,
     active_session: &mut Option<LiveSessionHandle>,
 ) {
+    *lock_unpoison(active_sender) = None;
     if let Some(existing) = active_session.take()
         && let Err(err) = existing.close().await
     {
@@ -422,6 +798,7 @@ async fn handle_start_session(
     };
     match driver.start_session(spec, outbound_tx.clone()).await {
         Ok(started) => {
+            *lock_unpoison(active_sender) = Some(started.handle.commands_sender());
             *active_session = Some(started.handle);
             emit_event(
                 outbound_tx,
@@ -480,9 +857,9 @@ async fn handle_cancel_turn(
     request_id: String,
     turn_id: String,
     outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
-    active_session: Option<&LiveSessionHandle>,
+    sender: Option<mpsc::UnboundedSender<SessionCommand>>,
 ) {
-    let Some(session) = active_session else {
+    let Some(sender) = sender else {
         emit_command_error(
             outbound_tx,
             request_id,
@@ -491,7 +868,24 @@ async fn handle_cancel_turn(
         );
         return;
     };
-    if let Err(err) = session.cancel_turn(turn_id).await {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if sender
+        .send(SessionCommand::CancelTurn {
+            turn_id,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        emit_command_error(
+            outbound_tx,
+            request_id,
+            AgentErrorCode::SessionNotActive,
+            DriverError::SessionClosed.to_string(),
+        );
+        return;
+    }
+    let outcome = reply_rx.await.unwrap_or(Err(DriverError::SessionClosed));
+    if let Err(err) = outcome {
         emit_command_error(outbound_tx, request_id, err.error_code(), err.to_string());
     }
 }
@@ -561,8 +955,10 @@ async fn handle_compact_session(
 async fn handle_close_session(
     request_id: String,
     outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+    active_sender: &ActiveSessionSender,
     active_session: &mut Option<LiveSessionHandle>,
 ) {
+    *lock_unpoison(active_sender) = None;
     if let Some(session) = active_session.take()
         && let Err(err) = session.close().await
     {
@@ -570,4 +966,8 @@ async fn handle_close_session(
         return;
     }
     emit_event(outbound_tx, AgentdToHost::SessionClosed { request_id });
+}
+
+fn lock_unpoison<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

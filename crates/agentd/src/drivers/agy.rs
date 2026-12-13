@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use beamshift_agent_protocol::{AgentdToHost, DiscoveredModel, HarnessTurnEvent, StartSessionSpec};
 use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
@@ -10,6 +10,7 @@ use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 use crate::child_io::ChildProcess;
 use crate::driver::{
@@ -26,14 +27,6 @@ pub struct AgyDriver;
 impl HarnessDriver for AgyDriver {
     fn harness_id(&self) -> ManagerHarnessId {
         ManagerHarnessId::Agy
-    }
-
-    fn label(&self) -> &'static str {
-        "Antigravity"
-    }
-
-    fn short(&self) -> &'static str {
-        "AGY"
     }
 
     fn discover_models(&self) -> BoxFuture<'_, Result<Vec<DiscoveredModel>, DriverError>> {
@@ -69,6 +62,19 @@ struct JsonRpcReply<R> {
     jsonrpc: &'static str,
     id: Value,
     result: R,
+}
+
+#[derive(Serialize)]
+struct JsonRpcErrorReply {
+    jsonrpc: &'static str,
+    id: Value,
+    error: JsonRpcErrorOut,
+}
+
+#[derive(Serialize)]
+struct JsonRpcErrorOut {
+    code: i64,
+    message: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -323,14 +329,13 @@ struct PermissionOutcome {
     option_id: Option<String>,
 }
 
-fn spawn_agy(cwd: Option<&str>) -> Result<ChildProcess, DriverError> {
+fn spawn_agy(cwd: Option<&str>, skip_permissions: bool) -> Result<ChildProcess, DriverError> {
     let mut command = Command::new(AGY_PROGRAM);
-    let configured = command.args([
-        "acp",
-        "--stdio",
-        "--disable-telemetry",
-        "--dangerously-skip-permissions",
-    ]);
+    let mut args = vec!["acp", "--stdio", "--disable-telemetry"];
+    if skip_permissions {
+        args.push("--dangerously-skip-permissions");
+    }
+    let configured = command.args(args);
     let configured = match cwd {
         Some(dir) => configured.current_dir(dir),
         None => configured,
@@ -416,23 +421,57 @@ fn reply_server_request(
         };
         child.send_json(&reply)?;
     } else {
-        let reply = JsonRpcReply {
+        let reply = JsonRpcErrorReply {
             jsonrpc: "2.0",
             id,
-            result: EmptyObject {},
+            error: JsonRpcErrorOut {
+                code: -32601,
+                message: "Method not found",
+            },
         };
         child.send_json(&reply)?;
     }
     Ok(())
 }
 
-async fn discover_agy_models() -> Result<Vec<DiscoveredModel>, DriverError> {
-    let cwd = std::env::current_dir()
-        .ok()
-        .and_then(|path| path.to_str().map(str::to_owned))
-        .unwrap_or_else(|| "/tmp".to_owned());
+struct EphemeralDir {
+    path: PathBuf,
+}
 
-    let mut child = spawn_agy(Some(&cwd))?;
+impl EphemeralDir {
+    async fn create() -> Result<Self, DriverError> {
+        let path = std::env::temp_dir().join(format!("beamshift-agy-discover-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&path)
+            .await
+            .map_err(|source| DriverError::Io {
+                context: "create temporary directory for agy discovery",
+                source,
+            })?;
+        Ok(Self { path })
+    }
+
+    fn as_str(&self) -> Result<&str, DriverError> {
+        self.path.to_str().ok_or_else(|| DriverError::Protocol {
+            message: "temporary discovery directory path is not valid utf-8".to_owned(),
+        })
+    }
+}
+
+impl Drop for EphemeralDir {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_dir_all(&self.path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            debug!(path = %self.path.display(), error = %err, "failed to remove agy discovery temp dir");
+        }
+    }
+}
+
+async fn discover_agy_models() -> Result<Vec<DiscoveredModel>, DriverError> {
+    let temp_dir = EphemeralDir::create().await?;
+    let cwd = temp_dir.as_str()?.to_owned();
+
+    let mut child = spawn_agy(Some(&cwd), false)?;
     let init_params = InitializeParams {
         protocol_version: 1,
         client_info: ClientInfo {
@@ -453,18 +492,8 @@ async fn discover_agy_models() -> Result<Vec<DiscoveredModel>, DriverError> {
         meta: None,
     };
     let session_result = rpc_call(&mut child, 2, "session/new", session_params).await;
-    let raw_value = match session_result {
-        Ok(value) => value,
-        Err(err) => {
-            child.terminate().await;
-            return Err(err);
-        }
-    };
-
-    let status = child.wait_exit().await;
-    if let Err(err) = status {
-        debug!(error = %err, "agy discovery child exit wait reported error");
-    }
+    child.terminate().await;
+    let raw_value = session_result?;
 
     let parsed: SessionNewResult =
         serde_json::from_value(raw_value).map_err(|source| DriverError::Deserialize { source })?;
@@ -477,12 +506,23 @@ fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<DiscoveredMode
         .iter()
         .find(|option| option.id == "model");
     let current_model = model_option.and_then(|option| option.current_value.as_deref());
-    let current_thought = session
+    let thought_option = session
         .config_options
         .iter()
-        .find(|option| option.id == "thought_level")
+        .find(|option| option.id == "thought_level");
+    let current_thought = thought_option
         .and_then(|option| option.current_value.as_deref())
         .and_then(parse_effort_token);
+    let mut fallback_efforts: Vec<ReasoningEffortLevel> = thought_option
+        .map(|option| {
+            option
+                .options
+                .iter()
+                .filter_map(|choice| parse_effort_token(&choice.value))
+                .collect()
+        })
+        .unwrap_or_default();
+    sort_and_dedup_efforts(&mut fallback_efforts);
 
     let available_ids: Vec<&str> = session
         .models
@@ -513,7 +553,11 @@ fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<DiscoveredMode
             }
         }
         if supported_efforts.is_empty() {
-            supported_efforts.push(ReasoningEffortLevel::None);
+            if fallback_efforts.is_empty() {
+                supported_efforts.push(ReasoningEffortLevel::None);
+            } else {
+                supported_efforts.clone_from(&fallback_efforts);
+            }
         } else {
             sort_and_dedup_efforts(&mut supported_efforts);
         }
@@ -616,8 +660,15 @@ async fn open_or_resume_agy_session(
         };
         let load_id = *next_rpc_id;
         *next_rpc_id += 1;
-        if let Ok(value) = rpc_call(child, load_id, "session/load", load_params).await {
-            return Ok(value);
+        match rpc_call(child, load_id, "session/load", load_params).await {
+            Ok(value) => return Ok(value),
+            Err(load_err) => {
+                warn!(
+                    session_id = %resume_id,
+                    error = %load_err,
+                    "agy session/load failed; falling back to session/resume"
+                );
+            }
         }
         let resume_params = SessionResumeParams {
             session_id: resume_id.clone(),
@@ -644,8 +695,9 @@ async fn configure_agy_session(
     child: &mut ChildProcess,
     session_id: &str,
     spec: &StartSessionSpec,
+    initial_effort: ReasoningEffortLevel,
     next_rpc_id: &mut u64,
-) -> Result<(), DriverError> {
+) -> Result<ReasoningEffortLevel, DriverError> {
     if !spec.model.is_empty() {
         let set_model_id = *next_rpc_id;
         *next_rpc_id += 1;
@@ -658,6 +710,7 @@ async fn configure_agy_session(
         debug!(?response, "agy initial model configured");
     }
 
+    let mut applied_effort = initial_effort;
     if let Some(effort_str) = agy_effort_value(spec.reasoning_effort) {
         let set_effort_id = *next_rpc_id;
         *next_rpc_id += 1;
@@ -666,19 +719,24 @@ async fn configure_agy_session(
             config_id: "thought_level",
             value: effort_str.to_owned(),
         };
-        if let Err(err) = rpc_call(child, set_effort_id, "session/set_config_option", params).await
-        {
-            debug!(error = %err, "agy thought_level config option rejected for model");
+        match rpc_call(child, set_effort_id, "session/set_config_option", params).await {
+            Ok(response) => {
+                debug!(?response, "agy initial thought_level configured");
+                applied_effort = spec.reasoning_effort;
+            }
+            Err(err) => {
+                warn!(error = %err, "agy thought_level config option rejected for model");
+            }
         }
     }
-    Ok(())
+    Ok(applied_effort)
 }
 
 async fn start_agy_session(
     spec: StartSessionSpec,
     events: mpsc::UnboundedSender<AgentdToHost>,
 ) -> Result<StartedSession, DriverError> {
-    let mut child = spawn_agy(Some(&spec.cwd))?;
+    let mut child = spawn_agy(Some(&spec.cwd), true)?;
     let mut next_rpc_id: u64 = 1;
 
     let init_params = InitializeParams {
@@ -707,6 +765,13 @@ async fn start_agy_session(
 
     let parsed: SessionNewResult = serde_json::from_value(session_value)
         .map_err(|source| DriverError::Deserialize { source })?;
+    let initial_effort = parsed
+        .config_options
+        .iter()
+        .find(|option| option.id == "thought_level")
+        .and_then(|option| option.current_value.as_deref())
+        .and_then(parse_effort_token)
+        .unwrap_or(ReasoningEffortLevel::Unknown);
     let session_id = if !parsed.session_id.is_empty() {
         parsed.session_id
     } else if let Some(resume_id) = spec.resume_session_id.clone() {
@@ -718,11 +783,21 @@ async fn start_agy_session(
         });
     };
 
-    if let Err(err) = configure_agy_session(&mut child, &session_id, &spec, &mut next_rpc_id).await
+    let current_effort = match configure_agy_session(
+        &mut child,
+        &session_id,
+        &spec,
+        initial_effort,
+        &mut next_rpc_id,
+    )
+    .await
     {
-        child.terminate().await;
-        return Err(err);
-    }
+        Ok(effort) => effort,
+        Err(err) => {
+            child.terminate().await;
+            return Err(err);
+        }
+    };
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let actor = AgySessionActor {
@@ -731,7 +806,7 @@ async fn start_agy_session(
         cwd: spec.cwd,
         session_id: session_id.clone(),
         current_model: spec.model,
-        current_effort: spec.reasoning_effort,
+        current_effort,
         next_rpc_id,
         active_turn: None,
     };
@@ -918,10 +993,10 @@ impl AgySessionActor {
             }
             SessionCommand::ForkSession {
                 source_session_id,
+                target_entry_id,
                 reply,
-                ..
             } => {
-                let outcome = self.fork_session(source_session_id).await;
+                let outcome = self.fork_session(source_session_id, target_entry_id).await;
                 reply_oneshot(reply, outcome);
                 false
             }
@@ -963,21 +1038,23 @@ impl AgySessionActor {
         }
         if let Some(effort) = request.reasoning_effort
             && effort != self.current_effort
+            && let Some(effort_str) = agy_effort_value(effort)
         {
-            if let Some(effort_str) = agy_effort_value(effort) {
-                let rpc_id = self.alloc_rpc_id();
-                let params = SetConfigOptionParams {
-                    session_id: self.session_id.clone(),
-                    config_id: "thought_level",
-                    value: effort_str.to_owned(),
-                };
-                if let Err(err) =
-                    rpc_call(&mut self.child, rpc_id, "session/set_config_option", params).await
-                {
-                    debug!(error = %err, "agy thought_level update rejected");
+            let rpc_id = self.alloc_rpc_id();
+            let params = SetConfigOptionParams {
+                session_id: self.session_id.clone(),
+                config_id: "thought_level",
+                value: effort_str.to_owned(),
+            };
+            match rpc_call(&mut self.child, rpc_id, "session/set_config_option", params).await {
+                Ok(response) => {
+                    debug!(?response, "agy thought_level updated");
+                    self.current_effort = effort;
+                }
+                Err(err) => {
+                    warn!(error = %err, "agy thought_level update rejected");
                 }
             }
-            self.current_effort = effort;
         }
 
         let prompt_rpc_id = self.alloc_rpc_id();
@@ -1022,9 +1099,19 @@ impl AgySessionActor {
         self.child.send_json(&cancel_msg)
     }
 
-    async fn fork_session(&mut self, source_session_id: String) -> Result<String, DriverError> {
+    async fn fork_session(
+        &mut self,
+        source_session_id: String,
+        target_entry_id: Option<String>,
+    ) -> Result<String, DriverError> {
         if self.active_turn.is_some() {
             return Err(DriverError::TurnAlreadyRunning);
+        }
+        if target_entry_id.is_some() {
+            return Err(DriverError::ForkUnsupported {
+                harness: ManagerHarnessId::Agy,
+                reason: "forking at a specific entry id is not supported",
+            });
         }
         let target_id = if source_session_id.is_empty() {
             self.session_id.clone()

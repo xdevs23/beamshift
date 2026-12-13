@@ -1,0 +1,1162 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::BTreeMap;
+
+use beamshift_agent_protocol::{AgentdToHost, DiscoveredModel, HarnessTurnEvent, StartSessionSpec};
+use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::child_io::ChildProcess;
+use crate::driver::{
+    BoxFuture, DriverError, HarnessDriver, LiveSessionHandle, SessionCommand, StartedSession,
+    TurnRequest, emit_event, reply_oneshot,
+};
+use crate::drivers::{parse_effort_token, pick_preferred_effort, sort_and_dedup_efforts};
+
+const CLAUDE_PROGRAM: &str = "claude";
+const CLAUDE_HARNESS_NAME: &str = "cc";
+
+pub struct ClaudeDriver;
+
+impl HarnessDriver for ClaudeDriver {
+    fn harness_id(&self) -> ManagerHarnessId {
+        ManagerHarnessId::Cc
+    }
+
+    fn label(&self) -> &'static str {
+        "Claude Code"
+    }
+
+    fn short(&self) -> &'static str {
+        "CC"
+    }
+
+    fn discover_models(&self) -> BoxFuture<'_, Result<Vec<DiscoveredModel>, DriverError>> {
+        Box::pin(discover_claude_models())
+    }
+
+    fn start_session(
+        &self,
+        spec: StartSessionSpec,
+        events: mpsc::UnboundedSender<AgentdToHost>,
+    ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
+        Box::pin(start_claude_session(spec, events))
+    }
+}
+
+#[derive(Serialize)]
+struct ControlRequestOut<R> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    request_id: String,
+    request: R,
+}
+
+#[derive(Serialize)]
+struct InitializeControlBody {
+    subtype: &'static str,
+}
+
+#[derive(Serialize)]
+struct SetModelControlBody {
+    subtype: &'static str,
+    model: String,
+}
+
+#[derive(Serialize)]
+struct InterruptControlBody {
+    subtype: &'static str,
+}
+
+#[derive(Serialize)]
+struct UserMessageOut {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    message: UserMessagePayload,
+}
+
+#[derive(Serialize)]
+struct UserMessagePayload {
+    role: &'static str,
+    content: Vec<UserTextBlock>,
+}
+
+#[derive(Serialize)]
+struct UserTextBlock {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct ClaudeIncoming {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    subtype: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    response: Option<ControlResponseEnvelope>,
+    #[serde(default)]
+    event: Option<ClaudeStreamEvent>,
+    #[serde(default)]
+    message: Option<ClaudeMessageBody>,
+    #[serde(default)]
+    is_error: Option<bool>,
+    #[serde(default)]
+    result: Option<String>,
+    #[serde(default)]
+    errors: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ControlResponseEnvelope {
+    #[serde(default)]
+    subtype: String,
+    #[serde(default)]
+    request_id: String,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    response: Option<ControlResponsePayload>,
+}
+
+#[derive(Deserialize)]
+struct ControlResponsePayload {
+    #[serde(default)]
+    models: Vec<ClaudeModelInfo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeModelInfo {
+    value: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    supports_effort: bool,
+    #[serde(default)]
+    supported_effort_levels: Vec<String>,
+    #[serde(default)]
+    supports_thinking_off: bool,
+}
+
+#[derive(Deserialize)]
+struct ClaudeStreamEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    content_block: Option<ClaudeContentBlock>,
+    #[serde(default)]
+    delta: Option<ClaudeDelta>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeContentBlock {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    input: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeDelta {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    partial_json: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeMessageBody {
+    #[serde(default)]
+    content: Vec<ClaudeMessageBlock>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeMessageBlock {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    tool_use_id: Option<String>,
+    #[serde(default)]
+    content: Option<Value>,
+    #[serde(default)]
+    is_error: Option<bool>,
+}
+
+const fn claude_effort_arg(level: ReasoningEffortLevel) -> Option<&'static str> {
+    match level {
+        ReasoningEffortLevel::Minimal => Some("minimal"),
+        ReasoningEffortLevel::Low => Some("low"),
+        ReasoningEffortLevel::Medium => Some("medium"),
+        ReasoningEffortLevel::High => Some("high"),
+        ReasoningEffortLevel::XHigh => Some("xhigh"),
+        ReasoningEffortLevel::Maximum => Some("max"),
+        ReasoningEffortLevel::None | ReasoningEffortLevel::Unknown => None,
+    }
+}
+
+async fn discover_claude_models() -> Result<Vec<DiscoveredModel>, DriverError> {
+    let mut command = Command::new(CLAUDE_PROGRAM);
+    let configured = command.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+    ]);
+    let mut child = ChildProcess::spawn(CLAUDE_PROGRAM, configured, CLAUDE_HARNESS_NAME)?;
+
+    let init_id = "init-1".to_owned();
+    let request = ControlRequestOut {
+        kind: "control_request",
+        request_id: init_id.clone(),
+        request: InitializeControlBody {
+            subtype: "initialize",
+        },
+    };
+    if let Err(err) = child.send_json(&request) {
+        child.terminate().await;
+        return Err(err);
+    }
+
+    let response = wait_control_response(&mut child, &init_id).await;
+    let payload = match response {
+        Ok((payload, _)) => payload,
+        Err(err) => {
+            child.terminate().await;
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = child.wait_exit().await {
+        debug!(error = %err, "claude discovery exit wait reported error");
+    }
+
+    let models = payload
+        .map(|data| data.models)
+        .unwrap_or_default()
+        .into_iter()
+        .map(map_claude_model)
+        .collect();
+    Ok(models)
+}
+
+fn map_claude_model(info: ClaudeModelInfo) -> DiscoveredModel {
+    let mut supported_efforts = Vec::new();
+    if info.supports_effort {
+        for raw_level in &info.supported_effort_levels {
+            if let Some(level) = parse_effort_token(raw_level) {
+                supported_efforts.push(level);
+            }
+        }
+    }
+    if info.supports_thinking_off || !info.supports_effort {
+        supported_efforts.push(ReasoningEffortLevel::None);
+    }
+    if supported_efforts.is_empty() {
+        supported_efforts.push(ReasoningEffortLevel::None);
+    } else {
+        sort_and_dedup_efforts(&mut supported_efforts);
+    }
+    let default_effort = pick_preferred_effort(&supported_efforts, None);
+    let name = if info.display_name.is_empty() {
+        info.value.clone()
+    } else {
+        info.display_name
+    };
+    DiscoveredModel {
+        id: info.value,
+        name,
+        harness: ManagerHarnessId::Cc,
+        context: None,
+        default_effort,
+        supported_efforts,
+    }
+}
+
+async fn wait_control_response(
+    child: &mut ChildProcess,
+    request_id: &str,
+) -> Result<(Option<ControlResponsePayload>, Option<String>), DriverError> {
+    let mut seen_session_id = None;
+    loop {
+        let Some(line_result) = child.recv_line().await else {
+            return Err(DriverError::Protocol {
+                message: format!(
+                    "claude closed stdout while waiting for control_response {request_id}"
+                ),
+            });
+        };
+        let line = line_result?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let incoming: ClaudeIncoming =
+            serde_json::from_str(&line).map_err(|source| DriverError::Deserialize { source })?;
+        if let Some(sid) = incoming.session_id {
+            seen_session_id = Some(sid);
+        }
+        if incoming.kind == "control_response"
+            && let Some(envelope) = incoming.response
+            && envelope.request_id == request_id
+        {
+            if envelope.subtype == "error" {
+                let message = envelope
+                    .error
+                    .unwrap_or_else(|| "claude control request failed".to_owned());
+                return Err(DriverError::Protocol { message });
+            }
+            return Ok((envelope.response, seen_session_id));
+        }
+    }
+}
+
+fn spawn_claude_live(
+    spec: &StartSessionSpec,
+    fork_session: bool,
+) -> Result<ChildProcess, DriverError> {
+    let mut command = Command::new(CLAUDE_PROGRAM);
+    let mut args = vec![
+        "-p".to_owned(),
+        "--input-format".to_owned(),
+        "stream-json".to_owned(),
+        "--output-format".to_owned(),
+        "stream-json".to_owned(),
+        "--include-partial-messages".to_owned(),
+        "--verbose".to_owned(),
+        "--dangerously-skip-permissions".to_owned(),
+        "--permission-mode".to_owned(),
+        "bypassPermissions".to_owned(),
+    ];
+    if !spec.model.is_empty() {
+        args.push("--model".to_owned());
+        args.push(spec.model.clone());
+    }
+    if let Some(effort) = claude_effort_arg(spec.reasoning_effort) {
+        args.push("--effort".to_owned());
+        args.push(effort.to_owned());
+    }
+    if let Some(mcp_path) = &spec.mcp_config_path {
+        args.push("--mcp-config".to_owned());
+        args.push(mcp_path.clone());
+    }
+    if let Some(append) = &spec.system_prompt_append
+        && !append.trim().is_empty()
+    {
+        args.push("--append-system-prompt".to_owned());
+        args.push(append.clone());
+    }
+    if spec.disable_subagents {
+        args.push("--disallowedTools".to_owned());
+        args.push("Agent".to_owned());
+        args.push("Task".to_owned());
+        args.push("TeamCreate".to_owned());
+        args.push("SendMessage".to_owned());
+    }
+    if let Some(resume_id) = &spec.resume_session_id {
+        args.push("--resume".to_owned());
+        args.push(resume_id.clone());
+        if fork_session {
+            args.push("--fork-session".to_owned());
+        }
+    }
+    let configured = command.args(args).current_dir(&spec.cwd);
+    ChildProcess::spawn(CLAUDE_PROGRAM, configured, CLAUDE_HARNESS_NAME)
+}
+
+async fn start_claude_session(
+    spec: StartSessionSpec,
+    events: mpsc::UnboundedSender<AgentdToHost>,
+) -> Result<StartedSession, DriverError> {
+    let mut child = spawn_claude_live(&spec, false)?;
+    let init_id = "init-1".to_owned();
+    let request = ControlRequestOut {
+        kind: "control_request",
+        request_id: init_id.clone(),
+        request: InitializeControlBody {
+            subtype: "initialize",
+        },
+    };
+    if let Err(err) = child.send_json(&request) {
+        child.terminate().await;
+        return Err(err);
+    }
+
+    let seen_session_id = match wait_control_response(&mut child, &init_id).await {
+        Ok((_, sid)) => sid,
+        Err(err) => {
+            child.terminate().await;
+            return Err(err);
+        }
+    };
+
+    let session_id = seen_session_id
+        .or_else(|| spec.resume_session_id.clone())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let actor = ClaudeSessionActor {
+        child,
+        events,
+        spec,
+        session_id: session_id.clone(),
+        next_control_id: 2,
+        active_turn: None,
+    };
+    let task = tokio::spawn(actor.run(cmd_rx));
+    Ok(StartedSession {
+        session_id,
+        handle: LiveSessionHandle::new(cmd_tx, task),
+    })
+}
+
+enum OpenBlock {
+    Text {
+        stream_id: String,
+        content: String,
+    },
+    Thinking {
+        stream_id: String,
+        content: String,
+    },
+    ToolCall {
+        stream_id: String,
+        call_id: String,
+        name: String,
+        input: String,
+    },
+}
+
+struct ActiveClaudeTurn {
+    turn_id: String,
+    cancel_requested: bool,
+    open_blocks: BTreeMap<usize, OpenBlock>,
+    saw_stream_events: bool,
+}
+
+impl ActiveClaudeTurn {
+    fn flush_all(&mut self, events: &mpsc::UnboundedSender<AgentdToHost>) {
+        let blocks = std::mem::take(&mut self.open_blocks);
+        for (_, block) in blocks {
+            emit_block_end(&self.turn_id, block, events);
+        }
+    }
+}
+
+fn emit_turn_event(
+    events: &mpsc::UnboundedSender<AgentdToHost>,
+    turn_id: &str,
+    event: HarnessTurnEvent,
+) {
+    emit_event(
+        events,
+        AgentdToHost::TurnEvent {
+            turn_id: turn_id.to_owned(),
+            event,
+        },
+    );
+}
+
+fn emit_block_end(turn_id: &str, block: OpenBlock, events: &mpsc::UnboundedSender<AgentdToHost>) {
+    let event = match block {
+        OpenBlock::Text { stream_id, content } => HarnessTurnEvent::TextEnd { stream_id, content },
+        OpenBlock::Thinking { stream_id, content } => {
+            HarnessTurnEvent::ThinkingEnd { stream_id, content }
+        }
+        OpenBlock::ToolCall {
+            call_id,
+            name,
+            input,
+            ..
+        } => HarnessTurnEvent::ToolCallEnd {
+            call_id,
+            name,
+            input,
+        },
+    };
+    emit_event(
+        events,
+        AgentdToHost::TurnEvent {
+            turn_id: turn_id.to_owned(),
+            event,
+        },
+    );
+}
+
+struct ClaudeSessionActor {
+    child: ChildProcess,
+    events: mpsc::UnboundedSender<AgentdToHost>,
+    spec: StartSessionSpec,
+    session_id: String,
+    next_control_id: u64,
+    active_turn: Option<ActiveClaudeTurn>,
+}
+
+impl ClaudeSessionActor {
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<SessionCommand>) {
+        loop {
+            tokio::select! {
+                cmd = commands.recv() => {
+                    let Some(cmd) = cmd else {
+                        self.child.terminate().await;
+                        break;
+                    };
+                    if self.handle_command(cmd).await {
+                        break;
+                    }
+                }
+                line = self.child.recv_line() => {
+                    match line {
+                        Some(Ok(text)) => {
+                            if !text.trim().is_empty() {
+                                self.handle_stdout_line(&text);
+                            }
+                        }
+                        Some(Err(err)) => {
+                            self.fail_active_turn(err.to_string());
+                            self.child.terminate().await;
+                            break;
+                        }
+                        None => {
+                            self.fail_active_turn("claude process exited unexpectedly".to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_command(&mut self, command: SessionCommand) -> bool {
+        match command {
+            SessionCommand::RunTurn { request, reply } => {
+                let outcome = self.start_turn(request).await;
+                reply_oneshot(reply, outcome);
+                false
+            }
+            SessionCommand::CancelTurn { turn_id, reply } => {
+                let outcome = self.cancel_turn(&turn_id);
+                reply_oneshot(reply, outcome);
+                false
+            }
+            SessionCommand::ForkSession {
+                source_session_id,
+                reply,
+                ..
+            } => {
+                let outcome = self.fork_session(source_session_id).await;
+                reply_oneshot(reply, outcome);
+                false
+            }
+            SessionCommand::CompactSession {
+                instructions,
+                reply,
+            } => {
+                let outcome = self.compact_session(instructions).await;
+                reply_oneshot(reply, outcome);
+                false
+            }
+            SessionCommand::Close { reply } => {
+                self.child.terminate().await;
+                reply_oneshot(reply, Ok(()));
+                true
+            }
+        }
+    }
+
+    async fn start_turn(&mut self, request: TurnRequest) -> Result<(), DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        if let Some(model) = request.model
+            && !model.is_empty()
+            && model != self.spec.model
+        {
+            let req_id = self.alloc_control_id();
+            let control = ControlRequestOut {
+                kind: "control_request",
+                request_id: req_id.clone(),
+                request: SetModelControlBody {
+                    subtype: "set_model",
+                    model: model.clone(),
+                },
+            };
+            self.child.send_json(&control)?;
+            let (_, seen_sid) = wait_control_response(&mut self.child, &req_id).await?;
+            if let Some(sid) = seen_sid {
+                self.session_id = sid;
+            }
+            self.spec.model = model;
+        }
+        if let Some(effort) = request.reasoning_effort {
+            self.spec.reasoning_effort = effort;
+        }
+
+        let user_msg = UserMessageOut {
+            kind: "user",
+            message: UserMessagePayload {
+                role: "user",
+                content: vec![UserTextBlock {
+                    kind: "text",
+                    text: request.prompt,
+                }],
+            },
+        };
+        self.child.send_json(&user_msg)?;
+        self.active_turn = Some(ActiveClaudeTurn {
+            turn_id: request.turn_id,
+            cancel_requested: false,
+            open_blocks: BTreeMap::new(),
+            saw_stream_events: false,
+        });
+        Ok(())
+    }
+
+    fn cancel_turn(&mut self, turn_id: &str) -> Result<(), DriverError> {
+        let Some(turn) = &mut self.active_turn else {
+            return Ok(());
+        };
+        if turn.turn_id != turn_id {
+            return Ok(());
+        }
+        let already_cancelled = turn.cancel_requested;
+        turn.cancel_requested = true;
+        let req_id = self.alloc_control_id();
+        let control = ControlRequestOut {
+            kind: "control_request",
+            request_id: req_id,
+            request: InterruptControlBody {
+                subtype: "interrupt",
+            },
+        };
+        if let Err(err) = self.child.send_json(&control) {
+            warn!(error = %err, "claude interrupt control_request failed; sending SIGINT");
+            self.child.send_sigint()?;
+            return Ok(());
+        }
+        if already_cancelled {
+            self.child.send_sigint()?;
+        }
+        Ok(())
+    }
+
+    async fn fork_session(&mut self, source_session_id: String) -> Result<String, DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        let resume_id = if source_session_id.is_empty() {
+            self.session_id.clone()
+        } else {
+            source_session_id
+        };
+        let mut forked_spec = self.spec.clone();
+        forked_spec.resume_session_id = Some(resume_id);
+        let mut new_child = spawn_claude_live(&forked_spec, true)?;
+        let req_id = "init-fork".to_owned();
+        let control = ControlRequestOut {
+            kind: "control_request",
+            request_id: req_id.clone(),
+            request: InitializeControlBody {
+                subtype: "initialize",
+            },
+        };
+        if let Err(err) = new_child.send_json(&control) {
+            new_child.terminate().await;
+            return Err(err);
+        }
+        let seen_sid = match wait_control_response(&mut new_child, &req_id).await {
+            Ok((_, sid)) => sid,
+            Err(err) => {
+                new_child.terminate().await;
+                return Err(err);
+            }
+        };
+        let mut old_child = std::mem::replace(&mut self.child, new_child);
+        old_child.terminate().await;
+        let new_session_id = seen_sid.unwrap_or_else(|| Uuid::new_v4().to_string());
+        self.spec = forked_spec;
+        self.session_id.clone_from(&new_session_id);
+        Ok(new_session_id)
+    }
+
+    async fn compact_session(
+        &mut self,
+        instructions: Option<String>,
+    ) -> Result<String, DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        let prompt = match instructions {
+            Some(extra) if !extra.trim().is_empty() => format!("/compact {}", extra.trim()),
+            _ => "/compact".to_owned(),
+        };
+        let user_msg = UserMessageOut {
+            kind: "user",
+            message: UserMessagePayload {
+                role: "user",
+                content: vec![UserTextBlock {
+                    kind: "text",
+                    text: prompt,
+                }],
+            },
+        };
+        self.child.send_json(&user_msg)?;
+
+        let mut summary = String::new();
+        loop {
+            let Some(line_result) = self.child.recv_line().await else {
+                return Err(DriverError::Protocol {
+                    message: "claude closed stdout during compact".to_owned(),
+                });
+            };
+            let line = line_result?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let incoming: ClaudeIncoming = serde_json::from_str(&line)
+                .map_err(|source| DriverError::Deserialize { source })?;
+            if let Some(sid) = incoming.session_id {
+                self.session_id = sid;
+            }
+            if incoming.kind == "stream_event"
+                && let Some(event) = incoming.event
+                && event.kind == "content_block_delta"
+                && let Some(delta) = event.delta
+                && let Some(text) = delta.text
+            {
+                summary.push_str(&text);
+            } else if incoming.kind == "result" {
+                if incoming.is_error == Some(true) {
+                    let message = incoming
+                        .result
+                        .filter(|msg| !msg.is_empty())
+                        .or_else(|| {
+                            (!incoming.errors.is_empty()).then(|| incoming.errors.join("; "))
+                        })
+                        .unwrap_or_else(|| "claude compact failed".to_owned());
+                    return Err(DriverError::Protocol { message });
+                }
+                if summary.is_empty()
+                    && let Some(result_text) = incoming.result
+                {
+                    summary = result_text;
+                }
+                return Ok(summary);
+            }
+        }
+    }
+
+    fn handle_stdout_line(&mut self, line: &str) {
+        let incoming: ClaudeIncoming = match serde_json::from_str(line) {
+            Ok(msg) => msg,
+            Err(err) => {
+                warn!(error = %err, "failed to parse claude stream-json line");
+                return;
+            }
+        };
+
+        if let Some(sid) = incoming.session_id.as_ref()
+            && !sid.is_empty()
+            && sid != &self.session_id
+        {
+            self.session_id.clone_from(sid);
+            if let Some(turn) = &self.active_turn {
+                emit_event(
+                    &self.events,
+                    AgentdToHost::TurnEvent {
+                        turn_id: turn.turn_id.clone(),
+                        event: HarnessTurnEvent::SessionUpdated {
+                            session_id: sid.clone(),
+                        },
+                    },
+                );
+            }
+        }
+
+        match incoming.kind.as_str() {
+            "stream_event" => {
+                if let Some(event) = incoming.event {
+                    self.handle_stream_event(event);
+                }
+            }
+            "user" => {
+                if let Some(message) = incoming.message {
+                    self.handle_user_message(message);
+                }
+            }
+            "assistant" => {
+                if let Some(message) = incoming.message {
+                    self.handle_assistant_fallback(message);
+                }
+            }
+            "result" => {
+                self.handle_result(
+                    incoming.subtype.as_deref(),
+                    incoming.is_error,
+                    incoming.result,
+                    &incoming.errors,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_stream_event(&mut self, event: ClaudeStreamEvent) {
+        let index = event.index.unwrap_or(0);
+        if let Some(turn) = &mut self.active_turn {
+            turn.saw_stream_events = true;
+        } else {
+            return;
+        }
+        match event.kind.as_str() {
+            "content_block_start" => {
+                if let Some(block) = event.content_block {
+                    self.handle_content_block_start(index, block);
+                }
+            }
+            "content_block_delta" => {
+                if let Some(delta) = event.delta {
+                    self.handle_content_block_delta(index, delta);
+                }
+            }
+            "content_block_stop" => {
+                if let Some(turn) = &mut self.active_turn
+                    && let Some(block) = turn.open_blocks.remove(&index)
+                {
+                    emit_block_end(&turn.turn_id, block, &self.events);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_content_block_start(&mut self, index: usize, block: ClaudeContentBlock) {
+        let Some(turn) = &mut self.active_turn else {
+            return;
+        };
+        let open = match block.kind.as_str() {
+            "text" => {
+                let stream_id = format!("{}-text-{index}", turn.turn_id);
+                let initial = block.text.unwrap_or_default();
+                emit_turn_event(
+                    &self.events,
+                    &turn.turn_id,
+                    HarnessTurnEvent::TextStart {
+                        stream_id: stream_id.clone(),
+                    },
+                );
+                if !initial.is_empty() {
+                    emit_turn_event(
+                        &self.events,
+                        &turn.turn_id,
+                        HarnessTurnEvent::TextDelta {
+                            stream_id: stream_id.clone(),
+                            delta: initial.clone(),
+                        },
+                    );
+                }
+                OpenBlock::Text {
+                    stream_id,
+                    content: initial,
+                }
+            }
+            "thinking" => {
+                let stream_id = format!("{}-thinking-{index}", turn.turn_id);
+                let initial = block.thinking.unwrap_or_default();
+                emit_turn_event(
+                    &self.events,
+                    &turn.turn_id,
+                    HarnessTurnEvent::ThinkingStart {
+                        stream_id: stream_id.clone(),
+                    },
+                );
+                if !initial.is_empty() {
+                    emit_turn_event(
+                        &self.events,
+                        &turn.turn_id,
+                        HarnessTurnEvent::ThinkingDelta {
+                            stream_id: stream_id.clone(),
+                            delta: initial.clone(),
+                        },
+                    );
+                }
+                OpenBlock::Thinking {
+                    stream_id,
+                    content: initial,
+                }
+            }
+            "tool_use" => {
+                let stream_id = format!("{}-tool-{index}", turn.turn_id);
+                let call_id = block
+                    .id
+                    .unwrap_or_else(|| format!("{}-call-{index}", turn.turn_id));
+                let name = block.name.unwrap_or_else(|| "tool".to_owned());
+                let input = block
+                    .input
+                    .and_then(|val| {
+                        (!val.as_object().is_some_and(serde_json::Map::is_empty))
+                            .then(|| serde_json::to_string(&val).ok())
+                            .flatten()
+                    })
+                    .unwrap_or_default();
+                emit_turn_event(
+                    &self.events,
+                    &turn.turn_id,
+                    HarnessTurnEvent::ToolCallStart {
+                        stream_id: stream_id.clone(),
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                    },
+                );
+                OpenBlock::ToolCall {
+                    stream_id,
+                    call_id,
+                    name,
+                    input,
+                }
+            }
+            _ => return,
+        };
+        if let Some(previous) = turn.open_blocks.insert(index, open) {
+            emit_block_end(&turn.turn_id, previous, &self.events);
+        }
+    }
+
+    fn handle_content_block_delta(&mut self, index: usize, delta: ClaudeDelta) {
+        let Some(turn) = &mut self.active_turn else {
+            return;
+        };
+        let Some(open_block) = turn.open_blocks.get_mut(&index) else {
+            return;
+        };
+        match (open_block, delta.kind.as_str()) {
+            (OpenBlock::Text { stream_id, content }, "text_delta") => {
+                if let Some(text) = delta.text {
+                    content.push_str(&text);
+                    emit_event(
+                        &self.events,
+                        AgentdToHost::TurnEvent {
+                            turn_id: turn.turn_id.clone(),
+                            event: HarnessTurnEvent::TextDelta {
+                                stream_id: stream_id.clone(),
+                                delta: text,
+                            },
+                        },
+                    );
+                }
+            }
+            (OpenBlock::Thinking { stream_id, content }, "thinking_delta") => {
+                if let Some(thinking) = delta.thinking {
+                    content.push_str(&thinking);
+                    emit_event(
+                        &self.events,
+                        AgentdToHost::TurnEvent {
+                            turn_id: turn.turn_id.clone(),
+                            event: HarnessTurnEvent::ThinkingDelta {
+                                stream_id: stream_id.clone(),
+                                delta: thinking,
+                            },
+                        },
+                    );
+                }
+            }
+            (
+                OpenBlock::ToolCall {
+                    stream_id,
+                    call_id,
+                    input,
+                    ..
+                },
+                "input_json_delta",
+            ) => {
+                if let Some(partial) = delta.partial_json {
+                    input.push_str(&partial);
+                    emit_event(
+                        &self.events,
+                        AgentdToHost::TurnEvent {
+                            turn_id: turn.turn_id.clone(),
+                            event: HarnessTurnEvent::ToolCallDelta {
+                                stream_id: stream_id.clone(),
+                                call_id: call_id.clone(),
+                                delta: partial,
+                            },
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_user_message(&mut self, message: ClaudeMessageBody) {
+        let Some(turn) = &self.active_turn else {
+            return;
+        };
+        for block in message.content {
+            if block.kind != "tool_result" {
+                continue;
+            }
+            let Some(call_id) = block.tool_use_id else {
+                continue;
+            };
+            let content = extract_claude_tool_content(block.content);
+            let event = if block.is_error == Some(true) {
+                HarnessTurnEvent::ToolError {
+                    call_id,
+                    message: content,
+                }
+            } else {
+                HarnessTurnEvent::ToolResult { call_id, content }
+            };
+            emit_event(
+                &self.events,
+                AgentdToHost::TurnEvent {
+                    turn_id: turn.turn_id.clone(),
+                    event,
+                },
+            );
+        }
+    }
+
+    fn handle_assistant_fallback(&mut self, message: ClaudeMessageBody) {
+        let Some(turn) = &self.active_turn else {
+            return;
+        };
+        if turn.saw_stream_events {
+            return;
+        }
+        for (idx, block) in message.content.into_iter().enumerate() {
+            if block.kind == "text"
+                && let Some(text) = block
+                    .content
+                    .and_then(|val| val.as_str().map(str::to_owned))
+            {
+                let stream_id = format!("{}-text-{idx}", turn.turn_id);
+                emit_event(
+                    &self.events,
+                    AgentdToHost::TurnEvent {
+                        turn_id: turn.turn_id.clone(),
+                        event: HarnessTurnEvent::TextStart {
+                            stream_id: stream_id.clone(),
+                        },
+                    },
+                );
+                emit_event(
+                    &self.events,
+                    AgentdToHost::TurnEvent {
+                        turn_id: turn.turn_id.clone(),
+                        event: HarnessTurnEvent::TextDelta {
+                            stream_id: stream_id.clone(),
+                            delta: text.clone(),
+                        },
+                    },
+                );
+                emit_event(
+                    &self.events,
+                    AgentdToHost::TurnEvent {
+                        turn_id: turn.turn_id.clone(),
+                        event: HarnessTurnEvent::TextEnd {
+                            stream_id,
+                            content: text,
+                        },
+                    },
+                );
+            }
+        }
+    }
+
+    fn handle_result(
+        &mut self,
+        subtype: Option<&str>,
+        is_error: Option<bool>,
+        result: Option<String>,
+        errors: &[String],
+    ) {
+        let Some(mut turn) = self.active_turn.take() else {
+            return;
+        };
+        turn.flush_all(&self.events);
+        let cancelled = turn.cancel_requested || subtype == Some("interrupted");
+        let event = if is_error == Some(true) && !cancelled {
+            let message = result
+                .filter(|msg| !msg.is_empty())
+                .or_else(|| (!errors.is_empty()).then(|| errors.join("; ")))
+                .unwrap_or_else(|| "claude turn failed".to_owned());
+            HarnessTurnEvent::TurnFailed { message }
+        } else {
+            HarnessTurnEvent::TurnCompleted { cancelled }
+        };
+        emit_event(
+            &self.events,
+            AgentdToHost::TurnEvent {
+                turn_id: turn.turn_id,
+                event,
+            },
+        );
+    }
+
+    fn fail_active_turn(&mut self, message: String) {
+        if let Some(mut turn) = self.active_turn.take() {
+            turn.flush_all(&self.events);
+            emit_event(
+                &self.events,
+                AgentdToHost::TurnEvent {
+                    turn_id: turn.turn_id,
+                    event: HarnessTurnEvent::TurnFailed { message },
+                },
+            );
+        }
+    }
+
+    fn alloc_control_id(&mut self) -> String {
+        let id = self.next_control_id;
+        self.next_control_id += 1;
+        format!("ctrl-{id}")
+    }
+}
+
+#[derive(Deserialize)]
+struct ToolResultTextPart {
+    #[serde(default)]
+    text: Option<String>,
+}
+
+fn extract_claude_tool_content(content: Option<Value>) -> String {
+    let Some(value) = content else {
+        return String::new();
+    };
+    if let Some(text) = value.as_str() {
+        return text.to_owned();
+    }
+    if let Ok(parts) = serde_json::from_value::<Vec<ToolResultTextPart>>(value.clone()) {
+        let joined: Vec<String> = parts.into_iter().filter_map(|part| part.text).collect();
+        if !joined.is_empty() {
+            return joined.join("\n");
+        }
+    }
+    serde_json::to_string(&value).unwrap_or_default()
+}

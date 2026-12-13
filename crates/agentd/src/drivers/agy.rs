@@ -1,0 +1,1251 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use beamshift_agent_protocol::{AgentdToHost, DiscoveredModel, HarnessTurnEvent, StartSessionSpec};
+use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+
+use crate::child_io::ChildProcess;
+use crate::driver::{
+    BoxFuture, DriverError, HarnessDriver, LiveSessionHandle, SessionCommand, StartedSession,
+    TurnRequest, emit_event, reply_oneshot,
+};
+use crate::drivers::{parse_effort_token, pick_preferred_effort, sort_and_dedup_efforts};
+
+const AGY_PROGRAM: &str = "agy";
+const AGY_HARNESS_NAME: &str = "agy";
+
+pub struct AgyDriver;
+
+impl HarnessDriver for AgyDriver {
+    fn harness_id(&self) -> ManagerHarnessId {
+        ManagerHarnessId::Agy
+    }
+
+    fn label(&self) -> &'static str {
+        "Antigravity"
+    }
+
+    fn short(&self) -> &'static str {
+        "AGY"
+    }
+
+    fn discover_models(&self) -> BoxFuture<'_, Result<Vec<DiscoveredModel>, DriverError>> {
+        Box::pin(discover_agy_models())
+    }
+
+    fn start_session(
+        &self,
+        spec: StartSessionSpec,
+        events: mpsc::UnboundedSender<AgentdToHost>,
+    ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
+        Box::pin(start_agy_session(spec, events))
+    }
+}
+
+#[derive(Serialize)]
+struct JsonRpcRequest<P> {
+    jsonrpc: &'static str,
+    id: u64,
+    method: &'static str,
+    params: P,
+}
+
+#[derive(Serialize)]
+struct JsonRpcNotification<P> {
+    jsonrpc: &'static str,
+    method: &'static str,
+    params: P,
+}
+
+#[derive(Serialize)]
+struct JsonRpcReply<R> {
+    jsonrpc: &'static str,
+    id: Value,
+    result: R,
+}
+
+#[derive(Deserialize)]
+struct JsonRpcIncoming {
+    #[serde(default)]
+    id: Option<Value>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    error: Option<JsonRpcErrorBody>,
+    #[serde(default)]
+    params: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct JsonRpcErrorBody {
+    #[serde(default)]
+    code: i64,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InitializeParams {
+    protocol_version: u32,
+    client_info: ClientInfo,
+    client_capabilities: EmptyObject,
+}
+
+#[derive(Serialize)]
+struct ClientInfo {
+    name: &'static str,
+    version: &'static str,
+}
+
+#[derive(Serialize)]
+struct EmptyObject {}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionNewParams {
+    cwd: String,
+    mcp_servers: Vec<AcpMcpServer>,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    meta: Option<AcpSessionMeta>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionResumeParams {
+    session_id: String,
+    cwd: String,
+    mcp_servers: Vec<AcpMcpServer>,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    meta: Option<AcpSessionMeta>,
+}
+
+#[derive(Serialize)]
+struct AcpSessionMeta {
+    antigravity: AntigravityMeta,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AntigravityMeta {
+    system_prompt: SystemPromptMeta,
+}
+
+#[derive(Serialize)]
+struct SystemPromptMeta {
+    append: String,
+}
+
+#[derive(Serialize)]
+struct AcpMcpServer {
+    name: String,
+    command: String,
+    args: Vec<String>,
+    env: Vec<AcpEnvVar>,
+}
+
+#[derive(Serialize)]
+struct AcpEnvVar {
+    name: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpConfigFile {
+    #[serde(default)]
+    mcp_servers: BTreeMap<String, McpServerEntry>,
+}
+
+#[derive(Deserialize)]
+struct McpServerEntry {
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SetConfigOptionParams {
+    session_id: String,
+    config_id: &'static str,
+    value: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionPromptParams {
+    session_id: String,
+    prompt: Vec<PromptContentBlock>,
+}
+
+#[derive(Serialize)]
+struct PromptContentBlock {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionCancelParams {
+    session_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionForkParams {
+    session_id: String,
+    cwd: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionNewResult {
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    models: Option<AcpModelsSection>,
+    #[serde(default)]
+    config_options: Vec<AcpConfigOption>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcpModelsSection {
+    #[serde(default)]
+    available_models: Vec<AcpAvailableModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcpAvailableModel {
+    model_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcpConfigOption {
+    id: String,
+    #[serde(default)]
+    current_value: Option<String>,
+    #[serde(default)]
+    options: Vec<AcpConfigChoice>,
+}
+
+#[derive(Deserialize)]
+struct AcpConfigChoice {
+    value: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionPromptResult {
+    #[serde(default)]
+    stop_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionForkResult {
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionUpdateParams {
+    update: SessionUpdateBody,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionUpdateBody {
+    session_update: String,
+    #[serde(default)]
+    content: Option<Value>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    raw_input: Option<Value>,
+    #[serde(default)]
+    raw_output: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct TextChunkContent {
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PermissionRequestParams {
+    #[serde(default)]
+    options: Vec<PermissionOption>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionOption {
+    option_id: String,
+    #[serde(default)]
+    kind: String,
+}
+
+#[derive(Serialize)]
+struct PermissionOutcomeReply {
+    outcome: PermissionOutcome,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionOutcome {
+    outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    option_id: Option<String>,
+}
+
+fn spawn_agy(cwd: Option<&str>) -> Result<ChildProcess, DriverError> {
+    let mut command = Command::new(AGY_PROGRAM);
+    let configured = command.args([
+        "acp",
+        "--stdio",
+        "--disable-telemetry",
+        "--dangerously-skip-permissions",
+    ]);
+    let configured = match cwd {
+        Some(dir) => configured.current_dir(dir),
+        None => configured,
+    };
+    ChildProcess::spawn(AGY_PROGRAM, configured, AGY_HARNESS_NAME)
+}
+
+async fn rpc_call<P: Serialize>(
+    child: &mut ChildProcess,
+    id: u64,
+    method: &'static str,
+    params: P,
+) -> Result<Value, DriverError> {
+    let request = JsonRpcRequest {
+        jsonrpc: "2.0",
+        id,
+        method,
+        params,
+    };
+    child.send_json(&request)?;
+    loop {
+        let Some(line_result) = child.recv_line().await else {
+            return Err(DriverError::Protocol {
+                message: format!("agy closed stdout while waiting for {method} response"),
+            });
+        };
+        let line = line_result?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let incoming: JsonRpcIncoming =
+            serde_json::from_str(&line).map_err(|source| DriverError::Deserialize { source })?;
+        if incoming.id.as_ref().and_then(Value::as_u64) == Some(id) {
+            if let Some(error) = incoming.error {
+                return Err(DriverError::Protocol {
+                    message: format!("agy {method} error ({}): {}", error.code, error.message),
+                });
+            }
+            return Ok(incoming.result.unwrap_or(Value::Null));
+        }
+        if incoming.method.is_some() && incoming.id.is_some() {
+            reply_server_request(child, incoming)?;
+        }
+    }
+}
+
+fn reply_server_request(
+    child: &ChildProcess,
+    incoming: JsonRpcIncoming,
+) -> Result<(), DriverError> {
+    let Some(id) = incoming.id else {
+        return Ok(());
+    };
+    let method = incoming.method.as_deref().unwrap_or("");
+    if method == "session/request_permission" {
+        let parsed: PermissionRequestParams = incoming
+            .params
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or(PermissionRequestParams {
+                options: Vec::new(),
+            });
+        let chosen = parsed
+            .options
+            .iter()
+            .find(|option| option.kind.contains("allow"))
+            .or_else(|| parsed.options.first())
+            .map(|option| option.option_id.clone());
+        let outcome = if chosen.is_some() {
+            PermissionOutcome {
+                outcome: "selected",
+                option_id: chosen,
+            }
+        } else {
+            PermissionOutcome {
+                outcome: "cancelled",
+                option_id: None,
+            }
+        };
+        let reply = JsonRpcReply {
+            jsonrpc: "2.0",
+            id,
+            result: PermissionOutcomeReply { outcome },
+        };
+        child.send_json(&reply)?;
+    } else {
+        let reply = JsonRpcReply {
+            jsonrpc: "2.0",
+            id,
+            result: EmptyObject {},
+        };
+        child.send_json(&reply)?;
+    }
+    Ok(())
+}
+
+async fn discover_agy_models() -> Result<Vec<DiscoveredModel>, DriverError> {
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|path| path.to_str().map(str::to_owned))
+        .unwrap_or_else(|| "/tmp".to_owned());
+
+    let mut child = spawn_agy(Some(&cwd))?;
+    let init_params = InitializeParams {
+        protocol_version: 1,
+        client_info: ClientInfo {
+            name: "beamshift-agentd",
+            version: env!("CARGO_PKG_VERSION"),
+        },
+        client_capabilities: EmptyObject {},
+    };
+    let init_result = rpc_call(&mut child, 1, "initialize", init_params).await;
+    if let Err(err) = init_result {
+        child.terminate().await;
+        return Err(err);
+    }
+
+    let session_params = SessionNewParams {
+        cwd,
+        mcp_servers: Vec::new(),
+        meta: None,
+    };
+    let session_result = rpc_call(&mut child, 2, "session/new", session_params).await;
+    let raw_value = match session_result {
+        Ok(value) => value,
+        Err(err) => {
+            child.terminate().await;
+            return Err(err);
+        }
+    };
+
+    let status = child.wait_exit().await;
+    if let Err(err) = status {
+        debug!(error = %err, "agy discovery child exit wait reported error");
+    }
+
+    let parsed: SessionNewResult =
+        serde_json::from_value(raw_value).map_err(|source| DriverError::Deserialize { source })?;
+    Ok(parse_discovered_agy_models(&parsed))
+}
+
+fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<DiscoveredModel> {
+    let model_option = session
+        .config_options
+        .iter()
+        .find(|option| option.id == "model");
+    let current_model = model_option.and_then(|option| option.current_value.as_deref());
+    let current_thought = session
+        .config_options
+        .iter()
+        .find(|option| option.id == "thought_level")
+        .and_then(|option| option.current_value.as_deref())
+        .and_then(parse_effort_token);
+
+    let available_ids: Vec<&str> = session
+        .models
+        .as_ref()
+        .map(|section| {
+            section
+                .available_models
+                .iter()
+                .map(|entry| entry.model_id.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let Some(model_option) = model_option else {
+        return Vec::new();
+    };
+
+    let mut models = Vec::with_capacity(model_option.options.len());
+    for choice in &model_option.options {
+        let mut supported_efforts = Vec::new();
+        for model_id in &available_ids {
+            if let Some(rest) = model_id
+                .strip_prefix(choice.value.as_str())
+                .and_then(|tail| tail.strip_prefix('-').or_else(|| tail.strip_prefix('/')))
+                && let Some(level) = parse_effort_token(rest)
+            {
+                supported_efforts.push(level);
+            }
+        }
+        if supported_efforts.is_empty() {
+            supported_efforts.push(ReasoningEffortLevel::None);
+        } else {
+            sort_and_dedup_efforts(&mut supported_efforts);
+        }
+        let preferred = if current_model == Some(choice.value.as_str()) {
+            current_thought
+        } else {
+            None
+        };
+        let default_effort = pick_preferred_effort(&supported_efforts, preferred);
+        let name = if choice.name.is_empty() {
+            choice.value.clone()
+        } else {
+            choice.name.clone()
+        };
+        models.push(DiscoveredModel {
+            id: choice.value.clone(),
+            name,
+            harness: ManagerHarnessId::Agy,
+            context: None,
+            default_effort,
+            supported_efforts,
+        });
+    }
+    models
+}
+
+fn load_mcp_servers(path: Option<&str>) -> Result<Vec<AcpMcpServer>, DriverError> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let content = std::fs::read_to_string(Path::new(path)).map_err(|source| DriverError::Io {
+        context: "read mcp config file",
+        source,
+    })?;
+    let parsed: McpConfigFile =
+        serde_json::from_str(&content).map_err(|source| DriverError::Deserialize { source })?;
+    let servers = parsed
+        .mcp_servers
+        .into_iter()
+        .map(|(name, entry)| AcpMcpServer {
+            name,
+            command: entry.command,
+            args: entry.args,
+            env: entry
+                .env
+                .into_iter()
+                .map(|(k, v)| AcpEnvVar { name: k, value: v })
+                .collect(),
+        })
+        .collect();
+    Ok(servers)
+}
+
+fn build_session_meta(spec: &StartSessionSpec) -> Option<AcpSessionMeta> {
+    let mut parts = Vec::new();
+    if let Some(append) = &spec.system_prompt_append
+        && !append.trim().is_empty()
+    {
+        parts.push(append.trim().to_owned());
+    }
+    if spec.disable_subagents {
+        parts.push("Do not launch subagents or delegate tasks to other agents; complete all work directly.".to_owned());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(AcpSessionMeta {
+            antigravity: AntigravityMeta {
+                system_prompt: SystemPromptMeta {
+                    append: parts.join("\n\n"),
+                },
+            },
+        })
+    }
+}
+
+const fn agy_effort_value(level: ReasoningEffortLevel) -> Option<&'static str> {
+    match level {
+        ReasoningEffortLevel::Minimal => Some("minimal"),
+        ReasoningEffortLevel::Low => Some("low"),
+        ReasoningEffortLevel::Medium => Some("medium"),
+        ReasoningEffortLevel::High => Some("high"),
+        ReasoningEffortLevel::XHigh => Some("xhigh"),
+        ReasoningEffortLevel::Maximum => Some("max"),
+        ReasoningEffortLevel::None | ReasoningEffortLevel::Unknown => None,
+    }
+}
+
+async fn open_or_resume_agy_session(
+    child: &mut ChildProcess,
+    spec: &StartSessionSpec,
+    next_rpc_id: &mut u64,
+) -> Result<Value, DriverError> {
+    if let Some(resume_id) = &spec.resume_session_id {
+        let load_params = SessionResumeParams {
+            session_id: resume_id.clone(),
+            cwd: spec.cwd.clone(),
+            mcp_servers: load_mcp_servers(spec.mcp_config_path.as_deref())?,
+            meta: build_session_meta(spec),
+        };
+        let load_id = *next_rpc_id;
+        *next_rpc_id += 1;
+        if let Ok(value) = rpc_call(child, load_id, "session/load", load_params).await {
+            return Ok(value);
+        }
+        let resume_params = SessionResumeParams {
+            session_id: resume_id.clone(),
+            cwd: spec.cwd.clone(),
+            mcp_servers: load_mcp_servers(spec.mcp_config_path.as_deref())?,
+            meta: build_session_meta(spec),
+        };
+        let resume_rpc_id = *next_rpc_id;
+        *next_rpc_id += 1;
+        return rpc_call(child, resume_rpc_id, "session/resume", resume_params).await;
+    }
+
+    let new_params = SessionNewParams {
+        cwd: spec.cwd.clone(),
+        mcp_servers: load_mcp_servers(spec.mcp_config_path.as_deref())?,
+        meta: build_session_meta(spec),
+    };
+    let new_id = *next_rpc_id;
+    *next_rpc_id += 1;
+    rpc_call(child, new_id, "session/new", new_params).await
+}
+
+async fn configure_agy_session(
+    child: &mut ChildProcess,
+    session_id: &str,
+    spec: &StartSessionSpec,
+    next_rpc_id: &mut u64,
+) -> Result<(), DriverError> {
+    if !spec.model.is_empty() {
+        let set_model_id = *next_rpc_id;
+        *next_rpc_id += 1;
+        let params = SetConfigOptionParams {
+            session_id: session_id.to_owned(),
+            config_id: "model",
+            value: spec.model.clone(),
+        };
+        let response = rpc_call(child, set_model_id, "session/set_config_option", params).await?;
+        debug!(?response, "agy initial model configured");
+    }
+
+    if let Some(effort_str) = agy_effort_value(spec.reasoning_effort) {
+        let set_effort_id = *next_rpc_id;
+        *next_rpc_id += 1;
+        let params = SetConfigOptionParams {
+            session_id: session_id.to_owned(),
+            config_id: "thought_level",
+            value: effort_str.to_owned(),
+        };
+        if let Err(err) = rpc_call(child, set_effort_id, "session/set_config_option", params).await
+        {
+            debug!(error = %err, "agy thought_level config option rejected for model");
+        }
+    }
+    Ok(())
+}
+
+async fn start_agy_session(
+    spec: StartSessionSpec,
+    events: mpsc::UnboundedSender<AgentdToHost>,
+) -> Result<StartedSession, DriverError> {
+    let mut child = spawn_agy(Some(&spec.cwd))?;
+    let mut next_rpc_id: u64 = 1;
+
+    let init_params = InitializeParams {
+        protocol_version: 1,
+        client_info: ClientInfo {
+            name: "beamshift-agentd",
+            version: env!("CARGO_PKG_VERSION"),
+        },
+        client_capabilities: EmptyObject {},
+    };
+    let init_res = rpc_call(&mut child, next_rpc_id, "initialize", init_params).await;
+    next_rpc_id += 1;
+    if let Err(err) = init_res {
+        child.terminate().await;
+        return Err(err);
+    }
+
+    let session_value = match open_or_resume_agy_session(&mut child, &spec, &mut next_rpc_id).await
+    {
+        Ok(value) => value,
+        Err(err) => {
+            child.terminate().await;
+            return Err(err);
+        }
+    };
+
+    let parsed: SessionNewResult = serde_json::from_value(session_value)
+        .map_err(|source| DriverError::Deserialize { source })?;
+    let session_id = if !parsed.session_id.is_empty() {
+        parsed.session_id
+    } else if let Some(resume_id) = spec.resume_session_id.clone() {
+        resume_id
+    } else {
+        child.terminate().await;
+        return Err(DriverError::Protocol {
+            message: "agy session response did not contain sessionId".to_owned(),
+        });
+    };
+
+    if let Err(err) = configure_agy_session(&mut child, &session_id, &spec, &mut next_rpc_id).await
+    {
+        child.terminate().await;
+        return Err(err);
+    }
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let actor = AgySessionActor {
+        child,
+        events,
+        cwd: spec.cwd,
+        session_id: session_id.clone(),
+        current_model: spec.model,
+        current_effort: spec.reasoning_effort,
+        next_rpc_id,
+        active_turn: None,
+    };
+    let task = tokio::spawn(actor.run(cmd_rx));
+    Ok(StartedSession {
+        session_id,
+        handle: LiveSessionHandle::new(cmd_tx, task),
+    })
+}
+
+enum OpenStreamKind {
+    Text,
+    Thinking,
+}
+
+struct OpenStream {
+    kind: OpenStreamKind,
+    stream_id: String,
+    content: String,
+}
+
+struct ActiveAgyTurn {
+    turn_id: String,
+    prompt_rpc_id: u64,
+    cancel_requested: bool,
+    open_stream: Option<OpenStream>,
+    stream_seq: u64,
+}
+
+impl ActiveAgyTurn {
+    fn flush_stream(&mut self, events: &mpsc::UnboundedSender<AgentdToHost>) {
+        if let Some(stream) = self.open_stream.take() {
+            let event = match stream.kind {
+                OpenStreamKind::Text => HarnessTurnEvent::TextEnd {
+                    stream_id: stream.stream_id,
+                    content: stream.content,
+                },
+                OpenStreamKind::Thinking => HarnessTurnEvent::ThinkingEnd {
+                    stream_id: stream.stream_id,
+                    content: stream.content,
+                },
+            };
+            emit_event(
+                events,
+                AgentdToHost::TurnEvent {
+                    turn_id: self.turn_id.clone(),
+                    event,
+                },
+            );
+        }
+    }
+
+    fn push_chunk(
+        &mut self,
+        kind: OpenStreamKind,
+        delta: String,
+        events: &mpsc::UnboundedSender<AgentdToHost>,
+    ) {
+        let same_kind = matches!(
+            (&self.open_stream, &kind),
+            (
+                Some(OpenStream {
+                    kind: OpenStreamKind::Text,
+                    ..
+                }),
+                OpenStreamKind::Text
+            ) | (
+                Some(OpenStream {
+                    kind: OpenStreamKind::Thinking,
+                    ..
+                }),
+                OpenStreamKind::Thinking
+            )
+        );
+        if !same_kind {
+            self.flush_stream(events);
+            self.stream_seq += 1;
+            let prefix = match kind {
+                OpenStreamKind::Text => "text",
+                OpenStreamKind::Thinking => "thinking",
+            };
+            let stream_id = format!("{}-{prefix}-{}", self.turn_id, self.stream_seq);
+            let start_event = match kind {
+                OpenStreamKind::Text => HarnessTurnEvent::TextStart {
+                    stream_id: stream_id.clone(),
+                },
+                OpenStreamKind::Thinking => HarnessTurnEvent::ThinkingStart {
+                    stream_id: stream_id.clone(),
+                },
+            };
+            emit_event(
+                events,
+                AgentdToHost::TurnEvent {
+                    turn_id: self.turn_id.clone(),
+                    event: start_event,
+                },
+            );
+            self.open_stream = Some(OpenStream {
+                kind,
+                stream_id,
+                content: String::new(),
+            });
+        }
+        if let Some(stream) = &mut self.open_stream {
+            stream.content.push_str(&delta);
+            let delta_event = match stream.kind {
+                OpenStreamKind::Text => HarnessTurnEvent::TextDelta {
+                    stream_id: stream.stream_id.clone(),
+                    delta,
+                },
+                OpenStreamKind::Thinking => HarnessTurnEvent::ThinkingDelta {
+                    stream_id: stream.stream_id.clone(),
+                    delta,
+                },
+            };
+            emit_event(
+                events,
+                AgentdToHost::TurnEvent {
+                    turn_id: self.turn_id.clone(),
+                    event: delta_event,
+                },
+            );
+        }
+    }
+}
+
+struct AgySessionActor {
+    child: ChildProcess,
+    events: mpsc::UnboundedSender<AgentdToHost>,
+    cwd: String,
+    session_id: String,
+    current_model: String,
+    current_effort: ReasoningEffortLevel,
+    next_rpc_id: u64,
+    active_turn: Option<ActiveAgyTurn>,
+}
+
+impl AgySessionActor {
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<SessionCommand>) {
+        loop {
+            tokio::select! {
+                cmd = commands.recv() => {
+                    let Some(cmd) = cmd else {
+                        self.child.terminate().await;
+                        break;
+                    };
+                    if self.handle_command(cmd).await {
+                        break;
+                    }
+                }
+                line = self.child.recv_line() => {
+                    match line {
+                        Some(Ok(text)) => {
+                            if !text.trim().is_empty() {
+                                self.handle_stdout_line(&text);
+                            }
+                        }
+                        Some(Err(err)) => {
+                            self.fail_active_turn(err.to_string());
+                            self.child.terminate().await;
+                            break;
+                        }
+                        None => {
+                            self.fail_active_turn("agy process exited unexpectedly".to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_command(&mut self, command: SessionCommand) -> bool {
+        match command {
+            SessionCommand::RunTurn { request, reply } => {
+                let outcome = self.start_turn(request).await;
+                reply_oneshot(reply, outcome);
+                false
+            }
+            SessionCommand::CancelTurn { turn_id, reply } => {
+                let outcome = self.cancel_turn(&turn_id);
+                reply_oneshot(reply, outcome);
+                false
+            }
+            SessionCommand::ForkSession {
+                source_session_id,
+                reply,
+                ..
+            } => {
+                let outcome = self.fork_session(source_session_id).await;
+                reply_oneshot(reply, outcome);
+                false
+            }
+            SessionCommand::CompactSession { reply, .. } => {
+                reply_oneshot(
+                    reply,
+                    Err(DriverError::CompactUnsupported {
+                        harness: ManagerHarnessId::Agy,
+                    }),
+                );
+                false
+            }
+            SessionCommand::Close { reply } => {
+                self.child.terminate().await;
+                reply_oneshot(reply, Ok(()));
+                true
+            }
+        }
+    }
+
+    async fn start_turn(&mut self, request: TurnRequest) -> Result<(), DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        if let Some(model) = request.model
+            && !model.is_empty()
+            && model != self.current_model
+        {
+            let rpc_id = self.alloc_rpc_id();
+            let params = SetConfigOptionParams {
+                session_id: self.session_id.clone(),
+                config_id: "model",
+                value: model.clone(),
+            };
+            let response =
+                rpc_call(&mut self.child, rpc_id, "session/set_config_option", params).await?;
+            debug!(?response, "agy model config updated");
+            self.current_model = model;
+        }
+        if let Some(effort) = request.reasoning_effort
+            && effort != self.current_effort
+        {
+            if let Some(effort_str) = agy_effort_value(effort) {
+                let rpc_id = self.alloc_rpc_id();
+                let params = SetConfigOptionParams {
+                    session_id: self.session_id.clone(),
+                    config_id: "thought_level",
+                    value: effort_str.to_owned(),
+                };
+                if let Err(err) =
+                    rpc_call(&mut self.child, rpc_id, "session/set_config_option", params).await
+                {
+                    debug!(error = %err, "agy thought_level update rejected");
+                }
+            }
+            self.current_effort = effort;
+        }
+
+        let prompt_rpc_id = self.alloc_rpc_id();
+        let prompt_req = JsonRpcRequest {
+            jsonrpc: "2.0",
+            id: prompt_rpc_id,
+            method: "session/prompt",
+            params: SessionPromptParams {
+                session_id: self.session_id.clone(),
+                prompt: vec![PromptContentBlock {
+                    kind: "text",
+                    text: request.prompt,
+                }],
+            },
+        };
+        self.child.send_json(&prompt_req)?;
+        self.active_turn = Some(ActiveAgyTurn {
+            turn_id: request.turn_id,
+            prompt_rpc_id,
+            cancel_requested: false,
+            open_stream: None,
+            stream_seq: 0,
+        });
+        Ok(())
+    }
+
+    fn cancel_turn(&mut self, turn_id: &str) -> Result<(), DriverError> {
+        let Some(turn) = &mut self.active_turn else {
+            return Ok(());
+        };
+        if turn.turn_id != turn_id {
+            return Ok(());
+        }
+        turn.cancel_requested = true;
+        let cancel_msg = JsonRpcNotification {
+            jsonrpc: "2.0",
+            method: "session/cancel",
+            params: SessionCancelParams {
+                session_id: self.session_id.clone(),
+            },
+        };
+        self.child.send_json(&cancel_msg)
+    }
+
+    async fn fork_session(&mut self, source_session_id: String) -> Result<String, DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        let target_id = if source_session_id.is_empty() {
+            self.session_id.clone()
+        } else {
+            source_session_id
+        };
+        let rpc_id = self.alloc_rpc_id();
+        let params = SessionForkParams {
+            session_id: target_id,
+            cwd: self.cwd.clone(),
+        };
+        let value = rpc_call(&mut self.child, rpc_id, "session/fork", params).await?;
+        let parsed: SessionForkResult =
+            serde_json::from_value(value).map_err(|source| DriverError::Deserialize { source })?;
+        self.session_id.clone_from(&parsed.session_id);
+        Ok(parsed.session_id)
+    }
+
+    fn handle_stdout_line(&mut self, line: &str) {
+        let incoming: JsonRpcIncoming = match serde_json::from_str(line) {
+            Ok(msg) => msg,
+            Err(err) => {
+                warn!(error = %err, "failed to parse agy JSON-RPC line");
+                return;
+            }
+        };
+
+        if let Some(method) = incoming.method.as_deref() {
+            if incoming.id.is_some() {
+                if let Err(err) = reply_server_request(&self.child, incoming) {
+                    warn!(error = %err, "failed to reply to agy server request");
+                }
+                return;
+            }
+            if method == "session/update"
+                && let Some(params) = incoming.params
+            {
+                self.handle_session_update(params);
+            }
+            return;
+        }
+
+        let response_id = incoming.id.as_ref().and_then(Value::as_u64);
+        let matches_turn = self
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| response_id == Some(turn.prompt_rpc_id));
+        if matches_turn && let Some(mut turn) = self.active_turn.take() {
+            turn.flush_stream(&self.events);
+            let event = if let Some(error) = incoming.error {
+                if turn.cancel_requested {
+                    HarnessTurnEvent::TurnCompleted { cancelled: true }
+                } else {
+                    HarnessTurnEvent::TurnFailed {
+                        message: error.message,
+                    }
+                }
+            } else {
+                let stop_reason = incoming
+                    .result
+                    .and_then(|value| serde_json::from_value::<SessionPromptResult>(value).ok())
+                    .and_then(|res| res.stop_reason);
+                let cancelled =
+                    turn.cancel_requested || stop_reason.as_deref() == Some("cancelled");
+                HarnessTurnEvent::TurnCompleted { cancelled }
+            };
+            emit_event(
+                &self.events,
+                AgentdToHost::TurnEvent {
+                    turn_id: turn.turn_id,
+                    event,
+                },
+            );
+        }
+    }
+
+    fn handle_session_update(&mut self, params: Value) {
+        let Some(turn) = &mut self.active_turn else {
+            return;
+        };
+        let parsed: SessionUpdateParams = match serde_json::from_value(params) {
+            Ok(update) => update,
+            Err(err) => {
+                debug!(error = %err, "ignoring unrecognized agy session/update payload");
+                return;
+            }
+        };
+        let update = parsed.update;
+        match update.session_update.as_str() {
+            "agent_message_chunk" => {
+                if let Some(text) = extract_chunk_text(update.content) {
+                    turn.push_chunk(OpenStreamKind::Text, text, &self.events);
+                }
+            }
+            "agent_thought_chunk" => {
+                if let Some(text) = extract_chunk_text(update.content) {
+                    turn.push_chunk(OpenStreamKind::Thinking, text, &self.events);
+                }
+            }
+            "tool_call" => {
+                turn.flush_stream(&self.events);
+                let call_id = update
+                    .tool_call_id
+                    .unwrap_or_else(|| format!("{}-tool", turn.turn_id));
+                let name = update
+                    .title
+                    .or(update.kind)
+                    .unwrap_or_else(|| "tool".to_owned());
+                let input = update
+                    .raw_input
+                    .map(|val| serde_json::to_string(&val).unwrap_or_default())
+                    .unwrap_or_default();
+                turn.stream_seq += 1;
+                let stream_id = format!("{}-tool-{}", turn.turn_id, turn.stream_seq);
+                emit_event(
+                    &self.events,
+                    AgentdToHost::TurnEvent {
+                        turn_id: turn.turn_id.clone(),
+                        event: HarnessTurnEvent::ToolCallStart {
+                            stream_id: stream_id.clone(),
+                            call_id: call_id.clone(),
+                            name: name.clone(),
+                        },
+                    },
+                );
+                if !input.is_empty() {
+                    emit_event(
+                        &self.events,
+                        AgentdToHost::TurnEvent {
+                            turn_id: turn.turn_id.clone(),
+                            event: HarnessTurnEvent::ToolCallDelta {
+                                stream_id,
+                                call_id: call_id.clone(),
+                                delta: input.clone(),
+                            },
+                        },
+                    );
+                }
+                emit_event(
+                    &self.events,
+                    AgentdToHost::TurnEvent {
+                        turn_id: turn.turn_id.clone(),
+                        event: HarnessTurnEvent::ToolCallEnd {
+                            call_id,
+                            name,
+                            input,
+                        },
+                    },
+                );
+            }
+            "tool_call_update" => {
+                let Some(call_id) = update.tool_call_id else {
+                    return;
+                };
+                let status = update.status.as_deref().unwrap_or("");
+                if status == "completed" {
+                    let content = extract_tool_output(update.content, update.raw_output);
+                    emit_event(
+                        &self.events,
+                        AgentdToHost::TurnEvent {
+                            turn_id: turn.turn_id.clone(),
+                            event: HarnessTurnEvent::ToolResult { call_id, content },
+                        },
+                    );
+                } else if status == "failed" {
+                    let message = extract_tool_output(update.content, update.raw_output);
+                    emit_event(
+                        &self.events,
+                        AgentdToHost::TurnEvent {
+                            turn_id: turn.turn_id.clone(),
+                            event: HarnessTurnEvent::ToolError { call_id, message },
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn fail_active_turn(&mut self, message: String) {
+        if let Some(mut turn) = self.active_turn.take() {
+            turn.flush_stream(&self.events);
+            emit_event(
+                &self.events,
+                AgentdToHost::TurnEvent {
+                    turn_id: turn.turn_id,
+                    event: HarnessTurnEvent::TurnFailed { message },
+                },
+            );
+        }
+    }
+
+    const fn alloc_rpc_id(&mut self) -> u64 {
+        let id = self.next_rpc_id;
+        self.next_rpc_id += 1;
+        id
+    }
+}
+
+fn extract_chunk_text(content: Option<Value>) -> Option<String> {
+    let value = content?;
+    let parsed: TextChunkContent = serde_json::from_value(value).ok()?;
+    parsed.text.filter(|text| !text.is_empty())
+}
+
+fn extract_tool_output(content: Option<Value>, raw_output: Option<Value>) -> String {
+    if let Some(val) = content {
+        if let Some(text) = val.as_str() {
+            return text.to_owned();
+        }
+        if let Ok(text) = serde_json::to_string(&val) {
+            return text;
+        }
+    }
+    if let Some(val) = raw_output {
+        if let Some(text) = val.as_str() {
+            return text.to_owned();
+        }
+        if let Ok(text) = serde_json::to_string(&val) {
+            return text;
+        }
+    }
+    String::new()
+}

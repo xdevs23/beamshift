@@ -1,0 +1,1092 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::BTreeMap;
+
+use beamshift_agent_protocol::{AgentdToHost, DiscoveredModel, HarnessTurnEvent, StartSessionSpec};
+use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::child_io::ChildProcess;
+use crate::driver::{
+    BoxFuture, DriverError, HarnessDriver, LiveSessionHandle, SessionCommand, StartedSession,
+    TurnRequest, emit_event, reply_oneshot,
+};
+
+const PI_PROGRAM: &str = "pi";
+const PI_HARNESS_NAME: &str = "pi";
+
+const PI_THINKING_LEVELS: &[(&str, ReasoningEffortLevel)] = &[
+    ("off", ReasoningEffortLevel::None),
+    ("minimal", ReasoningEffortLevel::Minimal),
+    ("low", ReasoningEffortLevel::Low),
+    ("medium", ReasoningEffortLevel::Medium),
+    ("high", ReasoningEffortLevel::High),
+    ("xhigh", ReasoningEffortLevel::XHigh),
+    ("max", ReasoningEffortLevel::Maximum),
+];
+
+pub struct PiDriver;
+
+impl HarnessDriver for PiDriver {
+    fn harness_id(&self) -> ManagerHarnessId {
+        ManagerHarnessId::Pi
+    }
+
+    fn label(&self) -> &'static str {
+        "Pi"
+    }
+
+    fn short(&self) -> &'static str {
+        "PI"
+    }
+
+    fn discover_models(&self) -> BoxFuture<'_, Result<Vec<DiscoveredModel>, DriverError>> {
+        Box::pin(discover_pi_models())
+    }
+
+    fn start_session(
+        &self,
+        spec: StartSessionSpec,
+        events: mpsc::UnboundedSender<AgentdToHost>,
+    ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
+        Box::pin(start_pi_session(spec, events))
+    }
+}
+
+#[derive(Serialize)]
+struct SimpleRpcCommand {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SetModelCommand {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    provider: String,
+    model_id: String,
+}
+
+#[derive(Serialize)]
+struct SetThinkingCommand {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    level: &'static str,
+}
+
+#[derive(Serialize)]
+struct PromptCommand {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    message: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ForkCommand {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    entry_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompactCommand {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_instructions: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiIncoming {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    success: Option<bool>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    data: Option<Value>,
+    #[serde(default)]
+    assistant_message_event: Option<PiAssistantEvent>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    tool_name: Option<String>,
+    #[serde(default)]
+    args: Option<Value>,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    is_error: Option<bool>,
+    #[serde(default)]
+    aborted: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiAssistantEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    content_index: Option<usize>,
+    #[serde(default)]
+    delta: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_call: Option<PiToolCallPayload>,
+    #[serde(default)]
+    partial: Option<PiPartialMessage>,
+}
+
+#[derive(Deserialize)]
+struct PiPartialMessage {
+    #[serde(default)]
+    content: Vec<PiPartialBlock>,
+}
+
+#[derive(Deserialize)]
+struct PiPartialBlock {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PiToolCallPayload {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    arguments: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct PiAvailableModelsData {
+    #[serde(default)]
+    models: Vec<PiModelEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiModelEntry {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    reasoning: bool,
+    #[serde(default)]
+    context_window: u64,
+    #[serde(default)]
+    thinking_level_map: Option<BTreeMap<String, Option<String>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiStateData {
+    #[serde(default)]
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiForkOrCloneData {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PiCompactData {
+    #[serde(default)]
+    summary: String,
+}
+
+const fn pi_thinking_level(level: ReasoningEffortLevel) -> &'static str {
+    match level {
+        ReasoningEffortLevel::None | ReasoningEffortLevel::Unknown => "off",
+        ReasoningEffortLevel::Minimal => "minimal",
+        ReasoningEffortLevel::Low => "low",
+        ReasoningEffortLevel::Medium => "medium",
+        ReasoningEffortLevel::High => "high",
+        ReasoningEffortLevel::XHigh => "xhigh",
+        ReasoningEffortLevel::Maximum => "max",
+    }
+}
+
+fn format_context_window(context_window: u64) -> Option<String> {
+    if context_window == 0 {
+        return None;
+    }
+    if context_window >= 1_000_000 {
+        if context_window.is_multiple_of(1_048_576) {
+            return Some(format!("{}M", context_window / 1_048_576));
+        }
+        if context_window.is_multiple_of(1_000_000) {
+            return Some(format!("{}M", context_window / 1_000_000));
+        }
+        let tenths = (context_window + 50_000) / 100_000;
+        if tenths.is_multiple_of(10) {
+            return Some(format!("{}M", tenths / 10));
+        }
+        return Some(format!("{}.{}M", tenths / 10, tenths % 10));
+    }
+    if context_window >= 1_000 {
+        if context_window.is_multiple_of(1_024) {
+            return Some(format!("{}K", context_window / 1_024));
+        }
+        return Some(format!("{}K", (context_window + 500) / 1_000));
+    }
+    Some(context_window.to_string())
+}
+
+fn derive_pi_efforts(entry: &PiModelEntry) -> (Vec<ReasoningEffortLevel>, ReasoningEffortLevel) {
+    if !entry.reasoning {
+        return (vec![ReasoningEffortLevel::None], ReasoningEffortLevel::None);
+    }
+    let mut supported = Vec::with_capacity(PI_THINKING_LEVELS.len());
+    for &(key, level) in PI_THINKING_LEVELS {
+        let excluded = entry
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get(key))
+            .is_some_and(Option::is_none);
+        if !excluded {
+            supported.push(level);
+        }
+    }
+    if supported.is_empty() {
+        supported.push(ReasoningEffortLevel::None);
+    }
+    let default_effort = if supported.contains(&ReasoningEffortLevel::High) {
+        ReasoningEffortLevel::High
+    } else {
+        supported
+            .last()
+            .copied()
+            .unwrap_or(ReasoningEffortLevel::None)
+    };
+    (supported, default_effort)
+}
+
+async fn wait_pi_response(
+    child: &mut ChildProcess,
+    request_id: &str,
+) -> Result<Option<Value>, DriverError> {
+    loop {
+        let Some(line_result) = child.recv_line().await else {
+            return Err(DriverError::Protocol {
+                message: format!("pi closed stdout while waiting for response {request_id}"),
+            });
+        };
+        let line = line_result?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let incoming: PiIncoming =
+            serde_json::from_str(&line).map_err(|source| DriverError::Deserialize { source })?;
+        if incoming.kind == "response" && incoming.id.as_deref() == Some(request_id) {
+            if incoming.success == Some(false) {
+                let message = incoming
+                    .error
+                    .unwrap_or_else(|| format!("pi command {request_id} failed"));
+                return Err(DriverError::Protocol { message });
+            }
+            return Ok(incoming.data);
+        }
+    }
+}
+
+async fn discover_pi_models() -> Result<Vec<DiscoveredModel>, DriverError> {
+    let mut command = Command::new(PI_PROGRAM);
+    let configured = command.args([
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--no-tools",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-mcp",
+    ]);
+    let mut child = ChildProcess::spawn(PI_PROGRAM, configured, PI_HARNESS_NAME)?;
+
+    let req_id = "discover-1".to_owned();
+    let request = SimpleRpcCommand {
+        id: req_id.clone(),
+        kind: "get_available_models",
+    };
+    if let Err(err) = child.send_json(&request) {
+        child.terminate().await;
+        return Err(err);
+    }
+
+    let data = match wait_pi_response(&mut child, &req_id).await {
+        Ok(data) => data,
+        Err(err) => {
+            child.terminate().await;
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = child.wait_exit().await {
+        debug!(error = %err, "pi discovery exit wait reported error");
+    }
+
+    let parsed: PiAvailableModelsData = match data {
+        Some(value) => {
+            serde_json::from_value(value).map_err(|source| DriverError::Deserialize { source })?
+        }
+        None => PiAvailableModelsData { models: Vec::new() },
+    };
+
+    let models = parsed
+        .models
+        .into_iter()
+        .map(|entry| {
+            let (supported_efforts, default_effort) = derive_pi_efforts(&entry);
+            let full_id = if entry.provider.is_empty() {
+                entry.id.clone()
+            } else {
+                format!("{}/{}", entry.provider, entry.id)
+            };
+            let name = if entry.name.is_empty() {
+                entry.id
+            } else {
+                entry.name
+            };
+            let context = format_context_window(entry.context_window);
+            DiscoveredModel {
+                id: full_id,
+                name,
+                harness: ManagerHarnessId::Pi,
+                context,
+                default_effort,
+                supported_efforts,
+            }
+        })
+        .collect();
+    Ok(models)
+}
+
+async fn start_pi_session(
+    spec: StartSessionSpec,
+    events: mpsc::UnboundedSender<AgentdToHost>,
+) -> Result<StartedSession, DriverError> {
+    let mut command = Command::new(PI_PROGRAM);
+    let mut args = vec![
+        "--mode".to_owned(),
+        "rpc".to_owned(),
+        "--approve".to_owned(),
+    ];
+    if !spec.session_dir.is_empty() {
+        args.push("--session-dir".to_owned());
+        args.push(spec.session_dir.clone());
+    }
+    if !spec.model.is_empty() {
+        args.push("--model".to_owned());
+        args.push(spec.model.clone());
+    }
+    args.push("--thinking".to_owned());
+    args.push(pi_thinking_level(spec.reasoning_effort).to_owned());
+    if let Some(resume_id) = &spec.resume_session_id {
+        args.push("--session".to_owned());
+        args.push(resume_id.clone());
+    }
+    let mut prompt_parts = Vec::new();
+    if let Some(append) = &spec.system_prompt_append
+        && !append.trim().is_empty()
+    {
+        prompt_parts.push(append.trim().to_owned());
+    }
+    if spec.disable_subagents {
+        prompt_parts.push("Do not launch subagents or delegate tasks to other agents; complete all work directly.".to_owned());
+    }
+    if !prompt_parts.is_empty() {
+        args.push("--append-system-prompt".to_owned());
+        args.push(prompt_parts.join("\n\n"));
+    }
+
+    let configured = command.args(args).current_dir(&spec.cwd);
+    let mut child = ChildProcess::spawn(PI_PROGRAM, configured, PI_HARNESS_NAME)?;
+
+    let state_id = "state-1".to_owned();
+    let state_req = SimpleRpcCommand {
+        id: state_id.clone(),
+        kind: "get_state",
+    };
+    if let Err(err) = child.send_json(&state_req) {
+        child.terminate().await;
+        return Err(err);
+    }
+    let state_data = match wait_pi_response(&mut child, &state_id).await {
+        Ok(data) => data,
+        Err(err) => {
+            child.terminate().await;
+            return Err(err);
+        }
+    };
+    let parsed_state: PiStateData = match state_data {
+        Some(value) => {
+            serde_json::from_value(value).map_err(|source| DriverError::Deserialize { source })?
+        }
+        None => PiStateData {
+            session_id: String::new(),
+        },
+    };
+    let session_id = if !parsed_state.session_id.is_empty() {
+        parsed_state.session_id
+    } else if let Some(resume_id) = spec.resume_session_id {
+        resume_id
+    } else {
+        Uuid::new_v4().to_string()
+    };
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let actor = PiSessionActor {
+        child,
+        events,
+        session_id: session_id.clone(),
+        current_model: spec.model,
+        current_effort: spec.reasoning_effort,
+        next_rpc_id: 2,
+        active_turn: None,
+    };
+    let task = tokio::spawn(actor.run(cmd_rx));
+    Ok(StartedSession {
+        session_id,
+        handle: LiveSessionHandle::new(cmd_tx, task),
+    })
+}
+
+struct ActivePiToolCall {
+    stream_id: String,
+    call_id: String,
+    name: String,
+}
+
+struct ActivePiTurn {
+    turn_id: String,
+    prompt_rpc_id: String,
+    cancel_requested: bool,
+    tool_calls: BTreeMap<usize, ActivePiToolCall>,
+    emitted_tool_ends: Vec<String>,
+}
+
+struct PiSessionActor {
+    child: ChildProcess,
+    events: mpsc::UnboundedSender<AgentdToHost>,
+    session_id: String,
+    current_model: String,
+    current_effort: ReasoningEffortLevel,
+    next_rpc_id: u64,
+    active_turn: Option<ActivePiTurn>,
+}
+
+impl PiSessionActor {
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<SessionCommand>) {
+        loop {
+            tokio::select! {
+                cmd = commands.recv() => {
+                    let Some(cmd) = cmd else {
+                        self.child.terminate().await;
+                        break;
+                    };
+                    if self.handle_command(cmd).await {
+                        break;
+                    }
+                }
+                line = self.child.recv_line() => {
+                    match line {
+                        Some(Ok(text)) => {
+                            if !text.trim().is_empty() {
+                                self.handle_stdout_line(&text);
+                            }
+                        }
+                        Some(Err(err)) => {
+                            self.fail_active_turn(err.to_string());
+                            self.child.terminate().await;
+                            break;
+                        }
+                        None => {
+                            self.fail_active_turn("pi process exited unexpectedly".to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_command(&mut self, command: SessionCommand) -> bool {
+        match command {
+            SessionCommand::RunTurn { request, reply } => {
+                let outcome = self.start_turn(request).await;
+                reply_oneshot(reply, outcome);
+                false
+            }
+            SessionCommand::CancelTurn { turn_id, reply } => {
+                let outcome = self.cancel_turn(&turn_id);
+                reply_oneshot(reply, outcome);
+                false
+            }
+            SessionCommand::ForkSession {
+                target_entry_id,
+                reply,
+                ..
+            } => {
+                let outcome = self.fork_session(target_entry_id).await;
+                reply_oneshot(reply, outcome);
+                false
+            }
+            SessionCommand::CompactSession {
+                instructions,
+                reply,
+            } => {
+                let outcome = self.compact_session(instructions).await;
+                reply_oneshot(reply, outcome);
+                false
+            }
+            SessionCommand::Close { reply } => {
+                self.child.terminate().await;
+                reply_oneshot(reply, Ok(()));
+                true
+            }
+        }
+    }
+
+    async fn start_turn(&mut self, request: TurnRequest) -> Result<(), DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        if let Some(model) = request.model
+            && !model.is_empty()
+            && model != self.current_model
+        {
+            let (provider, model_id) = split_provider_model(&model)?;
+            let req_id = self.alloc_rpc_id("model");
+            let cmd = SetModelCommand {
+                id: req_id.clone(),
+                kind: "set_model",
+                provider: provider.to_owned(),
+                model_id: model_id.to_owned(),
+            };
+            self.child.send_json(&cmd)?;
+            let response = wait_pi_response(&mut self.child, &req_id).await?;
+            debug!(?response, "pi model updated");
+            self.current_model = model;
+        }
+        if let Some(effort) = request.reasoning_effort
+            && effort != self.current_effort
+        {
+            let req_id = self.alloc_rpc_id("thinking");
+            let cmd = SetThinkingCommand {
+                id: req_id.clone(),
+                kind: "set_thinking_level",
+                level: pi_thinking_level(effort),
+            };
+            self.child.send_json(&cmd)?;
+            let response = wait_pi_response(&mut self.child, &req_id).await?;
+            debug!(?response, "pi thinking level updated");
+            self.current_effort = effort;
+        }
+
+        let prompt_rpc_id = self.alloc_rpc_id("prompt");
+        let cmd = PromptCommand {
+            id: prompt_rpc_id.clone(),
+            kind: "prompt",
+            message: request.prompt,
+        };
+        self.child.send_json(&cmd)?;
+        self.active_turn = Some(ActivePiTurn {
+            turn_id: request.turn_id,
+            prompt_rpc_id,
+            cancel_requested: false,
+            tool_calls: BTreeMap::new(),
+            emitted_tool_ends: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn cancel_turn(&mut self, turn_id: &str) -> Result<(), DriverError> {
+        let Some(turn) = &mut self.active_turn else {
+            return Ok(());
+        };
+        if turn.turn_id != turn_id {
+            return Ok(());
+        }
+        turn.cancel_requested = true;
+        let req_id = self.alloc_rpc_id("abort");
+        let cmd = SimpleRpcCommand {
+            id: req_id,
+            kind: "abort",
+        };
+        self.child.send_json(&cmd)
+    }
+
+    async fn fork_session(
+        &mut self,
+        target_entry_id: Option<String>,
+    ) -> Result<String, DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        let req_id = self.alloc_rpc_id("fork");
+        if let Some(entry_id) = target_entry_id {
+            let cmd = ForkCommand {
+                id: req_id.clone(),
+                kind: "fork",
+                entry_id,
+            };
+            self.child.send_json(&cmd)?;
+        } else {
+            let cmd = SimpleRpcCommand {
+                id: req_id.clone(),
+                kind: "clone",
+            };
+            self.child.send_json(&cmd)?;
+        }
+        let data = wait_pi_response(&mut self.child, &req_id).await?;
+        let parsed_sid = data
+            .and_then(|val| serde_json::from_value::<PiForkOrCloneData>(val).ok())
+            .and_then(|res| res.session_id)
+            .filter(|sid| !sid.is_empty());
+
+        let new_session_id = if let Some(sid) = parsed_sid {
+            sid
+        } else {
+            let state_id = self.alloc_rpc_id("state");
+            let state_cmd = SimpleRpcCommand {
+                id: state_id.clone(),
+                kind: "get_state",
+            };
+            self.child.send_json(&state_cmd)?;
+            let state_data = wait_pi_response(&mut self.child, &state_id).await?;
+            let state: PiStateData = match state_data {
+                Some(val) => serde_json::from_value(val)
+                    .map_err(|source| DriverError::Deserialize { source })?,
+                None => PiStateData {
+                    session_id: String::new(),
+                },
+            };
+            if state.session_id.is_empty() {
+                self.session_id.clone()
+            } else {
+                state.session_id
+            }
+        };
+        self.session_id.clone_from(&new_session_id);
+        Ok(new_session_id)
+    }
+
+    async fn compact_session(
+        &mut self,
+        instructions: Option<String>,
+    ) -> Result<String, DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        let req_id = self.alloc_rpc_id("compact");
+        let cmd = CompactCommand {
+            id: req_id.clone(),
+            kind: "compact",
+            custom_instructions: instructions.filter(|text| !text.trim().is_empty()),
+        };
+        self.child.send_json(&cmd)?;
+        let data = wait_pi_response(&mut self.child, &req_id).await?;
+        let parsed: PiCompactData = match data {
+            Some(val) => {
+                serde_json::from_value(val).map_err(|source| DriverError::Deserialize { source })?
+            }
+            None => PiCompactData {
+                summary: String::new(),
+            },
+        };
+        Ok(parsed.summary)
+    }
+
+    fn handle_stdout_line(&mut self, line: &str) {
+        let incoming: PiIncoming = match serde_json::from_str(line) {
+            Ok(msg) => msg,
+            Err(err) => {
+                warn!(error = %err, "failed to parse pi rpc line");
+                return;
+            }
+        };
+        match incoming.kind.as_str() {
+            "response" => {
+                let failed_prompt = self.active_turn.as_ref().is_some_and(|turn| {
+                    incoming.id.as_deref() == Some(turn.prompt_rpc_id.as_str())
+                        && incoming.success == Some(false)
+                });
+                if failed_prompt && let Some(turn) = self.active_turn.take() {
+                    let message = incoming
+                        .error
+                        .unwrap_or_else(|| "pi prompt command failed".to_owned());
+                    emit_event(
+                        &self.events,
+                        AgentdToHost::TurnEvent {
+                            turn_id: turn.turn_id,
+                            event: HarnessTurnEvent::TurnFailed { message },
+                        },
+                    );
+                }
+            }
+            "message_update" => {
+                if let Some(event) = incoming.assistant_message_event {
+                    self.handle_assistant_event(event);
+                }
+            }
+            "tool_execution_start" => {
+                self.handle_tool_execution_start(
+                    incoming.tool_call_id,
+                    incoming.tool_name,
+                    incoming.args,
+                );
+            }
+            "tool_execution_end" => {
+                self.handle_tool_execution_end(
+                    incoming.tool_call_id,
+                    incoming.result,
+                    incoming.is_error,
+                );
+            }
+            "agent_settled" => {
+                if let Some(turn) = self.active_turn.take() {
+                    let cancelled = turn.cancel_requested || incoming.aborted == Some(true);
+                    emit_event(
+                        &self.events,
+                        AgentdToHost::TurnEvent {
+                            turn_id: turn.turn_id,
+                            event: HarnessTurnEvent::TurnCompleted { cancelled },
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_assistant_event(&mut self, event: PiAssistantEvent) {
+        let index = event.content_index.unwrap_or(0);
+        match event.kind.as_str() {
+            "text_start" | "text_delta" | "text_end" | "thinking_start" | "thinking_delta"
+            | "thinking_end" => self.handle_text_or_thinking_event(index, event),
+            "toolcall_start" | "toolcall_delta" | "toolcall_end" => {
+                self.handle_toolcall_event(index, event);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_text_or_thinking_event(&mut self, index: usize, event: PiAssistantEvent) {
+        let Some(turn) = &self.active_turn else {
+            return;
+        };
+        let mapped = match event.kind.as_str() {
+            "text_start" => HarnessTurnEvent::TextStart {
+                stream_id: format!("{}-text-{index}", turn.turn_id),
+            },
+            "text_delta" => HarnessTurnEvent::TextDelta {
+                stream_id: format!("{}-text-{index}", turn.turn_id),
+                delta: event.delta.unwrap_or_default(),
+            },
+            "text_end" => HarnessTurnEvent::TextEnd {
+                stream_id: format!("{}-text-{index}", turn.turn_id),
+                content: event.content.unwrap_or_default(),
+            },
+            "thinking_start" => HarnessTurnEvent::ThinkingStart {
+                stream_id: format!("{}-thinking-{index}", turn.turn_id),
+            },
+            "thinking_delta" => HarnessTurnEvent::ThinkingDelta {
+                stream_id: format!("{}-thinking-{index}", turn.turn_id),
+                delta: event.delta.unwrap_or_default(),
+            },
+            "thinking_end" => HarnessTurnEvent::ThinkingEnd {
+                stream_id: format!("{}-thinking-{index}", turn.turn_id),
+                content: event.content.unwrap_or_default(),
+            },
+            _ => return,
+        };
+        emit_event(
+            &self.events,
+            AgentdToHost::TurnEvent {
+                turn_id: turn.turn_id.clone(),
+                event: mapped,
+            },
+        );
+    }
+
+    fn handle_toolcall_event(&mut self, index: usize, event: PiAssistantEvent) {
+        match event.kind.as_str() {
+            "toolcall_start" => self.handle_toolcall_start(index, &event),
+            "toolcall_delta" => self.handle_toolcall_delta(index, event),
+            "toolcall_end" => self.handle_toolcall_end(index, event),
+            _ => {}
+        }
+    }
+
+    fn handle_toolcall_start(&mut self, index: usize, event: &PiAssistantEvent) {
+        let Some(turn) = &mut self.active_turn else {
+            return;
+        };
+        let partial_block = event
+            .partial
+            .as_ref()
+            .and_then(|partial| partial.content.get(index));
+        let call_id = event
+            .tool_call
+            .as_ref()
+            .map(|tc| tc.id.clone())
+            .filter(|id| !id.is_empty())
+            .or_else(|| partial_block.and_then(|blk| blk.id.clone()))
+            .unwrap_or_else(|| format!("{}-call-{index}", turn.turn_id));
+        let name = event
+            .tool_call
+            .as_ref()
+            .map(|tc| tc.name.clone())
+            .filter(|name| !name.is_empty())
+            .or_else(|| partial_block.and_then(|blk| blk.name.clone()))
+            .unwrap_or_else(|| "tool".to_owned());
+        let stream_id = format!("{}-tool-{index}", turn.turn_id);
+        emit_event(
+            &self.events,
+            AgentdToHost::TurnEvent {
+                turn_id: turn.turn_id.clone(),
+                event: HarnessTurnEvent::ToolCallStart {
+                    stream_id: stream_id.clone(),
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                },
+            },
+        );
+        if let Some(previous) = turn.tool_calls.insert(
+            index,
+            ActivePiToolCall {
+                stream_id,
+                call_id,
+                name,
+            },
+        ) {
+            debug!(call_id = %previous.call_id, "replaced active pi tool call entry");
+        }
+    }
+
+    fn handle_toolcall_delta(&mut self, index: usize, event: PiAssistantEvent) {
+        let Some(turn) = &self.active_turn else {
+            return;
+        };
+        let (stream_id, call_id) = match turn.tool_calls.get(&index) {
+            Some(entry) => (entry.stream_id.clone(), entry.call_id.clone()),
+            None => (
+                format!("{}-tool-{index}", turn.turn_id),
+                format!("{}-call-{index}", turn.turn_id),
+            ),
+        };
+        emit_event(
+            &self.events,
+            AgentdToHost::TurnEvent {
+                turn_id: turn.turn_id.clone(),
+                event: HarnessTurnEvent::ToolCallDelta {
+                    stream_id,
+                    call_id,
+                    delta: event.delta.unwrap_or_default(),
+                },
+            },
+        );
+    }
+
+    fn handle_toolcall_end(&mut self, index: usize, event: PiAssistantEvent) {
+        let Some(turn) = &mut self.active_turn else {
+            return;
+        };
+        let tracked = turn.tool_calls.remove(&index);
+        let (call_id, name, input) = if let Some(tc) = event.tool_call {
+            let input = tc
+                .arguments
+                .map(|val| serde_json::to_string(&val).unwrap_or_default())
+                .unwrap_or_default();
+            let call_id = if tc.id.is_empty() {
+                tracked.as_ref().map_or_else(
+                    || format!("{}-call-{index}", turn.turn_id),
+                    |t| t.call_id.clone(),
+                )
+            } else {
+                tc.id
+            };
+            let name = if tc.name.is_empty() {
+                tracked.map_or_else(|| "tool".to_owned(), |t| t.name)
+            } else {
+                tc.name
+            };
+            (call_id, name, input)
+        } else if let Some(entry) = tracked {
+            (entry.call_id, entry.name, String::new())
+        } else {
+            return;
+        };
+        turn.emitted_tool_ends.push(call_id.clone());
+        emit_event(
+            &self.events,
+            AgentdToHost::TurnEvent {
+                turn_id: turn.turn_id.clone(),
+                event: HarnessTurnEvent::ToolCallEnd {
+                    call_id,
+                    name,
+                    input,
+                },
+            },
+        );
+    }
+
+    fn handle_tool_execution_start(
+        &mut self,
+        tool_call_id: Option<String>,
+        tool_name: Option<String>,
+        args: Option<Value>,
+    ) {
+        let Some(turn) = &mut self.active_turn else {
+            return;
+        };
+        let Some(call_id) = tool_call_id else {
+            return;
+        };
+        if turn.emitted_tool_ends.contains(&call_id) {
+            return;
+        }
+        let name = tool_name.unwrap_or_else(|| "tool".to_owned());
+        let input = args
+            .map(|val| serde_json::to_string(&val).unwrap_or_default())
+            .unwrap_or_default();
+        turn.emitted_tool_ends.push(call_id.clone());
+        emit_event(
+            &self.events,
+            AgentdToHost::TurnEvent {
+                turn_id: turn.turn_id.clone(),
+                event: HarnessTurnEvent::ToolCallEnd {
+                    call_id,
+                    name,
+                    input,
+                },
+            },
+        );
+    }
+
+    fn handle_tool_execution_end(
+        &mut self,
+        tool_call_id: Option<String>,
+        result: Option<Value>,
+        is_error: Option<bool>,
+    ) {
+        let Some(turn) = &self.active_turn else {
+            return;
+        };
+        let Some(call_id) = tool_call_id else {
+            return;
+        };
+        let text = extract_pi_tool_result(result);
+        let event = if is_error == Some(true) {
+            HarnessTurnEvent::ToolError {
+                call_id,
+                message: text,
+            }
+        } else {
+            HarnessTurnEvent::ToolResult {
+                call_id,
+                content: text,
+            }
+        };
+        emit_event(
+            &self.events,
+            AgentdToHost::TurnEvent {
+                turn_id: turn.turn_id.clone(),
+                event,
+            },
+        );
+    }
+
+    fn fail_active_turn(&mut self, message: String) {
+        if let Some(turn) = self.active_turn.take() {
+            emit_event(
+                &self.events,
+                AgentdToHost::TurnEvent {
+                    turn_id: turn.turn_id,
+                    event: HarnessTurnEvent::TurnFailed { message },
+                },
+            );
+        }
+    }
+
+    fn alloc_rpc_id(&mut self, prefix: &'static str) -> String {
+        let id = self.next_rpc_id;
+        self.next_rpc_id += 1;
+        format!("{prefix}-{id}")
+    }
+}
+
+fn split_provider_model(model: &str) -> Result<(&str, &str), DriverError> {
+    let Some((provider, model_id)) = model.split_once('/') else {
+        return Err(DriverError::Protocol {
+            message: format!("pi model must be formatted as provider/model_id: {model}"),
+        });
+    };
+    if provider.is_empty() || model_id.is_empty() {
+        return Err(DriverError::Protocol {
+            message: format!("pi model must have non-empty provider and id: {model}"),
+        });
+    }
+    Ok((provider, model_id))
+}
+
+#[derive(Deserialize)]
+struct PiToolResultObject {
+    #[serde(default)]
+    content: Vec<PiToolResultPart>,
+}
+
+#[derive(Deserialize)]
+struct PiToolResultPart {
+    #[serde(default)]
+    text: Option<String>,
+}
+
+fn extract_pi_tool_result(result: Option<Value>) -> String {
+    let Some(value) = result else {
+        return String::new();
+    };
+    if let Some(text) = value.as_str() {
+        return text.to_owned();
+    }
+    if let Ok(obj) = serde_json::from_value::<PiToolResultObject>(value.clone()) {
+        let parts: Vec<String> = obj
+            .content
+            .into_iter()
+            .filter_map(|part| part.text)
+            .collect();
+        if !parts.is_empty() {
+            return parts.join("\n");
+        }
+    }
+    serde_json::to_string(&value).unwrap_or_default()
+}

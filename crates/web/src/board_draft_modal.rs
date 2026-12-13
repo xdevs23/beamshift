@@ -113,9 +113,9 @@ fn DraftDialogFrame(ctx: BoardCtx, draft: Memo<Option<BoardDraftRecord>>) -> imp
     let kind = Memo::new(move |_| draft.with(|current| current.as_ref().map(|draft| draft.kind)));
     let preview_url = Memo::new(move |_| {
         draft.with(|current| {
-            current.as_ref().map_or_else(String::new, |draft| {
-                api::project_file_url(&draft.project_id, &draft.file_path)
-            })
+            current
+                .as_ref()
+                .map_or_else(String::new, |draft| api::draft_content_url(draft.id))
         })
     });
     let unit = Memo::new(move |_| {
@@ -184,7 +184,7 @@ fn DraftDialogFrame(ctx: BoardCtx, draft: Memo<Option<BoardDraftRecord>>) -> imp
                         <iframe
                             src=move || preview_url.get()
                             title=move || format!("Draft preview: {}", read(|draft| draft.title.clone()))
-                            sandbox="allow-scripts allow-same-origin"
+                            sandbox="allow-scripts"
                             class="w-full h-full border-0 bg-canvas"
                         ></iframe>
                     </div>

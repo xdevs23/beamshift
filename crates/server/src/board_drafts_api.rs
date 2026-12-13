@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::header::CONTENT_SECURITY_POLICY;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::Response;
 use beamshift_contracts::{
     BoardDraftRecord, CreateBoardDraftRequest, DecideBoardDraftRequest, DraftDecisionActionWire,
     DraftKindWire, DraftStatusWire,
@@ -14,11 +17,23 @@ use beamshift_core::board_draft::{
     BoardDraft, BoardDraftRejection, DraftDecision, DraftDecisionAction, DraftId, DraftKind,
     DraftStatus, DraftTarget, NewBoardDraft,
 };
+use beamshift_core::project::{ProjectSourceKind, ProjectStore};
+use beamshift_store::SqliteStore;
 use tokio::task;
+use tracing::{error, warn};
 
 use crate::board_api::BoardApiError;
 use crate::board_relations_api::storage_task_failed;
+use crate::draft_storage::{
+    is_draft_inline_asset, remove_managed_draft_file, resolve_managed_draft_path,
+};
+use crate::files_api::{
+    resolve_file_under_root, stream_local_file, text_response, validate_relative_file_path,
+};
+use crate::http_ranges::set_header;
 use crate::routes::ServerContext;
+
+const DRAFT_CONTENT_CSP: &str = "sandbox allow-scripts";
 
 pub async fn create_task_draft(
     State(context): State<Arc<ServerContext>>,
@@ -58,6 +73,45 @@ pub async fn decide_draft(
     Ok(Json(board_draft_to_record(decided)))
 }
 
+pub async fn serve_draft_content(
+    method: Method,
+    headers: HeaderMap,
+    State(context): State<Arc<ServerContext>>,
+    Path(id): Path<i64>,
+) -> Response {
+    let store = Arc::clone(&context.store);
+    let data_dir = context.data_dir.clone();
+    let draft_id = DraftId::new(id);
+    let resolved = match task::spawn_blocking(move || {
+        resolve_draft_content_path(store.as_ref(), &data_dir, draft_id)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            error!(%err, draft_id = id, "draft content resolution task failed");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to resolve draft file.",
+            ))
+        }
+    };
+
+    let mut response = match resolved {
+        Ok(canonical_target) => {
+            let force_download = !is_draft_inline_asset(&canonical_target);
+            stream_local_file(canonical_target, force_download, &method, &headers).await
+        }
+        Err((status, msg)) => text_response(status, msg),
+    };
+    set_header(
+        response.headers_mut(),
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(DRAFT_CONTENT_CSP),
+    );
+    response
+}
+
 pub async fn delete_draft(
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<i64>,
@@ -69,14 +123,61 @@ pub async fn delete_draft(
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
 
-    if deleted {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(BoardApiError::not_found(
+    let Some(draft) = deleted else {
+        return Err(BoardApiError::not_found(
             "draft_not_found",
             "Draft not found.",
-        ))
+        ));
+    };
+
+    if let Some(stored_file) = draft.stored_file {
+        let data_dir = context.data_dir.clone();
+        let project_id = draft.project_id;
+        let cleanup = task::spawn_blocking(move || {
+            remove_managed_draft_file(&data_dir, &project_id, &stored_file);
+        })
+        .await;
+        if let Err(err) = cleanup {
+            warn!(%err, draft_id = id, "managed draft file cleanup task failed");
+        }
     }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn resolve_draft_content_path(
+    store: &SqliteStore,
+    data_dir: &std::path::Path,
+    draft_id: DraftId,
+) -> Result<PathBuf, (StatusCode, &'static str)> {
+    let draft = store
+        .get_board_draft(draft_id)
+        .map_err(|err| {
+            error!(%err, draft_id = draft_id.as_i64(), "failed to load draft for content serving");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load draft.")
+        })?
+        .ok_or((StatusCode::NOT_FOUND, "Draft not found."))?;
+
+    if let Some(stored_file) = draft.stored_file.as_deref() {
+        return resolve_managed_draft_path(data_dir, &draft.project_id, stored_file);
+    }
+
+    let project = store
+        .get_project(&draft.project_id)
+        .map_err(|err| {
+            error!(
+                %err,
+                project_id = draft.project_id.as_str(),
+                "failed to load project for draft content serving"
+            );
+            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load project.")
+        })?
+        .ok_or((StatusCode::NOT_FOUND, "Project not found."))?;
+    if project.source_kind != ProjectSourceKind::Local {
+        return Err((StatusCode::NOT_FOUND, "Draft file not found."));
+    }
+    let rel = validate_relative_file_path(&draft.file_path)?;
+    resolve_file_under_root(&project.root_path, rel)
 }
 
 async fn create_draft(
@@ -158,7 +259,8 @@ fn rejected_draft(rejection: BoardDraftRejection) -> BoardApiError {
         BoardDraftRejection::FilePathHasNul
         | BoardDraftRejection::FilePathAbsolute
         | BoardDraftRejection::FilePathHasBackslash
-        | BoardDraftRejection::FilePathHasUnsafeSegment => "unsafe_draft_file_path",
+        | BoardDraftRejection::FilePathHasUnsafeSegment
+        | BoardDraftRejection::StoredFileInvalid => "unsafe_draft_file_path",
         BoardDraftRejection::AuthorTooLong => "draft_author_too_long",
         BoardDraftRejection::FeedbackBlank => "empty_draft_feedback",
         BoardDraftRejection::FeedbackTooLong => "draft_feedback_too_long",

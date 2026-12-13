@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod attach_draft;
 mod types;
 
 use std::collections::HashMap;
@@ -14,27 +15,31 @@ use beamshift_core::board::{
     validate_board_title,
 };
 use beamshift_core::board_comment::{NewTaskComment, TaskCommentId, TaskCommentRejection};
+use beamshift_core::board_draft::{BoardDraftRejection, DraftKindParseError};
 use beamshift_core::board_evidence::{
     NewTaskEvidence, TaskEvidenceKind, TaskEvidenceKindParseError, TaskEvidenceRejection,
 };
 use beamshift_core::board_request::{NewTaskRequest, TaskRequestRejection, TaskRequestStatus};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal};
+use beamshift_daemon::client::DaemonClientError;
 use beamshift_store::{StoreError, TaskWriteRefusal};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tokio::task;
 use tracing::error;
 
+use crate::draft_storage;
 use crate::routes::ServerContext;
+use crate::vm_files::VmFileFailure;
 
 use types::{
     AddCommentArgs, AddEvidenceArgs, CommentOutput, CreateMilestoneArgs, CreateRequestArgs,
     CreateTaskArgs, DraftOutput, EvidenceOutput, GetOverviewArgs, GetTaskArgs, MilestoneOutput,
     MoveTaskStatusArgs, OverviewOutput, OverviewTaskOutput, RelationOutput, RequestOutput,
     SnippetOutput, SubtaskOutput, TaskDetailOutput, TaskMutationOutput, UpdateMilestoneArgs,
-    UpdateTaskArgs, schema_add_comment, schema_add_evidence, schema_create_milestone,
-    schema_create_request, schema_create_task, schema_get_overview, schema_get_task,
-    schema_move_task_status, schema_update_milestone, schema_update_task,
+    UpdateTaskArgs, schema_add_comment, schema_add_evidence, schema_attach_draft,
+    schema_create_milestone, schema_create_request, schema_create_task, schema_get_overview,
+    schema_get_task, schema_move_task_status, schema_update_milestone, schema_update_task,
 };
 pub use types::{CallToolResult, ToolDefinition};
 
@@ -53,6 +58,7 @@ enum BoardTool {
     AddComment,
     AddEvidence,
     CreateRequest,
+    AttachDraft,
     CreateMilestone,
     UpdateMilestone,
 }
@@ -117,6 +123,12 @@ impl BoardTool {
             reply_only_description: None,
         },
         BoardToolSpec {
+            tool: Self::AttachDraft,
+            name: "board_attach_draft",
+            description: "Attach a design or technical draft file from the workspace or VM to an authorized task for review.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
             tool: Self::CreateMilestone,
             name: "board_create_milestone",
             description: "Create a new milestone on this project board.",
@@ -140,8 +152,9 @@ impl BoardTool {
             Self::AddComment => &Self::SPECS[5],
             Self::AddEvidence => &Self::SPECS[6],
             Self::CreateRequest => &Self::SPECS[7],
-            Self::CreateMilestone => &Self::SPECS[8],
-            Self::UpdateMilestone => &Self::SPECS[9],
+            Self::AttachDraft => &Self::SPECS[8],
+            Self::CreateMilestone => &Self::SPECS[9],
+            Self::UpdateMilestone => &Self::SPECS[10],
         }
     }
 
@@ -168,6 +181,7 @@ impl BoardTool {
             }
             Self::AddEvidence => principal.has_permission(McpPermission::BoardEvidenceWrite),
             Self::CreateRequest => principal.has_permission(McpPermission::BoardRequestsCreate),
+            Self::AttachDraft => principal.has_permission(McpPermission::BoardDraftsWrite),
             Self::CreateMilestone | Self::UpdateMilestone => {
                 principal.has_permission(McpPermission::BoardMilestonesWrite)
             }
@@ -191,6 +205,7 @@ impl BoardTool {
             Self::AddComment => schema_add_comment(reply_only),
             Self::AddEvidence => schema_add_evidence(),
             Self::CreateRequest => schema_create_request(),
+            Self::AttachDraft => schema_attach_draft(),
             Self::CreateMilestone => schema_create_milestone(),
             Self::UpdateMilestone => schema_update_milestone(),
         };
@@ -221,16 +236,23 @@ enum ToolCallError {
     InvalidStatus(TaskStatusParseError),
     InvalidTrack(TaskTrackParseError),
     InvalidEvidenceKind(TaskEvidenceKindParseError),
+    InvalidDraftKind(DraftKindParseError),
     Title(BoardTextRejection),
     Description(BoardTextRejection),
     Author(AuthorLabelRejection),
     Comment(TaskCommentRejection),
     Evidence(TaskEvidenceRejection),
     Request(TaskRequestRejection),
+    Draft(BoardDraftRejection),
+    DraftFile(attach_draft::DraftFileError),
+    DaemonLookup(DaemonClientError),
+    SessionTabNotFound,
+    VmFile(VmFileFailure),
     NoFieldsToUpdate,
     ReplyRequiresParentComment,
     TrackNotAllowedForCreate(TaskTrack),
     TrackNotAllowedForUpdate(TaskTrack),
+    CreateStatusNotAllowed(TaskStatus),
     TargetStatusNotAllowed(TaskStatus),
     TaskNotFound,
     Store(StoreError),
@@ -246,6 +268,15 @@ impl ToolCallError {
             }
             Self::SerializeOutput(err) => {
                 error!(%err, "failed to serialize MCP tool output");
+            }
+            Self::DraftFile(attach_draft::DraftFileError::ReadIo(err)) => {
+                error!(%err, "failed to read draft source file");
+            }
+            Self::DraftFile(attach_draft::DraftFileError::WriteIo(err)) => {
+                error!(%err, "failed to write managed draft file");
+            }
+            Self::DaemonLookup(err) => {
+                error!(%err, "failed to query terminal daemon for MCP session");
             }
             Self::Store(err) if is_unexpected_store_error(err) => {
                 error!(%err, "MCP board storage operation failed");
@@ -297,6 +328,10 @@ impl fmt::Display for ToolCallError {
                 formatter,
                 "{err}. Evidence kind must be one of: command, file, link, note."
             ),
+            Self::InvalidDraftKind(err) => write!(
+                formatter,
+                "{err}. Draft kind must be one of: design, technical."
+            ),
             Self::Title(BoardTextRejection::Empty) => formatter.write_str("Title cannot be empty."),
             Self::Title(BoardTextRejection::TooLong { max_chars }) => {
                 write!(formatter, "Title must be at most {max_chars} characters.")
@@ -314,6 +349,13 @@ impl fmt::Display for ToolCallError {
             Self::Comment(err) => err.fmt(formatter),
             Self::Evidence(err) => err.fmt(formatter),
             Self::Request(err) => err.fmt(formatter),
+            Self::Draft(err) => err.fmt(formatter),
+            Self::DraftFile(err) => err.fmt(formatter),
+            Self::DaemonLookup(_) => formatter.write_str("Failed to look up terminal session."),
+            Self::SessionTabNotFound => {
+                formatter.write_str("Terminal tab for this session was not found.")
+            }
+            Self::VmFile(failure) => format_vm_file_failure(*failure, formatter),
             Self::NoFieldsToUpdate => formatter.write_str("No fields specified to update."),
             Self::ReplyRequiresParentComment => formatter.write_str(
                 "Your session may only reply to existing comments (provide parent_comment_id).",
@@ -325,6 +367,10 @@ impl fmt::Display for ToolCallError {
             Self::TrackNotAllowedForUpdate(track) => write!(
                 formatter,
                 "Your session is not allowed to set task track to '{track}'."
+            ),
+            Self::CreateStatusNotAllowed(status) => write!(
+                formatter,
+                "Your session is not allowed to create tasks in status '{status}'."
             ),
             Self::TargetStatusNotAllowed(status) => write!(
                 formatter,
@@ -346,6 +392,10 @@ fn format_store_error(err: &StoreError, formatter: &mut fmt::Formatter<'_>) -> f
         StoreError::TaskWriteRefused(TaskWriteRefusal::TrackNotAllowed { id, track }) => write!(
             formatter,
             "Your session is not allowed to modify task #{id} on the '{track}' track."
+        ),
+        StoreError::TaskWriteRefused(TaskWriteRefusal::StatusNotAllowed { id, status }) => write!(
+            formatter,
+            "Your session is not allowed to modify task #{id} while its status is '{status}'."
         ),
         StoreError::TaskWriteRefused(TaskWriteRefusal::StatusTransitionNotAllowed {
             id,
@@ -369,6 +419,31 @@ fn format_store_error(err: &StoreError, formatter: &mut fmt::Formatter<'_>) -> f
             formatter.write_str("A task with sub-tasks cannot be nested.")
         }
         _ => formatter.write_str("Board storage operation failed."),
+    }
+}
+
+fn format_vm_file_failure(
+    failure: VmFileFailure,
+    formatter: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    match failure {
+        VmFileFailure::Unavailable => {
+            formatter.write_str("VM file bridge unavailable for this session.")
+        }
+        VmFileFailure::NotFound => formatter.write_str("Draft file not found in VM."),
+        VmFileFailure::NotFile => {
+            formatter.write_str("Draft file path in VM does not point to a regular file.")
+        }
+        VmFileFailure::Forbidden => formatter.write_str("Draft file cannot be read from the VM."),
+        VmFileFailure::TooLarge => write!(
+            formatter,
+            "Draft file exceeds the {} size limit.",
+            draft_storage::max_draft_size_label()
+        ),
+        VmFileFailure::Timeout => {
+            formatter.write_str("Timed out waiting to read draft file from the VM.")
+        }
+        VmFileFailure::Internal => formatter.write_str("Failed to read draft file from the VM."),
     }
 }
 
@@ -403,6 +478,9 @@ pub async fn call_tool(
         BoardTool::AddComment => handle_add_comment(context, principal, arguments).await,
         BoardTool::AddEvidence => handle_add_evidence(context, principal, arguments).await,
         BoardTool::CreateRequest => handle_create_request(context, principal, arguments).await,
+        BoardTool::AttachDraft => {
+            attach_draft::handle_attach_draft(context, principal, arguments).await
+        }
         BoardTool::CreateMilestone => handle_create_milestone(context, principal, arguments).await,
         BoardTool::UpdateMilestone => handle_update_milestone(context, principal, arguments).await,
     };
@@ -602,8 +680,8 @@ async fn handle_create_task(
         Some(raw) => parse_status(raw)?,
         None => TaskStatus::Recorded,
     };
-    if !principal.allows_target_status(status) {
-        return Err(ToolCallError::TargetStatusNotAllowed(status));
+    if !principal.allows_create_status(status) {
+        return Err(ToolCallError::CreateStatusNotAllowed(status));
     }
 
     let input = NewTask {

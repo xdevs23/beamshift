@@ -268,8 +268,10 @@ fn payload_to_dto(
 fn build_tool_presentation(name: &str, input: &str) -> ManagerToolPresentationDto {
     let category = classify_tool(name);
     let fields = serde_json::from_str::<ToolCallInputFields>(input).unwrap_or_default();
-    let board_tool = is_board_tool(name);
-    let task_id = fields.task_id.or(if board_tool { fields.id } else { None });
+    let task_board_tool = is_task_board_tool(name);
+    let task_id = fields
+        .task_id
+        .or(if task_board_tool { fields.id } else { None });
     let draft_path = fields
         .draft_path
         .as_deref()
@@ -350,9 +352,13 @@ fn build_tool_label(
             }
         }
         ManagerToolCategory::Milestone => match (name, task_id) {
-            ("create_board_task", Some(id)) => format!("Created #{id}"),
-            ("update_board_task", Some(id)) => format!("Updated #{id}"),
-            ("attach_design_draft" | "attach_draft", _) => String::from("Attached draft"),
+            ("create_board_task" | "board_create_task", Some(id)) => format!("Created #{id}"),
+            ("update_board_task" | "board_update_task", Some(id)) => format!("Updated #{id}"),
+            ("attach_design_draft" | "attach_draft" | "board_attach_draft", _) => {
+                String::from("Attached draft")
+            }
+            ("board_create_milestone", _) => String::from("Created milestone"),
+            ("board_update_milestone", _) => String::from("Updated milestone"),
             _ => humanize_tool_name(name),
         },
         ManagerToolCategory::Other | ManagerToolCategory::Unknown => humanize_tool_name(name),
@@ -388,9 +394,11 @@ fn extract_result_fields(
     tool_name: Option<&str>,
     fields: ToolResultFields,
 ) -> ExtractedResultFields {
-    let board_tool = tool_name.is_some_and(is_board_tool);
+    let task_board_tool = tool_name.is_some_and(is_task_board_tool);
     let draft_tool = tool_name.is_some_and(is_draft_tool);
-    let task_id = fields.task_id.or(if board_tool { fields.id } else { None });
+    let task_id = fields
+        .task_id
+        .or(if task_board_tool { fields.id } else { None });
     let draft_path = fields
         .draft_path
         .as_deref()
@@ -426,22 +434,37 @@ fn classify_tool(name: &str) -> ManagerToolCategory {
         "read_file" | "list_files" | "glob" | "grep" | "search_files" | "find_files" | "ls" => {
             ManagerToolCategory::Explore
         }
-        "create_board_task" | "update_board_task" | "attach_design_draft" | "attach_draft" => {
-            ManagerToolCategory::Milestone
-        }
+        "create_board_task"
+        | "update_board_task"
+        | "attach_design_draft"
+        | "attach_draft"
+        | "board_create_task"
+        | "board_update_task"
+        | "board_attach_draft"
+        | "board_create_milestone"
+        | "board_update_milestone" => ManagerToolCategory::Milestone,
         _ => ManagerToolCategory::Other,
     }
 }
 
-fn is_board_tool(name: &str) -> bool {
+fn is_task_board_tool(name: &str) -> bool {
     matches!(
         name,
-        "create_board_task" | "update_board_task" | "attach_design_draft" | "attach_draft"
+        "create_board_task"
+            | "update_board_task"
+            | "attach_design_draft"
+            | "attach_draft"
+            | "board_create_task"
+            | "board_update_task"
+            | "board_attach_draft"
     )
 }
 
 fn is_draft_tool(name: &str) -> bool {
-    matches!(name, "attach_design_draft" | "attach_draft")
+    matches!(
+        name,
+        "attach_design_draft" | "attach_draft" | "board_attach_draft"
+    )
 }
 
 fn non_empty_trimmed(raw: &str) -> Option<&str> {

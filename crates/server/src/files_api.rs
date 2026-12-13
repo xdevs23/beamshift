@@ -31,6 +31,7 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::task;
 use tokio_util::io::ReaderStream;
+use tracing::error;
 
 use crate::http_ranges::{
     FileRequestConditions, FileValidators, RangeResolution, ResolvedRange, set_header,
@@ -224,7 +225,35 @@ fn filter_check_paths(raw_paths: Vec<String>) -> Vec<String> {
     out
 }
 
-async fn resolve_tab_cwd(
+pub(crate) async fn resolve_vm_project_path(
+    context: &ServerContext,
+    vm_id: String,
+) -> Result<Option<String>, (StatusCode, &'static str)> {
+    let store = Arc::clone(&context.store);
+    task::spawn_blocking(
+        move || -> Result<Option<String>, beamshift_store::StoreError> {
+            let project_roots = load_project_roots(&store)?;
+            Ok(vms::find_running_vm(&vm_id, &project_roots).and_then(|vm| vm.project_path))
+        },
+    )
+    .await
+    .map_err(|err| {
+        error!(%err, "terminal VM lookup task failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to look up terminal VM.",
+        )
+    })?
+    .map_err(|err| {
+        error!(%err, "failed to load project roots for VM lookup");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to look up terminal VM.",
+        )
+    })
+}
+
+pub(crate) async fn resolve_tab_cwd(
     context: &ServerContext,
     tab: &TabMeta,
 ) -> Result<Option<String>, (StatusCode, &'static str)> {
@@ -237,26 +266,7 @@ async fn resolve_tab_cwd(
         return Ok(Some(workdir.to_owned()));
     }
     if let Some(vm_id) = tab.vm_id.clone() {
-        let store = Arc::clone(&context.store);
-        let vm_path = task::spawn_blocking(
-            move || -> Result<Option<String>, beamshift_store::StoreError> {
-                let project_roots = load_project_roots(&store)?;
-                Ok(vms::find_running_vm(&vm_id, &project_roots).and_then(|vm| vm.project_path))
-            },
-        )
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to look up terminal VM.",
-            )
-        })?
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to look up terminal VM.",
-            )
-        })?;
+        let vm_path = resolve_vm_project_path(context, vm_id).await?;
         if vm_path.is_some() {
             return Ok(vm_path);
         }
@@ -267,13 +277,15 @@ async fn resolve_tab_cwd(
             let id = project_id.clone();
             let project = task::spawn_blocking(move || store.get_project(&id))
                 .await
-                .map_err(|_| {
+                .map_err(|err| {
+                    error!(%err, "terminal project lookup task failed");
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Failed to look up terminal project.",
                     )
                 })?
-                .map_err(|_| {
+                .map_err(|err| {
+                    error!(%err, "failed to load project for terminal cwd lookup");
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Failed to look up terminal project.",
@@ -378,7 +390,7 @@ pub async fn serve_worktree_file(
     stream_local_file(canonical_target, force_download, &method, &headers).await
 }
 
-async fn stream_local_file(
+pub(crate) async fn stream_local_file(
     canonical_target: PathBuf,
     force_download: bool,
     method: &Method,
@@ -860,7 +872,9 @@ fn resolve_project_redirect(
     }
 }
 
-fn validate_relative_file_path(rel_path: &str) -> Result<&Path, (StatusCode, &'static str)> {
+pub(crate) fn validate_relative_file_path(
+    rel_path: &str,
+) -> Result<&Path, (StatusCode, &'static str)> {
     let trimmed = rel_path.trim_start_matches('/');
     if trimmed.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "File path cannot be empty."));
@@ -874,7 +888,7 @@ fn validate_relative_file_path(rel_path: &str) -> Result<&Path, (StatusCode, &'s
     Ok(rel)
 }
 
-fn resolve_file_under_root(
+pub(crate) fn resolve_file_under_root(
     root_path: &str,
     rel: &Path,
 ) -> Result<PathBuf, (StatusCode, &'static str)> {
@@ -958,7 +972,7 @@ fn is_preview_on_click(path: &Path) -> bool {
     )
 }
 
-fn is_inline_asset(path: &Path) -> bool {
+pub(crate) fn is_inline_asset(path: &Path) -> bool {
     if is_preview_on_click(path) {
         return true;
     }
@@ -1039,6 +1053,7 @@ fn content_type_for_path(path: &Path) -> &'static str {
         .map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("md" | "txt") => "text/plain; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
         Some("svg") => "image/svg+xml",
@@ -1057,7 +1072,7 @@ fn content_type_for_path(path: &Path) -> &'static str {
     }
 }
 
-fn text_response(status: StatusCode, message: &'static str) -> Response {
+pub(crate) fn text_response(status: StatusCode, message: &'static str) -> Response {
     (
         status,
         [

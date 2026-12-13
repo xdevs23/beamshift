@@ -9,6 +9,7 @@ use crate::project::ProjectId;
 
 pub const MAX_DRAFT_TITLE_CHARS: usize = 240;
 pub const MAX_DRAFT_FILE_PATH_CHARS: usize = 512;
+pub const MAX_DRAFT_STORED_FILE_CHARS: usize = 128;
 pub const MAX_DRAFT_AUTHOR_CHARS: usize = 120;
 pub const MAX_DRAFT_FEEDBACK_CHARS: usize = 8_000;
 
@@ -169,6 +170,7 @@ pub struct BoardDraft {
     pub kind: DraftKind,
     pub title: String,
     pub file_path: String,
+    pub stored_file: Option<String>,
     pub author: String,
     pub status: DraftStatus,
     pub feedback: String,
@@ -182,13 +184,12 @@ pub struct NewBoardDraft {
     kind: DraftKind,
     title: String,
     file_path: String,
+    stored_file: Option<String>,
     author: String,
 }
 
 impl NewBoardDraft {
     /// # Errors
-    /// Returns [`BoardDraftRejection`] if `title` or `file_path` is blank, any field is too long,
-    /// or `file_path` is not a safe project-relative path.
     pub fn new(
         kind: DraftKind,
         title: &str,
@@ -211,8 +212,16 @@ impl NewBoardDraft {
             kind,
             title: title.to_owned(),
             file_path: file_path.to_owned(),
+            stored_file: None,
             author: author.to_owned(),
         })
+    }
+
+    /// # Errors
+    pub fn with_stored_file(mut self, stored_file: &str) -> Result<Self, BoardDraftRejection> {
+        let validated = validate_stored_file_name(stored_file)?;
+        self.stored_file = Some(validated.to_owned());
+        Ok(self)
     }
 
     #[must_use]
@@ -231,9 +240,31 @@ impl NewBoardDraft {
     }
 
     #[must_use]
+    pub fn stored_file(&self) -> Option<&str> {
+        self.stored_file.as_deref()
+    }
+
+    #[must_use]
     pub fn author(&self) -> &str {
         &self.author
     }
+}
+
+/// # Errors
+pub fn validate_stored_file_name(name: &str) -> Result<&str, BoardDraftRejection> {
+    if name.is_empty()
+        || name != name.trim()
+        || name.len() > MAX_DRAFT_STORED_FILE_CHARS
+        || name.contains('\0')
+        || name.contains('/')
+        || name.contains('\\')
+        || name == "."
+        || name.contains("..")
+        || name.chars().any(char::is_control)
+    {
+        return Err(BoardDraftRejection::StoredFileInvalid);
+    }
+    Ok(name)
 }
 
 fn validate_file_path(path: &str) -> Result<&str, BoardDraftRejection> {
@@ -372,6 +403,7 @@ pub enum BoardDraftRejection {
     FilePathAbsolute,
     FilePathHasBackslash,
     FilePathHasUnsafeSegment,
+    StoredFileInvalid,
     AuthorTooLong,
     FeedbackBlank,
     FeedbackTooLong,
@@ -400,6 +432,9 @@ impl fmt::Display for BoardDraftRejection {
             }
             Self::FilePathHasUnsafeSegment => {
                 formatter.write_str("File path cannot contain empty, '.' or '..' segments.")
+            }
+            Self::StoredFileInvalid => {
+                formatter.write_str("Stored draft file name must be a single safe file name.")
             }
             Self::AuthorTooLong => write!(
                 formatter,

@@ -3,9 +3,10 @@
 use std::str::FromStr;
 
 use beamshift_core::board::{
-    BoardStore, FieldPatch, Milestone, MilestoneDependency, MilestoneDependencyId, MilestoneId,
-    MilestonePatch, NewMilestone, NewMilestoneDependency, NewTask, NewTaskRelation, ProjectBoard,
-    Task, TaskId, TaskPatch, TaskRelation, TaskRelationId, TaskStatus, TaskTrack, TaskWriteGuard,
+    BoardStore, DeletedTask, FieldPatch, Milestone, MilestoneDependency, MilestoneDependencyId,
+    MilestoneId, MilestonePatch, NewMilestone, NewMilestoneDependency, NewTask, NewTaskRelation,
+    ProjectBoard, Task, TaskId, TaskPatch, TaskRelation, TaskRelationId, TaskStatus, TaskTrack,
+    TaskWriteGuard,
 };
 use beamshift_core::board_comment::{NewTaskComment, TaskComment, TaskCommentId};
 use beamshift_core::board_draft::{BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft};
@@ -16,12 +17,13 @@ use beamshift_core::board_request::{
 use beamshift_core::project::ProjectId;
 use beamshift_core::task_snippet::{NewTaskSnippet, TaskSnippet, TaskSnippetId};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{OptionalExtension, Row, Transaction, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
 use tracing::debug;
 
 use crate::board_comments::{insert_task_comment, query_task_comments, remove_task_comment};
 use crate::board_drafts::{
-    insert_board_draft, query_board_drafts, remove_board_draft, update_board_draft_decision,
+    insert_board_draft, insert_board_draft_guarded, query_board_draft, query_board_drafts,
+    remove_board_draft, update_board_draft_decision,
 };
 use crate::board_evidence::{insert_task_evidence, query_task_evidence};
 use crate::board_relations::{
@@ -150,6 +152,10 @@ impl BoardStore for SqliteStore {
         })
     }
 
+    fn get_task(&self, id: TaskId) -> Result<Option<Task>, Self::Error> {
+        self.with_connection(move |connection| query_task_opt(connection, id))
+    }
+
     fn create_task(&self, input: &NewTask) -> Result<Task, Self::Error> {
         let now = unix_millis_now()?;
         let input = input.clone();
@@ -233,15 +239,34 @@ impl BoardStore for SqliteStore {
         })
     }
 
-    fn delete_task(&self, id: TaskId) -> Result<bool, Self::Error> {
+    fn delete_task(&self, id: TaskId) -> Result<Option<DeletedTask>, Self::Error> {
         self.transact(move |transaction| {
+            let Some(project_id) = transaction
+                .query_row(
+                    "SELECT project_id FROM tasks WHERE id = ?1;",
+                    params![id.as_i64()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|source| StoreError::Query {
+                    operation: "read task project before delete",
+                    source,
+                })?
+                .map(ProjectId::new)
+            else {
+                return Ok(None);
+            };
+            let stored_draft_files = query_task_tree_stored_draft_files(transaction, id)?;
             let deleted = transaction
                 .execute("DELETE FROM tasks WHERE id = ?1;", params![id.as_i64()])
                 .map_err(|source| StoreError::Query {
                     operation: "delete_task",
                     source,
                 })?;
-            Ok(deleted > 0)
+            Ok((deleted > 0).then_some(DeletedTask {
+                project_id,
+                stored_draft_files,
+            }))
         })
     }
 
@@ -304,6 +329,10 @@ impl BoardStore for SqliteStore {
         self.transact(move |transaction| remove_task_snippet(transaction, id))
     }
 
+    fn get_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error> {
+        self.transact(move |transaction| query_board_draft(transaction, id))
+    }
+
     fn create_board_draft(
         &self,
         target: DraftTarget,
@@ -312,6 +341,20 @@ impl BoardStore for SqliteStore {
         let now = unix_millis_now()?;
         let input = input.clone();
         self.transact(move |transaction| insert_board_draft(transaction, target, &input, now))
+    }
+
+    fn create_board_draft_guarded(
+        &self,
+        task_id: TaskId,
+        input: &NewBoardDraft,
+        guard: &TaskWriteGuard,
+    ) -> Result<BoardDraft, Self::Error> {
+        let now = unix_millis_now()?;
+        let input = input.clone();
+        let guard = guard.clone();
+        self.transact(move |transaction| {
+            insert_board_draft_guarded(transaction, task_id, &input, &guard, now)
+        })
     }
 
     fn decide_board_draft(
@@ -326,7 +369,7 @@ impl BoardStore for SqliteStore {
         })
     }
 
-    fn delete_board_draft(&self, id: DraftId) -> Result<bool, Self::Error> {
+    fn delete_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error> {
         self.transact(move |transaction| remove_board_draft(transaction, id))
     }
 
@@ -633,6 +676,16 @@ pub(crate) fn ensure_task_writable(
     Ok(())
 }
 
+pub(crate) fn fetch_guarded_task(
+    transaction: &Transaction<'_>,
+    task_id: TaskId,
+    guard: &TaskWriteGuard,
+) -> Result<Task, StoreError> {
+    let task = fetch_task(transaction, task_id)?;
+    enforce_task_write_guard(&task, guard, None)?;
+    Ok(task)
+}
+
 fn enforce_task_write_guard(
     task: &Task,
     guard: &TaskWriteGuard,
@@ -650,14 +703,19 @@ fn enforce_task_write_guard(
         }
         .into());
     }
-    if let Some(to) = target_status
-        && let Some(ref allowed_sources) = guard.allowed_source_statuses
+    if let Some(ref allowed_sources) = guard.allowed_source_statuses
         && !allowed_sources.contains(&task.status)
     {
-        return Err(TaskWriteRefusal::StatusTransitionNotAllowed {
-            id: task.id.as_i64(),
-            from: task.status,
-            to,
+        return Err(match target_status {
+            Some(to) => TaskWriteRefusal::StatusTransitionNotAllowed {
+                id: task.id.as_i64(),
+                from: task.status,
+                to,
+            },
+            None => TaskWriteRefusal::StatusNotAllowed {
+                id: task.id.as_i64(),
+                status: task.status,
+            },
         }
         .into());
     }
@@ -731,8 +789,8 @@ fn fetch_milestone(
         .ok_or(StoreError::MilestoneNotFound { id: id.as_i64() })
 }
 
-fn fetch_task(transaction: &Transaction<'_>, id: TaskId) -> Result<Task, StoreError> {
-    let raw = transaction
+fn query_task_opt(connection: &Connection, id: TaskId) -> Result<Option<Task>, StoreError> {
+    let raw = connection
         .query_row(
             "SELECT id, project_id, parent_task_id, milestone_id, title, description, status,
                     track, created_at, updated_at
@@ -745,9 +803,50 @@ fn fetch_task(transaction: &Transaction<'_>, id: TaskId) -> Result<Task, StoreEr
         .map_err(|source| StoreError::Query {
             operation: "fetch_task",
             source,
-        })?
-        .ok_or(StoreError::TaskNotFound { id: id.as_i64() })?;
-    parse_raw_task(raw)
+        })?;
+    raw.map(parse_raw_task).transpose()
+}
+
+fn fetch_task(transaction: &Transaction<'_>, id: TaskId) -> Result<Task, StoreError> {
+    query_task_opt(transaction, id)?.ok_or(StoreError::TaskNotFound { id: id.as_i64() })
+}
+
+fn query_task_tree_stored_draft_files(
+    transaction: &Transaction<'_>,
+    root_task_id: TaskId,
+) -> Result<Vec<String>, StoreError> {
+    let mut stmt = transaction
+        .prepare(
+            "WITH RECURSIVE doomed_tasks(id) AS (
+                 SELECT ?1
+                 UNION ALL
+                 SELECT t.id FROM tasks t JOIN doomed_tasks d ON t.parent_task_id = d.id
+             )
+             SELECT stored_file
+             FROM board_drafts
+             WHERE task_id IN (SELECT id FROM doomed_tasks)
+               AND stored_file IS NOT NULL;",
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "prepare query task stored draft files",
+            source,
+        })?;
+    let rows = stmt
+        .query_map(params![root_task_id.as_i64()], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|source| StoreError::Query {
+            operation: "query task stored draft files",
+            source,
+        })?;
+    let mut stored_files = Vec::new();
+    for row in rows {
+        stored_files.push(row.map_err(|source| StoreError::Query {
+            operation: "read task stored draft file row",
+            source,
+        })?);
+    }
+    Ok(stored_files)
 }
 
 fn fetch_parent_candidate(

@@ -504,4 +504,10 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX idx_project_worktrees_project ON project_worktrees(project_id, updated_at DESC);",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(15),
+        name: "add_board_draft_stored_file",
+        sql: "ALTER TABLE board_drafts ADD COLUMN stored_file TEXT CHECK (stored_file IS NULL OR (length(trim(stored_file)) > 0 AND length(stored_file) <= 128 AND instr(stored_file, '/') = 0 AND instr(stored_file, '\\') = 0 AND instr(stored_file, '..') = 0));",
+        disables_foreign_keys: false,
+    },
 ];

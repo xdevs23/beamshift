@@ -698,6 +698,14 @@ impl McpTokenBroker {
         lock_unpoison(&self.registry).jti_by_vm.contains_key(vm_id)
     }
 
+    pub fn active_tab_for_vm(&self, vm_id: &str) -> Option<TabId> {
+        let reg = lock_unpoison(&self.registry);
+        let jti = reg.jti_by_vm.get(vm_id)?;
+        reg.by_jti
+            .get(jti)
+            .map(|session| session.active_tab.clone())
+    }
+
     pub fn authenticate(&self, bearer_token: &str) -> Result<McpPrincipal, McpAuthError> {
         let principal = verify_jwt(&self.signing_key, bearer_token)?;
         let active = {

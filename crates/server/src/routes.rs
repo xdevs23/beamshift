@@ -252,6 +252,10 @@ fn board_routes() -> Router<Arc<ServerContext>> {
             post(board_drafts_api::create_milestone_draft),
         )
         .route(
+            "/api/drafts/{id}/content",
+            get(board_drafts_api::serve_draft_content),
+        )
+        .route(
             "/api/drafts/{id}/decide",
             post(board_drafts_api::decide_draft),
         )

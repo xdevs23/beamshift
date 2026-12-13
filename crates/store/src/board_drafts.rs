@@ -2,15 +2,37 @@
 
 use std::str::FromStr;
 
-use beamshift_core::board::{MilestoneId, TaskId};
+use beamshift_core::board::{MilestoneId, TaskId, TaskStatus, TaskWriteGuard};
 use beamshift_core::board_draft::{
     BoardDraft, DraftDecision, DraftId, DraftKind, DraftStatus, DraftTarget, NewBoardDraft,
 };
 use beamshift_core::project::ProjectId;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
-use crate::StoreError;
+use crate::board::fetch_guarded_task;
 use crate::error::StoredValueError;
+use crate::{StoreError, TaskWriteRefusal};
+
+pub(crate) fn query_board_draft(
+    transaction: &Transaction<'_>,
+    id: DraftId,
+) -> Result<Option<BoardDraft>, StoreError> {
+    let raw = transaction
+        .query_row(
+            "SELECT id, project_id, task_id, milestone_id, kind, title, file_path, stored_file,
+                    author, status, feedback, created_at, updated_at, decided_at
+             FROM board_drafts
+             WHERE id = ?1;",
+            params![id.as_i64()],
+            read_raw_draft_row,
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "get_board_draft",
+            source,
+        })?;
+    raw.map(parse_raw_draft).transpose()
+}
 
 pub(crate) fn insert_board_draft(
     transaction: &Transaction<'_>,
@@ -19,13 +41,47 @@ pub(crate) fn insert_board_draft(
     now: i64,
 ) -> Result<BoardDraft, StoreError> {
     let project_id = read_target_project(transaction, target)?;
+    insert_board_draft_for_project(transaction, project_id, target, input, now)
+}
+
+pub(crate) fn insert_board_draft_guarded(
+    transaction: &Transaction<'_>,
+    task_id: TaskId,
+    input: &NewBoardDraft,
+    guard: &TaskWriteGuard,
+    now: i64,
+) -> Result<BoardDraft, StoreError> {
+    let task = fetch_guarded_task(transaction, task_id, guard)?;
+    if task.status == TaskStatus::Done {
+        return Err(TaskWriteRefusal::StatusNotAllowed {
+            id: task.id.as_i64(),
+            status: task.status,
+        }
+        .into());
+    }
+    insert_board_draft_for_project(
+        transaction,
+        guard.project_id.clone(),
+        DraftTarget::Task(task_id),
+        input,
+        now,
+    )
+}
+
+fn insert_board_draft_for_project(
+    transaction: &Transaction<'_>,
+    project_id: ProjectId,
+    target: DraftTarget,
+    input: &NewBoardDraft,
+    now: i64,
+) -> Result<BoardDraft, StoreError> {
     let inserted = transaction
         .execute(
             "INSERT INTO board_drafts (
-                 project_id, task_id, milestone_id, kind, title, file_path, author, status,
-                 feedback, created_at, updated_at, decided_at
+                 project_id, task_id, milestone_id, kind, title, file_path, stored_file, author,
+                 status, feedback, created_at, updated_at, decided_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, NULL);",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, NULL);",
             params![
                 project_id.as_str(),
                 target.task_id().map(TaskId::as_i64),
@@ -33,6 +89,7 @@ pub(crate) fn insert_board_draft(
                 input.kind().as_str(),
                 input.title(),
                 input.file_path(),
+                input.stored_file(),
                 input.author(),
                 DraftStatus::Waiting.as_str(),
                 now,
@@ -58,6 +115,7 @@ pub(crate) fn insert_board_draft(
         kind: input.kind(),
         title: input.title().to_owned(),
         file_path: input.file_path().to_owned(),
+        stored_file: input.stored_file().map(str::to_owned),
         author: input.author().to_owned(),
         status: DraftStatus::Waiting,
         feedback: String::new(),
@@ -92,28 +150,16 @@ pub(crate) fn update_board_draft_decision(
     if updated != 1 {
         return Err(StoreError::DraftNotFound { id: id.as_i64() });
     }
-    let raw = transaction
-        .query_row(
-            "SELECT id, project_id, task_id, milestone_id, kind, title, file_path, author, status,
-                    feedback, created_at, updated_at, decided_at
-             FROM board_drafts
-             WHERE id = ?1;",
-            params![id.as_i64()],
-            read_raw_draft_row,
-        )
-        .optional()
-        .map_err(|source| StoreError::Query {
-            operation: "read decided board draft",
-            source,
-        })?
-        .ok_or(StoreError::DraftNotFound { id: id.as_i64() })?;
-    parse_raw_draft(raw)
+    query_board_draft(transaction, id)?.ok_or(StoreError::DraftNotFound { id: id.as_i64() })
 }
 
 pub(crate) fn remove_board_draft(
     transaction: &Transaction<'_>,
     id: DraftId,
-) -> Result<bool, StoreError> {
+) -> Result<Option<BoardDraft>, StoreError> {
+    let Some(existing) = query_board_draft(transaction, id)? else {
+        return Ok(None);
+    };
     let deleted = transaction
         .execute(
             "DELETE FROM board_drafts WHERE id = ?1;",
@@ -123,7 +169,7 @@ pub(crate) fn remove_board_draft(
             operation: "delete_board_draft",
             source,
         })?;
-    Ok(deleted > 0)
+    Ok((deleted > 0).then_some(existing))
 }
 
 pub(crate) fn query_board_drafts(
@@ -132,8 +178,8 @@ pub(crate) fn query_board_drafts(
 ) -> Result<Vec<BoardDraft>, StoreError> {
     let mut stmt = transaction
         .prepare(
-            "SELECT id, project_id, task_id, milestone_id, kind, title, file_path, author, status,
-                    feedback, created_at, updated_at, decided_at
+            "SELECT id, project_id, task_id, milestone_id, kind, title, file_path, stored_file,
+                    author, status, feedback, created_at, updated_at, decided_at
              FROM board_drafts
              WHERE project_id = ?1
              ORDER BY id DESC;",
@@ -197,6 +243,7 @@ struct RawDraftRow {
     kind: String,
     title: String,
     file_path: String,
+    stored_file: Option<String>,
     author: String,
     status: String,
     feedback: String,
@@ -214,12 +261,13 @@ fn read_raw_draft_row(row: &Row<'_>) -> rusqlite::Result<RawDraftRow> {
         kind: row.get(4)?,
         title: row.get(5)?,
         file_path: row.get(6)?,
-        author: row.get(7)?,
-        status: row.get(8)?,
-        feedback: row.get(9)?,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
-        decided_at: row.get(12)?,
+        stored_file: row.get(7)?,
+        author: row.get(8)?,
+        status: row.get(9)?,
+        feedback: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+        decided_at: row.get(13)?,
     })
 }
 
@@ -242,6 +290,7 @@ fn parse_raw_draft(raw: RawDraftRow) -> Result<BoardDraft, StoreError> {
         kind,
         title: raw.title,
         file_path: raw.file_path,
+        stored_file: raw.stored_file,
         author: raw.author,
         status,
         feedback: raw.feedback,

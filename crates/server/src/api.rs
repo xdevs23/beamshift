@@ -29,6 +29,7 @@ use tokio::task;
 use tracing::{error, warn};
 use uuid::Uuid;
 
+use crate::draft_storage;
 use crate::fs_browse::{self, FsBrowseError};
 use crate::git_repos;
 use crate::routes::ServerContext;
@@ -442,12 +443,15 @@ pub async fn delete_project(
         let removed = store
             .delete_project(&project_id)
             .map_err(ApiError::from_store)?;
-        if removed && project.source_kind == ProjectSourceKind::ManagedGit {
-            git_repos::remove_managed_project_dirs(
-                &data_dir,
-                &project.id,
-                std::path::Path::new(&project.root_path),
-            );
+        if removed {
+            draft_storage::remove_project_drafts_dir(&data_dir, &project.id);
+            if project.source_kind == ProjectSourceKind::ManagedGit {
+                git_repos::remove_managed_project_dirs(
+                    &data_dir,
+                    &project.id,
+                    std::path::Path::new(&project.root_path),
+                );
+            }
         }
         Ok(removed)
     })

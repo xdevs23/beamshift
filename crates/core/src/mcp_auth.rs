@@ -70,6 +70,7 @@ pub enum McpPermission {
     BoardEvidenceWrite,
     BoardRequestsRead,
     BoardRequestsCreate,
+    BoardDraftsWrite,
 }
 
 impl McpPermission {
@@ -90,6 +91,7 @@ impl McpPermission {
             Self::BoardEvidenceWrite => "board:evidence:write",
             Self::BoardRequestsRead => "board:requests:read",
             Self::BoardRequestsCreate => "board:requests:create",
+            Self::BoardDraftsWrite => "board:drafts:write",
         }
     }
 }
@@ -144,6 +146,7 @@ impl FromStr for McpPermission {
             "board:evidence:write" => Ok(Self::BoardEvidenceWrite),
             "board:requests:read" => Ok(Self::BoardRequestsRead),
             "board:requests:create" => Ok(Self::BoardRequestsCreate),
+            "board:drafts:write" => Ok(Self::BoardDraftsWrite),
             other => Err(McpPermissionParseError {
                 raw: other.to_owned(),
             }),
@@ -153,14 +156,20 @@ impl FromStr for McpPermission {
 
 const MANUAL_SESSION_PERMISSIONS: &[McpPermission] = &[
     McpPermission::BoardTasksRead,
+    McpPermission::BoardTasksCreate,
+    McpPermission::BoardTasksEditFields,
     McpPermission::BoardTasksMoveStatus,
+    McpPermission::BoardTasksSetTrack,
     McpPermission::BoardMilestonesRead,
+    McpPermission::BoardMilestonesWrite,
     McpPermission::BoardCommentsRead,
+    McpPermission::BoardCommentsCreate,
     McpPermission::BoardCommentsReply,
     McpPermission::BoardEvidenceRead,
     McpPermission::BoardEvidenceWrite,
     McpPermission::BoardRequestsRead,
     McpPermission::BoardRequestsCreate,
+    McpPermission::BoardDraftsWrite,
 ];
 
 const PROJECT_MANAGER_PERMISSIONS: &[McpPermission] = &[
@@ -177,17 +186,32 @@ const PROJECT_MANAGER_PERMISSIONS: &[McpPermission] = &[
     McpPermission::BoardEvidenceRead,
     McpPermission::BoardRequestsRead,
     McpPermission::BoardRequestsCreate,
+    McpPermission::BoardDraftsWrite,
 ];
 
-const MANUAL_TRACKS: &[TaskTrack] = &[TaskTrack::Manual];
+const ORCHESTRATED_AGENT_PERMISSIONS: &[McpPermission] = &[
+    McpPermission::BoardTasksRead,
+    McpPermission::BoardTasksMoveStatus,
+    McpPermission::BoardMilestonesRead,
+    McpPermission::BoardCommentsRead,
+    McpPermission::BoardCommentsReply,
+    McpPermission::BoardEvidenceRead,
+    McpPermission::BoardEvidenceWrite,
+    McpPermission::BoardRequestsRead,
+    McpPermission::BoardRequestsCreate,
+];
 
-const MANUAL_ACTIVE_STATUSES: &[TaskStatus] = &[
+const ORCHESTRATED_TRACKS: &[TaskTrack] = &[TaskTrack::Orchestrated];
+
+const ACTIVE_MOVE_STATUSES: &[TaskStatus] = &[
     TaskStatus::Ready,
     TaskStatus::InProgress,
     TaskStatus::InReview,
 ];
 
-const MANAGER_OPEN_STATUSES: &[TaskStatus] = &[
+const RECORDED_ONLY_CREATE_STATUSES: &[TaskStatus] = &[TaskStatus::Recorded];
+
+const OPEN_DRAFT_STATUSES: &[TaskStatus] = &[
     TaskStatus::Recorded,
     TaskStatus::Ready,
     TaskStatus::InProgress,
@@ -198,6 +222,7 @@ const MANAGER_OPEN_STATUSES: &[TaskStatus] = &[
 pub enum McpRole {
     ManualSession,
     ProjectManager,
+    OrchestratedAgent,
 }
 
 impl McpRole {
@@ -206,6 +231,7 @@ impl McpRole {
         match self {
             Self::ManualSession => "manual_session",
             Self::ProjectManager => "project_manager",
+            Self::OrchestratedAgent => "orchestrated_agent",
         }
     }
 
@@ -214,30 +240,41 @@ impl McpRole {
         match self {
             Self::ManualSession => MANUAL_SESSION_PERMISSIONS,
             Self::ProjectManager => PROJECT_MANAGER_PERMISSIONS,
+            Self::OrchestratedAgent => ORCHESTRATED_AGENT_PERMISSIONS,
         }
     }
 
     #[must_use]
     pub const fn default_allowed_tracks(self) -> &'static [TaskTrack] {
         match self {
-            Self::ManualSession => MANUAL_TRACKS,
-            Self::ProjectManager => TaskTrack::ALL,
+            Self::ManualSession | Self::ProjectManager => TaskTrack::ALL,
+            Self::OrchestratedAgent => ORCHESTRATED_TRACKS,
         }
     }
 
     #[must_use]
     pub const fn default_allowed_source_statuses(self) -> &'static [TaskStatus] {
         match self {
-            Self::ManualSession => MANUAL_ACTIVE_STATUSES,
-            Self::ProjectManager => MANAGER_OPEN_STATUSES,
+            Self::ManualSession | Self::ProjectManager | Self::OrchestratedAgent => {
+                ACTIVE_MOVE_STATUSES
+            }
         }
     }
 
     #[must_use]
     pub const fn default_allowed_target_statuses(self) -> &'static [TaskStatus] {
         match self {
-            Self::ManualSession => MANUAL_ACTIVE_STATUSES,
-            Self::ProjectManager => MANAGER_OPEN_STATUSES,
+            Self::ManualSession | Self::ProjectManager | Self::OrchestratedAgent => {
+                ACTIVE_MOVE_STATUSES
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn default_allowed_create_statuses(self) -> &'static [TaskStatus] {
+        match self {
+            Self::ManualSession | Self::ProjectManager => RECORDED_ONLY_CREATE_STATUSES,
+            Self::OrchestratedAgent => &[],
         }
     }
 }
@@ -268,6 +305,7 @@ impl FromStr for McpRole {
         match raw {
             "manual_session" => Ok(Self::ManualSession),
             "project_manager" => Ok(Self::ProjectManager),
+            "orchestrated_agent" => Ok(Self::OrchestratedAgent),
             other => Err(McpRoleParseError {
                 raw: other.to_owned(),
             }),
@@ -325,6 +363,22 @@ impl McpPrincipal {
     #[must_use]
     pub fn allows_target_status(&self, status: TaskStatus) -> bool {
         self.allowed_target_statuses.contains(&status)
+            && self
+                .role
+                .default_allowed_target_statuses()
+                .contains(&status)
+    }
+
+    #[must_use]
+    pub fn allows_create_status(&self, status: TaskStatus) -> bool {
+        self.role
+            .default_allowed_create_statuses()
+            .contains(&status)
+    }
+
+    #[must_use]
+    pub fn allows_draft_task_status(&self, status: TaskStatus) -> bool {
+        OPEN_DRAFT_STATUSES.contains(&status)
     }
 
     #[must_use]
@@ -344,6 +398,15 @@ impl McpPrincipal {
                     .copied()
                     .collect()
             }),
+        }
+    }
+
+    #[must_use]
+    pub fn draft_write_guard(&self) -> TaskWriteGuard {
+        TaskWriteGuard {
+            project_id: self.project_id.clone(),
+            allowed_tracks: self.allowed_tracks.clone(),
+            allowed_source_statuses: Some(OPEN_DRAFT_STATUSES.iter().copied().collect()),
         }
     }
 }

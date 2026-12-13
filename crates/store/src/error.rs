@@ -48,6 +48,10 @@ pub enum TaskWriteRefusal {
         id: i64,
         track: TaskTrack,
     },
+    StatusNotAllowed {
+        id: i64,
+        status: TaskStatus,
+    },
     StatusTransitionNotAllowed {
         id: i64,
         from: TaskStatus,
@@ -61,6 +65,10 @@ impl fmt::Display for TaskWriteRefusal {
             Self::TrackNotAllowed { id, track } => write!(
                 formatter,
                 "task #{id} on the '{track}' track cannot be modified by this session"
+            ),
+            Self::StatusNotAllowed { id, status } => write!(
+                formatter,
+                "task #{id} cannot be modified while in status '{status}' by this session"
             ),
             Self::StatusTransitionNotAllowed { id, from, to } => write!(
                 formatter,

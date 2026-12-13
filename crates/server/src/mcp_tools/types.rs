@@ -4,7 +4,7 @@ use beamshift_core::board::{
     FieldPatch, Milestone, MilestoneId, Task, TaskId, TaskRelation, TaskStatus, TaskTrack,
 };
 use beamshift_core::board_comment::{TaskComment, TaskCommentId};
-use beamshift_core::board_draft::BoardDraft;
+use beamshift_core::board_draft::{BoardDraft, DraftKind};
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
 use beamshift_core::board_request::TaskRequest;
 use beamshift_core::mcp_auth::McpPrincipal;
@@ -173,6 +173,15 @@ pub(crate) struct UpdateMilestoneArgs {
     pub description: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AttachDraftArgs {
+    pub task_id: i64,
+    pub kind: String,
+    pub title: String,
+    pub file_path: String,
+}
+
 #[derive(Serialize)]
 pub(crate) struct MilestoneOutput {
     pub id: i64,
@@ -265,6 +274,8 @@ impl From<&TaskSnippet> for SnippetOutput {
 #[derive(Serialize)]
 pub(crate) struct DraftOutput {
     pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<i64>,
     pub kind: &'static str,
     pub title: String,
     pub file_path: String,
@@ -279,6 +290,7 @@ impl From<&BoardDraft> for DraftOutput {
     fn from(draft: &BoardDraft) -> Self {
         Self {
             id: draft.id.as_i64(),
+            task_id: draft.target.task_id().map(TaskId::as_i64),
             kind: draft.kind.as_str(),
             title: draft.title.clone(),
             file_path: draft.file_path.clone(),
@@ -434,12 +446,25 @@ fn all_status_names() -> Vec<&'static str> {
 }
 
 fn allowed_target_status_names(principal: &McpPrincipal) -> Vec<&'static str> {
-    principal
-        .allowed_target_statuses
+    TaskStatus::ALL
         .iter()
-        .filter(|&&status| status != TaskStatus::Done)
-        .map(|status| status.as_str())
+        .copied()
+        .filter(|&status| principal.allows_target_status(status))
+        .map(TaskStatus::as_str)
         .collect()
+}
+
+fn allowed_create_status_names(principal: &McpPrincipal) -> Vec<&'static str> {
+    TaskStatus::ALL
+        .iter()
+        .copied()
+        .filter(|&status| principal.allows_create_status(status))
+        .map(TaskStatus::as_str)
+        .collect()
+}
+
+fn draft_kind_names() -> [&'static str; 2] {
+    [DraftKind::Design.as_str(), DraftKind::Technical.as_str()]
 }
 
 fn allowed_track_names(principal: &McpPrincipal) -> Vec<&'static str> {
@@ -499,7 +524,7 @@ pub(crate) fn schema_create_task(principal: &McpPrincipal) -> Value {
             "description": { "type": "string" },
             "status": {
                 "type": "string",
-                "enum": allowed_target_status_names(principal)
+                "enum": allowed_create_status_names(principal)
             },
             "track": {
                 "type": "string",
@@ -620,6 +645,23 @@ pub(crate) fn schema_update_milestone() -> Value {
             "description": { "type": "string" }
         },
         "required": ["milestone_id"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_attach_draft() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "task_id": { "type": "integer" },
+            "kind": {
+                "type": "string",
+                "enum": draft_kind_names()
+            },
+            "title": { "type": "string" },
+            "file_path": { "type": "string" }
+        },
+        "required": ["task_id", "kind", "title", "file_path"],
         "additionalProperties": false
     })
 }

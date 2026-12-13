@@ -17,6 +17,7 @@ mod change_bridge;
 mod clipboard;
 mod daemon_events;
 mod dashboard;
+mod draft_storage;
 mod error;
 mod files_api;
 mod fs_browse;

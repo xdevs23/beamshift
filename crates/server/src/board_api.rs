@@ -22,13 +22,14 @@ use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
 use beamshift_core::project::ProjectId;
 use beamshift_store::StoreError;
 use tokio::task;
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::board_comments_api::task_comment_to_record;
 use crate::board_drafts_api::board_draft_to_record;
 use crate::board_relations_api::{milestone_dependency_to_record, task_relation_to_record};
 use crate::board_requests_api::task_request_to_record;
 use crate::board_snippets_api::task_snippet_to_record;
+use crate::draft_storage::remove_managed_draft_file;
 use crate::routes::ServerContext;
 
 pub struct BoardApiError {
@@ -300,14 +301,29 @@ pub async fn delete_task(
         .map_err(|_| BoardApiError::internal("Storage task failed."))?
         .map_err(|err| BoardApiError::from_store(&err))?;
 
-    if deleted {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(BoardApiError::not_found(
+    let Some(deleted_task) = deleted else {
+        return Err(BoardApiError::not_found(
             "task_not_found",
             format!("Task #{id} not found."),
-        ))
+        ));
+    };
+
+    if !deleted_task.stored_draft_files.is_empty() {
+        let data_dir = context.data_dir.clone();
+        let project_id = deleted_task.project_id;
+        let stored_files = deleted_task.stored_draft_files;
+        let cleanup = task::spawn_blocking(move || {
+            for stored_file in &stored_files {
+                remove_managed_draft_file(&data_dir, &project_id, stored_file);
+            }
+        })
+        .await;
+        if let Err(err) = cleanup {
+            warn!(%err, task_id = id, "managed draft file cleanup task failed");
+        }
     }
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn map_patch_field<T, U>(field: PatchField<T>, map: impl FnOnce(T) -> U) -> FieldPatch<U> {

@@ -474,6 +474,10 @@ pub fn project_file_url(project_id: &str, relative_path: &str) -> String {
     format!("/api/projects/{encoded_id}/files/{encoded_path}")
 }
 
+pub fn draft_content_url(draft_id: i64) -> String {
+    format!("/api/drafts/{draft_id}/content")
+}
+
 async fn receive_json<B: Serialize, R: DeserializeOwned>(
     method: &str,
     url: &str,

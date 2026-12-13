@@ -428,6 +428,12 @@ pub struct TaskWriteGuard {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedTask {
+    pub project_id: ProjectId,
+    pub stored_draft_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTask {
     pub project_id: ProjectId,
     pub parent_task_id: Option<TaskId>,
@@ -654,6 +660,9 @@ pub trait BoardStore: Send + Sync {
     fn delete_milestone(&self, id: MilestoneId) -> Result<bool, Self::Error>;
 
     /// # Errors
+    fn get_task(&self, id: TaskId) -> Result<Option<Task>, Self::Error>;
+
+    /// # Errors
     /// Returns [`Self::Error`] if the project, milestone, or parent task is invalid or inserting fails.
     fn create_task(&self, input: &NewTask) -> Result<Task, Self::Error>;
 
@@ -668,7 +677,7 @@ pub trait BoardStore: Send + Sync {
 
     /// # Errors
     /// Returns [`Self::Error`] if deleting fails.
-    fn delete_task(&self, id: TaskId) -> Result<bool, Self::Error>;
+    fn delete_task(&self, id: TaskId) -> Result<Option<DeletedTask>, Self::Error>;
 
     /// # Errors
     /// Returns [`Self::Error`] if querying fails.
@@ -712,7 +721,9 @@ pub trait BoardStore: Send + Sync {
     fn delete_task_snippet(&self, id: TaskSnippetId) -> Result<bool, Self::Error>;
 
     /// # Errors
-    /// Returns [`Self::Error`] if the target task or milestone does not exist or inserting fails.
+    fn get_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error>;
+
+    /// # Errors
     fn create_board_draft(
         &self,
         target: DraftTarget,
@@ -720,7 +731,14 @@ pub trait BoardStore: Send + Sync {
     ) -> Result<BoardDraft, Self::Error>;
 
     /// # Errors
-    /// Returns [`Self::Error`] if the draft does not exist or updating fails.
+    fn create_board_draft_guarded(
+        &self,
+        task_id: TaskId,
+        input: &NewBoardDraft,
+        guard: &TaskWriteGuard,
+    ) -> Result<BoardDraft, Self::Error>;
+
+    /// # Errors
     fn decide_board_draft(
         &self,
         id: DraftId,
@@ -728,8 +746,7 @@ pub trait BoardStore: Send + Sync {
     ) -> Result<BoardDraft, Self::Error>;
 
     /// # Errors
-    /// Returns [`Self::Error`] if deleting fails.
-    fn delete_board_draft(&self, id: DraftId) -> Result<bool, Self::Error>;
+    fn delete_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error>;
 
     /// # Errors
     fn create_task_comment(

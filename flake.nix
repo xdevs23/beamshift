@@ -22,6 +22,8 @@
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
 
       workspaceCrates = [
+        "agent-protocol"
+        "agentd"
         "clipboard-shim"
         "contracts"
         "core"
@@ -38,6 +40,8 @@
 
       cleanWorkspaceArtifacts = ''
         for pkg in \
+          beamshift_agent_protocol beamshift-agent-protocol \
+          beamshift_agentd beamshift-agentd \
           beamshift_core beamshift-core \
           beamshift_contracts beamshift-contracts \
           beamshift_ledger beamshift-ledger \
@@ -76,6 +80,9 @@
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/wl_paste.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/wl_copy.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_vm_filesd.rs"
+          printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_mcp_stdio.rs"
+        '' else if name == "agentd" then ''
+          printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
         '' else if name == "icon-tools" then ''
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
         '' else if name == "daemon" then ''
@@ -186,6 +193,28 @@
           cp ${./Cargo.toml} "$out/Cargo.toml"
           cp ${./Cargo.lock} "$out/Cargo.lock"
           cp -r ${./crates/icon-tools} "$out/crates/icon-tools"
+        '' + pkgs.lib.concatMapStrings writeStubCrate stubMembers);
+
+      agentdSrcFor = pkgs:
+        let
+          fs = pkgs.lib.fileset;
+          realCrates = [ "contracts" "agent-protocol" "agentd" ];
+          realAgentdCrates = fs.toSource {
+            root = ./.;
+            fileset = fs.unions ([
+              ./Cargo.toml
+              ./Cargo.lock
+            ] ++ map (c: ./crates + "/${c}") realCrates);
+          };
+          stubMembers = builtins.filter (c: !(builtins.elem c realCrates)) workspaceCrates;
+        in
+        pkgs.runCommand "beamshift-agentd-src" { } (''
+          mkdir -p "$out/crates"
+          cp ${realAgentdCrates}/Cargo.toml "$out/Cargo.toml"
+          cp ${realAgentdCrates}/Cargo.lock "$out/Cargo.lock"
+          for c in ${pkgs.lib.escapeShellArgs realCrates}; do
+            cp -r "${realAgentdCrates}/crates/$c" "$out/crates/$c"
+          done
         '' + pkgs.lib.concatMapStrings writeStubCrate stubMembers);
 
       cratesWithoutWebDistFor = pkgs:
@@ -421,6 +450,68 @@
           ln -s "${pkgs.onnxruntime}/lib/"libonnxruntime* "$out/lib/"
         '';
 
+      beamshiftAgentdDepsFor = pkgs:
+        let
+          depsSrc = depsSrcFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "beamshift-agentd-deps";
+          version = "0.1.0";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.zstd
+          ];
+          configurePhase = setupCargoEnv pkgs depsSrc;
+          buildPhase = ''
+            runHook preBuild
+            cargo build --offline --frozen --release -p beamshift-agentd
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            ${cleanWorkspaceArtifacts}
+            ${packTargetCache}
+            runHook postInstall
+          '';
+        };
+
+      beamshiftAgentdFor = pkgs:
+        let
+          agentdDeps = beamshiftAgentdDepsFor pkgs;
+          agentdSrc = agentdSrcFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "beamshift-agentd";
+          version = "0.1.0";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.zstd
+          ];
+          configurePhase = ''
+            ${setupCargoEnv pkgs agentdSrc}
+            ${unpackTargetCache agentdDeps}
+          '';
+          buildPhase = ''
+            runHook preBuild
+            cargo build --offline --frozen --release -p beamshift-agentd
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            install -Dm 755 /build/target/release/beamshift-agentd "$out/bin/beamshift-agentd"
+            runHook postInstall
+          '';
+          meta.mainProgram = "beamshift-agentd";
+        };
+
       beamshiftServerDepsFor = pkgs:
         let
           depsSrc = depsSrcFor pkgs;
@@ -459,6 +550,7 @@
           nativeSrc = nativeSrcFor pkgs;
           beamshiftWeb = beamshiftWebFor pkgs;
           beamshiftFonts = beamshiftFontsFor pkgs;
+          beamshiftAgentd = beamshiftAgentdFor pkgs;
           sherpaLibDir = sherpaOnnxLibDirFor pkgs;
           hasVmLib = builtins.hasAttr system agentic-vm.lib.perSystem;
           hasVmPkgs = builtins.hasAttr system agentic-vm.packages;
@@ -498,6 +590,7 @@
               --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.git ]}" \
               --set-default BEAMSHIFT_FONTS_DIR "${beamshiftFonts}" \
               --set-default BEAMSHIFT_DAEMON_BIN "$out/bin/beamshift-daemon" \
+              --set-default BEAMSHIFT_AGENTD_BIN "${beamshiftAgentd}/bin/beamshift-agentd" \
               ${if hasVmLib then ''
               --set-default BEAMSHIFT_AGENTIC_VM_FLAKE "${self}" \
               --set-default BEAMSHIFT_VM_FLAKE_ATTR "beamshift-vm" \
@@ -516,6 +609,7 @@
       beamshiftVmFor = system: pkgs:
         let
           shim = beamshiftClipboardShimFor pkgs;
+          agentd = beamshiftAgentdFor pkgs;
           vmLib = agentic-vm.lib.perSystem.${system};
           cc10xBase = (claude-code-10x.packages.${system} or { }).claude-base or null;
           jsonFormat = pkgs.formats.json { };
@@ -543,6 +637,17 @@
               if [ -n "''${BEAMSHIFT_CLIPBOARD_HOST_FILE-}" ] && [ -r "$BEAMSHIFT_CLIPBOARD_HOST_FILE" ]; then
                 cp "$BEAMSHIFT_CLIPBOARD_HOST_FILE" "$DATA_DIR/beamshift-clipboard.json"
                 chmod 600 "$DATA_DIR/beamshift-clipboard.json"
+              fi
+            '';
+          };
+          agentdLaunchExt = pkgs.writeShellApplication {
+            name = "beamshift-agentd-launch";
+            runtimeInputs = [ pkgs.coreutils ];
+            text = ''
+              DATA_DIR="$3"
+              if [ -n "''${BEAMSHIFT_AGENTD_HOST_FILE-}" ] && [ -r "$BEAMSHIFT_AGENTD_HOST_FILE" ]; then
+                cp "$BEAMSHIFT_AGENTD_HOST_FILE" "$DATA_DIR/beamshift-agentd.json"
+                chmod 600 "$DATA_DIR/beamshift-agentd.json"
               fi
             '';
           };
@@ -611,6 +716,21 @@
               environment.HOME = "/root";
               serviceConfig = {
                 ExecStart = "${shim}/bin/beamshift-vm-filesd";
+                Restart = "always";
+                RestartSec = "2s";
+              };
+            };
+          };
+          agentdGuestModule = { ... }: {
+            environment.systemPackages = [ agentd ];
+            systemd.services.beamshift-agentd = {
+              description = "Beamshift VM agent harness daemon";
+              wantedBy = [ "multi-user.target" ];
+              after = [ "isolated-vm-setup.service" "network.target" ];
+              unitConfig.ConditionPathExists = "/run/isolated-vm-host/beamshift-agentd.json";
+              environment.HOME = "/root";
+              serviceConfig = {
+                ExecStart = "${agentd}/bin/beamshift-agentd serve";
                 Restart = "always";
                 RestartSec = "2s";
               };
@@ -720,10 +840,11 @@
           harnesses = builtins.attrNames vmLib.harnesses;
           guestModules = [
             clipboardGuestModule
+            agentdGuestModule
             beamshiftPromptGuestModule
             mcpGuestModule
           ] ++ pkgs.lib.optional (cc10xBase != null) cc10xGuestModule;
-          launchExtensions = [ clipboardLaunchExt mcpLaunchExt gitRepoLaunchExt ];
+          launchExtensions = [ clipboardLaunchExt agentdLaunchExt mcpLaunchExt gitRepoLaunchExt ];
         }).launcher;
 
       beamshiftCheckWebDepsFor = pkgs:
@@ -906,6 +1027,7 @@
             ln -s "${server}/bin/beamshift-daemon" "$out/bin/beamshift-daemon"
           '';
           beamshift-web = beamshiftWebFor pkgs;
+          beamshift-agentd = beamshiftAgentdFor pkgs;
           beamshift-clipboard-shim = beamshiftClipboardShimFor pkgs;
         } // nixpkgs.lib.optionalAttrs (builtins.hasAttr system agentic-vm.lib.perSystem) {
           beamshift-vm = beamshiftVmFor system pkgs;

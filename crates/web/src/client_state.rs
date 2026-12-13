@@ -11,6 +11,7 @@ use web_sys::Storage;
 use crate::url_state::{Stage, UrlState};
 
 const PROJECT_UI_KEY_PREFIX: &str = "beamshift:project-ui:";
+const MANAGER_DRAFT_KEY_PREFIX: &str = "beamshift:manager-draft:";
 const MANAGER_MODEL_PREFS_KEY: &str = "beamshift:manager-model-prefs";
 const MAX_RECENT_MODELS: usize = 5;
 
@@ -277,6 +278,45 @@ pub fn setup_project_ui_tracking(
             }
         });
     });
+}
+
+pub fn load_manager_draft(project_id: &str, conversation_id: Option<i64>) -> String {
+    if project_id.is_empty() {
+        return String::new();
+    }
+    local_storage()
+        .and_then(|storage| {
+            storage
+                .get_item(&manager_draft_key(project_id, conversation_id))
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_default()
+}
+
+pub fn save_manager_draft(project_id: &str, conversation_id: Option<i64>, text: &str) {
+    if project_id.is_empty() {
+        return;
+    }
+    let Some(storage) = local_storage() else {
+        return;
+    };
+    let key = manager_draft_key(project_id, conversation_id);
+    let outcome = if text.is_empty() {
+        storage.remove_item(&key)
+    } else {
+        storage.set_item(&key, text)
+    };
+    if let Err(error) = outcome {
+        leptos::logging::warn!("could not update manager draft: {error:?}");
+    }
+}
+
+fn manager_draft_key(project_id: &str, conversation_id: Option<i64>) -> String {
+    match conversation_id {
+        Some(id) => format!("{MANAGER_DRAFT_KEY_PREFIX}{project_id}:{id}"),
+        None => format!("{MANAGER_DRAFT_KEY_PREFIX}{project_id}:new"),
+    }
 }
 
 fn storage_key(project_id: &str) -> String {

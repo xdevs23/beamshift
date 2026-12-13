@@ -280,6 +280,11 @@ pub struct ForkManagerConversationResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopManagerConversationResponse {
+    pub demoted_messages: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerHarnessDto {
     pub id: ManagerHarnessId,
     pub label: String,

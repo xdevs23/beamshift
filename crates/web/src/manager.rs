@@ -20,7 +20,9 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{Element, Event, EventTarget, Node};
 
 use crate::api::{self, ClientApiError};
-use crate::client_state::{ManagerModelPrefs, ProjectUiState};
+use crate::client_state::{
+    ManagerModelPrefs, ProjectUiState, load_manager_draft, save_manager_draft,
+};
 use crate::icons::{
     IconCheck, IconChevronDown, IconChevronsDown, IconClose, IconGitFork, IconMessageSquare,
     IconPencil, IconPlus, IconQuote,
@@ -51,6 +53,12 @@ enum ThreadTarget {
     Latest,
     Selected(i64),
     NewChat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DraftKey {
+    project_id: String,
+    conversation_id: Option<i64>,
 }
 
 struct SelectionListenerGuard {
@@ -98,7 +106,6 @@ struct ResetTargets {
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
     set_sending: WriteSignal<bool>,
     set_stopping: WriteSignal<bool>,
-    draft_text: RwSignal<String>,
     quotes: RwSignal<Vec<String>>,
     attached_files: RwSignal<Vec<String>>,
     open_popover: RwSignal<ComposerPopover>,
@@ -114,6 +121,7 @@ struct ActionCtx {
     thread: ThreadSignals,
     model: ManagerModelState,
     composer: ComposerSignals,
+    draft_key: Memo<Option<DraftKey>>,
     spine_ui: SpineUiState,
     thread_target: RwSignal<ThreadTarget>,
     thread_menu_open: RwSignal<bool>,
@@ -172,7 +180,6 @@ impl ActionCtx {
             set_snapshot,
             set_sending,
             set_stopping,
-            draft_text,
             quotes,
             attached_files,
             open_popover,
@@ -194,6 +201,9 @@ impl ActionCtx {
             show_toast,
         );
 
+        let draft_key = derive_draft_key(project_id, thread_target, snapshot);
+        setup_draft_sync(draft_key, draft_text);
+
         let thread = derive_thread_signals(project_id, thread_target, snapshot);
         let composer = ComposerSignals {
             project_root,
@@ -213,6 +223,7 @@ impl ActionCtx {
             thread,
             model,
             composer,
+            draft_key,
             spine_ui,
             thread_target,
             thread_menu_open,
@@ -379,7 +390,6 @@ fn setup_project_reset(
             targets.set_snapshot.set(None);
             targets.set_sending.set(false);
             targets.set_stopping.set(false);
-            targets.draft_text.set(String::new());
             targets.quotes.set(Vec::new());
             targets.attached_files.set(Vec::new());
             targets.open_popover.set(ComposerPopover::None);
@@ -471,6 +481,64 @@ fn setup_conversation_loader(
         });
     });
     on_cleanup(move || load_conversation.stop());
+}
+
+fn derive_draft_key(
+    project_id: Memo<String>,
+    thread_target: RwSignal<ThreadTarget>,
+    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
+) -> Memo<Option<DraftKey>> {
+    Memo::new(move |_| {
+        let pid = project_id.get();
+        if pid.is_empty() {
+            return None;
+        }
+        match thread_target.get() {
+            ThreadTarget::NewChat => Some(DraftKey {
+                project_id: pid,
+                conversation_id: None,
+            }),
+            ThreadTarget::Selected(id) => Some(DraftKey {
+                project_id: pid,
+                conversation_id: Some(id),
+            }),
+            ThreadTarget::Latest => snapshot.with(|snap| {
+                let resp = snap.as_ref()?;
+                if resp
+                    .active_conversation
+                    .as_ref()
+                    .is_some_and(|conv| conv.project_id != pid)
+                {
+                    return None;
+                }
+                Some(DraftKey {
+                    project_id: pid.clone(),
+                    conversation_id: resp.active_conversation.as_ref().map(|conv| conv.id),
+                })
+            }),
+        }
+    })
+}
+
+fn setup_draft_sync(draft_key: Memo<Option<DraftKey>>, draft_text: RwSignal<String>) {
+    let sync_draft = Effect::new(move |loaded_key: Option<Option<DraftKey>>| {
+        let current_key = draft_key.get();
+        let prev_key = loaded_key.flatten();
+        if current_key != prev_key {
+            let next_text = current_key.as_ref().map_or_else(String::new, |key| {
+                load_manager_draft(&key.project_id, key.conversation_id)
+            });
+            draft_text.set(next_text);
+            draft_text.track();
+            return current_key;
+        }
+        let text = draft_text.get();
+        if let Some(key) = &current_key {
+            save_manager_draft(&key.project_id, key.conversation_id, &text);
+        }
+        current_key
+    });
+    on_cleanup(move || sync_draft.stop());
 }
 
 fn derive_thread_signals(
@@ -638,6 +706,7 @@ impl ActionCtx {
         let thread = self.thread;
         let model = self.model;
         let composer = self.composer;
+        let draft_key = self.draft_key;
         let thread_target = self.thread_target;
         let pinned_to_bottom = self.pinned_to_bottom;
         let set_sending = self.set_sending;
@@ -657,6 +726,7 @@ impl ActionCtx {
             }
             let pid = thread.project_id.get_untracked();
             let origin_thread = thread_target.get_untracked();
+            let origin_draft_key = draft_key.get_untracked();
             let h = model.harness.get_untracked();
             let m = model.model_id.get_untracked();
             let e = model.effort.get_untracked();
@@ -668,20 +738,25 @@ impl ActionCtx {
                 reasoning_effort: (e != ReasoningEffortLevel::Unknown).then_some(e),
             };
             composer.draft_text.set(String::new());
+            if let Some(key) = &origin_draft_key {
+                save_manager_draft(&key.project_id, key.conversation_id, "");
+            }
             composer.quotes.set(Vec::new());
             composer.attached_files.set(Vec::new());
             set_sending.set(true);
             composer.open_popover.set(ComposerPopover::None);
             spawn_local(async move {
                 let outcome = api::send_manager_message(&pid, &req).await;
-                if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
-                    return;
-                }
-                if set_sending.try_set(false).is_some() {
-                    return;
+                let same_project =
+                    thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+                if same_project && !set_sending.is_disposed() {
+                    set_sending.set(false);
                 }
                 match outcome {
                     Ok(resp) => {
+                        if !same_project {
+                            return;
+                        }
                         if thread_target.try_get_untracked() == Some(origin_thread) {
                             ProjectUiState::update(&pid, |state| {
                                 state.set_manager_conversation_id(Some(resp.conversation_id));
@@ -700,8 +775,24 @@ impl ActionCtx {
                         set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
                     }
                     Err(err) => {
-                        restore_composer_if_empty(composer, saved_draft, saved_quotes, saved_files);
-                        show_toast.run((err.to_string(), true));
+                        if same_project
+                            && draft_key.try_get_untracked().flatten() == origin_draft_key
+                        {
+                            restore_composer_if_empty(
+                                composer,
+                                saved_draft,
+                                saved_quotes,
+                                saved_files,
+                            );
+                        } else if let Some(key) = &origin_draft_key
+                            && !saved_draft.is_empty()
+                            && load_manager_draft(&key.project_id, key.conversation_id).is_empty()
+                        {
+                            save_manager_draft(&key.project_id, key.conversation_id, &saved_draft);
+                        }
+                        if same_project && !set_sending.is_disposed() {
+                            show_toast.run((err.to_string(), true));
+                        }
                     }
                 }
             });
@@ -710,36 +801,61 @@ impl ActionCtx {
 
     fn build_stop_callback(&self) -> Callback<()> {
         let thread = self.thread;
-        let stopping = self.composer.stopping;
+        let composer = self.composer;
+        let draft_key = self.draft_key;
         let set_stopping = self.set_stopping;
         let set_local_refresh = self.set_local_refresh;
         let show_toast = self.show_toast;
 
         Callback::new(move |()| {
-            if stopping.get_untracked() {
+            if composer.stopping.get_untracked() {
                 return;
             }
             let Some(conv) = thread.active_conversation.get_untracked() else {
                 return;
             };
             let pid = thread.project_id.get_untracked();
+            let stop_key = DraftKey {
+                project_id: pid.clone(),
+                conversation_id: Some(conv.id),
+            };
             set_stopping.set(true);
             spawn_local(async move {
                 let outcome = api::stop_manager_conversation(&pid, conv.id).await;
-                if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
-                    return;
-                }
-                if set_stopping.try_set(false).is_some() {
-                    return;
+                let same_project =
+                    thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+                let same_conversation =
+                    draft_key.try_get_untracked().flatten().as_ref() == Some(&stop_key);
+                if same_project && !set_stopping.is_disposed() {
+                    set_stopping.set(false);
                 }
                 match outcome {
-                    Ok(()) => {
-                        if set_local_refresh.is_disposed() {
-                            return;
+                    Ok(resp) => {
+                        if !resp.demoted_messages.is_empty() {
+                            let existing = if same_conversation {
+                                composer
+                                    .draft_text
+                                    .try_get_untracked()
+                                    .unwrap_or_else(|| load_manager_draft(&pid, Some(conv.id)))
+                            } else {
+                                load_manager_draft(&pid, Some(conv.id))
+                            };
+                            let merged =
+                                prepend_demoted_messages(&existing, &resp.demoted_messages);
+                            save_manager_draft(&pid, Some(conv.id), &merged);
+                            if same_conversation && !composer.draft_text.is_disposed() {
+                                composer.draft_text.set(merged);
+                            }
                         }
-                        set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                        if same_project && !set_local_refresh.is_disposed() {
+                            set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                        }
                     }
-                    Err(err) => show_toast.run((err.to_string(), true)),
+                    Err(err) => {
+                        if same_project && !set_stopping.is_disposed() {
+                            show_toast.run((err.to_string(), true));
+                        }
+                    }
                 }
             });
         })
@@ -1298,6 +1414,18 @@ fn WaitingQueueStrip(
                 </For>
             </div>
         </div>
+    }
+}
+
+fn prepend_demoted_messages(existing_draft: &str, demoted: &[String]) -> String {
+    if demoted.is_empty() {
+        return existing_draft.to_owned();
+    }
+    let joined = demoted.join("\n\n");
+    if existing_draft.trim().is_empty() {
+        joined
+    } else {
+        format!("{joined}\n\n{existing_draft}")
     }
 }
 

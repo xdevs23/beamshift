@@ -59,6 +59,24 @@ impl QueuedState {
             Self::Parked { .. } => Vec::new(),
         }
     }
+
+    #[must_use]
+    pub fn stop_batch(&self) -> (Vec<NewBlock>, Vec<String>) {
+        let records = self.records();
+        let mut batch = Vec::with_capacity(records.len() + 1);
+        let mut demoted_messages = Vec::with_capacity(records.len());
+        for record in records {
+            batch.push(NewBlock::hidden(BlockPayload::QueuedRemoved {
+                queued_block_id: BlockRef::Stored(record.block_id),
+            }));
+            demoted_messages.push(record.content.clone());
+        }
+        batch.push(NewBlock::visible(BlockPayload::Status {
+            kind: StatusKind::Interrupted,
+            detail: None,
+        }));
+        (batch, demoted_messages)
+    }
 }
 
 #[must_use]

@@ -11,11 +11,12 @@ use beamshift_contracts::{
     ApiErrorResponse, ForkManagerContinuationKind, ForkManagerContinuationRequest,
     ForkManagerConversationResponse, ManagerCatalogResponse, ManagerConversationResponse,
     ManagerConversationSettingsDto, ManagerHarnessId, ReasoningEffortLevel,
-    SendManagerMessageRequest, SendManagerMessageResponse, UpdateManagerSettingsRequest,
+    SendManagerMessageRequest, SendManagerMessageResponse, StopManagerConversationResponse,
+    UpdateManagerSettingsRequest,
 };
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, BlockRef, CasOutcome, Conversation, ConversationId,
-    ForkContinuation, LedgerStore, NewBlock, ObservedState, Role, StatusKind,
+    ForkContinuation, LedgerStore, NewBlock, ObservedState, Role,
 };
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_ledger::agency::{queued_state, send_admissible};
@@ -425,28 +426,20 @@ pub async fn fork_conversation(
 pub async fn stop_conversation(
     State(context): State<Arc<ServerContext>>,
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
-) -> Result<StatusCode, ManagerApiError> {
+) -> Result<(StatusCode, Json<StopManagerConversationResponse>), ManagerApiError> {
     let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
 
-    run_storage(&context.store, move |store| {
+    let demoted_messages = run_storage(&context.store, move |store| {
         ensure_project_exists(store, &project_id)?;
-        let conversation = load_project_conversation(store, &project_id, conv_id)?;
-        let interrupt = NewBlock::visible(BlockPayload::Status {
-            kind: StatusKind::Interrupted,
-            detail: None,
-        });
-        let ids = store
-            .append_blocks(conversation.id, &[interrupt])
-            .map_err(|err| ManagerApiError::from_store(&err))?;
-        if ids.is_empty() {
-            return Err(ManagerApiError::Storage);
-        }
-        Ok(())
+        stop_conversation_cas(store, &project_id, conv_id)
     })
     .await?;
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok((
+        StatusCode::OK,
+        Json(StopManagerConversationResponse { demoted_messages }),
+    ))
 }
 
 struct SelectionOverride {
@@ -622,9 +615,7 @@ fn append_or_queue_user_message(
     content: &str,
     selection: &SelectionOverride,
 ) -> Result<SendManagerMessageResponse, ManagerApiError> {
-    let mut attempts = 0_usize;
-    while attempts < MAX_CAS_ATTEMPTS {
-        attempts += 1;
+    for _ in 0..MAX_CAS_ATTEMPTS {
         let conversation = load_project_conversation(store, project_id, conv_id)?;
         let blocks = store
             .list_blocks(conv_id)
@@ -643,7 +634,7 @@ fn append_or_queue_user_message(
             batch.push(config_block(resolved).map_err(ManagerApiError::InvalidSelection)?);
         }
         let tail = blocks.last().map_or(0, |block| block.id.as_i64());
-        if send_admissible(&conversation, &blocks) {
+        let (queued, outcome) = if send_admissible(&conversation, &blocks) {
             let observed = ObservedState {
                 tail_block_id: tail,
                 cursor_block_id: tail,
@@ -653,59 +644,79 @@ fn append_or_queue_user_message(
                 content: content.to_owned(),
                 queued_from: None,
             }));
-            match store
-                .append_blocks_if_unchanged(conv_id, observed, &batch)
-                .map_err(|err| ManagerApiError::from_store(&err))?
-            {
-                CasOutcome::Appended(ids) => {
-                    let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
-                    return Ok(SendManagerMessageResponse {
-                        conversation_id: conv_id.as_i64(),
-                        block_id: block_id.as_i64(),
-                        queued: false,
-                    });
-                }
-                CasOutcome::Stale { .. } => {}
-            }
+            (
+                false,
+                store.append_blocks_if_unchanged(conv_id, observed, &batch),
+            )
         } else {
             batch.push(NewBlock::hidden(BlockPayload::QueuedUserMessage {
                 content: content.to_owned(),
             }));
-            if has_config_override {
-                let observed = ObservedState {
-                    tail_block_id: tail,
-                    cursor_block_id: conversation.last_processed_block_id,
-                };
-                match store
-                    .append_queued_blocks_bounded_if_unchanged(
-                        conv_id,
-                        observed,
-                        MAX_QUEUED_MESSAGES,
-                        &batch,
-                    )
-                    .map_err(|err| ManagerApiError::from_store(&err))?
-                {
-                    CasOutcome::Appended(ids) => {
-                        let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
-                        return Ok(SendManagerMessageResponse {
-                            conversation_id: conv_id.as_i64(),
-                            block_id: block_id.as_i64(),
-                            queued: true,
-                        });
-                    }
-                    CasOutcome::Stale { .. } => {}
-                }
+            let result = if has_config_override {
+                store.append_queued_blocks_bounded_if_unchanged(
+                    conv_id,
+                    observed_state(&conversation, &blocks),
+                    MAX_QUEUED_MESSAGES,
+                    &batch,
+                )
             } else {
-                let ids = store
+                store
                     .append_queued_blocks_bounded(conv_id, MAX_QUEUED_MESSAGES, &batch)
-                    .map_err(|err| ManagerApiError::from_store(&err))?;
+                    .map(CasOutcome::Appended)
+            };
+            (true, result)
+        };
+        match outcome.map_err(|err| ManagerApiError::from_store(&err))? {
+            CasOutcome::Appended(ids) => {
+                if ids.len() != batch.len() {
+                    return Err(ManagerApiError::Storage);
+                }
                 let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
                 return Ok(SendManagerMessageResponse {
                     conversation_id: conv_id.as_i64(),
                     block_id: block_id.as_i64(),
-                    queued: true,
+                    queued,
                 });
             }
+            CasOutcome::Stale { .. } => {}
+        }
+    }
+    Err(ManagerApiError::Conflict)
+}
+
+fn observed_state(conversation: &Conversation, blocks: &[Block]) -> ObservedState {
+    ObservedState {
+        tail_block_id: blocks.last().map_or(0, |block| block.id.as_i64()),
+        cursor_block_id: conversation.last_processed_block_id,
+    }
+}
+
+fn run_conversation_cas<T, F>(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    conv_id: ConversationId,
+    mut build: F,
+) -> Result<T, ManagerApiError>
+where
+    F: FnMut(&Conversation, &[Block]) -> Result<(ObservedState, Vec<NewBlock>, T), ManagerApiError>,
+{
+    for _ in 0..MAX_CAS_ATTEMPTS {
+        let conversation = load_project_conversation(store, project_id, conv_id)?;
+        let blocks = store
+            .list_blocks(conv_id)
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let (observed, batch, output) = build(&conversation, &blocks)?;
+        match store
+            .append_blocks_if_unchanged(conv_id, observed, &batch)
+            .map_err(|err| ManagerApiError::from_store(&err))?
+        {
+            CasOutcome::Appended(ids) => {
+                if ids.len() != batch.len() {
+                    return Err(ManagerApiError::Storage);
+                }
+                return Ok(output);
+            }
+            CasOutcome::Stale { .. } => {}
         }
     }
     Err(ManagerApiError::Conflict)
@@ -717,14 +728,8 @@ fn withdraw_queued_cas(
     conv_id: ConversationId,
     target_block_id: BlockId,
 ) -> Result<(), ManagerApiError> {
-    let mut attempts = 0_usize;
-    while attempts < MAX_CAS_ATTEMPTS {
-        attempts += 1;
-        let conversation = load_project_conversation(store, project_id, conv_id)?;
-        let blocks = store
-            .list_blocks(conv_id)
-            .map_err(|err| ManagerApiError::from_store(&err))?;
-        let queued = queued_state(&conversation, &blocks);
+    run_conversation_cas(store, project_id, conv_id, |conversation, blocks| {
+        let queued = queued_state(conversation, blocks);
         let is_waiting = queued
             .records()
             .iter()
@@ -734,27 +739,26 @@ fn withdraw_queued_cas(
                 block_id: target_block_id.as_i64(),
             });
         }
-        let observed = ObservedState {
-            tail_block_id: blocks.last().map_or(0, |block| block.id.as_i64()),
-            cursor_block_id: conversation.last_processed_block_id,
-        };
         let removal = NewBlock::hidden(BlockPayload::QueuedRemoved {
             queued_block_id: BlockRef::Stored(target_block_id),
         });
-        match store
-            .append_blocks_if_unchanged(conv_id, observed, &[removal])
-            .map_err(|err| ManagerApiError::from_store(&err))?
-        {
-            CasOutcome::Appended(ids) => {
-                if ids.is_empty() {
-                    return Err(ManagerApiError::Storage);
-                }
-                return Ok(());
-            }
-            CasOutcome::Stale { .. } => {}
-        }
-    }
-    Err(ManagerApiError::Conflict)
+        Ok((observed_state(conversation, blocks), vec![removal], ()))
+    })
+}
+
+fn stop_conversation_cas(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    conv_id: ConversationId,
+) -> Result<Vec<String>, ManagerApiError> {
+    run_conversation_cas(store, project_id, conv_id, |conversation, blocks| {
+        let (batch, demoted_messages) = queued_state(conversation, blocks).stop_batch();
+        Ok((
+            observed_state(conversation, blocks),
+            batch,
+            demoted_messages,
+        ))
+    })
 }
 
 fn ensure_project_exists(

@@ -15,9 +15,10 @@ use beamshift_contracts::{
     ManagerConversationSettingsDto, MilestoneDependencyRecord, MilestoneRecord,
     OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, ProjectWorktreeRecord,
     ResolveTaskRequestRequest, SendManagerMessageRequest, SendManagerMessageResponse,
-    StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
-    TaskRequestRecord, TaskSnippetRecord, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
-    UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
+    StopManagerConversationResponse, StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord,
+    TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord, UpdateManagerSettingsRequest,
+    UpdateMilestoneRequest, UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse,
+    VoiceStatusResponse,
 };
 use http::StatusCode;
 use serde::Serialize;
@@ -448,10 +449,10 @@ pub async fn fork_manager_conversation(
 pub async fn stop_manager_conversation(
     project_id: &str,
     conv_id: i64,
-) -> Result<(), ClientApiError> {
+) -> Result<StopManagerConversationResponse, ClientApiError> {
     let encoded_id = encode_path_segment(project_id);
     let url = format!("/api/projects/{encoded_id}/manager/conversations/{conv_id}/stop");
-    send_json::<()>("POST", &url, None).await
+    request_json("POST", &url).await
 }
 
 pub async fn update_manager_settings(

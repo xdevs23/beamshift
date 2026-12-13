@@ -22,7 +22,7 @@ pub use manager::{
     ManagerHarnessDto, ManagerHarnessId, ManagerModelDto, ManagerQueuedMessageDto, ManagerRole,
     ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory,
     ManagerToolPresentationDto, ReasoningEffortLevel, SendManagerMessageRequest,
-    SendManagerMessageResponse, UpdateManagerSettingsRequest,
+    SendManagerMessageResponse, StopManagerConversationResponse, UpdateManagerSettingsRequest,
 };
 
 // Product contract: bumped whenever wire messages change incompatibly between server and web client.

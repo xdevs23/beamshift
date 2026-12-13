@@ -14,11 +14,11 @@ use super::link_copy::{
     LinkCopyController, LinkCopyState, show_paste_failure, show_terminal_toast,
 };
 use super::{
-    CELL_HEIGHT_PX, CellPos, LiveTermConn, SelectionOrigin, SelectionState, TermGridState,
-    clear_grid_selection, extract_selection_text, float_to_u16, paint_canvas, send_pasted_text,
-    warn_terminal_failure, widen_to_whole_glyphs,
+    CELL_HEIGHT_PX, CellPos, LiveTermConn, PasteCtx, SelectionOrigin, SelectionState,
+    TermGridState, clear_grid_selection, extract_selection_text, float_to_u16, paint_canvas,
+    send_pasted_text, warn_terminal_failure, widen_to_whole_glyphs,
 };
-use crate::clipboard::{self, BrowserClipboard};
+use crate::clipboard;
 use crate::icons::{
     IconCheck, IconClipboardPaste, IconClose, IconCopy, IconLink, IconLoaderCircle,
 };
@@ -302,10 +302,9 @@ struct HandleDrag {
 
 #[derive(Clone, Copy)]
 struct SelectionTarget {
-    canvas_ref: NodeRef<html::Canvas>,
+    paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
-    clipboard: StoredValue<Rc<BrowserClipboard>, LocalStorage>,
     tab_id: Memo<Option<String>>,
     drag: StoredValue<Option<HandleDrag>, LocalStorage>,
     pasting: StoredValue<bool, LocalStorage>,
@@ -329,7 +328,7 @@ impl Drop for PasteInFlight {
 impl SelectionTarget {
     fn canvas_and_grid(self) -> Option<(HtmlCanvasElement, Rc<RefCell<TermGridState>>)> {
         Some((
-            self.canvas_ref.try_get_untracked().flatten()?,
+            self.paste_ctx.canvas_ref.try_get_untracked().flatten()?,
             self.grid.try_get_value()?,
         ))
     }
@@ -414,7 +413,7 @@ impl SelectionTarget {
 
     fn clear(self) {
         if let Some(grid) = self.grid.try_get_value() {
-            clear_grid_selection(self.canvas_ref, &grid);
+            clear_grid_selection(self.paste_ctx.canvas_ref, &grid);
         }
     }
 
@@ -431,8 +430,8 @@ impl SelectionTarget {
             show_terminal_toast(on_toast, "Nothing selected", false);
             return;
         };
-        self.clipboard.with_value(|cb| cb.clear_capture());
-        let canvas_ref = self.canvas_ref;
+        self.paste_ctx.clear_captured_clipboard();
+        let canvas_ref = self.paste_ctx.canvas_ref;
         spawn_local(async move {
             let Some(window) = web_sys::window() else {
                 return;
@@ -471,12 +470,12 @@ impl SelectionTarget {
                 return;
             }
         };
-        let canvas_ref = self.canvas_ref;
+        let paste_ctx = self.paste_ctx;
         let tab_id = self.tab_id;
         spawn_local(async move {
             match pending.finish().await {
                 Ok(text) if text.is_empty() => {
-                    clear_selection_if_unchanged(canvas_ref, &grid, pasted_selection);
+                    clear_selection_if_unchanged(paste_ctx.canvas_ref, &grid, pasted_selection);
                     show_terminal_toast(on_toast, "Clipboard is empty", false);
                 }
                 Ok(text) => {
@@ -484,8 +483,8 @@ impl SelectionTarget {
                         web_sys::console::debug_1(&JsValue::from_str(
                             "terminal: dropped a paste because the active tab changed",
                         ));
-                    } else if send_pasted_text(&grid, &conn, text) {
-                        clear_selection_if_unchanged(canvas_ref, &grid, pasted_selection);
+                    } else if send_pasted_text(paste_ctx, &grid, &conn, text) {
+                        clear_selection_if_unchanged(paste_ctx.canvas_ref, &grid, pasted_selection);
                     } else {
                         show_terminal_toast(on_toast, "Terminal disconnected", true);
                     }
@@ -525,18 +524,16 @@ fn css_px(
 #[component]
 pub(super) fn TouchSelectionOverlay(
     layout: RwSignal<Option<TouchSelectionLayout>>,
-    canvas_ref: NodeRef<html::Canvas>,
+    paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
-    clipboard: StoredValue<Rc<BrowserClipboard>, LocalStorage>,
     tab_id: Memo<Option<String>>,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
     let target = SelectionTarget {
-        canvas_ref,
+        paste_ctx,
         grid,
         conn,
-        clipboard,
         tab_id,
         drag: StoredValue::new_local(None),
         pasting: StoredValue::new_local(false),
@@ -649,7 +646,7 @@ fn SelectionActionBar(
                         if let Some(link) = selected_link.get_untracked() {
                             link_copy.copy_link(
                                 link,
-                                target.clipboard,
+                                target.paste_ctx.clipboard,
                                 target.tab_id,
                                 on_toast,
                                 LINK_COPIED_RESET_MS,

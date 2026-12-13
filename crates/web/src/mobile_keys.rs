@@ -157,7 +157,7 @@ impl MobileModifiers {
         Some(flags)
     }
 
-    fn try_peek(self) -> Option<ModifierFlags> {
+    pub fn try_peek(self) -> Option<ModifierFlags> {
         Some(ModifierFlags {
             ctrl: self.ctrl.try_get_untracked()?,
             alt: self.alt.try_get_untracked()?,

@@ -5,7 +5,6 @@ use std::mem;
 use std::rc::Rc;
 
 use js_sys::Reflect;
-use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -15,7 +14,7 @@ use crate::timer::BrowserTimer;
 
 use super::path_cache::{PathScanScheduler, probe_touch_selection_at_cell};
 use super::{
-    AttachedEventListener, CellPos, LiveTermConn, TermGridState, client_point_to_cell,
+    AttachedEventListener, CellPos, LiveTermConn, PasteCtx, TermGridState, client_point_to_cell,
     float_to_u32, inspect_interactive_link_at, link_hit_bounds, paint_canvas, send_scroll_steps,
     touch_selection, warn_terminal_failure, word_cells_at,
 };
@@ -73,6 +72,7 @@ type TouchHandler = fn(&TouchGesture, &TouchEvent);
 #[derive(Clone)]
 struct TouchGesture {
     canvas: HtmlCanvasElement,
+    paste_ctx: PasteCtx,
     grid: Rc<RefCell<TermGridState>>,
     conn: Rc<RefCell<Option<LiveTermConn>>>,
     long_press: Rc<RefCell<LongPressTimer>>,
@@ -130,15 +130,16 @@ impl LongPressTimer {
 }
 
 pub(super) fn install_touch_gesture_listeners(
-    canvas_ref: NodeRef<html::Canvas>,
+    paste_ctx: PasteCtx,
     grid: Rc<RefCell<TermGridState>>,
     conn: Rc<RefCell<Option<LiveTermConn>>>,
     path_scanner: Rc<RefCell<PathScanScheduler>>,
 ) {
-    canvas_ref.on_load(move |canvas| {
+    paste_ctx.canvas_ref.on_load(move |canvas| {
         let long_press = LongPressTimer::new_shared(&canvas, &grid, &path_scanner);
         let gesture = TouchGesture {
             canvas,
+            paste_ctx,
             grid,
             conn,
             long_press,
@@ -304,7 +305,7 @@ impl TouchGesture {
             )
         };
         if steps != 0 {
-            send_scroll_steps(modes, steps, cell, 0, &self.conn);
+            send_scroll_steps(modes, steps, cell, 0, self.paste_ctx, &self.conn);
         }
     }
 

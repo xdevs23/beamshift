@@ -9,6 +9,7 @@ use beamshift_contracts::{
     TermSpan,
 };
 use js_sys::{Function, Reflect};
+use leptos::attr::custom::custom_attribute;
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::closure::Closure;
@@ -30,9 +31,10 @@ use crate::mobile_keys::{
 };
 use crate::theme::ThemeMode;
 use crate::timer::BrowserTimer;
-use crate::voice::VoiceController;
+use crate::voice::{VoiceController, VoicePhase};
 
 mod canvas_cursor;
+mod input_sink;
 mod link_context_menu;
 mod link_copy;
 mod osc52_copy;
@@ -43,6 +45,7 @@ mod touch_selection;
 mod window_clipboard_events;
 
 use canvas_cursor::CanvasCursorState;
+use input_sink::{CompositionMode, InputSinkState, SinkAction};
 use link_context_menu::{LinkContextMenuOverlay, LinkContextMenuState};
 use osc52_copy::Osc52ClipboardWriter;
 use path_cache::{PathCheckState, PathScanScheduler, probe_candidates, probe_tap_at_cell};
@@ -58,8 +61,6 @@ const CELL_HEIGHT_PX: f64 = 18.0;
 const BASELINE_OFFSET_PX: f64 = 14.0;
 const FALLBACK_CELL_WIDTH_PX: f64 = 7.0;
 const WHEEL_PIXELS_PER_STEP: f64 = 36.0;
-// Zero-width space sentinel keeps mobile soft keyboards able to emit Backspace on empty input.
-const INPUT_SENTINEL: &str = "\u{200b}";
 const TERM_INITIAL_RETRY_MS: u32 = 300;
 const TERM_MAX_RETRY_MS: u32 = 5_000;
 const TERM_CONNECT_DEADLINE_MS: i32 = 8_000;
@@ -175,6 +176,17 @@ struct TermGridState {
 }
 
 impl TermGridState {
+    fn new_shared(
+        touch_selection_layout: RwSignal<Option<TouchSelectionLayout>>,
+    ) -> StoredValue<Rc<RefCell<Self>>, LocalStorage> {
+        let canvas_cursor = CanvasCursorState::new();
+        canvas_cursor.track_shift_key();
+        StoredValue::new_local(Rc::new(RefCell::new(Self::new(
+            touch_selection_layout,
+            canvas_cursor,
+        ))))
+    }
+
     fn new(
         touch_selection_layout: RwSignal<Option<TouchSelectionLayout>>,
         canvas_cursor: CanvasCursorState,
@@ -260,17 +272,17 @@ struct PasteCtx {
     canvas_ref: NodeRef<html::Canvas>,
     paste_ref: NodeRef<html::Div>,
     armed_paste: StoredValue<Rc<Cell<Option<PasteMode>>>, LocalStorage>,
-    composing: StoredValue<Rc<Cell<bool>>, LocalStorage>,
+    input_sink: StoredValue<Rc<RefCell<InputSinkState>>, LocalStorage>,
     clipboard: StoredValue<Rc<BrowserClipboard>, LocalStorage>,
 }
 
 impl PasteCtx {
-    fn new(canvas_ref: NodeRef<html::Canvas>, paste_ref: NodeRef<html::Div>) -> Self {
+    fn new() -> Self {
         Self {
-            canvas_ref,
-            paste_ref,
+            canvas_ref: NodeRef::<html::Canvas>::new(),
+            paste_ref: NodeRef::<html::Div>::new(),
             armed_paste: StoredValue::new_local(Rc::new(Cell::new(None))),
-            composing: StoredValue::new_local(Rc::new(Cell::new(false))),
+            input_sink: StoredValue::new_local(Rc::new(RefCell::new(InputSinkState::default()))),
             clipboard: StoredValue::new_local(Rc::new(BrowserClipboard::default())),
         }
     }
@@ -297,6 +309,26 @@ impl PasteCtx {
         self.clipboard
             .try_with_value(|cb| cb.clear_capture())
             .unwrap_or_default();
+    }
+
+    fn begin_composition(self) {
+        input_sink::begin_composition(self.input_sink);
+    }
+
+    fn reset_input_sink(self) {
+        input_sink::reset_sink(self.input_sink, self.paste_ref);
+    }
+
+    fn reset_input_sink_if_dirty(self) {
+        input_sink::reset_sink_if_dirty(self.input_sink, self.paste_ref);
+    }
+
+    fn focus_preserving_active(self) {
+        input_sink::focus_preserving_active(self.input_sink, self.paste_ref);
+    }
+
+    fn reset_and_focus(self) {
+        input_sink::reset_and_focus(self.input_sink, self.paste_ref);
     }
 }
 
@@ -493,58 +525,51 @@ pub fn TerminalStage(
     voice: VoiceController,
     attachments: AttachmentController,
 ) -> impl IntoView {
-    let canvas_ref = NodeRef::<html::Canvas>::new();
-    let paste_ref = NodeRef::<html::Div>::new();
-    let paste_ctx = PasteCtx::new(canvas_ref, paste_ref);
+    let paste_ctx = PasteCtx::new();
     let modifiers = MobileModifiers::new();
     let (keys_collapsed, set_keys_collapsed) = signal(false);
     let touch_selection_layout = RwSignal::new(Option::<TouchSelectionLayout>::None);
     let link_context_menu = RwSignal::new(Option::<LinkContextMenuState>::None);
-    let canvas_cursor = CanvasCursorState::new();
-    canvas_cursor.track_shift_key();
-    let grid = StoredValue::new_local(Rc::new(RefCell::new(TermGridState::new(
-        touch_selection_layout,
-        canvas_cursor,
-    ))));
+    let grid = TermGridState::new_shared(touch_selection_layout);
     let conn = StoredValue::new_local(Rc::new(RefCell::new(Option::<LiveTermConn>::None)));
-    let (exited_code, set_exited_code) = signal(Option::<i32>::None);
-    let (hovered_url, set_hovered_url) = signal(Option::<String>::None);
-    let (term_retry_rev, set_term_retry_rev) = signal(0_u64);
-    let ui = TermUiSignals {
-        exited_code: set_exited_code,
-        hovered_url: set_hovered_url,
-        retry_rev: set_term_retry_rev,
-        link_context_menu,
-    };
+    let ui = TermStageUi::new(link_context_menu);
     let (reconnect, path_scanner) = setup_terminal_effects(
         tab_id,
         theme,
-        (reconnect_rev, term_retry_rev),
+        (reconnect_rev, ui.retry_rev),
         paste_ctx,
         grid,
         conn,
-        ui,
+        ui.signals,
     );
 
-    resync_canvas_when_keys_toggle(keys_collapsed, canvas_ref, grid, conn);
+    resync_canvas_when_keys_toggle(keys_collapsed, paste_ctx.canvas_ref, grid, conn);
+    reset_sink_on_voice_activity(voice, paste_ctx);
 
-    let on_focus_change = Callback::new(build_focus_handler(canvas_ref, grid));
+    let on_focus_change = Callback::new(build_focus_handler(paste_ctx.canvas_ref, grid));
 
     let on_mobile_key = Callback::new(move |action: MobileKeyAction| {
-        handle_mobile_extra_key(action, modifiers, canvas_ref, grid, conn);
+        handle_mobile_extra_key(action, paste_ctx, modifiers, grid, conn);
     });
 
-    let file_drop =
-        connect_attachment_input(attachments, tab_id, grid, conn, reconnect, ui.retry_rev);
+    let file_drop = connect_attachment_input(
+        attachments,
+        tab_id,
+        paste_ctx,
+        grid,
+        conn,
+        reconnect,
+        ui.signals.retry_rev,
+    );
 
     view! {
         <main
             class="fixed top-0 left-0 right-0 bottom-[var(--kb-inset,0px)] z-[1] flex flex-col bg-term-bg overscroll-contain max-md:pb-[64px] [@media(pointer:coarse)]:pb-[64px] [[data-kb=open]_&]:pb-0"
             on:click=move |_| {
                 on_backdrop_click.run(());
-                handle_stage_click(canvas_ref, paste_ref, grid);
+                handle_stage_click(paste_ctx, grid);
             }
-            on:mouseup=move |event| handle_mouse_up(&event, canvas_ref, grid, conn)
+            on:mouseup=move |event| handle_mouse_up(&event, paste_ctx, grid, conn)
             on:dragenter=move |event| file_drop.handle_drag_enter(&event)
             on:dragover=move |event| FileDropZone::handle_drag_over(&event)
             on:dragleave=move |event| file_drop.handle_drag_leave(&event)
@@ -567,18 +592,17 @@ pub fn TerminalStage(
                         path_scanner=path_scanner
                         tab_id=tab_id
                         on_backdrop_click=on_backdrop_click
-                        hovered_url=hovered_url
-                        set_hovered_url=set_hovered_url
+                        hovered_url=ui.hovered_url
+                        set_hovered_url=ui.signals.hovered_url
                         link_context_menu=link_context_menu
                         on_focus_change=on_focus_change
                     />
                     <TerminalSelectionOverlays
                         touch_layout=touch_selection_layout
                         link_menu=link_context_menu
-                        canvas_ref=canvas_ref
+                        paste_ctx=paste_ctx
                         grid=grid
                         conn=conn
-                        clipboard=paste_ctx.clipboard
                         tab_id=tab_id
                         on_toast=on_toast
                     />
@@ -593,9 +617,35 @@ pub fn TerminalStage(
                 attachments=attachments
                 active_tab_id=tab_id
             />
-            <TerminalOverlays hovered_url=hovered_url exited_code=exited_code />
+            <TerminalOverlays hovered_url=ui.hovered_url exited_code=ui.exited_code />
             <FileDropOverlay active=file_drop.active />
         </main>
+    }
+}
+
+struct TermStageUi {
+    exited_code: ReadSignal<Option<i32>>,
+    hovered_url: ReadSignal<Option<String>>,
+    retry_rev: ReadSignal<u64>,
+    signals: TermUiSignals,
+}
+
+impl TermStageUi {
+    fn new(link_context_menu: RwSignal<Option<LinkContextMenuState>>) -> Self {
+        let (exited_code, set_exited_code) = signal(Option::<i32>::None);
+        let (hovered_url, set_hovered_url) = signal(Option::<String>::None);
+        let (retry_rev, set_retry_rev) = signal(0_u64);
+        Self {
+            exited_code,
+            hovered_url,
+            retry_rev,
+            signals: TermUiSignals {
+                exited_code: set_exited_code,
+                hovered_url: set_hovered_url,
+                retry_rev: set_retry_rev,
+                link_context_menu,
+            },
+        }
     }
 }
 
@@ -603,28 +653,26 @@ pub fn TerminalStage(
 fn TerminalSelectionOverlays(
     touch_layout: RwSignal<Option<TouchSelectionLayout>>,
     link_menu: RwSignal<Option<LinkContextMenuState>>,
-    canvas_ref: NodeRef<html::Canvas>,
+    paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
-    clipboard: StoredValue<Rc<BrowserClipboard>, LocalStorage>,
     tab_id: Memo<Option<String>>,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
     view! {
         <TouchSelectionOverlay
             layout=touch_layout
-            canvas_ref=canvas_ref
+            paste_ctx=paste_ctx
             grid=grid
             conn=conn
-            clipboard=clipboard
             tab_id=tab_id
             on_toast=on_toast
         />
         <LinkContextMenuOverlay
             menu=link_menu
+            paste_ctx=paste_ctx
             grid=grid
             conn=conn
-            clipboard=clipboard
             tab_id=tab_id
             on_toast=on_toast
         />
@@ -661,9 +709,23 @@ fn resync_canvas_when_keys_toggle(
     });
 }
 
+fn reset_sink_on_voice_activity(voice: VoiceController, paste_ctx: PasteCtx) {
+    let voice_reset = Effect::new(move |was_dictating: Option<bool>| {
+        let dictating = voice
+            .phase
+            .with(|phase| matches!(phase, VoicePhase::Listening | VoicePhase::Finishing));
+        if dictating || was_dictating == Some(true) {
+            paste_ctx.reset_input_sink_if_dirty();
+        }
+        dictating
+    });
+    on_cleanup(move || voice_reset.stop());
+}
+
 fn connect_attachment_input(
     attachments: AttachmentController,
     tab_id: Memo<Option<String>>,
+    paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
     reconnect: StoredValue<Rc<RefCell<TermReconnectState>>, LocalStorage>,
@@ -676,7 +738,7 @@ fn connect_attachment_input(
                 .zip(conn.try_get_value())
                 .zip(reconnect.try_get_value())
                 .is_some_and(|((grid, conn), reconnect)| {
-                    queue_or_send_pasted_text(&reconnect, &grid, &conn, retry_rev, paths)
+                    queue_or_send_pasted_text(paste_ctx, &reconnect, &grid, &conn, retry_rev, paths)
                 })
     }));
     FileDropZone::new(attachments, tab_id)
@@ -697,7 +759,6 @@ fn TerminalCanvas(
     on_focus_change: Callback<bool>,
 ) -> impl IntoView {
     let canvas_ref = paste_ctx.canvas_ref;
-    let paste_ref = paste_ctx.paste_ref;
     let canvas_cursor = grid.with_value(|state| state.borrow().canvas_cursor);
     view! {
         <canvas
@@ -714,10 +775,10 @@ fn TerminalCanvas(
             on:keyup=move |_| handle_keyup_event(paste_ctx, grid, conn)
             on:copy=move |event| handle_copy_event(&event, grid)
             on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
-            on:wheel=move |event| handle_wheel_event(&event, canvas_ref, grid, conn)
-            on:mousedown=move |event| handle_mouse_down(&event, canvas_ref, paste_ref, grid, conn)
+            on:wheel=move |event| handle_wheel_event(&event, paste_ctx, grid, conn)
+            on:mousedown=move |event| handle_mouse_down(&event, paste_ctx, grid, conn)
             on:mousemove=move |event| {
-                handle_mouse_move(&event, canvas_ref, grid, conn, path_scanner, set_hovered_url);
+                handle_mouse_move(&event, paste_ctx, grid, conn, path_scanner, set_hovered_url);
             }
             on:mouseleave=move |_| handle_mouse_leave(canvas_ref, grid, set_hovered_url)
             on:click=move |event| {
@@ -796,19 +857,22 @@ fn TerminalInputSink(
             inputmode="text"
             enterkeyhint="send"
             autocapitalize="off"
+            {..custom_attribute("autocorrect", "off")}
+            {..custom_attribute("autocomplete", "off")}
             spellcheck="false"
             aria-label="Live VM terminal input"
             tabindex="0"
             on:keydown=move |event| handle_keydown_event(&event, paste_ctx, modifiers, grid, conn)
             on:keyup=move |_| handle_keyup_event(paste_ctx, grid, conn)
             on:input=move |event| handle_input_event(&event, paste_ctx, modifiers, grid, conn)
-            on:compositionstart=move |_| paste_ctx.composing.with_value(|flag| flag.set(true))
+            on:compositionstart=move |_| paste_ctx.begin_composition()
             on:compositionend=move |_| handle_composition_end(paste_ctx, modifiers, grid, conn)
             on:copy=move |event| handle_copy_event(&event, grid)
             on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
             on:focus=move |_| notify_focus_change(on_focus_change, true)
             on:blur=move |_| {
                 paste_ctx.disarm_paste();
+                paste_ctx.reset_input_sink();
                 notify_focus_change(on_focus_change, false);
             }
         />
@@ -946,7 +1010,7 @@ fn setup_terminal_effects(
     install_resize_listener(canvas_ref, Rc::clone(&grid_rc), Rc::clone(&conn_rc));
     observe_canvas_size(canvas_ref, Rc::clone(&grid_rc), Rc::clone(&conn_rc));
     touch_gesture::install_touch_gesture_listeners(
-        canvas_ref,
+        paste_ctx,
         Rc::clone(&grid_rc),
         Rc::clone(&conn_rc),
         path_scanner.get_value(),
@@ -987,18 +1051,10 @@ fn reset_terminal_for_tab_switch(
     path_scanner.with_value(|state| state.borrow_mut().cancel());
     grid.with_value(|state| state.borrow_mut().path_checks.reset_for_tab(next_tab));
     paste_ctx.clear_captured_clipboard();
+    paste_ctx.reset_input_sink();
     if is_touch_primary() {
         blur_terminal_input(paste_ctx.paste_ref);
     }
-}
-
-fn focus_terminal_input(paste_ref: NodeRef<html::Div>) {
-    let Some(sink) = paste_ref.try_get_untracked().flatten() else {
-        return;
-    };
-    reset_input_sink(&sink);
-    let _focused = sink.focus();
-    place_caret_at_end(&sink);
 }
 
 fn blur_terminal_input(paste_ref: NodeRef<html::Div>) {
@@ -1013,52 +1069,21 @@ fn is_touch_primary() -> bool {
         .is_some_and(|query| query.matches())
 }
 
-fn reset_input_sink(sink: &HtmlElement) {
-    if sink.get_attribute("autocorrect").is_none() {
-        let _ac = sink.set_attribute("autocorrect", "off");
-        let _am = sink.set_attribute("autocomplete", "off");
-    }
-    if sink.text_content().as_deref() != Some(INPUT_SENTINEL) {
-        sink.set_text_content(Some(INPUT_SENTINEL));
-    }
-}
-
-fn place_caret_at_end(sink: &HtmlElement) {
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    let Ok(sel_val) = Reflect::get(&window, &JsValue::from_str("getSelection"))
-        .and_then(JsCast::dyn_into::<Function>)
-        .and_then(|func| func.call0(&window))
-    else {
-        return;
-    };
-    if sel_val.is_null() || sel_val.is_undefined() {
-        return;
-    }
-    let Some(text_node) = sink.first_child() else {
-        return;
-    };
-    if let Ok(collapse_fn) = Reflect::get(&sel_val, &JsValue::from_str("collapse"))
-        .and_then(JsCast::dyn_into::<Function>)
-    {
-        let _collapsed = collapse_fn.call2(&sel_val, &text_node, &JsValue::from_f64(1.0));
-    }
-}
-
 fn handle_mobile_extra_key(
     action: MobileKeyAction,
+    paste_ctx: PasteCtx,
     modifiers: MobileModifiers,
-    canvas_ref: NodeRef<html::Canvas>,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
     let (key, mods) = match action {
         MobileKeyAction::Tap(MobileExtraKey::Ctrl) => {
+            paste_ctx.reset_input_sink_if_dirty();
             modifiers.toggle_ctrl();
             return;
         }
         MobileKeyAction::Tap(MobileExtraKey::Alt) => {
+            paste_ctx.reset_input_sink_if_dirty();
             modifiers.toggle_alt();
             return;
         }
@@ -1075,8 +1100,8 @@ fn handle_mobile_extra_key(
         })
     };
     if let Some(data) = encoded {
-        clear_selection_if_present(canvas_ref, grid);
-        send_terminal_message(conn, &TermClientMessage::Input { data });
+        clear_selection_if_present(paste_ctx.canvas_ref, grid);
+        send_terminal_message(paste_ctx, conn, &TermClientMessage::Input { data });
     }
 }
 
@@ -1125,8 +1150,6 @@ fn schedule_canvas_resync(
         window.set_timeout_with_callback_and_timeout_and_arguments_0(settled.unchecked_ref(), 300);
 }
 
-/// The browser also fires input and composition events while removing the sink mid-composition,
-/// possibly after the stage owner is disposed, so these handlers read every owned handle fallibly.
 fn handle_input_event(
     event: &Event,
     paste_ctx: PasteCtx,
@@ -1134,36 +1157,38 @@ fn handle_input_event(
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
-    let Some(composing) = paste_ctx.composing.try_with_value(|flag| flag.get()) else {
+    let Some(state) = paste_ctx.input_sink.try_get_value() else {
         return;
     };
-    if composing {
-        return;
-    }
-    let input_type = Reflect::get(event, &JsValue::from_str("inputType"))
-        .ok()
-        .and_then(|val| val.as_string())
-        .unwrap_or_default();
-    if input_type == "insertFromPaste" {
-        return;
-    }
-
-    let Some(raw) = drain_input_sink(paste_ctx.paste_ref) else {
+    let Some(latched) = modifiers.try_peek() else {
         return;
     };
-    if input_type == "deleteContentBackward" || raw.is_empty() {
-        send_sink_input(paste_ctx.canvas_ref, modifiers, grid, conn, |mods| {
-            String::from(if mods.alt { "\x1b\x7f" } else { "\x7f" })
-        });
+    let Some(sink) = paste_ctx.paste_ref.try_get_untracked().flatten() else {
         return;
-    }
-    if matches!(input_type.as_str(), "insertLineBreak" | "insertParagraph") {
-        send_sink_input(paste_ctx.canvas_ref, modifiers, grid, conn, |mods| {
-            String::from(if mods.alt { "\x1b\r" } else { "\r" })
-        });
+    };
+    let raw_dom = sink.text_content().unwrap_or_default();
+    let input_event = input_sink::read_input_event(event);
+    let composition_mode = if is_touch_primary() {
+        CompositionMode::Live
+    } else {
+        CompositionMode::Deferred
+    };
+    let Some(action) =
+        state
+            .borrow_mut()
+            .apply_input(&raw_dom, input_event, composition_mode, latched)
+    else {
         return;
-    }
-    send_sink_text(paste_ctx.canvas_ref, modifiers, grid, conn, &raw);
+    };
+    execute_sink_action(
+        action,
+        latched,
+        &sink,
+        paste_ctx.canvas_ref,
+        modifiers,
+        grid,
+        conn,
+    );
 }
 
 fn handle_composition_end(
@@ -1172,56 +1197,69 @@ fn handle_composition_end(
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
-    let Some(()) = paste_ctx.composing.try_with_value(|flag| flag.set(false)) else {
+    let Some(state) = paste_ctx.input_sink.try_get_value() else {
         return;
     };
-    let Some(raw) = drain_input_sink(paste_ctx.paste_ref) else {
+    let Some(latched) = modifiers.try_peek() else {
         return;
     };
-    send_sink_text(paste_ctx.canvas_ref, modifiers, grid, conn, &raw);
+    let Some(sink) = paste_ctx.paste_ref.try_get_untracked().flatten() else {
+        state.borrow_mut().clear();
+        return;
+    };
+    let raw_dom = sink.text_content().unwrap_or_default();
+    let Some(action) = state.borrow_mut().apply_composition_end(&raw_dom, latched) else {
+        return;
+    };
+    execute_sink_action(
+        action,
+        latched,
+        &sink,
+        paste_ctx.canvas_ref,
+        modifiers,
+        grid,
+        conn,
+    );
 }
 
-/// Returns the text typed into the sink and restores the sentinel the next keystroke edits.
-fn drain_input_sink(paste_ref: NodeRef<html::Div>) -> Option<String> {
-    let sink = paste_ref.try_get_untracked().flatten()?;
-    let raw = sink.text_content().unwrap_or_default();
-    reset_input_sink(&sink);
-    place_caret_at_end(&sink);
-    Some(raw)
-}
-
-fn send_sink_text(
+fn execute_sink_action(
+    action: SinkAction,
+    latched: ModifierFlags,
+    sink: &HtmlElement,
     canvas_ref: NodeRef<html::Canvas>,
     modifiers: MobileModifiers,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
-    raw: &str,
 ) {
-    let cleaned = raw
-        .replace(INPUT_SENTINEL, "")
-        .replace("\r\n", "\r")
-        .replace('\n', "\r");
-    if !cleaned.is_empty() {
-        send_sink_input(canvas_ref, modifiers, grid, conn, |mods| {
-            apply_mobile_modifiers(cleaned, mods)
-        });
+    let should_reset_dom = action.should_reset_dom();
+    if action.has_payload() {
+        send_sink_input(action, latched, canvas_ref, modifiers, grid, conn);
+    }
+    if should_reset_dom {
+        input_sink::reset_dom_to_sentinel(sink);
     }
 }
 
 fn send_sink_input(
+    action: SinkAction,
+    latched: ModifierFlags,
     canvas_ref: NodeRef<html::Canvas>,
     modifiers: MobileModifiers,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
-    encode: impl FnOnce(ModifierFlags) -> String,
 ) {
     let (Some(grid), Some(conn)) = (grid.try_get_value(), conn.try_get_value()) else {
         return;
     };
-    let Some(mods) = modifiers.try_take() else {
-        return;
+    let mods = if action.consumes_modifiers(latched) {
+        let Some(taken) = modifiers.try_take() else {
+            return;
+        };
+        taken
+    } else {
+        ModifierFlags::default()
     };
-    let data = encode(mods);
+    let data = action.encode_pty_input(mods);
     grid.borrow_mut().path_checks.clear_pending_tap_open();
     clear_grid_selection(canvas_ref, &grid);
     send_or_report_dropped(&conn, &TermClientMessage::Input { data });
@@ -1280,7 +1318,7 @@ fn handle_keydown_event(
         event.stop_propagation();
         grid.with_value(|state| state.borrow_mut().path_checks.clear_pending_tap_open());
         clear_selection_if_present(paste_ctx.canvas_ref, grid);
-        send_terminal_message(conn, &TermClientMessage::Input { data: encoded });
+        send_terminal_message(paste_ctx, conn, &TermClientMessage::Input { data: encoded });
     }
 }
 
@@ -1299,7 +1337,7 @@ fn clear_grid_selection(canvas_ref: NodeRef<html::Canvas>, grid: &RefCell<TermGr
 }
 
 fn await_native_paste(paste_ctx: PasteCtx, mode: PasteMode) {
-    focus_terminal_input(paste_ctx.paste_ref);
+    paste_ctx.reset_and_focus();
     paste_ctx.arm_paste(mode);
 }
 
@@ -1311,14 +1349,15 @@ fn handle_keyup_event(
     match paste_ctx.take_armed_paste() {
         Some(PasteMode::CaptureForAgent) => {
             paste_ctx.clear_captured_clipboard();
-            send_agent_paste_key(conn);
+            send_agent_paste_key(paste_ctx, conn);
         }
-        Some(PasteMode::DirectPtyText) => paste_clipboard_text(grid, conn),
+        Some(PasteMode::DirectPtyText) => paste_clipboard_text(paste_ctx, grid, conn),
         None => {}
     }
 }
 
 fn paste_clipboard_text(
+    paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
@@ -1336,7 +1375,7 @@ fn paste_clipboard_text(
     spawn_local(async move {
         match pending.finish().await {
             Ok(text) => {
-                if !text.is_empty() && !send_pasted_text(&grid, &conn, text) {
+                if !text.is_empty() && !send_pasted_text(paste_ctx, &grid, &conn, text) {
                     report_dropped_message();
                 }
             }
@@ -1345,8 +1384,12 @@ fn paste_clipboard_text(
     });
 }
 
-fn send_agent_paste_key(conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>) {
+fn send_agent_paste_key(
+    paste_ctx: PasteCtx,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+) {
     send_terminal_message(
+        paste_ctx,
         conn,
         &TermClientMessage::Input {
             data: String::from("\x16"),
@@ -1377,12 +1420,12 @@ fn handle_paste_event(
         .take_armed_paste()
         .unwrap_or(PasteMode::DirectPtyText);
     event.prevent_default();
-    focus_terminal_input(paste_ctx.paste_ref);
+    paste_ctx.reset_and_focus();
     if mode == PasteMode::CaptureForAgent {
         paste_ctx
             .clipboard
             .with_value(|cb| cb.capture_from_paste_event(event));
-        send_agent_paste_key(conn);
+        send_agent_paste_key(paste_ctx, conn);
         return;
     }
     let Some(text) = event
@@ -1392,16 +1435,18 @@ fn handle_paste_event(
     else {
         return;
     };
-    if !send_pasted_text(&grid.get_value(), &conn.get_value(), text) {
+    if !send_pasted_text(paste_ctx, &grid.get_value(), &conn.get_value(), text) {
         report_dropped_message();
     }
 }
 
 fn send_pasted_text(
+    paste_ctx: PasteCtx,
     grid: &RefCell<TermGridState>,
     conn: &RefCell<Option<LiveTermConn>>,
     text: String,
 ) -> bool {
+    paste_ctx.reset_input_sink_if_dirty();
     send_to_live_conn(conn, &pasted_text_input(&grid.borrow(), text))
 }
 
@@ -1418,21 +1463,20 @@ fn pasted_text_input(
 }
 
 fn handle_stage_click(
-    canvas_ref: NodeRef<html::Canvas>,
-    paste_ref: NodeRef<html::Div>,
+    paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
 ) {
-    let dismissed = canvas_ref.get_untracked().is_some_and(|canvas| {
+    let dismissed = paste_ctx.canvas_ref.get_untracked().is_some_and(|canvas| {
         grid.with_value(|state| touch_selection::dismiss_held(&canvas, state))
     });
     if !dismissed {
-        focus_terminal_input(paste_ref);
+        paste_ctx.focus_preserving_active();
     }
 }
 
 fn handle_wheel_event(
     event: &WheelEvent,
-    canvas_ref: NodeRef<html::Canvas>,
+    paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
@@ -1442,7 +1486,8 @@ fn handle_wheel_event(
     let (modes, steps, cell) = grid.with_value(|state| {
         let mut guard = state.borrow_mut();
         let steps = consume_wheel_steps(event, &mut guard.wheel_accum_y);
-        let pos = canvas_ref
+        let pos = paste_ctx
+            .canvas_ref
             .get_untracked()
             .map_or(CellPos { row: 0, col: 0 }, |canvas| {
                 event_to_cell(&canvas, &guard, event.client_x(), event.client_y())
@@ -1455,7 +1500,7 @@ fn handle_wheel_event(
     }
 
     let mod_bits = mouse_mod_bits(event.shift_key(), event.alt_key(), event.ctrl_key());
-    send_scroll_steps(modes, steps, cell, mod_bits, &conn.get_value());
+    send_scroll_steps(modes, steps, cell, mod_bits, paste_ctx, &conn.get_value());
 }
 
 fn send_scroll_steps(
@@ -1463,6 +1508,7 @@ fn send_scroll_steps(
     steps: i32,
     cell: CellPos,
     mod_bits: u8,
+    paste_ctx: PasteCtx,
     conn: &Rc<RefCell<Option<LiveTermConn>>>,
 ) {
     let count = usize::try_from(steps.unsigned_abs()).unwrap_or(1);
@@ -1491,6 +1537,9 @@ fn send_scroll_steps(
         TermClientMessage::Scroll { delta: steps }
     };
 
+    if matches!(msg, TermClientMessage::Input { .. }) {
+        paste_ctx.reset_input_sink_if_dirty();
+    }
     send_or_report_dropped(conn, &msg);
 }
 
@@ -1539,12 +1588,11 @@ fn inspect_interactive_link_at(
 
 fn handle_mouse_down(
     event: &MouseEvent,
-    canvas_ref: NodeRef<html::Canvas>,
-    paste_ref: NodeRef<html::Div>,
+    paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
-    let Some(canvas) = canvas_ref.get_untracked() else {
+    let Some(canvas) = paste_ctx.canvas_ref.get_untracked() else {
         return;
     };
     let Some(btn) = map_mouse_button(event.button()) else {
@@ -1565,7 +1613,7 @@ fn handle_mouse_down(
     });
 
     if hit_link.is_none() {
-        focus_terminal_input(paste_ref);
+        paste_ctx.focus_preserving_active();
     }
 
     if let Some(target) = hit_link {
@@ -1609,7 +1657,7 @@ fn handle_mouse_down(
             false,
             modes.sgr_mouse(),
         ) {
-            send_terminal_message(conn, &TermClientMessage::Input { data: seq });
+            send_terminal_message(paste_ctx, conn, &TermClientMessage::Input { data: seq });
         }
         return;
     }
@@ -1631,11 +1679,11 @@ fn handle_mouse_down(
 
 fn handle_mouse_up(
     event: &MouseEvent,
-    canvas_ref: NodeRef<html::Canvas>,
+    paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
-    let Some(canvas) = canvas_ref.get_untracked() else {
+    let Some(canvas) = paste_ctx.canvas_ref.get_untracked() else {
         return;
     };
     let (modes, pos, down_btn, finish_select) = grid.with_value(|state| {
@@ -1677,20 +1725,20 @@ fn handle_mouse_up(
             true,
             modes.sgr_mouse(),
         ) {
-            send_terminal_message(conn, &TermClientMessage::Input { data: seq });
+            send_terminal_message(paste_ctx, conn, &TermClientMessage::Input { data: seq });
         }
     }
 }
 
 fn handle_mouse_move(
     event: &MouseEvent,
-    canvas_ref: NodeRef<html::Canvas>,
+    paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
     path_scanner: StoredValue<Rc<RefCell<PathScanScheduler>>, LocalStorage>,
     set_hovered_url: WriteSignal<Option<String>>,
 ) {
-    let Some(canvas) = canvas_ref.get_untracked() else {
+    let Some(canvas) = paste_ctx.canvas_ref.get_untracked() else {
         return;
     };
     publish_event_shift_held(event, grid);
@@ -1790,7 +1838,7 @@ fn handle_mouse_move(
             false,
             modes.sgr_mouse(),
         ) {
-            send_terminal_message(conn, &TermClientMessage::Input { data: seq });
+            send_terminal_message(paste_ctx, conn, &TermClientMessage::Input { data: seq });
         }
     }
 }
@@ -2148,9 +2196,13 @@ fn extract_selection_text(state: &TermGridState) -> Option<String> {
 }
 
 fn send_terminal_message(
+    paste_ctx: PasteCtx,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
     message: &TermClientMessage,
 ) {
+    if matches!(message, TermClientMessage::Input { .. }) {
+        paste_ctx.reset_input_sink_if_dirty();
+    }
     conn.with_value(|slot| send_or_report_dropped(slot, message));
 }
 
@@ -2189,7 +2241,6 @@ fn connect_terminal_socket(
     options: TermConnectOptions,
 ) -> Option<LiveTermConn> {
     let canvas_ref = paste_ctx.canvas_ref;
-    let paste_ref = paste_ctx.paste_ref;
     let window = web_sys::window()?;
     let url = terminal_ws_url(&window, tab_id)?;
     let socket = WebSocket::new(&url).ok()?;
@@ -2228,10 +2279,14 @@ fn connect_terminal_socket(
                 let _sent = open_sock.send_with_str(&payload);
             }
             if !is_reconnect && !is_touch_primary() {
-                focus_terminal_input(paste_ref);
+                paste_ctx.reset_and_focus();
+            } else {
+                paste_ctx.reset_input_sink_if_dirty();
             }
+        } else {
+            paste_ctx.reset_input_sink_if_dirty();
         }
-        flush_pending_pastes(&open_reconnect, &open_grid, &open_sock);
+        flush_pending_pastes(paste_ctx, &open_reconnect, &open_grid, &open_sock);
     });
 
     let msg_grid = Rc::clone(grid_rc);

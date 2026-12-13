@@ -64,6 +64,7 @@ web-sys = { workspace = true, features = [
     "HtmlInputElement",
     "HtmlSelectElement",
     "HtmlTextAreaElement",
+    "InputEvent",
     "KeyboardEvent",
     "Location",
     "MediaDevices",

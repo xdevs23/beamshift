@@ -9,8 +9,8 @@ use wasm_bindgen::JsValue;
 use web_sys::WebSocket;
 
 use super::{
-    LiveTermConn, TermGridState, TermReconnectState, pasted_text_input, request_term_resync,
-    send_on_socket, send_pasted_text,
+    LiveTermConn, PasteCtx, TermGridState, TermReconnectState, pasted_text_input,
+    request_term_resync, send_on_socket, send_pasted_text,
 };
 
 pub(super) struct PendingPastes {
@@ -47,6 +47,7 @@ impl PendingPastes {
 }
 
 pub(super) fn queue_or_send_pasted_text(
+    paste_ctx: PasteCtx,
     reconnect: &Rc<RefCell<TermReconnectState>>,
     grid: &Rc<RefCell<TermGridState>>,
     conn: &RefCell<Option<LiveTermConn>>,
@@ -62,10 +63,10 @@ pub(super) fn queue_or_send_pasted_text(
         && socket_state == Some(WebSocket::OPEN)
     {
         if reconnect.borrow().pending_pastes.is_empty() {
-            return send_pasted_text(grid, conn, text);
+            return send_pasted_text(paste_ctx, grid, conn, text);
         }
         reconnect.borrow_mut().pending_pastes.push(text);
-        flush_pending_pastes(reconnect, grid, &socket);
+        flush_pending_pastes(paste_ctx, reconnect, grid, &socket);
         return true;
     }
     let reconnect_underway = {
@@ -80,11 +81,13 @@ pub(super) fn queue_or_send_pasted_text(
 }
 
 pub(super) fn flush_pending_pastes(
+    paste_ctx: PasteCtx,
     reconnect: &RefCell<TermReconnectState>,
     grid: &RefCell<TermGridState>,
     socket: &WebSocket,
 ) {
     let mut queued = reconnect.borrow_mut().pending_pastes.take();
+    let mut sent_any = false;
     while let Some(text) = queued.pop_front() {
         let message = pasted_text_input(&grid.borrow(), text.as_str());
         if !send_on_socket(socket, &message) {
@@ -95,5 +98,9 @@ pub(super) fn flush_pending_pastes(
             reconnect.borrow_mut().pending_pastes.restore_front(queued);
             break;
         }
+        sent_any = true;
+    }
+    if sent_any {
+        paste_ctx.reset_input_sink_if_dirty();
     }
 }

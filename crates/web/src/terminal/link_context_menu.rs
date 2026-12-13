@@ -14,7 +14,7 @@ use web_sys::{
     PointerEvent,
 };
 
-use crate::clipboard::{self, BrowserClipboard};
+use crate::clipboard;
 use crate::icons::{IconCheck, IconClipboardPaste, IconCopy, IconLink, IconLoaderCircle};
 use crate::links::{LinkHit, LinkTarget};
 use crate::styles::POP_SHEET;
@@ -23,7 +23,7 @@ use super::link_copy::{
     LinkCopyController, LinkCopyState, show_paste_failure, show_terminal_toast,
 };
 use super::{
-    AttachedEventListener, CELL_HEIGHT_PX, LiveTermConn, TermGridState, send_pasted_text,
+    AttachedEventListener, CELL_HEIGHT_PX, LiveTermConn, PasteCtx, TermGridState, send_pasted_text,
     warn_terminal_failure,
 };
 
@@ -73,9 +73,9 @@ impl LinkContextMenuState {
 #[derive(Clone, Copy)]
 struct LinkContextActions {
     menu: RwSignal<Option<LinkContextMenuState>>,
+    paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
-    clipboard: StoredValue<Rc<BrowserClipboard>, LocalStorage>,
     tab_id: Memo<Option<String>>,
     pasting: StoredValue<bool, LocalStorage>,
     link_copy: LinkCopyController,
@@ -97,6 +97,7 @@ impl LinkContextActions {
             return;
         };
         if self
+            .paste_ctx
             .clipboard
             .try_with_value(|cb| cb.clear_capture())
             .is_none()
@@ -146,6 +147,7 @@ impl LinkContextActions {
             }
         };
         self.dismiss();
+        let paste_ctx = self.paste_ctx;
         let tab_id = self.tab_id;
         let pasting = self.pasting;
         let on_toast = self.on_toast;
@@ -159,7 +161,7 @@ impl LinkContextActions {
                         web_sys::console::debug_1(&JsValue::from_str(
                             "terminal: dropped a paste because the active tab changed",
                         ));
-                    } else if !send_pasted_text(&grid_rc, &conn_rc, text) {
+                    } else if !send_pasted_text(paste_ctx, &grid_rc, &conn_rc, text) {
                         show_terminal_toast(on_toast, "Terminal disconnected", true);
                     }
                 }
@@ -180,7 +182,7 @@ impl LinkContextActions {
         };
         self.link_copy.copy_link(
             target,
-            self.clipboard,
+            self.paste_ctx.clipboard,
             self.tab_id,
             self.on_toast,
             MENU_COPIED_DISMISS_MS,
@@ -191,9 +193,9 @@ impl LinkContextActions {
 #[component]
 pub(super) fn LinkContextMenuOverlay(
     menu: RwSignal<Option<LinkContextMenuState>>,
+    paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
-    clipboard: StoredValue<Rc<BrowserClipboard>, LocalStorage>,
     tab_id: Memo<Option<String>>,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
@@ -201,9 +203,9 @@ pub(super) fn LinkContextMenuOverlay(
         <Show when=move || menu.with(Option::is_some)>
             <LinkContextMenuSurface
                 menu=menu
+                paste_ctx=paste_ctx
                 grid=grid
                 conn=conn
-                clipboard=clipboard
                 tab_id=tab_id
                 on_toast=on_toast
             />
@@ -214,9 +216,9 @@ pub(super) fn LinkContextMenuOverlay(
 #[component]
 fn LinkContextMenuSurface(
     menu: RwSignal<Option<LinkContextMenuState>>,
+    paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
-    clipboard: StoredValue<Rc<BrowserClipboard>, LocalStorage>,
     tab_id: Memo<Option<String>>,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
@@ -228,9 +230,9 @@ fn LinkContextMenuSurface(
     let link_copy = LinkCopyController::new(Some(dismiss));
     let actions = LinkContextActions {
         menu,
+        paste_ctx,
         grid,
         conn,
-        clipboard,
         tab_id,
         pasting: StoredValue::new_local(false),
         link_copy,

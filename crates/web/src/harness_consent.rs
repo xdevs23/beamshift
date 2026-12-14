@@ -10,8 +10,8 @@ use web_sys::{EventTarget, KeyboardEvent};
 
 use crate::api::{self, ClientApiError};
 use crate::board_draft_modal::focus_element;
-use crate::icons::{IconClose, IconLock};
-use crate::styles::{BTN, BTN_DANGER, BTN_PRIMARY, DOT_LIVE, ICON_BTN, POP_SHEET};
+use crate::icons::IconLock;
+use crate::styles::{BTN, BTN_PRIMARY};
 
 #[derive(Clone)]
 pub struct PendingUnlock {
@@ -83,13 +83,6 @@ impl HarnessConsentCtx {
     pub fn is_entrypoint_locked(&self, entrypoint_id: &str) -> Option<ManagerHarnessId> {
         let harness = ManagerHarnessId::from_entrypoint_id(entrypoint_id)?;
         (harness.is_nonfree() && !self.is_allowed(harness)).then_some(harness)
-    }
-
-    #[must_use]
-    pub fn has_any_nonfree_allowed(&self) -> bool {
-        self.inner()
-            .entries
-            .with(|list| list.iter().any(|entry| entry.nonfree && entry.allowed))
     }
 
     #[must_use]
@@ -229,58 +222,6 @@ impl HarnessConsentCtx {
             }
         });
     }
-
-    pub fn toggle_harness(&self, harness: ManagerHarnessId, allowed: bool) {
-        let inner = self.inner();
-        if !harness.is_nonfree() || inner.submitting.get_untracked() {
-            return;
-        }
-        let ctx = *self;
-        inner.submitting.set(true);
-        spawn_local(async move {
-            let outcome = api::set_harness_consent(harness, allowed).await;
-            let inner = ctx.inner();
-            if inner.submitting.try_set(false).is_some() {
-                return;
-            }
-            match outcome {
-                Ok(response) => {
-                    inner.entries.set(response.harnesses);
-                    inner.loaded.set(true);
-                    ctx.bump_catalog_rev();
-                }
-                Err(err) => {
-                    inner.show_toast.run((err.to_string(), true));
-                }
-            }
-        });
-    }
-
-    pub fn revoke_all_nonfree(&self) {
-        let inner = self.inner();
-        if inner.submitting.get_untracked() || !self.has_any_nonfree_allowed() {
-            return;
-        }
-        let ctx = *self;
-        inner.submitting.set(true);
-        spawn_local(async move {
-            let outcome = api::revoke_nonfree_harnesses().await;
-            let inner = ctx.inner();
-            if inner.submitting.try_set(false).is_some() {
-                return;
-            }
-            match outcome {
-                Ok(response) => {
-                    inner.entries.set(response.harnesses);
-                    inner.loaded.set(true);
-                    ctx.bump_catalog_rev();
-                }
-                Err(err) => {
-                    inner.show_toast.run((err.to_string(), true));
-                }
-            }
-        });
-    }
 }
 
 fn find_allowed(list: &[HarnessConsentEntryDto], harness: ManagerHarnessId) -> bool {
@@ -325,124 +266,6 @@ pub fn NonFreeChip() -> impl IntoView {
         <span class="inline-flex items-center px-1.5 py-px rounded-[5px] bg-warn-bg text-warn shadow-[inset_0_0_0_1px_var(--warn-ring)] text-[11px] font-medium leading-[1.35] whitespace-nowrap flex-none">
             "Non-free"
         </span>
-    }
-}
-
-#[component]
-pub fn HarnessAccessPopover(
-    ctx: HarnessConsentCtx,
-    on_close: Callback<()>,
-    placement: &'static str,
-) -> impl IntoView {
-    view! {
-        <section
-            class=format!("{POP_SHEET} {placement} overflow-hidden")
-            aria-label="Harness access"
-            on:click=move |event| event.stop_propagation()
-        >
-            <div class="px-4 pt-3.5 pb-3 flex items-center justify-between shadow-[inset_0_-1px_0_0_var(--divider)]">
-                <h2 class="font-display text-[15px] font-bold text-text-strong">"Harness access"</h2>
-                <button
-                    type="button"
-                    class=ICON_BTN
-                    aria-label="Close harness access"
-                    on:click=move |_| on_close.run(())
-                >
-                    <IconClose class="!w-3.5 !h-3.5" />
-                </button>
-            </div>
-
-            <div class="p-2 flex flex-col gap-1">
-                <For
-                    each=move || ctx.inner().entries.get()
-                    key=|entry| entry.harness
-                    let:entry
-                >
-                    <HarnessAccessRow ctx=ctx entry=entry />
-                </For>
-            </div>
-
-            <div class="px-3 pt-2.5 pb-3 shadow-[inset_0_1px_0_0_var(--divider)] flex items-center justify-between gap-2">
-                <button
-                    type="button"
-                    class=format!("{BTN_DANGER} !min-h-[34px] !px-3 !text-[12.5px] disabled:opacity-40")
-                    disabled=move || !ctx.has_any_nonfree_allowed() || ctx.inner().submitting.get()
-                    on:click=move |_| ctx.revoke_all_nonfree()
-                >
-                    <IconLock class="!w-3.5 !h-3.5" />
-                    <span>"Revoke non-free"</span>
-                </button>
-            </div>
-        </section>
-    }
-}
-
-#[component]
-fn HarnessAccessRow(ctx: HarnessConsentCtx, entry: HarnessConsentEntryDto) -> impl IntoView {
-    let harness = entry.harness;
-    let display_name = entry.display_name;
-    let vendor = entry.vendor;
-    let is_nonfree = entry.nonfree;
-    let switch_label = format!("Allow {display_name}");
-
-    view! {
-        <div class="p-2.5 rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)] flex items-center justify-between gap-2.5">
-            <div class="min-w-0 flex-1 flex flex-col gap-0.5">
-                <div class="flex items-center gap-1.5 min-w-0">
-                    <span class="text-[13px] font-semibold text-text-strong truncate">{display_name}</span>
-                    {is_nonfree.then(|| view! { <NonFreeChip /> })}
-                </div>
-                {vendor.map(|name| view! {
-                    <span class="text-[11.5px] text-text-muted truncate">{name}</span>
-                })}
-            </div>
-
-            {if is_nonfree {
-                view! {
-                    <button
-                        type="button"
-                        role="switch"
-                        aria-checked=move || if ctx.is_allowed(harness) { "true" } else { "false" }
-                        aria-label=switch_label
-                        disabled=move || ctx.inner().submitting.get()
-                        class=move || {
-                            let bg = if ctx.is_allowed(harness) {
-                                "bg-live"
-                            } else {
-                                "bg-bar-track"
-                            };
-                            format!(
-                                "relative w-10 h-6 rounded-[8px] {bg} shadow-[inset_0_0_0_1px_var(--border-strong)] cursor-pointer disabled:opacity-50 disabled:cursor-default flex-none p-0 transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-                            )
-                        }
-                        on:click=move |_| {
-                            let next = !ctx.is_allowed_untracked(harness);
-                            ctx.toggle_harness(harness, next);
-                        }
-                    >
-                        <span
-                            class=move || {
-                                let shift = if ctx.is_allowed(harness) {
-                                    "translate-x-4"
-                                } else {
-                                    "translate-x-0"
-                                };
-                                format!(
-                                    "absolute top-[3px] left-[3px] w-[18px] h-[18px] rounded-[5px] bg-on-tile transition-transform {shift}"
-                                )
-                            }
-                            aria-hidden="true"
-                        ></span>
-                    </button>
-                }
-                .into_any()
-            } else {
-                view! {
-                    <span class=DOT_LIVE title="Active"></span>
-                }
-                .into_any()
-            }}
-        </div>
     }
 }
 

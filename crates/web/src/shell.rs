@@ -8,12 +8,12 @@ use leptos::prelude::*;
 
 use crate::attachments::AttachmentController;
 use crate::attachments_ui::AttachFilesDesktop;
-use crate::harness_consent::{HarnessAccessPopover, HarnessConsentCtx, NonFreeChip};
+use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::host_commands::{HostCommandRail, HostCommandsCtx};
 use crate::icons::{
     IconChevronDown, IconChevronRight, IconClose, IconColumns, IconHome, IconLock,
-    IconMessageSquare, IconMonitor, IconMoon, IconPlus, IconRadar, IconShield,
-    IconSlidersHorizontal, IconSquareDashed, IconStop, IconSun, IconTerminal,
+    IconMessageSquare, IconMonitor, IconMoon, IconPlus, IconRadar, IconShield, IconSquareDashed,
+    IconStop, IconSun, IconTerminal,
 };
 use crate::project_display::{
     BranchPill, BranchPillStyle, find_tab_worktree_branch, find_worktree_for_path,
@@ -43,13 +43,12 @@ pub enum PopoverKind {
     NewTab,
     Connection,
     StopVm,
-    HarnessAccess,
 }
 
 impl PopoverKind {
     fn top_bar_layer(self) -> &'static str {
         match self {
-            Self::Projects | Self::Connection | Self::StopVm | Self::HarnessAccess => "z-[60]",
+            Self::Projects | Self::Connection | Self::StopVm => "z-[60]",
             Self::None | Self::NewTab => "z-40",
         }
     }
@@ -89,7 +88,6 @@ pub struct TopIslandsCtx {
     pub theme: ReadSignal<ThemeMode>,
     pub set_theme: WriteSignal<ThemeMode>,
     pub host_commands: HostCommandsCtx,
-    pub harness_consent: HarnessConsentCtx,
     pub stopping_vm: ReadSignal<bool>,
     pub stop_vm: Callback<String>,
 }
@@ -260,12 +258,6 @@ fn SystemIsland(ctx: TopIslandsCtx, active_vm_id: Memo<Option<String>>) -> impl 
                     compact=false
                 />
 
-                <HarnessAccessTrigger
-                    open_popover=ctx.open_popover
-                    set_open_popover=ctx.set_open_popover
-                    compact=false
-                />
-
                 <ThemeToggleButton theme=ctx.theme set_theme=ctx.set_theme compact=false />
             </div>
 
@@ -274,14 +266,6 @@ fn SystemIsland(ctx: TopIslandsCtx, active_vm_id: Memo<Option<String>>) -> impl 
                     connection=ctx.connection
                     socket=ctx.socket
                     placement="absolute right-0 top-[calc(100%+10px)] w-[300px] z-[60]"
-                />
-            </Show>
-
-            <Show when=move || ctx.open_popover.get() == PopoverKind::HarnessAccess>
-                <HarnessAccessPopover
-                    ctx=ctx.harness_consent
-                    on_close=Callback::new(move |()| ctx.set_open_popover.set(PopoverKind::None))
-                    placement="absolute right-0 top-[calc(100%+10px)] w-[min(370px,calc(100vw-24px))] z-[60]"
                 />
             </Show>
 
@@ -386,12 +370,6 @@ fn MobileTopIsland(
                     compact=true
                 />
 
-                <HarnessAccessTrigger
-                    open_popover=ctx.open_popover
-                    set_open_popover=ctx.set_open_popover
-                    compact=true
-                />
-
                 <ThemeToggleButton theme=ctx.theme set_theme=ctx.set_theme compact=true />
             </div>
 
@@ -407,14 +385,6 @@ fn MobileTopIsland(
                     connection=ctx.connection
                     socket=ctx.socket
                     placement="absolute right-0 top-[calc(100%-2px)] w-[min(300px,calc(100cqw-20px))] z-[60]"
-                />
-            </Show>
-
-            <Show when=move || ctx.open_popover.get() == PopoverKind::HarnessAccess>
-                <HarnessAccessPopover
-                    ctx=ctx.harness_consent
-                    on_close=Callback::new(move |()| ctx.set_open_popover.set(PopoverKind::None))
-                    placement="fixed inset-x-2.5 top-[64px] w-auto z-[60]"
                 />
             </Show>
 
@@ -1075,34 +1045,6 @@ fn HostCommandsTrigger(host_commands: HostCommandsCtx, compact: bool) -> impl In
             }>
                 {move || open_count.get()}
             </span>
-        </button>
-    }
-}
-
-#[component]
-fn HarnessAccessTrigger(
-    open_popover: ReadSignal<PopoverKind>,
-    set_open_popover: WriteSignal<PopoverKind>,
-    compact: bool,
-) -> impl IntoView {
-    let size = if compact {
-        "w-9 h-10 flex-none"
-    } else {
-        "w-9 h-9"
-    };
-    view! {
-        <button
-            type="button"
-            class=format!("{size} rounded-[9px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong aria-[expanded=true]:bg-active aria-[expanded=true]:text-text-strong aria-[expanded=true]:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors cursor-pointer")
-            title="Harness access"
-            aria-label="Harness access"
-            aria-expanded=move || if open_popover.get() == PopoverKind::HarnessAccess { "true" } else { "false" }
-            on:click=move |event| {
-                event.stop_propagation();
-                toggle_popover(set_open_popover, PopoverKind::HarnessAccess);
-            }
-        >
-            <IconSlidersHorizontal />
         </button>
     }
 }

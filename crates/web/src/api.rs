@@ -433,10 +433,6 @@ pub async fn set_harness_consent(
     receive_json("PUT", &url, &SetHarnessConsentRequest { allowed }).await
 }
 
-pub async fn revoke_nonfree_harnesses() -> Result<HarnessConsentResponse, ClientApiError> {
-    request_json("POST", "/api/harnesses/revoke-nonfree").await
-}
-
 pub async fn fetch_manager_conversation(
     project_id: &str,
     conversation_id: Option<i64>,

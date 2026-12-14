@@ -522,7 +522,6 @@ fn App() -> impl IntoView {
         theme,
         set_theme,
         host_commands,
-        harness_consent,
         stopping_vm,
         stop_vm: on_stop_vm,
     };
@@ -1067,10 +1066,7 @@ fn setup_worktrees_loader(deps: WorktreesLoaderDeps) {
                         spawn_worktrees_fetch(deps, req_seqs, project_id);
                     }
                 }
-                PopoverKind::None
-                | PopoverKind::Connection
-                | PopoverKind::StopVm
-                | PopoverKind::HarnessAccess => {}
+                PopoverKind::None | PopoverKind::Connection | PopoverKind::StopVm => {}
             }
         }
         current

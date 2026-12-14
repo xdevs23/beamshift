@@ -23,6 +23,10 @@ use crate::session_actions::{SessionActionDeps, stop_vm_and_cleanup};
 use crate::styles::{BTN, BTN_DANGER};
 use crate::tiles::{ScratchTile, TileSize, project_tile};
 
+pub(super) const VMS_CARD_SHELL_CLS: &str = "rounded-[14px] bg-surface shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] overflow-hidden";
+pub(super) const VMS_TABLE_HEADER_CLS: &str = "hidden @[60rem]:grid @[60rem]:grid-cols-[minmax(190px,1.4fr)_minmax(175px,1.2fr)_minmax(160px,1.1fr)_minmax(150px,1fr)_172px] gap-3 px-4 py-2.5 bg-well text-[12px] font-semibold text-text-muted border-b border-divider";
+pub(super) const VMS_TABLE_ROW_CLS: &str = "grid grid-cols-1 @[60rem]:grid-cols-[minmax(190px,1.4fr)_minmax(175px,1.2fr)_minmax(160px,1.1fr)_minmax(150px,1fr)_172px] gap-x-3 gap-y-2.5 items-center px-4 py-3 max-md:px-3";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum VmFilter {
     All,
@@ -162,7 +166,7 @@ pub(super) fn RunningVmsSection(
         <section node_ref=section_ref aria-label="Running VMs" class="flex flex-col gap-2.5 min-w-0">
             <VmsSectionHeader filter=filter counts=counts ksm_saved_bytes=ksm_saved_bytes />
 
-            <div class="rounded-[14px] bg-surface shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] overflow-hidden">
+            <div class=VMS_CARD_SHELL_CLS>
                 <Show
                     when=move || !visible_ids.with(Vec::is_empty)
                     fallback=move || view! {
@@ -170,7 +174,7 @@ pub(super) fn RunningVmsSection(
                     }
                 >
                     <div
-                        class="hidden @[60rem]:grid @[60rem]:grid-cols-[minmax(190px,1.4fr)_minmax(175px,1.2fr)_minmax(160px,1.1fr)_minmax(150px,1fr)_172px] gap-3 px-4 py-2.5 bg-well text-[12px] font-semibold text-text-muted border-b border-divider"
+                        class=VMS_TABLE_HEADER_CLS
                         aria-hidden="true"
                     >
                         <span>"VM and workspace"</span>
@@ -413,7 +417,7 @@ fn VmRow(
 
     view! {
         <div class=row_wrapper_cls>
-            <div class="grid grid-cols-1 @[60rem]:grid-cols-[minmax(190px,1.4fr)_minmax(175px,1.2fr)_minmax(160px,1.1fr)_minmax(150px,1fr)_172px] gap-x-3 gap-y-2.5 items-center px-4 py-3 max-md:px-3 hover:bg-hover">
+            <div class=format!("{VMS_TABLE_ROW_CLS} hover:bg-hover")>
                 <button
                     type="button"
                     aria-expanded=move || if is_expanded.get() { "true" } else { "false" }

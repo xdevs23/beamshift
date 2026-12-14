@@ -20,7 +20,12 @@ use crate::icons::{
 use crate::theme::ThemeMode;
 
 const THROUGHPUT_SPARK_FLOOR_BPS: u64 = 64 * 1024;
-const CARD_BASE: &str = "rounded-[14px] bg-card-bg shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] px-3.5 pt-3 pb-3 flex flex-col gap-2 min-w-0";
+pub(super) const PILL_BAR_CLS: &str =
+    "rounded-[13px] overflow-hidden bg-surface border border-border";
+pub(super) const PILL_CELL_BASE_CLS: &str = "flex-1 basis-[140px] min-w-0 border-r border-b border-divider px-4 py-2.5 max-md:px-3 flex flex-col";
+pub(super) const VITALS_GRID_CLS: &str =
+    "grid grid-cols-1 @[36rem]:grid-cols-2 @[56rem]:grid-cols-4 gap-3 max-md:gap-2.5";
+pub(super) const CARD_BASE: &str = "rounded-[14px] bg-card-bg shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] px-3.5 pt-3 pb-3 flex flex-col gap-2 min-w-0";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct MemorySegments {
@@ -41,7 +46,7 @@ pub(super) fn HostSystemPillBar(system: RwSignal<HostSystemPill>) -> impl IntoVi
     view! {
         <section
             aria-label="Host kernel counters"
-            class="rounded-[13px] overflow-hidden bg-surface border border-border"
+            class=PILL_BAR_CLS
         >
             <div class="flex flex-wrap -mr-px -mb-px">
                 <PillCell
@@ -105,7 +110,7 @@ fn PillCell(label: &'static str, value: Signal<String>, tone: PillTone) -> impl 
     };
 
     view! {
-        <div class=format!("{bg_cls} flex-1 basis-[140px] min-w-0 border-r border-b border-divider px-4 py-2.5 max-md:px-3 flex flex-col gap-0.5")>
+        <div class=format!("{bg_cls} {PILL_CELL_BASE_CLS} gap-0.5")>
             <span class="text-[12px] font-medium text-text-muted truncate">{label}</span>
             <span class=format!("font-mono tabular-nums text-[15.5px] max-md:text-[14.5px] font-semibold tracking-[-0.015em] truncate {val_cls}")>
                 {move || value.get()}
@@ -161,7 +166,7 @@ pub(super) fn HostVitalsGrid(
     view! {
         <section
             aria-label="Host vitals"
-            class="grid grid-cols-1 @[36rem]:grid-cols-2 @[56rem]:grid-cols-4 gap-3 max-md:gap-2.5"
+            class=VITALS_GRID_CLS
         >
             <CpuVitalCard
                 cpu=signals.cpu

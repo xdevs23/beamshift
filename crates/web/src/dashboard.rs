@@ -2,6 +2,7 @@
 
 mod attention;
 mod format;
+mod skeleton;
 mod sparkline;
 mod stream;
 mod thresholds;
@@ -24,6 +25,7 @@ use crate::theme::ThemeMode;
 use crate::url_state::Stage;
 
 use attention::WorkspaceAttentionStrip;
+use skeleton::DashboardSkeleton;
 use stream::{
     DashboardSignals, DashboardSink, DashboardStreamHandle, StreamStatus, refresh_without_socket,
 };
@@ -422,9 +424,9 @@ fn DashboardEmptyOrLoading(
     on_resume: Callback<()>,
 ) -> impl IntoView {
     view! {
-        <div class="py-16 grid place-items-center w-full">
-            {move || match status.get() {
-                StreamStatus::Error(err) => view! {
+        {move || match status.get() {
+            StreamStatus::Error(err) => view! {
+                <div class="py-16 grid place-items-center w-full">
                     <div class=STAGE_CARD>
                         <div class=STAGE_ICON_BOX aria-hidden="true">
                             <IconAlertCircle class="text-danger-text" />
@@ -440,9 +442,11 @@ fn DashboardEmptyOrLoading(
                             <span>"Retry"</span>
                         </button>
                     </div>
-                }
-                .into_any(),
-                StreamStatus::Paused => view! {
+                </div>
+            }
+            .into_any(),
+            StreamStatus::Paused => view! {
+                <div class="py-16 grid place-items-center w-full">
                     <div class=STAGE_CARD>
                         <div class=STAGE_ICON_BOX aria-hidden="true">
                             <IconPause class="text-text-muted" />
@@ -470,17 +474,14 @@ fn DashboardEmptyOrLoading(
                             </button>
                         </div>
                     </div>
-                }
-                .into_any(),
-                StreamStatus::Connecting | StreamStatus::Reconnecting { .. } | StreamStatus::Live => view! {
-                    <div class=STAGE_CARD>
-                        <h2 class="font-display text-[17px] font-semibold text-text-strong">"Loading host telemetry…"</h2>
-                        <p class="text-[13px] text-text-muted">"Connecting to live dashboard feed."</p>
-                    </div>
-                }
-                .into_any(),
-            }}
-        </div>
+                </div>
+            }
+            .into_any(),
+            StreamStatus::Connecting | StreamStatus::Reconnecting { .. } | StreamStatus::Live => view! {
+                <DashboardSkeleton />
+            }
+            .into_any(),
+        }}
     }
 }
 

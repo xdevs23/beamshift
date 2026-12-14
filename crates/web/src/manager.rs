@@ -6,6 +6,8 @@ mod pickers;
 mod spine;
 mod tool_view;
 
+use std::collections::HashSet;
+
 use beamshift_contracts::{
     ForkManagerContinuationKind, ForkManagerContinuationRequest, ManagerBlockDto,
     ManagerCatalogResponse, ManagerConversationDto, ManagerConversationResponse, ManagerHarnessId,
@@ -14,8 +16,8 @@ use beamshift_contracts::{
 };
 use leptos::html::Div;
 use leptos::prelude::*;
-use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{Element, Event, EventTarget, Node};
 
@@ -48,7 +50,7 @@ struct QuoteSelection {
     place_below: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ThreadTarget {
     Latest,
     Selected(i64),
@@ -106,6 +108,7 @@ struct ThreadSignals {
 struct ResetTargets {
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
     set_stopping: WriteSignal<bool>,
+    awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     quotes: RwSignal<Vec<String>>,
     attached_files: RwSignal<Vec<String>>,
     open_popover: RwSignal<ComposerPopover>,
@@ -127,7 +130,8 @@ struct ActionCtx {
     thread_menu_open: RwSignal<bool>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
-    sending_target: RwSignal<Option<(String, ThreadTarget)>>,
+    sending_targets: RwSignal<HashSet<(String, ThreadTarget)>>,
+    awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     set_stopping: WriteSignal<bool>,
     set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
     set_catalog_refreshing: WriteSignal<bool>,
@@ -157,7 +161,8 @@ impl ActionCtx {
         let (catalog_refreshing, set_catalog_refreshing) = signal(false);
         let (snapshot, set_snapshot) = signal(Option::<ManagerConversationResponse>::None);
         let (local_refresh, set_local_refresh) = signal(0_u64);
-        let sending_target = RwSignal::new(Option::<(String, ThreadTarget)>::None);
+        let sending_targets = RwSignal::new(HashSet::<(String, ThreadTarget)>::new());
+        let awaiting_run_snapshot = RwSignal::new(HashSet::<(String, i64)>::new());
         let (stopping, set_stopping) = signal(false);
 
         let initial_target = ProjectUiState::load(&project_id.get_untracked())
@@ -167,56 +172,23 @@ impl ActionCtx {
         let sending = Memo::new(move |_| {
             let current_project = project_id.get();
             let current_target = thread_target.get();
-            sending_target.with(|pending| {
-                pending.as_ref().is_some_and(|(pid, target)| {
-                    *pid == current_project && *target == current_target
-                })
-            })
+            sending_targets.with(|pending| pending.contains(&(current_project, current_target)))
         });
         let model = ManagerModelState::new();
         let draft_text = RwSignal::new(String::new());
-        let quotes = RwSignal::new(Vec::<String>::new());
-        let attached_files = RwSignal::new(Vec::<String>::new());
-        let open_popover = RwSignal::new(ComposerPopover::None);
-        let thread_menu_open = RwSignal::new(false);
-        let quote_popover = RwSignal::new(Option::<QuoteSelection>::None);
-        let pinned_to_bottom = RwSignal::new(true);
-        let spine_ui = SpineUiState::new();
-
         let dictation = ManagerDictation::new(
             voice_model,
             build_transcript_callback(draft_text),
             show_toast,
         );
-
-        let reset_targets = ResetTargets {
-            set_snapshot,
-            set_stopping,
-            quotes,
-            attached_files,
-            open_popover,
-            thread_menu_open,
-            quote_popover,
-            pinned_to_bottom,
-            thread_target,
-            spine_ui,
-        };
-        setup_catalog_loader(set_catalog, catalog_rev, model, show_toast);
-        setup_project_reset(project_id, dictation, reset_targets);
-        setup_conversation_loader(
+        let draft_key = derive_draft_key(project_id, thread_target, snapshot);
+        let thread = derive_thread_signals(
             project_id,
             thread_target,
-            ledger_rev,
-            local_refresh,
-            set_snapshot,
-            model,
-            show_toast,
+            snapshot,
+            sending,
+            awaiting_run_snapshot,
         );
-
-        let draft_key = derive_draft_key(project_id, thread_target, snapshot);
-        setup_draft_sync(draft_key, draft_text);
-
-        let thread = derive_thread_signals(project_id, thread_target, snapshot, sending);
         let composer = ComposerSignals {
             project_root,
             catalog,
@@ -226,9 +198,9 @@ impl ActionCtx {
             selected_effort: model.effort,
             model_prefs: model.prefs,
             draft_text,
-            quotes,
-            attached_files,
-            open_popover,
+            quotes: RwSignal::new(Vec::new()),
+            attached_files: RwSignal::new(Vec::new()),
+            open_popover: RwSignal::new(ComposerPopover::None),
             is_running: thread.is_running,
             sending,
             stopping,
@@ -238,19 +210,63 @@ impl ActionCtx {
             model,
             composer,
             draft_key,
-            spine_ui,
+            spine_ui: SpineUiState::new(),
             thread_target,
-            thread_menu_open,
-            quote_popover,
-            pinned_to_bottom,
-            sending_target,
+            thread_menu_open: RwSignal::new(false),
+            quote_popover: RwSignal::new(None),
+            pinned_to_bottom: RwSignal::new(true),
+            sending_targets,
+            awaiting_run_snapshot,
             set_stopping,
             set_catalog,
             set_catalog_refreshing,
             set_local_refresh,
             show_toast,
         };
+        ctx.wire_effects(
+            dictation,
+            set_snapshot,
+            ledger_rev,
+            catalog_rev,
+            local_refresh,
+        );
         (ctx, dictation)
+    }
+
+    fn wire_effects(
+        &self,
+        dictation: ManagerDictation,
+        set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
+        ledger_rev: ReadSignal<u64>,
+        catalog_rev: ReadSignal<u64>,
+        local_refresh: ReadSignal<u64>,
+    ) {
+        let reset_targets = ResetTargets {
+            set_snapshot,
+            set_stopping: self.set_stopping,
+            awaiting_run_snapshot: self.awaiting_run_snapshot,
+            quotes: self.composer.quotes,
+            attached_files: self.composer.attached_files,
+            open_popover: self.composer.open_popover,
+            thread_menu_open: self.thread_menu_open,
+            quote_popover: self.quote_popover,
+            pinned_to_bottom: self.pinned_to_bottom,
+            thread_target: self.thread_target,
+            spine_ui: self.spine_ui,
+        };
+        let loader = ConversationLoaderCtx {
+            project_id: self.thread.project_id,
+            thread_target: self.thread_target,
+            set_snapshot,
+            awaiting_run_snapshot: self.awaiting_run_snapshot,
+            model_state: self.model,
+            show_toast: self.show_toast,
+            state: StoredValue::new(LoaderState::new()),
+        };
+        setup_catalog_loader(self.set_catalog, catalog_rev, self.model, self.show_toast);
+        setup_project_reset(self.thread.project_id, dictation, reset_targets);
+        setup_conversation_loader(loader, ledger_rev, local_refresh);
+        setup_draft_sync(self.draft_key, self.composer.draft_text);
     }
 }
 
@@ -466,6 +482,11 @@ fn setup_project_reset(
             dictation.cancel();
             targets.set_snapshot.set(None);
             targets.set_stopping.set(false);
+            targets.awaiting_run_snapshot.maybe_update(|pending| {
+                let had_entries = !pending.is_empty();
+                pending.clear();
+                had_entries
+            });
             targets.quotes.set(Vec::new());
             targets.attached_files.set(Vec::new());
             targets.open_popover.set(ComposerPopover::None);
@@ -483,38 +504,70 @@ fn setup_project_reset(
     on_cleanup(move || reset_effect.stop());
 }
 
+fn clear_awaiting_snapshot(
+    awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
+    pid: &str,
+    target: ThreadTarget,
+    active_id: Option<i64>,
+) {
+    if awaiting_run_snapshot.is_disposed() {
+        return;
+    }
+    if target == ThreadTarget::NewChat {
+        awaiting_run_snapshot.maybe_update(|pending| {
+            let before = pending.len();
+            pending.retain(|(pending_pid, _)| pending_pid != pid);
+            pending.len() != before
+        });
+        return;
+    }
+    let conv_id = active_id.or(match target {
+        ThreadTarget::Selected(id) => Some(id),
+        ThreadTarget::Latest | ThreadTarget::NewChat => None,
+    });
+    if let Some(conv_id) = conv_id {
+        awaiting_run_snapshot.maybe_update(|pending| pending.remove(&(pid.to_owned(), conv_id)));
+    }
+}
+
 fn apply_conversation_snapshot(
     pid: &str,
     target: ThreadTarget,
     resp: ManagerConversationResponse,
-    set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
-    model_state: ManagerModelState,
+    ctx: ConversationLoaderCtx,
 ) -> bool {
+    let active_id = resp.active_conversation.as_ref().map(|conv| conv.id);
     if target != ThreadTarget::NewChat {
-        if let Some(active) = &resp.active_conversation {
+        if let Some(conv_id) = active_id {
             ProjectUiState::update(pid, |state| {
-                state.set_manager_conversation_id(Some(active.id));
+                state.set_manager_conversation_id(Some(conv_id));
             });
         }
         if let Some(settings) = &resp.settings {
-            let Some(current_harness) = model_state.harness.try_get_untracked() else {
+            let Some(current_harness) = ctx.model_state.harness.try_get_untracked() else {
                 return false;
             };
-            let Some(current_model) = model_state.model_id.try_get_untracked() else {
+            let Some(current_model) = ctx.model_state.model_id.try_get_untracked() else {
                 return false;
             };
-            let Some(current_effort) = model_state.effort.try_get_untracked() else {
+            let Some(current_effort) = ctx.model_state.effort.try_get_untracked() else {
                 return false;
             };
             if (current_harness != settings.harness
-                && model_state.set_harness.try_set(settings.harness).is_some())
+                && ctx
+                    .model_state
+                    .set_harness
+                    .try_set(settings.harness)
+                    .is_some())
                 || (current_model != settings.model
-                    && model_state
+                    && ctx
+                        .model_state
                         .set_model_id
                         .try_set(settings.model.clone())
                         .is_some())
                 || (current_effort != settings.reasoning_effort
-                    && model_state
+                    && ctx
+                        .model_state
                         .set_effort
                         .try_set(settings.reasoning_effort)
                         .is_some())
@@ -523,10 +576,11 @@ fn apply_conversation_snapshot(
             }
         }
     }
-    if set_snapshot.is_disposed() {
+    if ctx.set_snapshot.is_disposed() {
         return false;
     }
-    set_snapshot.set(Some(resp));
+    ctx.set_snapshot.set(Some(resp));
+    clear_awaiting_snapshot(ctx.awaiting_run_snapshot, pid, target, active_id);
     true
 }
 
@@ -590,6 +644,12 @@ impl LoaderState {
     }
 }
 
+fn update_loader_state(state: StoredValue<LoaderState>, update: impl FnOnce(&mut LoaderState)) {
+    if state.try_update_value(update).is_none() {
+        web_sys::console::debug_1(&JsValue::from_str("manager loader state disposed"));
+    }
+}
+
 struct FetchInFlightGuard {
     state: StoredValue<LoaderState>,
     generation: u64,
@@ -597,10 +657,9 @@ struct FetchInFlightGuard {
 
 impl Drop for FetchInFlightGuard {
     fn drop(&mut self) {
-        drop(
-            self.state
-                .try_update_value(|slot| slot.mark_idle_if_generation(self.generation)),
-        );
+        update_loader_state(self.state, |slot| {
+            slot.mark_idle_if_generation(self.generation);
+        });
     }
 }
 
@@ -609,6 +668,7 @@ struct ConversationLoaderCtx {
     project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
+    awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     model_state: ManagerModelState,
     show_toast: Callback<(String, bool)>,
     state: StoredValue<LoaderState>,
@@ -642,30 +702,23 @@ fn spawn_conversation_fetch_loop(
             }
             match outcome {
                 Ok(resp) => {
-                    if !apply_conversation_snapshot(
-                        &pid,
-                        target,
-                        resp,
-                        ctx.set_snapshot,
-                        ctx.model_state,
-                    ) {
+                    if !apply_conversation_snapshot(&pid, target, resp, ctx) {
                         break;
                     }
                 }
                 Err(ClientApiError::Server { status: 404, .. }) if requested_id.is_some() => {
+                    clear_awaiting_snapshot(ctx.awaiting_run_snapshot, &pid, target, requested_id);
                     ProjectUiState::update(&pid, |state| {
                         state.set_manager_conversation_id(None);
                     });
-                    drop(
-                        ctx.state
-                            .try_update_value(|slot| slot.mark_idle_if_generation(generation)),
-                    );
+                    update_loader_state(ctx.state, |slot| slot.mark_idle_if_generation(generation));
                     if !ctx.thread_target.is_disposed() {
                         ctx.thread_target.set(ThreadTarget::Latest);
                     }
                     break;
                 }
                 Err(err) => {
+                    clear_awaiting_snapshot(ctx.awaiting_run_snapshot, &pid, target, requested_id);
                     if !ctx.set_snapshot.is_disposed() {
                         ctx.show_toast.run((err.to_string(), true));
                     }
@@ -684,28 +737,21 @@ fn spawn_conversation_fetch_loop(
 }
 
 fn setup_conversation_loader(
-    project_id: Memo<String>,
-    thread_target: RwSignal<ThreadTarget>,
+    loader: ConversationLoaderCtx,
     ledger_rev: ReadSignal<u64>,
     local_refresh: ReadSignal<u64>,
-    set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
-    model_state: ManagerModelState,
-    show_toast: Callback<(String, bool)>,
 ) {
-    let loader = ConversationLoaderCtx {
-        project_id,
-        thread_target,
-        set_snapshot,
-        model_state,
-        show_toast,
-        state: StoredValue::new(LoaderState::new()),
-    };
     let load_conversation = Effect::new(
         move |prev_context: Option<Option<(String, ThreadTarget)>>| {
             let pid = loader.project_id.get();
             if pid.is_empty() {
-                drop(loader.state.try_update_value(LoaderState::reset_context));
+                update_loader_state(loader.state, LoaderState::reset_context);
                 loader.set_snapshot.set(None);
+                loader.awaiting_run_snapshot.maybe_update(|pending| {
+                    let had_entries = !pending.is_empty();
+                    pending.clear();
+                    had_entries
+                });
                 return None;
             }
             let target = loader.thread_target.get();
@@ -792,6 +838,7 @@ fn derive_thread_signals(
     thread_target: RwSignal<ThreadTarget>,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
     sending: Memo<bool>,
+    awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
 ) -> ThreadSignals {
     let active_conversation = Memo::new(move |_| {
         if thread_target.get() == ThreadTarget::NewChat {
@@ -843,7 +890,19 @@ fn derive_thread_signals(
         thread_target.get() != ThreadTarget::NewChat
             && snapshot.with(|snap| snap.as_ref().is_some_and(|resp| resp.is_running))
     });
-    let active_working = Memo::new(move |_| is_running.get() || sending.get());
+    let awaiting_snapshot = Memo::new(move |_| {
+        let target_conv_id = match thread_target.get() {
+            ThreadTarget::Selected(id) => Some(id),
+            ThreadTarget::Latest => active_conversation.with(|conv| conv.as_ref().map(|c| c.id)),
+            ThreadTarget::NewChat => None,
+        };
+        target_conv_id.is_some_and(|conv_id| {
+            let current_project = project_id.get();
+            awaiting_run_snapshot.with(|pending| pending.contains(&(current_project, conv_id)))
+        })
+    });
+    let active_working =
+        Memo::new(move |_| is_running.get() || sending.get() || awaiting_snapshot.get());
     let has_messages =
         Memo::new(move |_| !blocks.with(Vec::is_empty) || !streaming_tails.with(Vec::is_empty));
     ThreadSignals {
@@ -979,101 +1038,93 @@ impl ActionCtx {
     }
 
     fn build_send_callback(&self) -> Callback<()> {
-        let thread = self.thread;
-        let model = self.model;
-        let composer = self.composer;
-        let draft_key = self.draft_key;
-        let thread_target = self.thread_target;
-        let pinned_to_bottom = self.pinned_to_bottom;
-        let sending_target = self.sending_target;
-        let set_local_refresh = self.set_local_refresh;
-        let show_toast = self.show_toast;
-
+        let ctx = *self;
         Callback::new(move |()| {
-            if composer.sending.get_untracked() {
+            if ctx.composer.sending.get_untracked() {
                 return;
             }
-            let saved_draft = composer.draft_text.get_untracked();
-            let saved_quotes = composer.quotes.get_untracked();
-            let saved_files = composer.attached_files.get_untracked();
-            let content = compose_message_content(&saved_quotes, &saved_files, &saved_draft);
+            let saved = SavedComposerInput {
+                draft: ctx.composer.draft_text.get_untracked(),
+                quotes: ctx.composer.quotes.get_untracked(),
+                files: ctx.composer.attached_files.get_untracked(),
+            };
+            let content = compose_message_content(&saved.quotes, &saved.files, &saved.draft);
             if content.trim().is_empty() {
                 return;
             }
-            let pid = thread.project_id.get_untracked();
-            let origin_thread = thread_target.get_untracked();
-            let origin_draft_key = draft_key.get_untracked();
-            let h = model.harness.get_untracked();
-            let m = model.model_id.get_untracked();
-            let e = model.effort.get_untracked();
+            let pid = ctx.thread.project_id.get_untracked();
+            let origin_thread = ctx.thread_target.get_untracked();
+            let origin_draft_key = ctx.draft_key.get_untracked();
+            let h = ctx.model.harness.get_untracked();
+            let m = ctx.model.model_id.get_untracked();
+            let e = ctx.model.effort.get_untracked();
             let req = SendManagerMessageRequest {
-                conversation_id: thread.active_conversation.get_untracked().map(|c| c.id),
+                conversation_id: ctx.thread.active_conversation.get_untracked().map(|c| c.id),
                 content,
                 harness: (h != ManagerHarnessId::Unknown).then_some(h),
                 model: (!m.is_empty()).then_some(m),
                 reasoning_effort: (e != ReasoningEffortLevel::Unknown).then_some(e),
             };
-            composer.draft_text.set(String::new());
+            ctx.composer.draft_text.set(String::new());
             if let Some(key) = &origin_draft_key {
                 save_manager_draft(&key.project_id, key.conversation_id, "");
             }
-            composer.quotes.set(Vec::new());
-            composer.attached_files.set(Vec::new());
-            sending_target.set(Some((pid.clone(), origin_thread)));
-            composer.open_popover.set(ComposerPopover::None);
+            ctx.composer.quotes.set(Vec::new());
+            ctx.composer.attached_files.set(Vec::new());
+            ctx.sending_targets
+                .maybe_update(|pending| pending.insert((pid.clone(), origin_thread)));
+            ctx.composer.open_popover.set(ComposerPopover::None);
             spawn_local(async move {
                 let outcome = api::send_manager_message(&pid, &req).await;
                 let same_project =
-                    thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
-                if !sending_target.is_disposed() {
-                    sending_target.update(|slot| {
-                        if slot.as_ref().is_some_and(|(pending_pid, pending_target)| {
-                            *pending_pid == pid && *pending_target == origin_thread
-                        }) {
-                            *slot = None;
-                        }
+                    ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+                if let Ok(resp) = &outcome
+                    && same_project
+                    && !ctx.awaiting_run_snapshot.is_disposed()
+                {
+                    ctx.awaiting_run_snapshot.maybe_update(|pending| {
+                        pending.insert((pid.clone(), resp.conversation_id))
                     });
+                }
+                let send_key = (pid.clone(), origin_thread);
+                if !ctx.sending_targets.is_disposed() {
+                    ctx.sending_targets
+                        .maybe_update(|pending| pending.remove(&send_key));
                 }
                 match outcome {
                     Ok(resp) => {
                         if !same_project {
                             return;
                         }
-                        if thread_target.try_get_untracked() == Some(origin_thread) {
+                        if ctx.thread_target.try_get_untracked() == Some(origin_thread) {
                             ProjectUiState::update(&pid, |state| {
                                 state.set_manager_conversation_id(Some(resp.conversation_id));
                             });
-                            if thread_target
+                            if ctx
+                                .thread_target
                                 .try_set(ThreadTarget::Selected(resp.conversation_id))
                                 .is_some()
-                                || pinned_to_bottom.try_set(true).is_some()
+                                || ctx.pinned_to_bottom.try_set(true).is_some()
                             {
                                 return;
                             }
                         }
-                        if set_local_refresh.is_disposed() {
+                        if ctx.set_local_refresh.is_disposed() {
                             return;
                         }
-                        set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                        ctx.set_local_refresh
+                            .update(|rev| *rev = rev.wrapping_add(1));
                     }
                     Err(err) => {
-                        if same_project
-                            && draft_key.try_get_untracked().flatten() == origin_draft_key
-                        {
-                            restore_composer_if_empty(
-                                composer,
-                                saved_draft,
-                                saved_quotes,
-                                saved_files,
-                            );
-                        } else if let Some(key) = &origin_draft_key
-                            && !saved_draft.is_empty()
-                            && load_manager_draft(&key.project_id, key.conversation_id).is_empty()
-                        {
-                            save_manager_draft(&key.project_id, key.conversation_id, &saved_draft);
-                        }
-                        if same_project && !sending_target.is_disposed() {
-                            show_toast.run((err.to_string(), true));
+                        restore_failed_send_draft(
+                            ctx.composer,
+                            ctx.draft_key,
+                            same_project,
+                            origin_draft_key.as_ref(),
+                            saved,
+                        );
+                        if same_project && !ctx.sending_targets.is_disposed() {
+                            ctx.show_toast.run((err.to_string(), true));
                         }
                     }
                 }
@@ -1234,12 +1285,30 @@ impl ActionCtx {
     }
 }
 
-fn restore_composer_if_empty(
+struct SavedComposerInput {
+    draft: String,
+    quotes: Vec<String>,
+    files: Vec<String>,
+}
+
+fn restore_failed_send_draft(
     composer: ComposerSignals,
-    saved_draft: String,
-    saved_quotes: Vec<String>,
-    saved_files: Vec<String>,
+    draft_key: Memo<Option<DraftKey>>,
+    same_project: bool,
+    origin_draft_key: Option<&DraftKey>,
+    saved: SavedComposerInput,
 ) {
+    if same_project && draft_key.try_get_untracked().flatten().as_ref() == origin_draft_key {
+        restore_composer_if_empty(composer, saved);
+    } else if let Some(key) = origin_draft_key
+        && !saved.draft.is_empty()
+        && load_manager_draft(&key.project_id, key.conversation_id).is_empty()
+    {
+        save_manager_draft(&key.project_id, key.conversation_id, &saved.draft);
+    }
+}
+
+fn restore_composer_if_empty(composer: ComposerSignals, saved: SavedComposerInput) {
     let Some(cur_draft) = composer.draft_text.try_get_untracked() else {
         return;
     };
@@ -1252,13 +1321,13 @@ fn restore_composer_if_empty(
     if !cur_draft.trim().is_empty() || !cur_quotes.is_empty() || !cur_files.is_empty() {
         return;
     }
-    if composer.draft_text.try_set(saved_draft).is_some()
-        || composer.quotes.try_set(saved_quotes).is_some()
+    if composer.draft_text.try_set(saved.draft).is_some()
+        || composer.quotes.try_set(saved.quotes).is_some()
         || composer.attached_files.is_disposed()
     {
         return;
     }
-    composer.attached_files.set(saved_files);
+    composer.attached_files.set(saved.files);
 }
 
 fn build_withdraw_callback(

@@ -335,11 +335,6 @@ impl ManagerVmPool {
     }
 
     #[must_use]
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
-    }
-
-    #[must_use]
     pub fn workspaces_root(&self) -> PathBuf {
         self.data_dir.join("manager-workspaces")
     }

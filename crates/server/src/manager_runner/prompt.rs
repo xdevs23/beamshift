@@ -14,7 +14,6 @@ use crate::manager_catalog::{
     ConversationConfig, catalog_to_harness, effort_to_wire, harness_to_catalog, resolve_config,
 };
 use crate::manager_records::{active_conversation_config, latest_conversation_config_for_harness};
-use crate::manager_vm::validate_project_mount_dir;
 
 use super::TurnContext;
 use super::error::ManagerRunnerError;
@@ -143,11 +142,11 @@ pub(super) fn resolve_project_git_dir(project: &Project) -> Option<PathBuf> {
     dot_git.is_dir().then_some(dot_git)
 }
 
-pub(super) fn resolve_project_dir(project: &Project, data_dir: &Path) -> Option<PathBuf> {
-    if project.source_kind != ProjectSourceKind::Local {
+pub(super) fn resolve_project_dir(project: &Project) -> Option<PathBuf> {
+    if project.source_kind != ProjectSourceKind::Local || project.root_path.trim().is_empty() {
         return None;
     }
-    validate_project_mount_dir(Path::new(&project.root_path), data_dir)
+    Some(PathBuf::from(&project.root_path))
 }
 
 pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -> String {
@@ -339,16 +338,19 @@ mod tests {
 
         let expected_sibling = fs::canonicalize(&sibling_project)?;
         assert_eq!(
-            resolve_project_dir(
-                &local_project(&sibling_project.to_string_lossy()),
-                &data_dir
-            ),
-            Some(expected_sibling.clone())
+            resolve_project_dir(&local_project(&sibling_project.to_string_lossy())),
+            Some(sibling_project.clone())
         );
+        assert_eq!(resolve_project_dir(&local_project("   ")), None);
 
         let mut managed = local_project(&sibling_project.to_string_lossy());
         managed.source_kind = ProjectSourceKind::ManagedGit;
-        assert_eq!(resolve_project_dir(&managed, &data_dir), None);
+        assert_eq!(resolve_project_dir(&managed), None);
+
+        assert_eq!(
+            validate_project_mount_dir(&sibling_project, &data_dir),
+            Some(expected_sibling.clone())
+        );
 
         assert_eq!(validate_project_mount_dir(&data_dir, &data_dir), None);
         assert_eq!(validate_project_mount_dir(&sessions_dir, &data_dir), None);

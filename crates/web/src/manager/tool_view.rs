@@ -118,7 +118,7 @@ impl ToolExecution {
 #[component]
 pub fn MilestoneToolRow(
     tool: ToolExecution,
-    has_next: bool,
+    has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
@@ -138,7 +138,7 @@ pub fn MilestoneToolRow(
     let (node_cls, card_cls, head_cls, label_cls, summary_cls) = milestone_classes(is_error);
 
     view! {
-        <div class=spine_item_class(has_next)>
+        <div class=move || spine_item_class(has_next.get())>
             {if is_running {
                 running_spine_dot_node().into_any()
             } else {

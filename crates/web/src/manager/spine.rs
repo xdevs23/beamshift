@@ -170,7 +170,7 @@ pub fn ManagerThreadView(
 #[component]
 fn WorkingSpineRow() -> impl IntoView {
     view! {
-        <div class=spine_item_class(false) role="status">
+        <div class=spine_item_class(false)>
             {running_spine_dot_node()}
             <div class="min-h-[34px] px-2 pl-1.5 flex items-center gap-2 min-w-0">
                 <span class=SHIMMER_LABEL_CLASS>
@@ -640,7 +640,9 @@ fn SpineRun(
                 .into_iter()
                 .enumerate()
                 .map(|(idx, node)| {
-                    let has_next = idx + 1 < total;
+                    let has_next = Signal::derive(move || {
+                        idx + 1 < total || show_trailing_working.is_some_and(|show| show.get())
+                    });
                     match node {
                         SpineNode::Thinking {
                             id,
@@ -716,7 +718,7 @@ fn ThinkingSpineRow(
     id: i64,
     content: String,
     streaming: bool,
-    has_next: bool,
+    has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
 ) -> impl IntoView {
     let key = ExpandKey::Thinking(id);
@@ -746,7 +748,7 @@ fn ThinkingSpineRow(
     };
 
     view! {
-        <div class=spine_item_class(has_next)>
+        <div class=move || spine_item_class(has_next.get())>
             <span class=node_cls aria-hidden="true">
                 <IconBrain class="!w-3.5 !h-3.5" />
             </span>
@@ -790,7 +792,7 @@ fn ThinkingSpineRow(
 fn ExplorationGroupRow(
     id: i64,
     tools: Vec<ToolExecution>,
-    has_next: bool,
+    has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
 ) -> impl IntoView {
     let key = ExpandKey::Exploration(id);
@@ -814,7 +816,7 @@ fn ExplorationGroupRow(
     };
 
     view! {
-        <div class=spine_item_class(has_next)>
+        <div class=move || spine_item_class(has_next.get())>
             {if any_running {
                 running_spine_dot_node().into_any()
             } else {
@@ -876,7 +878,7 @@ fn ApprovalSpineRow(
     target: String,
     reason: String,
     decision: Option<ApprovalOutcome>,
-    has_next: bool,
+    has_next: Signal<bool>,
 ) -> impl IntoView {
     let (badge_text, badge_cls, node_cls) = match &decision {
         Some(outcome) if outcome.kind == ManagerApprovalDecisionKind::Approved => (
@@ -902,7 +904,7 @@ fn ApprovalSpineRow(
     let decision_reason = decision.and_then(|outcome| outcome.reason);
 
     view! {
-        <div class=spine_item_class(has_next)>
+        <div class=move || spine_item_class(has_next.get())>
             <span class=node_cls aria-hidden="true">
                 <IconShield class="!w-3.5 !h-3.5" />
             </span>
@@ -925,14 +927,14 @@ fn ApprovalSpineRow(
 }
 
 #[component]
-fn StoppedSpineRow(detail: Option<String>, has_next: bool) -> impl IntoView {
+fn StoppedSpineRow(detail: Option<String>, has_next: Signal<bool>) -> impl IntoView {
     let label = detail.filter(|text| !text.trim().is_empty()).map_or_else(
         || String::from("Stopped"),
         |text| format!("Stopped · {text}"),
     );
 
     view! {
-        <div class=spine_item_class(has_next)>
+        <div class=move || spine_item_class(has_next.get())>
             <span
                 class="mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-hover text-text-muted shadow-[inset_0_0_0_1px_var(--border)] flex-none"
                 aria-hidden="true"
@@ -948,9 +950,9 @@ fn StoppedSpineRow(detail: Option<String>, has_next: bool) -> impl IntoView {
 }
 
 #[component]
-fn TurnErrorSpineRow(message: String, has_next: bool) -> impl IntoView {
+fn TurnErrorSpineRow(message: String, has_next: Signal<bool>) -> impl IntoView {
     view! {
-        <div class=spine_item_class(has_next)>
+        <div class=move || spine_item_class(has_next.get())>
             <span
                 class="mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] flex-none"
                 aria-hidden="true"

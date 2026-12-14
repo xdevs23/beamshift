@@ -844,7 +844,6 @@ impl ManagerRunner {
         conv_id: ConversationId,
     ) -> Result<Option<TurnContext>, ManagerRunnerError> {
         let store = Arc::clone(&self.store);
-        let data_dir = self.manager_vms.data_dir().to_path_buf();
         task::spawn_blocking(move || {
             let Some(conversation) = store
                 .get_conversation(conv_id)
@@ -881,7 +880,7 @@ impl ManagerRunner {
                 .list_catalog_models()
                 .map_err(|source| ManagerRunnerError::LoadCatalog { source })?;
             let git_dir = resolve_project_git_dir(&project);
-            let project_dir = resolve_project_dir(&project, &data_dir);
+            let project_dir = resolve_project_dir(&project);
             Ok(Some(TurnContext {
                 conversation,
                 blocks,

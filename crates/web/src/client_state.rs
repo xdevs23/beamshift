@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashSet;
+use std::hash::Hash;
 
 use beamshift_contracts::{ManagerHarnessId, ProjectRecord, TabSummary};
 use leptos::prelude::*;
@@ -15,12 +16,24 @@ const MANAGER_DRAFT_KEY_PREFIX: &str = "beamshift:manager-draft:";
 const MANAGER_MODEL_PREFS_KEY: &str = "beamshift:manager-model-prefs";
 const MAX_RECENT_MODELS: usize = 5;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ModelPrefKey {
+    pub harness: ManagerHarnessId,
+    pub id: String,
+}
+
+impl ModelPrefKey {
+    pub fn matches(&self, harness: ManagerHarnessId, model_id: &str) -> bool {
+        self.harness == harness && self.id == model_id
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerModelPrefs {
-    #[serde(default, deserialize_with = "unique_strings")]
-    starred: Vec<String>,
-    #[serde(default, deserialize_with = "unique_strings")]
-    recent: Vec<String>,
+    #[serde(default, deserialize_with = "unique_values")]
+    starred: Vec<ModelPrefKey>,
+    #[serde(default, deserialize_with = "unique_values")]
+    recent: Vec<ModelPrefKey>,
 }
 
 impl ManagerModelPrefs {
@@ -37,36 +50,46 @@ impl ManagerModelPrefs {
             })
     }
 
-    pub fn model_key(harness: ManagerHarnessId, model_id: &str) -> String {
-        format!("{}:{model_id}", harness_key(harness))
-    }
-
-    pub fn recent(&self) -> &[String] {
+    pub fn recent(&self) -> &[ModelPrefKey] {
         &self.recent
     }
 
     pub fn is_starred(&self, harness: ManagerHarnessId, model_id: &str) -> bool {
-        let key = Self::model_key(harness, model_id);
-        self.starred.iter().any(|entry| entry == &key)
+        self.starred
+            .iter()
+            .any(|entry| entry.matches(harness, model_id))
     }
 
     pub fn toggle_star(&mut self, harness: ManagerHarnessId, model_id: &str) -> bool {
-        let key = Self::model_key(harness, model_id);
-        if self.starred.iter().any(|entry| entry == &key) {
-            self.starred.retain(|entry| entry != &key);
+        if self
+            .starred
+            .iter()
+            .any(|entry| entry.matches(harness, model_id))
+        {
+            self.starred
+                .retain(|entry| !entry.matches(harness, model_id));
             self.save();
             false
         } else {
-            self.starred.push(key);
+            self.starred.push(ModelPrefKey {
+                harness,
+                id: model_id.to_owned(),
+            });
             self.save();
             true
         }
     }
 
     pub fn record_recent(&mut self, harness: ManagerHarnessId, model_id: &str) {
-        let key = Self::model_key(harness, model_id);
-        self.recent.retain(|entry| entry != &key);
-        self.recent.insert(0, key);
+        self.recent
+            .retain(|entry| !entry.matches(harness, model_id));
+        self.recent.insert(
+            0,
+            ModelPrefKey {
+                harness,
+                id: model_id.to_owned(),
+            },
+        );
         self.recent.truncate(MAX_RECENT_MODELS);
         self.save();
     }
@@ -100,7 +123,7 @@ pub struct ProjectUiState {
     last_tab_id: Option<String>,
     #[serde(default, deserialize_with = "default_when_malformed")]
     last_vm_id: Option<String>,
-    #[serde(default, deserialize_with = "unique_strings")]
+    #[serde(default, deserialize_with = "unique_values")]
     open_vm_ids: Vec<String>,
     #[serde(default, deserialize_with = "default_when_malformed")]
     manager_conversation_id: Option<i64>,
@@ -326,15 +349,6 @@ fn manager_draft_key(project_id: &str, conversation_id: Option<i64>) -> String {
     }
 }
 
-const fn harness_key(harness: ManagerHarnessId) -> &'static str {
-    match harness {
-        ManagerHarnessId::Cc => "cc",
-        ManagerHarnessId::Agy => "agy",
-        ManagerHarnessId::Pi => "pi",
-        ManagerHarnessId::Unknown => "unknown",
-    }
-}
-
 fn storage_key(project_id: &str) -> String {
     format!("{PROJECT_UI_KEY_PREFIX}{project_id}")
 }
@@ -350,16 +364,17 @@ where
 {
     let raw = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
-        leptos::logging::warn!("ignoring unreadable project UI field: {error}");
+        leptos::logging::warn!("ignoring unreadable stored field: {error}");
         T::default()
     }))
 }
 
-fn unique_strings<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+fn unique_values<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
+    T: DeserializeOwned + Eq + Hash + Clone,
 {
-    let listed: Vec<String> = default_when_malformed(deserializer)?;
+    let listed: Vec<T> = default_when_malformed(deserializer)?;
     let mut seen = HashSet::new();
     Ok(listed
         .into_iter()

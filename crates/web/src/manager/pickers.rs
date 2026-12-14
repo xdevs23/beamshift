@@ -902,9 +902,7 @@ fn filter_model_sections(
             .iter()
             .filter_map(|recent_key| {
                 all.iter()
-                    .find(|model| {
-                        ManagerModelPrefs::model_key(model.harness, &model.id) == *recent_key
-                    })
+                    .find(|model| recent_key.matches(model.harness, &model.id))
                     .cloned()
             })
             .collect()

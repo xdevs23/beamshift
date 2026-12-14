@@ -721,7 +721,7 @@
               };
             };
           };
-          agentdGuestModule = { ... }: {
+          agentdGuestModule = { lib, ... }: {
             environment.systemPackages = [ agentd ];
             systemd.services.beamshift-agentd = {
               description = "Beamshift VM agent harness daemon";
@@ -730,7 +730,7 @@
               unitConfig.ConditionPathExists = "/run/isolated-vm-host/beamshift-agentd.json";
               environment = {
                 HOME = "/root";
-                PATH = "/run/wrappers/bin:/run/current-system/sw/bin";
+                PATH = lib.mkForce "/run/wrappers/bin:/run/current-system/sw/bin";
                 IS_SANDBOX = "1";
                 CLAUDE_CODE_SANDBOXED = "1";
               };

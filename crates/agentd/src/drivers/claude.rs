@@ -734,13 +734,13 @@ impl ClaudeSessionActor {
             return;
         }
         self.session_id.clone_from(&sid);
-        emit_event(
-            &self.events,
-            AgentdToHost::TurnEvent {
-                turn_id: turn_id.unwrap_or_default().to_owned(),
-                event: HarnessTurnEvent::SessionUpdated { session_id: sid },
-            },
-        );
+        if let Some(tid) = turn_id {
+            emit_turn_event(
+                &self.events,
+                tid,
+                HarnessTurnEvent::SessionUpdated { session_id: sid },
+            );
+        }
     }
 
     async fn compact_session(
@@ -819,22 +819,9 @@ impl ClaudeSessionActor {
             }
         };
 
-        if let Some(sid) = incoming.session_id.as_ref()
-            && !sid.is_empty()
-            && sid != &self.session_id
-        {
-            self.session_id.clone_from(sid);
-            if let Some(turn) = &self.active_turn {
-                emit_event(
-                    &self.events,
-                    AgentdToHost::TurnEvent {
-                        turn_id: turn.turn_id.clone(),
-                        event: HarnessTurnEvent::SessionUpdated {
-                            session_id: sid.clone(),
-                        },
-                    },
-                );
-            }
+        if let Some(sid) = incoming.session_id {
+            let active_turn_id = self.active_turn.as_ref().map(|turn| turn.turn_id.clone());
+            self.update_session_id(sid, active_turn_id.as_deref());
         }
 
         match incoming.kind.as_str() {

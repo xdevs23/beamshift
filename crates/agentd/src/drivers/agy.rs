@@ -695,9 +695,9 @@ async fn configure_agy_session(
     child: &mut ChildProcess,
     session_id: &str,
     spec: &StartSessionSpec,
-    initial_effort: ReasoningEffortLevel,
+    initial_effort: Option<ReasoningEffortLevel>,
     next_rpc_id: &mut u64,
-) -> Result<ReasoningEffortLevel, DriverError> {
+) -> Result<Option<ReasoningEffortLevel>, DriverError> {
     if !spec.model.is_empty() {
         let set_model_id = *next_rpc_id;
         *next_rpc_id += 1;
@@ -722,7 +722,7 @@ async fn configure_agy_session(
         match rpc_call(child, set_effort_id, "session/set_config_option", params).await {
             Ok(response) => {
                 debug!(?response, "agy initial thought_level configured");
-                applied_effort = spec.reasoning_effort;
+                applied_effort = Some(spec.reasoning_effort);
             }
             Err(err) => {
                 warn!(error = %err, "agy thought_level config option rejected for model");
@@ -770,8 +770,7 @@ async fn start_agy_session(
         .iter()
         .find(|option| option.id == "thought_level")
         .and_then(|option| option.current_value.as_deref())
-        .and_then(parse_effort_token)
-        .unwrap_or(ReasoningEffortLevel::Unknown);
+        .and_then(parse_effort_token);
     let session_id = if !parsed.session_id.is_empty() {
         parsed.session_id
     } else if let Some(resume_id) = spec.resume_session_id.clone() {
@@ -939,7 +938,7 @@ struct AgySessionActor {
     cwd: String,
     session_id: String,
     current_model: String,
-    current_effort: ReasoningEffortLevel,
+    current_effort: Option<ReasoningEffortLevel>,
     next_rpc_id: u64,
     active_turn: Option<ActiveAgyTurn>,
 }
@@ -1037,7 +1036,7 @@ impl AgySessionActor {
             self.current_model = model;
         }
         if let Some(effort) = request.reasoning_effort
-            && effort != self.current_effort
+            && self.current_effort != Some(effort)
             && let Some(effort_str) = agy_effort_value(effort)
         {
             let rpc_id = self.alloc_rpc_id();
@@ -1049,7 +1048,7 @@ impl AgySessionActor {
             match rpc_call(&mut self.child, rpc_id, "session/set_config_option", params).await {
                 Ok(response) => {
                     debug!(?response, "agy thought_level updated");
-                    self.current_effort = effort;
+                    self.current_effort = Some(effort);
                 }
                 Err(err) => {
                     warn!(error = %err, "agy thought_level update rejected");

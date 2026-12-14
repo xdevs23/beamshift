@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::error::Error;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -449,7 +450,11 @@ impl AgentdBroker {
     }
 
     pub fn reconcile_live_tabs(&self, live_tabs: &[TabMeta], keeps_tab: impl Fn(&TabId) -> bool) {
-        let stale_files = {
+        let live_vm_ids: HashSet<&str> = live_tabs
+            .iter()
+            .filter_map(|tab| tab.vm_id.as_deref())
+            .collect();
+        let (stale_files, stale_vms) = {
             let mut guard = lock_unpoison(&self.state);
             let mut files = Vec::new();
             let stale_tabs: Vec<TabId> = guard
@@ -466,20 +471,50 @@ impl AgentdBroker {
                     }
                 }
             }
-            guard.peers.retain(|_, peer| {
-                peer.vm_id.is_some() || peer.tab_id.as_ref().is_none_or(&keeps_tab)
+            let stale_vms: Vec<String> = guard
+                .tokens_by_vm
+                .keys()
+                .filter(|vm_id| !live_vm_ids.contains(vm_id.as_str()))
+                .cloned()
+                .collect();
+            for vm_id in &stale_vms {
+                if let Some(cred) = guard.tokens_by_vm.remove(vm_id) {
+                    files.push(cred.host_file);
+                    if let Some(launch) = cred.launch_file {
+                        files.push(launch);
+                    }
+                }
+            }
+            let peers_before = guard.peers.len();
+            guard.peers.retain(|_, peer| match peer.vm_id.as_deref() {
+                Some(vm_id) => live_vm_ids.contains(vm_id),
+                None => peer.tab_id.as_ref().is_none_or(&keeps_tab),
             });
-            guard.tab_to_vm.retain(|tab_id, _| keeps_tab(tab_id));
-            files
+            if guard.peers.len() < peers_before {
+                debug!(
+                    removed = peers_before - guard.peers.len(),
+                    "disconnected stale agentd peers during tab reconciliation"
+                );
+            }
+            guard
+                .tab_to_vm
+                .retain(|tab_id, vm_id| keeps_tab(tab_id) && live_vm_ids.contains(vm_id.as_str()));
+            (files, stale_vms)
         };
         for path in stale_files {
             remove_config_file(&path);
+        }
+        for vm_id in &stale_vms {
+            if let Some(vm_dir) = beamshift_pty::vm_data_dir(vm_id) {
+                remove_config_file(&vm_dir.join(VM_AGENTD_CONFIG_FILE_NAME));
+            }
         }
         for tab in live_tabs {
             if let Some(vm_id) = tab.vm_id.as_deref() {
                 self.bind_vm(&tab.id, vm_id);
             }
         }
+        self.remove_stale_runtime_files();
     }
 
     pub fn revoke_vm(&self, vm_id: &str) {
@@ -613,6 +648,48 @@ impl AgentdBroker {
         }
         self.ensure_runtime_dir()?;
         Ok(self.runtime_dir.join(hashed_config_filename("vm", vm_id)))
+    }
+
+    fn remove_stale_runtime_files(&self) {
+        let active_filenames: HashSet<OsString> = {
+            let guard = lock_unpoison(&self.state);
+            guard
+                .tokens_by_tab
+                .values()
+                .chain(guard.tokens_by_vm.values())
+                .flat_map(|cred| std::iter::once(&cred.host_file).chain(cred.launch_file.iter()))
+                .filter(|path| path.parent() == Some(self.runtime_dir.as_path()))
+                .filter_map(|path| path.file_name().map(OsStr::to_os_string))
+                .collect()
+        };
+        let entries = match fs::read_dir(&self.runtime_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+            Err(err) => {
+                warn!(
+                    path = %self.runtime_dir.display(),
+                    %err,
+                    "failed to list agentd runtime credential files"
+                );
+                return;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    warn!(%err, "failed to read an agentd credential file entry");
+                    continue;
+                }
+            };
+            let file_name = entry.file_name();
+            if !is_managed_runtime_config_filename(&file_name)
+                || active_filenames.contains(&file_name)
+            {
+                continue;
+            }
+            remove_config_file(&entry.path());
+        }
     }
 
     fn verify_bearer(&self, headers: &HeaderMap) -> Option<PeerIdentity> {
@@ -1257,6 +1334,18 @@ fn mint_agentd_token() -> Result<AgentdToken, AgentdBridgeError> {
 fn hashed_config_filename(prefix: &str, raw_id: &str) -> String {
     let digest = Sha256::digest(raw_id.as_bytes());
     format!("{prefix}-{digest:x}.json")
+}
+
+fn is_managed_runtime_config_filename(file_name: &OsStr) -> bool {
+    let Some(name) = file_name.to_str() else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".json") else {
+        return false;
+    };
+    stem.strip_prefix("tab-")
+        .or_else(|| stem.strip_prefix("vm-"))
+        .is_some_and(|rest| !rest.is_empty())
 }
 
 fn read_persisted_token(path: &Path) -> Option<AgentdToken> {

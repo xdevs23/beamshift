@@ -33,10 +33,12 @@ mod browser;
 mod client_state;
 mod clipboard;
 mod dashboard;
+mod dom_events;
 mod float_convert;
 mod harness_consent;
 mod host_command_card;
 mod host_commands;
+mod hotbar;
 mod icons;
 mod links;
 mod manager;
@@ -83,6 +85,7 @@ use client_state::setup_project_ui_tracking;
 use dashboard::{DashboardDeps, DashboardStage};
 use harness_consent::{HarnessConsentCtx, HarnessUnlockDialog, setup_harness_consent_loader};
 use host_commands::{HostCommandsCtx, setup_host_commands_loader};
+use hotbar::{HotbarDeps, HotbarDragGhost, setup_hotbar};
 use session_actions::{
     SessionActionDeps, build_close_tab_callback, build_open_session_callback,
     build_select_project_callback, build_select_session_callback, build_stop_vm_callback,
@@ -92,7 +95,7 @@ use sessions::{
     SessionEntry, SessionRequest, Workspace, collect_sessions, current_unix_secs, is_vm_detached,
 };
 use shell::{
-    OpenTabAction, PopoverKind, TerminalBarCtx, TerminalTabsBar, TopIslands, TopIslandsCtx,
+    BottomDock, OpenTabAction, PopoverKind, TerminalBarCtx, TopIslands, TopIslandsCtx,
     WorkspaceSplit,
 };
 use socket::{ConnectionState, RevSignals, SocketHandle};
@@ -459,6 +462,22 @@ fn App() -> impl IntoView {
         build_select_session_callback(session_deps, open_session);
     let select_project = build_select_project_callback(session_deps);
 
+    let hotbar = setup_hotbar(HotbarDeps {
+        projects,
+        recent_projects,
+        projects_loaded,
+        active_project_id,
+        current_stage,
+        url_state,
+        project_form_submitting,
+        select_project,
+        open_popover,
+        set_open_popover,
+        theme,
+        harness_consent,
+    });
+    provide_context(hotbar);
+
     let switcher = SwitcherCtx {
         projects: recent_projects,
         worktrees_by_project,
@@ -606,8 +625,9 @@ fn App() -> impl IntoView {
             <ActiveWorkspaceStage deps=stage_deps />
 
             <TopIslands ctx=top_ctx switcher=switcher />
-            <TerminalTabsBar
-                ctx=term_bar_ctx
+            <BottomDock
+                hotbar=hotbar
+                term_bar=term_bar_ctx
                 worktree_launcher=worktree_launcher
                 attachments=attachments
                 voice=voice
@@ -626,6 +646,8 @@ fn App() -> impl IntoView {
         <SwitcherDialogs ctx=switcher />
 
         <HarnessUnlockDialog ctx=harness_consent />
+
+        <HotbarDragGhost ctx=hotbar />
 
         <ToastBanner toast=toast url_state=url_state />
     }
@@ -864,7 +886,6 @@ fn setup_projects_loader(
                     set_projects_loaded.set(true);
                 }
                 Err(err) => {
-                    set_projects_loaded.set(true);
                     show_toast.run((err.to_string(), true));
                 }
             }
@@ -1066,7 +1087,10 @@ fn setup_worktrees_loader(deps: WorktreesLoaderDeps) {
                         spawn_worktrees_fetch(deps, req_seqs, project_id);
                     }
                 }
-                PopoverKind::None | PopoverKind::Connection | PopoverKind::StopVm => {}
+                PopoverKind::None
+                | PopoverKind::Connection
+                | PopoverKind::StopVm
+                | PopoverKind::HotbarPicker => {}
             }
         }
         current

@@ -10,6 +10,7 @@ use crate::attachments::AttachmentController;
 use crate::attachments_ui::AttachFilesDesktop;
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::host_commands::{HostCommandRail, HostCommandsCtx};
+use crate::hotbar::{HotbarCtx, ProjectHotbar};
 use crate::icons::{
     IconChevronDown, IconChevronRight, IconClose, IconColumns, IconHome, IconLock,
     IconMessageSquare, IconMonitor, IconMoon, IconPlus, IconRadar, IconShield, IconSquareDashed,
@@ -43,13 +44,14 @@ pub enum PopoverKind {
     NewTab,
     Connection,
     StopVm,
+    HotbarPicker,
 }
 
 impl PopoverKind {
     fn top_bar_layer(self) -> &'static str {
         match self {
             Self::Projects | Self::Connection | Self::StopVm => "z-[60]",
-            Self::None | Self::NewTab => "z-40",
+            Self::None | Self::NewTab | Self::HotbarPicker => "z-40",
         }
     }
 }
@@ -512,80 +514,107 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
 }
 
 #[component]
-pub fn TerminalTabsBar(
-    ctx: TerminalBarCtx,
+pub fn BottomDock(
+    hotbar: HotbarCtx,
+    term_bar: TerminalBarCtx,
     worktree_launcher: WorktreeLauncherCtx,
     attachments: AttachmentController,
     voice: VoiceController,
 ) -> impl IntoView {
-    let desktop_bar_cls = move || {
-        if ctx.open_popover.get() == PopoverKind::NewTab {
-            "max-md:hidden [@media(pointer:coarse)]:hidden fixed left-1/2 bottom-[calc(1rem+var(--kb-inset,0px))] -translate-x-1/2 z-40 max-w-[min(max(50vw,440px),calc(100cqw-24px))] flex items-center gap-2"
+    let in_terminal =
+        Memo::new(move |_| term_bar.url_state.with(UrlState::stage) == Stage::Terminal);
+    let desktop_dock_cls = move || {
+        let popover = term_bar.open_popover.get();
+        let layer = match popover {
+            PopoverKind::HotbarPicker | PopoverKind::NewTab => "z-[55]",
+            PopoverKind::None
+            | PopoverKind::Projects
+            | PopoverKind::Connection
+            | PopoverKind::StopVm => "z-40",
+        };
+        let bottom = if popover == PopoverKind::NewTab {
+            "bottom-[calc(1rem+var(--kb-inset,0px))]"
         } else {
-            "max-md:hidden [@media(pointer:coarse)]:hidden fixed left-1/2 bottom-4 -translate-x-1/2 z-40 max-w-[min(max(50vw,440px),calc(100cqw-24px))] [[data-kb=open]_&]:hidden flex items-center gap-2"
-        }
+            "bottom-4 [[data-kb=open]_&]:hidden"
+        };
+        format!(
+            "max-md:hidden [@media(pointer:coarse)]:hidden fixed inset-x-3.5 {bottom} {layer} pointer-events-none flex items-end gap-3"
+        )
     };
 
     view! {
-        <Show when=move || ctx.url_state.with(UrlState::stage) == Stage::Terminal>
-            <div data-switcher-floor="" class=desktop_bar_cls>
-                <div class="relative min-w-0 flex-1">
-                    <Show when=move || ctx.open_popover.get() == PopoverKind::NewTab>
-                        <NewTabLauncherPopover
-                            is_managed_git_project=ctx.active_is_managed_git
-                            worktree_launcher=worktree_launcher
-                            vm_catalog=ctx.vm_catalog
-                            vm_loading=ctx.vm_loading
-                            on_open_tab=ctx.open_tab
-                            worktree_placement="absolute right-0 bottom-[calc(100%+10px)] w-[368px] max-h-[calc(100vh-180px-var(--kb-inset,0px))] z-50"
-                            local_placement="absolute right-0 bottom-[calc(100%+10px)] w-[310px] z-50"
-                        />
-                    </Show>
-
-                    <div
-                        aria-label="Terminal tabs"
-                        class=format!("flex items-center gap-1 p-[5px] max-w-full {ISLAND}")
-                    >
-                        <div
-                            class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none]"
-                            role="tablist"
-                            aria-label="Terminal tabs"
-                        >
-                            <TabListItems
-                                tabs=ctx.tabs
-                                detached_vms=ctx.detached_vms
-                                active_worktrees=ctx.active_worktrees
-                                vm_catalog=ctx.vm_catalog
-                                active_tab_id=ctx.active_tab_id
-                                set_url_state=ctx.set_url_state
-                                on_attach_vm=ctx.attach_vm
-                                on_close_tab=ctx.close_tab
-                            />
-                        </div>
-                        <span class="w-px h-4 bg-border-strong mx-0.5 flex-none" aria-hidden="true"></span>
-                        <button
-                            type="button"
-                            aria-label="Open terminal tab"
-                            disabled=move || !ctx.can_open_session.get()
-                            aria-expanded=move || if ctx.open_popover.get() == PopoverKind::NewTab { "true" } else { "false" }
-                            class="h-9 px-2.5 rounded-[9px] inline-flex items-center gap-1.5 text-xs font-medium text-text-muted hover:bg-active hover:text-text-strong aria-[expanded=true]:bg-active aria-[expanded=true]:text-text-strong disabled:opacity-45 flex-none transition-colors cursor-pointer disabled:cursor-default"
-                            on:click=move |_| ctx.toggle_new_tab.run(())
-                        >
-                            <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
-                            <span>"New"</span>
-                        </button>
-                    </div>
+        <div class=desktop_dock_cls>
+            <div class="flex-1 basis-0 flex justify-start">
+                <div class="pointer-events-auto [[data-kb=open]_&]:hidden">
+                    <ProjectHotbar ctx=hotbar />
                 </div>
-
-                <Show when=move || ctx.active_tab_id.get().is_some()>
-                    <AttachFilesDesktop attachments=attachments active_tab_id=ctx.active_tab_id />
-                    <VoiceCompanionDesktop voice=voice active_tab_id=ctx.active_tab_id />
-                </Show>
             </div>
 
-            <Show when=move || ctx.active_tab_id.get().is_none()>
-                <MobileTerminalBar ctx=ctx worktree_launcher=worktree_launcher />
+            <Show when=move || in_terminal.get()>
+                <div
+                    data-switcher-floor=""
+                    class="flex-initial min-w-0 max-w-[min(max(50vw,440px),100%)] pointer-events-auto flex items-center gap-2"
+                >
+                    <div class="relative min-w-0 flex-1">
+                        <Show when=move || term_bar.open_popover.get() == PopoverKind::NewTab>
+                            <NewTabLauncherPopover
+                                is_managed_git_project=term_bar.active_is_managed_git
+                                worktree_launcher=worktree_launcher
+                                vm_catalog=term_bar.vm_catalog
+                                vm_loading=term_bar.vm_loading
+                                on_open_tab=term_bar.open_tab
+                                worktree_placement="absolute right-0 bottom-[calc(100%+10px)] w-[368px] max-h-[calc(100vh-180px-var(--kb-inset,0px))] z-50"
+                                local_placement="absolute right-0 bottom-[calc(100%+10px)] w-[310px] z-50"
+                            />
+                        </Show>
+
+                        <div
+                            aria-label="Terminal tabs"
+                            class=format!("flex items-center gap-1 p-[5px] max-w-full {ISLAND}")
+                        >
+                            <div
+                                class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none]"
+                                role="tablist"
+                                aria-label="Terminal tabs"
+                            >
+                                <TabListItems
+                                    tabs=term_bar.tabs
+                                    detached_vms=term_bar.detached_vms
+                                    active_worktrees=term_bar.active_worktrees
+                                    vm_catalog=term_bar.vm_catalog
+                                    active_tab_id=term_bar.active_tab_id
+                                    set_url_state=term_bar.set_url_state
+                                    on_attach_vm=term_bar.attach_vm
+                                    on_close_tab=term_bar.close_tab
+                                />
+                            </div>
+                            <span class="w-px h-4 bg-border-strong mx-0.5 flex-none" aria-hidden="true"></span>
+                            <button
+                                type="button"
+                                aria-label="Open terminal tab"
+                                disabled=move || !term_bar.can_open_session.get()
+                                aria-expanded=move || if term_bar.open_popover.get() == PopoverKind::NewTab { "true" } else { "false" }
+                                class="h-9 px-2.5 rounded-[9px] inline-flex items-center gap-1.5 text-xs font-medium text-text-muted hover:bg-active hover:text-text-strong aria-[expanded=true]:bg-active aria-[expanded=true]:text-text-strong disabled:opacity-45 flex-none transition-colors cursor-pointer disabled:cursor-default"
+                                on:click=move |_| term_bar.toggle_new_tab.run(())
+                            >
+                                <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
+                                <span>"New"</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <Show when=move || term_bar.active_tab_id.get().is_some()>
+                        <AttachFilesDesktop attachments=attachments active_tab_id=term_bar.active_tab_id />
+                        <VoiceCompanionDesktop voice=voice active_tab_id=term_bar.active_tab_id />
+                    </Show>
+                </div>
+
+                <div class="flex-1 basis-0 min-w-0" aria-hidden="true"></div>
             </Show>
+        </div>
+
+        <Show when=move || in_terminal.get() && term_bar.active_tab_id.get().is_none()>
+            <MobileTerminalBar ctx=term_bar worktree_launcher=worktree_launcher />
         </Show>
     }
 }

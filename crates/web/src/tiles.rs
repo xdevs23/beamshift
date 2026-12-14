@@ -18,13 +18,55 @@ pub enum TileSize {
     Small,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileColor {
+    One,
+    Two,
+    Three,
+    Four,
+}
+
+impl TileColor {
+    #[must_use]
+    pub fn for_project(id: &str) -> Self {
+        let sum = id.bytes().fold(0_u8, u8::wrapping_add);
+        match (sum & 2 != 0, sum & 1 != 0) {
+            (false, false) => Self::One,
+            (false, true) => Self::Two,
+            (true, false) => Self::Three,
+            (true, true) => Self::Four,
+        }
+    }
+
+    #[must_use]
+    pub const fn bg_class(self) -> &'static str {
+        match self {
+            Self::One => "bg-tile-1",
+            Self::Two => "bg-tile-2",
+            Self::Three => "bg-tile-3",
+            Self::Four => "bg-tile-4",
+        }
+    }
+
+    #[must_use]
+    pub const fn css_var(self) -> &'static str {
+        match self {
+            Self::One => "--tile-1",
+            Self::Two => "--tile-2",
+            Self::Three => "--tile-3",
+            Self::Four => "--tile-4",
+        }
+    }
+}
+
 pub fn project_tile(project_id: &str, name: &str, size: TileSize) -> impl IntoView + use<> {
     let base = match size {
         TileSize::Regular => TILE_BASE,
         TileSize::Small => TILE_SMALL,
     };
+    let color = TileColor::for_project(project_id);
     view! {
-        <span class=format!("{base} {}", tile_class(project_id)) aria-hidden="true">
+        <span class=format!("{base} {}", color.bg_class()) aria-hidden="true">
             {project_initial(name)}
         </span>
     }
@@ -57,19 +99,31 @@ pub fn ScratchPill() -> impl IntoView {
     }
 }
 
-fn tile_class(id: &str) -> &'static str {
-    let hash = id.bytes().fold(0_u8, u8::wrapping_add);
-    match hash % 4 {
-        0 => "bg-tile-1",
-        1 => "bg-tile-2",
-        2 => "bg-tile-3",
-        _ => "bg-tile-4",
-    }
-}
-
-fn project_initial(name: &str) -> String {
+#[must_use]
+pub fn project_initial(name: &str) -> String {
     name.trim()
         .chars()
         .next()
         .map_or_else(|| String::from("P"), |ch| ch.to_uppercase().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TileColor;
+
+    #[test]
+    fn tile_color_maps_all_four_buckets_consistently() {
+        assert_eq!(TileColor::for_project("\x00"), TileColor::One);
+        assert_eq!(TileColor::for_project("\x01"), TileColor::Two);
+        assert_eq!(TileColor::for_project("\x02"), TileColor::Three);
+        assert_eq!(TileColor::for_project("\x03"), TileColor::Four);
+        assert_eq!(TileColor::One.bg_class(), "bg-tile-1");
+        assert_eq!(TileColor::One.css_var(), "--tile-1");
+        assert_eq!(TileColor::Two.bg_class(), "bg-tile-2");
+        assert_eq!(TileColor::Two.css_var(), "--tile-2");
+        assert_eq!(TileColor::Three.bg_class(), "bg-tile-3");
+        assert_eq!(TileColor::Three.css_var(), "--tile-3");
+        assert_eq!(TileColor::Four.bg_class(), "bg-tile-4");
+        assert_eq!(TileColor::Four.css_var(), "--tile-4");
+    }
 }

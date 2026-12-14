@@ -2,8 +2,10 @@
 
 use beamshift_contracts::ProjectRecord;
 use leptos::prelude::*;
+use web_sys::PointerEvent;
 
 use super::SwitcherCtx;
+use crate::hotbar::HotbarCtx;
 use crate::icons::{IconCheck, IconChevronRight, IconPencil, IconSearch};
 use crate::project_display::{
     BranchPill, BranchPillStyle, ProjectSubtitleRow, is_managed_git, project_hover_title,
@@ -65,30 +67,65 @@ pub fn MoreRow(label: String, fit: RowFit, on_open: Callback<()>) -> impl IntoVi
 
 #[component]
 pub fn ProjectRow(ctx: SwitcherCtx, project: ProjectRecord, fit: RowFit) -> impl IntoView {
+    let hotbar = use_context::<HotbarCtx>();
     let select_id = project.id.clone();
     let edit_target = project.clone();
     let active_id = project.id.clone();
     let wt_project_id = project.id.clone();
+    let slot_project_id = project.id.clone();
+    let drag_check_id = project.id.clone();
+    let drag_id = project.id.clone();
+    let drag_name = project.name.clone();
+    let can_drag_from_row = fit == RowFit::Measured;
     let is_active = move || ctx.is_active_project(&active_id);
     let edit_label = format!("Edit {}", project.name);
     let hover_title = project_hover_title(&project);
     let subtitle = project_subtitle(&project);
     let worktree_count = Signal::derive(move || ctx.worktree_count(&wt_project_id));
+    let pinned_slot = Memo::new(move |_| hotbar.and_then(|bar| bar.slot_for(&slot_project_id)));
+    let row_btn_cls = move || {
+        if can_drag_from_row && hotbar.is_some_and(|bar| bar.can_drag_project(&drag_check_id)) {
+            format!(
+                "{ROW_BTN} select-none md:[@media(pointer:fine)]:cursor-grab md:[@media(pointer:fine)]:active:cursor-grabbing"
+            )
+        } else {
+            String::from(ROW_BTN)
+        }
+    };
     view! {
         <div class="flex items-center gap-0.5" data-fit-row=fit.row_marker()>
             <button
                 type="button"
                 data-nav=""
-                class=ROW_BTN
+                class=row_btn_cls
                 title=hover_title
                 aria-current=move || is_active().then_some("true")
-                on:click=move |_| ctx.select_project.run(select_id.clone())
+                on:pointerdown=move |event: PointerEvent| {
+                    if can_drag_from_row && let Some(bar) = hotbar {
+                        bar.begin_project_drag(&event, drag_id.clone(), drag_name.clone());
+                    }
+                }
+                on:click=move |_| {
+                    if hotbar.is_some_and(|bar| bar.take_suppressed_click(&select_id)) {
+                        return;
+                    }
+                    ctx.select_project.run(select_id.clone());
+                }
             >
                 {project_tile(&project.id, &project.name, TileSize::Regular)}
                 <span class="flex-1 min-w-0 flex flex-col">
                     <span class="text-[13.5px] leading-[18px] font-medium text-text-strong truncate">{project.name}</span>
                     <ProjectSubtitleRow subtitle=subtitle worktree_count=worktree_count />
                 </span>
+                {move || {
+                    pinned_slot.get().map(|slot_index| {
+                        view! {
+                            <span class="max-md:hidden [@media(pointer:coarse)]:hidden flex-none px-1.5 py-0.5 rounded-[5px] bg-well text-text-muted font-mono text-[11px] leading-none shadow-[inset_0_0_0_1px_var(--border)]">
+                                {format!("Alt+{}", slot_index + 1)}
+                            </span>
+                        }
+                    })
+                }}
                 <Show when=is_active.clone()>
                     <IconCheck class="text-brand-text" />
                 </Show>

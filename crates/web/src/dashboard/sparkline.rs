@@ -9,14 +9,14 @@ use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
 use leptos::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
-use web_sys::{Event, KeyboardEvent, MediaQueryList, PointerEvent, ResizeObserver};
+use web_sys::{KeyboardEvent, PointerEvent, ResizeObserver};
 
 use self::canvas::{ResolvedData, draw_resolved};
 pub(super) use self::geometry::normalize_u64_pair;
 use self::geometry::{SnappedSample, snap_hover_sample, snap_sample_index};
+use crate::dom_events::install_color_scheme_observer;
 use crate::theme::ThemeMode;
 
-const DARK_SCHEME_QUERY: &str = "(prefers-color-scheme: dark)";
 pub(super) const SPARKLINE_WELL_CLS: &str = "w-full h-[54px] rounded-lg bg-well shadow-[inset_0_0_0_1px_var(--border)] overflow-hidden relative";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -104,7 +104,11 @@ fn SparklinePlot(
     let pending_raf = StoredValue::new_local(Option::<AnimationFrameRequestHandle>::None);
 
     install_resize_observer(canvas_ref, repaint_tick, canvas_width);
-    install_color_scheme_observer(repaint_tick);
+    install_color_scheme_observer(move || {
+        if !repaint_tick.is_disposed() {
+            repaint_tick.update(|tick| *tick = tick.wrapping_add(1));
+        }
+    });
 
     let count_data = data.clone();
     let sample_count = Signal::derive(move || match &count_data {
@@ -357,50 +361,4 @@ fn install_resize_observer(
             }
         });
     });
-}
-
-struct ColorSchemeWatch {
-    list: MediaQueryList,
-    on_change: Closure<dyn FnMut(Event)>,
-}
-
-impl Drop for ColorSchemeWatch {
-    fn drop(&mut self) {
-        if let Err(err) = self
-            .list
-            .remove_event_listener_with_callback("change", self.on_change.as_ref().unchecked_ref())
-        {
-            web_sys::console::warn_1(&JsValue::from_str(&format!(
-                "sparkline color scheme listener removal failed: {err:?}"
-            )));
-        }
-    }
-}
-
-fn install_color_scheme_observer(repaint_tick: RwSignal<u64>) {
-    let list = match web_sys::window().map(|win| win.match_media(DARK_SCHEME_QUERY)) {
-        Some(Ok(Some(list))) => list,
-        Some(Ok(None)) | None => return,
-        Some(Err(err)) => {
-            web_sys::console::warn_1(&JsValue::from_str(&format!(
-                "sparkline color scheme query failed: {err:?}"
-            )));
-            return;
-        }
-    };
-    let on_change = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
-        if !repaint_tick.is_disposed() {
-            repaint_tick.update(|tick| *tick = tick.wrapping_add(1));
-        }
-    });
-    if let Err(err) =
-        list.add_event_listener_with_callback("change", on_change.as_ref().unchecked_ref())
-    {
-        web_sys::console::warn_1(&JsValue::from_str(&format!(
-            "sparkline color scheme listener registration failed: {err:?}"
-        )));
-        return;
-    }
-    let watch = StoredValue::new_local(Some(ColorSchemeWatch { list, on_change }));
-    on_cleanup(move || watch.update_value(|slot| drop(slot.take())));
 }

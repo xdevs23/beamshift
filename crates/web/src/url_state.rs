@@ -18,6 +18,18 @@ pub enum Stage {
     Supervision,
 }
 
+impl Stage {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Manager => "Manager",
+            Self::Board => "Board",
+            Self::Terminal => "Terminal",
+            Self::Supervision => "Supervision",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SheetView {
     None,
@@ -365,4 +377,17 @@ pub fn order_projects_by_recent(
         .iter()
         .filter(|project| !recent.contains(&project.id));
     recent_first.chain(remaining).cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Stage;
+
+    #[test]
+    fn stage_labels_cover_all_stages() {
+        assert_eq!(Stage::Manager.label(), "Manager");
+        assert_eq!(Stage::Board.label(), "Board");
+        assert_eq!(Stage::Terminal.label(), "Terminal");
+        assert_eq!(Stage::Supervision.label(), "Supervision");
+    }
 }

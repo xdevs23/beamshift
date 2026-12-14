@@ -16,14 +16,15 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    AddEventListenerOptions, CanvasRenderingContext2d, ClipboardEvent, CloseEvent, Event,
-    EventTarget, HtmlCanvasElement, HtmlElement, KeyboardEvent, MessageEvent, MouseEvent,
-    PointerEvent, ResizeObserver, WebSocket, WheelEvent, Window,
+    CanvasRenderingContext2d, ClipboardEvent, CloseEvent, Event, EventTarget, HtmlCanvasElement,
+    HtmlElement, KeyboardEvent, MessageEvent, MouseEvent, PointerEvent, ResizeObserver, WebSocket,
+    WheelEvent, Window,
 };
 
 use crate::attachment_drop::{FileDropOverlay, FileDropZone};
 use crate::attachments::AttachmentController;
 use crate::clipboard::{self, BrowserClipboard, PasteMode, StageOutcome};
+use crate::dom_events::AttachedEventListener;
 use crate::float_convert::{float_to_u16, float_to_u32};
 use crate::links::{self, LinkHit, LinkStyle, LinkTarget};
 use crate::mobile_keys::{
@@ -347,84 +348,6 @@ impl PasteCtx {
 
     fn reset_and_focus(self) {
         input_sink::reset_and_focus(self.input_sink, self.paste_ref);
-    }
-}
-
-struct AttachedEventListener {
-    target: EventTarget,
-    event_name: &'static str,
-    callback: Rc<Closure<dyn FnMut(Event)>>,
-    capture: bool,
-}
-
-impl AttachedEventListener {
-    fn attach(
-        target: EventTarget,
-        event_name: &'static str,
-        callback: &Rc<Closure<dyn FnMut(Event)>>,
-    ) -> Option<Self> {
-        Self::attach_with_options(
-            target,
-            event_name,
-            callback,
-            &AddEventListenerOptions::new(),
-            false,
-        )
-    }
-
-    fn attach_capture(
-        target: EventTarget,
-        event_name: &'static str,
-        callback: &Rc<Closure<dyn FnMut(Event)>>,
-    ) -> Option<Self> {
-        let options = AddEventListenerOptions::new();
-        options.set_capture(true);
-        Self::attach_with_options(target, event_name, callback, &options, true)
-    }
-
-    fn attach_non_passive(
-        target: EventTarget,
-        event_name: &'static str,
-        callback: &Rc<Closure<dyn FnMut(Event)>>,
-    ) -> Option<Self> {
-        let options = AddEventListenerOptions::new();
-        options.set_passive(false);
-        Self::attach_with_options(target, event_name, callback, &options, false)
-    }
-
-    fn attach_with_options(
-        target: EventTarget,
-        event_name: &'static str,
-        callback: &Rc<Closure<dyn FnMut(Event)>>,
-        options: &AddEventListenerOptions,
-        capture: bool,
-    ) -> Option<Self> {
-        if let Err(cause) = target.add_event_listener_with_callback_and_add_event_listener_options(
-            event_name,
-            (**callback).as_ref().unchecked_ref(),
-            options,
-        ) {
-            warn_terminal_failure(&format!("adding {event_name} listener"), &cause);
-            return None;
-        }
-        Some(Self {
-            target,
-            event_name,
-            callback: Rc::clone(callback),
-            capture,
-        })
-    }
-}
-
-impl Drop for AttachedEventListener {
-    fn drop(&mut self) {
-        if let Err(cause) = self.target.remove_event_listener_with_callback_and_bool(
-            self.event_name,
-            (*self.callback).as_ref().unchecked_ref(),
-            self.capture,
-        ) {
-            warn_terminal_failure(&format!("removing {} listener", self.event_name), &cause);
-        }
     }
 }
 
@@ -919,7 +842,7 @@ fn TerminalOverlays(
     exited_code: ReadSignal<Option<i32>>,
 ) -> impl IntoView {
     let link_cls = format!(
-        "{} fixed z-20 left-[18px] bottom-[18px] max-w-[min(460px,calc(50vw-40px))] px-2.5 py-[5px] text-xs font-mono [font-variant-ligatures:none] text-text-muted whitespace-nowrap overflow-hidden text-ellipsis pointer-events-none max-[900px]:hidden [@media(hover:none)]:hidden",
+        "{} fixed z-20 left-[18px] bottom-[18px] md:bottom-[68px] max-w-[min(460px,calc(50vw-40px))] px-2.5 py-[5px] text-xs font-mono [font-variant-ligatures:none] text-text-muted whitespace-nowrap overflow-hidden text-ellipsis pointer-events-none max-[900px]:hidden [@media(hover:none)]:hidden",
         crate::styles::GLASS_SHEET,
     );
     let exit_cls = format!(

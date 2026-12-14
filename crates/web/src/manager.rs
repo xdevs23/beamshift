@@ -361,7 +361,7 @@ pub fn ManagerChatView(
                 spine_callbacks=spine_callbacks
                 on_edit_project=on_edit_project
             />
-            <div class="flex-none px-6 max-sm:px-3 pt-2 pb-5 max-sm:pb-3 relative z-[30]">
+            <div class="flex-none px-6 max-sm:px-3 pt-2 pb-5 md:[@media(pointer:fine)]:@max-[100rem]:pb-[72px] max-sm:pb-3 relative z-[30]">
                 <div class="w-[min(780px,100%)] mx-auto flex flex-col gap-2">
                     <Show when=move || !ctx.thread.queued_messages.with(Vec::is_empty)>
                         <WaitingQueueStrip

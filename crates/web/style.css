@@ -407,3 +407,9 @@
     }
   }
 }
+
+body[data-dragging-project],
+body[data-dragging-project] * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}

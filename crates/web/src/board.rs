@@ -478,7 +478,7 @@ fn BoardBody(
     });
 
     view! {
-        <div class="flex-1 min-h-0 overflow-y-auto pb-7 [scrollbar-width:thin]">
+        <div class="flex-1 min-h-0 overflow-y-auto pb-20 max-md:pb-7 [scrollbar-width:thin]">
             {move || {
                 if is_empty.get() {
                     return view! { <EmptyBoard start_create=start_create /> }.into_any();

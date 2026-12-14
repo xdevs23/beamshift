@@ -370,7 +370,8 @@
   --container-compact-bar: 42rem;
 
   --animate-rise: rise 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
-  --animate-thinking-shimmer: thinking-shimmer 2.2s linear infinite;
+  --animate-shimmer-fast: shimmer-sweep 1.2s linear infinite;
+  --animate-shimmer-calm: shimmer-sweep 3.2s linear infinite;
   --animate-live-pulse: live-pulse 1.5s ease-in-out infinite;
   --animate-caret-blink: caret-blink 1s steps(2, jump-none) infinite;
 
@@ -381,12 +382,12 @@
     }
   }
 
-  @keyframes thinking-shimmer {
+  @keyframes shimmer-sweep {
     0% {
       background-position: 200% 0;
     }
     100% {
-      background-position: -200% 0;
+      background-position: 0% 0;
     }
   }
 

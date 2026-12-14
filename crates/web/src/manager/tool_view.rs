@@ -13,8 +13,57 @@ use crate::icons::{
 use crate::manager::boot_status::progress_percent;
 use crate::markdown::{render_inline_markdown, safe_project_file_href};
 
-pub const SHIMMER_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-thinking-shimmer";
+const SHIMMER_FAST_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-shimmer-fast";
+const SHIMMER_CALM_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_20%,var(--text-strong)_50%,var(--text-muted)_80%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-shimmer-calm";
 const SPINE_LIVE_RING_CLASS: &str = "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-live-bg shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--live)_34%,transparent)] flex-none";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShimmerPace {
+    Fast,
+    Calm,
+}
+
+impl ShimmerPace {
+    #[must_use]
+    pub const fn for_tool_kind(kind: ManagerToolKind) -> Self {
+        match kind {
+            ManagerToolKind::FileRead
+            | ManagerToolKind::Search
+            | ManagerToolKind::BoardRead
+            | ManagerToolKind::BoardWrite
+            | ManagerToolKind::Schema => Self::Fast,
+            ManagerToolKind::Command
+            | ManagerToolKind::Web
+            | ManagerToolKind::Edit
+            | ManagerToolKind::Think
+            | ManagerToolKind::Other
+            | ManagerToolKind::Unknown => Self::Calm,
+        }
+    }
+
+    #[must_use]
+    pub const fn text_class(self) -> &'static str {
+        match self {
+            Self::Fast => SHIMMER_FAST_TEXT_CLASS,
+            Self::Calm => SHIMMER_CALM_TEXT_CLASS,
+        }
+    }
+}
+
+#[must_use]
+pub fn running_shimmer_pace(tools: &[ToolExecution]) -> Option<ShimmerPace> {
+    let mut pace = None;
+    for tool in tools {
+        if tool.status != ToolRunStatus::Running {
+            continue;
+        }
+        match ShimmerPace::for_tool_kind(tool.kind) {
+            ShimmerPace::Calm => return Some(ShimmerPace::Calm),
+            ShimmerPace::Fast => pace = Some(ShimmerPace::Fast),
+        }
+    }
+    pace
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ToolStableId {
@@ -136,6 +185,7 @@ pub fn MilestoneToolRow(
     on_open_task: Callback<i64>,
 ) -> impl IntoView {
     let stable_id = tool.stable_id();
+    let kind = tool.kind;
     let is_error = tool.status == ToolRunStatus::Error;
     let is_running = tool.status == ToolRunStatus::Running;
     let label = tool.display_label();
@@ -149,6 +199,14 @@ pub fn MilestoneToolRow(
     let raw_key = StoredValue::new(ExpandKey::MilestoneRaw(stable_id));
 
     let (node_cls, card_cls, head_cls, label_cls, summary_cls) = milestone_classes(is_error);
+    let label_cls = if is_running {
+        format!(
+            "text-[13px] font-semibold min-w-0 truncate flex-[0_1_auto] {}",
+            ShimmerPace::for_tool_kind(kind).text_class()
+        )
+    } else {
+        String::from(label_cls)
+    };
 
     view! {
         <div class=move || spine_item_class(has_next.get())>
@@ -571,4 +629,94 @@ pub fn pretty_json(raw: &str) -> String {
     serde_json::from_str::<Value>(raw)
         .and_then(|val| serde_json::to_string_pretty(&val))
         .unwrap_or_else(|_| raw.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::ManagerToolKind;
+
+    use super::{
+        SHIMMER_CALM_TEXT_CLASS, SHIMMER_FAST_TEXT_CLASS, ShimmerPace, ToolExecution,
+        ToolRunStatus, running_shimmer_pace,
+    };
+
+    fn sample_tool(block_id: i64, kind: ManagerToolKind, status: ToolRunStatus) -> ToolExecution {
+        ToolExecution {
+            block_id,
+            call_id: format!("call-{block_id}"),
+            kind,
+            name: String::from("tool"),
+            label: String::from("tool"),
+            summary: String::from("tool"),
+            input: String::new(),
+            output: None,
+            status,
+            task_id: None,
+            draft_path: None,
+            status_label: None,
+            description: None,
+            quotes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn shimmer_pace_uses_fast_only_for_known_fast_tool_kinds() {
+        for fast_kind in [
+            ManagerToolKind::FileRead,
+            ManagerToolKind::Search,
+            ManagerToolKind::BoardRead,
+            ManagerToolKind::BoardWrite,
+            ManagerToolKind::Schema,
+        ] {
+            assert_eq!(ShimmerPace::for_tool_kind(fast_kind), ShimmerPace::Fast);
+        }
+
+        for calm_kind in [
+            ManagerToolKind::Command,
+            ManagerToolKind::Web,
+            ManagerToolKind::Edit,
+            ManagerToolKind::Think,
+            ManagerToolKind::Other,
+            ManagerToolKind::Unknown,
+        ] {
+            assert_eq!(ShimmerPace::for_tool_kind(calm_kind), ShimmerPace::Calm);
+        }
+
+        assert_eq!(ShimmerPace::Fast.text_class(), SHIMMER_FAST_TEXT_CLASS);
+        assert_eq!(ShimmerPace::Calm.text_class(), SHIMMER_CALM_TEXT_CLASS);
+        assert!(SHIMMER_FAST_TEXT_CLASS.contains("motion-safe:animate-shimmer-fast"));
+        assert!(SHIMMER_CALM_TEXT_CLASS.contains("motion-safe:animate-shimmer-calm"));
+    }
+
+    #[test]
+    fn running_shimmer_pace_prefers_calm_when_any_running_tool_is_long_running() {
+        assert_eq!(running_shimmer_pace(&[]), None);
+        assert_eq!(
+            running_shimmer_pace(&[sample_tool(
+                1,
+                ManagerToolKind::Command,
+                ToolRunStatus::Done
+            )]),
+            None
+        );
+        assert_eq!(
+            running_shimmer_pace(&[
+                sample_tool(1, ManagerToolKind::Command, ToolRunStatus::Done),
+                sample_tool(2, ManagerToolKind::FileRead, ToolRunStatus::Running),
+                sample_tool(3, ManagerToolKind::Search, ToolRunStatus::Running),
+            ]),
+            Some(ShimmerPace::Fast)
+        );
+        assert_eq!(
+            running_shimmer_pace(&[
+                sample_tool(1, ManagerToolKind::FileRead, ToolRunStatus::Running),
+                sample_tool(2, ManagerToolKind::Command, ToolRunStatus::Running),
+            ]),
+            Some(ShimmerPace::Calm)
+        );
+        assert_eq!(
+            running_shimmer_pace(&[sample_tool(1, ManagerToolKind::Web, ToolRunStatus::Running)]),
+            Some(ShimmerPace::Calm)
+        );
+    }
 }

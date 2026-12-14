@@ -23,7 +23,7 @@ use crate::manager::COPY_FEEDBACK_MS;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
 use crate::manager::exploration::ExplorationGroupRow;
 use crate::manager::tool_view::{
-    ExpandKey, MilestoneToolRow, SHIMMER_TEXT_CLASS, ToolExecution, ToolRunStatus, ToolStableId,
+    ExpandKey, MilestoneToolRow, ShimmerPace, ToolExecution, ToolRunStatus, ToolStableId,
     is_expanded, spine_item_class, toggle_expand, working_spine_dot_node,
 };
 use crate::markdown::{render_markdown, render_markdown_prose};
@@ -181,7 +181,10 @@ fn WorkingSpineRow(run_status: Memo<Option<ManagerRunStatusDto>>) -> impl IntoVi
         <div class=spine_item_class(false)>
             {working_spine_dot_node(progress_bps, label)}
             <div class="min-h-[34px] px-2 pl-1.5 py-1.5 flex flex-col justify-center gap-0.5 min-w-0">
-                <span class=format!("text-[13.5px] font-medium truncate {SHIMMER_TEXT_CLASS}")>
+                <span class=format!(
+                    "text-[13.5px] font-medium truncate {}",
+                    ShimmerPace::Calm.text_class()
+                )>
                     {move || label.get()}
                 </span>
                 <span class="sr-only" role="status" aria-live="polite">
@@ -763,7 +766,10 @@ fn ThinkingSpineRow(
         "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-well text-text-muted shadow-[inset_0_0_0_1px_var(--border)] flex-none"
     };
     let title_cls = if streaming {
-        format!("min-w-0 flex-1 text-[13.5px] font-medium truncate {SHIMMER_TEXT_CLASS}")
+        format!(
+            "min-w-0 flex-1 text-[13.5px] font-medium truncate {}",
+            ShimmerPace::Calm.text_class()
+        )
     } else {
         String::from(
             "min-w-0 flex-1 text-[13.5px] font-medium text-text-muted group-hover/thinking:text-text-strong truncate transition-colors",

@@ -10,8 +10,9 @@ use crate::icons::{
     IconExternalLink, IconFileSearch, IconFileText, IconPencil, IconSearch, IconTerminal,
 };
 use crate::manager::tool_view::{
-    ExpandKey, SHIMMER_TEXT_CLASS, ToolExecution, ToolRunStatus, ToolStableId, is_expanded,
-    pretty_json, rotating_chevron_class, running_spine_dot_node, spine_item_class, toggle_expand,
+    ExpandKey, ShimmerPace, ToolExecution, ToolRunStatus, ToolStableId, is_expanded, pretty_json,
+    rotating_chevron_class, running_shimmer_pace, running_spine_dot_node, spine_item_class,
+    toggle_expand,
 };
 
 const MAX_PREVIEW_CHIPS: usize = 3;
@@ -49,7 +50,8 @@ pub fn ExplorationGroupRow(
     expanded: RwSignal<HashSet<ExpandKey>>,
 ) -> impl IntoView {
     let key = StoredValue::new(ExpandKey::Exploration(id));
-    let any_running = tools.iter().any(|t| t.status == ToolRunStatus::Running);
+    let running_pace = running_shimmer_pace(&tools);
+    let any_running = running_pace.is_some();
     let any_real_error = has_real_exploration_error(&tools);
     let header = build_exploration_header(&tools);
     let has_chips = !header.chips.is_empty();
@@ -62,8 +64,11 @@ pub fn ExplorationGroupRow(
         "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-well text-text-muted shadow-[inset_0_0_0_1px_var(--border)] flex-none"
     };
     let title_tooltip = header.title.clone();
-    let title_cls = if any_running {
-        format!("text-[13px] font-medium min-w-0 truncate flex-[0_1_auto] {SHIMMER_TEXT_CLASS}")
+    let title_cls = if let Some(pace) = running_pace {
+        format!(
+            "text-[13px] font-medium min-w-0 truncate flex-[0_1_auto] {}",
+            pace.text_class()
+        )
     } else if has_chips {
         String::from("text-[13px] font-medium text-text min-w-0 truncate flex-[0_1_auto]")
     } else {
@@ -186,10 +191,17 @@ fn SchemaBatchRow(
     let summary = format_schema_batch_label(&tools);
     let summary_tooltip = summary.clone();
     let stored = StoredValue::new(tools);
-    let summary_cls = if state == SchemaBatchState::Failed {
-        "text-[12px] text-danger-text truncate flex-1 min-w-0"
-    } else {
-        "text-[12px] text-text-muted truncate flex-1 min-w-0"
+    let summary_cls = match state {
+        SchemaBatchState::Running => format!(
+            "text-[12px] truncate flex-1 min-w-0 {}",
+            ShimmerPace::Fast.text_class()
+        ),
+        SchemaBatchState::Failed => {
+            String::from("text-[12px] text-danger-text truncate flex-1 min-w-0")
+        }
+        SchemaBatchState::Loaded | SchemaBatchState::NotFound => {
+            String::from("text-[12px] text-text-muted truncate flex-1 min-w-0")
+        }
     };
 
     view! {
@@ -285,6 +297,14 @@ fn ExplorationStepRow(
     } else {
         "w-full min-h-[34px] px-3 py-1.5 flex items-center gap-2 min-w-0 hover:bg-hover/70 cursor-pointer transition-colors text-left"
     };
+    let verb_cls = if is_running {
+        format!(
+            "text-[12px] font-semibold whitespace-nowrap flex-none {}",
+            ShimmerPace::for_tool_kind(kind).text_class()
+        )
+    } else {
+        String::from("text-[12px] font-semibold text-text-muted whitespace-nowrap flex-none")
+    };
     let target_cls = if real_error {
         "font-mono text-[12px] text-danger-text truncate flex-1 min-w-0"
     } else if soft_error {
@@ -310,7 +330,7 @@ fn ExplorationStepRow(
                 <span class="text-text-muted flex-none" aria-hidden="true">
                     {render_tool_kind_icon(kind)}
                 </span>
-                <span class="text-[12px] font-semibold text-text-muted whitespace-nowrap flex-none">
+                <span class=verb_cls>
                     {verb}
                 </span>
                 <span class=target_cls title=target_tooltip>

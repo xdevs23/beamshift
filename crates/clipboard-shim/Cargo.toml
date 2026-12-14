@@ -22,7 +22,12 @@ name = "beamshift-mcp-stdio"
 path = "src/bin/beamshift_mcp_stdio.rs"
 
 [dependencies]
+beamshift-confined-fs.workspace = true
+beamshift-guest-wire.workspace = true
 beamshift-http-range.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+ureq.workspace = true
 
 [lints]
 workspace = true

@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
-use crate::regular_file::{OpenRegularFileError, open_regular_file};
+use beamshift_confined_fs::{OpenRegularFileError, open_regular_file};
+use beamshift_guest_wire::{
+    HEADER_FILE_ETAG, HEADER_FILE_MTIME_SECS, HEADER_FILE_NAME, HEADER_FILE_RANGE_END,
+    HEADER_FILE_RANGE_START, HEADER_FILE_SIZE, HEADER_FILE_STATUS, VmFileStreamStatus,
+};
 use beamshift_http_range::{
     ConditionalRange, RangeResolution, ResolvedRange, etag_matches_if_none_match, format_etag,
 };
+use ureq::SendBody;
 
 use super::{
-    ClipboardConfig, FILE_STREAM_CHUNK_BYTES, FILE_STREAM_TIMEOUT, ShimError, connect_bridge,
-    connect_bridge_with_timeout, format_host_header, join_vm_files_path, percent_encode,
-    read_error_detail, read_response_head,
+    ClipboardConfig, FILE_STREAM_TIMEOUT, RequestTimeouts, ShimError, bearer_header, build_agent,
+    check_response_status, join_vm_files_url, percent_encode,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,24 +56,24 @@ pub fn stream_file_to_bridge(
 ) -> Result<(), ShimError> {
     let path = PathBuf::from(&req.path);
     if !path.is_absolute() {
-        return post_vm_file_status(config, &req.request_id, "forbidden");
+        return post_vm_file_status(config, &req.request_id, VmFileStreamStatus::Forbidden);
     }
 
     let (mut file, meta) = match open_regular_file(&path, false) {
         Ok(opened) => opened,
         Err(err) => {
             let status = match err {
-                OpenRegularFileError::NotFound => "not_found",
-                OpenRegularFileError::NotRegular => "not_file",
-                OpenRegularFileError::PermissionDenied(_) => "forbidden",
-                OpenRegularFileError::Io(_) => "error",
+                OpenRegularFileError::NotFound => VmFileStreamStatus::NotFound,
+                OpenRegularFileError::NotRegular => VmFileStreamStatus::NotFile,
+                OpenRegularFileError::PermissionDenied(_) => VmFileStreamStatus::Forbidden,
+                OpenRegularFileError::Io(_) => VmFileStreamStatus::Error,
             };
             return post_vm_file_status(config, &req.request_id, status);
         }
     };
     let total_size = meta.len();
     if req.max_bytes.is_some_and(|limit| total_size > limit) {
-        return post_vm_file_status(config, &req.request_id, "too_large");
+        return post_vm_file_status(config, &req.request_id, VmFileStreamStatus::TooLarge);
     }
 
     let mtime_secs = meta.mtime();
@@ -86,10 +89,10 @@ pub fn stream_file_to_bridge(
     let plan = decide_stream_plan(req, total_size, &etag);
     if let FileStreamPlan::Partial(resolved) = plan {
         let Ok(landed) = file.seek(SeekFrom::Start(resolved.start)) else {
-            return post_vm_file_status(config, &req.request_id, "error");
+            return post_vm_file_status(config, &req.request_id, VmFileStreamStatus::Error);
         };
         if landed != resolved.start {
-            return post_vm_file_status(config, &req.request_id, "error");
+            return post_vm_file_status(config, &req.request_id, VmFileStreamStatus::Error);
         }
     }
 
@@ -140,133 +143,98 @@ fn send_file_stream_response(
     file: &mut fs::File,
 ) -> Result<(), ShimError> {
     let encoded_id = percent_encode(request_id);
-    let full_path = join_vm_files_path(&config.url.base_path, &format!("/stream/{encoded_id}"));
-    let host_header = format_host_header(&config.url);
+    let url = join_vm_files_url(&config.base_url, &format!("/stream/{encoded_id}"));
 
     let (status_tag, body_len, range_bounds) = match *plan {
-        FileStreamPlan::NotModified => ("not_modified", 0, None),
-        FileStreamPlan::Head => ("head", 0, None),
-        FileStreamPlan::RangeNotSatisfiable => ("range_not_satisfiable", 0, None),
+        FileStreamPlan::NotModified => (VmFileStreamStatus::NotModified, 0, None),
+        FileStreamPlan::Head => (VmFileStreamStatus::Head, 0, None),
+        FileStreamPlan::RangeNotSatisfiable => (VmFileStreamStatus::RangeNotSatisfiable, 0, None),
         FileStreamPlan::Partial(resolved) => (
-            "partial",
+            VmFileStreamStatus::Partial,
             resolved.length,
             Some((resolved.start, resolved.end_inclusive)),
         ),
-        FileStreamPlan::Full { length } => ("ok", length, None),
+        FileStreamPlan::Full { length } => (VmFileStreamStatus::Ok, length, None),
     };
 
-    let mut header = format!(
-        "POST {full_path} HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         Authorization: Bearer {}\r\n\
-         X-Beamshift-File-Status: {status_tag}\r\n\
-         X-Beamshift-File-Size: {}\r\n\
-         X-Beamshift-File-Name: {}\r\n\
-         X-Beamshift-File-Etag: {}\r\n\
-         X-Beamshift-File-Mtime-Secs: {}\r\n",
-        config.token, meta.total_size, meta.encoded_name, meta.etag, meta.mtime_secs,
-    );
+    let agent = build_agent(RequestTimeouts::stream(FILE_STREAM_TIMEOUT));
+    let mut request = agent
+        .post(&url)
+        .header("Authorization", &bearer_header(&config.token))
+        .header(HEADER_FILE_STATUS, status_tag.as_str())
+        .header(HEADER_FILE_SIZE, &meta.total_size.to_string())
+        .header(HEADER_FILE_NAME, meta.encoded_name)
+        .header(HEADER_FILE_ETAG, meta.etag)
+        .header(HEADER_FILE_MTIME_SECS, &meta.mtime_secs.to_string());
+
     if let Some((start, end_inclusive)) = range_bounds {
-        let write_result = write!(
-            header,
-            "X-Beamshift-File-Range-Start: {start}\r\n\
-             X-Beamshift-File-Range-End: {end_inclusive}\r\n"
-        );
-        if write_result.is_err() {
-            return Err(ShimError::Protocol {
-                detail: String::from("failed to format range headers"),
-            });
-        }
-    }
-    if body_len > 0 {
-        header.push_str("Content-Type: application/octet-stream\r\n");
-    }
-    if write!(
-        header,
-        "Content-Length: {body_len}\r\nConnection: close\r\n\r\n"
-    )
-    .is_err()
-    {
-        return Err(ShimError::Protocol {
-            detail: String::from("failed to format stream headers"),
-        });
+        request = request
+            .header(HEADER_FILE_RANGE_START, &start.to_string())
+            .header(HEADER_FILE_RANGE_END, &end_inclusive.to_string());
     }
 
-    let mut stream = connect_bridge_with_timeout(
-        &config.url,
-        Some(FILE_STREAM_TIMEOUT),
-        Some(FILE_STREAM_TIMEOUT),
-    )?;
-    stream
-        .write_all(header.as_bytes())
-        .map_err(|source| ShimError::Io { source })?;
-
-    if body_len > 0 {
-        let mut buf = vec![0_u8; FILE_STREAM_CHUNK_BYTES];
-        let mut remaining = body_len;
-        while remaining > 0 {
-            let want = usize::try_from(remaining)
-                .unwrap_or(FILE_STREAM_CHUNK_BYTES)
-                .min(buf.len());
-            let read = file
-                .read(&mut buf[..want])
-                .map_err(|source| ShimError::Io { source })?;
-            if read == 0 {
-                return Err(ShimError::Protocol {
-                    detail: String::from("file truncated while streaming"),
-                });
-            }
-            stream
-                .write_all(&buf[..read])
-                .map_err(|source| ShimError::Io { source })?;
-            remaining = remaining.saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
-        }
+    let mut response = if body_len > 0 {
+        let mut exact = ExactLengthReader {
+            inner: file,
+            remaining: body_len,
+        };
+        request
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", &body_len.to_string())
+            .send(SendBody::from_reader(&mut exact))
+    } else {
+        request.send_empty()
     }
-    stream.flush().map_err(|source| ShimError::Io { source })?;
+    .map_err(|source| ShimError::Http {
+        source: Box::new(source),
+    })?;
 
-    let mut resp_reader = BufReader::new(stream);
-    let head = read_response_head(&mut resp_reader)?;
-    if head.status >= 400 {
-        let detail = read_error_detail(&mut resp_reader, &head);
-        return Err(ShimError::Server {
-            status: head.status,
-            detail,
-        });
-    }
-    Ok(())
+    check_response_status(&mut response)
 }
 
 fn post_vm_file_status(
     config: &ClipboardConfig,
     request_id: &str,
-    status_code: &str,
+    status: VmFileStreamStatus,
 ) -> Result<(), ShimError> {
     let encoded_id = percent_encode(request_id);
-    let full_path = join_vm_files_path(&config.url.base_path, &format!("/stream/{encoded_id}"));
-    let host_header = format_host_header(&config.url);
-    let mut stream = connect_bridge(&config.url)?;
-    let req = format!(
-        "POST {full_path} HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         Authorization: Bearer {}\r\n\
-         X-Beamshift-File-Status: {status_code}\r\n\
-         Content-Length: 0\r\n\
-         Connection: close\r\n\r\n",
-        config.token
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|source| ShimError::Io { source })?;
+    let url = join_vm_files_url(&config.base_url, &format!("/stream/{encoded_id}"));
+    let agent = build_agent(RequestTimeouts::standard());
+    let mut response = agent
+        .post(&url)
+        .header("Authorization", &bearer_header(&config.token))
+        .header(HEADER_FILE_STATUS, status.as_str())
+        .send_empty()
+        .map_err(|source| ShimError::Http {
+            source: Box::new(source),
+        })?;
 
-    let mut resp_reader = BufReader::new(stream);
-    let head = read_response_head(&mut resp_reader)?;
-    if head.status >= 400 {
-        let detail = read_error_detail(&mut resp_reader, &head);
-        return Err(ShimError::Server {
-            status: head.status,
-            detail,
-        });
+    check_response_status(&mut response)
+}
+
+struct ExactLengthReader<'a, R: Read> {
+    inner: &'a mut R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for ExactLengthReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let limit = usize::try_from(self.remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let read = self.inner.read(&mut buf[..limit])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "file truncated while streaming",
+            ));
+        }
+        self.remaining = self
+            .remaining
+            .saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
+        Ok(read)
     }
-    Ok(())
 }

@@ -8,14 +8,15 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::ResolvedPathEntry;
+use beamshift_guest_wire::{VmFilePollCommand, VmFileStatEntry};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::debug;
 use uuid::Uuid;
 
 use super::{
-    STREAM_HANDSHAKE_TIMEOUT, VmFileBroker, VmFileCommand, VmFileFailure, authorized_vm_token,
-    lock_unpoison, take_authorized_entry,
+    STREAM_HANDSHAKE_TIMEOUT, VmFileBroker, VmFileFailure, authorized_vm_token, lock_unpoison,
+    take_authorized_entry,
 };
 use crate::routes::ServerContext;
 
@@ -68,7 +69,7 @@ impl VmFileBroker {
             request_id: request_id.clone(),
         };
 
-        let command = VmFileCommand::Stat {
+        let command = VmFilePollCommand::Stat {
             request_id,
             cwd: cwd.map(str::to_owned),
             paths,
@@ -103,7 +104,7 @@ pub async fn receive_stat_results(
     State(context): State<Arc<ServerContext>>,
     AxumPath(request_id): AxumPath<String>,
     headers: HeaderMap,
-    Json(entries): Json<Vec<ResolvedPathEntry>>,
+    Json(entries): Json<Vec<VmFileStatEntry>>,
 ) -> Response {
     let Some(token) = authorized_vm_token(&headers, &context.clipboard) else {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -112,7 +113,14 @@ pub async fn receive_stat_results(
         Ok(entry) => entry,
         Err(status) => return status.into_response(),
     };
-    if entry.reply_tx.send(entries).is_err() {
+    let resolved_entries = entries
+        .into_iter()
+        .map(|item| ResolvedPathEntry {
+            raw: item.raw,
+            resolved: item.resolved,
+        })
+        .collect();
+    if entry.reply_tx.send(resolved_entries).is_err() {
         debug!(%request_id, "stat caller stopped waiting before the guest replied");
     }
     StatusCode::NO_CONTENT.into_response()

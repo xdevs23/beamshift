@@ -12,8 +12,12 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use beamshift_actor::lock_unpoison;
+use beamshift_guest_wire::{
+    CAPABILITY_TELEMETRY, HEADER_FILE_ETAG, HEADER_FILE_MTIME_SECS, HEADER_FILE_NAME,
+    HEADER_FILE_RANGE_END, HEADER_FILE_RANGE_START, HEADER_FILE_SIZE, HEADER_FILE_STATUS,
+    HEADER_VM_FILES_CAPABILITIES, VmFilePollCommand, VmFileStreamStatus,
+};
 use futures_util::StreamExt;
-use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::task::TaskTracker;
@@ -32,7 +36,7 @@ mod upload;
 
 pub use stat::receive_stat_results;
 pub(crate) use telemetry::sanitize_untrusted_text;
-pub use telemetry::{GuestTelemetryReport, TelemetryProbeOutcome, receive_telemetry_results};
+pub use telemetry::{TelemetryProbeOutcome, receive_telemetry_results};
 pub use upload::{VmUploadFailure, receive_upload_done, receive_upload_stream};
 
 const POLL_HOLD_TIMEOUT: Duration = Duration::from_secs(25);
@@ -40,49 +44,6 @@ const POLL_RECONNECT_GRACE: Duration = Duration::from_secs(3);
 const STREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const VM_QUEUE_CAPACITY: usize = 16;
 const STREAM_PIPE_CAPACITY: usize = 4;
-
-const HEADER_VM_FILES_CAPABILITIES: &str = "x-beamshift-vm-files-capabilities";
-const CAPABILITY_TELEMETRY: &str = "telemetry";
-
-const HEADER_FILE_STATUS: &str = "x-beamshift-file-status";
-const HEADER_FILE_SIZE: &str = "x-beamshift-file-size";
-const HEADER_FILE_NAME: &str = "x-beamshift-file-name";
-const HEADER_FILE_ETAG: &str = "x-beamshift-file-etag";
-const HEADER_FILE_MTIME_SECS: &str = "x-beamshift-file-mtime-secs";
-const HEADER_FILE_RANGE_START: &str = "x-beamshift-file-range-start";
-const HEADER_FILE_RANGE_END: &str = "x-beamshift-file-range-end";
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum VmFileCommand {
-    Read {
-        request_id: String,
-        path: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        max_bytes: Option<String>,
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        head_only: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        range: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        if_range_etag: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        if_none_match: Option<String>,
-    },
-    Write {
-        request_id: String,
-        filename: String,
-    },
-    Stat {
-        request_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cwd: Option<String>,
-        paths: Vec<String>,
-    },
-    Telemetry {
-        request_id: String,
-    },
-}
 
 struct VmPollState {
     active_pollers: usize,
@@ -112,8 +73,8 @@ impl VmPollState {
 }
 
 struct VmQueue {
-    tx: mpsc::Sender<VmFileCommand>,
-    rx: Arc<AsyncMutex<mpsc::Receiver<VmFileCommand>>>,
+    tx: mpsc::Sender<VmFilePollCommand>,
+    rx: Arc<AsyncMutex<mpsc::Receiver<VmFilePollCommand>>>,
     state: Arc<Mutex<VmPollState>>,
 }
 
@@ -280,7 +241,7 @@ impl VmFileBroker {
         &self,
         vm_token: &str,
     ) -> (
-        Arc<AsyncMutex<mpsc::Receiver<VmFileCommand>>>,
+        Arc<AsyncMutex<mpsc::Receiver<VmFilePollCommand>>>,
         Arc<Mutex<VmPollState>>,
     ) {
         let mut map = lock_unpoison(&self.queues);
@@ -295,7 +256,7 @@ impl VmFileBroker {
         (Arc::clone(&queue.rx), Arc::clone(&queue.state))
     }
 
-    fn sender_for_vm(&self, vm_token: &str) -> Option<mpsc::Sender<VmFileCommand>> {
+    fn sender_for_vm(&self, vm_token: &str) -> Option<mpsc::Sender<VmFilePollCommand>> {
         lock_unpoison(&self.queues)
             .get(vm_token)
             .map(|queue| queue.tx.clone())
@@ -304,7 +265,7 @@ impl VmFileBroker {
     fn telemetry_queue_for_vm(
         &self,
         vm_token: &str,
-    ) -> Option<(mpsc::Sender<VmFileCommand>, Arc<Mutex<VmPollState>>)> {
+    ) -> Option<(mpsc::Sender<VmFilePollCommand>, Arc<Mutex<VmPollState>>)> {
         let map = lock_unpoison(&self.queues);
         let queue = map.get(vm_token)?;
         Some((queue.tx.clone(), Arc::clone(&queue.state)))
@@ -364,7 +325,7 @@ impl VmFileBroker {
             }
         };
 
-        let command = VmFileCommand::Read {
+        let command = VmFilePollCommand::Read {
             request_id,
             path: path.to_owned(),
             max_bytes: options.preview_max_bytes.map(|limit| limit.to_string()),
@@ -409,7 +370,7 @@ pub async fn poll_requests(
             () = context.shutdown.cancelled() => break StatusCode::NO_CONTENT.into_response(),
             () = tokio::time::sleep_until(deadline) => break StatusCode::NO_CONTENT.into_response(),
             maybe_cmd = rx.recv() => match maybe_cmd {
-                Some(VmFileCommand::Telemetry { ref request_id })
+                Some(VmFilePollCommand::Telemetry { ref request_id })
                     if !supports_telemetry
                         || !context.vm_files.has_pending_telemetry(request_id) => {}
                 Some(cmd) => break (StatusCode::OK, Json(cmd)).into_response(),
@@ -503,14 +464,16 @@ fn validate_vm_reply(
     headers: &HeaderMap,
     conditions: &FileRequestConditions,
 ) -> Option<ValidatedVmReply> {
-    let status_tag = header_str(headers, HEADER_FILE_STATUS).unwrap_or("error");
+    let status = header_str(headers, HEADER_FILE_STATUS)
+        .and_then(|raw| raw.parse::<VmFileStreamStatus>().ok())
+        .unwrap_or(VmFileStreamStatus::Error);
     let etag = header_str(headers, HEADER_FILE_ETAG).map(str::to_owned);
     let mtime_secs =
         header_str(headers, HEADER_FILE_MTIME_SECS).and_then(|value| value.parse::<i64>().ok());
     let validators = FileValidators::from_vm_parts(etag, mtime_secs);
 
-    match status_tag {
-        "not_modified" => {
+    match status {
+        VmFileStreamStatus::NotModified => {
             let allowed = conditions
                 .if_none_match()
                 .is_some_and(|header| validators.matches_if_none_match(header));
@@ -518,7 +481,7 @@ fn validate_vm_reply(
                 VmFileFetchOutcome::NotModified { validators },
             )))
         }
-        "range_not_satisfiable" => {
+        VmFileStreamStatus::RangeNotSatisfiable => {
             let total_size = parse_header_u64(headers, HEADER_FILE_SIZE)?;
             let cond = matching_conditional_range(conditions, &validators)?;
             (cond.spec.resolve(total_size) == RangeResolution::NotSatisfiable { total_size })
@@ -529,7 +492,7 @@ fn validate_vm_reply(
                     },
                 )))
         }
-        "head" => {
+        VmFileStreamStatus::Head => {
             if !matches!(conditions, FileRequestConditions::Head { .. }) {
                 return None;
             }
@@ -540,7 +503,7 @@ fn validate_vm_reply(
                 validators,
             })))
         }
-        "ok" => {
+        VmFileStreamStatus::Ok => {
             let size = parse_header_u64(headers, HEADER_FILE_SIZE)?;
             let filename = parse_filename(headers);
             if matches!(conditions, FileRequestConditions::Head { .. }) {
@@ -557,7 +520,7 @@ fn validate_vm_reply(
                 range: None,
             })
         }
-        "partial" => {
+        VmFileStreamStatus::Partial => {
             let size = parse_header_u64(headers, HEADER_FILE_SIZE)?;
             let cond = matching_conditional_range(conditions, &validators)?;
             let RangeResolution::Satisfiable(expected) = cond.spec.resolve(size) else {
@@ -576,15 +539,20 @@ fn validate_vm_reply(
                 range: Some(expected),
             })
         }
-        other => {
-            let failure = match other {
-                "not_found" => VmFileFailure::NotFound,
-                "not_file" => VmFileFailure::NotFile,
-                "forbidden" => VmFileFailure::Forbidden,
-                "too_large" => VmFileFailure::TooLarge,
-                _ => VmFileFailure::Internal,
-            };
-            Some(ValidatedVmReply::Immediate(Err(failure)))
+        VmFileStreamStatus::NotFound => {
+            Some(ValidatedVmReply::Immediate(Err(VmFileFailure::NotFound)))
+        }
+        VmFileStreamStatus::NotFile => {
+            Some(ValidatedVmReply::Immediate(Err(VmFileFailure::NotFile)))
+        }
+        VmFileStreamStatus::Forbidden => {
+            Some(ValidatedVmReply::Immediate(Err(VmFileFailure::Forbidden)))
+        }
+        VmFileStreamStatus::TooLarge => {
+            Some(ValidatedVmReply::Immediate(Err(VmFileFailure::TooLarge)))
+        }
+        VmFileStreamStatus::Error => {
+            Some(ValidatedVmReply::Immediate(Err(VmFileFailure::Internal)))
         }
     }
 }

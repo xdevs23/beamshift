@@ -18,6 +18,7 @@ use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner, TabState};
+use beamshift_guest_wire::{MCP_CONFIG_FILE_NAME, McpBridgeConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -29,7 +30,7 @@ use crate::private_files::{
 };
 
 const SIGNING_KEY_FILE_NAME: &str = "mcp-signing-key";
-const VM_MCP_CONFIG_FILE_NAME: &str = "beamshift-mcp.json";
+const VM_MCP_CONFIG_FILE_NAME: &str = MCP_CONFIG_FILE_NAME;
 const HOST_FILE_PREFIX: &str = "tab-";
 const MANAGER_HOST_FILE_PREFIX: &str = "manager-";
 const HOST_FILE_SUFFIX: &str = ".json";
@@ -201,12 +202,6 @@ struct JwtClaims {
     tracks: Vec<String>,
     target_statuses: Vec<String>,
     iat: i64,
-}
-
-#[derive(Serialize)]
-struct PersistedMcpConfig<'a> {
-    url: &'a str,
-    token: &'a str,
 }
 
 struct ActiveSession {
@@ -1116,9 +1111,9 @@ const fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
 }
 
 fn encode_config_json(url: &str, token: &SignedMcpToken) -> Result<String, McpAuthError> {
-    serde_json::to_string(&PersistedMcpConfig {
-        url,
-        token: token.as_str(),
+    serde_json::to_string(&McpBridgeConfig {
+        url: url.to_owned(),
+        token: token.as_str().to_owned(),
     })
     .map_err(|source| McpAuthError::EncodeToken { source })
 }

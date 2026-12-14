@@ -23,6 +23,7 @@ beamshift-confined-fs.workspace = true
 beamshift-contracts.workspace = true
 beamshift-core.workspace = true
 beamshift-daemon-protocol.workspace = true
+beamshift-guest-wire.workspace = true
 beamshift-host-memory.workspace = true
 beamshift-http-range.workspace = true
 beamshift-isolated-vm.workspace = true

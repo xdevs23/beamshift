@@ -2,16 +2,18 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, BufReader, Write};
-use std::net::TcpStream;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use beamshift_guest_wire::{HEADER_FILE_PATH, HEADER_FILE_STATUS, VmFileWriteStatus};
+use ureq::Body;
+use ureq::http::Response;
+
 use super::{
-    ClipboardConfig, FILE_STREAM_TIMEOUT, IO_TIMEOUT, ShimError, TrackingWriter, connect_bridge,
-    connect_bridge_with_timeout, decode_chunked_stream, format_host_header, join_vm_files_path,
-    percent_encode, read_error_detail, read_response_head,
+    ClipboardConfig, FILE_STREAM_TIMEOUT, RequestTimeouts, STREAM_CHUNK_BYTES, ShimError,
+    bearer_header, build_agent, check_response_status, join_vm_files_url, percent_encode,
 };
 
 const UPLOAD_DIR: &str = "/tmp/beamshift-uploads";
@@ -60,11 +62,11 @@ enum WriteReport<'path> {
 }
 
 impl WriteReport<'_> {
-    const fn status_header_value(&self) -> &'static str {
+    const fn status(&self) -> VmFileWriteStatus {
         match self {
-            Self::Saved { .. } => "ok",
-            Self::OutOfSpace => "no_space",
-            Self::Failed => "error",
+            Self::Saved { .. } => VmFileWriteStatus::Ok,
+            Self::OutOfSpace => VmFileWriteStatus::NoSpace,
+            Self::Failed => VmFileWriteStatus::Error,
         }
     }
 
@@ -120,14 +122,22 @@ fn save_upload(config: &ClipboardConfig, req: &VmFileWriteRequest) -> Result<Pat
     let PartialUpload { mut file, guard } =
         PartialUpload::create(upload_dir.join(partial_upload_name(&req.filename)))?;
 
-    let mut reader = open_upload_stream(config, &req.request_id)?;
-    let mut tracker = TrackingWriter {
-        inner: &mut file,
-        bytes_written: 0,
-        last_byte: None,
-        max_bytes: None,
-    };
-    decode_chunked_stream(&mut reader, &mut tracker)?;
+    let mut response = open_upload_stream(config, &req.request_id)?;
+    let mut reader = response.body_mut().as_reader();
+    let mut buf = vec![0_u8; STREAM_CHUNK_BYTES];
+    loop {
+        let read = reader
+            .read(&mut buf)
+            .map_err(|source| ShimError::Io { source })?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buf[..read])
+            .map_err(|source| ShimError::SaveUpload {
+                path: guard.path.clone(),
+                source,
+            })?;
+    }
     file.sync_all().map_err(|source| ShimError::SaveUpload {
         path: guard.path.clone(),
         source,
@@ -204,41 +214,34 @@ fn is_partial_upload_name(name: &OsStr) -> bool {
 fn open_upload_stream(
     config: &ClipboardConfig,
     request_id: &str,
-) -> Result<BufReader<TcpStream>, ShimError> {
-    let full_path = join_vm_files_path(
-        &config.url.base_path,
+) -> Result<Response<Body>, ShimError> {
+    let url = join_vm_files_url(
+        &config.base_url,
         &format!("/receive/{}", percent_encode(request_id)),
     );
-    let host_header = format_host_header(&config.url);
-    let mut stream =
-        connect_bridge_with_timeout(&config.url, Some(FILE_STREAM_TIMEOUT), Some(IO_TIMEOUT))?;
-    let req = format!(
-        "GET {full_path} HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         Authorization: Bearer {}\r\n\
-         Connection: close\r\n\r\n",
-        config.token
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|source| ShimError::Io { source })?;
+    let agent = build_agent(RequestTimeouts::stream(FILE_STREAM_TIMEOUT));
+    let mut response = agent
+        .get(&url)
+        .header("Authorization", &bearer_header(&config.token))
+        .call()
+        .map_err(|source| ShimError::Http {
+            source: Box::new(source),
+        })?;
 
-    let mut reader = BufReader::new(stream);
-    let head = read_response_head(&mut reader)?;
-    if head.status >= 400 {
-        let detail = read_error_detail(&mut reader, &head);
-        return Err(ShimError::Server {
-            status: head.status,
-            detail,
-        });
-    }
-    if !head.chunked {
+    check_response_status(&mut response)?;
+
+    let has_chunked = response
+        .headers()
+        .get_all("transfer-encoding")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|raw| raw.to_ascii_lowercase().contains("chunked"));
+    if !has_chunked && response.body().content_length().is_none() {
         return Err(ShimError::Protocol {
-            detail: String::from("upload stream was not chunked"),
+            detail: String::from("upload stream was not framed"),
         });
     }
-    Ok(reader)
+    Ok(response)
 }
 
 fn post_write_report(
@@ -246,44 +249,23 @@ fn post_write_report(
     request_id: &str,
     report: &WriteReport<'_>,
 ) -> Result<(), ShimError> {
-    let full_path = join_vm_files_path(
-        &config.url.base_path,
+    let url = join_vm_files_url(
+        &config.base_url,
         &format!("/done/{}", percent_encode(request_id)),
     );
-    let host_header = format_host_header(&config.url);
-    let path_header = match report {
-        WriteReport::Saved { path } => {
-            format!("X-Beamshift-File-Path: {}\r\n", percent_encode(path))
-        }
-        WriteReport::OutOfSpace | WriteReport::Failed => String::new(),
-    };
-    let mut stream = connect_bridge(&config.url)?;
-    let req = format!(
-        "POST {full_path} HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         Authorization: Bearer {}\r\n\
-         X-Beamshift-File-Status: {}\r\n\
-         {path_header}\
-         Content-Length: 0\r\n\
-         Connection: close\r\n\r\n",
-        config.token,
-        report.status_header_value(),
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|source| ShimError::Io { source })?;
-
-    let mut reader = BufReader::new(stream);
-    let head = read_response_head(&mut reader)?;
-    if head.status >= 400 {
-        let detail = read_error_detail(&mut reader, &head);
-        return Err(ShimError::Server {
-            status: head.status,
-            detail,
-        });
+    let agent = build_agent(RequestTimeouts::standard());
+    let mut request = agent
+        .post(&url)
+        .header("Authorization", &bearer_header(&config.token))
+        .header(HEADER_FILE_STATUS, report.status().as_str());
+    if let WriteReport::Saved { path } = report {
+        request = request.header(HEADER_FILE_PATH, &percent_encode(path));
     }
-    Ok(())
+    let mut response = request.send_empty().map_err(|source| ShimError::Http {
+        source: Box::new(source),
+    })?;
+
+    check_response_status(&mut response)
 }
 
 fn remove_unclaimed_upload(path: &Path) {

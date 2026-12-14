@@ -9,11 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{
-    ClipboardConfig, ShimError, extract_json_string_field, extract_json_u64_field,
-    extract_json_value_slice, percent_encode, post_vm_files_json, push_json_string,
-    skip_json_value, skip_json_ws,
-};
+use beamshift_guest_wire::{VmTelemetryProcess, VmTelemetryReport};
+use serde::Deserialize;
+
+use super::{ClipboardConfig, ShimError, percent_encode, post_vm_files_json};
 
 const KIB_BYTES: u64 = 1024;
 const AT_NULL: usize = 0;
@@ -48,9 +47,22 @@ impl TelemetryProbeGuard {
         let meminfo = read_meminfo();
         let top_processes = guest_page_size().map_or_else(Vec::new, read_top_processes);
         let resources = read_isolated_vm_resources();
-        let body = encode_telemetry_json(&meminfo, &resources, &top_processes);
+        let report = VmTelemetryReport {
+            mem_total_bytes: meminfo.mem_total,
+            mem_available_bytes: meminfo.mem_available,
+            anon_bytes: meminfo.anon,
+            cache_bytes: meminfo.cache,
+            shmem_bytes: meminfo.shmem,
+            tmpfs_bytes: resources.tmpfs,
+            balloon_held_bytes: resources.balloon_held,
+            mem_launched_bytes: resources.mem_launched,
+            vm_available_bytes: resources.vm_available,
+            store_used_bytes: resources.store_used,
+            store_total_bytes: resources.store_total,
+            top_processes,
+        };
         let encoded_id = percent_encode(request_id);
-        post_vm_files_json(config, &format!("/telemetry/{encoded_id}"), body.as_bytes())
+        post_vm_files_json(config, &format!("/telemetry/{encoded_id}"), &report)
     }
 }
 
@@ -70,19 +82,44 @@ struct MeminfoBytes {
 }
 
 #[derive(Default)]
-struct VmResourceBytes {
-    mem_launched: Option<u64>,
-    balloon_held: Option<u64>,
-    vm_available: Option<u64>,
-    tmpfs: Option<u64>,
-    store_used: Option<u64>,
-    store_total: Option<u64>,
+pub(crate) struct VmResourceBytes {
+    pub(crate) mem_launched: Option<u64>,
+    pub(crate) balloon_held: Option<u64>,
+    pub(crate) vm_available: Option<u64>,
+    pub(crate) tmpfs: Option<u64>,
+    pub(crate) store_used: Option<u64>,
+    pub(crate) store_total: Option<u64>,
 }
 
-struct GuestProcessSample {
-    pid: u32,
-    name: String,
-    resident_bytes: u64,
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IsolatedVmResources {
+    #[serde(default)]
+    memory: IsolatedVmMemory,
+    #[serde(default)]
+    files_in_memory: IsolatedVmFilesInMemory,
+    #[serde(default)]
+    disks: Vec<IsolatedVmDisk>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IsolatedVmMemory {
+    launched: Option<u64>,
+    held_back: Option<u64>,
+    available: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+struct IsolatedVmFilesInMemory {
+    used: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct IsolatedVmDisk {
+    path: Option<String>,
+    used: Option<u64>,
+    size: Option<u64>,
 }
 
 enum ChildWaitOutcome {
@@ -163,7 +200,7 @@ fn parse_proc_kib_field(content: &str, key: &str) -> Option<u64> {
     })
 }
 
-fn read_top_processes(page_size: u64) -> Vec<GuestProcessSample> {
+fn read_top_processes(page_size: u64) -> Vec<VmTelemetryProcess> {
     let Ok(entries) = fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -201,7 +238,7 @@ fn read_top_processes(page_size: u64) -> Vec<GuestProcessSample> {
                 .ok()
                 .map(|raw| raw.trim().to_owned())
                 .filter(|name| !name.is_empty())?;
-            Some(GuestProcessSample {
+            Some(VmTelemetryProcess {
                 pid,
                 name,
                 resident_bytes,
@@ -293,116 +330,21 @@ fn terminate_and_reap(child: &mut Child) {
     }
 }
 
-fn parse_vm_resources_json(json: &str) -> VmResourceBytes {
-    let memory = extract_json_value_slice(json, "memory");
-    let mem_launched = memory.and_then(|obj| extract_json_u64_field(obj, "launched"));
-    let balloon_held = memory.and_then(|obj| extract_json_u64_field(obj, "heldBack"));
-    let vm_available = memory.and_then(|obj| extract_json_u64_field(obj, "available"));
-    let tmpfs = extract_json_value_slice(json, "filesInMemory")
-        .and_then(|obj| extract_json_u64_field(obj, "used"));
-    let (store_used, store_total) = extract_json_value_slice(json, "disks")
-        .and_then(extract_rw_store_disk)
-        .unwrap_or((None, None));
+pub(crate) fn parse_vm_resources_json(json: &str) -> VmResourceBytes {
+    let Ok(parsed) = serde_json::from_str::<IsolatedVmResources>(json) else {
+        return VmResourceBytes::default();
+    };
+    let (store_used, store_total) = parsed
+        .disks
+        .into_iter()
+        .find(|disk| disk.path.as_deref() == Some(RW_STORE_MOUNT_PATH))
+        .map_or((None, None), |disk| (disk.used, disk.size));
     VmResourceBytes {
-        mem_launched,
-        balloon_held,
-        vm_available,
-        tmpfs,
+        mem_launched: parsed.memory.launched,
+        balloon_held: parsed.memory.held_back,
+        vm_available: parsed.memory.available,
+        tmpfs: parsed.files_in_memory.used,
         store_used,
         store_total,
-    }
-}
-
-fn extract_rw_store_disk(disks_array: &str) -> Option<(Option<u64>, Option<u64>)> {
-    let bytes = disks_array.as_bytes();
-    let mut idx = skip_json_ws(bytes, 0);
-    if *bytes.get(idx)? != b'[' {
-        return None;
-    }
-    idx = skip_json_ws(bytes, idx + 1);
-    if bytes.get(idx) == Some(&b']') {
-        return None;
-    }
-    while idx < bytes.len() {
-        let elem_end = skip_json_value(disks_array, idx)?;
-        let elem = disks_array.get(idx..elem_end)?;
-        if extract_json_string_field(elem, "path").as_deref() == Some(RW_STORE_MOUNT_PATH) {
-            return Some((
-                extract_json_u64_field(elem, "used"),
-                extract_json_u64_field(elem, "size"),
-            ));
-        }
-        idx = skip_json_ws(bytes, elem_end);
-        match bytes.get(idx).copied() {
-            Some(b',') => idx = skip_json_ws(bytes, idx + 1),
-            _ => return None,
-        }
-    }
-    None
-}
-
-fn encode_telemetry_json(
-    meminfo: &MeminfoBytes,
-    resources: &VmResourceBytes,
-    top_processes: &[GuestProcessSample],
-) -> String {
-    let mut out = String::from("{");
-    push_optional_u64_field(&mut out, "mem_total_bytes", meminfo.mem_total, true);
-    push_optional_u64_field(
-        &mut out,
-        "mem_available_bytes",
-        meminfo.mem_available,
-        false,
-    );
-    push_optional_u64_field(&mut out, "anon_bytes", meminfo.anon, false);
-    push_optional_u64_field(&mut out, "cache_bytes", meminfo.cache, false);
-    push_optional_u64_field(&mut out, "shmem_bytes", meminfo.shmem, false);
-    push_optional_u64_field(&mut out, "tmpfs_bytes", resources.tmpfs, false);
-    push_optional_u64_field(
-        &mut out,
-        "balloon_held_bytes",
-        resources.balloon_held,
-        false,
-    );
-    push_optional_u64_field(
-        &mut out,
-        "mem_launched_bytes",
-        resources.mem_launched,
-        false,
-    );
-    push_optional_u64_field(
-        &mut out,
-        "vm_available_bytes",
-        resources.vm_available,
-        false,
-    );
-    push_optional_u64_field(&mut out, "store_used_bytes", resources.store_used, false);
-    push_optional_u64_field(&mut out, "store_total_bytes", resources.store_total, false);
-    out.push_str(",\"top_processes\":[");
-    for (idx, proc_item) in top_processes.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"pid\":");
-        out.push_str(&proc_item.pid.to_string());
-        out.push_str(",\"name\":");
-        push_json_string(&mut out, &proc_item.name);
-        out.push_str(",\"resident_bytes\":");
-        out.push_str(&proc_item.resident_bytes.to_string());
-        out.push('}');
-    }
-    out.push_str("]}");
-    out
-}
-
-fn push_optional_u64_field(out: &mut String, name: &str, value: Option<u64>, first: bool) {
-    if !first {
-        out.push(',');
-    }
-    push_json_string(out, name);
-    out.push(':');
-    match value {
-        Some(number) => out.push_str(&number.to_string()),
-        None => out.push_str("null"),
     }
 }

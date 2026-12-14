@@ -15,6 +15,7 @@ use beamshift_contracts::{
 use beamshift_core::project::Project;
 use beamshift_core::terminal::{TabMeta, TabOwner};
 use beamshift_core::worktree::ProjectWorktree;
+use beamshift_guest_wire::VmTelemetryReport;
 use beamshift_isolated_vm::isolated_vm_registry_dir;
 use nix::fcntl::OFlag;
 use nix::unistd::{SysconfVar, sysconf};
@@ -24,7 +25,7 @@ use super::vitals::{parse_proc_kib_field, read_host_uptime_seconds};
 use crate::fs_browse;
 use crate::mcp_auth::McpTokenBroker;
 use crate::routes::ServerContext;
-use crate::vm_files::{GuestTelemetryReport, TelemetryProbeOutcome, sanitize_untrusted_text};
+use crate::vm_files::{TelemetryProbeOutcome, sanitize_untrusted_text};
 use crate::vms::RunningVmRecord;
 
 const KIB_BYTES: u64 = 1024;
@@ -209,7 +210,15 @@ impl GuestMemoryFields {
                 mem_launched_bytes: report.mem_launched_bytes.or(report.mem_total_bytes),
                 store_used_bytes: report.store_used_bytes,
                 store_total_bytes: report.store_total_bytes,
-                top_processes: report.top_processes,
+                top_processes: report
+                    .top_processes
+                    .into_iter()
+                    .map(|proc_item| VmGuestProcess {
+                        pid: proc_item.pid,
+                        name: proc_item.name,
+                        resident_bytes: proc_item.resident_bytes,
+                    })
+                    .collect(),
             },
             TelemetryProbeOutcome::NotConnected
             | TelemetryProbeOutcome::Unsupported
@@ -799,7 +808,7 @@ fn classify_health(
     }
 }
 
-fn is_guest_under_memory_pressure(report: &GuestTelemetryReport) -> bool {
+fn is_guest_under_memory_pressure(report: &VmTelemetryReport) -> bool {
     let available = report.vm_available_bytes.or(report.mem_available_bytes);
     let total = report.mem_launched_bytes.or(report.mem_total_bytes);
     if let (Some(avail), Some(total)) = (available, total)
@@ -821,7 +830,7 @@ fn is_guest_under_memory_pressure(report: &GuestTelemetryReport) -> bool {
     false
 }
 
-fn is_store_nearly_full(report: &GuestTelemetryReport) -> bool {
+fn is_store_nearly_full(report: &VmTelemetryReport) -> bool {
     let (Some(used), Some(total)) = (report.store_used_bytes, report.store_total_bytes) else {
         return false;
     };

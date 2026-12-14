@@ -4,16 +4,21 @@
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::time::Duration;
 
+use beamshift_guest_wire::{
+    BridgeErrorBody, CAPABILITY_TELEMETRY, CLIPBOARD_API_PREFIX, CLIPBOARD_CONFIG_ENV_VAR,
+    ClipboardBridgeConfig, HEADER_VM_FILES_CAPABILITIES, VM_FILES_API_PREFIX, VmFilePollCommand,
+};
 use beamshift_http_range as http_range;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use ureq::http::{Response, Uri};
+use ureq::{Agent, Body, SendBody};
 
 mod mcp_client;
-mod regular_file;
 mod vm_file_read;
 mod vm_file_receive;
 mod vm_file_stat;
@@ -28,29 +33,27 @@ pub use vm_file_stat::{VmFileStatRequest, stat_paths_for_bridge};
 pub use vm_telemetry::TelemetryProbeGuard;
 
 const DEFAULT_CONFIG_PATH: &str = "/run/isolated-vm-host/beamshift-clipboard.json";
-const CONFIG_ENV_VAR: &str = "BEAMSHIFT_CLIPBOARD_CONFIG";
-const IO_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_READ_TIMEOUT: Duration = Duration::from_secs(40);
-const FILE_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const FILE_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
-const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
-const MAX_ERROR_BODY_BYTES: usize = 512;
+const MAX_ERROR_BODY_BYTES: u64 = 512;
 const MAX_POLL_BODY_BYTES: u64 = 1024 * 1024;
-const MAX_JSON_NESTING_DEPTH: usize = 64;
-const HEADER_VM_FILES_CAPABILITIES: &str = "X-Beamshift-Vm-Files-Capabilities";
-const VM_FILES_CAPABILITIES: &str = "telemetry";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClipboardConfig {
-    pub url: ParsedUrl,
+    pub base_url: String,
     pub token: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct ParsedUrl {
-    pub host: String,
-    pub port: u16,
-    pub base_path: String,
+impl fmt::Debug for ClipboardConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClipboardConfig")
+            .field("base_url", &self.base_url)
+            .field("token", &format_args!("<redacted>"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -68,56 +71,71 @@ pub enum VmFileCommand {
     Telemetry { request_id: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VmFileAction {
-    Read,
-    Write,
-    Stat,
-    Telemetry,
-}
-
-impl FromStr for VmFileAction {
-    type Err = ShimError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw {
-            "read" => Ok(Self::Read),
-            "write" => Ok(Self::Write),
-            "stat" => Ok(Self::Stat),
-            "telemetry" => Ok(Self::Telemetry),
-            other => Err(ShimError::Protocol {
-                detail: format!("poll response has unknown action {other:?}"),
-            }),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub enum ShimError {
-    ConfigMissing { path: PathBuf },
-    ConfigInvalid { detail: String },
-    Connect { addr: String, source: io::Error },
-    Io { source: io::Error },
-    Protocol { detail: String },
+    ConfigMissing {
+        path: PathBuf,
+        source: io::Error,
+    },
+    ConfigParse {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    ConfigInvalid {
+        detail: String,
+    },
+    Http {
+        source: Box<ureq::Error>,
+    },
+    Json {
+        source: serde_json::Error,
+    },
+    Io {
+        source: io::Error,
+    },
+    Protocol {
+        detail: String,
+    },
     Empty,
-    Server { status: u16, detail: String },
-    UploadDirectory { path: PathBuf, source: io::Error },
-    UploadDirectoryNotPrivate { path: PathBuf },
-    SaveUpload { path: PathBuf, source: io::Error },
+    Server {
+        status: u16,
+        detail: String,
+    },
+    UploadDirectory {
+        path: PathBuf,
+        source: io::Error,
+    },
+    UploadDirectoryNotPrivate {
+        path: PathBuf,
+    },
+    SaveUpload {
+        path: PathBuf,
+        source: io::Error,
+    },
 }
 
 impl fmt::Display for ShimError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ConfigMissing { path } => {
-                write!(f, "clipboard bridge config not found at {}", path.display())
+            Self::ConfigMissing { path, source } => {
+                write!(
+                    f,
+                    "clipboard bridge config not found at {}: {source}",
+                    path.display()
+                )
+            }
+            Self::ConfigParse { path, source } => {
+                write!(
+                    f,
+                    "invalid clipboard bridge config at {}: {source}",
+                    path.display()
+                )
             }
             Self::ConfigInvalid { detail } => {
                 write!(f, "invalid clipboard bridge config: {detail}")
             }
-            Self::Connect { addr, source } => {
-                write!(f, "failed to connect to clipboard bridge {addr}: {source}")
-            }
+            Self::Http { source } => write!(f, "bridge HTTP request failed: {source}"),
+            Self::Json { source } => write!(f, "bridge JSON error: {source}"),
             Self::Io { source } => write!(f, "clipboard I/O failed: {source}"),
             Self::Protocol { detail } => write!(f, "clipboard protocol error: {detail}"),
             Self::Empty => f.write_str("Nothing is copied"),
@@ -150,12 +168,13 @@ impl fmt::Display for ShimError {
 impl std::error::Error for ShimError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Connect { source, .. }
+            Self::ConfigMissing { source, .. }
             | Self::Io { source }
             | Self::UploadDirectory { source, .. }
             | Self::SaveUpload { source, .. } => Some(source),
-            Self::ConfigMissing { .. }
-            | Self::ConfigInvalid { .. }
+            Self::ConfigParse { source, .. } | Self::Json { source } => Some(source),
+            Self::Http { source } => Some(source),
+            Self::ConfigInvalid { .. }
             | Self::Protocol { .. }
             | Self::Empty
             | Self::Server { .. }
@@ -164,31 +183,129 @@ impl std::error::Error for ShimError {
     }
 }
 
-pub fn load_config() -> Result<ClipboardConfig, ShimError> {
-    let (url, token) = load_bridge_config(CONFIG_ENV_VAR, DEFAULT_CONFIG_PATH)?;
-    Ok(ClipboardConfig { url, token })
+#[derive(Clone, Copy)]
+pub(crate) struct RequestTimeouts {
+    pub(crate) connect: Option<Duration>,
+    pub(crate) send_request: Option<Duration>,
+    pub(crate) send_body: Option<Duration>,
+    pub(crate) recv_response: Option<Duration>,
+    pub(crate) recv_body: Option<Duration>,
 }
 
-fn load_bridge_config(env_var: &str, default_path: &str) -> Result<(ParsedUrl, String), ShimError> {
+impl RequestTimeouts {
+    pub(crate) const fn standard() -> Self {
+        Self {
+            connect: Some(IO_TIMEOUT),
+            send_request: Some(IO_TIMEOUT),
+            send_body: Some(IO_TIMEOUT),
+            recv_response: Some(IO_TIMEOUT),
+            recv_body: Some(IO_TIMEOUT),
+        }
+    }
+
+    pub(crate) const fn poll() -> Self {
+        Self {
+            connect: Some(IO_TIMEOUT),
+            send_request: Some(IO_TIMEOUT),
+            send_body: None,
+            recv_response: Some(POLL_READ_TIMEOUT),
+            recv_body: Some(IO_TIMEOUT),
+        }
+    }
+
+    pub(crate) const fn stream(header_timeout: Duration) -> Self {
+        Self {
+            connect: Some(IO_TIMEOUT),
+            send_request: Some(IO_TIMEOUT),
+            send_body: None,
+            recv_response: Some(header_timeout),
+            recv_body: None,
+        }
+    }
+
+    pub(crate) const fn mcp(write_timeout: Duration) -> Self {
+        Self {
+            connect: Some(write_timeout),
+            send_request: Some(write_timeout),
+            send_body: Some(write_timeout),
+            recv_response: None,
+            recv_body: None,
+        }
+    }
+}
+
+pub(crate) fn build_agent(timeouts: RequestTimeouts) -> Agent {
+    Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_connect(timeouts.connect)
+        .timeout_send_request(timeouts.send_request)
+        .timeout_send_body(timeouts.send_body)
+        .timeout_recv_response(timeouts.recv_response)
+        .timeout_recv_body(timeouts.recv_body)
+        .build()
+        .into()
+}
+
+pub fn load_config() -> Result<ClipboardConfig, ShimError> {
+    let parsed: ClipboardBridgeConfig =
+        read_bridge_config_file(CLIPBOARD_CONFIG_ENV_VAR, DEFAULT_CONFIG_PATH)?;
+    let (base_url, token) = validate_bridge_credentials(&parsed.url, &parsed.token)?;
+    Ok(ClipboardConfig { base_url, token })
+}
+
+pub(crate) fn read_bridge_config_file<T: DeserializeOwned>(
+    env_var: &str,
+    default_path: &str,
+) -> Result<T, ShimError> {
     let path = env::var_os(env_var)
         .filter(|value| !value.is_empty())
         .map_or_else(|| PathBuf::from(default_path), PathBuf::from);
-    let raw = fs::read_to_string(&path).map_err(|_| ShimError::ConfigMissing { path })?;
-    let url_str =
-        extract_json_string_field(&raw, "url").ok_or_else(|| ShimError::ConfigInvalid {
-            detail: String::from("missing \"url\" field"),
-        })?;
-    let token =
-        extract_json_string_field(&raw, "token").ok_or_else(|| ShimError::ConfigInvalid {
-            detail: String::from("missing \"token\" field"),
-        })?;
-    if token.is_empty() {
+    let raw = fs::read_to_string(&path).map_err(|source| ShimError::ConfigMissing {
+        path: path.clone(),
+        source,
+    })?;
+    serde_json::from_str(&raw).map_err(|source| ShimError::ConfigParse { path, source })
+}
+
+pub(crate) fn validate_bridge_credentials(
+    raw_url: &str,
+    raw_token: &str,
+) -> Result<(String, String), ShimError> {
+    if raw_token.is_empty() {
         return Err(ShimError::ConfigInvalid {
             detail: String::from("empty \"token\" field"),
         });
     }
-    let url = parse_http_url(&url_str)?;
-    Ok((url, token))
+    if raw_token.chars().any(|ch| matches!(ch, '\r' | '\n')) {
+        return Err(ShimError::ConfigInvalid {
+            detail: String::from("token contains invalid header characters"),
+        });
+    }
+    let uri = raw_url
+        .parse::<Uri>()
+        .map_err(|_| ShimError::ConfigInvalid {
+            detail: String::from("malformed bridge URL"),
+        })?;
+    if uri.scheme_str() != Some("http") {
+        return Err(ShimError::ConfigInvalid {
+            detail: String::from("bridge URL must use http://"),
+        });
+    }
+    if uri.authority().is_none_or(|auth| auth.host().is_empty()) {
+        return Err(ShimError::ConfigInvalid {
+            detail: String::from("empty host in bridge URL"),
+        });
+    }
+    Ok((
+        raw_url.trim_end_matches('/').to_owned(),
+        raw_token.to_owned(),
+    ))
+}
+
+pub(crate) fn bearer_header(token: &str) -> String {
+    format!("Bearer {token}")
 }
 
 pub fn stream_get<W: Write>(
@@ -196,58 +313,56 @@ pub fn stream_get<W: Write>(
     sub_path: &str,
     writer: &mut W,
 ) -> Result<GetOutcome, ShimError> {
-    let mut stream = connect_bridge(&config.url)?;
-    let full_path = join_request_path(&config.url.base_path, sub_path);
-    let host_header = format_host_header(&config.url);
-    let req = format!(
-        "GET {full_path} HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         Authorization: Bearer {}\r\n\
-         Connection: close\r\n\r\n",
-        config.token
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|source| ShimError::Io { source })?;
+    let url = join_url(&config.base_url, sub_path);
+    let agent = build_agent(RequestTimeouts::stream(IO_TIMEOUT));
+    let mut response = agent
+        .get(&url)
+        .header("Authorization", &bearer_header(&config.token))
+        .call()
+        .map_err(|source| ShimError::Http {
+            source: Box::new(source),
+        })?;
 
-    let mut reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, stream);
-    let head = read_response_head(&mut reader)?;
-
-    if head.status == 204 {
+    let status = response.status().as_u16();
+    if status == 204 {
         return Err(ShimError::Empty);
     }
-    if head.status >= 400 {
-        let detail = read_error_detail(&mut reader, &head);
-        return Err(ShimError::Server {
-            status: head.status,
-            detail,
-        });
+    if status >= 400 {
+        let detail = read_error_detail(&mut response);
+        return Err(ShimError::Server { status, detail });
     }
 
-    let mut tracker = TrackingWriter {
-        inner: writer,
-        bytes_written: 0,
-        last_byte: None,
-        max_bytes: None,
-    };
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
 
-    if head.chunked {
-        decode_chunked_stream(&mut reader, &mut tracker)?;
-    } else if let Some(len) = head.content_length {
-        copy_exact_stream(&mut reader, &mut tracker, len)?;
-    } else {
-        copy_until_eof(&mut reader, &mut tracker)?;
+    let mut reader = response.body_mut().as_reader();
+    let mut buf = vec![0_u8; STREAM_CHUNK_BYTES];
+    let mut bytes_written = 0_u64;
+    let mut last_byte = None;
+    loop {
+        let read = reader
+            .read(&mut buf)
+            .map_err(|source| ShimError::Io { source })?;
+        if read == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..read])
+            .map_err(|source| ShimError::Io { source })?;
+        bytes_written = bytes_written.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        last_byte = buf[..read].last().copied();
     }
-    tracker
-        .inner
-        .flush()
-        .map_err(|source| ShimError::Io { source })?;
+    writer.flush().map_err(|source| ShimError::Io { source })?;
 
     Ok(GetOutcome {
-        content_type: head.content_type,
-        bytes_written: tracker.bytes_written,
-        last_byte: tracker.last_byte,
+        content_type,
+        bytes_written,
+        last_byte,
     })
 }
 
@@ -258,125 +373,90 @@ pub fn stream_post<R: Read>(
     reader: &mut R,
     trim_newline: bool,
 ) -> Result<(), ShimError> {
-    let mut stream = connect_bridge(&config.url)?;
-    let full_path = join_request_path(&config.url.base_path, sub_path);
-    let host_header = format_host_header(&config.url);
+    let url = join_url(&config.base_url, sub_path);
+    let agent = build_agent(RequestTimeouts::stream(IO_TIMEOUT));
     let sanitized_ct = sanitize_header_value(content_type);
-    let header = format!(
-        "POST {full_path} HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         Authorization: Bearer {}\r\n\
-         Content-Type: {sanitized_ct}\r\n\
-         Transfer-Encoding: chunked\r\n\
-         Connection: close\r\n\r\n",
-        config.token
-    );
-    stream
-        .write_all(header.as_bytes())
-        .map_err(|source| ShimError::Io { source })?;
+    let req = agent
+        .post(&url)
+        .header("Authorization", &bearer_header(&config.token))
+        .header("Content-Type", &sanitized_ct);
 
-    write_chunked_body(&mut stream, reader, trim_newline)?;
-    stream.flush().map_err(|source| ShimError::Io { source })?;
-
-    let mut resp_reader = BufReader::new(stream);
-    let head = read_response_head(&mut resp_reader)?;
-    if head.status >= 400 {
-        let detail = read_error_detail(&mut resp_reader, &head);
-        return Err(ShimError::Server {
-            status: head.status,
-            detail,
-        });
+    let mut response = if trim_newline {
+        let mut trimmed = TrimTrailingNewlineReader::new(reader);
+        req.send(SendBody::from_reader(&mut trimmed))
+    } else {
+        req.send(SendBody::from_reader(reader))
     }
-    Ok(())
+    .map_err(|source| ShimError::Http {
+        source: Box::new(source),
+    })?;
+
+    check_response_status(&mut response)
 }
 
 pub fn post_empty(config: &ClipboardConfig, sub_path: &str) -> Result<(), ShimError> {
-    let mut stream = connect_bridge(&config.url)?;
-    let full_path = join_request_path(&config.url.base_path, sub_path);
-    let host_header = format_host_header(&config.url);
-    let req = format!(
-        "POST {full_path} HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         Authorization: Bearer {}\r\n\
-         Content-Length: 0\r\n\
-         Connection: close\r\n\r\n",
-        config.token
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|source| ShimError::Io { source })?;
+    let url = join_url(&config.base_url, sub_path);
+    let agent = build_agent(RequestTimeouts::standard());
+    let mut response = agent
+        .post(&url)
+        .header("Authorization", &bearer_header(&config.token))
+        .send_empty()
+        .map_err(|source| ShimError::Http {
+            source: Box::new(source),
+        })?;
 
-    let mut reader = BufReader::new(stream);
-    let head = read_response_head(&mut reader)?;
-    if head.status >= 400 {
-        let detail = read_error_detail(&mut reader, &head);
-        return Err(ShimError::Server {
-            status: head.status,
-            detail,
-        });
-    }
-    Ok(())
+    check_response_status(&mut response)
 }
 
 pub fn poll_vm_file_command(config: &ClipboardConfig) -> Result<Option<VmFileCommand>, ShimError> {
-    let mut stream =
-        connect_bridge_with_timeout(&config.url, Some(POLL_READ_TIMEOUT), Some(IO_TIMEOUT))?;
-    let full_path = join_vm_files_path(&config.url.base_path, "/poll");
-    let host_header = format_host_header(&config.url);
-    let req = format!(
-        "GET {full_path} HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         Authorization: Bearer {}\r\n\
-         {HEADER_VM_FILES_CAPABILITIES}: {VM_FILES_CAPABILITIES}\r\n\
-         Connection: close\r\n\r\n",
-        config.token
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|source| ShimError::Io { source })?;
+    let url = join_vm_files_url(&config.base_url, "/poll");
+    let agent = build_agent(RequestTimeouts::poll());
+    let mut response = agent
+        .get(&url)
+        .header("Authorization", &bearer_header(&config.token))
+        .header(HEADER_VM_FILES_CAPABILITIES, CAPABILITY_TELEMETRY)
+        .call()
+        .map_err(|source| ShimError::Http {
+            source: Box::new(source),
+        })?;
 
-    let mut reader = BufReader::new(stream);
-    let head = read_response_head(&mut reader)?;
-    if head.status == 204 {
+    let status = response.status().as_u16();
+    if status == 204 {
         return Ok(None);
     }
-    if head.status >= 400 {
-        let detail = read_error_detail(&mut reader, &head);
-        return Err(ShimError::Server {
-            status: head.status,
-            detail,
-        });
+    if status >= 400 {
+        let detail = read_error_detail(&mut response);
+        return Err(ShimError::Server { status, detail });
     }
 
-    let body = read_bounded_body(&mut reader, &head, MAX_POLL_BODY_BYTES)?;
-    let text = String::from_utf8(body).map_err(|_| ShimError::Protocol {
-        detail: String::from("poll response was not valid UTF-8"),
-    })?;
-    parse_vm_file_command(&text).map(Some)
+    let body = read_bounded_body(&mut response, MAX_POLL_BODY_BYTES)?;
+    let wire: VmFilePollCommand =
+        serde_json::from_slice(&body).map_err(|source| ShimError::Json { source })?;
+    parse_vm_file_command(wire).map(Some)
 }
 
-fn parse_vm_file_command(text: &str) -> Result<VmFileCommand, ShimError> {
-    let action = require_poll_field(text, "action")?.parse::<VmFileAction>()?;
-    let request_id = require_poll_field(text, "request_id")?;
-    match action {
-        VmFileAction::Read => {
-            let path = require_poll_field(text, "path")?;
-            let max_bytes = extract_json_string_field(text, "max_bytes")
-                .and_then(|value| value.parse::<u64>().ok());
-            let head_only = extract_json_bool_field(text, "head_only").unwrap_or(false);
-            let if_none_match = extract_json_string_field(text, "if_none_match");
+fn parse_vm_file_command(wire: VmFilePollCommand) -> Result<VmFileCommand, ShimError> {
+    match wire {
+        VmFilePollCommand::Read {
+            request_id,
+            path,
+            max_bytes,
+            head_only,
+            range,
+            if_range_etag,
+            if_none_match,
+        } => {
+            let max_bytes = max_bytes.and_then(|value| value.parse::<u64>().ok());
             let mode = if head_only {
                 VmReadMode::Head
             } else {
-                let range = extract_json_string_field(text, "range")
-                    .and_then(|raw| http_range::ByteRangeSpec::from_wire_str(&raw))
+                let conditional = range
+                    .as_deref()
+                    .and_then(http_range::ByteRangeSpec::from_wire_str)
                     .and_then(|spec| {
-                        let if_range = extract_json_string_field(text, "if_range_etag");
-                        http_range::parse_conditional_range(spec, if_range.as_deref())
+                        http_range::parse_conditional_range(spec, if_range_etag.as_deref())
                     });
-                VmReadMode::Get { range }
+                VmReadMode::Get { range: conditional }
             };
             Ok(VmFileCommand::Read(VmFileRequest {
                 request_id,
@@ -386,153 +466,116 @@ fn parse_vm_file_command(text: &str) -> Result<VmFileCommand, ShimError> {
                 mode,
             }))
         }
-        VmFileAction::Write => {
-            let filename = require_poll_field(text, "filename")?.parse::<UploadFileName>()?;
+        VmFilePollCommand::Write {
+            request_id,
+            filename,
+        } => {
+            let filename = filename.parse::<UploadFileName>()?;
             Ok(VmFileCommand::Write(VmFileWriteRequest {
                 request_id,
                 filename,
             }))
         }
-        VmFileAction::Stat => {
-            let cwd = extract_json_string_field(text, "cwd");
-            let paths = extract_json_string_array_field(text, "paths").ok_or_else(|| {
-                ShimError::Protocol {
-                    detail: String::from("poll response missing paths"),
-                }
-            })?;
-            Ok(VmFileCommand::Stat(VmFileStatRequest {
-                request_id,
-                cwd,
-                paths,
-            }))
-        }
-        VmFileAction::Telemetry => Ok(VmFileCommand::Telemetry { request_id }),
+        VmFilePollCommand::Stat {
+            request_id,
+            cwd,
+            paths,
+        } => Ok(VmFileCommand::Stat(VmFileStatRequest {
+            request_id,
+            cwd,
+            paths,
+        })),
+        VmFilePollCommand::Telemetry { request_id } => Ok(VmFileCommand::Telemetry { request_id }),
     }
 }
 
-fn require_poll_field(text: &str, key: &str) -> Result<String, ShimError> {
-    extract_json_string_field(text, key).ok_or_else(|| ShimError::Protocol {
-        detail: format!("poll response missing {key}"),
-    })
-}
-
-pub(crate) fn post_vm_files_json(
+pub(crate) fn post_vm_files_json<T: Serialize>(
     config: &ClipboardConfig,
     suffix: &str,
-    body: &[u8],
+    payload: &T,
 ) -> Result<(), ShimError> {
-    let full_path = join_vm_files_path(&config.url.base_path, suffix);
-    let host_header = format_host_header(&config.url);
-    let mut stream = connect_bridge(&config.url)?;
-    let header = format!(
-        "POST {full_path} HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         Authorization: Bearer {}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        config.token,
-        body.len(),
-    );
-    stream
-        .write_all(header.as_bytes())
-        .and_then(|()| stream.write_all(body))
-        .and_then(|()| stream.flush())
-        .map_err(|source| ShimError::Io { source })?;
+    let body = serde_json::to_vec(payload).map_err(|source| ShimError::Json { source })?;
+    let url = join_vm_files_url(&config.base_url, suffix);
+    let agent = build_agent(RequestTimeouts::standard());
+    let mut response = agent
+        .post(&url)
+        .header("Authorization", &bearer_header(&config.token))
+        .header("Content-Type", "application/json")
+        .send(body.as_slice())
+        .map_err(|source| ShimError::Http {
+            source: Box::new(source),
+        })?;
 
-    let mut reader = BufReader::new(stream);
-    let head = read_response_head(&mut reader)?;
-    if head.status >= 400 {
-        let detail = read_error_detail(&mut reader, &head);
-        return Err(ShimError::Server {
-            status: head.status,
-            detail,
-        });
+    check_response_status(&mut response)
+}
+
+pub(crate) fn check_response_status(response: &mut Response<Body>) -> Result<(), ShimError> {
+    let status = response.status().as_u16();
+    if status >= 400 {
+        let detail = read_error_detail(response);
+        return Err(ShimError::Server { status, detail });
     }
     Ok(())
 }
 
-pub(crate) fn push_json_string(out: &mut String, input: &str) {
-    out.push('"');
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                let code = c as usize;
-                out.push_str("\\u00");
-                out.push(char::from(HEX[(code >> 4) & 0x0f]));
-                out.push(char::from(HEX[code & 0x0f]));
-            }
-            other => out.push(other),
-        }
+pub(crate) fn read_error_detail(response: &mut Response<Body>) -> String {
+    let mut buf = Vec::new();
+    let mut limited = response.body_mut().as_reader().take(MAX_ERROR_BODY_BYTES);
+    if limited.read_to_end(&mut buf).is_err() && buf.is_empty() {
+        return String::new();
     }
-    out.push('"');
+    let text = String::from_utf8_lossy(&buf).trim().to_owned();
+    if let Ok(parsed) = serde_json::from_str::<BridgeErrorBody>(&text) {
+        parsed.message
+    } else {
+        text
+    }
 }
 
-fn join_vm_files_path(clipboard_base: &str, suffix: &str) -> String {
-    let root = clipboard_base
-        .strip_suffix("/api/clipboard")
-        .unwrap_or(clipboard_base);
-    join_request_path(root, &format!("/api/vm-files{suffix}"))
-}
-
-fn connect_bridge_with_timeout(
-    url: &ParsedUrl,
-    read_timeout: Option<Duration>,
-    write_timeout: Option<Duration>,
-) -> Result<TcpStream, ShimError> {
-    let addr = format!("{}:{}", url.host, url.port);
-    let stream = TcpStream::connect((url.host.as_str(), url.port))
-        .map_err(|source| ShimError::Connect { addr, source })?;
-    stream
-        .set_read_timeout(read_timeout)
-        .map_err(|source| ShimError::Io { source })?;
-    stream
-        .set_write_timeout(write_timeout)
-        .map_err(|source| ShimError::Io { source })?;
-    Ok(stream)
-}
-
-fn read_bounded_body<R: BufRead>(
-    reader: &mut R,
-    head: &ResponseHead,
+pub(crate) fn read_bounded_body(
+    response: &mut Response<Body>,
     max_bytes: u64,
 ) -> Result<Vec<u8>, ShimError> {
+    if response
+        .body()
+        .content_length()
+        .is_some_and(|len| len > max_bytes)
+    {
+        return Err(ShimError::Protocol {
+            detail: String::from("response exceeded size limit"),
+        });
+    }
     let mut out = Vec::new();
-    let mut tracker = TrackingWriter {
-        inner: &mut out,
-        bytes_written: 0,
-        last_byte: None,
-        max_bytes: Some(max_bytes),
-    };
-    if head.chunked {
-        decode_chunked_stream(reader, &mut tracker)?;
-    } else if let Some(len) = head.content_length {
-        if len > max_bytes {
-            return Err(ShimError::Protocol {
-                detail: String::from("response exceeded size limit"),
-            });
-        }
-        copy_exact_stream(reader, &mut tracker, len)?;
-    } else {
-        let mut limited = reader.take(max_bytes.saturating_add(1));
-        let read = limited
-            .read_to_end(&mut out)
-            .map_err(|source| ShimError::Io { source })?;
-        if u64::try_from(read).unwrap_or(u64::MAX) > max_bytes {
-            return Err(ShimError::Protocol {
-                detail: String::from("response exceeded size limit"),
-            });
-        }
+    let mut limited = response
+        .body_mut()
+        .as_reader()
+        .take(max_bytes.saturating_add(1));
+    let read = limited
+        .read_to_end(&mut out)
+        .map_err(|source| ShimError::Io { source })?;
+    if u64::try_from(read).unwrap_or(u64::MAX) > max_bytes {
+        return Err(ShimError::Protocol {
+            detail: String::from("response exceeded size limit"),
+        });
     }
     Ok(out)
+}
+
+pub(crate) fn join_url(base_url: &str, sub_path: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    if sub_path.starts_with('/') {
+        format!("{base}{sub_path}")
+    } else {
+        format!("{base}/{sub_path}")
+    }
+}
+
+pub(crate) fn join_vm_files_url(clipboard_base_url: &str, suffix: &str) -> String {
+    let trimmed = clipboard_base_url.trim_end_matches('/');
+    let root = trimmed
+        .strip_suffix(CLIPBOARD_API_PREFIX)
+        .unwrap_or(trimmed);
+    join_url(root, &format!("{VM_FILES_API_PREFIX}{suffix}"))
 }
 
 #[must_use]
@@ -561,63 +604,6 @@ const fn hex_nibble(value: u8) -> char {
     }
 }
 
-struct ResponseHead {
-    status: u16,
-    content_type: String,
-    content_length: Option<u64>,
-    chunked: bool,
-}
-
-struct TrackingWriter<'a, W: Write> {
-    inner: &'a mut W,
-    bytes_written: u64,
-    last_byte: Option<u8>,
-    max_bytes: Option<u64>,
-}
-
-impl<W: Write> TrackingWriter<'_, W> {
-    fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), ShimError> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let next_total = self
-            .bytes_written
-            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-        if self.max_bytes.is_some_and(|limit| next_total > limit) {
-            return Err(ShimError::Protocol {
-                detail: String::from("response exceeded size limit"),
-            });
-        }
-        self.inner
-            .write_all(bytes)
-            .map_err(|source| ShimError::Io { source })?;
-        self.bytes_written = next_total;
-        self.last_byte = bytes.last().copied();
-        Ok(())
-    }
-}
-
-fn connect_bridge(url: &ParsedUrl) -> Result<TcpStream, ShimError> {
-    connect_bridge_with_timeout(url, Some(IO_TIMEOUT), Some(IO_TIMEOUT))
-}
-
-fn format_host_header(url: &ParsedUrl) -> String {
-    if url.host.contains(':') {
-        format!("[{}]:{}", url.host, url.port)
-    } else {
-        format!("{}:{}", url.host, url.port)
-    }
-}
-
-fn join_request_path(base_path: &str, sub_path: &str) -> String {
-    let base = base_path.trim_end_matches('/');
-    if sub_path.starts_with('/') {
-        format!("{base}{sub_path}")
-    } else {
-        format!("{base}/{sub_path}")
-    }
-}
-
 fn sanitize_header_value(value: &str) -> String {
     value
         .chars()
@@ -625,611 +611,75 @@ fn sanitize_header_value(value: &str) -> String {
         .collect()
 }
 
-fn read_response_head<R: BufRead>(reader: &mut R) -> Result<ResponseHead, ShimError> {
-    let mut status_line = String::new();
-    let read = reader
-        .read_line(&mut status_line)
-        .map_err(|source| ShimError::Io { source })?;
-    if read == 0 {
-        return Err(ShimError::Protocol {
-            detail: String::from("bridge closed connection before HTTP status"),
-        });
-    }
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| ShimError::Protocol {
-            detail: format!("invalid HTTP status line: {}", status_line.trim()),
-        })?;
-
-    let mut content_type = String::new();
-    let mut content_length = None;
-    let mut chunked = false;
-
-    loop {
-        let mut line = String::new();
-        let count = reader
-            .read_line(&mut line)
-            .map_err(|source| ShimError::Io { source })?;
-        if count == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((name, val)) = line.split_once(':') {
-            let trimmed = val.trim();
-            if name.eq_ignore_ascii_case("content-type") {
-                trimmed.clone_into(&mut content_type);
-            } else if name.eq_ignore_ascii_case("content-length") {
-                content_length = trimmed.parse::<u64>().ok();
-            } else if name.eq_ignore_ascii_case("transfer-encoding")
-                && trimmed.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            }
-        }
-    }
-
-    Ok(ResponseHead {
-        status,
-        content_type,
-        content_length,
-        chunked,
-    })
+struct TrimTrailingNewlineReader<'a, R: Read> {
+    inner: &'a mut R,
+    tail: [u8; 2],
+    tail_len: usize,
+    eof: bool,
+    emitted: usize,
 }
 
-fn read_error_detail<R: BufRead>(reader: &mut R, head: &ResponseHead) -> String {
-    let buf = if head.chunked {
-        read_chunked_prefix(reader, MAX_ERROR_BODY_BYTES)
-    } else {
-        let limit = head.content_length.map_or(MAX_ERROR_BODY_BYTES, |len| {
-            usize::try_from(len)
-                .unwrap_or(MAX_ERROR_BODY_BYTES)
-                .min(MAX_ERROR_BODY_BYTES)
-        });
-        read_fixed_prefix(reader, limit)
-    };
-    let text = String::from_utf8_lossy(&buf).trim().to_owned();
-    if let Some(msg) = extract_json_string_field(&text, "message") {
-        msg
-    } else {
-        text
+impl<'a, R: Read> TrimTrailingNewlineReader<'a, R> {
+    const fn new(inner: &'a mut R) -> Self {
+        Self {
+            inner,
+            tail: [0; 2],
+            tail_len: 0,
+            eof: false,
+            emitted: 0,
+        }
+    }
+
+    fn finish_eof(&mut self) {
+        self.eof = true;
+        if self.tail_len == 2 && self.tail == *b"\r\n" {
+            self.tail_len = 0;
+        } else if self.tail_len > 0 && self.tail[self.tail_len - 1] == b'\n' {
+            self.tail_len -= 1;
+        }
     }
 }
 
-fn read_chunked_prefix<R: BufRead>(reader: &mut R, max_bytes: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut chunk_buf = [0_u8; MAX_ERROR_BODY_BYTES];
-    while out.len() < max_bytes {
-        let mut size_line = String::new();
-        let Ok(read) = reader.read_line(&mut size_line) else {
-            break;
-        };
-        if read == 0 {
-            break;
+impl<R: Read> Read for TrimTrailingNewlineReader<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
         }
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(mut remaining) = u64::from_str_radix(hex_part, 16) else {
-            break;
-        };
-        if remaining == 0 {
-            break;
-        }
-        while remaining > 0 && out.len() < max_bytes {
-            let room = max_bytes - out.len();
-            let want = usize::try_from(remaining)
-                .unwrap_or(room)
-                .min(room)
-                .min(chunk_buf.len());
-            let Ok(n) = reader.read(&mut chunk_buf[..want]) else {
-                return out;
-            };
-            if n == 0 {
-                return out;
-            }
-            out.extend_from_slice(&chunk_buf[..n]);
-            remaining = remaining.saturating_sub(n as u64);
-        }
-        if out.len() >= max_bytes {
-            break;
-        }
-        let mut crlf = [0_u8; 2];
-        if reader.read_exact(&mut crlf).is_err() {
-            break;
-        }
-    }
-    out
-}
-
-fn read_fixed_prefix<R: Read>(reader: &mut R, limit: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut limited = reader.take(u64::try_from(limit).unwrap_or(u64::MAX));
-    if limited.read_to_end(&mut out).is_err() {
-        return out;
-    }
-    out
-}
-
-fn decode_chunked_stream<R: BufRead, W: Write>(
-    reader: &mut R,
-    writer: &mut TrackingWriter<'_, W>,
-) -> Result<(), ShimError> {
-    let mut buf = vec![0_u8; STREAM_CHUNK_BYTES];
-    loop {
-        let mut size_line = String::new();
-        let read = reader
-            .read_line(&mut size_line)
-            .map_err(|source| ShimError::Io { source })?;
-        if read == 0 {
-            return Err(ShimError::Protocol {
-                detail: String::from("unexpected EOF in chunked response"),
-            });
-        }
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let mut remaining = u64::from_str_radix(hex_part, 16).map_err(|_| ShimError::Protocol {
-            detail: format!("invalid chunk size: {hex_part}"),
-        })?;
-        if remaining == 0 {
-            let mut trailer = String::new();
-            let _end = reader.read_line(&mut trailer);
-            break;
-        }
-        while remaining > 0 {
-            let want = usize::try_from(remaining.min(STREAM_CHUNK_BYTES as u64))
-                .unwrap_or(STREAM_CHUNK_BYTES);
-            let n = reader
-                .read(&mut buf[..want])
-                .map_err(|source| ShimError::Io { source })?;
-            if n == 0 {
-                return Err(ShimError::Protocol {
-                    detail: String::from("unexpected EOF inside HTTP chunk"),
-                });
-            }
-            writer.write_chunk(&buf[..n])?;
-            remaining = remaining.saturating_sub(n as u64);
-        }
-        let mut crlf = [0_u8; 2];
-        reader
-            .read_exact(&mut crlf)
-            .map_err(|source| ShimError::Io { source })?;
-    }
-    Ok(())
-}
-
-fn copy_exact_stream<R: Read, W: Write>(
-    reader: &mut R,
-    writer: &mut TrackingWriter<'_, W>,
-    mut remaining: u64,
-) -> Result<(), ShimError> {
-    let mut buf = vec![0_u8; STREAM_CHUNK_BYTES];
-    while remaining > 0 {
-        let want =
-            usize::try_from(remaining.min(STREAM_CHUNK_BYTES as u64)).unwrap_or(STREAM_CHUNK_BYTES);
-        let n = reader
-            .read(&mut buf[..want])
-            .map_err(|source| ShimError::Io { source })?;
-        if n == 0 {
-            break;
-        }
-        writer.write_chunk(&buf[..n])?;
-        remaining = remaining.saturating_sub(n as u64);
-    }
-    Ok(())
-}
-
-fn copy_until_eof<R: Read, W: Write>(
-    reader: &mut R,
-    writer: &mut TrackingWriter<'_, W>,
-) -> Result<(), ShimError> {
-    let mut buf = vec![0_u8; STREAM_CHUNK_BYTES];
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|source| ShimError::Io { source })?;
-        if n == 0 {
-            break;
-        }
-        writer.write_chunk(&buf[..n])?;
-    }
-    Ok(())
-}
-
-fn write_chunked_body<W: Write, R: Read>(
-    stream: &mut W,
-    reader: &mut R,
-    trim_newline: bool,
-) -> Result<(), ShimError> {
-    let mut buf = vec![0_u8; STREAM_CHUNK_BYTES];
-    let mut tail = Vec::<u8>::with_capacity(2);
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|source| ShimError::Io { source })?;
-        if n == 0 {
-            break;
-        }
-        if trim_newline {
-            if !tail.is_empty() {
-                if n >= 2 {
-                    write_http_chunk(stream, &tail)?;
-                    tail.clear();
-                    write_http_chunk(stream, &buf[..n - 2])?;
-                    tail.extend_from_slice(&buf[n - 2..n]);
-                } else {
-                    tail.push(buf[0]);
-                    if tail.len() > 2 {
-                        let flush_len = tail.len() - 2;
-                        write_http_chunk(stream, &tail[..flush_len])?;
-                        let _drained: Vec<u8> = tail.drain(..flush_len).collect();
-                    }
-                }
-            } else if n > 2 {
-                write_http_chunk(stream, &buf[..n - 2])?;
-                tail.extend_from_slice(&buf[n - 2..n]);
-            } else {
-                tail.extend_from_slice(&buf[..n]);
-            }
-        } else {
-            write_http_chunk(stream, &buf[..n])?;
-        }
-    }
-
-    if trim_newline {
-        if tail.ends_with(b"\r\n") {
-            let new_len = tail.len() - 2;
-            tail.truncate(new_len);
-        } else if tail.ends_with(b"\n") {
-            let _popped = tail.pop();
-        }
-        if !tail.is_empty() {
-            write_http_chunk(stream, &tail)?;
-        }
-    }
-
-    stream
-        .write_all(b"0\r\n\r\n")
-        .map_err(|source| ShimError::Io { source })
-}
-
-fn write_http_chunk<W: Write>(stream: &mut W, data: &[u8]) -> Result<(), ShimError> {
-    if data.is_empty() {
-        return Ok(());
-    }
-    write!(stream, "{:x}\r\n", data.len()).map_err(|source| ShimError::Io { source })?;
-    stream
-        .write_all(data)
-        .and_then(|()| stream.write_all(b"\r\n"))
-        .map_err(|source| ShimError::Io { source })
-}
-
-fn parse_http_url(raw: &str) -> Result<ParsedUrl, ShimError> {
-    let rest = raw
-        .strip_prefix("http://")
-        .ok_or_else(|| ShimError::ConfigInvalid {
-            detail: String::from("clipboard bridge URL must use http://"),
-        })?;
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
-        let Some((ipv6, port_part)) = after_bracket.split_once(']') else {
-            return Err(ShimError::ConfigInvalid {
-                detail: String::from("unclosed IPv6 bracket in URL"),
-            });
-        };
-        let port = match port_part.strip_prefix(':') {
-            Some(p) => p.parse::<u16>().map_err(|_| ShimError::ConfigInvalid {
-                detail: String::from("invalid port number"),
-            })?,
-            None => 80,
-        };
-        (ipv6.to_owned(), port)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        let port = p.parse::<u16>().map_err(|_| ShimError::ConfigInvalid {
-            detail: String::from("invalid port number"),
-        })?;
-        (h.to_owned(), port)
-    } else {
-        (authority.to_owned(), 80)
-    };
-
-    if host.is_empty() {
-        return Err(ShimError::ConfigInvalid {
-            detail: String::from("empty host in clipboard URL"),
-        });
-    }
-
-    Ok(ParsedUrl {
-        host,
-        port,
-        base_path: path.trim_end_matches('/').to_owned(),
-    })
-}
-
-pub(crate) fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
-    let val_idx = find_json_field_value(json, key)?;
-    let (value, _) = parse_json_string(json, val_idx)?;
-    Some(value)
-}
-
-fn extract_json_bool_field(json: &str, key: &str) -> Option<bool> {
-    let val_idx = find_json_field_value(json, key)?;
-    let rest = json.as_bytes().get(val_idx..)?;
-    if rest.starts_with(b"true")
-        && rest
-            .get(4)
-            .is_none_or(|&byte| is_json_value_terminator(byte))
-    {
-        Some(true)
-    } else if rest.starts_with(b"false")
-        && rest
-            .get(5)
-            .is_none_or(|&byte| is_json_value_terminator(byte))
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn extract_json_u64_field(json: &str, key: &str) -> Option<u64> {
-    let val_idx = find_json_field_value(json, key)?;
-    let end_idx = skip_json_number(json.as_bytes(), val_idx)?;
-    json.get(val_idx..end_idx)?.parse::<u64>().ok()
-}
-
-pub(crate) fn extract_json_value_slice<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let val_idx = find_json_field_value(json, key)?;
-    let end_idx = skip_json_value(json, val_idx)?;
-    json.get(val_idx..end_idx)
-}
-
-fn extract_json_string_array_field(json: &str, key: &str) -> Option<Vec<String>> {
-    let bytes = json.as_bytes();
-    let mut idx = find_json_field_value(json, key)?;
-    if *bytes.get(idx)? != b'[' {
-        return None;
-    }
-    idx = skip_json_ws(bytes, idx + 1);
-    let mut items = Vec::new();
-    if idx < bytes.len() && bytes[idx] == b']' {
-        return Some(items);
-    }
-    while idx < bytes.len() {
-        let (item, next_idx) = parse_json_string(json, idx)?;
-        items.push(item);
-        idx = skip_json_ws(bytes, next_idx);
-        match bytes.get(idx).copied() {
-            Some(b',') => idx = skip_json_ws(bytes, idx + 1),
-            Some(b']') => return Some(items),
-            _ => return None,
-        }
-    }
-    None
-}
-
-fn find_json_field_value(json: &str, key: &str) -> Option<usize> {
-    let bytes = json.as_bytes();
-    let mut idx = skip_json_ws(bytes, 0);
-    if *bytes.get(idx)? != b'{' {
-        return None;
-    }
-    idx = skip_json_ws(bytes, idx + 1);
-    if idx < bytes.len() && bytes[idx] == b'}' {
-        return None;
-    }
-    while idx < bytes.len() {
-        let (parsed_key, next_idx) = parse_json_string(json, idx)?;
-        idx = skip_json_ws(bytes, next_idx);
-        if *bytes.get(idx)? != b':' {
-            return None;
-        }
-        idx = skip_json_ws(bytes, idx + 1);
-        if parsed_key == key {
-            return Some(idx);
-        }
-        idx = skip_json_value(json, idx)?;
-        idx = skip_json_ws(bytes, idx);
-        match bytes.get(idx).copied() {
-            Some(b',') => idx = skip_json_ws(bytes, idx + 1),
-            _ => return None,
-        }
-    }
-    None
-}
-
-pub(crate) fn skip_json_value(json: &str, start: usize) -> Option<usize> {
-    let bytes = json.as_bytes();
-    let mut idx = skip_json_ws(bytes, start);
-    let mut stack: Vec<u8> = Vec::new();
-
-    loop {
-        idx = skip_json_ws(bytes, idx);
-        match *bytes.get(idx)? {
-            b'"' => {
-                let (_, next_idx) = parse_json_string(json, idx)?;
-                idx = next_idx;
-            }
-            b'[' => {
-                if stack.len() >= MAX_JSON_NESTING_DEPTH {
-                    return None;
-                }
-                idx = skip_json_ws(bytes, idx + 1);
-                if bytes.get(idx) == Some(&b']') {
-                    idx += 1;
-                } else {
-                    stack.push(b'[');
-                    continue;
-                }
-            }
-            b'{' => {
-                if stack.len() >= MAX_JSON_NESTING_DEPTH {
-                    return None;
-                }
-                idx = skip_json_ws(bytes, idx + 1);
-                if bytes.get(idx) == Some(&b'}') {
-                    idx += 1;
-                } else {
-                    idx = skip_object_key_colon(json, bytes, idx)?;
-                    stack.push(b'{');
-                    continue;
-                }
-            }
-            b't' | b'f' | b'n' => {
-                idx = skip_json_literal(bytes, idx)?;
-            }
-            b'-' | b'0'..=b'9' => {
-                idx = skip_json_number(bytes, idx)?;
-            }
-            _ => return None,
-        }
-
-        loop {
-            let Some(&container) = stack.last() else {
-                return Some(idx);
-            };
-            idx = skip_json_ws(bytes, idx);
-            match (container, bytes.get(idx).copied()) {
-                (b'[', Some(b',')) => {
-                    idx = skip_json_ws(bytes, idx + 1);
+        while !self.eof {
+            if self.tail_len < 2 {
+                let read = self.inner.read(&mut self.tail[self.tail_len..2])?;
+                if read == 0 {
+                    self.finish_eof();
                     break;
                 }
-                (b'[', Some(b']')) => {
-                    if stack.pop() != Some(b'[') {
-                        return None;
-                    }
-                    idx += 1;
-                }
-                (b'{', Some(b',')) => {
-                    idx = skip_object_key_colon(json, bytes, skip_json_ws(bytes, idx + 1))?;
-                    break;
-                }
-                (b'{', Some(b'}')) => {
-                    if stack.pop() != Some(b'{') {
-                        return None;
-                    }
-                    idx += 1;
-                }
-                _ => return None,
+                self.tail_len += read;
+                continue;
             }
-        }
-    }
-}
-
-fn skip_object_key_colon(json: &str, bytes: &[u8], start: usize) -> Option<usize> {
-    let (_, after_key) = parse_json_string(json, start)?;
-    let colon_idx = skip_json_ws(bytes, after_key);
-    if bytes.get(colon_idx) != Some(&b':') {
-        return None;
-    }
-    Some(skip_json_ws(bytes, colon_idx + 1))
-}
-
-fn skip_json_literal(bytes: &[u8], start: usize) -> Option<usize> {
-    let rest = bytes.get(start..)?;
-    let len = if rest.starts_with(b"true") {
-        4
-    } else if rest.starts_with(b"false") {
-        5
-    } else if rest.starts_with(b"null") {
-        4
-    } else {
-        return None;
-    };
-    let end = start + len;
-    bytes
-        .get(end)
-        .is_none_or(|&byte| is_json_value_terminator(byte))
-        .then_some(end)
-}
-
-fn skip_json_number(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut idx = start;
-    if bytes.get(idx) == Some(&b'-') {
-        idx += 1;
-    }
-    match *bytes.get(idx)? {
-        b'0' => idx += 1,
-        b'1'..=b'9' => {
-            idx += 1;
-            while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
-                idx += 1;
+            let read = self.inner.read(out)?;
+            if read == 0 {
+                self.finish_eof();
+                break;
             }
-        }
-        _ => return None,
-    }
-    if bytes.get(idx) == Some(&b'.') {
-        idx += 1;
-        if !bytes.get(idx).is_some_and(u8::is_ascii_digit) {
-            return None;
-        }
-        while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
-            idx += 1;
-        }
-    }
-    if matches!(bytes.get(idx), Some(b'e' | b'E')) {
-        idx += 1;
-        if matches!(bytes.get(idx), Some(b'+' | b'-')) {
-            idx += 1;
-        }
-        if !bytes.get(idx).is_some_and(u8::is_ascii_digit) {
-            return None;
-        }
-        while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
-            idx += 1;
-        }
-    }
-    bytes
-        .get(idx)
-        .is_none_or(|&byte| is_json_value_terminator(byte))
-        .then_some(idx)
-}
-
-const fn is_json_value_terminator(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}')
-}
-
-pub(crate) fn skip_json_ws(bytes: &[u8], mut idx: usize) -> usize {
-    while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t' | b'\r' | b'\n') {
-        idx += 1;
-    }
-    idx
-}
-
-fn parse_json_string(input: &str, start_quote: usize) -> Option<(String, usize)> {
-    let mut chars = input.get(start_quote..)?.char_indices();
-    let (_, first) = chars.next()?;
-    if first != '"' {
-        return None;
-    }
-    let mut out = String::new();
-    while let Some((rel, ch)) = chars.next() {
-        match ch {
-            '"' => return Some((out, start_quote + rel + 1)),
-            '\\' => {
-                let (_, esc) = chars.next()?;
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'b' => out.push('\u{0008}'),
-                    'f' => out.push('\u{000c}'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'u' => {
-                        let mut hex = String::with_capacity(4);
-                        for _ in 0..4 {
-                            hex.push(chars.next()?.1);
-                        }
-                        let code = u32::from_str_radix(&hex, 16).ok()?;
-                        out.push(char::from_u32(code)?);
-                    }
-                    other => out.push(other),
-                }
+            if read == 1 {
+                let next_byte = out[0];
+                out[0] = self.tail[0];
+                self.tail = [self.tail[1], next_byte];
+                return Ok(1);
             }
-            other => out.push(other),
+            let next_tail = [out[read - 2], out[read - 1]];
+            out.copy_within(0..read - 2, 2);
+            out[0] = self.tail[0];
+            out[1] = self.tail[1];
+            self.tail = next_tail;
+            return Ok(read);
         }
+        let remaining = &self.tail[self.emitted..self.tail_len];
+        let count = remaining.len().min(out.len());
+        out[..count].copy_from_slice(&remaining[..count]);
+        self.emitted += count;
+        Ok(count)
     }
-    None
 }
+
+#[cfg(test)]
+mod tests;

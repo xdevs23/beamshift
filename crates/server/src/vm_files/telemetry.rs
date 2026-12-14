@@ -8,8 +8,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use beamshift_contracts::VmGuestProcess;
-use serde::Deserialize;
+use beamshift_guest_wire::{VmFilePollCommand, VmTelemetryProcess, VmTelemetryReport};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -17,8 +16,8 @@ use tracing::debug;
 use uuid::Uuid;
 
 use super::{
-    VM_QUEUE_CAPACITY, VmFileBroker, VmFileCommand, VmPollState, authorized_vm_token,
-    lock_unpoison, take_authorized_entry,
+    VM_QUEUE_CAPACITY, VmFileBroker, VmPollState, authorized_vm_token, lock_unpoison,
+    take_authorized_entry,
 };
 use crate::routes::ServerContext;
 
@@ -28,34 +27,17 @@ const MAX_TELEMETRY_BODY_BYTES: usize = 64 * 1024;
 const MAX_TOP_PROCESSES: usize = 3;
 const MAX_PROCESS_NAME_CHARS: usize = 64;
 
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct GuestTelemetryReport {
-    pub mem_total_bytes: Option<u64>,
-    pub mem_available_bytes: Option<u64>,
-    pub anon_bytes: Option<u64>,
-    pub cache_bytes: Option<u64>,
-    pub shmem_bytes: Option<u64>,
-    pub tmpfs_bytes: Option<u64>,
-    pub balloon_held_bytes: Option<u64>,
-    pub mem_launched_bytes: Option<u64>,
-    pub vm_available_bytes: Option<u64>,
-    pub store_used_bytes: Option<u64>,
-    pub store_total_bytes: Option<u64>,
-    #[serde(default)]
-    pub top_processes: Vec<VmGuestProcess>,
-}
-
 pub enum TelemetryProbeOutcome {
     NotConnected,
     Unsupported,
-    Ok(GuestTelemetryReport),
+    Ok(VmTelemetryReport),
     Timeout,
     Failed,
 }
 
 pub(super) enum CachedTelemetryOutcome {
     Ok {
-        report: GuestTelemetryReport,
+        report: VmTelemetryReport,
         recorded_at: Instant,
     },
     Timeout {
@@ -96,7 +78,7 @@ impl Drop for TelemetryInFlightGuard {
 
 pub struct PendingVmTelemetry {
     expected_token: String,
-    reply_tx: oneshot::Sender<GuestTelemetryReport>,
+    reply_tx: oneshot::Sender<VmTelemetryReport>,
 }
 
 struct PendingTelemetryGuard {
@@ -196,7 +178,7 @@ impl VmFileBroker {
 async fn run_telemetry_probe(
     broker: Arc<VmFileBroker>,
     vm_token: String,
-    tx: mpsc::Sender<VmFileCommand>,
+    tx: mpsc::Sender<VmFilePollCommand>,
     state: Arc<Mutex<VmPollState>>,
     in_flight_guard: TelemetryInFlightGuard,
     shutdown: CancellationToken,
@@ -227,7 +209,7 @@ async fn run_telemetry_probe(
         request_id: request_id.clone(),
     };
 
-    let command = VmFileCommand::Telemetry { request_id };
+    let command = VmFilePollCommand::Telemetry { request_id };
     if tx.try_send(command).is_err() {
         drop(pending_guard);
         drop(in_flight_guard);
@@ -288,7 +270,7 @@ pub async fn receive_telemetry_results(
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         }
     };
-    let report = match serde_json::from_slice::<GuestTelemetryReport>(&bytes) {
+    let report = match serde_json::from_slice::<VmTelemetryReport>(&bytes) {
         Ok(raw) => sanitize_guest_telemetry(raw),
         Err(err) => {
             debug!(%request_id, %err, "failed to parse VM telemetry payload");
@@ -301,7 +283,7 @@ pub async fn receive_telemetry_results(
     StatusCode::NO_CONTENT.into_response()
 }
 
-fn sanitize_guest_telemetry(raw: GuestTelemetryReport) -> GuestTelemetryReport {
+fn sanitize_guest_telemetry(raw: VmTelemetryReport) -> VmTelemetryReport {
     let mem_total_bytes = raw.mem_total_bytes.filter(|&val| val > 0);
     let mem_launched_bytes = raw.mem_launched_bytes.filter(|&val| val > 0);
     let mem_ceiling = mem_launched_bytes.or(mem_total_bytes);
@@ -330,7 +312,7 @@ fn sanitize_guest_telemetry(raw: GuestTelemetryReport) -> GuestTelemetryReport {
             if name.is_empty() {
                 return None;
             }
-            Some(VmGuestProcess {
+            Some(VmTelemetryProcess {
                 pid: proc_item.pid,
                 name,
                 resident_bytes: proc_item.resident_bytes,
@@ -339,7 +321,7 @@ fn sanitize_guest_telemetry(raw: GuestTelemetryReport) -> GuestTelemetryReport {
         .take(MAX_TOP_PROCESSES)
         .collect();
 
-    GuestTelemetryReport {
+    VmTelemetryReport {
         mem_total_bytes,
         mem_available_bytes,
         anon_bytes: bound_to_mem(raw.anon_bytes),

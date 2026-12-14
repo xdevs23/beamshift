@@ -31,6 +31,7 @@
         "core"
         "daemon"
         "daemon-protocol"
+        "guest-wire"
         "host-memory"
         "http-range"
         "icon-tools"
@@ -58,6 +59,7 @@
           beamshift_pty beamshift-pty \
           beamshift_daemon beamshift-daemon \
           beamshift_daemon_protocol beamshift-daemon-protocol \
+          beamshift_guest_wire beamshift-guest-wire \
           beamshift_isolated_vm beamshift-isolated-vm \
           beamshift_voice beamshift-voice \
           beamshift_server beamshift-server \
@@ -205,6 +207,28 @@
           cp -r ${./crates/icon-tools} "$out/crates/icon-tools"
         '' + pkgs.lib.concatMapStrings writeStubCrate stubMembers);
 
+      clipboardShimSrcFor = pkgs:
+        let
+          fs = pkgs.lib.fileset;
+          realCrates = [ "confined-fs" "http-range" "guest-wire" "clipboard-shim" ];
+          realShimCrates = fs.toSource {
+            root = ./.;
+            fileset = fs.unions ([
+              ./Cargo.toml
+              ./Cargo.lock
+            ] ++ map (c: ./crates + "/${c}") realCrates);
+          };
+          stubMembers = builtins.filter (c: !(builtins.elem c realCrates)) workspaceCrates;
+        in
+        pkgs.runCommand "beamshift-clipboard-shim-src" { } (''
+          mkdir -p "$out/crates"
+          cp ${realShimCrates}/Cargo.toml "$out/Cargo.toml"
+          cp ${realShimCrates}/Cargo.lock "$out/Cargo.lock"
+          for c in ${pkgs.lib.escapeShellArgs realCrates}; do
+            cp -r "${realShimCrates}/crates/$c" "$out/crates/$c"
+          done
+        '' + pkgs.lib.concatMapStrings writeStubCrate stubMembers);
+
       agentdSrcFor = pkgs:
         let
           fs = pkgs.lib.fileset;
@@ -315,37 +339,70 @@
         ln -s "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Bold.ttf" "$out/"
       '';
 
-      beamshiftClipboardShimFor = pkgs: pkgs.runCommandCC "beamshift-clipboard-shim" {
-        nativeBuildInputs = [ pkgs.rustc ];
-      } ''
-        mkdir -p "$out/bin" build
-        rustc --edition 2024 -O --crate-type lib --crate-name beamshift_http_range \
-          ${./crates/http-range/src}/lib.rs --out-dir build
-        rustc --edition 2024 -O --crate-type lib --crate-name beamshift_clipboard_shim \
-          ${./crates/clipboard-shim/src}/lib.rs \
-          --extern beamshift_http_range=build/libbeamshift_http_range.rlib \
-          --out-dir build
-        rustc --edition 2024 -O --crate-name wl_paste \
-          ${./crates/clipboard-shim/src/bin/wl_paste.rs} \
-          -L dependency=build \
-          --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
-          -o "$out/bin/wl-paste"
-        rustc --edition 2024 -O --crate-name wl_copy \
-          ${./crates/clipboard-shim/src/bin/wl_copy.rs} \
-          -L dependency=build \
-          --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
-          -o "$out/bin/wl-copy"
-        rustc --edition 2024 -O --crate-name beamshift_vm_filesd \
-          ${./crates/clipboard-shim/src/bin/beamshift_vm_filesd.rs} \
-          -L dependency=build \
-          --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
-          -o "$out/bin/beamshift-vm-filesd"
-        rustc --edition 2024 -O --crate-name beamshift_mcp_stdio \
-          ${./crates/clipboard-shim/src/bin/beamshift_mcp_stdio.rs} \
-          -L dependency=build \
-          --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
-          -o "$out/bin/beamshift-mcp-stdio"
-      '';
+      beamshiftClipboardShimDepsFor = pkgs:
+        let
+          depsSrc = depsSrcFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "beamshift-clipboard-shim-deps";
+          version = "0.1.0";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.zstd
+          ];
+          configurePhase = setupCargoEnv pkgs depsSrc;
+          buildPhase = ''
+            runHook preBuild
+            cargo build --offline --frozen --release -p beamshift-clipboard-shim
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            ${cleanWorkspaceArtifacts}
+            ${packTargetCache}
+            runHook postInstall
+          '';
+        };
+
+      beamshiftClipboardShimFor = pkgs:
+        let
+          shimDeps = beamshiftClipboardShimDepsFor pkgs;
+          shimSrc = clipboardShimSrcFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "beamshift-clipboard-shim";
+          version = "0.1.0";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.zstd
+          ];
+          configurePhase = ''
+            ${setupCargoEnv pkgs shimSrc}
+            ${unpackTargetCache shimDeps}
+          '';
+          buildPhase = ''
+            runHook preBuild
+            cargo build --offline --frozen --release -p beamshift-clipboard-shim
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out/bin"
+            install -m 755 /build/target/release/wl-paste "$out/bin/wl-paste"
+            install -m 755 /build/target/release/wl-copy "$out/bin/wl-copy"
+            install -m 755 /build/target/release/beamshift-vm-filesd "$out/bin/beamshift-vm-filesd"
+            install -m 755 /build/target/release/beamshift-mcp-stdio "$out/bin/beamshift-mcp-stdio"
+            runHook postInstall
+          '';
+        };
 
       beamshiftWebDepsFor = pkgs:
         let

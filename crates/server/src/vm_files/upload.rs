@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +12,9 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use beamshift_guest_wire::{
+    HEADER_FILE_PATH, HEADER_FILE_STATUS, VmFilePollCommand, VmFileWriteStatus,
+};
 use futures_util::{Stream, StreamExt, stream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -20,21 +22,14 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use super::{
-    HEADER_FILE_STATUS, STREAM_HANDSHAKE_TIMEOUT, STREAM_PIPE_CAPACITY, VmFileBroker,
-    VmFileCommand, authorize_pending_entry, authorized_vm_token, header_str, lock_unpoison,
-    percent_decode_utf8, take_authorized_entry,
+    STREAM_HANDSHAKE_TIMEOUT, STREAM_PIPE_CAPACITY, VmFileBroker, authorize_pending_entry,
+    authorized_vm_token, header_str, lock_unpoison, percent_decode_utf8, take_authorized_entry,
 };
 use crate::attachment_name::{AttachmentFileName, is_shell_safe_path_byte};
 use crate::routes::ServerContext;
 
-// After the stream ends the guest daemon flushes the file to VM storage with `sync_all` before it
-// renames the file and reports. Flushing a multi-gigabyte upload on slow VM storage can take a
-// minute or more, so only silence past this bound means the daemon died before reporting.
 const GUEST_REPORT_TIMEOUT: Duration = Duration::from_secs(120);
-// The guest reads the upload while it arrives, so a chunk that waits this long for room in the pipe
-// means the VM is paused or wedged.
 const GUEST_READ_TIMEOUT: Duration = Duration::from_secs(60);
-const HEADER_FILE_PATH: &str = "x-beamshift-file-path";
 
 type UploadOutcome = Result<String, VmUploadFailure>;
 
@@ -77,28 +72,6 @@ enum Handshake {
     Connected,
     Reported(UploadOutcome),
     Abandoned,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GuestWriteStatus {
-    Saved,
-    OutOfSpace,
-    Failed,
-}
-
-struct UnknownGuestWriteStatus;
-
-impl FromStr for GuestWriteStatus {
-    type Err = UnknownGuestWriteStatus;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw {
-            "ok" => Ok(Self::Saved),
-            "no_space" => Ok(Self::OutOfSpace),
-            "error" => Ok(Self::Failed),
-            _ => Err(UnknownGuestWriteStatus),
-        }
-    }
 }
 
 struct PendingUploadGuard<'broker> {
@@ -151,7 +124,7 @@ impl VmFileBroker {
             request_id: request_id.clone(),
         };
 
-        let command = VmFileCommand::Write {
+        let command = VmFilePollCommand::Write {
             request_id,
             filename: filename.as_str().to_owned(),
         };
@@ -329,15 +302,15 @@ pub async fn receive_upload_done(
 
 fn read_guest_report(headers: &HeaderMap, expected: &AttachmentFileName) -> UploadOutcome {
     let status = header_str(headers, HEADER_FILE_STATUS)
-        .and_then(|raw| raw.parse::<GuestWriteStatus>().ok())
-        .unwrap_or(GuestWriteStatus::Failed);
+        .and_then(|raw| raw.parse::<VmFileWriteStatus>().ok())
+        .unwrap_or(VmFileWriteStatus::Error);
     match status {
-        GuestWriteStatus::Saved => header_str(headers, HEADER_FILE_PATH)
+        VmFileWriteStatus::Ok => header_str(headers, HEADER_FILE_PATH)
             .and_then(percent_decode_utf8)
             .filter(|path| is_expected_guest_path(path, expected))
             .ok_or(VmUploadFailure::GuestReportedInvalidPath),
-        GuestWriteStatus::OutOfSpace => Err(VmUploadFailure::GuestOutOfSpace),
-        GuestWriteStatus::Failed => Err(VmUploadFailure::GuestWriteFailed),
+        VmFileWriteStatus::NoSpace => Err(VmUploadFailure::GuestOutOfSpace),
+        VmFileWriteStatus::Error => Err(VmUploadFailure::GuestWriteFailed),
     }
 }
 

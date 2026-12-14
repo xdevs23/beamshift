@@ -5,7 +5,9 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use super::{ClipboardConfig, ShimError, percent_encode, post_vm_files_json, push_json_string};
+use beamshift_guest_wire::VmFileStatEntry;
+
+use super::{ClipboardConfig, ShimError, percent_encode, post_vm_files_json};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmFileStatRequest {
@@ -28,13 +30,15 @@ pub fn stat_paths_for_bridge(
     let mut existing = Vec::new();
     for raw in &req.paths {
         if let Some(resolved) = resolve_existing_file(raw, home.as_deref(), cwd) {
-            existing.push((raw.as_str(), resolved));
+            existing.push(VmFileStatEntry {
+                raw: raw.clone(),
+                resolved,
+            });
         }
     }
 
-    let body = encode_stat_entries(&existing);
     let encoded_id = percent_encode(&req.request_id);
-    post_vm_files_json(config, &format!("/stat/{encoded_id}"), body.as_bytes())
+    post_vm_files_json(config, &format!("/stat/{encoded_id}"), &existing)
 }
 
 fn resolve_home_dir() -> Option<PathBuf> {
@@ -68,20 +72,4 @@ fn resolve_existing_file(raw: &str, home: Option<&Path>, cwd: Option<&Path>) -> 
         return None;
     }
     canonical.to_str().map(str::to_owned)
-}
-
-fn encode_stat_entries(entries: &[(&str, String)]) -> String {
-    let mut out = String::from("[");
-    for (idx, (raw, resolved)) in entries.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"raw\":");
-        push_json_string(&mut out, raw);
-        out.push_str(",\"resolved\":");
-        push_json_string(&mut out, resolved);
-        out.push('}');
-    }
-    out.push(']');
-    out
 }

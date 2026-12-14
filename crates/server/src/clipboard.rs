@@ -21,9 +21,9 @@ use beamshift_contracts::{
     ClipboardStageMode, UnknownClipboardStageMode,
 };
 use beamshift_core::terminal::{ClipboardLifecycle, TabId, TabMeta};
+use beamshift_guest_wire::{CLIPBOARD_CONFIG_FILE_NAME, ClipboardBridgeConfig};
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
-use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tracing::{debug, warn};
@@ -610,11 +610,13 @@ impl ClipboardLifecycle for ClipboardBroker {
     fn provision_tab(&self, tab_id: &TabId) -> Option<PathBuf> {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let file_path = self.host_file_path(tab_id);
-        let payload = json!({
-            "url": self.base_url,
-            "token": token,
-        })
-        .to_string();
+        let Ok(payload) = serde_json::to_string(&ClipboardBridgeConfig {
+            url: self.base_url.clone(),
+            token: token.clone(),
+        }) else {
+            warn!(tab = %tab_id, "failed to encode clipboard credential file");
+            return None;
+        };
 
         lock_unpoison(&self.tokens).bind_host_file(tab_id, token.clone(), file_path.clone());
         if let Err(err) = write_private_file(&file_path, payload.as_bytes()) {
@@ -1255,13 +1257,8 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-#[derive(Deserialize)]
-struct PersistedClipboardConfig {
-    token: String,
-}
-
 fn load_vm_clipboard_token(vm_id: &str) -> Option<String> {
-    let config_path = beamshift_isolated_vm::vm_data_dir(vm_id)?.join("beamshift-clipboard.json");
+    let config_path = beamshift_isolated_vm::vm_data_dir(vm_id)?.join(CLIPBOARD_CONFIG_FILE_NAME);
     read_clipboard_token(&config_path).ok().flatten()
 }
 
@@ -1271,7 +1268,7 @@ fn read_clipboard_token(path: &Path) -> Result<Option<String>, ClipboardTokenRea
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(ClipboardTokenReadError::Read(err)),
     };
-    let parsed = serde_json::from_str::<PersistedClipboardConfig>(&raw)
+    let parsed = serde_json::from_str::<ClipboardBridgeConfig>(&raw)
         .map_err(ClipboardTokenReadError::Decode)?;
     let token = parsed.token.trim();
     Ok((!token.is_empty()).then(|| token.to_owned()))

@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use beamshift_clipboard_shim::{STREAM_CHUNK_BYTES, load_config, percent_encode, stream_get};
+use beamshift_guest_wire::{CLIPBOARD_PASTE_SUBPATH, CLIPBOARD_TYPES_SUBPATH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PasteAction {
@@ -25,42 +26,50 @@ fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(parsed) => parsed,
         Err(msg) => {
-            let _err = writeln!(io::stderr(), "wl-paste: {msg}");
+            eprintln!("wl-paste: {msg}");
             return ExitCode::from(2);
         }
     };
 
     if args.action == PasteAction::Version {
-        let _out = writeln!(
+        if writeln!(
             io::stdout(),
             "wl-paste {} (beamshift-clipboard-shim)",
             option_env!("CARGO_PKG_VERSION").unwrap_or("0.1.0")
-        );
+        )
+        .is_err()
+        {
+            return ExitCode::FAILURE;
+        }
         return ExitCode::SUCCESS;
     }
     if args.action == PasteAction::Help {
-        let _out = writeln!(
+        if writeln!(
             io::stdout(),
             "Usage: wl-paste [-l|--list-types] [-t|--type MIME] [-n|--no-newline]"
-        );
+        )
+        .is_err()
+        {
+            return ExitCode::FAILURE;
+        }
         return ExitCode::SUCCESS;
     }
 
     let config = match load_config() {
         Ok(cfg) => cfg,
         Err(err) => {
-            let _err = writeln!(io::stderr(), "wl-paste: {err}");
+            eprintln!("wl-paste: {err}");
             return ExitCode::FAILURE;
         }
     };
 
     let list_types = args.action == PasteAction::ListTypes;
     let sub_path = if list_types {
-        String::from("/types")
+        String::from(CLIPBOARD_TYPES_SUBPATH)
     } else if let Some(mime) = args.mime_type.as_deref() {
-        format!("/paste?type={}", percent_encode(mime))
+        format!("{CLIPBOARD_PASTE_SUBPATH}?type={}", percent_encode(mime))
     } else {
-        String::from("/paste")
+        String::from(CLIPBOARD_PASTE_SUBPATH)
     };
 
     let mut stdout = io::BufWriter::with_capacity(STREAM_CHUNK_BYTES, io::stdout().lock());
@@ -82,15 +91,13 @@ fn main() -> ExitCode {
                 stdout.flush()
             };
             if let Err(err) = finish_result {
-                if writeln!(io::stderr(), "wl-paste: {err}").is_err() {
-                    return ExitCode::FAILURE;
-                }
+                eprintln!("wl-paste: {err}");
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
         }
         Err(err) => {
-            let _err = writeln!(io::stderr(), "{err}");
+            eprintln!("{err}");
             ExitCode::FAILURE
         }
     }

@@ -357,7 +357,12 @@ dependencies = [
 name = "beamshift-clipboard-shim"
 version = "0.1.0"
 dependencies = [
+ "beamshift-confined-fs",
+ "beamshift-guest-wire",
  "beamshift-http-range",
+ "serde",
+ "serde_json",
+ "ureq 3.4.2",
 ]
 
 [[package]]
@@ -412,6 +417,14 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "beamshift-guest-wire"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -481,6 +494,7 @@ dependencies = [
  "beamshift-contracts",
  "beamshift-core",
  "beamshift-daemon-protocol",
+ "beamshift-guest-wire",
  "beamshift-host-memory",
  "beamshift-http-range",
  "beamshift-isolated-vm",

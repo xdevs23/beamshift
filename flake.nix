@@ -803,27 +803,37 @@
               fi
             '';
           };
-          clipboardGuestModule = { lib, ... }: {
-            environment.systemPackages = [ shim ];
-            environment.variables = {
-              WAYLAND_DISPLAY = lib.mkForce "beamshift";
-              CLAUDE_CODE_NO_FLICKER = "1";
-            };
-            systemd.services.beamshift-vm-filesd = {
-              description = "Beamshift VM file streaming daemon";
-              wantedBy = [ "multi-user.target" ];
-              after = [ "isolated-vm-setup.service" "network.target" ];
-              unitConfig.ConditionPathExists = "/run/isolated-vm-host/beamshift-clipboard.json";
-              environment.HOME = "/root";
-              serviceConfig = {
-                ExecStart = "${shim}/bin/beamshift-vm-filesd";
-                Restart = "always";
-                RestartSec = "2s";
+          clipboardGuestModule = { config, lib, ... }:
+            let
+              clipboardConfigPath = "${config.isolatedVm.runtimeDir}/beamshift-clipboard.json";
+            in
+            {
+              environment.systemPackages = [ shim ];
+              environment.variables = {
+                WAYLAND_DISPLAY = lib.mkForce "beamshift";
+                CLAUDE_CODE_NO_FLICKER = "1";
+                BEAMSHIFT_CLIPBOARD_CONFIG = clipboardConfigPath;
+              };
+              systemd.services.beamshift-vm-filesd = {
+                description = "Beamshift VM file streaming daemon";
+                wantedBy = [ "multi-user.target" ];
+                after = [ "isolated-vm-setup.service" "network.target" ];
+                unitConfig.ConditionPathExists = clipboardConfigPath;
+                environment = {
+                  HOME = "/root";
+                  BEAMSHIFT_CLIPBOARD_CONFIG = clipboardConfigPath;
+                };
+                serviceConfig = {
+                  ExecStart = "${shim}/bin/beamshift-vm-filesd";
+                  Restart = "always";
+                  RestartSec = "2s";
+                };
               };
             };
-          };
           agentdGuestModule = { config, lib, pkgs, harnessPkgs ? pkgs, ... }:
             let
+              runtimeDir = config.isolatedVm.runtimeDir;
+              agentdConfigPath = "${runtimeDir}/beamshift-agentd.json";
               hasCc = builtins.hasAttr "cc" vmLib.harnesses;
               hasAgy = builtins.hasAttr "agy" vmLib.harnesses;
               hasPi = builtins.hasAttr "pi" vmLib.harnesses;
@@ -835,14 +845,16 @@
                 wantedBy = [ "multi-user.target" ];
                 after = [ "isolated-vm-setup.service" "network.target" ]
                   ++ lib.optional hasCc "agentic-vm-cc-setup.service";
-                unitConfig.ConditionPathExists = "/run/isolated-vm-host/beamshift-agentd.json";
+                unitConfig.ConditionPathExists = agentdConfigPath;
                 environment = {
                   HOME = "/root";
                   PATH = lib.mkForce "/run/wrappers/bin:/run/current-system/sw/bin";
                   IS_SANDBOX = "1";
                   CLAUDE_CODE_SANDBOXED = "1";
-                  BEAMSHIFT_MCP_CONFIG = "/run/isolated-vm-host/beamshift-mcp.json";
-                  BEAMSHIFT_CC_MCP_CONFIG = "/run/isolated-vm-host/beamshift-cc-mcp.json";
+                  BEAMSHIFT_AGENTD_CONFIG = agentdConfigPath;
+                  BEAMSHIFT_CLIPBOARD_CONFIG = "${runtimeDir}/beamshift-clipboard.json";
+                  BEAMSHIFT_MCP_CONFIG = "${runtimeDir}/beamshift-mcp.json";
+                  BEAMSHIFT_CC_MCP_CONFIG = "${runtimeDir}/beamshift-cc-mcp.json";
                 }
                 // lib.optionalAttrs hasCc {
                   BEAMSHIFT_CC_BIN = lib.getExe config.agenticVm.cc.package;

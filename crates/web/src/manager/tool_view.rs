@@ -186,8 +186,9 @@ pub fn MilestoneToolRow(
 ) -> impl IntoView {
     let stable_id = tool.stable_id();
     let kind = tool.kind;
-    let is_error = tool.status == ToolRunStatus::Error;
-    let is_running = tool.status == ToolRunStatus::Running;
+    let status = tool.status;
+    let is_error = status == ToolRunStatus::Error;
+    let is_running = status == ToolRunStatus::Running;
     let label = tool.display_label();
     let label_tooltip = label.clone();
     let summary = tool.display_summary();
@@ -198,15 +199,7 @@ pub fn MilestoneToolRow(
     let expand_key = StoredValue::new(ExpandKey::Milestone(stable_id.clone()));
     let raw_key = StoredValue::new(ExpandKey::MilestoneRaw(stable_id));
 
-    let (node_cls, card_cls, head_cls, label_cls, summary_cls) = milestone_classes(is_error);
-    let label_cls = if is_running {
-        format!(
-            "text-[13px] font-semibold min-w-0 truncate flex-[0_1_auto] {}",
-            ShimmerPace::for_tool_kind(kind).text_class()
-        )
-    } else {
-        String::from(label_cls)
-    };
+    let classes = milestone_classes(status, kind);
 
     view! {
         <div class=move || spine_item_class(has_next.get())>
@@ -214,14 +207,14 @@ pub fn MilestoneToolRow(
                 running_spine_dot_node().into_any()
             } else {
                 view! {
-                    <span class=node_cls aria-hidden="true">
+                    <span class=classes.node aria-hidden="true">
                         {milestone_node_icon(is_error)}
                     </span>
                 }
                 .into_any()
             }}
             <div class="min-w-0 flex flex-col">
-                <div class=card_cls>
+                <div class=classes.card>
                     <button
                         type="button"
                         aria-expanded=move || {
@@ -231,11 +224,11 @@ pub fn MilestoneToolRow(
                                 "false"
                             }
                         }
-                        class=head_cls
+                        class=classes.head
                         on:click=move |_| expand_key.with_value(|key| toggle_expand(expanded, key))
                     >
-                        <span class=label_cls title=label_tooltip>{label}</span>
-                        <span class=summary_cls title=summary_tooltip>{summary}</span>
+                        <span class=classes.label title=label_tooltip>{label}</span>
+                        <span class=classes.summary title=summary_tooltip>{summary}</span>
                         <span class="flex items-center gap-2 flex-none">
                             {status_label.map(|status| {
                                 view! {
@@ -525,15 +518,16 @@ fn render_draft_card(
     }
 }
 
-fn milestone_classes(
-    is_error: bool,
-) -> (
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-) {
+struct MilestoneClasses {
+    node: &'static str,
+    card: &'static str,
+    head: &'static str,
+    label: String,
+    summary: &'static str,
+}
+
+fn milestone_classes(status: ToolRunStatus, kind: ManagerToolKind) -> MilestoneClasses {
+    let is_error = status == ToolRunStatus::Error;
     let node = if is_error {
         "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] flex-none"
     } else {
@@ -549,17 +543,24 @@ fn milestone_classes(
     } else {
         "w-full min-h-[34px] px-[11px] py-1.5 flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
     };
-    let label = if is_error {
-        "text-[13px] font-semibold text-danger-text min-w-0 truncate flex-[0_1_auto]"
-    } else {
-        "text-[13px] font-semibold text-text-strong min-w-0 truncate flex-[0_1_auto]"
+    let label_tone = match status {
+        ToolRunStatus::Running => ShimmerPace::for_tool_kind(kind).text_class(),
+        ToolRunStatus::Done => "text-text-strong",
+        ToolRunStatus::Error => "text-danger-text",
     };
+    let label = format!("text-[13px] font-semibold min-w-0 truncate flex-[0_1_auto] {label_tone}");
     let summary = if is_error {
         "text-[13px] text-danger-text/90 truncate flex-1 min-w-0"
     } else {
         "text-[13px] text-text-muted truncate flex-1 min-w-0"
     };
-    (node, card, head, label, summary)
+    MilestoneClasses {
+        node,
+        card,
+        head,
+        label,
+        summary,
+    }
 }
 
 fn milestone_node_icon(is_error: bool) -> AnyView {
@@ -632,24 +633,30 @@ pub fn pretty_json(raw: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use beamshift_contracts::ManagerToolKind;
 
     use super::{
-        SHIMMER_CALM_TEXT_CLASS, SHIMMER_FAST_TEXT_CLASS, ShimmerPace, ToolExecution,
-        ToolRunStatus, running_shimmer_pace,
+        ShimmerPace, ToolExecution, ToolRunStatus, milestone_classes, running_shimmer_pace,
     };
 
-    fn sample_tool(block_id: i64, kind: ManagerToolKind, status: ToolRunStatus) -> ToolExecution {
+    pub(in crate::manager) fn sample_tool(
+        block_id: i64,
+        kind: ManagerToolKind,
+        label: &str,
+        summary: &str,
+        status: ToolRunStatus,
+        output: Option<&str>,
+    ) -> ToolExecution {
         ToolExecution {
             block_id,
             call_id: format!("call-{block_id}"),
             kind,
             name: String::from("tool"),
-            label: String::from("tool"),
-            summary: String::from("tool"),
+            label: label.to_owned(),
+            summary: summary.to_owned(),
             input: String::new(),
-            output: None,
+            output: output.map(str::to_owned),
             status,
             task_id: None,
             draft_path: None,
@@ -657,6 +664,14 @@ mod tests {
             description: None,
             quotes: Vec::new(),
         }
+    }
+
+    fn tool_with_status(
+        block_id: i64,
+        kind: ManagerToolKind,
+        status: ToolRunStatus,
+    ) -> ToolExecution {
+        sample_tool(block_id, kind, "tool", "tool", status, None)
     }
 
     #[test]
@@ -682,17 +697,23 @@ mod tests {
             assert_eq!(ShimmerPace::for_tool_kind(calm_kind), ShimmerPace::Calm);
         }
 
-        assert_eq!(ShimmerPace::Fast.text_class(), SHIMMER_FAST_TEXT_CLASS);
-        assert_eq!(ShimmerPace::Calm.text_class(), SHIMMER_CALM_TEXT_CLASS);
-        assert!(SHIMMER_FAST_TEXT_CLASS.contains("motion-safe:animate-shimmer-fast"));
-        assert!(SHIMMER_CALM_TEXT_CLASS.contains("motion-safe:animate-shimmer-calm"));
+        assert!(
+            ShimmerPace::Fast
+                .text_class()
+                .contains("motion-safe:animate-shimmer-fast")
+        );
+        assert!(
+            ShimmerPace::Calm
+                .text_class()
+                .contains("motion-safe:animate-shimmer-calm")
+        );
     }
 
     #[test]
     fn running_shimmer_pace_prefers_calm_when_any_running_tool_is_long_running() {
         assert_eq!(running_shimmer_pace(&[]), None);
         assert_eq!(
-            running_shimmer_pace(&[sample_tool(
+            running_shimmer_pace(&[tool_with_status(
                 1,
                 ManagerToolKind::Command,
                 ToolRunStatus::Done
@@ -701,22 +722,51 @@ mod tests {
         );
         assert_eq!(
             running_shimmer_pace(&[
-                sample_tool(1, ManagerToolKind::Command, ToolRunStatus::Done),
-                sample_tool(2, ManagerToolKind::FileRead, ToolRunStatus::Running),
-                sample_tool(3, ManagerToolKind::Search, ToolRunStatus::Running),
+                tool_with_status(1, ManagerToolKind::Command, ToolRunStatus::Done),
+                tool_with_status(2, ManagerToolKind::FileRead, ToolRunStatus::Running),
+                tool_with_status(3, ManagerToolKind::Search, ToolRunStatus::Running),
             ]),
             Some(ShimmerPace::Fast)
         );
         assert_eq!(
             running_shimmer_pace(&[
-                sample_tool(1, ManagerToolKind::FileRead, ToolRunStatus::Running),
-                sample_tool(2, ManagerToolKind::Command, ToolRunStatus::Running),
+                tool_with_status(1, ManagerToolKind::FileRead, ToolRunStatus::Running),
+                tool_with_status(2, ManagerToolKind::Command, ToolRunStatus::Running),
             ]),
             Some(ShimmerPace::Calm)
         );
         assert_eq!(
-            running_shimmer_pace(&[sample_tool(1, ManagerToolKind::Web, ToolRunStatus::Running)]),
+            running_shimmer_pace(&[tool_with_status(
+                1,
+                ManagerToolKind::Web,
+                ToolRunStatus::Running
+            )]),
             Some(ShimmerPace::Calm)
         );
+    }
+
+    #[test]
+    fn milestone_classes_apply_shimmer_only_while_running() {
+        let running_fast = milestone_classes(ToolRunStatus::Running, ManagerToolKind::BoardWrite);
+        assert!(
+            running_fast
+                .label
+                .contains("motion-safe:animate-shimmer-fast")
+        );
+
+        let running_calm = milestone_classes(ToolRunStatus::Running, ManagerToolKind::Edit);
+        assert!(
+            running_calm
+                .label
+                .contains("motion-safe:animate-shimmer-calm")
+        );
+
+        let done = milestone_classes(ToolRunStatus::Done, ManagerToolKind::BoardWrite);
+        assert!(done.label.contains("text-text-strong"));
+        assert!(!done.label.contains("animate-shimmer"));
+
+        let errored = milestone_classes(ToolRunStatus::Error, ManagerToolKind::BoardWrite);
+        assert!(errored.label.contains("text-danger-text"));
+        assert!(!errored.label.contains("animate-shimmer"));
     }
 }

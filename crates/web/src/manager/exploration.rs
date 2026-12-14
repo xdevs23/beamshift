@@ -187,14 +187,15 @@ fn SchemaBatchRow(
     expanded: RwSignal<HashSet<ExpandKey>>,
 ) -> impl IntoView {
     let key = StoredValue::new(ExpandKey::ExplorationSchemaGroup(id));
-    let state = schema_batch_state(&tools);
-    let summary = format_schema_batch_label(&tools);
+    let batch = SchemaToolsSummary::from_tools(&tools);
+    let state = batch.batch_state();
+    let summary = batch.batch_label();
     let summary_tooltip = summary.clone();
     let stored = StoredValue::new(tools);
     let summary_cls = match state {
         SchemaBatchState::Running => format!(
             "text-[12px] truncate flex-1 min-w-0 {}",
-            ShimmerPace::Fast.text_class()
+            ShimmerPace::for_tool_kind(ManagerToolKind::Schema).text_class()
         ),
         SchemaBatchState::Failed => {
             String::from("text-[12px] text-danger-text truncate flex-1 min-w-0")
@@ -286,7 +287,7 @@ fn ExplorationStepRow(
     let soft_error = is_soft_schema_error(&tool);
     let real_error = tool.status == ToolRunStatus::Error && !soft_error;
     let kind = tool.kind;
-    let verb = step_action_verb(kind, is_running);
+    let verb = step_action_verb(kind, tool.status);
     let target = step_target_text(&tool);
     let target_tooltip = target.clone();
     let formatted_input = StoredValue::new(format_step_input(&tool.input));
@@ -489,59 +490,162 @@ fn is_beamshift_schema(tool: &ToolExecution) -> bool {
     tool.summary.starts_with("beamshift/") || tool.summary.starts_with("beamshift_beamshift/")
 }
 
-fn schema_noun(tools: &[ToolExecution], plural_form: bool) -> &'static str {
-    let all_board = !tools.is_empty() && tools.iter().all(is_beamshift_schema);
-    match (all_board, plural_form) {
-        (true, false) => "board tool schema",
-        (true, true) => "board tool schemas",
-        (false, false) => "MCP tool schema",
-        (false, true) => "MCP tool schemas",
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaNounStyle {
+    SingularSchema,
+    PluralSchemas,
+    GroupTools,
 }
 
-fn classify_schema_tools<'a>(
-    tools: impl IntoIterator<Item = &'a ToolExecution>,
-) -> SchemaBatchState {
-    let mut any_real_error = false;
-    let mut any_done = false;
-    for tool in tools {
-        match tool.status {
-            ToolRunStatus::Running => return SchemaBatchState::Running,
-            ToolRunStatus::Done => any_done = true,
-            ToolRunStatus::Error if !is_soft_schema_error(tool) => any_real_error = true,
-            ToolRunStatus::Error => {}
+impl SchemaNounStyle {
+    const fn for_schema_count(count: usize) -> Self {
+        if count > 1 {
+            Self::PluralSchemas
+        } else {
+            Self::SingularSchema
         }
     }
-    if any_real_error {
-        SchemaBatchState::Failed
-    } else if any_done {
-        SchemaBatchState::Loaded
-    } else {
-        SchemaBatchState::NotFound
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaSummaryScope {
+    Standalone,
+    MixedGroup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinishedSchemaOutcome {
+    Loaded,
+    NotFound,
+    Failed,
+}
+
+const fn schema_noun(all_board: bool, style: SchemaNounStyle) -> &'static str {
+    match (all_board, style) {
+        (true, SchemaNounStyle::SingularSchema) => "board tool schema",
+        (true, SchemaNounStyle::PluralSchemas) => "board tool schemas",
+        (true, SchemaNounStyle::GroupTools) => "board tools",
+        (false, SchemaNounStyle::SingularSchema) => "MCP tool schema",
+        (false, SchemaNounStyle::PluralSchemas) => "MCP tool schemas",
+        (false, SchemaNounStyle::GroupTools) => "MCP tools",
     }
 }
 
-fn schema_batch_state(tools: &[ToolExecution]) -> SchemaBatchState {
-    classify_schema_tools(tools)
+struct SchemaToolsSummary {
+    any_running: bool,
+    outcome: FinishedSchemaOutcome,
+    total: usize,
+    loaded: usize,
+    all_board: bool,
 }
 
-fn step_action_verb(kind: ManagerToolKind, is_running: bool) -> &'static str {
-    match kind {
-        ManagerToolKind::FileRead => "Read",
-        ManagerToolKind::Search => "Search",
-        ManagerToolKind::Command => {
-            if is_running {
-                "Run"
-            } else {
-                "Ran"
+impl SchemaToolsSummary {
+    fn from_tools<'a>(tools: impl IntoIterator<Item = &'a ToolExecution>) -> Self {
+        let mut total = 0usize;
+        let mut loaded = 0usize;
+        let mut any_running = false;
+        let mut any_real_error = false;
+        let mut all_board = true;
+        for tool in tools {
+            total += 1;
+            if !is_beamshift_schema(tool) {
+                all_board = false;
+            }
+            match tool.status {
+                ToolRunStatus::Running => any_running = true,
+                ToolRunStatus::Done => loaded += 1,
+                ToolRunStatus::Error if !is_soft_schema_error(tool) => any_real_error = true,
+                ToolRunStatus::Error => {}
             }
         }
-        ManagerToolKind::BoardRead | ManagerToolKind::BoardWrite => "Board",
-        ManagerToolKind::Schema => "Schema",
-        ManagerToolKind::Web => "Web",
-        ManagerToolKind::Edit => "Edit",
-        ManagerToolKind::Think => "Thought",
-        ManagerToolKind::Other | ManagerToolKind::Unknown => "Tool",
+        let outcome = if any_real_error {
+            FinishedSchemaOutcome::Failed
+        } else if loaded > 0 {
+            FinishedSchemaOutcome::Loaded
+        } else {
+            FinishedSchemaOutcome::NotFound
+        };
+        Self {
+            any_running,
+            outcome,
+            total,
+            loaded,
+            all_board: total > 0 && all_board,
+        }
+    }
+
+    const fn batch_state(&self) -> SchemaBatchState {
+        if self.any_running {
+            return SchemaBatchState::Running;
+        }
+        match self.outcome {
+            FinishedSchemaOutcome::Loaded => SchemaBatchState::Loaded,
+            FinishedSchemaOutcome::NotFound => SchemaBatchState::NotFound,
+            FinishedSchemaOutcome::Failed => SchemaBatchState::Failed,
+        }
+    }
+
+    fn finished_summary(&self, scope: SchemaSummaryScope) -> String {
+        let style = match scope {
+            SchemaSummaryScope::MixedGroup => SchemaNounStyle::GroupTools,
+            SchemaSummaryScope::Standalone => {
+                let count = match self.outcome {
+                    FinishedSchemaOutcome::Loaded => self.loaded,
+                    FinishedSchemaOutcome::NotFound | FinishedSchemaOutcome::Failed => self.total,
+                };
+                SchemaNounStyle::for_schema_count(count)
+            }
+        };
+        let noun = schema_noun(self.all_board, style);
+        match self.outcome {
+            FinishedSchemaOutcome::Loaded => format!("Loaded {noun}"),
+            FinishedSchemaOutcome::NotFound => format!("Checked {noun}"),
+            FinishedSchemaOutcome::Failed => format!("Failed to load {noun}"),
+        }
+    }
+
+    fn batch_label(&self) -> String {
+        let all_noun = schema_noun(
+            self.all_board,
+            SchemaNounStyle::for_schema_count(self.total),
+        );
+        let loaded_noun = schema_noun(
+            self.all_board,
+            SchemaNounStyle::for_schema_count(self.loaded),
+        );
+        match self.batch_state() {
+            SchemaBatchState::Running => format!("Loading {all_noun}…"),
+            SchemaBatchState::Loaded => format!("Loaded {} {loaded_noun}", self.loaded),
+            SchemaBatchState::NotFound => format!("Checked {all_noun} (not found)"),
+            SchemaBatchState::Failed if self.loaded > 0 => {
+                format!("Loaded {} {loaded_noun} · failed", self.loaded)
+            }
+            SchemaBatchState::Failed => format!("Failed to load {all_noun}"),
+        }
+    }
+}
+
+const fn step_action_verb(kind: ManagerToolKind, status: ToolRunStatus) -> &'static str {
+    let (running, finished) = match kind {
+        ManagerToolKind::FileRead => ("Reading", "Read"),
+        ManagerToolKind::Search | ManagerToolKind::Web => ("Searching", "Searched"),
+        ManagerToolKind::Command | ManagerToolKind::Other | ManagerToolKind::Unknown => {
+            ("Running", "Ran")
+        }
+        ManagerToolKind::BoardRead => ("Checking", "Checked"),
+        ManagerToolKind::BoardWrite => ("Updating", "Updated"),
+        ManagerToolKind::Schema => match status {
+            ToolRunStatus::Running => return "Loading",
+            ToolRunStatus::Done => return "Loaded",
+            ToolRunStatus::Error => return "Checked",
+        },
+        ManagerToolKind::Edit => ("Editing", "Edited"),
+        ManagerToolKind::Think => ("Thinking", "Thought"),
+    };
+    if matches!(status, ToolRunStatus::Running) {
+        running
+    } else {
+        finished
     }
 }
 
@@ -567,37 +671,6 @@ fn format_step_input(raw: &str) -> Option<String> {
         None
     } else {
         Some(pretty_json(trimmed))
-    }
-}
-
-fn format_schema_batch_label(tools: &[ToolExecution]) -> String {
-    let loaded = tools
-        .iter()
-        .filter(|tool| tool.status == ToolRunStatus::Done)
-        .count();
-    match schema_batch_state(tools) {
-        SchemaBatchState::Running => {
-            format!("Loading {}…", schema_noun(tools, tools.len() > 1))
-        }
-        SchemaBatchState::Loaded => {
-            format!("Loaded {loaded} {}", schema_noun(tools, loaded > 1))
-        }
-        SchemaBatchState::NotFound => {
-            format!(
-                "Checked {} (not found)",
-                schema_noun(tools, tools.len() > 1)
-            )
-        }
-        SchemaBatchState::Failed => {
-            if loaded > 0 {
-                format!(
-                    "Loaded {loaded} {} · failed",
-                    schema_noun(tools, loaded > 1)
-                )
-            } else {
-                format!("Failed to load {}", schema_noun(tools, tools.len() > 1))
-            }
-        }
     }
 }
 
@@ -627,52 +700,6 @@ fn collapse_schema_runs(tools: Vec<ToolExecution>) -> Vec<ExplorationDisplayItem
     items
 }
 
-fn build_schema_only_title(tools: &[ToolExecution]) -> String {
-    let total = tools.len();
-    match schema_batch_state(tools) {
-        SchemaBatchState::Running => format!("Loading {}…", schema_noun(tools, total > 1)),
-        SchemaBatchState::Loaded => {
-            let loaded = tools
-                .iter()
-                .filter(|tool| tool.status == ToolRunStatus::Done)
-                .count();
-            format!("Loaded {}", schema_noun(tools, loaded > 1))
-        }
-        SchemaBatchState::NotFound => format!("Checked {}", schema_noun(tools, total > 1)),
-        SchemaBatchState::Failed => format!("Failed to load {}", schema_noun(tools, total > 1)),
-    }
-}
-
-fn format_mixed_schema_clause(tools: &[ToolExecution]) -> Option<String> {
-    if !tools
-        .iter()
-        .any(|tool| tool.kind == ManagerToolKind::Schema)
-    {
-        return None;
-    }
-    let all_board = tools
-        .iter()
-        .filter(|tool| tool.kind == ManagerToolKind::Schema)
-        .all(is_beamshift_schema);
-    let noun = if all_board {
-        "board tools"
-    } else {
-        "MCP tools"
-    };
-    let state = classify_schema_tools(
-        tools
-            .iter()
-            .filter(|tool| tool.kind == ManagerToolKind::Schema),
-    );
-    let clause = match state {
-        SchemaBatchState::Running => format!("Loading {noun}…"),
-        SchemaBatchState::Loaded => format!("Loaded {noun}"),
-        SchemaBatchState::NotFound => format!("Checked {noun}"),
-        SchemaBatchState::Failed => format!("Failed to load {noun}"),
-    };
-    Some(clause)
-}
-
 fn format_exploration_title(tools: &[ToolExecution]) -> String {
     let mut file_reads = 0usize;
     let mut searches = 0usize;
@@ -680,6 +707,7 @@ fn format_exploration_title(tools: &[ToolExecution]) -> String {
     let mut board_reads = 0usize;
     let mut web_lookups = 0usize;
     let mut other = 0usize;
+    let mut schema_tools = Vec::new();
 
     for tool in tools {
         match tool.kind {
@@ -688,7 +716,7 @@ fn format_exploration_title(tools: &[ToolExecution]) -> String {
             ManagerToolKind::Command => commands += 1,
             ManagerToolKind::BoardRead => board_reads += 1,
             ManagerToolKind::Web => web_lookups += 1,
-            ManagerToolKind::Schema => {}
+            ManagerToolKind::Schema => schema_tools.push(tool),
             ManagerToolKind::BoardWrite
             | ManagerToolKind::Edit
             | ManagerToolKind::Think
@@ -707,14 +735,21 @@ fn format_exploration_title(tools: &[ToolExecution]) -> String {
     if commands > 0 {
         clauses.push(format!("Ran {}", plural(commands, "command", "commands")));
     }
-    if board_reads > 0 {
-        clauses.push(String::from("Checked board"));
+    match board_reads {
+        0 => {}
+        1 => clauses.push(String::from("Checked board")),
+        count => clauses.push(format!("Ran {count} board checks")),
     }
-    if web_lookups > 0 {
-        clauses.push(String::from("Searched web"));
+    match web_lookups {
+        0 => {}
+        1 => clauses.push(String::from("Searched web")),
+        count => clauses.push(format!("Ran {count} web searches")),
     }
-    if let Some(schema_clause) = format_mixed_schema_clause(tools) {
-        clauses.push(schema_clause);
+    if !schema_tools.is_empty() {
+        clauses.push(
+            SchemaToolsSummary::from_tools(schema_tools)
+                .finished_summary(SchemaSummaryScope::MixedGroup),
+        );
     }
     if other > 0 {
         clauses.push(format!("Explored {}", plural(other, "item", "items")));
@@ -728,12 +763,12 @@ fn format_exploration_title(tools: &[ToolExecution]) -> String {
 
 const fn running_header_title(kind: ManagerToolKind) -> &'static str {
     match kind {
+        ManagerToolKind::Search => "Searching…",
         ManagerToolKind::Command => "Running…",
         ManagerToolKind::BoardRead => "Checking…",
         ManagerToolKind::Web => "Searching web…",
         ManagerToolKind::Schema => "Loading…",
         ManagerToolKind::FileRead
-        | ManagerToolKind::Search
         | ManagerToolKind::BoardWrite
         | ManagerToolKind::Edit
         | ManagerToolKind::Think
@@ -749,11 +784,10 @@ fn build_exploration_header(tools: &[ToolExecution]) -> ExplorationHeader {
         .find(|tool| tool.status == ToolRunStatus::Running)
     {
         let live_target = if running.kind == ManagerToolKind::Schema {
-            Some(String::from(if is_beamshift_schema(running) {
-                "board tool schemas"
-            } else {
-                "MCP tool schemas"
-            }))
+            Some(String::from(schema_noun(
+                is_beamshift_schema(running),
+                SchemaNounStyle::PluralSchemas,
+            )))
         } else {
             let chip = running.chip_label();
             (!chip.is_empty()).then_some(chip)
@@ -772,7 +806,8 @@ fn build_exploration_header(tools: &[ToolExecution]) -> ExplorationHeader {
             .all(|tool| tool.kind == ManagerToolKind::Schema)
     {
         return ExplorationHeader {
-            title: build_schema_only_title(tools),
+            title: SchemaToolsSummary::from_tools(tools)
+                .finished_summary(SchemaSummaryScope::Standalone),
             live_target: None,
             chips: Vec::new(),
             overflow_count: 0,
@@ -838,13 +873,7 @@ fn single_tool_title(tool: &ToolExecution) -> String {
             }
         }
         ManagerToolKind::Schema => {
-            let noun = schema_noun(std::slice::from_ref(tool), false);
-            match schema_batch_state(std::slice::from_ref(tool)) {
-                SchemaBatchState::Running => format!("Loading {noun}…"),
-                SchemaBatchState::Loaded => format!("Loaded {noun}"),
-                SchemaBatchState::NotFound => format!("Checked {noun}"),
-                SchemaBatchState::Failed => format!("Failed to load {noun}"),
-            }
+            SchemaToolsSummary::from_tools([tool]).finished_summary(SchemaSummaryScope::Standalone)
         }
         ManagerToolKind::Think => String::from("Thought"),
         ManagerToolKind::BoardWrite
@@ -890,36 +919,11 @@ mod tests {
     use beamshift_contracts::ManagerToolKind;
 
     use super::{
-        ExplorationDisplayItem, SchemaBatchState, build_exploration_header, collapse_schema_runs,
-        format_schema_batch_label, has_real_exploration_error, schema_batch_state,
+        ExplorationDisplayItem, SchemaBatchState, SchemaToolsSummary, build_exploration_header,
+        collapse_schema_runs, has_real_exploration_error, step_action_verb,
     };
+    use crate::manager::tool_view::tests::sample_tool;
     use crate::manager::tool_view::{ToolExecution, ToolRunStatus, ToolStableId};
-
-    fn sample_tool(
-        block_id: i64,
-        kind: ManagerToolKind,
-        label: &str,
-        summary: &str,
-        status: ToolRunStatus,
-        output: Option<&str>,
-    ) -> ToolExecution {
-        ToolExecution {
-            block_id,
-            call_id: format!("call-{block_id}"),
-            kind,
-            name: String::from("tool"),
-            label: label.to_owned(),
-            summary: summary.to_owned(),
-            input: String::new(),
-            output: output.map(str::to_owned),
-            status,
-            task_id: None,
-            draft_path: None,
-            status_label: None,
-            description: None,
-            quotes: Vec::new(),
-        }
-    }
 
     #[test]
     fn single_file_read_renders_concise_title_without_redundant_chips() {
@@ -1032,12 +1036,10 @@ mod tests {
             Some("permission denied (os error 13)"),
         )];
         assert!(has_real_exploration_error(&permission_denied));
+        let denied_summary = SchemaToolsSummary::from_tools(&permission_denied);
+        assert_eq!(denied_summary.batch_state(), SchemaBatchState::Failed);
         assert_eq!(
-            schema_batch_state(&permission_denied),
-            SchemaBatchState::Failed
-        );
-        assert_eq!(
-            format_schema_batch_label(&permission_denied),
+            denied_summary.batch_label(),
             "Failed to load board tool schema"
         );
 
@@ -1050,9 +1052,10 @@ mod tests {
             Some("ENOENT: no such file or directory"),
         )];
         assert!(!has_real_exploration_error(&all_missing));
-        assert_eq!(schema_batch_state(&all_missing), SchemaBatchState::NotFound);
+        let missing_summary = SchemaToolsSummary::from_tools(&all_missing);
+        assert_eq!(missing_summary.batch_state(), SchemaBatchState::NotFound);
         assert_eq!(
-            format_schema_batch_label(&all_missing),
+            missing_summary.batch_label(),
             "Checked board tool schema (not found)"
         );
 
@@ -1065,7 +1068,7 @@ mod tests {
             Some("{}"),
         )];
         assert_eq!(
-            format_schema_batch_label(&foreign_mcp),
+            SchemaToolsSummary::from_tools(&foreign_mcp).batch_label(),
             "Loaded 1 MCP tool schema"
         );
         assert_eq!(
@@ -1177,13 +1180,19 @@ mod tests {
             done_tool(3, ManagerToolKind::Web, "leptos"),
             done_tool(4, ManagerToolKind::Web, "tailwind"),
         ];
-        assert_eq!(build_exploration_header(&two_web).title, "Searched web");
+        assert_eq!(
+            build_exploration_header(&two_web).title,
+            "Ran 2 web searches"
+        );
 
         let two_board = vec![
             done_tool(5, ManagerToolKind::BoardRead, "Board overview"),
             done_tool(6, ManagerToolKind::BoardRead, "Task #65"),
         ];
-        assert_eq!(build_exploration_header(&two_board).title, "Checked board");
+        assert_eq!(
+            build_exploration_header(&two_board).title,
+            "Ran 2 board checks"
+        );
 
         let file_and_web_and_not_found_schema = vec![
             done_tool(7, ManagerToolKind::FileRead, "style.css"),
@@ -1207,6 +1216,7 @@ mod tests {
     fn running_headers_match_active_tool_kind() {
         let cases = [
             (
+                10,
                 ManagerToolKind::FileRead,
                 "style.css",
                 "crates/web/style.css",
@@ -1214,6 +1224,15 @@ mod tests {
                 "style.css",
             ),
             (
+                11,
+                ManagerToolKind::Search,
+                "shimmer",
+                "shimmer",
+                "Searching…",
+                "shimmer",
+            ),
+            (
+                12,
                 ManagerToolKind::Web,
                 "rust wasm",
                 "rust wasm",
@@ -1221,6 +1240,7 @@ mod tests {
                 "rust wasm",
             ),
             (
+                13,
                 ManagerToolKind::BoardRead,
                 "Board overview",
                 "Board overview",
@@ -1228,6 +1248,7 @@ mod tests {
                 "Board overview",
             ),
             (
+                14,
                 ManagerToolKind::Schema,
                 "board_get_overview",
                 "beamshift/board_get_overview.json",
@@ -1236,10 +1257,7 @@ mod tests {
             ),
         ];
 
-        for (idx, (kind, label, summary, expected_title, expected_target)) in
-            cases.into_iter().enumerate()
-        {
-            let block_id = i64::try_from(idx).unwrap_or(0) + 10;
+        for (block_id, kind, label, summary, expected_title, expected_target) in cases {
             let running = vec![sample_tool(
                 block_id,
                 kind,
@@ -1251,6 +1269,29 @@ mod tests {
             let header = build_exploration_header(&running);
             assert_eq!(header.title, expected_title);
             assert_eq!(header.live_target.as_deref(), Some(expected_target));
+        }
+    }
+
+    #[test]
+    fn step_action_verbs_match_running_and_completed_states() {
+        for (kind, status, expected) in [
+            (ManagerToolKind::FileRead, ToolRunStatus::Running, "Reading"),
+            (ManagerToolKind::FileRead, ToolRunStatus::Done, "Read"),
+            (ManagerToolKind::Search, ToolRunStatus::Running, "Searching"),
+            (ManagerToolKind::Search, ToolRunStatus::Done, "Searched"),
+            (ManagerToolKind::Command, ToolRunStatus::Running, "Running"),
+            (ManagerToolKind::Command, ToolRunStatus::Done, "Ran"),
+            (
+                ManagerToolKind::BoardRead,
+                ToolRunStatus::Running,
+                "Checking",
+            ),
+            (ManagerToolKind::BoardRead, ToolRunStatus::Done, "Checked"),
+            (ManagerToolKind::Schema, ToolRunStatus::Running, "Loading"),
+            (ManagerToolKind::Schema, ToolRunStatus::Done, "Loaded"),
+            (ManagerToolKind::Schema, ToolRunStatus::Error, "Checked"),
+        ] {
+            assert_eq!(step_action_verb(kind, status), expected);
         }
     }
 }

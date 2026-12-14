@@ -8,7 +8,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use beamshift_agent_protocol::HarnessDiscoveryError;
+use beamshift_agent_protocol::{DiscoveredHarness, HarnessDiscoveryError};
+use beamshift_core::manager_session::VmId;
 use tokio::process::Child;
 use tokio::sync::oneshot;
 use tokio::task;
@@ -67,8 +68,8 @@ impl fmt::Display for CatalogRefreshError {
             Self::LauncherNotConfigured => {
                 formatter.write_str("catalog discovery VM launcher is not configured")
             }
-            Self::VmBoot(err) => format_discovery_boot_error(err, formatter),
-            Self::Agentd(err) => write!(formatter, "catalog discovery agentd error: {err}"),
+            Self::VmBoot(_) => formatter.write_str("catalog discovery VM boot failed"),
+            Self::Agentd(_) => formatter.write_str("catalog discovery agentd request failed"),
         }
     }
 }
@@ -79,72 +80,6 @@ impl Error for CatalogRefreshError {
             Self::VmBoot(source) => Some(source.as_ref()),
             Self::Agentd(source) => Some(source.as_ref()),
             Self::Cancelled | Self::TaskEnded | Self::LauncherNotConfigured => None,
-        }
-    }
-}
-
-fn format_discovery_boot_error(
-    err: &ManagerVmLeaseError,
-    formatter: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
-    match err {
-        ManagerVmLeaseError::LauncherNotConfigured => {
-            formatter.write_str("catalog discovery VM launcher is not configured")
-        }
-        ManagerVmLeaseError::Cancelled => {
-            formatter.write_str("catalog discovery VM boot cancelled")
-        }
-        ManagerVmLeaseError::PrepareDirectory { path, .. } => {
-            write!(
-                formatter,
-                "failed to prepare catalog discovery directory {}",
-                path.display()
-            )
-        }
-        ManagerVmLeaseError::ProvisionMcp { .. } => {
-            formatter.write_str("failed to provision catalog discovery MCP credentials")
-        }
-        ManagerVmLeaseError::ProvisionAgentd { .. } => {
-            formatter.write_str("failed to provision catalog discovery agentd credentials")
-        }
-        ManagerVmLeaseError::SpawnLauncher { path, .. } => {
-            write!(
-                formatter,
-                "failed to spawn catalog discovery VM launcher {}",
-                path.display()
-            )
-        }
-        ManagerVmLeaseError::WaitLauncher { .. } => {
-            formatter.write_str("failed to monitor catalog discovery VM launcher process")
-        }
-        ManagerVmLeaseError::LauncherExited { status, stderr } => {
-            if stderr.is_empty() {
-                write!(
-                    formatter,
-                    "catalog discovery VM launcher exited unexpectedly with status {status:?}"
-                )
-            } else {
-                write!(
-                    formatter,
-                    "catalog discovery VM launcher exited with status {status:?}: {stderr}"
-                )
-            }
-        }
-        ManagerVmLeaseError::LauncherExitedWithoutPeer { stderr } => {
-            if stderr.is_empty() {
-                formatter.write_str("catalog discovery VM exited before agentd connected")
-            } else {
-                write!(
-                    formatter,
-                    "catalog discovery VM exited before agentd connected: {stderr}"
-                )
-            }
-        }
-        ManagerVmLeaseError::WaitForPeer { .. } => {
-            formatter.write_str("catalog discovery VM agentd failed to connect")
-        }
-        ManagerVmLeaseError::BlockingTask { .. } => {
-            formatter.write_str("catalog discovery VM provisioning task terminated abnormally")
         }
     }
 }
@@ -347,13 +282,13 @@ impl ManagerVmPool {
         {
             Ok(path) => path,
             Err(err) => {
-                self.cleanup_discovery_vm(discovery_id, &workspace_dir, None, None, None)
+                self.cleanup_discovery_vm(discovery_id, &workspace_dir, &[], None, None)
                     .await;
                 return Err(CatalogRefreshError::from_lease_error(err));
             }
         };
         if cancel.is_cancelled() || self.shutdown.is_cancelled() {
-            self.cleanup_discovery_vm(discovery_id, &workspace_dir, None, None, None)
+            self.cleanup_discovery_vm(discovery_id, &workspace_dir, &[], None, None)
                 .await;
             return Err(CatalogRefreshError::Cancelled);
         }
@@ -367,7 +302,7 @@ impl ManagerVmPool {
         }) {
             Ok(child) => child,
             Err(err) => {
-                self.cleanup_discovery_vm(discovery_id, &workspace_dir, None, None, None)
+                self.cleanup_discovery_vm(discovery_id, &workspace_dir, &[], None, None)
                     .await;
                 return Err(CatalogRefreshError::from_lease_error(err));
             }
@@ -387,7 +322,7 @@ impl ManagerVmPool {
         {
             Ok(peer_id) => peer_id,
             Err(err) => {
-                self.cleanup_discovery_vm(discovery_id, &workspace_dir, None, child, stderr_drain)
+                self.cleanup_discovery_vm(discovery_id, &workspace_dir, &[], child, stderr_drain)
                     .await;
                 return Err(CatalogRefreshError::from_lease_error(err));
             }
@@ -396,7 +331,7 @@ impl ManagerVmPool {
             drain.switch_to_discard();
         }
 
-        let booted_vm_id = lookup_booted_discovery_vm_id(discovery_id, &workspace_dir).await;
+        let booted_vm_ids = lookup_booted_discovery_vm_ids(discovery_id, &workspace_dir).await;
         let discover_outcome = self
             .agentd
             .discover_catalog_on_discovery_peer(peer_id, discovery_id, cancel)
@@ -404,7 +339,7 @@ impl ManagerVmPool {
         self.cleanup_discovery_vm(
             discovery_id,
             &workspace_dir,
-            booted_vm_id,
+            &booted_vm_ids,
             child,
             stderr_drain,
         )
@@ -412,13 +347,32 @@ impl ManagerVmPool {
 
         let (discovered, errors) =
             discover_outcome.map_err(CatalogRefreshError::from_agentd_error)?;
-        let updated_harnesses = persist_catalog_updates(&self.store, discovered)
-            .await
-            .map_err(CatalogRefreshError::from_agentd_error)?;
+        let updated_harnesses = self.persist_discovered_catalog(discovered, cancel).await?;
         Ok(CatalogRefreshReport {
             updated_harnesses,
             errors,
         })
+    }
+
+    async fn persist_discovered_catalog(
+        &self,
+        discovered: Vec<DiscoveredHarness>,
+        cancel: &CancellationToken,
+    ) -> Result<usize, CatalogRefreshError> {
+        let persist_guard = tokio::select! {
+            () = cancel.cancelled() => return Err(CatalogRefreshError::Cancelled),
+            () = self.shutdown.cancelled() => return Err(CatalogRefreshError::Cancelled),
+            guard = self.catalog_persist_lock.lock() => guard,
+        };
+        if cancel.is_cancelled() || self.shutdown.is_cancelled() {
+            drop(persist_guard);
+            return Err(CatalogRefreshError::Cancelled);
+        }
+        let persisted = persist_catalog_updates(&self.store, discovered)
+            .await
+            .map_err(CatalogRefreshError::from_agentd_error);
+        drop(persist_guard);
+        persisted
     }
 
     async fn prepare_discovery_boot(
@@ -442,7 +396,7 @@ impl ManagerVmPool {
         &self,
         discovery_id: Uuid,
         workspace_dir: &Path,
-        booted_vm_id: Option<String>,
+        booted_vm_ids: &[VmId],
         child: Option<Child>,
         stderr_drain: Option<StderrDrainHandle>,
     ) {
@@ -489,19 +443,30 @@ impl ManagerVmPool {
         };
 
         let registry_verified = registry_lookup.is_some();
-        let vm_ids: BTreeSet<String> = booted_vm_id
-            .into_iter()
-            .chain(registry_lookup.unwrap_or_default())
+        let vm_ids: BTreeSet<VmId> = booted_vm_ids
+            .iter()
+            .cloned()
+            .chain(
+                registry_lookup
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(VmId::new),
+            )
             .collect();
+        let mut all_stopped = true;
         for vm_id in vm_ids {
-            self.stop_running_vm(None, &vm_id).await;
+            if !self.stop_running_vm(None, vm_id.as_str()).await {
+                all_stopped = false;
+            }
         }
 
-        if !registry_verified {
+        if !registry_verified || !all_stopped {
             warn!(
                 %discovery_id,
                 path = %workspace_dir.display(),
-                "leaving catalog discovery workspace directory for startup reconciliation because VM registry lookup failed"
+                registry_verified,
+                all_stopped,
+                "leaving catalog discovery workspace directory for startup reconciliation because VM cleanup was incomplete"
             );
             return;
         }
@@ -519,7 +484,7 @@ impl ManagerVmPool {
     }
 }
 
-async fn lookup_booted_discovery_vm_id(discovery_id: Uuid, workspace_dir: &Path) -> Option<String> {
+async fn lookup_booted_discovery_vm_ids(discovery_id: Uuid, workspace_dir: &Path) -> Vec<VmId> {
     let lookup_dir = workspace_dir.to_path_buf();
     let vm_ids =
         match task::spawn_blocking(move || vms::find_running_vms_for_workdir(&lookup_dir)).await {
@@ -528,7 +493,7 @@ async fn lookup_booted_discovery_vm_id(discovery_id: Uuid, workspace_dir: &Path)
                 warn!(
                     %discovery_id,
                     %err,
-                    "failed to read VM registry while discovering booted catalog discovery VM id"
+                    "failed to read VM registry while discovering booted catalog discovery VM ids"
                 );
                 Vec::new()
             }
@@ -548,7 +513,7 @@ async fn lookup_booted_discovery_vm_id(discovery_id: Uuid, workspace_dir: &Path)
             "multiple running VMs matched catalog discovery workspace"
         );
     }
-    vm_ids.into_iter().next()
+    vm_ids.into_iter().map(VmId::new).collect()
 }
 
 fn broadcast_discovery_outcome(

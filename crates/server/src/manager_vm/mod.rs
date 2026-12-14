@@ -270,6 +270,7 @@ pub struct ManagerVmPool {
     pressure_monitor: StdMutex<MemoryPressureMonitor>,
     memory_samples: watch::Receiver<Option<HostMemorySample>>,
     in_flight_discovery: StdMutex<Option<InFlightCatalogDiscovery>>,
+    catalog_persist_lock: AsyncMutex<()>,
     discovery_tasks: TaskTracker,
     shutdown: CancellationToken,
 }
@@ -300,6 +301,7 @@ impl ManagerVmPool {
             pressure_monitor: StdMutex::new(MemoryPressureMonitor::default()),
             memory_samples,
             in_flight_discovery: StdMutex::new(None),
+            catalog_persist_lock: AsyncMutex::new(()),
             discovery_tasks: TaskTracker::new(),
             shutdown,
         }
@@ -664,7 +666,7 @@ impl ManagerVmPool {
             self.cleanup_stale_discovery_workspaces().await;
         } else {
             warn!(
-                "skipping stale catalog discovery workspace cleanup because orphan VM registry scan did not succeed"
+                "skipping stale catalog discovery workspace cleanup because orphan VM reconciliation did not succeed"
             );
         }
         if self.shutdown.is_cancelled() {
@@ -690,13 +692,16 @@ impl ManagerVmPool {
                     return false;
                 }
             };
+        let mut all_stopped = true;
         for vm_id in orphan_vm_ids {
             if self.shutdown.is_cancelled() {
                 return false;
             }
-            self.stop_running_vm(None, &vm_id).await;
+            if !self.stop_running_vm(None, &vm_id).await {
+                all_stopped = false;
+            }
         }
-        true
+        all_stopped
     }
 
     async fn sweep_stale_credentials(&self) {
@@ -1214,7 +1219,13 @@ impl ManagerVmPool {
             .collect();
 
         for vm_id in vm_ids {
-            self.stop_running_vm(Some(conv_id), &vm_id).await;
+            if !self.stop_running_vm(Some(conv_id), &vm_id).await {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %vm_id,
+                    "evicted manager VM did not confirm stop"
+                );
+            }
         }
         if let Some(child) = child {
             terminate_launcher_child(Some(conv_id), child).await;
@@ -1241,7 +1252,11 @@ impl ManagerVmPool {
         }
     }
 
-    pub(super) async fn stop_running_vm(&self, conv_id: Option<ConversationId>, vm_id: &str) {
+    pub(super) async fn stop_running_vm(
+        &self,
+        conv_id: Option<ConversationId>,
+        vm_id: &str,
+    ) -> bool {
         let vm_id_check = vm_id.to_owned();
         let is_running = match task::spawn_blocking(move || vms::try_is_vm_running(&vm_id_check))
             .await
@@ -1267,7 +1282,7 @@ impl ManagerVmPool {
             }
         };
         if !is_running {
-            return;
+            return true;
         }
         let Some(manager_bin) = self.toolchain.manager_bin.as_ref() else {
             warn!(
@@ -1275,7 +1290,7 @@ impl ManagerVmPool {
                 %vm_id,
                 "cannot stop manager VM because isolated-vm-manager is not configured"
             );
-            return;
+            return false;
         };
         match Command::new(manager_bin)
             .args(["stop", vm_id])
@@ -1289,6 +1304,7 @@ impl ManagerVmPool {
                     %vm_id,
                     "stopped manager VM"
                 );
+                true
             }
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1299,6 +1315,7 @@ impl ManagerVmPool {
                     stderr = stderr.trim(),
                     "isolated-vm-manager stop failed for manager VM"
                 );
+                false
             }
             Err(err) => {
                 warn!(
@@ -1307,6 +1324,7 @@ impl ManagerVmPool {
                     %err,
                     "failed to invoke isolated-vm-manager stop for manager VM"
                 );
+                false
             }
         }
     }

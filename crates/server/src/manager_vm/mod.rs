@@ -37,6 +37,9 @@ use crate::private_files::{PreviousAccess, create_private_dir};
 use crate::unpoison::lock_unpoison;
 use crate::vms;
 
+pub use catalog_discovery::CatalogRefreshError;
+
+use catalog_discovery::InFlightCatalogDiscovery;
 use hostdo_deny::HOSTDO_DENY_SOCKET_NAME;
 use pressure::{HostMemoryPressure, MemoryPressureMonitor};
 
@@ -266,6 +269,7 @@ pub struct ManagerVmPool {
     conv_locks: StdMutex<HashMap<ConversationId, Arc<AsyncMutex<()>>>>,
     pressure_monitor: StdMutex<MemoryPressureMonitor>,
     memory_samples: watch::Receiver<Option<HostMemorySample>>,
+    in_flight_discovery: StdMutex<Option<InFlightCatalogDiscovery>>,
     discovery_tasks: TaskTracker,
     shutdown: CancellationToken,
 }
@@ -295,6 +299,7 @@ impl ManagerVmPool {
             conv_locks: StdMutex::new(HashMap::new()),
             pressure_monitor: StdMutex::new(MemoryPressureMonitor::default()),
             memory_samples,
+            in_flight_discovery: StdMutex::new(None),
             discovery_tasks: TaskTracker::new(),
             shutdown,
         }
@@ -333,7 +338,8 @@ impl ManagerVmPool {
             return Err(ManagerVmLeaseError::Cancelled);
         }
 
-        self.evict_idle_under_pressure_excluding(conv_id).await;
+        self.evict_idle_under_pressure_excluding(Some(conv_id))
+            .await;
 
         let conv_lock = self.conversation_lock(conv_id);
         let conv_guard = tokio::select! {
@@ -649,12 +655,18 @@ impl ManagerVmPool {
             return;
         }
 
-        self.stop_orphan_manager_vms().await;
+        let orphans_reconciled = self.stop_orphan_manager_vms().await;
         if self.shutdown.is_cancelled() {
             return;
         }
 
-        self.cleanup_stale_discovery_workspaces().await;
+        if orphans_reconciled {
+            self.cleanup_stale_discovery_workspaces().await;
+        } else {
+            warn!(
+                "skipping stale catalog discovery workspace cleanup because orphan VM registry scan did not succeed"
+            );
+        }
         if self.shutdown.is_cancelled() {
             return;
         }
@@ -662,7 +674,7 @@ impl ManagerVmPool {
         self.sweep_stale_credentials().await;
     }
 
-    async fn stop_orphan_manager_vms(&self) {
+    async fn stop_orphan_manager_vms(&self) -> bool {
         let workspaces_root = self.workspaces_root();
         let orphan_vm_ids =
             match task::spawn_blocking(move || vms::find_running_vms_under_dir(&workspaces_root))
@@ -671,19 +683,20 @@ impl ManagerVmPool {
                 Ok(Ok(ids)) => ids,
                 Ok(Err(err)) => {
                     warn!(%err, "failed to read VM registry during startup orphan manager VM scan");
-                    Vec::new()
+                    return false;
                 }
                 Err(err) => {
                     warn!(%err, "startup orphan manager VM scan task ended abnormally");
-                    Vec::new()
+                    return false;
                 }
             };
         for vm_id in orphan_vm_ids {
             if self.shutdown.is_cancelled() {
-                return;
+                return false;
             }
             self.stop_running_vm(None, &vm_id).await;
         }
+        true
     }
 
     async fn sweep_stale_credentials(&self) {
@@ -761,22 +774,17 @@ impl ManagerVmPool {
     }
 
     async fn oldest_idle_conversation(&self) -> Option<ConversationId> {
-        let guard = self.vms.lock().await;
-        guard
-            .iter()
-            .filter(|(_, entry)| !entry.busy)
-            .min_by_key(|(conv_id, entry)| (entry.last_active_at, **conv_id))
-            .map(|(&conv_id, _)| conv_id)
+        self.oldest_idle_conversation_excluding(None).await
     }
 
     async fn oldest_idle_conversation_excluding(
         &self,
-        excluded: ConversationId,
+        excluded: Option<ConversationId>,
     ) -> Option<ConversationId> {
         let guard = self.vms.lock().await;
         guard
             .iter()
-            .filter(|(conv_id, entry)| **conv_id != excluded && !entry.busy)
+            .filter(|(conv_id, entry)| excluded != Some(**conv_id) && !entry.busy)
             .min_by_key(|(conv_id, entry)| (entry.last_active_at, **conv_id))
             .map(|(&conv_id, _)| conv_id)
     }
@@ -789,7 +797,10 @@ impl ManagerVmPool {
         lock_unpoison(&self.pressure_monitor).reset();
     }
 
-    async fn evict_idle_under_pressure_excluding(&self, excluded: ConversationId) {
+    pub(super) async fn evict_idle_under_pressure_excluding(
+        &self,
+        excluded: Option<ConversationId>,
+    ) {
         let Some(conv_id) = self.oldest_idle_conversation_excluding(excluded).await else {
             return;
         };

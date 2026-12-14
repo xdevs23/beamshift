@@ -92,7 +92,7 @@ use error::ServerError;
 use file_share::FileShareBroker;
 use local_attachments::LocalAttachmentStore;
 use manager_runner::ManagerRunner;
-use manager_vm::ManagerVmPool;
+use manager_vm::{CatalogRefreshError, ManagerVmPool};
 use mcp_auth::{McpTokenBroker, load_or_create_signing_key};
 use opening_tabs::OpeningTabs;
 use routes::{ServerContext, build_router};
@@ -423,11 +423,10 @@ fn start_background_tasks(
         manager_pressure_evictor: manager_tasks.pressure_evictor,
         manager_runner_loop: manager_tasks.runner_loop,
         vm_bridge_server: vm_bridge_listener
-            .map(|bridge| bridge.spawn(Arc::clone(context), shutdown.clone())),
+            .map(|bridge| bridge.spawn(Arc::clone(context), shutdown)),
         startup_catalog_refresh: spawn_initial_catalog_refresh(
             &context.store,
             &context.manager_vms,
-            shutdown,
         ),
         shutdown_watcher,
         host_command_tasks,
@@ -555,7 +554,6 @@ async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTas
 fn spawn_initial_catalog_refresh(
     store: &Arc<SqliteStore>,
     manager_vms: &Arc<ManagerVmPool>,
-    shutdown: CancellationToken,
 ) -> Option<task::JoinHandle<()>> {
     match store.list_catalog_models() {
         Ok(models) if !models.is_empty() => return None,
@@ -567,7 +565,7 @@ fn spawn_initial_catalog_refresh(
     }
     let manager_vms = Arc::clone(manager_vms);
     Some(tokio::spawn(async move {
-        let outcome = manager_vms.refresh_catalog(Vec::new(), &shutdown).await;
+        let outcome = manager_vms.refresh_catalog().await;
         match outcome {
             Ok(report) => {
                 for err in report.errors {
@@ -578,7 +576,7 @@ fn spawn_initial_catalog_refresh(
                     );
                 }
             }
-            Err(agentd_bridge::AgentdBridgeError::Cancelled) => {}
+            Err(CatalogRefreshError::Cancelled) => {}
             Err(err) => {
                 warn!(%err, "startup manager catalog refresh did not populate models");
             }

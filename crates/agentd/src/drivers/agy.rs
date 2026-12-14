@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use beamshift_agent_protocol::{AgentdToHost, DiscoveredModel, HarnessTurnEvent, StartSessionSpec};
@@ -25,6 +26,10 @@ use crate::drivers::{
 const AGY_BIN_ENV: &str = "BEAMSHIFT_AGY_BIN";
 const AGY_PROGRAM: &str = "agy";
 const AGY_HARNESS_NAME: &str = "agy";
+
+fn agy_program() -> OsString {
+    resolve_harness_program(AGY_BIN_ENV, AGY_PROGRAM)
+}
 
 pub struct AgyDriver;
 
@@ -334,7 +339,7 @@ struct PermissionOutcome {
 }
 
 fn spawn_agy(cwd: Option<&str>, skip_permissions: bool) -> Result<ChildProcess, DriverError> {
-    let mut command = Command::new(resolve_harness_program(AGY_BIN_ENV, AGY_PROGRAM));
+    let mut command = Command::new(agy_program());
     let mut args = vec!["acp", "--stdio", "--disable-telemetry"];
     if skip_permissions {
         args.push("--dangerously-skip-permissions");

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 
 use beamshift_agent_protocol::{AgentdToHost, DiscoveredModel, HarnessTurnEvent, StartSessionSpec};
 use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
@@ -20,6 +21,10 @@ use crate::drivers::{pick_preferred_effort, resolve_harness_program};
 const PI_BIN_ENV: &str = "BEAMSHIFT_PI_BIN";
 const PI_PROGRAM: &str = "pi";
 const PI_HARNESS_NAME: &str = "pi";
+
+fn pi_program() -> OsString {
+    resolve_harness_program(PI_BIN_ENV, PI_PROGRAM)
+}
 
 const PI_THINKING_LEVELS: &[(&str, ReasoningEffortLevel)] = &[
     ("off", ReasoningEffortLevel::None),
@@ -304,7 +309,7 @@ async fn wait_pi_response(
 }
 
 async fn discover_pi_models() -> Result<Vec<DiscoveredModel>, DriverError> {
-    let mut command = Command::new(resolve_harness_program(PI_BIN_ENV, PI_PROGRAM));
+    let mut command = Command::new(pi_program());
     let configured = command.args([
         "--mode",
         "rpc",
@@ -372,7 +377,7 @@ async fn start_pi_session(
     spec: StartSessionSpec,
     events: mpsc::UnboundedSender<AgentdToHost>,
 ) -> Result<StartedSession, DriverError> {
-    let mut command = Command::new(resolve_harness_program(PI_BIN_ENV, PI_PROGRAM));
+    let mut command = Command::new(pi_program());
     let mut args = vec![
         "--mode".to_owned(),
         "rpc".to_owned(),

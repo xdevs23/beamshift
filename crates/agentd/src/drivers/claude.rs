@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 
 use beamshift_agent_protocol::{AgentdToHost, DiscoveredModel, HarnessTurnEvent, StartSessionSpec};
 use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
@@ -24,6 +25,10 @@ use crate::drivers::{
 const CLAUDE_BIN_ENV: &str = "BEAMSHIFT_CC_BIN";
 const CLAUDE_PROGRAM: &str = "claude";
 const CLAUDE_HARNESS_NAME: &str = "cc";
+
+fn claude_program() -> OsString {
+    resolve_harness_program(CLAUDE_BIN_ENV, CLAUDE_PROGRAM)
+}
 
 pub struct ClaudeDriver;
 
@@ -216,7 +221,7 @@ const fn claude_effort_arg(level: ReasoningEffortLevel) -> Option<&'static str> 
 }
 
 async fn discover_claude_models() -> Result<Vec<DiscoveredModel>, DriverError> {
-    let mut command = Command::new(resolve_harness_program(CLAUDE_BIN_ENV, CLAUDE_PROGRAM));
+    let mut command = Command::new(claude_program());
     let configured = command.args([
         "-p",
         "--input-format",
@@ -329,7 +334,7 @@ fn spawn_claude_live(
     initial_session_id: Option<&str>,
     fork_session: bool,
 ) -> Result<ChildProcess, DriverError> {
-    let mut command = Command::new(resolve_harness_program(CLAUDE_BIN_ENV, CLAUDE_PROGRAM));
+    let mut command = Command::new(claude_program());
     let mut args = vec![
         "-p".to_owned(),
         "--input-format".to_owned(),

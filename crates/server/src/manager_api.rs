@@ -27,7 +27,6 @@ use serde::Deserialize;
 use tokio::task;
 use tracing::{error, warn};
 
-use crate::agentd_bridge::AgentdBridgeError;
 use crate::manager_catalog::{
     CatalogSelectionError, catalog_response, catalog_to_harness, config_block, resolve_config,
     validate_selection,
@@ -36,7 +35,7 @@ use crate::manager_records::{
     active_conversation_config, blocks_to_dtos, config_to_dto, conversation_to_dto,
     queued_record_to_dto, streaming_tail_to_dto,
 };
-use crate::manager_vm::ManagerVmLeaseError;
+use crate::manager_vm::CatalogRefreshError;
 use crate::routes::ServerContext;
 
 const MAX_CAS_ATTEMPTS: usize = 8;
@@ -235,24 +234,18 @@ pub async fn get_catalog(
 pub async fn refresh_catalog(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<ManagerCatalogResponse>, ManagerApiError> {
-    let report = match context
-        .manager_vms
-        .refresh_catalog(Vec::new(), &context.shutdown)
-        .await
-    {
+    let report = match context.manager_vms.refresh_catalog().await {
         Ok(report) => report,
         Err(err) => {
             warn!(error = &err as &dyn Error, "manager catalog refresh failed");
             return Err(match err {
-                AgentdBridgeError::DiscoveryVm(lease_err)
-                    if matches!(
-                        lease_err.as_ref(),
-                        ManagerVmLeaseError::LauncherNotConfigured
-                    ) =>
-                {
+                CatalogRefreshError::LauncherNotConfigured => {
                     ManagerApiError::InvalidSelection(CatalogSelectionError::CatalogUnavailable)
                 }
-                _ => ManagerApiError::CatalogRefreshFailed,
+                CatalogRefreshError::Cancelled
+                | CatalogRefreshError::TaskEnded
+                | CatalogRefreshError::VmBoot(_)
+                | CatalogRefreshError::Agentd(_) => ManagerApiError::CatalogRefreshFailed,
             });
         }
     };

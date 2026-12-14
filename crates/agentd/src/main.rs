@@ -7,14 +7,12 @@ mod driver;
 mod drivers;
 
 use std::error::Error;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use beamshift_agent_protocol::AgentdToHost;
-use beamshift_contracts::ManagerHarnessId;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 
@@ -33,27 +31,6 @@ enum CommandKind {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    Discover {
-        #[arg(long = "harness", value_enum)]
-        harnesses: Vec<CliHarness>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliHarness {
-    Agy,
-    Cc,
-    Pi,
-}
-
-impl CliHarness {
-    const fn into_harness_id(self) -> ManagerHarnessId {
-        match self {
-            Self::Agy => ManagerHarnessId::Agy,
-            Self::Cc => ManagerHarnessId::Cc,
-            Self::Pi => ManagerHarnessId::Pi,
-        }
-    }
 }
 
 #[tokio::main]
@@ -72,32 +49,6 @@ async fn main() -> ExitCode {
                         error = &err as &dyn Error,
                         "beamshift-agentd exited with error"
                     );
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        CommandKind::Discover { harnesses } => {
-            let requested: Vec<ManagerHarnessId> = harnesses
-                .into_iter()
-                .map(CliHarness::into_harness_id)
-                .collect();
-            let (discovered, errors) = registry.discover(&requested).await;
-            let payload = AgentdToHost::CatalogResult {
-                request_id: "discover".to_owned(),
-                harnesses: discovered,
-                errors,
-            };
-            match serde_json::to_string_pretty(&payload) {
-                Ok(json) => {
-                    let mut stdout = io::stdout().lock();
-                    if let Err(err) = writeln!(stdout, "{json}") {
-                        error!(error = %err, "failed to write catalog output");
-                        return ExitCode::FAILURE;
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    error!(error = %err, "failed to serialize catalog output");
                     ExitCode::FAILURE
                 }
             }

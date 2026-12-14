@@ -9,8 +9,8 @@ use crate::icons::{IconArrowUpRight, IconColumns, IconServer, IconShield, IconTe
 
 pub(super) const ATTENTION_GRID_CLS: &str =
     "grid grid-cols-2 @[56rem]:grid-cols-4 gap-2.5 max-md:gap-2";
-const TILE_BASE_CLS: &str = "rounded-xl bg-surface hover:bg-surface-hi px-3.5 py-2.5 max-md:px-3 max-md:py-2.5 flex items-center justify-between gap-2.5 text-left cursor-pointer min-w-0 transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
-const RING_NEUTRAL: &str = "shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)]";
+pub(super) const TILE_BASE_CLS: &str = "rounded-xl bg-surface hover:bg-surface-hi px-3.5 py-2.5 max-md:px-3 max-md:py-2.5 flex items-center justify-between gap-2.5 text-left cursor-pointer min-w-0 transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+pub(super) const RING_NEUTRAL: &str = "shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)]";
 const RING_WARN: &str = "shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--warn-ring)]";
 const RING_DANGER: &str =
     "shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--danger-ring)]";

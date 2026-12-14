@@ -4,6 +4,7 @@ mod vitals;
 mod vm_obs;
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +23,6 @@ use beamshift_core::terminal::{TabKind, TabMeta, TabState};
 use beamshift_store::DashboardStoreData;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
-use tokio::task;
 use tokio::time::{MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -43,17 +43,43 @@ use vm_obs::{
 
 const DASHBOARD_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
+#[derive(Clone)]
+enum CachedDashboard {
+    Warming,
+    Ready(Arc<DashboardSnapshot>),
+    Failed(StatusCode),
+}
+
+impl CachedDashboard {
+    fn ready(&self) -> Option<Arc<DashboardSnapshot>> {
+        match self {
+            Self::Ready(snapshot) => Some(Arc::clone(snapshot)),
+            Self::Warming | Self::Failed(_) => None,
+        }
+    }
+
+    fn is_resolved(&self) -> bool {
+        !matches!(self, Self::Warming)
+    }
+}
+
 #[derive(Default)]
-struct HubState {
-    shutdown: Option<CancellationToken>,
-    latest_vitals: Option<watch::Receiver<Option<BaseHostVitals>>>,
-    maintainer_started: bool,
-    shut_down: bool,
+enum HubState {
+    #[default]
+    Idle,
+    VitalsOnly {
+        shutdown: CancellationToken,
+        vitals_rx: watch::Receiver<Option<BaseHostVitals>>,
+    },
+    Running {
+        shutdown: CancellationToken,
+    },
+    ShutDown,
 }
 
 pub struct DashboardHub {
     state: Mutex<HubState>,
-    latest: watch::Sender<Option<Arc<DashboardSnapshot>>>,
+    latest: watch::Sender<CachedDashboard>,
     memory_samples: watch::Sender<Option<HostMemorySample>>,
     tasks: TaskTracker,
 }
@@ -69,7 +95,7 @@ impl DashboardHub {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(HubState::default()),
-            latest: watch::Sender::new(None),
+            latest: watch::Sender::new(CachedDashboard::Warming),
             memory_samples: watch::Sender::new(None),
             tasks: TaskTracker::new(),
         }
@@ -77,39 +103,74 @@ impl DashboardHub {
 
     pub fn start_background_vitals(&self, shutdown: &CancellationToken) {
         let mut state = lock_unpoison(&self.state);
-        if state.shut_down || state.latest_vitals.is_some() || self.tasks.is_closed() {
+        if self.tasks.is_closed() || !matches!(*state, HubState::Idle) {
             return;
         }
-        let child = state
-            .shutdown
-            .get_or_insert_with(|| shutdown.child_token())
-            .clone();
+        let child = shutdown.child_token();
         let (vitals_tx, vitals_rx) = watch::channel(None);
-        let memory_samples = self.memory_samples.clone();
-        state.latest_vitals = Some(vitals_rx);
+        *state = HubState::VitalsOnly {
+            shutdown: child.clone(),
+            vitals_rx,
+        };
         drop(state);
-        drop(self.tasks.spawn(async move {
-            run_background_vitals(vitals_tx, memory_samples, child).await;
-        }));
+        self.spawn_vitals_task(vitals_tx, child);
     }
 
     pub fn start_snapshot_maintainer(&self, context: Arc<ServerContext>) {
+        let shutdown = context.shutdown.clone();
+        self.start_maintainer_with(&shutdown, move |vitals_rx, child, tasks| async move {
+            run_snapshot_maintainer(context, vitals_rx, child, tasks).await;
+        });
+    }
+
+    fn start_maintainer_with<F, Fut>(&self, shutdown: &CancellationToken, build_task: F)
+    where
+        F: FnOnce(watch::Receiver<Option<BaseHostVitals>>, CancellationToken, TaskTracker) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let mut state = lock_unpoison(&self.state);
-        if state.shut_down || state.maintainer_started || self.tasks.is_closed() {
+        if self.tasks.is_closed() {
             return;
         }
-        let Some(vitals_rx) = state.latest_vitals.clone() else {
-            warn!("cannot start dashboard snapshot maintainer before background vitals");
-            return;
+        let (vitals_rx, child, spawn_vitals) = match std::mem::take(&mut *state) {
+            HubState::Idle => {
+                let child = shutdown.child_token();
+                let (vitals_tx, vitals_rx) = watch::channel(None);
+                *state = HubState::Running {
+                    shutdown: child.clone(),
+                };
+                (vitals_rx, child, Some(vitals_tx))
+            }
+            HubState::VitalsOnly {
+                shutdown,
+                vitals_rx,
+            } => {
+                let child = shutdown.clone();
+                *state = HubState::Running { shutdown };
+                (vitals_rx, child, None)
+            }
+            already @ (HubState::Running { .. } | HubState::ShutDown) => {
+                *state = already;
+                return;
+            }
         };
-        let child = state
-            .shutdown
-            .get_or_insert_with(|| context.shutdown.child_token())
-            .clone();
-        state.maintainer_started = true;
         drop(state);
+        if let Some(vitals_tx) = spawn_vitals {
+            self.spawn_vitals_task(vitals_tx, child.clone());
+        }
+        let tasks = self.tasks.clone();
+        drop(self.tasks.spawn(build_task(vitals_rx, child, tasks)));
+    }
+
+    fn spawn_vitals_task(
+        &self,
+        vitals_tx: watch::Sender<Option<BaseHostVitals>>,
+        shutdown: CancellationToken,
+    ) {
+        let memory_samples = self.memory_samples.clone();
+        let tasks = self.tasks.clone();
         drop(self.tasks.spawn(async move {
-            run_snapshot_maintainer(context, vitals_rx, child).await;
+            run_background_vitals(vitals_tx, memory_samples, shutdown, tasks).await;
         }));
     }
 
@@ -118,113 +179,86 @@ impl DashboardHub {
         self.memory_samples.subscribe()
     }
 
-    #[must_use]
-    pub fn latest_snapshot(&self) -> Option<Arc<DashboardSnapshot>> {
-        self.latest.borrow().clone()
-    }
-
-    #[must_use]
-    pub fn subscribe(&self) -> watch::Receiver<Option<Arc<DashboardSnapshot>>> {
+    fn subscribe(&self) -> watch::Receiver<CachedDashboard> {
         self.latest.subscribe()
     }
 
     fn publish_snapshot(&self, snapshot: DashboardSnapshot) {
         self.latest
-            .send_modify(|slot| *slot = Some(Arc::new(snapshot)));
+            .send_modify(|slot| *slot = CachedDashboard::Ready(Arc::new(snapshot)));
     }
 
-    fn subscribe_vitals(&self) -> Option<watch::Receiver<Option<BaseHostVitals>>> {
-        let state = lock_unpoison(&self.state);
-        if state.shut_down {
-            return None;
+    fn publish_warmup_failure(&self, status: StatusCode) {
+        let notified = self.latest.send_if_modified(|slot| match slot {
+            CachedDashboard::Ready(_) => false,
+            CachedDashboard::Failed(existing) if *existing == status => false,
+            CachedDashboard::Warming | CachedDashboard::Failed(_) => {
+                *slot = CachedDashboard::Failed(status);
+                true
+            }
+        });
+        if notified {
+            debug!(%status, "dashboard cache entered failed warmup state");
         }
-        state.latest_vitals.clone()
     }
 
     async fn wait_for_warm_snapshot(
         &self,
         shutdown: &CancellationToken,
-    ) -> Result<Option<Arc<DashboardSnapshot>>, StatusCode> {
+    ) -> Result<Arc<DashboardSnapshot>, StatusCode> {
         if shutdown.is_cancelled() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let hub_shutdown = {
             let state = lock_unpoison(&self.state);
-            if state.shut_down {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            match &*state {
+                HubState::ShutDown => return Err(StatusCode::SERVICE_UNAVAILABLE),
+                HubState::Running { shutdown } => Some(shutdown.clone()),
+                HubState::Idle | HubState::VitalsOnly { .. } => None,
             }
-            if !state.maintainer_started {
-                return Ok(None);
-            }
-            state.shutdown.clone()
         };
         let mut rx = self.latest.subscribe();
-        if let Some(snapshot) = rx.borrow_and_update().clone() {
-            return Ok(Some(snapshot));
+        match rx.borrow_and_update().clone() {
+            CachedDashboard::Ready(snapshot) => return Ok(snapshot),
+            CachedDashboard::Failed(status) => return Err(status),
+            CachedDashboard::Warming => {}
         }
-        let ready = tokio::select! {
-            () = shutdown.cancelled() => return Err(StatusCode::SERVICE_UNAVAILABLE),
-            () = wait_optional_token(hub_shutdown.as_ref()) => {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            result = rx.wait_for(Option::is_some) => result,
-        };
-        ready
-            .ok()
-            .and_then(|guard| guard.clone())
-            .map(Some)
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
-    }
-
-    async fn latest_host_vitals(
-        &self,
-        shutdown: &CancellationToken,
-    ) -> Result<BaseHostVitals, StatusCode> {
-        if shutdown.is_cancelled() {
+        let Some(hub_shutdown) = hub_shutdown else {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        let mut rx = self
-            .subscribe_vitals()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let current = rx.borrow_and_update().clone();
-        if rx.has_changed().is_err() {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        if let Some(snapshot) = current {
-            return Ok(snapshot);
-        }
-        let ready = tokio::select! {
-            () = shutdown.cancelled() => return Err(StatusCode::SERVICE_UNAVAILABLE),
-            result = rx.wait_for(Option::is_some) => result,
         };
-        ready
-            .ok()
-            .and_then(|guard| guard.clone())
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+        let resolved = tokio::select! {
+            () = shutdown.cancelled() => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            () = hub_shutdown.cancelled() => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            result = rx.wait_for(CachedDashboard::is_resolved) => result,
+        };
+        match resolved {
+            Ok(guard) => match &*guard {
+                CachedDashboard::Ready(snapshot) => Ok(Arc::clone(snapshot)),
+                CachedDashboard::Failed(status) => Err(*status),
+                CachedDashboard::Warming => Err(StatusCode::SERVICE_UNAVAILABLE),
+            },
+            Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
     }
 
     pub async fn shutdown(&self) {
         let hub_shutdown = {
             let mut state = lock_unpoison(&self.state);
-            state.shut_down = true;
-            state.maintainer_started = false;
-            state.latest_vitals = None;
-            state.shutdown.take()
+            match std::mem::replace(&mut *state, HubState::ShutDown) {
+                HubState::Idle | HubState::ShutDown => None,
+                HubState::VitalsOnly { shutdown, .. } | HubState::Running { shutdown } => {
+                    Some(shutdown)
+                }
+            }
         };
         if let Some(token) = hub_shutdown {
             token.cancel();
         }
+        self.publish_warmup_failure(StatusCode::SERVICE_UNAVAILABLE);
         if !self.tasks.close() {
             debug!("dashboard task tracker was already closed before shutdown");
         }
         self.tasks.wait().await;
-    }
-}
-
-async fn wait_optional_token(token: Option<&CancellationToken>) {
-    match token {
-        Some(token) => token.cancelled().await,
-        None => std::future::pending().await,
     }
 }
 
@@ -241,6 +275,7 @@ async fn run_background_vitals(
     latest_vitals: watch::Sender<Option<BaseHostVitals>>,
     memory_samples: watch::Sender<Option<HostMemorySample>>,
     shutdown: CancellationToken,
+    tasks: TaskTracker,
 ) {
     let modern_uxd = Arc::new(Mutex::new(ModernUxdState::default()));
     let modern_uxd_task = run_modern_uxd_listener(Arc::clone(&modern_uxd), shutdown.clone());
@@ -254,7 +289,7 @@ async fn run_background_vitals(
                 _ = ticker.tick() => {
                     let raw = tokio::select! {
                         () = shutdown.cancelled() => break,
-                        result = task::spawn_blocking(read_raw_host_vitals) => match result {
+                        result = tasks.spawn_blocking(read_raw_host_vitals) => match result {
                             Ok(raw) => raw,
                             Err(err) => {
                                 error!(%err, "background host vitals collection task failed");
@@ -280,28 +315,30 @@ async fn run_background_vitals(
 async fn collect_raw_dashboard_inputs(
     context: &ServerContext,
     vitals: BaseHostVitals,
+    tasks: &TaskTracker,
 ) -> Result<RawDashboardInputs, StatusCode> {
     let store = Arc::clone(&context.store);
-    let (store_data, vm_records) = task::spawn_blocking(move || {
-        let store_data = store.load_dashboard_data()?;
-        let project_roots = ProjectRoots::from_root_paths(
-            store_data
-                .projects
-                .iter()
-                .map(|project| project.root_path.as_str()),
-        );
-        let vm_records = vms::discover_running_vm_records(&project_roots);
-        Ok::<_, beamshift_store::StoreError>((store_data, vm_records))
-    })
-    .await
-    .map_err(|err| {
-        error!(%err, "dashboard store and VM discovery task failed");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?
-    .map_err(|err| {
-        error!(%err, "failed to load dashboard summary from store");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let (store_data, vm_records) = tasks
+        .spawn_blocking(move || {
+            let store_data = store.load_dashboard_data()?;
+            let project_roots = ProjectRoots::from_root_paths(
+                store_data
+                    .projects
+                    .iter()
+                    .map(|project| project.root_path.as_str()),
+            );
+            let vm_records = vms::discover_running_vm_records(&project_roots);
+            Ok::<_, beamshift_store::StoreError>((store_data, vm_records))
+        })
+        .await
+        .map_err(|err| {
+            error!(%err, "dashboard store and VM discovery task failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+        .map_err(|err| {
+            error!(%err, "failed to load dashboard summary from store");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     let vm_probes = sample_vm_telemetry(&vm_records, context);
     let records_for_host = vm_records.clone();
@@ -309,7 +346,8 @@ async fn collect_raw_dashboard_inputs(
         if records_for_host.is_empty() {
             Ok(Vec::new())
         } else {
-            task::spawn_blocking(move || read_raw_vm_host_data(&records_for_host))
+            tasks
+                .spawn_blocking(move || read_raw_vm_host_data(&records_for_host))
                 .await
                 .map_err(|err| {
                     error!(%err, "dashboard VM host metrics collection task failed");
@@ -373,10 +411,11 @@ async fn publish_snapshot_tick(
     vitals: BaseHostVitals,
     vm_cpu: &mut VmCpuTracker,
     shutdown: &CancellationToken,
-) -> bool {
+    tasks: &TaskTracker,
+) {
     let collected = tokio::select! {
-        () = shutdown.cancelled() => return false,
-        result = collect_raw_dashboard_inputs(context, vitals) => result,
+        () = shutdown.cancelled() => return,
+        result = collect_raw_dashboard_inputs(context, vitals, tasks) => result,
     };
     match collected {
         Ok(inputs) => {
@@ -385,66 +424,52 @@ async fn publish_snapshot_tick(
         }
         Err(status) => {
             warn!(%status, "dashboard snapshot collection failed");
+            context.dashboard.publish_warmup_failure(status);
         }
     }
-    true
 }
 
 async fn run_snapshot_maintainer(
     context: Arc<ServerContext>,
     mut vitals_rx: watch::Receiver<Option<BaseHostVitals>>,
     shutdown: CancellationToken,
+    tasks: TaskTracker,
 ) {
     let mut vm_cpu = VmCpuTracker::default();
     let initial_vitals = vitals_rx.borrow_and_update().clone();
-    if vitals_rx.has_changed().is_err() {
-        return;
-    }
-    if let Some(vitals) = initial_vitals
-        && !publish_snapshot_tick(&context, vitals, &mut vm_cpu, &shutdown).await
-    {
-        return;
-    }
-    loop {
-        let next_vitals = tokio::select! {
-            () = shutdown.cancelled() => break,
-            changed = vitals_rx.changed() => {
-                if changed.is_err() {
-                    break;
+    if vitals_rx.has_changed().is_ok() {
+        if let Some(vitals) = initial_vitals {
+            publish_snapshot_tick(&context, vitals, &mut vm_cpu, &shutdown, &tasks).await;
+        }
+        while !shutdown.is_cancelled() {
+            let next_vitals = tokio::select! {
+                () = shutdown.cancelled() => break,
+                changed = vitals_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    match vitals_rx.borrow_and_update().clone() {
+                        Some(vitals) => vitals,
+                        None => continue,
+                    }
                 }
-                match vitals_rx.borrow_and_update().clone() {
-                    Some(vitals) => vitals,
-                    None => continue,
-                }
-            }
-        };
-        if !publish_snapshot_tick(&context, next_vitals, &mut vm_cpu, &shutdown).await {
-            break;
+            };
+            publish_snapshot_tick(&context, next_vitals, &mut vm_cpu, &shutdown, &tasks).await;
         }
     }
+    context
+        .dashboard
+        .publish_warmup_failure(StatusCode::SERVICE_UNAVAILABLE);
 }
 
 pub async fn get_dashboard(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<DashboardSnapshot>, StatusCode> {
-    if let Some(snapshot) = context.dashboard.latest_snapshot() {
-        return Ok(Json((*snapshot).clone()));
-    }
-    if let Some(snapshot) = context
+    let snapshot = context
         .dashboard
         .wait_for_warm_snapshot(&context.shutdown)
-        .await?
-    {
-        return Ok(Json((*snapshot).clone()));
-    }
-    let vitals = context
-        .dashboard
-        .latest_host_vitals(&context.shutdown)
         .await?;
-    let inputs = collect_raw_dashboard_inputs(&context, vitals).await?;
-    let mut local_vm_cpu = VmCpuTracker::default();
-    let snapshot = assemble_snapshot(inputs, &context, &mut local_vm_cpu);
-    Ok(Json(snapshot))
+    Ok(Json((*snapshot).clone()))
 }
 
 pub async fn upgrade_ws(
@@ -516,7 +541,7 @@ async fn serve_dashboard_socket(socket: WebSocket, context: Arc<ServerContext>) 
     let mut rx = context.dashboard.subscribe();
     let shutdown = context.shutdown.clone();
 
-    let initial = rx.borrow_and_update().clone();
+    let initial = rx.borrow_and_update().ready();
     if let Some(snapshot) = initial
         && let Err(err) = send_snapshot(&mut sink, &snapshot).await
     {
@@ -554,7 +579,7 @@ async fn serve_dashboard_socket(socket: WebSocket, context: Arc<ServerContext>) 
                 if changed.is_err() {
                     break;
                 }
-                let next_snapshot = rx.borrow_and_update().clone();
+                let next_snapshot = rx.borrow_and_update().ready();
                 if let Some(snapshot) = next_snapshot
                     && let Err(err) = send_snapshot(&mut sink, &snapshot).await
                 {
@@ -661,18 +686,25 @@ fn unix_millis_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
-    use std::sync::Arc;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, mpsc};
+    use std::task::{Context, Poll, Waker};
 
     use axum::http::StatusCode;
-    use beamshift_actor::lock_unpoison;
     use beamshift_contracts::{
         DashboardSnapshot, HostCpuVitals, HostDiskVitals, HostMemoryVitals, HostNetworkVitals,
         HostSystemPill, HostVitalsSnapshot, VitalsSourceWire, WorkspaceAttentionSummary,
     };
+    use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
 
     use super::DashboardHub;
+
+    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        let mut cx = Context::from_waker(Waker::noop());
+        future.poll(&mut cx)
+    }
 
     fn sample_snapshot(timestamp_ms: i64) -> DashboardSnapshot {
         DashboardSnapshot {
@@ -737,123 +769,186 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hub_preserves_latest_snapshot_after_subscribers_drop() {
-        let hub = DashboardHub::new();
-        assert!(hub.latest_snapshot().is_none());
-
-        hub.publish_snapshot(sample_snapshot(1_000));
-        let first_sub = hub.subscribe();
-        let second_sub = hub.subscribe();
-        assert_eq!(
-            first_sub.borrow().as_ref().map(|snap| snap.timestamp_ms),
-            Some(1_000)
-        );
-        assert_eq!(
-            second_sub.borrow().as_ref().map(|snap| snap.timestamp_ms),
-            Some(1_000)
-        );
-
-        drop(first_sub);
-        drop(second_sub);
-
-        let retained = hub.latest_snapshot();
-        assert_eq!(retained.as_ref().map(|snap| snap.timestamp_ms), Some(1_000));
-    }
-
     #[tokio::test]
-    async fn fresh_subscriber_immediately_observes_warm_snapshot() -> Result<(), Box<dyn Error>> {
-        let hub = DashboardHub::new();
-        hub.publish_snapshot(sample_snapshot(2_000));
+    async fn warming_to_ready_persists_across_subscriber_drops_and_streams_updates() {
+        let hub = Arc::new(DashboardHub::new());
+        let shutdown = CancellationToken::new();
+        let started = Arc::new(Notify::new());
+        let publish_first = Arc::new(Notify::new());
+        let publish_second = Arc::new(Notify::new());
+
+        assert!(hub.subscribe().borrow().ready().is_none());
+
+        let task_hub = Arc::clone(&hub);
+        let task_started = Arc::clone(&started);
+        let task_first = Arc::clone(&publish_first);
+        let task_second = Arc::clone(&publish_second);
+        hub.start_maintainer_with(&shutdown, move |mut vitals_rx, child, _tasks| async move {
+            task_started.notify_one();
+            tokio::select! {
+                () = child.cancelled() => return,
+                () = task_first.notified() => {}
+            }
+            assert!(vitals_rx.wait_for(Option::is_some).await.is_ok());
+            task_hub.publish_snapshot(sample_snapshot(2_000));
+            tokio::select! {
+                () = child.cancelled() => return,
+                () = task_second.notified() => {}
+            }
+            task_hub.publish_snapshot(sample_snapshot(3_000));
+            child.cancelled().await;
+        });
+
+        started.notified().await;
+
+        let waiter = hub.wait_for_warm_snapshot(&shutdown);
+        tokio::pin!(waiter);
+        assert!(poll_once(waiter.as_mut()).is_pending());
+
+        publish_first.notify_one();
+        assert_eq!(waiter.await.map(|snap| snap.timestamp_ms), Ok(2_000));
 
         let initial_sub = hub.subscribe();
+        assert_eq!(
+            initial_sub.borrow().ready().map(|snap| snap.timestamp_ms),
+            Some(2_000)
+        );
         drop(initial_sub);
 
         let mut fresh_sub = hub.subscribe();
-        let warm = fresh_sub.borrow_and_update().clone();
-        assert_eq!(warm.as_ref().map(|snap| snap.timestamp_ms), Some(2_000));
-
-        hub.publish_snapshot(sample_snapshot(3_000));
-        fresh_sub.changed().await?;
-        let updated = fresh_sub.borrow_and_update().clone();
-        assert_eq!(updated.as_ref().map(|snap| snap.timestamp_ms), Some(3_000));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn wait_for_warm_snapshot_resolves_on_publish_and_cancels_on_shutdown()
-    -> Result<(), Box<dyn Error>> {
-        let hub = Arc::new(DashboardHub::new());
-        let shutdown = CancellationToken::new();
-        {
-            let mut state = lock_unpoison(&hub.state);
-            state.maintainer_started = true;
-            state.shutdown = Some(shutdown.child_token());
-        }
-
-        let waiter_hub = Arc::clone(&hub);
-        let waiter_shutdown = shutdown.clone();
-        let waiter =
-            tokio::spawn(async move { waiter_hub.wait_for_warm_snapshot(&waiter_shutdown).await });
-
-        tokio::task::yield_now().await;
-        hub.publish_snapshot(sample_snapshot(4_000));
-
-        let received = waiter.await?;
         assert_eq!(
-            received
-                .as_ref()
-                .ok()
-                .and_then(|opt| opt.as_ref())
+            fresh_sub
+                .borrow_and_update()
+                .ready()
                 .map(|snap| snap.timestamp_ms),
-            Some(4_000)
+            Some(2_000)
         );
 
-        let cold_hub = Arc::new(DashboardHub::new());
-        let cold_shutdown = CancellationToken::new();
-        {
-            let mut state = lock_unpoison(&cold_hub.state);
-            state.maintainer_started = true;
-            state.shutdown = Some(cold_shutdown.child_token());
-        }
-        let cold_waiter_hub = Arc::clone(&cold_hub);
-        let cold_waiter_shutdown = cold_shutdown.clone();
-        let cold_waiter = tokio::spawn(async move {
-            cold_waiter_hub
-                .wait_for_warm_snapshot(&cold_waiter_shutdown)
-                .await
-        });
-        tokio::task::yield_now().await;
-        cold_hub.shutdown().await;
+        hub.publish_warmup_failure(StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(matches!(fresh_sub.has_changed(), Ok(false)));
+        assert_eq!(
+            fresh_sub.borrow().ready().map(|snap| snap.timestamp_ms),
+            Some(2_000)
+        );
 
-        let outcome = cold_waiter.await?;
-        assert_eq!(outcome, Err(StatusCode::SERVICE_UNAVAILABLE));
-        Ok(())
+        publish_second.notify_one();
+        assert!(fresh_sub.changed().await.is_ok());
+        assert_eq!(
+            fresh_sub
+                .borrow_and_update()
+                .ready()
+                .map(|snap| snap.timestamp_ms),
+            Some(3_000)
+        );
+
+        hub.shutdown().await;
+        assert!(hub.tasks.is_closed());
+        assert!(hub.tasks.is_empty());
     }
 
     #[tokio::test]
-    async fn shutdown_cleanly_stops_background_tasks() -> Result<(), Box<dyn Error>> {
-        let hub = DashboardHub::new();
+    async fn wait_for_warm_snapshot_resolves_immediately_on_warmup_failure() {
+        let hub = Arc::new(DashboardHub::new());
+        let shutdown = CancellationToken::new();
+        let started = Arc::new(Notify::new());
+        let trigger_failure = Arc::new(Notify::new());
+
+        assert_eq!(
+            hub.wait_for_warm_snapshot(&shutdown)
+                .await
+                .map(|snap| snap.timestamp_ms),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+
+        let task_hub = Arc::clone(&hub);
+        let task_started = Arc::clone(&started);
+        let task_fail = Arc::clone(&trigger_failure);
+        hub.start_maintainer_with(&shutdown, move |_vitals_rx, child, _tasks| async move {
+            task_started.notify_one();
+            tokio::select! {
+                () = child.cancelled() => return,
+                () = task_fail.notified() => {}
+            }
+            task_hub.publish_warmup_failure(StatusCode::INTERNAL_SERVER_ERROR);
+            child.cancelled().await;
+        });
+
+        started.notified().await;
+
+        let waiter = hub.wait_for_warm_snapshot(&shutdown);
+        tokio::pin!(waiter);
+        assert!(poll_once(waiter.as_mut()).is_pending());
+
+        trigger_failure.notify_one();
+        assert_eq!(
+            waiter.await.map(|snap| snap.timestamp_ms),
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+        assert_eq!(
+            hub.wait_for_warm_snapshot(&shutdown)
+                .await
+                .map(|snap| snap.timestamp_ms),
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+
+        hub.shutdown().await;
+        assert!(hub.tasks.is_closed());
+        assert!(hub.tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_unblocks_warm_waiter_and_drains_tracked_blocking_tasks() {
+        let hub = Arc::new(DashboardHub::new());
         let shutdown = CancellationToken::new();
         hub.start_background_vitals(&shutdown);
 
         let mut memory_rx = hub.subscribe_memory_samples();
-        let sample = memory_rx.wait_for(Option::is_some).await?;
-        assert!(sample.is_some());
-        drop(sample);
+        assert!(memory_rx.wait_for(Option::is_some).await.is_ok());
 
-        assert!(!hub.tasks.is_closed());
-        assert!(!hub.tasks.is_empty());
+        let blocking_started = Arc::new(Notify::new());
+        let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+        let task_blocking_started = Arc::clone(&blocking_started);
+        hub.start_maintainer_with(&shutdown, move |_vitals_rx, child, tasks| async move {
+            let blocking = tasks.spawn_blocking(move || {
+                task_blocking_started.notify_one();
+                assert!(unblock_rx.recv().is_ok());
+            });
+            tokio::select! {
+                () = child.cancelled() => {}
+                result = blocking => {
+                    assert!(result.is_ok());
+                }
+            }
+        });
 
-        hub.shutdown().await;
+        blocking_started.notified().await;
+
+        let waiter = hub.wait_for_warm_snapshot(&shutdown);
+        tokio::pin!(waiter);
+        assert!(poll_once(waiter.as_mut()).is_pending());
+
+        let shutdown_fut = hub.shutdown();
+        tokio::pin!(shutdown_fut);
+        assert!(poll_once(shutdown_fut.as_mut()).is_pending());
+
+        assert_eq!(
+            waiter.await.map(|snap| snap.timestamp_ms),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+
+        assert!(unblock_tx.send(()).is_ok());
+        shutdown_fut.await;
 
         assert!(hub.tasks.is_closed());
         assert!(hub.tasks.is_empty());
-        assert!(hub.subscribe_vitals().is_none());
 
         hub.start_background_vitals(&shutdown);
         assert!(hub.tasks.is_empty());
-        assert!(hub.subscribe_vitals().is_none());
-        Ok(())
+        assert_eq!(
+            hub.wait_for_warm_snapshot(&shutdown)
+                .await
+                .map(|snap| snap.timestamp_ms),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
     }
 }

@@ -2,27 +2,28 @@
 
 use leptos::prelude::*;
 
-use super::attention::ATTENTION_GRID_CLS;
+use super::attention::{ATTENTION_GRID_CLS, RING_NEUTRAL, TILE_BASE_CLS};
+use super::sparkline::SPARKLINE_WELL_CLS;
 use super::vitals::{CARD_BASE, PILL_BAR_CLS, PILL_CELL_BASE_CLS, VITALS_GRID_CLS};
-use super::vms::{VMS_CARD_SHELL_CLS, VMS_TABLE_HEADER_CLS, VMS_TABLE_ROW_CLS};
+use super::vms::{
+    VMS_CARD_SHELL_CLS, VMS_FILTER_WELL_CLS, VMS_TABLE_HEADER_CLS, VMS_TABLE_ROW_CLS,
+};
 
 const SHIMMER_SOFT: &str = "rounded bg-hover motion-safe:animate-pulse";
 const SHIMMER_STRONG: &str = "rounded-md bg-active motion-safe:animate-pulse";
-const ATTENTION_SKELETON_TILE_CLS: &str = "rounded-xl bg-surface shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] px-3.5 py-2.5 max-md:px-3 max-md:py-2.5 flex items-center justify-between gap-2.5 min-w-0";
 
 #[component]
 pub(super) fn DashboardSkeleton() -> impl IntoView {
     view! {
-        <div
-            class="flex flex-col gap-4 max-md:gap-3.5 min-w-0"
-            aria-busy="true"
-            aria-label="Loading overview"
-        >
+        <>
+            <span class="sr-only" role="status" aria-live="polite">
+                "Loading overview…"
+            </span>
             <SystemPillBarSkeleton />
             <HostVitalsGridSkeleton />
             <WorkspaceAttentionStripSkeleton />
             <RunningVmsSectionSkeleton />
-        </div>
+        </>
     }
 }
 
@@ -99,7 +100,7 @@ fn VitalPrimaryRowSkeleton() -> impl IntoView {
 #[component]
 fn SparklineWellSkeleton() -> impl IntoView {
     view! {
-        <div class="w-full h-[54px] rounded-lg bg-well shadow-[inset_0_0_0_1px_var(--border)] overflow-hidden">
+        <div class=SPARKLINE_WELL_CLS>
             <div class="w-full h-full bg-hover motion-safe:animate-pulse"></div>
         </div>
     }
@@ -159,7 +160,7 @@ fn WorkspaceAttentionStripSkeleton() -> impl IntoView {
                 .into_iter()
                 .map(|(label_w, primary_w)| {
                     view! {
-                        <div class=ATTENTION_SKELETON_TILE_CLS>
+                        <div class=format!("{TILE_BASE_CLS} {RING_NEUTRAL} pointer-events-none")>
                             <div class="flex flex-col gap-1.5 min-w-0">
                                 <span class=format!("h-3.5 {label_w} {SHIMMER_SOFT}")></span>
                                 <span class=format!("h-[19px] {primary_w} {SHIMMER_STRONG}")></span>
@@ -180,7 +181,7 @@ fn RunningVmsSectionSkeleton() -> impl IntoView {
             <div class="flex items-center justify-between gap-3 flex-wrap">
                 <div class="flex items-center gap-2.5 flex-wrap">
                     <span class=format!("h-5 w-28 {SHIMMER_STRONG}")></span>
-                    <div class="inline-flex items-center gap-1 p-[3px] rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)]">
+                    <div class=VMS_FILTER_WELL_CLS>
                         <span class=format!("h-7 w-14 rounded-[7px] {SHIMMER_STRONG}")></span>
                         <span class=format!("h-7 w-28 rounded-[7px] {SHIMMER_SOFT}")></span>
                         <span class=format!("h-7 w-18 rounded-[7px] {SHIMMER_SOFT}")></span>

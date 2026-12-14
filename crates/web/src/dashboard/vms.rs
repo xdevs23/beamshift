@@ -24,6 +24,7 @@ use crate::styles::{BTN, BTN_DANGER};
 use crate::tiles::{ScratchTile, TileSize, project_tile};
 
 pub(super) const VMS_CARD_SHELL_CLS: &str = "rounded-[14px] bg-surface shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] overflow-hidden";
+pub(super) const VMS_FILTER_WELL_CLS: &str = "inline-flex items-center gap-0.5 p-[3px] rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)] flex-wrap";
 pub(super) const VMS_TABLE_HEADER_CLS: &str = "hidden @[60rem]:grid @[60rem]:grid-cols-[minmax(190px,1.4fr)_minmax(175px,1.2fr)_minmax(160px,1.1fr)_minmax(150px,1fr)_172px] gap-3 px-4 py-2.5 bg-well text-[12px] font-semibold text-text-muted border-b border-divider";
 pub(super) const VMS_TABLE_ROW_CLS: &str = "grid grid-cols-1 @[60rem]:grid-cols-[minmax(190px,1.4fr)_minmax(175px,1.2fr)_minmax(160px,1.1fr)_minmax(150px,1fr)_172px] gap-x-3 gap-y-2.5 items-center px-4 py-3 max-md:px-3";
 
@@ -222,7 +223,7 @@ fn VmsSectionHeader(
                     "Running VMs"
                 </h2>
                 <div
-                    class="inline-flex items-center gap-0.5 p-[3px] rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)] flex-wrap"
+                    class=VMS_FILTER_WELL_CLS
                     role="group"
                     aria-label="Filter VMs"
                 >

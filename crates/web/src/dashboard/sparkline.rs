@@ -17,6 +17,7 @@ use self::geometry::{SnappedSample, snap_hover_sample, snap_sample_index};
 use crate::theme::ThemeMode;
 
 const DARK_SCHEME_QUERY: &str = "(prefers-color-scheme: dark)";
+pub(super) const SPARKLINE_WELL_CLS: &str = "w-full h-[54px] rounded-lg bg-well shadow-[inset_0_0_0_1px_var(--border)] overflow-hidden relative";
 
 #[derive(Clone, Copy, PartialEq)]
 enum ScrubTarget {
@@ -230,7 +231,7 @@ fn SparklinePlot(
 
     view! {
         <div class="relative w-full select-none">
-            <div class="w-full h-[54px] rounded-lg bg-well shadow-[inset_0_0_0_1px_var(--border)] overflow-hidden relative">
+            <div class=SPARKLINE_WELL_CLS>
                 <canvas
                     node_ref=canvas_ref
                     tabindex="0"

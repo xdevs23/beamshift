@@ -803,9 +803,16 @@
                 };
               };
             };
-          beamshiftPromptGuestModule = { lib, ... }:
+          beamshiftPromptGuestModule = { config, lib, ... }:
             let
-              basePromptLines = lib.splitString "\n" (builtins.readFile "${agentic-vm}/common/prompt.md");
+              basePrompt = import "${agentic-vm}/common/prompt.nix" {
+                inherit lib;
+                mountProject = config.isolatedVm.project.mount;
+                writableStore = config.isolatedVm.writableStore;
+                enableNix = config.nix.enable;
+                enableGit = config.isolatedVm.git.enable;
+              };
+              basePromptLines = lib.splitString "\n" basePrompt;
               filteredBasePrompt = lib.concatStringsSep "\n" (
                 lib.filter (line: !(lib.hasPrefix "- `xdg-open` " line)) basePromptLines
               );

@@ -20,13 +20,14 @@ use beamshift_agent_protocol::{
     DiscoveredHarness, HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd,
 };
 use beamshift_contracts::ManagerHarnessId;
+use beamshift_core::ledger::ConversationId;
 use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
 use beamshift_core::terminal::{TabId, TabMeta};
 use beamshift_store::{SqliteStore, StoreError};
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio::task;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -163,13 +164,15 @@ struct ProvisionedCredential {
 enum PeerIdentity {
     Vm(String),
     Tab(TabId),
+    Conversation(ConversationId),
 }
 
-impl PeerIdentity {
-    fn label(&self) -> &str {
+impl fmt::Display for PeerIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Vm(vm_id) => vm_id.as_str(),
-            Self::Tab(tab_id) => tab_id.as_str(),
+            Self::Vm(vm_id) => formatter.write_str(vm_id),
+            Self::Tab(tab_id) => formatter.write_str(tab_id.as_str()),
+            Self::Conversation(conv_id) => write!(formatter, "conv-{}", conv_id.as_i64()),
         }
     }
 }
@@ -177,6 +180,7 @@ impl PeerIdentity {
 struct PeerHandle {
     vm_id: Option<String>,
     tab_id: Option<TabId>,
+    conversation_id: Option<ConversationId>,
     outbound_tx: mpsc::UnboundedSender<HostToAgentd>,
     pending_requests: HashMap<String, oneshot::Sender<AgentdToHost>>,
     turn_subscribers: HashMap<String, mpsc::UnboundedSender<HarnessTurnEvent>>,
@@ -186,6 +190,7 @@ struct PeerHandle {
 struct BrokerState {
     tokens_by_vm: HashMap<String, ProvisionedCredential>,
     tokens_by_tab: HashMap<TabId, ProvisionedCredential>,
+    tokens_by_conversation: HashMap<ConversationId, ProvisionedCredential>,
     tab_to_vm: HashMap<TabId, String>,
     peers: BTreeMap<Uuid, PeerHandle>,
 }
@@ -200,6 +205,7 @@ pub struct AgentdBroker {
     runtime_dir: PathBuf,
     agentd_bin: Option<PathBuf>,
     state: StdMutex<BrokerState>,
+    peer_connected: Notify,
     refresh_lock: AsyncMutex<()>,
 }
 
@@ -218,6 +224,7 @@ impl AgentdBroker {
             runtime_dir,
             agentd_bin,
             state: StdMutex::new(BrokerState::default()),
+            peer_connected: Notify::new(),
             refresh_lock: AsyncMutex::new(()),
         }
     }
@@ -486,9 +493,14 @@ impl AgentdBroker {
                 }
             }
             let peers_before = guard.peers.len();
-            guard.peers.retain(|_, peer| match peer.vm_id.as_deref() {
-                Some(vm_id) => live_vm_ids.contains(vm_id),
-                None => peer.tab_id.as_ref().is_none_or(&keeps_tab),
+            guard.peers.retain(|_, peer| {
+                if peer.conversation_id.is_some() {
+                    return true;
+                }
+                match peer.vm_id.as_deref() {
+                    Some(vm_id) => live_vm_ids.contains(vm_id),
+                    None => peer.tab_id.as_ref().is_none_or(&keeps_tab),
+                }
             });
             if guard.peers.len() < peers_before {
                 debug!(
@@ -542,6 +554,64 @@ impl AgentdBroker {
         }
         if let Some(vm_dir) = beamshift_pty::vm_data_dir(vm_id) {
             remove_config_file(&vm_dir.join(VM_AGENTD_CONFIG_FILE_NAME));
+        }
+    }
+
+    pub fn revoke_conversation(&self, conv_id: ConversationId) {
+        let files_to_remove = {
+            let mut guard = lock_unpoison(&self.state);
+            let before = guard.peers.len();
+            guard
+                .peers
+                .retain(|_, peer| peer.conversation_id != Some(conv_id));
+            if guard.peers.len() < before {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    "closed agentd peer on conversation revocation"
+                );
+            }
+            let mut files = Vec::new();
+            if let Some(cred) = guard.tokens_by_conversation.remove(&conv_id) {
+                files.push(cred.host_file);
+                if let Some(launch) = cred.launch_file {
+                    files.push(launch);
+                }
+            }
+            files
+        };
+        let expected_path = self
+            .runtime_dir
+            .join(format!("conv-{}.json", conv_id.as_i64()));
+        let mut removed_expected = false;
+        for path in files_to_remove {
+            if path == expected_path {
+                removed_expected = true;
+            }
+            remove_config_file(&path);
+        }
+        if !removed_expected {
+            remove_config_file(&expected_path);
+        }
+    }
+
+    #[must_use]
+    pub fn connected_peer_for_conversation(&self, conv_id: ConversationId) -> Option<Uuid> {
+        let guard = lock_unpoison(&self.state);
+        guard
+            .peers
+            .iter()
+            .find_map(|(&conn_id, peer)| (peer.conversation_id == Some(conv_id)).then_some(conn_id))
+    }
+
+    /// # Errors
+    pub async fn close_session(&self, peer_id: Uuid) -> Result<(), AgentdBridgeError> {
+        let request_id = Uuid::new_v4().to_string();
+        let command = HostToAgentd::CloseSession {
+            request_id: request_id.clone(),
+        };
+        match self.send_request(peer_id, request_id, command).await? {
+            AgentdToHost::SessionClosed { .. } => Ok(()),
+            _ => Err(AgentdBridgeError::UnexpectedReply),
         }
     }
 
@@ -657,6 +727,7 @@ impl AgentdBroker {
                 .tokens_by_tab
                 .values()
                 .chain(guard.tokens_by_vm.values())
+                .chain(guard.tokens_by_conversation.values())
                 .flat_map(|cred| std::iter::once(&cred.host_file).chain(cred.launch_file.iter()))
                 .filter(|path| path.parent() == Some(self.runtime_dir.as_path()))
                 .filter_map(|path| path.file_name().map(OsStr::to_os_string))
@@ -706,6 +777,11 @@ impl AgentdBroker {
                 matched = Some(PeerIdentity::Tab(tab_id.clone()));
             }
         }
+        for (&conv_id, provisioned) in &guard.tokens_by_conversation {
+            if ClipboardBroker::tokens_equal(provisioned.token.as_str(), candidate) {
+                matched = Some(PeerIdentity::Conversation(conv_id));
+            }
+        }
         matched
     }
 
@@ -719,12 +795,14 @@ impl AgentdBroker {
                     left_peer.vm_id.is_none(),
                     left_peer.vm_id.as_deref(),
                     left_peer.tab_id.as_ref().map(TabId::as_str),
+                    left_peer.conversation_id.map(ConversationId::as_i64),
                     left_id,
                 );
                 let right_key = (
                     right_peer.vm_id.is_none(),
                     right_peer.vm_id.as_deref(),
                     right_peer.tab_id.as_ref().map(TabId::as_str),
+                    right_peer.conversation_id.map(ConversationId::as_i64),
                     right_id,
                 );
                 left_key.cmp(&right_key)
@@ -738,41 +816,50 @@ impl AgentdBroker {
         conn_id: Uuid,
         outbound_tx: mpsc::UnboundedSender<HostToAgentd>,
     ) {
-        let mut guard = lock_unpoison(&self.state);
-        let (vm_id, tab_id) = match identity {
-            PeerIdentity::Vm(vm_id) => (Some(vm_id.clone()), None),
-            PeerIdentity::Tab(tab_id) => {
-                (guard.tab_to_vm.get(tab_id).cloned(), Some(tab_id.clone()))
-            }
-        };
-        let before = guard.peers.len();
-        guard.peers.retain(|_, peer| {
-            let same_vm = vm_id.is_some() && peer.vm_id == vm_id;
-            let same_tab = tab_id.is_some() && peer.tab_id == tab_id;
-            !(same_vm || same_tab)
-        });
-        if guard.peers.len() < before {
-            debug!(
-                peer = identity.label(),
-                "replaced previous agentd websocket connection"
-            );
-        }
-        if guard
-            .peers
-            .insert(
-                conn_id,
-                PeerHandle {
-                    vm_id,
-                    tab_id,
-                    outbound_tx,
-                    pending_requests: HashMap::new(),
-                    turn_subscribers: HashMap::new(),
-                },
-            )
-            .is_some()
         {
-            debug!(peer = identity.label(), %conn_id, "overwrote duplicate agentd connection id");
+            let mut guard = lock_unpoison(&self.state);
+            let (vm_id, tab_id, conversation_id) = match identity {
+                PeerIdentity::Vm(vm_id) => (Some(vm_id.clone()), None, None),
+                PeerIdentity::Tab(tab_id) => (
+                    guard.tab_to_vm.get(tab_id).cloned(),
+                    Some(tab_id.clone()),
+                    None,
+                ),
+                PeerIdentity::Conversation(conversation_id) => (None, None, Some(*conversation_id)),
+            };
+            let before = guard.peers.len();
+            guard.peers.retain(|_, peer| {
+                let same_vm = vm_id.is_some() && peer.vm_id == vm_id;
+                let same_tab = tab_id.is_some() && peer.tab_id == tab_id;
+                let same_conv =
+                    conversation_id.is_some() && peer.conversation_id == conversation_id;
+                !(same_vm || same_tab || same_conv)
+            });
+            if guard.peers.len() < before {
+                debug!(
+                    peer = %identity,
+                    "replaced previous agentd websocket connection"
+                );
+            }
+            if guard
+                .peers
+                .insert(
+                    conn_id,
+                    PeerHandle {
+                        vm_id,
+                        tab_id,
+                        conversation_id,
+                        outbound_tx,
+                        pending_requests: HashMap::new(),
+                        turn_subscribers: HashMap::new(),
+                    },
+                )
+                .is_some()
+            {
+                debug!(peer = %identity, %conn_id, "overwrote duplicate agentd connection id");
+            }
         }
+        self.peer_connected.notify_waiters();
     }
 
     fn unregister_connection(&self, peer_label: &str, conn_id: Uuid) {
@@ -919,7 +1006,7 @@ async fn serve_agentd_socket(
     identity: PeerIdentity,
     context: Arc<ServerContext>,
 ) {
-    let peer_label = identity.label().to_owned();
+    let peer_label = identity.to_string();
     let (mut sink, mut stream) = socket.split();
     let shutdown = context.shutdown.clone();
 
@@ -1345,6 +1432,7 @@ fn is_managed_runtime_config_filename(file_name: &OsStr) -> bool {
     };
     stem.strip_prefix("tab-")
         .or_else(|| stem.strip_prefix("vm-"))
+        .or_else(|| stem.strip_prefix("conv-"))
         .is_some_and(|rest| !rest.is_empty())
 }
 

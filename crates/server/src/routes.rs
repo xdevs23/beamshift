@@ -37,6 +37,7 @@ use crate::files_api;
 use crate::hostdo_api;
 use crate::local_attachments::LocalAttachmentStore;
 use crate::manager_api;
+use crate::manager_vm::ManagerVmPool;
 use crate::mcp_auth::McpTokenBroker;
 use crate::mcp_server;
 use crate::opening_tabs::OpeningTabs;
@@ -61,6 +62,7 @@ pub struct ServerContext {
     pub clipboard: Arc<ClipboardBroker>,
     pub mcp_auth: Arc<McpTokenBroker>,
     pub agentd: Arc<AgentdBroker>,
+    pub manager_vms: Arc<ManagerVmPool>,
     pub vm_files: Arc<VmFileBroker>,
     pub file_shares: Arc<FileShareBroker>,
     pub dashboard: Arc<DashboardHub>,

@@ -335,6 +335,14 @@ async fn resolve_draft_source(
                 }
             }
         }
+        McpSubject::ManagerConversation(conv_id) => {
+            let workspace_dir = context.manager_vms.workspace_dir(*conv_id);
+            let canonical_root = task::spawn_blocking(move || fs::canonicalize(&workspace_dir))
+                .await
+                .map_err(ToolCallError::StorageJoin)?
+                .map_err(|_| ToolCallError::DraftFile(DraftFileError::LocalRootUnavailable))?;
+            Ok(DraftSource::Local { canonical_root })
+        }
     }
 }
 

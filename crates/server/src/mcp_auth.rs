@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use beamshift_core::board::{TaskStatus, TaskTrack};
+use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner, TabState};
@@ -29,6 +30,7 @@ use crate::private_files::{
 const SIGNING_KEY_FILE_NAME: &str = "mcp-signing-key";
 const VM_MCP_CONFIG_FILE_NAME: &str = "beamshift-mcp.json";
 const HOST_FILE_PREFIX: &str = "tab-";
+const MANAGER_HOST_FILE_PREFIX: &str = "manager-";
 const HOST_FILE_SUFFIX: &str = ".json";
 const JWT_ISSUER: &str = "beamshift";
 const JWT_ALG_HS256: &str = "HS256";
@@ -210,7 +212,7 @@ struct ActiveSession {
     project_id: ProjectId,
     subject: McpSubject,
     role: McpRole,
-    active_tab: TabId,
+    active_tab: Option<TabId>,
     vm_id: Option<String>,
     host_file: Option<PathBuf>,
 }
@@ -225,6 +227,7 @@ struct SessionRegistry {
     by_jti: HashMap<String, ActiveSession>,
     jti_by_tab: HashMap<TabId, String>,
     jti_by_vm: HashMap<String, String>,
+    jti_by_manager: HashMap<ConversationId, String>,
     pending_project_tabs: HashMap<TabId, PendingProjectTab>,
 }
 
@@ -252,7 +255,7 @@ impl SessionRegistry {
             project_id,
             subject,
             role,
-            active_tab: tab_id.clone(),
+            active_tab: Some(tab_id.clone()),
             vm_id: None,
             host_file,
         };
@@ -300,7 +303,7 @@ impl SessionRegistry {
             project_id,
             subject,
             role,
-            active_tab: tab_id.clone(),
+            active_tab: Some(tab_id.clone()),
             vm_id: Some(vm_id.to_owned()),
             host_file: None,
         };
@@ -315,6 +318,13 @@ impl SessionRegistry {
     fn revoke_vm(&mut self, vm_id: &str) -> Option<PathBuf> {
         let jti = self.jti_by_vm.remove(vm_id)?;
         self.jti_by_tab.retain(|_, bound_jti| bound_jti != &jti);
+        self.by_jti
+            .remove(&jti)
+            .and_then(|mut session| session.host_file.take())
+    }
+
+    fn revoke_manager_conversation(&mut self, conv_id: ConversationId) -> Option<PathBuf> {
+        let jti = self.jti_by_manager.remove(&conv_id)?;
         self.by_jti
             .remove(&jti)
             .and_then(|mut session| session.host_file.take())
@@ -352,7 +362,11 @@ impl SessionRegistry {
         self.jti_by_tab
             .keys()
             .chain(self.pending_project_tabs.keys())
-            .chain(self.by_jti.values().map(|session| &session.active_tab))
+            .chain(
+                self.by_jti
+                    .values()
+                    .filter_map(|session| session.active_tab.as_ref()),
+            )
             .cloned()
             .collect()
     }
@@ -363,14 +377,21 @@ impl SessionRegistry {
         self.pending_project_tabs
             .retain(|tab_id, _| !stale_tabs.contains(tab_id));
         self.by_jti.retain(|_, session| {
-            !stale_tabs.contains(&session.active_tab)
+            let Some(tab_id) = session.active_tab.as_ref() else {
+                return true;
+            };
+            !stale_tabs.contains(tab_id)
                 || session
                     .vm_id
                     .as_deref()
                     .is_some_and(|vm_id| live_vm_ids.contains(vm_id))
         });
         for session in self.by_jti.values_mut() {
-            if stale_tabs.contains(&session.active_tab) {
+            if session
+                .active_tab
+                .as_ref()
+                .is_some_and(|tab_id| stale_tabs.contains(tab_id))
+            {
                 session.host_file = None;
             }
         }
@@ -383,6 +404,7 @@ impl SessionRegistry {
             .jti_by_tab
             .values()
             .chain(self.jti_by_vm.values())
+            .chain(self.jti_by_manager.values())
             .collect();
         self.by_jti.retain(|jti, _| referenced.contains(jti));
     }
@@ -479,7 +501,7 @@ impl McpTokenBroker {
             if let Some(jti) = reg.jti_by_vm.get(vm_id).cloned() {
                 reg.forget_pending_project_tab(tab_id);
                 if let Some(session) = reg.by_jti.get_mut(&jti) {
-                    session.active_tab = tab_id.clone();
+                    session.active_tab = Some(tab_id.clone());
                 }
                 if let Some(replaced) = reg.jti_by_tab.insert(tab_id.clone(), jti.clone())
                     && replaced != jti
@@ -647,6 +669,19 @@ impl McpTokenBroker {
         }
     }
 
+    pub fn revoke_manager_conversation(&self, conv_id: ConversationId) {
+        let file_to_remove = lock_unpoison(&self.registry).revoke_manager_conversation(conv_id);
+        let expected_path = self.manager_host_file_path(conv_id);
+        if let Some(path) = file_to_remove {
+            remove_host_file(&path);
+            if path != expected_path {
+                remove_host_file(&expected_path);
+            }
+        } else {
+            remove_host_file(&expected_path);
+        }
+    }
+
     pub fn reconcile_live_tabs(&self, live_tabs: &[TabMeta], keeps_tab: impl Fn(&TabId) -> bool) {
         let bound_tabs = lock_unpoison(&self.registry).bound_tabs();
         let stale_tabs: HashSet<TabId> = bound_tabs
@@ -703,7 +738,7 @@ impl McpTokenBroker {
         let jti = reg.jti_by_vm.get(vm_id)?;
         reg.by_jti
             .get(jti)
-            .map(|session| session.active_tab.clone())
+            .and_then(|session| session.active_tab.clone())
     }
 
     pub fn authenticate(&self, bearer_token: &str) -> Result<McpPrincipal, McpAuthError> {
@@ -726,6 +761,13 @@ impl McpTokenBroker {
         self.runtime_dir.join(format!(
             "{HOST_FILE_PREFIX}{}{HOST_FILE_SUFFIX}",
             tab_id.as_str()
+        ))
+    }
+
+    fn manager_host_file_path(&self, conv_id: ConversationId) -> PathBuf {
+        self.runtime_dir.join(format!(
+            "{MANAGER_HOST_FILE_PREFIX}{}{HOST_FILE_SUFFIX}",
+            conv_id.as_i64()
         ))
     }
 

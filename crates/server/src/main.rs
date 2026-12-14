@@ -31,6 +31,7 @@ mod local_attachments;
 mod manager_api;
 mod manager_catalog;
 mod manager_records;
+mod manager_vm;
 mod mcp_auth;
 mod mcp_server;
 mod mcp_tools;
@@ -87,6 +88,7 @@ use dashboard::DashboardHub;
 use error::ServerError;
 use file_share::FileShareBroker;
 use local_attachments::LocalAttachmentStore;
+use manager_vm::ManagerVmPool;
 use mcp_auth::{McpTokenBroker, load_or_create_signing_key};
 use opening_tabs::OpeningTabs;
 use routes::{ServerContext, build_router};
@@ -193,6 +195,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let opening_tabs = Arc::new(OpeningTabs::default());
     let boot_id = Uuid::new_v4().to_string();
     let shutdown = CancellationToken::new();
+    let manager_toolchain = paths.toolchain.clone();
     let host_command_conclusions = Arc::new(Mutex::new(()));
     let (daemon, daemon_event_relay) = connect_daemon(
         DaemonClient::connect_or_spawn(paths.data_dir.clone(), paths.daemon_bin, paths.toolchain),
@@ -211,19 +214,18 @@ async fn run(args: Args) -> Result<(), ServerError> {
         shutdown.clone(),
     )
     .await?;
-    let shutdown_watcher = tokio::spawn(watch_shutdown_signal(shutdown.clone())?);
     let voice = Arc::new(VoiceRuntime::new(&paths.data_dir));
-    let change_bridge = spawn_change_bridge(
-        &store,
-        tabs_changed,
-        &voice,
-        Arc::clone(&bus),
-        shutdown.clone(),
-    );
-    let voice_reaper = voice.spawn_idle_reaper(shutdown.clone());
     let host_command_tasks = TaskTracker::new();
     let dashboard = Arc::new(DashboardHub::new());
     dashboard.start_background_vitals(&shutdown);
+    let manager_runtime = start_manager_vm_pool(
+        paths.data_dir.clone(),
+        manager_toolchain,
+        &store,
+        &brokers,
+        &shutdown,
+    )
+    .await?;
     let context = Arc::new(ServerContext {
         data_dir: paths.data_dir,
         store: Arc::clone(&store),
@@ -233,37 +235,102 @@ async fn run(args: Args) -> Result<(), ServerError> {
         host_command_conclusions,
         host_command_tasks: host_command_tasks.clone(),
         scratch_cleanup,
-        bus,
+        bus: Arc::clone(&bus),
         clipboard: brokers.clipboard,
         mcp_auth: brokers.mcp_auth,
         agentd: Arc::clone(&brokers.agentd),
+        manager_vms: manager_runtime.pool,
         vm_files: Arc::new(VmFileBroker::new()),
         file_shares: Arc::new(FileShareBroker::new()),
         dashboard,
         local_attachments,
         opening_tabs,
-        voice,
+        voice: Arc::clone(&voice),
         fonts_dir: paths.fonts_dir,
         tls_enabled: tls_config.is_some(),
         boot_id,
         shutdown: shutdown.clone(),
     });
-    let tasks = BackgroundTasks {
+    let tasks = start_background_tasks(
+        &context,
+        daemon_event_relay,
+        tabs_changed,
+        manager_runtime.hostdo_deny,
+        manager_runtime.pressure_evictor,
+        brokers.listener,
+        host_command_tasks,
+    )?;
+    serve_and_shutdown(listener, local_addr, tls_config, &context, status, tasks).await
+}
+
+fn start_background_tasks(
+    context: &Arc<ServerContext>,
+    daemon_event_relay: task::JoinHandle<()>,
+    tabs_changed: DeferSignal,
+    manager_hostdo_deny: task::JoinHandle<()>,
+    manager_pressure_evictor: task::JoinHandle<()>,
+    vm_bridge_listener: Option<VmBridgeListener>,
+    host_command_tasks: TaskTracker,
+) -> Result<BackgroundTasks, ServerError> {
+    let shutdown = context.shutdown.clone();
+    let shutdown_watcher = tokio::spawn(watch_shutdown_signal(shutdown.clone())?);
+    let change_bridge = spawn_change_bridge(
+        &context.store,
+        tabs_changed,
+        &context.voice,
+        Arc::clone(&context.bus),
+        shutdown.clone(),
+    );
+    let voice_reaper = context.voice.spawn_idle_reaper(shutdown.clone());
+    Ok(BackgroundTasks {
         daemon_event_relay,
         change_bridge,
         voice_reaper,
-        vm_bridge_server: brokers
-            .listener
-            .map(|bridge| bridge.spawn(Arc::clone(&context), shutdown.clone())),
+        manager_hostdo_deny,
+        manager_pressure_evictor,
+        vm_bridge_server: vm_bridge_listener
+            .map(|bridge| bridge.spawn(Arc::clone(context), shutdown.clone())),
         startup_catalog_refresh: spawn_initial_catalog_refresh(
-            &store,
-            &brokers.agentd,
-            shutdown.clone(),
+            &context.store,
+            &context.agentd,
+            shutdown,
         ),
         shutdown_watcher,
         host_command_tasks,
-    };
-    serve_and_shutdown(listener, local_addr, tls_config, &context, status, tasks).await
+    })
+}
+
+struct ManagerVmRuntime {
+    pool: Arc<ManagerVmPool>,
+    hostdo_deny: task::JoinHandle<()>,
+    pressure_evictor: task::JoinHandle<()>,
+}
+
+async fn start_manager_vm_pool(
+    data_dir: PathBuf,
+    toolchain: VmToolchain,
+    store: &Arc<SqliteStore>,
+    brokers: &VmBrokers,
+    shutdown: &CancellationToken,
+) -> Result<ManagerVmRuntime, ServerError> {
+    let pool = Arc::new(ManagerVmPool::new(
+        data_dir,
+        toolchain,
+        Arc::clone(store),
+        Arc::clone(&brokers.agentd),
+        Arc::clone(&brokers.mcp_auth),
+        shutdown.clone(),
+    ));
+    pool.reconcile_startup().await;
+    let hostdo_deny = pool
+        .spawn_hostdo_deny_socket()
+        .map_err(ServerError::ManagerVm)?;
+    let pressure_evictor = pool.spawn_pressure_evictor();
+    Ok(ManagerVmRuntime {
+        pool,
+        hostdo_deny,
+        pressure_evictor,
+    })
 }
 
 async fn serve_and_shutdown(
@@ -286,6 +353,8 @@ struct BackgroundTasks {
     daemon_event_relay: task::JoinHandle<()>,
     change_bridge: task::JoinHandle<()>,
     voice_reaper: task::JoinHandle<()>,
+    manager_hostdo_deny: task::JoinHandle<()>,
+    manager_pressure_evictor: task::JoinHandle<()>,
     vm_bridge_server: Option<task::JoinHandle<()>>,
     startup_catalog_refresh: Option<task::JoinHandle<()>>,
     shutdown_watcher: task::JoinHandle<()>,
@@ -294,12 +363,19 @@ struct BackgroundTasks {
 
 async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTasks) {
     context.clipboard.clear_pending();
+    context.manager_vms.shutdown_all().await;
     context.agentd.shutdown();
     context.dashboard.shutdown().await;
     context.vm_files.shutdown().await;
     join_background_task(tasks.daemon_event_relay, "terminal daemon event").await;
     join_background_task(tasks.change_bridge, "change bridge").await;
     join_background_task(tasks.voice_reaper, "voice recognizer reaper").await;
+    join_background_task(tasks.manager_hostdo_deny, "manager hostdo deny socket").await;
+    join_background_task(
+        tasks.manager_pressure_evictor,
+        "manager VM memory pressure evictor",
+    )
+    .await;
     if let Some(vm_bridge_server) = tasks.vm_bridge_server {
         join_background_task(vm_bridge_server, "VM bridge server").await;
     }

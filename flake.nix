@@ -663,6 +663,8 @@
               if [ -n "''${BEAMSHIFT_MCP_HOST_FILE-}" ] && [ -r "$BEAMSHIFT_MCP_HOST_FILE" ]; then
                 cp "$BEAMSHIFT_MCP_HOST_FILE" "$DATA_DIR/beamshift-mcp.json"
                 chmod 600 "$DATA_DIR/beamshift-mcp.json"
+                cp "${beamshiftCcMcpConfig}" "$DATA_DIR/beamshift-cc-mcp.json"
+                chmod 644 "$DATA_DIR/beamshift-cc-mcp.json"
 
                 emit rule ro "$HOME/.gemini/config/plugins/beamshift" "${beamshiftAgyMcpPlugin}"
 
@@ -702,6 +704,23 @@
               fi
             '';
           };
+          managerLaunchExt = pkgs.writeShellApplication {
+            name = "beamshift-manager-launch";
+            runtimeInputs = [ pkgs.coreutils ];
+            text = ''
+              DATA_DIR="$3"
+              if [ -n "''${BEAMSHIFT_MANAGER_GIT_DIR-}" ] && [ -d "$BEAMSHIFT_MANAGER_GIT_DIR" ]; then
+                printf 'share\t%s\t/repo.git\tro\n' "$BEAMSHIFT_MANAGER_GIT_DIR"
+              fi
+              if [ -n "''${BEAMSHIFT_MANAGER_SESSION_DIR-}" ] && [ -d "$BEAMSHIFT_MANAGER_SESSION_DIR" ]; then
+                printf 'share\t%s\t/session\trw\n' "$BEAMSHIFT_MANAGER_SESSION_DIR"
+              fi
+              if [ "''${BEAMSHIFT_MANAGER_MODE-}" = "1" ]; then
+                printf '1\n' > "$DATA_DIR/beamshift-manager-mode"
+                chmod 600 "$DATA_DIR/beamshift-manager-mode"
+              fi
+            '';
+          };
           clipboardGuestModule = { lib, ... }: {
             environment.systemPackages = [ shim ];
             environment.variables = {
@@ -733,6 +752,7 @@
                 PATH = lib.mkForce "/run/wrappers/bin:/run/current-system/sw/bin";
                 IS_SANDBOX = "1";
                 CLAUDE_CODE_SANDBOXED = "1";
+                BEAMSHIFT_MCP_CONFIG = "/run/isolated-vm-host/beamshift-mcp.json";
               };
               serviceConfig = {
                 ExecStart = "${agentd}/bin/beamshift-agentd serve";
@@ -849,7 +869,7 @@
             beamshiftPromptGuestModule
             mcpGuestModule
           ] ++ pkgs.lib.optional (cc10xBase != null) cc10xGuestModule;
-          launchExtensions = [ clipboardLaunchExt agentdLaunchExt mcpLaunchExt gitRepoLaunchExt ];
+          launchExtensions = [ clipboardLaunchExt agentdLaunchExt mcpLaunchExt gitRepoLaunchExt managerLaunchExt ];
         }).launcher;
 
       beamshiftCheckWebDepsFor = pkgs:

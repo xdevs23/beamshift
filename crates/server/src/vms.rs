@@ -137,6 +137,57 @@ pub fn is_vm_running(vm_id: &str) -> bool {
         .any(|entry| is_matching_running_vm_record(&entry.path(), vm_id))
 }
 
+pub fn find_running_vm_for_workdir(workdir: &Path) -> Option<String> {
+    let target = workdir.to_str()?;
+    let registry_dir = isolated_vm_registry_dir()?;
+    let entries = fs::read_dir(&registry_dir).ok()?;
+    let mut matches = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw_text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<RawVmRecord>(&raw_text) else {
+            continue;
+        };
+        if record.is_auxiliary_build() {
+            continue;
+        }
+        if let Some(pid) = record.pid
+            && !is_process_alive(pid)
+        {
+            continue;
+        }
+        let Some(actual) = record
+            .project_path
+            .or(record.project)
+            .or(record.workdir)
+            .or(record.cwd)
+        else {
+            continue;
+        };
+        let canonical_actual = fs::canonicalize(&actual).ok();
+        if !fs_browse::paths_match(&actual, canonical_actual.as_deref(), target) {
+            continue;
+        }
+        let id = record
+            .id
+            .or_else(|| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            })
+            .filter(|value| !value.is_empty());
+        if let Some(vm_id) = id {
+            matches.push(vm_id);
+        }
+    }
+    matches.sort();
+    matches.into_iter().next()
+}
+
 fn is_matching_running_vm_record(path: &Path, vm_id: &str) -> bool {
     if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
         return false;

@@ -45,6 +45,7 @@ use crate::harness_consent_api;
 use crate::hostdo_api;
 use crate::local_attachments::LocalAttachmentStore;
 use crate::manager_api;
+use crate::manager_attachments::{self, ManagerAttachmentStore};
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::ManagerVmPool;
 use crate::mcp_auth::McpTokenBroker;
@@ -78,6 +79,7 @@ pub struct ServerContext {
     pub file_shares: Arc<FileShareBroker>,
     pub dashboard: Arc<DashboardHub>,
     pub local_attachments: Arc<LocalAttachmentStore>,
+    pub manager_attachments: Arc<ManagerAttachmentStore>,
     pub opening_tabs: Arc<OpeningTabs>,
     pub voice: Arc<VoiceRuntime>,
     pub fonts_dir: Option<PathBuf>,
@@ -357,6 +359,14 @@ fn manager_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/projects/{id}/manager",
             get(manager_api::get_conversation),
+        )
+        .route(
+            "/api/projects/{id}/manager/attachments",
+            post(manager_attachments::upload_attachment),
+        )
+        .route(
+            "/api/projects/{id}/manager/attachments/{attachment_id}",
+            delete(manager_attachments::delete_attachment),
         )
         .route(
             "/api/projects/{id}/manager/messages",

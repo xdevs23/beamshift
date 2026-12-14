@@ -420,10 +420,19 @@ pub struct ManagerConversationResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerAttachmentUploadResponse {
+    pub id: String,
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendManagerMessageRequest {
     #[serde(default)]
     pub conversation_id: Option<i64>,
     pub content: String,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
     #[serde(default)]
     pub harness: Option<ManagerHarnessId>,
     #[serde(default)]

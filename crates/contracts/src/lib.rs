@@ -21,14 +21,14 @@ pub use harness_consent::{
 };
 pub use manager::{
     ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,
-    ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCatalogResponse,
-    ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
-    ManagerHarnessDto, ManagerHarnessId, ManagerModelDto, ManagerNixProgressDto,
-    ManagerQueuedMessageDto, ManagerRole, ManagerRunStage, ManagerRunStatusDto, ManagerStatusKind,
-    ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory, ManagerToolKind,
-    ManagerToolPresentationDto, ReasoningEffortLevel, SendManagerMessageRequest,
-    SendManagerMessageResponse, StopManagerConversationResponse, UpdateManagerSettingsRequest,
-    first_non_empty_line,
+    ManagerApprovalDecisionKind, ManagerAttachmentUploadResponse, ManagerBlockDto,
+    ManagerBlockPayloadDto, ManagerCatalogResponse, ManagerConversationDto,
+    ManagerConversationResponse, ManagerConversationSettingsDto, ManagerHarnessDto,
+    ManagerHarnessId, ManagerModelDto, ManagerNixProgressDto, ManagerQueuedMessageDto, ManagerRole,
+    ManagerRunStage, ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind,
+    ManagerStreamingTailDto, ManagerToolCategory, ManagerToolKind, ManagerToolPresentationDto,
+    ReasoningEffortLevel, SendManagerMessageRequest, SendManagerMessageResponse,
+    StopManagerConversationResponse, UpdateManagerSettingsRequest, first_non_empty_line,
 };
 
 // Product contract: bumped whenever wire messages change incompatibly between server and web client.

@@ -5,16 +5,16 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use beamshift_contracts::{ATTACHMENT_FILENAME_HEADER, ApiErrorResponse, AttachmentUploadResponse};
+use beamshift_contracts::{ApiErrorResponse, AttachmentUploadResponse};
 use beamshift_core::terminal::{TabId, TabKind, TabMeta};
 use tracing::{error, warn};
 
-use crate::attachment_name::AttachmentFileName;
+use crate::attachment_name::{AttachmentFileName, AttachmentNameHeaderError};
 use crate::local_attachments::LocalAttachmentError;
 use crate::routes::ServerContext;
-use crate::vm_files::{VmUploadFailure, header_str, percent_decode_utf8};
+use crate::vm_files::VmUploadFailure;
 
 #[derive(Debug)]
 pub enum AttachmentError {
@@ -120,7 +120,11 @@ pub async fn upload_attachment(
     Path(tab_id): Path<String>,
     request: Request,
 ) -> Result<Json<AttachmentUploadResponse>, AttachmentError> {
-    let filename = read_attachment_file_name(request.headers())?;
+    let filename =
+        AttachmentFileName::from_headers(request.headers()).map_err(|err| match err {
+            AttachmentNameHeaderError::Missing => AttachmentError::MissingFileName,
+            AttachmentNameHeaderError::Unreadable => AttachmentError::UnreadableFileName,
+        })?;
     let tab = find_tab(&context, &TabId::new(tab_id)).await?;
     let body = request.into_body();
     let path = match tab.kind {
@@ -147,13 +151,6 @@ pub async fn upload_attachment(
         }
     };
     Ok(Json(AttachmentUploadResponse { path }))
-}
-
-fn read_attachment_file_name(headers: &HeaderMap) -> Result<AttachmentFileName, AttachmentError> {
-    let encoded =
-        header_str(headers, ATTACHMENT_FILENAME_HEADER).ok_or(AttachmentError::MissingFileName)?;
-    let client_name = percent_decode_utf8(encoded).ok_or(AttachmentError::UnreadableFileName)?;
-    Ok(AttachmentFileName::from_client_name(&client_name))
 }
 
 async fn find_tab(context: &ServerContext, tab_id: &TabId) -> Result<TabMeta, AttachmentError> {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::error::Error;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
@@ -28,6 +29,10 @@ use serde::Deserialize;
 use tokio::task;
 use tracing::{error, warn};
 
+use crate::manager_attachments::{
+    ManagerAttachmentMaterializeError, ManagerAttachmentResolveError, ManagerAttachmentStore,
+    format_message_with_attachments, plan_batch_names,
+};
 use crate::manager_catalog::{
     CatalogSelectionError, catalog_response, catalog_to_harness, config_block,
     filter_allowed_models, harness_to_catalog, resolve_config, validate_selection,
@@ -52,6 +57,10 @@ pub enum ManagerApiError {
     ConversationNotFound { id: i64 },
     BlockNotFound { conversation_id: i64, block_id: i64 },
     EmptyMessage,
+    InvalidAttachmentId { id: String },
+    DuplicateAttachmentId { id: String },
+    AttachmentNotFound { id: String },
+    AttachmentMaterialize,
     InvalidForkTarget { block_id: i64 },
     HarnessConsentRequired { harness: ManagerHarnessId },
     InvalidSelection(CatalogSelectionError),
@@ -94,6 +103,36 @@ impl ManagerApiError {
             }
         }
     }
+
+    fn from_attachment_resolve(err: ManagerAttachmentResolveError) -> Self {
+        match err {
+            ManagerAttachmentResolveError::InvalidProjectId => Self::ProjectNotFound,
+            ManagerAttachmentResolveError::InvalidAttachmentId { id } => {
+                Self::InvalidAttachmentId { id }
+            }
+            ManagerAttachmentResolveError::DuplicateAttachmentId { id } => {
+                Self::DuplicateAttachmentId { id }
+            }
+            ManagerAttachmentResolveError::AttachmentNotFound { id } => {
+                Self::AttachmentNotFound { id }
+            }
+            other => {
+                error!(
+                    error = &other as &dyn Error,
+                    "failed to resolve manager attachments"
+                );
+                Self::AttachmentMaterialize
+            }
+        }
+    }
+
+    fn from_attachment_materialize(err: &ManagerAttachmentMaterializeError) -> Self {
+        error!(
+            error = err as &dyn Error,
+            "failed to materialize manager attachments into conversation workspace"
+        );
+        Self::AttachmentMaterialize
+    }
 }
 
 impl IntoResponse for ManagerApiError {
@@ -121,6 +160,20 @@ impl IntoResponse for ManagerApiError {
                 StatusCode::BAD_REQUEST,
                 "empty_message",
                 String::from("Message content cannot be empty."),
+            ),
+            Self::InvalidAttachmentId { id } => {
+                attachment_error_details(AttachmentErrorKind::Invalid, &id)
+            }
+            Self::DuplicateAttachmentId { id } => {
+                attachment_error_details(AttachmentErrorKind::Duplicate, &id)
+            }
+            Self::AttachmentNotFound { id } => {
+                attachment_error_details(AttachmentErrorKind::NotFound, &id)
+            }
+            Self::AttachmentMaterialize => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "attachment_materialize_failed",
+                String::from("Failed to prepare attached files for the conversation."),
             ),
             Self::InvalidForkTarget { block_id } => (
                 StatusCode::BAD_REQUEST,
@@ -180,6 +233,36 @@ impl IntoResponse for ManagerApiError {
             }),
         )
             .into_response()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AttachmentErrorKind {
+    Invalid,
+    Duplicate,
+    NotFound,
+}
+
+fn attachment_error_details(
+    kind: AttachmentErrorKind,
+    id: &str,
+) -> (StatusCode, &'static str, String) {
+    match kind {
+        AttachmentErrorKind::Invalid => (
+            StatusCode::BAD_REQUEST,
+            "invalid_attachment_id",
+            format!("Invalid attachment identifier {id}."),
+        ),
+        AttachmentErrorKind::Duplicate => (
+            StatusCode::BAD_REQUEST,
+            "duplicate_attachment_id",
+            format!("Duplicate attachment identifier {id}."),
+        ),
+        AttachmentErrorKind::NotFound => (
+            StatusCode::NOT_FOUND,
+            "attachment_not_found",
+            format!("Attachment {id} was not found or already used."),
+        ),
     }
 }
 
@@ -347,11 +430,12 @@ pub async fn send_message(
     Json(payload): Json<SendManagerMessageRequest>,
 ) -> Result<(StatusCode, Json<SendManagerMessageResponse>), ManagerApiError> {
     let trimmed = payload.content.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() && payload.attachment_ids.is_empty() {
         return Err(ManagerApiError::EmptyMessage);
     }
 
     let message_text = trimmed.to_owned();
+    let attachment_ids = payload.attachment_ids;
     let project_id = ProjectId::new(project_id);
     let conversation_id = payload.conversation_id;
     let selection = SelectionOverride {
@@ -359,63 +443,22 @@ pub async fn send_message(
         model: payload.model,
         reasoning_effort: payload.reasoning_effort,
     };
+    let manager_attachments = Arc::clone(&context.manager_attachments);
+    let manager_vms = Arc::clone(&context.manager_vms);
 
     let response = run_storage(&context.store, move |store| {
-        let (allowed, models) = load_allowed_catalog_models(store)?;
-        if let Some(requested_harness) = selection.harness {
-            ensure_manager_harness_allowed(&allowed, requested_harness)?;
-        }
-        validate_selection(
-            &models,
-            selection.harness,
-            selection.model.as_deref(),
-            selection.reasoning_effort,
+        commit_send_message(
+            store,
+            &manager_attachments,
+            |conv_id| manager_vms.workspace_dir(conv_id),
+            &SendMessageInput {
+                project_id: &project_id,
+                conversation_id,
+                content: &message_text,
+                attachment_ids: &attachment_ids,
+                selection: &selection,
+            },
         )
-        .map_err(ManagerApiError::InvalidSelection)?;
-        match conversation_id {
-            None => {
-                let initial_config = resolve_config(
-                    &models,
-                    None,
-                    selection.harness,
-                    selection.model.as_deref(),
-                    selection.reasoning_effort,
-                )
-                .map_err(ManagerApiError::InvalidSelection)?;
-                ensure_manager_harness_allowed(&allowed, initial_config.harness)?;
-                let batch = [
-                    config_block(initial_config).map_err(ManagerApiError::InvalidSelection)?,
-                    NewBlock::visible(BlockPayload::Text {
-                        role: Role::User,
-                        content: message_text,
-                        queued_from: None,
-                    }),
-                ];
-                let (conversation, ids) = store
-                    .create_conversation_with_blocks(&project_id, &batch)
-                    .map_err(|err| ManagerApiError::from_store(&err))?;
-                let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
-                Ok(SendManagerMessageResponse {
-                    conversation_id: conversation.id.as_i64(),
-                    block_id: block_id.as_i64(),
-                    queued: false,
-                })
-            }
-            Some(raw_cid) => {
-                ensure_project_exists(store, &project_id)?;
-                append_or_queue_user_message(
-                    store,
-                    &AllowedCatalog {
-                        allowed: &allowed,
-                        models: &models,
-                    },
-                    &project_id,
-                    ConversationId::new(raw_cid),
-                    &message_text,
-                    &selection,
-                )
-            }
-        }
     })
     .await?;
 
@@ -424,6 +467,123 @@ pub async fn send_message(
         .wake(ConversationId::new(response.conversation_id));
 
     Ok((StatusCode::CREATED, Json(response)))
+}
+
+struct SendMessageInput<'a> {
+    project_id: &'a ProjectId,
+    conversation_id: Option<i64>,
+    content: &'a str,
+    attachment_ids: &'a [String],
+    selection: &'a SelectionOverride,
+}
+
+fn commit_send_message(
+    store: &SqliteStore,
+    attachments: &ManagerAttachmentStore,
+    workspace_dir_for: impl Fn(ConversationId) -> PathBuf,
+    input: &SendMessageInput<'_>,
+) -> Result<SendManagerMessageResponse, ManagerApiError> {
+    let trimmed = input.content.trim();
+    if trimmed.is_empty() && input.attachment_ids.is_empty() {
+        return Err(ManagerApiError::EmptyMessage);
+    }
+
+    let (allowed, models) = load_allowed_catalog_models(store)?;
+    if let Some(requested_harness) = input.selection.harness {
+        ensure_manager_harness_allowed(&allowed, requested_harness)?;
+    }
+    validate_selection(
+        &models,
+        input.selection.harness,
+        input.selection.model.as_deref(),
+        input.selection.reasoning_effort,
+    )
+    .map_err(ManagerApiError::InvalidSelection)?;
+    ensure_project_exists(store, input.project_id)?;
+
+    let validated = attachments
+        .validate_batch(input.project_id, input.attachment_ids)
+        .map_err(ManagerApiError::from_attachment_resolve)?;
+
+    match input.conversation_id {
+        None => {
+            let initial_config = resolve_config(
+                &models,
+                None,
+                input.selection.harness,
+                input.selection.model.as_deref(),
+                input.selection.reasoning_effort,
+            )
+            .map_err(ManagerApiError::InvalidSelection)?;
+            ensure_manager_harness_allowed(&allowed, initial_config.harness)?;
+            let planned_names = plan_batch_names(&validated);
+            let final_content = format_message_with_attachments(&planned_names, trimmed);
+            let batch = [
+                config_block(initial_config).map_err(ManagerApiError::InvalidSelection)?,
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: final_content,
+                    queued_from: None,
+                }),
+            ];
+            let (conversation, ids) = store
+                .create_conversation_with_blocks(input.project_id, &batch)
+                .map_err(|err| ManagerApiError::from_store(&err))?;
+            let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
+            if !validated.is_empty() {
+                let workspace_dir = workspace_dir_for(conversation.id);
+                let materialized =
+                    ManagerAttachmentStore::materialize_into_workspace(&validated, &workspace_dir)
+                        .map_err(|err| ManagerApiError::from_attachment_materialize(&err))?;
+                materialized.commit();
+            }
+            Ok(SendManagerMessageResponse {
+                conversation_id: conversation.id.as_i64(),
+                block_id: block_id.as_i64(),
+                queued: false,
+            })
+        }
+        Some(raw_cid) => {
+            let conv_id = ConversationId::new(raw_cid);
+            drop(load_project_conversation(store, input.project_id, conv_id)?);
+            let catalog = AllowedCatalog {
+                allowed: &allowed,
+                models: &models,
+            };
+            if validated.is_empty() {
+                return append_or_queue_user_message(
+                    store,
+                    &catalog,
+                    input.project_id,
+                    conv_id,
+                    trimmed,
+                    input.selection,
+                );
+            }
+            let workspace_dir = workspace_dir_for(conv_id);
+            let materialized =
+                ManagerAttachmentStore::materialize_into_workspace(&validated, &workspace_dir)
+                    .map_err(|err| ManagerApiError::from_attachment_materialize(&err))?;
+            let final_content = format_message_with_attachments(&materialized.names(), trimmed);
+            match append_or_queue_user_message(
+                store,
+                &catalog,
+                input.project_id,
+                conv_id,
+                &final_content,
+                input.selection,
+            ) {
+                Ok(resp) => {
+                    materialized.commit();
+                    Ok(resp)
+                }
+                Err(err) => {
+                    materialized.rollback();
+                    Err(err)
+                }
+            }
+        }
+    }
 }
 
 pub async fn withdraw_queued_message(
@@ -1069,5 +1229,254 @@ mod harness_consent_tests {
                 harness: ManagerHarnessId::Cc
             })
         ));
+    }
+}
+
+#[cfg(test)]
+mod send_message_attachment_tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use axum::body::Body;
+    use beamshift_core::ledger::{
+        BlockPayload, ConversationId, LedgerStore, ReasoningEffort, Role,
+    };
+    use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+    use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+    use beamshift_store::SqliteStore;
+    use uuid::Uuid;
+
+    use crate::attachment_name::AttachmentFileName;
+    use crate::manager_attachments::ManagerAttachmentStore;
+
+    use super::{ManagerApiError, SelectionOverride, SendMessageInput, commit_send_message};
+
+    struct TestEnv {
+        root: PathBuf,
+        store: SqliteStore,
+        attachments: ManagerAttachmentStore,
+        project_id: ProjectId,
+    }
+
+    impl TestEnv {
+        fn open(label: &str) -> Result<Self, String> {
+            let root = std::env::temp_dir()
+                .join(format!("beamshift-manager-send-{label}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&root).map_err(|err| err.to_string())?;
+            let store = SqliteStore::open(&root).map_err(|err| err.to_string())?;
+            let project_id = ProjectId::new(Uuid::new_v4().to_string());
+            drop(
+                store
+                    .create_project(&NewProject {
+                        id: project_id.clone(),
+                        name: String::from("Attachment Test"),
+                        root_path: root.display().to_string(),
+                        source_kind: ProjectSourceKind::Local,
+                        remote_url: None,
+                    })
+                    .map_err(|err| err.to_string())?,
+            );
+            let replaced = store
+                .replace_harness_models_if_allowed(
+                    CatalogHarness::Pi,
+                    &[CatalogModel {
+                        harness: CatalogHarness::Pi,
+                        id: String::from("pi-default"),
+                        name: String::from("Pi Default"),
+                        context: None,
+                        default_effort: ReasoningEffort::Medium,
+                        supported_efforts: vec![ReasoningEffort::Medium],
+                    }],
+                )
+                .map_err(|err| err.to_string())?;
+            assert!(replaced);
+            let attachments = ManagerAttachmentStore::open_under_data_dir(&root)
+                .map_err(|err| err.to_string())?;
+            Ok(Self {
+                root,
+                store,
+                attachments,
+                project_id,
+            })
+        }
+
+        fn workspace_dir(&self, conv_id: ConversationId) -> PathBuf {
+            self.root
+                .join("manager-workspaces")
+                .join(format!("conv-{}", conv_id.as_i64()))
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.root)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed for {}: {err}", self.root.display());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn send_message_validates_attachments_before_inserting_blocks() -> Result<(), String> {
+        let env = TestEnv::open("validate")?;
+        let selection = SelectionOverride {
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        };
+
+        let empty = commit_send_message(
+            &env.store,
+            &env.attachments,
+            |cid| env.workspace_dir(cid),
+            &SendMessageInput {
+                project_id: &env.project_id,
+                conversation_id: None,
+                content: "   ",
+                attachment_ids: &[],
+                selection: &selection,
+            },
+        );
+        assert!(matches!(empty, Err(ManagerApiError::EmptyMessage)));
+
+        let missing_id = Uuid::new_v4().to_string();
+        let missing = commit_send_message(
+            &env.store,
+            &env.attachments,
+            |cid| env.workspace_dir(cid),
+            &SendMessageInput {
+                project_id: &env.project_id,
+                conversation_id: None,
+                content: "hello",
+                attachment_ids: &[missing_id],
+                selection: &selection,
+            },
+        );
+        assert!(matches!(
+            missing,
+            Err(ManagerApiError::AttachmentNotFound { .. })
+        ));
+
+        let invalid = commit_send_message(
+            &env.store,
+            &env.attachments,
+            |cid| env.workspace_dir(cid),
+            &SendMessageInput {
+                project_id: &env.project_id,
+                conversation_id: None,
+                content: "hello",
+                attachment_ids: &[String::from("../etc/passwd")],
+                selection: &selection,
+            },
+        );
+        assert!(matches!(
+            invalid,
+            Err(ManagerApiError::InvalidAttachmentId { .. })
+        ));
+
+        let conversations = env
+            .store
+            .list_conversations(&env.project_id)
+            .map_err(|err| err.to_string())?;
+        assert!(conversations.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_message_accepts_attachment_only_and_materializes_into_workspace()
+    -> Result<(), String> {
+        let env = TestEnv::open("materialize")?;
+        let selection = SelectionOverride {
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        };
+        let file_name = AttachmentFileName::sanitized_from_client_name("mockup.png");
+        let first = env
+            .attachments
+            .store(&env.project_id, &file_name, Body::from("png-one"))
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let created = commit_send_message(
+            &env.store,
+            &env.attachments,
+            |cid| env.workspace_dir(cid),
+            &SendMessageInput {
+                project_id: &env.project_id,
+                conversation_id: None,
+                content: "   ",
+                attachment_ids: std::slice::from_ref(&first.id),
+                selection: &selection,
+            },
+        )
+        .map_err(|_| String::from("expected first send to succeed"))?;
+
+        let conv_id = ConversationId::new(created.conversation_id);
+        let blocks = env
+            .store
+            .list_blocks(conv_id)
+            .map_err(|err| err.to_string())?;
+        let user_text = blocks.iter().find_map(|block| match &block.payload {
+            BlockPayload::Text {
+                role: Role::User,
+                content,
+                ..
+            } => Some(content.as_str()),
+            _ => None,
+        });
+        assert_eq!(user_text, Some("Attached files: `attachments/mockup.png`"));
+        let ws_first = fs::read_to_string(
+            env.workspace_dir(conv_id)
+                .join("attachments")
+                .join("mockup.png"),
+        )
+        .map_err(|err| err.to_string())?;
+        assert_eq!(ws_first, "png-one");
+
+        let second = env
+            .attachments
+            .store(&env.project_id, &file_name, Body::from("png-two"))
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let followup = commit_send_message(
+            &env.store,
+            &env.attachments,
+            |cid| env.workspace_dir(cid),
+            &SendMessageInput {
+                project_id: &env.project_id,
+                conversation_id: Some(created.conversation_id),
+                content: "Updated version",
+                attachment_ids: &[second.id],
+                selection: &selection,
+            },
+        )
+        .map_err(|_| String::from("expected followup send to succeed"))?;
+        assert_eq!(followup.conversation_id, created.conversation_id);
+
+        let ws_second = fs::read_to_string(
+            env.workspace_dir(conv_id)
+                .join("attachments")
+                .join("mockup-2.png"),
+        )
+        .map_err(|err| err.to_string())?;
+        assert_eq!(ws_second, "png-two");
+        let blocks_after = env
+            .store
+            .list_blocks(conv_id)
+            .map_err(|err| err.to_string())?;
+        let last_block_content = blocks_after.last().and_then(|block| match &block.payload {
+            BlockPayload::Text { content, .. } | BlockPayload::QueuedUserMessage { content } => {
+                Some(content.as_str())
+            }
+            _ => None,
+        });
+        assert_eq!(
+            last_block_content,
+            Some("Attached files: `attachments/mockup-2.png`\n\nUpdated version")
+        );
+        Ok(())
     }
 }

@@ -31,6 +31,7 @@ mod hostdo_reconcile;
 mod http_ranges;
 mod local_attachments;
 mod manager_api;
+mod manager_attachments;
 mod manager_catalog;
 mod manager_records;
 mod manager_runner;
@@ -95,6 +96,7 @@ use error::ServerError;
 use file_share::FileShareBroker;
 use guest_credentials::GuestCredentials;
 use local_attachments::LocalAttachmentStore;
+use manager_attachments::ManagerAttachmentStore;
 use manager_runner::ManagerRunner;
 use manager_vm::{CatalogRefreshError, ManagerVmPool, ManagerVmPoolConfig};
 use mcp_auth::{McpTokenBroker, load_or_create_signing_key};
@@ -283,6 +285,7 @@ async fn initialize_runtime(
         file_shares: Arc::new(FileShareBroker::new()),
         dashboard,
         local_attachments: connected.local_attachments,
+        manager_attachments: connected.manager_attachments,
         opening_tabs: connected.opening_tabs,
         voice,
         fonts_dir: paths.fonts_dir,
@@ -310,6 +313,7 @@ struct ConnectedRuntimeDaemon {
     shutdown_watcher: task::JoinHandle<()>,
     scratch_cleanup: Arc<ScratchCleanup>,
     local_attachments: Arc<LocalAttachmentStore>,
+    manager_attachments: Arc<ManagerAttachmentStore>,
     opening_tabs: Arc<OpeningTabs>,
     host_command_conclusions: Arc<Mutex<()>>,
 }
@@ -324,13 +328,14 @@ async fn connect_runtime_daemon(
     shutdown_watcher: task::JoinHandle<()>,
 ) -> Result<ConnectedRuntimeDaemon, ServerError> {
     let scratch_cleanup = Arc::new(ScratchCleanup::new(Arc::clone(store)));
-    let (local_attachments, shutdown_watcher) = open_local_attachments_or_cancel(
+    let (local_attachments, manager_attachments, shutdown_watcher) = open_attachments_or_cancel(
         &paths.data_dir,
         &brokers.guest_credentials,
         shutdown,
         shutdown_watcher,
     )
     .await?;
+    manager_attachments.clear_all().await;
     let opening_tabs = Arc::new(OpeningTabs::default());
     let host_command_conclusions = Arc::new(Mutex::new(()));
     let daemon_handler = DaemonEventHandler {
@@ -361,6 +366,7 @@ async fn connect_runtime_daemon(
         shutdown_watcher,
         scratch_cleanup,
         local_attachments,
+        manager_attachments,
         opening_tabs,
         host_command_conclusions,
     })
@@ -372,14 +378,25 @@ type ConnectedDaemon = (
     task::JoinHandle<()>,
 );
 
-async fn open_local_attachments_or_cancel(
+async fn open_attachments_or_cancel(
     data_dir: &Path,
     guest_credentials: &GuestCredentials,
     shutdown: &CancellationToken,
     shutdown_watcher: task::JoinHandle<()>,
-) -> Result<(Arc<LocalAttachmentStore>, task::JoinHandle<()>), ServerError> {
-    match LocalAttachmentStore::open(data_dir.join("uploads")) {
-        Ok(attachments) => Ok((Arc::new(attachments), shutdown_watcher)),
+) -> Result<
+    (
+        Arc<LocalAttachmentStore>,
+        Arc<ManagerAttachmentStore>,
+        task::JoinHandle<()>,
+    ),
+    ServerError,
+> {
+    let opened = LocalAttachmentStore::open(data_dir.join("uploads")).and_then(|local| {
+        ManagerAttachmentStore::open_under_data_dir(data_dir)
+            .map(|manager| (Arc::new(local), Arc::new(manager)))
+    });
+    match opened {
+        Ok((local, manager)) => Ok((local, manager, shutdown_watcher)),
         Err(err) => {
             shutdown.cancel();
             guest_credentials.shutdown().await;

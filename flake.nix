@@ -706,30 +706,30 @@
             cp "${beamshiftAgyPluginJson}" "$out/plugin.json"
             cp "${beamshiftAgyMcpConfigJson}" "$out/mcp_config.json"
           '';
-          clipboardLaunchExt = pkgs.writeShellApplication {
-            name = "beamshift-clipboard-launch";
-            runtimeInputs = [ pkgs.coreutils ];
-            text = ''
-              DATA_DIR="$3"
-              if [ -n "''${BEAMSHIFT_CLIPBOARD_HOST_FILE-}" ] && [ -r "$BEAMSHIFT_CLIPBOARD_HOST_FILE" ]; then
-                cp "$BEAMSHIFT_CLIPBOARD_HOST_FILE" "$DATA_DIR/${clipboardConfigFile}"
-                chmod 600 "$DATA_DIR/${clipboardConfigFile}"
-              fi
-            '';
+          guestHostFiles = {
+            clipboard = {
+              envVar = "BEAMSHIFT_CLIPBOARD_HOST_FILE";
+              fileName = clipboardConfigFile;
+            };
+            agentd = {
+              envVar = "BEAMSHIFT_AGENTD_HOST_FILE";
+              fileName = agentdConfigFile;
+            };
+            mcp = {
+              envVar = "BEAMSHIFT_MCP_HOST_FILE";
+              fileName = mcpConfigFile;
+            };
           };
-          agentdLaunchExt = pkgs.writeShellApplication {
-            name = "beamshift-agentd-launch";
-            runtimeInputs = [ pkgs.coreutils ];
-            text = ''
-              DATA_DIR="$3"
-              if [ -n "''${BEAMSHIFT_AGENTD_HOST_FILE-}" ] && [ -r "$BEAMSHIFT_AGENTD_HOST_FILE" ]; then
-                cp "$BEAMSHIFT_AGENTD_HOST_FILE" "$DATA_DIR/${agentdConfigFile}"
-                chmod 600 "$DATA_DIR/${agentdConfigFile}"
+          copyHostFileScript = pkgs.lib.concatMapStringsSep "\n"
+            (spec: ''
+              if [ -n "''${${spec.envVar}-}" ] && [ -r "''${${spec.envVar}}" ]; then
+                cp "''${${spec.envVar}}" "$DATA_DIR/${spec.fileName}"
+                chmod 600 "$DATA_DIR/${spec.fileName}"
               fi
-            '';
-          };
-          mcpLaunchExt = pkgs.writeShellApplication {
-            name = "beamshift-mcp-launch";
+            '')
+            (builtins.attrValues guestHostFiles);
+          guestHostFilesLaunchExt = pkgs.writeShellApplication {
+            name = "beamshift-guest-host-files-launch";
             runtimeInputs = [ pkgs.coreutils pkgs.jq ];
             text = ''
               DATA_DIR="$3"
@@ -737,9 +737,8 @@
                 local IFS=$'\t'
                 echo "$*"
               }
-              if [ -n "''${BEAMSHIFT_MCP_HOST_FILE-}" ] && [ -r "$BEAMSHIFT_MCP_HOST_FILE" ]; then
-                cp "$BEAMSHIFT_MCP_HOST_FILE" "$DATA_DIR/${mcpConfigFile}"
-                chmod 600 "$DATA_DIR/${mcpConfigFile}"
+              ${copyHostFileScript}
+              if [ -n "''${${guestHostFiles.mcp.envVar}-}" ] && [ -r "''${${guestHostFiles.mcp.envVar}}" ]; then
                 cp "${beamshiftCcMcpConfig}" "$DATA_DIR/${ccMcpConfigFile}"
                 chmod 644 "$DATA_DIR/${ccMcpConfigFile}"
 
@@ -755,7 +754,7 @@
                       '.mcpServers = ((.mcpServers // {}) + $entry)' \
                       "$PI_HOST_MCP" > "$PI_MERGED_MCP"
                   else
-                    echo "beamshift-mcp-launch: ignoring malformed $PI_HOST_MCP (expected object with object .mcpServers)" >&2
+                    echo "beamshift-guest-host-files-launch: ignoring malformed $PI_HOST_MCP (expected object with object .mcpServers)" >&2
                     jq -n --argjson entry "$PI_BEAMSHIFT_ENTRY" '{mcpServers: $entry}' > "$PI_MERGED_MCP"
                   fi
                 else
@@ -994,7 +993,7 @@
             beamshiftPromptGuestModule
             mcpGuestModule
           ] ++ pkgs.lib.optional (cc10xBase != null) cc10xGuestModule;
-          launchExtensions = [ clipboardLaunchExt agentdLaunchExt mcpLaunchExt gitRepoLaunchExt managerLaunchExt ];
+          launchExtensions = [ guestHostFilesLaunchExt gitRepoLaunchExt managerLaunchExt ];
         }).launcher;
 
       beamshiftCheckWebDepsFor = pkgs:

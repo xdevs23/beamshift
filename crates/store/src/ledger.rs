@@ -68,6 +68,21 @@ impl LedgerStore for SqliteStore {
         })
     }
 
+    fn list_all_conversations(&self) -> Result<Vec<Conversation>, Self::Error> {
+        self.with_connection(|connection| {
+            query_rows(
+                connection,
+                "list all conversations",
+                "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+                        created_at
+                 FROM conversations
+                 ORDER BY id ASC;",
+                [],
+                map_conversation_row,
+            )
+        })
+    }
+
     fn fork_conversation(&self, parent_id: ConversationId) -> Result<Conversation, Self::Error> {
         let now = unix_millis_now()?;
         self.transact(move |tx| {

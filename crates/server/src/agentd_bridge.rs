@@ -22,6 +22,7 @@ use beamshift_agent_protocol::{
 use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_session::{HarnessSessionId, TurnId};
 use beamshift_core::terminal::{TabId, TabMeta};
 use beamshift_store::{SqliteStore, StoreError};
 use futures_util::{SinkExt, StreamExt};
@@ -674,7 +675,7 @@ impl AgentdBroker {
         peer_id: Uuid,
         spec: StartSessionSpec,
         cancel: &CancellationToken,
-    ) -> Result<String, AgentdBridgeError> {
+    ) -> Result<HarnessSessionId, AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::StartSession {
             request_id: request_id.clone(),
@@ -684,7 +685,7 @@ impl AgentdBroker {
             .send_request(peer_id, request_id, command, cancel)
             .await?
         {
-            AgentdToHost::SessionReady { session_id, .. } => Ok(session_id),
+            AgentdToHost::SessionReady { session_id, .. } => Ok(HarnessSessionId::new(session_id)),
             _ => Err(AgentdBridgeError::UnexpectedReply),
         }
     }
@@ -693,7 +694,7 @@ impl AgentdBroker {
     pub async fn run_turn(
         &self,
         peer_id: Uuid,
-        turn_id: String,
+        turn_id: &TurnId,
         prompt: String,
         model: Option<String>,
         reasoning_effort: Option<ReasoningEffortLevel>,
@@ -707,7 +708,7 @@ impl AgentdBroker {
             };
             if peer
                 .turn_subscribers
-                .insert(turn_id.clone(), event_tx)
+                .insert(turn_id.as_str().to_owned(), event_tx)
                 .is_some()
             {
                 warn!(%peer_id, %turn_id, "replaced existing turn event subscriber");
@@ -722,7 +723,7 @@ impl AgentdBroker {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::RunTurn {
             request_id: request_id.clone(),
-            turn_id,
+            turn_id: turn_id.as_str().to_owned(),
             prompt,
             model,
             reasoning_effort,
@@ -740,11 +741,11 @@ impl AgentdBroker {
     }
 
     /// # Errors
-    pub fn cancel_turn(&self, peer_id: Uuid, turn_id: String) -> Result<(), AgentdBridgeError> {
+    pub fn cancel_turn(&self, peer_id: Uuid, turn_id: &TurnId) -> Result<(), AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::CancelTurn {
             request_id,
-            turn_id,
+            turn_id: turn_id.as_str().to_owned(),
         };
         let guard = lock_unpoison(&self.state);
         let Some(peer) = guard.peers.get(&peer_id) else {
@@ -755,10 +756,10 @@ impl AgentdBroker {
             .map_err(|_| AgentdBridgeError::ConnectionClosed)
     }
 
-    pub fn unsubscribe_turn(&self, peer_id: Uuid, turn_id: &str) {
+    pub fn unsubscribe_turn(&self, peer_id: Uuid, turn_id: &TurnId) {
         let mut guard = lock_unpoison(&self.state);
         if let Some(peer) = guard.peers.get_mut(&peer_id)
-            && peer.turn_subscribers.remove(turn_id).is_some()
+            && peer.turn_subscribers.remove(turn_id.as_str()).is_some()
         {
             debug!(%peer_id, %turn_id, "unsubscribed from agentd turn events");
         }
@@ -768,21 +769,21 @@ impl AgentdBroker {
     pub async fn fork_session(
         &self,
         peer_id: Uuid,
-        source_session_id: String,
+        source_session_id: &HarnessSessionId,
         target_entry_id: Option<String>,
         cancel: &CancellationToken,
-    ) -> Result<String, AgentdBridgeError> {
+    ) -> Result<HarnessSessionId, AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::ForkSession {
             request_id: request_id.clone(),
-            source_session_id,
+            source_session_id: source_session_id.as_str().to_owned(),
             target_entry_id,
         };
         match self
             .send_request(peer_id, request_id, command, cancel)
             .await?
         {
-            AgentdToHost::ForkResult { session_id, .. } => Ok(session_id),
+            AgentdToHost::ForkResult { session_id, .. } => Ok(HarnessSessionId::new(session_id)),
             _ => Err(AgentdBridgeError::UnexpectedReply),
         }
     }
@@ -1223,7 +1224,7 @@ impl Drop for PendingRequestGuard<'_> {
 struct TurnSubscriberGuard<'a> {
     broker: &'a AgentdBroker,
     peer_id: Uuid,
-    turn_id: String,
+    turn_id: TurnId,
     armed: bool,
 }
 

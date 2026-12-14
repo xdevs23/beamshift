@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::error::Error;
+use std::fmt;
+
+use beamshift_store::StoreError;
+use tokio::task;
+
+use crate::agentd_bridge::AgentdBridgeError;
+use crate::manager_catalog::CatalogSelectionError;
+use crate::manager_vm::ManagerVmLeaseError;
+
+#[derive(Debug)]
+pub enum ManagerRunnerError {
+    LoadConversation {
+        source: StoreError,
+    },
+    LoadBlocks {
+        source: StoreError,
+    },
+    LoadParentBlocks {
+        source: StoreError,
+    },
+    LoadProject {
+        source: StoreError,
+    },
+    ProjectNotFound,
+    LoadSession {
+        source: StoreError,
+    },
+    LoadParentSession {
+        source: StoreError,
+    },
+    LoadCatalog {
+        source: StoreError,
+    },
+    AppendBlocks {
+        source: StoreError,
+    },
+    BlockingTask {
+        operation: &'static str,
+        source: task::JoinError,
+    },
+    ConfigSelection {
+        source: CatalogSelectionError,
+    },
+    HarnessSwitchUnsupported,
+    InvalidPathEncoding {
+        kind: &'static str,
+    },
+    AcquireVm {
+        source: ManagerVmLeaseError,
+    },
+    Agentd {
+        operation: &'static str,
+        source: AgentdBridgeError,
+    },
+    Cancelled,
+}
+
+impl fmt::Display for ManagerRunnerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LoadConversation { source } => {
+                write!(formatter, "Failed to load conversation: {source}")
+            }
+            Self::LoadBlocks { source } => {
+                write!(formatter, "Failed to load conversation blocks: {source}")
+            }
+            Self::LoadParentBlocks { source } => {
+                write!(
+                    formatter,
+                    "Failed to load parent conversation blocks: {source}"
+                )
+            }
+            Self::LoadProject { source } => write!(formatter, "Failed to load project: {source}"),
+            Self::ProjectNotFound => {
+                formatter.write_str("Project not found for manager conversation.")
+            }
+            Self::LoadSession { source } => {
+                write!(formatter, "Failed to load manager session state: {source}")
+            }
+            Self::LoadParentSession { source } => {
+                write!(
+                    formatter,
+                    "Failed to load parent manager session state: {source}"
+                )
+            }
+            Self::LoadCatalog { source } => {
+                write!(formatter, "Failed to load manager model catalog: {source}")
+            }
+            Self::AppendBlocks { source } => {
+                write!(
+                    formatter,
+                    "Failed to append manager ledger blocks: {source}"
+                )
+            }
+            Self::BlockingTask { operation, source } => {
+                write!(formatter, "Manager {operation} task failed: {source}")
+            }
+            Self::ConfigSelection { source } => {
+                write!(formatter, "Invalid manager model configuration: {source}")
+            }
+            Self::HarnessSwitchUnsupported => formatter.write_str(
+                "Switching harnesses inside an existing manager session is not supported.",
+            ),
+            Self::InvalidPathEncoding { kind } => {
+                write!(formatter, "Manager {kind} path is not valid UTF-8.")
+            }
+            Self::AcquireVm { source } => source.fmt(formatter),
+            Self::Agentd { operation, source } => {
+                write!(formatter, "Manager agentd {operation} failed: {source}")
+            }
+            Self::Cancelled => formatter.write_str("Manager turn was cancelled."),
+        }
+    }
+}
+
+impl Error for ManagerRunnerError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::LoadConversation { source }
+            | Self::LoadBlocks { source }
+            | Self::LoadParentBlocks { source }
+            | Self::LoadProject { source }
+            | Self::LoadSession { source }
+            | Self::LoadParentSession { source }
+            | Self::LoadCatalog { source }
+            | Self::AppendBlocks { source } => Some(source),
+            Self::BlockingTask { source, .. } => Some(source),
+            Self::ConfigSelection { source } => Some(source),
+            Self::AcquireVm { source } => Some(source),
+            Self::Agentd { source, .. } => Some(source),
+            Self::ProjectNotFound
+            | Self::HarnessSwitchUnsupported
+            | Self::InvalidPathEncoding { .. }
+            | Self::Cancelled => None,
+        }
+    }
+}

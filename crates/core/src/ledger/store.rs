@@ -41,6 +41,9 @@ pub trait LedgerStore: Send + Sync {
     fn list_conversations(&self, project_id: &ProjectId) -> Result<Vec<Conversation>, Self::Error>;
 
     /// # Errors
+    fn list_all_conversations(&self) -> Result<Vec<Conversation>, Self::Error>;
+
+    /// # Errors
     /// Returns [`Self::Error`] if the parent does not exist, a referenced cutoff block is not part
     /// of the parent or has unsettled prefix work, a new block reference is invalid, or storage
     /// fails.

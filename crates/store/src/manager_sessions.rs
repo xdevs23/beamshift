@@ -4,7 +4,9 @@ use std::str::FromStr;
 
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::manager_catalog::CatalogHarness;
-use beamshift_core::manager_session::{ManagerSessionRecord, ManagerSessionStore};
+use beamshift_core::manager_session::{
+    HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, VmId,
+};
 use rusqlite::{OptionalExtension, Row, params};
 use tracing::debug;
 
@@ -33,7 +35,7 @@ impl ManagerSessionStore for SqliteStore {
                     operation: "get_manager_session",
                     source,
                 })?;
-            raw.map(parse_raw_session).transpose()
+            raw.as_ref().map(parse_raw_session).transpose()
         })
     }
 
@@ -41,12 +43,14 @@ impl ManagerSessionStore for SqliteStore {
         &self,
         conversation_id: ConversationId,
         harness: CatalogHarness,
-        harness_session_id: Option<&str>,
-        vm_id: Option<&str>,
+        harness_session_id: Option<&HarnessSessionId>,
+        vm_id: Option<&VmId>,
     ) -> Result<ManagerSessionRecord, Self::Error> {
         let now = unix_millis_now()?;
-        let harness_session_id = normalize_optional_field(harness_session_id);
-        let vm_id = normalize_optional_field(vm_id);
+        let harness_session_id =
+            normalize_optional_field(harness_session_id.map(HarnessSessionId::as_str))
+                .map(HarnessSessionId::new);
+        let vm_id = normalize_optional_field(vm_id.map(VmId::as_str)).map(VmId::new);
         self.transact(move |tx| {
             ensure_conversation_exists(tx, conversation_id)?;
             let affected = tx
@@ -62,8 +66,8 @@ impl ManagerSessionStore for SqliteStore {
                     params![
                         conversation_id.as_i64(),
                         harness.as_str(),
-                        harness_session_id.as_deref(),
-                        vm_id.as_deref(),
+                        harness_session_id.as_ref().map(HarnessSessionId::as_str),
+                        vm_id.as_ref().map(VmId::as_str),
                         now,
                     ],
                 )
@@ -91,9 +95,9 @@ impl ManagerSessionStore for SqliteStore {
     fn set_manager_session_vm(
         &self,
         conversation_id: ConversationId,
-        vm_id: &str,
+        vm_id: &VmId,
     ) -> Result<(), Self::Error> {
-        let Some(vm_id) = normalize_optional_field(Some(vm_id)) else {
+        let Some(vm_id) = normalize_optional_field(Some(vm_id.as_str())) else {
             return Ok(());
         };
         let now = unix_millis_now()?;
@@ -164,7 +168,7 @@ impl ManagerSessionStore for SqliteStore {
                     operation: "read manager session row",
                     source,
                 })?;
-                sessions.push(parse_raw_session(raw)?);
+                sessions.push(parse_raw_session(&raw)?);
             }
             Ok(sessions)
         })
@@ -189,14 +193,15 @@ fn read_raw_session_row(row: &Row<'_>) -> rusqlite::Result<RawManagerSessionRow>
     })
 }
 
-fn parse_raw_session(raw: RawManagerSessionRow) -> Result<ManagerSessionRecord, StoreError> {
+fn parse_raw_session(raw: &RawManagerSessionRow) -> Result<ManagerSessionRecord, StoreError> {
     let harness =
         CatalogHarness::from_str(&raw.harness).map_err(StoredValueError::CatalogHarness)?;
     Ok(ManagerSessionRecord {
         conversation_id: ConversationId::new(raw.conversation_id),
         harness,
-        harness_session_id: raw.harness_session_id,
-        vm_id: raw.vm_id,
+        harness_session_id: normalize_optional_field(raw.harness_session_id.as_deref())
+            .map(HarnessSessionId::new),
+        vm_id: normalize_optional_field(raw.vm_id.as_deref()).map(VmId::new),
         updated_at: raw.updated_at,
     })
 }

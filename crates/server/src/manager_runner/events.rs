@@ -1,0 +1,548 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{BTreeMap, HashMap};
+use std::error::Error;
+
+use beamshift_agent_protocol::HarnessTurnEvent;
+use beamshift_core::ledger::{
+    BlockId, BlockPayload, BlockRef, ConversationId, NewBlock, RenderVersion, Role, StatusKind,
+    StreamId, StreamingDelta, StreamingKind,
+};
+use beamshift_core::manager_session::{HarnessSessionId, TurnId};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::manager_vm::ManagerVmLease;
+use crate::unpoison::lock_unpoison;
+
+use super::ManagerRunner;
+use super::prompt::ResolvedTurnConfig;
+
+const CANCELLED_TOOL_ERROR: &str = "Cancelled.";
+const EMPTY_RESPONSE_TURN_ERROR: &str =
+    "Manager harness ended the turn without producing a response.";
+const UNFINISHED_TOOL_TURN_ERROR: &str =
+    "Manager harness ended the turn with an unfinished tool call.";
+
+#[derive(Default)]
+pub(super) struct TurnStreamState {
+    stream_id_by_call_id: HashMap<String, StreamId>,
+    name_by_call_id: HashMap<String, String>,
+    committed_tool_calls: HashMap<String, BlockId>,
+    unresolved_tool_calls: BTreeMap<BlockId, String>,
+    appended_any_block: bool,
+    emitted_assistant_text_since_tool: bool,
+    failure_message: Option<String>,
+    cancelled_by_harness: bool,
+}
+
+impl ManagerRunner {
+    pub(super) async fn stream_turn_events(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        config: &ResolvedTurnConfig,
+        lease: &ManagerVmLease,
+        mut event_rx: mpsc::UnboundedReceiver<HarnessTurnEvent>,
+        turn_cancel: &CancellationToken,
+    ) -> TurnStreamState {
+        let mut state = TurnStreamState::default();
+        loop {
+            let next_event = tokio::select! {
+                biased;
+                () = turn_cancel.cancelled() => {
+                    self.cancel_and_drain_turn(conv_id, turn_id, lease.peer_id, &mut event_rx)
+                        .await;
+                    break;
+                }
+                event = event_rx.recv() => event,
+            };
+            let Some(event) = next_event else {
+                self.forget_peer_session(lease.peer_id);
+                if !turn_cancel.is_cancelled() {
+                    state.failure_message = Some(String::from(
+                        "Manager agent connection closed before the turn completed.",
+                    ));
+                }
+                break;
+            };
+            match event {
+                HarnessTurnEvent::TurnCompleted { cancelled } => {
+                    state.cancelled_by_harness = cancelled;
+                    break;
+                }
+                HarnessTurnEvent::TurnFailed { message } => {
+                    self.forget_peer_session(lease.peer_id);
+                    state.failure_message = Some(message);
+                    break;
+                }
+                other => {
+                    self.apply_turn_event(conv_id, config, lease, &mut state, other)
+                        .await;
+                }
+            }
+        }
+        state
+    }
+
+    async fn cancel_and_drain_turn(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        peer_id: Uuid,
+        event_rx: &mut mpsc::UnboundedReceiver<HarnessTurnEvent>,
+    ) {
+        let should_send_cancel = {
+            let mut guard = lock_unpoison(&self.active_turns);
+            guard.get_mut(&conv_id).is_some_and(|handle| {
+                if handle.cancel_sent {
+                    false
+                } else {
+                    handle.cancel_sent = true;
+                    true
+                }
+            })
+        };
+        if should_send_cancel && let Err(err) = self.agentd.cancel_turn(peer_id, turn_id) {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                %peer_id,
+                error = &err as &dyn Error,
+                "agentd cancel_turn during turn stream returned error"
+            );
+            self.agentd.unsubscribe_turn(peer_id, turn_id);
+            self.forget_peer_session(peer_id);
+            return;
+        }
+
+        loop {
+            let next_event = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => {
+                    self.agentd.unsubscribe_turn(peer_id, turn_id);
+                    self.forget_peer_session(peer_id);
+                    return;
+                }
+                event = event_rx.recv() => event,
+            };
+            match next_event {
+                Some(HarnessTurnEvent::TurnCompleted { .. }) => {
+                    return;
+                }
+                Some(HarnessTurnEvent::TurnFailed { .. }) => {
+                    self.forget_peer_session(peer_id);
+                    return;
+                }
+                Some(_) => {}
+                None => {
+                    self.agentd.unsubscribe_turn(peer_id, turn_id);
+                    self.forget_peer_session(peer_id);
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn apply_turn_event(
+        &self,
+        conv_id: ConversationId,
+        config: &ResolvedTurnConfig,
+        lease: &ManagerVmLease,
+        state: &mut TurnStreamState,
+        event: HarnessTurnEvent,
+    ) {
+        match event {
+            HarnessTurnEvent::TextStart { stream_id } => {
+                self.upsert_tail(
+                    conv_id,
+                    StreamingDelta {
+                        stream_id: StreamId::new(stream_id),
+                        kind: StreamingKind::Text,
+                        delta: String::new(),
+                    },
+                )
+                .await;
+            }
+            HarnessTurnEvent::TextDelta { stream_id, delta } => {
+                self.upsert_tail(
+                    conv_id,
+                    StreamingDelta {
+                        stream_id: StreamId::new(stream_id),
+                        kind: StreamingKind::Text,
+                        delta,
+                    },
+                )
+                .await;
+            }
+            HarnessTurnEvent::TextEnd { stream_id, content } => {
+                let block = NewBlock::visible(BlockPayload::Text {
+                    role: Role::Assistant,
+                    content,
+                    queued_from: None,
+                });
+                if self
+                    .finalize_tail(conv_id, StreamId::new(stream_id), block)
+                    .await
+                    .is_some()
+                {
+                    state.appended_any_block = true;
+                    state.emitted_assistant_text_since_tool = true;
+                }
+            }
+            HarnessTurnEvent::ThinkingStart { stream_id } => {
+                self.upsert_tail(
+                    conv_id,
+                    StreamingDelta {
+                        stream_id: StreamId::new(stream_id),
+                        kind: StreamingKind::Thinking,
+                        delta: String::new(),
+                    },
+                )
+                .await;
+            }
+            HarnessTurnEvent::ThinkingDelta { stream_id, delta } => {
+                self.upsert_tail(
+                    conv_id,
+                    StreamingDelta {
+                        stream_id: StreamId::new(stream_id),
+                        kind: StreamingKind::Thinking,
+                        delta,
+                    },
+                )
+                .await;
+            }
+            HarnessTurnEvent::ThinkingEnd { stream_id, content } => {
+                let block = NewBlock::visible(BlockPayload::Thinking { content });
+                if self
+                    .finalize_tail(conv_id, StreamId::new(stream_id), block)
+                    .await
+                    .is_some()
+                {
+                    state.appended_any_block = true;
+                }
+            }
+            HarnessTurnEvent::ToolCallStart { .. }
+            | HarnessTurnEvent::ToolCallDelta { .. }
+            | HarnessTurnEvent::ToolCallEnd { .. }
+            | HarnessTurnEvent::ToolResult { .. }
+            | HarnessTurnEvent::ToolError { .. } => {
+                self.apply_tool_event(conv_id, state, event).await;
+            }
+            HarnessTurnEvent::SessionUpdated { session_id } => {
+                self.record_peer_session(conv_id, config, lease, HarnessSessionId::new(session_id))
+                    .await;
+            }
+            HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. } => {}
+        }
+    }
+
+    async fn apply_tool_event(
+        &self,
+        conv_id: ConversationId,
+        state: &mut TurnStreamState,
+        event: HarnessTurnEvent,
+    ) {
+        match event {
+            HarnessTurnEvent::ToolCallStart {
+                stream_id,
+                call_id,
+                name,
+            } => {
+                let typed_stream_id = StreamId::new(stream_id);
+                if state
+                    .stream_id_by_call_id
+                    .insert(call_id.clone(), typed_stream_id.clone())
+                    .is_some()
+                {
+                    debug!(conversation_id = conv_id.as_i64(), %call_id, "replaced streaming tool call id");
+                }
+                if state
+                    .name_by_call_id
+                    .insert(call_id.clone(), name.clone())
+                    .is_some()
+                {
+                    debug!(conversation_id = conv_id.as_i64(), %call_id, "replaced streaming tool call name");
+                }
+                self.upsert_tail(
+                    conv_id,
+                    StreamingDelta {
+                        stream_id: typed_stream_id,
+                        kind: StreamingKind::ToolCall { call_id, name },
+                        delta: String::new(),
+                    },
+                )
+                .await;
+            }
+            HarnessTurnEvent::ToolCallDelta {
+                stream_id,
+                call_id,
+                delta,
+            } => {
+                let Some(name) = state.name_by_call_id.get(&call_id).cloned() else {
+                    debug!(
+                        conversation_id = conv_id.as_i64(),
+                        %call_id,
+                        "ignoring streaming tool call delta before tool call start"
+                    );
+                    return;
+                };
+                self.upsert_tail(
+                    conv_id,
+                    StreamingDelta {
+                        stream_id: StreamId::new(stream_id),
+                        kind: StreamingKind::ToolCall { call_id, name },
+                        delta,
+                    },
+                )
+                .await;
+            }
+            HarnessTurnEvent::ToolCallEnd {
+                call_id,
+                name,
+                input,
+            } => {
+                self.record_tool_call_end(conv_id, state, call_id, name, input)
+                    .await;
+            }
+            HarnessTurnEvent::ToolResult { call_id, content } => {
+                self.record_tool_outcome(conv_id, state, &call_id, |source_block_id| {
+                    BlockPayload::ToolResult {
+                        call_id: call_id.clone(),
+                        source_block_id: source_block_id.into(),
+                        content,
+                        render_version: RenderVersion::new(1),
+                    }
+                })
+                .await;
+            }
+            HarnessTurnEvent::ToolError { call_id, message } => {
+                self.record_tool_outcome(conv_id, state, &call_id, |source_block_id| {
+                    BlockPayload::ToolError {
+                        call_id: call_id.clone(),
+                        source_block_id: source_block_id.into(),
+                        message,
+                    }
+                })
+                .await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn record_tool_call_end(
+        &self,
+        conv_id: ConversationId,
+        state: &mut TurnStreamState,
+        call_id: String,
+        name: String,
+        input: String,
+    ) {
+        let stream_id = state.stream_id_by_call_id.remove(&call_id);
+        if let Some(previous_name) = state.name_by_call_id.remove(&call_id)
+            && previous_name != name
+        {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                %call_id,
+                previous_name = %previous_name,
+                final_name = %name,
+                "tool call finished with updated name"
+            );
+        }
+        let block = NewBlock::visible(BlockPayload::ToolCall {
+            call_id: call_id.clone(),
+            name,
+            input,
+            interactive: false,
+        });
+        let block_id = match stream_id {
+            Some(stream_id) => self.finalize_tail(conv_id, stream_id, block).await,
+            None => match self.append_blocks(conv_id, vec![block]).await {
+                Ok(ids) => ids.into_iter().next(),
+                Err(err) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        %call_id,
+                        error = &err as &dyn Error,
+                        "failed to append manager tool call block"
+                    );
+                    None
+                }
+            },
+        };
+        if let Some(block_id) = block_id {
+            if state
+                .committed_tool_calls
+                .insert(call_id.clone(), block_id)
+                .is_some()
+            {
+                debug!(conversation_id = conv_id.as_i64(), %call_id, "overwrote committed tool call id");
+            }
+            if state
+                .unresolved_tool_calls
+                .insert(block_id, call_id)
+                .is_some()
+            {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    block_id = block_id.as_i64(),
+                    "overwrote unresolved tool call"
+                );
+            }
+            state.appended_any_block = true;
+            state.emitted_assistant_text_since_tool = false;
+        }
+    }
+
+    async fn record_tool_outcome(
+        &self,
+        conv_id: ConversationId,
+        state: &mut TurnStreamState,
+        call_id: &str,
+        build_payload: impl FnOnce(BlockId) -> BlockPayload<BlockRef>,
+    ) {
+        let Some(source_block_id) = state.committed_tool_calls.get(call_id).copied() else {
+            return;
+        };
+        let block = NewBlock::visible(build_payload(source_block_id));
+        match self.append_blocks(conv_id, vec![block]).await {
+            Ok(ids) if !ids.is_empty() => {
+                if state
+                    .unresolved_tool_calls
+                    .remove(&source_block_id)
+                    .is_none()
+                {
+                    debug!(
+                        conversation_id = conv_id.as_i64(),
+                        block_id = source_block_id.as_i64(),
+                        "tool outcome resolved an already-closed tool call"
+                    );
+                }
+                state.appended_any_block = true;
+                state.emitted_assistant_text_since_tool = false;
+            }
+            Ok(_) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %call_id,
+                    "appending manager tool outcome returned no block ids"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %call_id,
+                    error = &err as &dyn Error,
+                    "failed to append manager tool outcome"
+                );
+            }
+        }
+    }
+
+    pub(super) async fn finalize_turn(
+        &self,
+        conv_id: ConversationId,
+        state: TurnStreamState,
+        turn_cancel: &CancellationToken,
+    ) {
+        self.clear_streaming_tails(conv_id).await;
+
+        if turn_cancel.is_cancelled() {
+            self.finalize_cancelled_turn(conv_id, state.unresolved_tool_calls)
+                .await;
+            return;
+        }
+
+        if let Some(error_message) = state.failure_message {
+            self.record_turn_error(conv_id, error_message).await;
+            return;
+        }
+
+        if state.cancelled_by_harness {
+            let mut batch =
+                unresolved_tool_error_blocks(state.unresolved_tool_calls, CANCELLED_TOOL_ERROR);
+            batch.push(NewBlock::visible(BlockPayload::Status {
+                kind: StatusKind::Interrupted,
+                detail: None,
+            }));
+            self.append_blocks_logged(conv_id, batch, "harness cancellation finalization")
+                .await;
+            return;
+        }
+
+        if !state.unresolved_tool_calls.is_empty() {
+            self.record_turn_error(conv_id, String::from(UNFINISHED_TOOL_TURN_ERROR))
+                .await;
+            return;
+        }
+
+        if !state.appended_any_block || !state.emitted_assistant_text_since_tool {
+            self.record_turn_error(conv_id, String::from(EMPTY_RESPONSE_TURN_ERROR))
+                .await;
+        }
+    }
+
+    async fn finalize_cancelled_turn(
+        &self,
+        conv_id: ConversationId,
+        unresolved: BTreeMap<BlockId, String>,
+    ) {
+        let mut batch = unresolved_tool_error_blocks(unresolved, CANCELLED_TOOL_ERROR);
+        if self.shutdown.is_cancelled()
+            && (!batch.is_empty() || self.conversation_fires_model_turn(conv_id).await)
+        {
+            batch.push(NewBlock::visible(BlockPayload::Status {
+                kind: StatusKind::Interrupted,
+                detail: None,
+            }));
+        }
+        if !batch.is_empty() {
+            self.append_blocks_logged(conv_id, batch, "cancelled turn cleanup")
+                .await;
+        }
+    }
+
+    async fn append_blocks_logged(
+        &self,
+        conv_id: ConversationId,
+        batch: Vec<NewBlock>,
+        context: &'static str,
+    ) {
+        match self.append_blocks(conv_id, batch).await {
+            Ok(ids) => {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    context,
+                    count = ids.len(),
+                    "appended manager turn finalization blocks"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    context,
+                    error = &err as &dyn Error,
+                    "failed to append manager turn finalization blocks"
+                );
+            }
+        }
+    }
+}
+
+fn unresolved_tool_error_blocks(
+    unresolved: BTreeMap<BlockId, String>,
+    message: &str,
+) -> Vec<NewBlock> {
+    unresolved
+        .into_iter()
+        .map(|(source_block_id, call_id)| {
+            NewBlock::visible(BlockPayload::ToolError {
+                call_id,
+                source_block_id: source_block_id.into(),
+                message: message.to_owned(),
+            })
+        })
+        .collect()
+}

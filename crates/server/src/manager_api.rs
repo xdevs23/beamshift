@@ -538,13 +538,21 @@ pub async fn stop_conversation(
     let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
 
-    let demoted_messages = run_storage(&context.store, move |store| {
-        ensure_project_exists(store, &project_id)?;
-        stop_conversation_cas(store, &project_id, conv_id)
+    let validation_project_id = project_id.clone();
+    let validated_conv_id = run_storage(&context.store, move |store| {
+        ensure_project_exists(store, &validation_project_id)?;
+        let conversation = load_project_conversation(store, &validation_project_id, conv_id)?;
+        Ok(conversation.id)
     })
     .await?;
 
-    context.manager_runner.cancel_turn(conv_id).await;
+    context.manager_runner.cancel_turn(validated_conv_id).await;
+
+    let demoted_messages = run_storage(&context.store, move |store| {
+        ensure_project_exists(store, &project_id)?;
+        stop_conversation_cas(store, &project_id, validated_conv_id)
+    })
+    .await?;
 
     Ok((
         StatusCode::OK,
@@ -730,9 +738,6 @@ fn append_or_queue_user_message(
 ) -> Result<SendManagerMessageResponse, ManagerApiError> {
     for _ in 0..MAX_CAS_ATTEMPTS {
         let conversation = load_project_conversation(store, project_id, conv_id)?;
-        if let Some(requested_harness) = selection.harness {
-            ensure_session_harness_unchanged(store, conv_id, requested_harness)?;
-        }
         let blocks = store
             .list_blocks(conv_id)
             .map_err(|err| ManagerApiError::from_store(&err))?;

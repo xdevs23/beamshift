@@ -489,6 +489,10 @@ async fn start_manager_runtime(
     if shutdown.is_cancelled() {
         return Ok(None);
     }
+    runner.recover_interrupted_conversations().await;
+    if shutdown.is_cancelled() {
+        return Ok(None);
+    }
     runner.unlatch();
     let hostdo_deny = pool
         .spawn_hostdo_deny_socket()

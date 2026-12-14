@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use beamshift_core::ledger::{ConversationId, LedgerStore};
-use beamshift_core::manager_session::ManagerSessionStore;
+use beamshift_core::manager_session::{ManagerSessionStore, VmId};
 use beamshift_core::project::ProjectId;
 use beamshift_daemon::run_dir::RunDirectory;
 use beamshift_pty::VmToolchain;
@@ -213,13 +213,13 @@ impl Error for ManagerVmLeaseError {
 #[derive(Debug, Clone)]
 pub struct ManagerVmLease {
     pub peer_id: Uuid,
-    pub vm_id: Option<String>,
+    pub vm_id: Option<VmId>,
     pub workspace_dir: PathBuf,
     pub session_dir: PathBuf,
 }
 
 struct ManagedVmEntry {
-    vm_id: Option<String>,
+    vm_id: Option<VmId>,
     child: Option<Child>,
     busy: bool,
     last_active_at: Instant,
@@ -416,7 +416,7 @@ impl ManagerVmPool {
                 "multiple running manager VMs matched conversation workspace"
             );
         }
-        let vm_id = vm_ids.into_iter().next();
+        let vm_id = vm_ids.into_iter().next().map(VmId::new);
 
         self.record_booted_entry(conv_id, vm_id.clone(), child)
             .await;
@@ -753,7 +753,7 @@ impl ManagerVmPool {
     async fn record_booted_entry(
         &self,
         conv_id: ConversationId,
-        vm_id: Option<String>,
+        vm_id: Option<VmId>,
         child: Option<Child>,
     ) {
         let mut guard = self.vms.lock().await;
@@ -776,9 +776,9 @@ impl ManagerVmPool {
         }
     }
 
-    async fn persist_vm_id(&self, conv_id: ConversationId, vm_id: &str) {
+    async fn persist_vm_id(&self, conv_id: ConversationId, vm_id: &VmId) {
         let store = Arc::clone(&self.store);
-        let vm_id_owned = vm_id.to_owned();
+        let vm_id_owned = vm_id.clone();
         match task::spawn_blocking(move || store.set_manager_session_vm(conv_id, &vm_id_owned))
             .await
         {
@@ -994,7 +994,11 @@ impl ManagerVmPool {
                     Vec::new()
                 });
 
-        let vm_ids: BTreeSet<String> = tracked_vm_id.into_iter().chain(discovered_vm_ids).collect();
+        let vm_ids: BTreeSet<String> = tracked_vm_id
+            .map(VmId::into_inner)
+            .into_iter()
+            .chain(discovered_vm_ids)
+            .collect();
 
         for vm_id in vm_ids {
             self.stop_running_vm(Some(conv_id), &vm_id).await;

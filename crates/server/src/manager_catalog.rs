@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::error::Error;
+use std::fmt;
+
 use beamshift_contracts::{
     ManagerCatalogResponse, ManagerHarnessDto, ManagerHarnessId, ManagerModelDto,
     ReasoningEffortLevel,
@@ -47,6 +50,22 @@ pub enum CatalogSelectionError {
     UnknownReasoningEffort,
     UnsupportedReasoningEffort,
 }
+
+impl fmt::Display for CatalogSelectionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::CatalogUnavailable => "manager model catalog is unavailable",
+            Self::UnknownHarness => "unknown manager harness",
+            Self::UnknownModel => "unknown manager model",
+            Self::ModelHarnessMismatch => "selected model does not belong to the selected harness",
+            Self::UnknownReasoningEffort => "unknown reasoning effort level",
+            Self::UnsupportedReasoningEffort => "selected reasoning effort is not supported",
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl Error for CatalogSelectionError {}
 
 #[must_use]
 pub const fn effort_to_wire(effort: ReasoningEffort) -> ReasoningEffortLevel {

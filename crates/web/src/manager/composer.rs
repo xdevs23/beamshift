@@ -858,7 +858,7 @@ fn ComposerRightBar(
                             }
                             aria-label=move || send_block.get().unwrap_or("Send message")
                             title=move || send_block.get().unwrap_or("Send message")
-                            class="w-8 h-8 rounded-[8px] grid place-items-center bg-brand text-on-brand hover:opacity-90 disabled:bg-hover disabled:text-text-muted disabled:opacity-55 flex-none cursor-pointer disabled:cursor-default transition-all"
+                            class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] hover:bg-surface-hi disabled:bg-hover disabled:text-text-muted disabled:shadow-none disabled:opacity-55 flex-none cursor-pointer disabled:cursor-default transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                             on:click=move |_| on_send.run(())
                         >
                             <Show

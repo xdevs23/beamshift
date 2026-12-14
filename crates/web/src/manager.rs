@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod attachments;
 mod boot_status;
 mod composer;
 mod dictate;
@@ -33,6 +34,7 @@ use crate::icons::{
     IconCheck, IconChevronDown, IconChevronsDown, IconClose, IconGitFork, IconMessageSquare,
     IconPencil, IconPlus, IconQuote,
 };
+use crate::manager::attachments::{ManagerAttachments, StagedSendAttachments, send_block_reason};
 use crate::manager::composer::{
     ComposerActions, ComposerPopover, ComposerSignals, ManagerComposer,
 };
@@ -116,7 +118,7 @@ struct ResetTargets {
     set_stopping: WriteSignal<bool>,
     awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     quotes: RwSignal<Vec<String>>,
-    attached_files: RwSignal<Vec<String>>,
+    attachments: ManagerAttachments,
     open_popover: RwSignal<ComposerPopover>,
     thread_menu_open: RwSignal<bool>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
@@ -127,6 +129,7 @@ struct ResetTargets {
 
 #[derive(Clone, Copy)]
 struct ActionCtx {
+    project_root: Memo<String>,
     thread: ThreadSignals,
     model: ManagerModelState,
     composer: ComposerSignals,
@@ -195,8 +198,8 @@ impl ActionCtx {
             sending,
             awaiting_run_snapshot,
         );
+        let attachments = ManagerAttachments::new(project_id, show_toast);
         let composer = ComposerSignals {
-            project_root,
             catalog,
             catalog_refreshing,
             selected_harness: model.harness,
@@ -206,7 +209,7 @@ impl ActionCtx {
             model_prefs: model.prefs,
             draft_text,
             quotes: RwSignal::new(Vec::new()),
-            attached_files: RwSignal::new(Vec::new()),
+            attachments,
             open_popover: RwSignal::new(ComposerPopover::None),
             is_running: thread.is_running,
             sending,
@@ -214,6 +217,7 @@ impl ActionCtx {
         };
         let consent = use_context::<HarnessConsentCtx>();
         let ctx = Self {
+            project_root,
             thread,
             model,
             composer,
@@ -257,7 +261,7 @@ impl ActionCtx {
             set_stopping: self.set_stopping,
             awaiting_run_snapshot: self.awaiting_run_snapshot,
             quotes: self.composer.quotes,
-            attached_files: self.composer.attached_files,
+            attachments: self.composer.attachments,
             open_popover: self.composer.open_popover,
             thread_menu_open: self.thread_menu_open,
             quote_popover: self.quote_popover,
@@ -349,7 +353,7 @@ pub fn ManagerChatView(
             <ScrollableThreadPane
                 active_project=active_project
                 thread=ctx.thread
-                project_root=ctx.composer.project_root
+                project_root=ctx.project_root
                 pinned_to_bottom=ctx.pinned_to_bottom
                 quotes=ctx.composer.quotes
                 quote_popover=ctx.quote_popover
@@ -592,7 +596,9 @@ fn setup_project_reset(
 ) {
     let reset_effect = Effect::new(move |previous: Option<String>| {
         let pid = project_id.get();
-        if previous.is_some_and(|prev| prev != pid) {
+        if let Some(prev) = previous
+            && prev != pid
+        {
             dictation.cancel();
             targets.set_snapshot.set(None);
             targets.set_stopping.set(false);
@@ -602,7 +608,7 @@ fn setup_project_reset(
                 had_entries
             });
             targets.quotes.set(Vec::new());
-            targets.attached_files.set(Vec::new());
+            targets.attachments.reset_for_project_switch(&prev);
             targets.open_popover.set(ComposerPopover::None);
             targets.thread_menu_open.set(false);
             targets.quote_popover.set(None);
@@ -1256,18 +1262,29 @@ impl ActionCtx {
     fn build_send_callback(&self) -> Callback<()> {
         let ctx = *self;
         Callback::new(move |()| {
-            if ctx.composer.sending.get_untracked() {
+            if ctx.composer.sending.get_untracked()
+                || send_block_reason(
+                    ctx.composer.attachments.has_uploading_untracked(),
+                    ctx.composer.attachments.has_failed_untracked(),
+                )
+                .is_some()
+            {
                 return;
             }
+            let draft = ctx.composer.draft_text.get_untracked();
+            let quotes = ctx.composer.quotes.get_untracked();
+            let content = compose_message_content(&quotes, &draft);
+            let has_ready_attachments = ctx.composer.attachments.has_ready_untracked();
+            if content.trim().is_empty() && !has_ready_attachments {
+                return;
+            }
+            let staged_attachments = ctx.composer.attachments.take_ready_for_send();
+            let attachment_ids = staged_attachments.attachment_ids();
             let saved = SavedComposerInput {
-                draft: ctx.composer.draft_text.get_untracked(),
-                quotes: ctx.composer.quotes.get_untracked(),
-                files: ctx.composer.attached_files.get_untracked(),
+                draft,
+                quotes,
+                attachments: staged_attachments,
             };
-            let content = compose_message_content(&saved.quotes, &saved.files, &saved.draft);
-            if content.trim().is_empty() {
-                return;
-            }
             let pid = ctx.thread.project_id.get_untracked();
             let origin_thread = ctx.thread_target.get_untracked();
             let origin_draft_key = ctx.draft_key.get_untracked();
@@ -1277,6 +1294,7 @@ impl ActionCtx {
             let req = SendManagerMessageRequest {
                 conversation_id: ctx.thread.active_conversation.get_untracked().map(|c| c.id),
                 content,
+                attachment_ids,
                 harness: (h != ManagerHarnessId::Unknown).then_some(h),
                 model: (!m.is_empty()).then_some(m),
                 reasoning_effort: (e != ReasoningEffortLevel::Unknown).then_some(e),
@@ -1286,70 +1304,10 @@ impl ActionCtx {
                 save_manager_draft(&key.project_id, key.conversation_id, "");
             }
             ctx.composer.quotes.set(Vec::new());
-            ctx.composer.attached_files.set(Vec::new());
             ctx.sending_targets
                 .maybe_update(|pending| pending.insert((pid.clone(), origin_thread)));
             ctx.composer.open_popover.set(ComposerPopover::None);
-            spawn_local(async move {
-                let outcome = api::send_manager_message(&pid, &req).await;
-                let same_project =
-                    ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
-                if let Ok(resp) = &outcome
-                    && same_project
-                    && !ctx.awaiting_run_snapshot.is_disposed()
-                {
-                    ctx.awaiting_run_snapshot.maybe_update(|pending| {
-                        pending.insert((pid.clone(), resp.conversation_id))
-                    });
-                }
-                let send_key = (pid.clone(), origin_thread);
-                if !ctx.sending_targets.is_disposed() {
-                    ctx.sending_targets
-                        .maybe_update(|pending| pending.remove(&send_key));
-                }
-                match outcome {
-                    Ok(resp) => {
-                        if !same_project {
-                            return;
-                        }
-                        if ctx.thread_target.try_get_untracked() == Some(origin_thread) {
-                            ProjectUiState::update(&pid, |state| {
-                                state.set_manager_conversation_id(Some(resp.conversation_id));
-                            });
-                            if ctx
-                                .thread_target
-                                .try_set(ThreadTarget::Selected(resp.conversation_id))
-                                .is_some()
-                                || ctx.pinned_to_bottom.try_set(true).is_some()
-                            {
-                                return;
-                            }
-                        }
-                        if ctx.set_local_refresh.is_disposed() {
-                            return;
-                        }
-                        ctx.set_local_refresh
-                            .update(|rev| *rev = rev.wrapping_add(1));
-                    }
-                    Err(err) => {
-                        restore_failed_send_draft(
-                            ctx.composer,
-                            ctx.draft_key,
-                            same_project,
-                            origin_draft_key.as_ref(),
-                            saved,
-                        );
-                        if same_project
-                            && !ctx.sending_targets.is_disposed()
-                            && !ctx.consent.is_some_and(|consent_ctx| {
-                                consent_ctx.handle_consent_required_error(&err, req.harness, None)
-                            })
-                        {
-                            ctx.show_toast.run((err.to_string(), true));
-                        }
-                    }
-                }
-            });
+            dispatch_send_message(&ctx, pid, origin_thread, origin_draft_key, req, saved);
         })
     }
 
@@ -1518,46 +1476,133 @@ impl ActionCtx {
 struct SavedComposerInput {
     draft: String,
     quotes: Vec<String>,
-    files: Vec<String>,
+    attachments: StagedSendAttachments,
+}
+
+fn dispatch_send_message(
+    ctx: &ActionCtx,
+    pid: String,
+    origin_thread: ThreadTarget,
+    origin_draft_key: Option<DraftKey>,
+    req: SendManagerMessageRequest,
+    saved: SavedComposerInput,
+) {
+    let ctx = *ctx;
+    spawn_local(async move {
+        let outcome = api::send_manager_message(&pid, &req).await;
+        let same_project =
+            ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+        if let Ok(resp) = &outcome
+            && same_project
+            && !ctx.awaiting_run_snapshot.is_disposed()
+        {
+            ctx.awaiting_run_snapshot
+                .maybe_update(|pending| pending.insert((pid.clone(), resp.conversation_id)));
+        }
+        let send_key = (pid.clone(), origin_thread);
+        if !ctx.sending_targets.is_disposed() {
+            ctx.sending_targets
+                .maybe_update(|pending| pending.remove(&send_key));
+        }
+        match outcome {
+            Ok(resp) => {
+                drop(saved);
+                if !same_project {
+                    return;
+                }
+                if ctx.thread_target.try_get_untracked() == Some(origin_thread) {
+                    ProjectUiState::update(&pid, |state| {
+                        state.set_manager_conversation_id(Some(resp.conversation_id));
+                    });
+                    if ctx
+                        .thread_target
+                        .try_set(ThreadTarget::Selected(resp.conversation_id))
+                        .is_some()
+                        || ctx.pinned_to_bottom.try_set(true).is_some()
+                    {
+                        return;
+                    }
+                }
+                if ctx.set_local_refresh.is_disposed() {
+                    return;
+                }
+                ctx.set_local_refresh
+                    .update(|rev| *rev = rev.wrapping_add(1));
+            }
+            Err(err) => {
+                restore_failed_send_draft(
+                    ctx.composer,
+                    ctx.draft_key,
+                    &pid,
+                    same_project,
+                    origin_draft_key.as_ref(),
+                    saved,
+                );
+                if same_project
+                    && !ctx.sending_targets.is_disposed()
+                    && !ctx.consent.is_some_and(|consent_ctx| {
+                        consent_ctx.handle_consent_required_error(&err, req.harness, None)
+                    })
+                {
+                    ctx.show_toast.run((err.to_string(), true));
+                }
+            }
+        }
+    });
 }
 
 fn restore_failed_send_draft(
     composer: ComposerSignals,
     draft_key: Memo<Option<DraftKey>>,
+    project_id: &str,
     same_project: bool,
     origin_draft_key: Option<&DraftKey>,
     saved: SavedComposerInput,
 ) {
     if same_project && draft_key.try_get_untracked().flatten().as_ref() == origin_draft_key {
-        restore_composer_if_empty(composer, saved);
-    } else if let Some(key) = origin_draft_key
-        && !saved.draft.is_empty()
-        && load_manager_draft(&key.project_id, key.conversation_id).is_empty()
-    {
-        save_manager_draft(&key.project_id, key.conversation_id, &saved.draft);
+        restore_composer_if_empty(composer, project_id, saved);
+    } else {
+        if let Some(key) = origin_draft_key
+            && !saved.draft.is_empty()
+            && load_manager_draft(&key.project_id, key.conversation_id).is_empty()
+        {
+            save_manager_draft(&key.project_id, key.conversation_id, &saved.draft);
+        }
+        saved.attachments.discard_on_server(project_id);
     }
 }
 
-fn restore_composer_if_empty(composer: ComposerSignals, saved: SavedComposerInput) {
+fn restore_composer_if_empty(
+    composer: ComposerSignals,
+    project_id: &str,
+    saved: SavedComposerInput,
+) {
     let Some(cur_draft) = composer.draft_text.try_get_untracked() else {
+        saved.attachments.discard_on_server(project_id);
         return;
     };
     let Some(cur_quotes) = composer.quotes.try_get_untracked() else {
+        saved.attachments.discard_on_server(project_id);
         return;
     };
-    let Some(cur_files) = composer.attached_files.try_get_untracked() else {
+    let Some(has_current_attachments) = composer.attachments.has_any_untracked() else {
+        saved.attachments.discard_on_server(project_id);
         return;
     };
-    if !cur_draft.trim().is_empty() || !cur_quotes.is_empty() || !cur_files.is_empty() {
+    if !cur_draft.trim().is_empty() || !cur_quotes.is_empty() || has_current_attachments {
+        saved.attachments.discard_on_server(project_id);
         return;
     }
     if composer.draft_text.try_set(saved.draft).is_some()
         || composer.quotes.try_set(saved.quotes).is_some()
-        || composer.attached_files.is_disposed()
+        || composer.attachments.items.is_disposed()
     {
+        saved.attachments.discard_on_server(project_id);
         return;
     }
-    composer.attached_files.set(saved.files);
+    composer
+        .attachments
+        .restore_after_failed_send(saved.attachments);
 }
 
 fn build_withdraw_callback(
@@ -2091,7 +2136,7 @@ fn prepend_demoted_messages(existing_draft: &str, demoted: &[String]) -> (String
     }
 }
 
-fn compose_message_content(quotes: &[String], files: &[String], text: &str) -> String {
+fn compose_message_content(quotes: &[String], text: &str) -> String {
     let mut parts = Vec::new();
     for quote in quotes {
         let quoted_lines: String = quote
@@ -2102,14 +2147,6 @@ fn compose_message_content(quotes: &[String], files: &[String], text: &str) -> S
         if !quoted_lines.is_empty() {
             parts.push(quoted_lines);
         }
-    }
-    if !files.is_empty() {
-        let listed = files
-            .iter()
-            .map(|path| format!("`{path}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        parts.push(format!("Attached files: {listed}"));
     }
     let trimmed = text.trim();
     if !trimmed.is_empty() {

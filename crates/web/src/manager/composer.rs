@@ -1,41 +1,41 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    FsBrowseResponse, FsEntryKind, ManagerCatalogResponse, ManagerHarnessId, ManagerModelDto,
-    ReasoningEffortLevel,
+    ManagerCatalogResponse, ManagerHarnessId, ManagerModelDto, ReasoningEffortLevel,
 };
-use leptos::html::{Button, Textarea};
+use leptos::html::{Button, Input, Textarea};
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
-use web_sys::{HtmlElement, HtmlTextAreaElement, KeyboardEvent};
+use web_sys::{ClipboardEvent, HtmlElement, HtmlTextAreaElement, KeyboardEvent};
 
 use super::{cancel_animation_frame, schedule_animation_frame};
 
-use crate::api;
+use crate::attachment_drop::DragDropState;
+use crate::attachments_ui::file_list_items;
 use crate::client_state::ManagerModelPrefs;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
-    IconChevronDown, IconClose, IconCornerUpLeft, IconFileText, IconFolder, IconLoaderCircle,
-    IconMic, IconPaperclip, IconQuote, IconSendHorizontal, IconSlidersHorizontal, IconStop,
+    IconChevronDown, IconClose, IconLoaderCircle, IconMic, IconPaperclip, IconQuote,
+    IconSendHorizontal, IconSlidersHorizontal, IconStop,
+};
+use crate::manager::attachments::{
+    ComposerDropOverlay, ManagerAttachmentStrip, ManagerAttachments, read_clipboard_files,
+    send_block_reason,
 };
 use crate::manager::dictate::{DictatePhase, ManagerDictation, format_elapsed};
 use crate::manager::pickers::{
-    EffortMeter, EffortPickerPopover, ModelPickerPopover, attach_window_escape, effort_label,
-    effort_short_label,
+    EffortMeter, EffortPickerPopover, ModelPickerPopover, effort_label, effort_short_label,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerPopover {
     None,
-    Attach,
     Model,
     Effort,
 }
 
 #[derive(Clone, Copy)]
 pub struct ComposerSignals {
-    pub project_root: Memo<String>,
     pub catalog: ReadSignal<Option<ManagerCatalogResponse>>,
     pub catalog_refreshing: ReadSignal<bool>,
     pub selected_harness: ReadSignal<ManagerHarnessId>,
@@ -45,7 +45,7 @@ pub struct ComposerSignals {
     pub model_prefs: RwSignal<ManagerModelPrefs>,
     pub draft_text: RwSignal<String>,
     pub quotes: RwSignal<Vec<String>>,
-    pub attached_files: RwSignal<Vec<String>>,
+    pub attachments: ManagerAttachments,
     pub open_popover: RwSignal<ComposerPopover>,
     pub is_running: Memo<bool>,
     pub sending: Memo<bool>,
@@ -85,61 +85,55 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
     let has_payload = Memo::new(move |_| {
         !signals.draft_text.with(|text| text.trim().is_empty())
             || !signals.quotes.with(Vec::is_empty)
-            || !signals.attached_files.with(Vec::is_empty)
+            || signals.attachments.has_ready()
     });
     let has_model = Memo::new(move |_| active_model.with(Option::is_some));
-
+    let send_block = Memo::new(move |_| {
+        send_block_reason(
+            signals.attachments.has_uploading(),
+            signals.attachments.has_failed(),
+        )
+    });
+    let drop_state = DragDropState::new();
     let consent = use_context::<HarnessConsentCtx>();
 
-    let on_keydown = move |event: KeyboardEvent| {
+    let on_keydown = Callback::new(move |event: KeyboardEvent| {
         handle_composer_keydown(
             &event,
             consent,
             signals,
-            actions.send,
+            actions,
             has_payload,
             has_model,
+            send_block,
         );
-    };
+    });
 
     view! {
         <div
-            class=move || composer_shell_class(actions.dictation.phase.get().is_active())
+            class=move || {
+                composer_shell_class(
+                    actions.dictation.phase.get().is_active(),
+                    drop_state.active.get(),
+                )
+            }
             on:click=move |event| event.stop_propagation()
+            on:dragenter=move |event| drop_state.handle_drag_enter(&event)
+            on:dragover=move |event| DragDropState::handle_drag_over(&event)
+            on:dragleave=move |event| drop_state.handle_drag_leave(&event)
+            on:drop=move |event| handle_composer_drop(drop_state, signals.attachments, &event)
         >
-            <ComposerTopStrip quotes=signals.quotes attached_files=signals.attached_files />
+            <ComposerDropOverlay active=drop_state.active />
+            <ComposerTopStrip quotes=signals.quotes attachments=signals.attachments />
             <DictationLiveBanner dictation=actions.dictation draft_text=signals.draft_text />
 
-            <div class="flex flex-col min-w-0">
-                <textarea
-                    node_ref=textarea_ref
-                    rows="1"
-                    aria-label="Message to Project Manager"
-                    placeholder=move || {
-                        if actions.dictation.phase.get().is_active() {
-                            "Listening…"
-                        } else {
-                            "Message the Project Manager…"
-                        }
-                    }
-                    class="block w-full min-h-[46px] max-h-[150px] border-0 outline-none resize-none bg-transparent text-text-strong placeholder:text-text-muted text-[14px] leading-[1.55] px-4 pt-3 pb-2 overflow-y-auto"
-                    prop:value=move || signals.draft_text.get()
-                    on:input=move |event| {
-                        signals.draft_text.set(event_target_value(&event));
-                        sync_insert_offset_from_textarea(&textarea_ref, actions.dictation, true);
-                    }
-                    on:select=move |_| {
-                        sync_insert_offset_from_textarea(&textarea_ref, actions.dictation, false);
-                    }
-                    on:mouseup=move |_| {
-                        sync_insert_offset_from_textarea(&textarea_ref, actions.dictation, false);
-                    }
-                    on:keyup=move |_| {
-                        sync_insert_offset_from_textarea(&textarea_ref, actions.dictation, false);
-                    }
-                    on:keydown=on_keydown
-                ></textarea>
-            </div>
+            <ComposerTextarea
+                textarea_ref=textarea_ref
+                draft_text=signals.draft_text
+                dictation=actions.dictation
+                attachments=signals.attachments
+                on_keydown=on_keydown
+            />
 
             <div class="flex items-center justify-between gap-2 max-sm:gap-1.5 px-2.5 pt-1.5 pb-2.5 max-sm:px-2 max-sm:pb-2 min-w-0">
                 <ComposerLeftBar
@@ -152,6 +146,7 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
                     is_running=signals.is_running
                     has_payload=has_payload
                     has_model=has_model
+                    send_block=send_block
                     sending=signals.sending
                     stopping=signals.stopping
                     on_send=actions.send
@@ -159,6 +154,73 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
                 />
             </div>
         </div>
+    }
+}
+
+#[component]
+fn ComposerTextarea(
+    textarea_ref: NodeRef<Textarea>,
+    draft_text: RwSignal<String>,
+    dictation: ManagerDictation,
+    attachments: ManagerAttachments,
+    on_keydown: Callback<KeyboardEvent>,
+) -> impl IntoView {
+    view! {
+        <div class="flex flex-col min-w-0">
+            <textarea
+                node_ref=textarea_ref
+                rows="1"
+                aria-label="Message to Project Manager"
+                placeholder=move || {
+                    if dictation.phase.get().is_active() {
+                        "Listening…"
+                    } else {
+                        "Message the Project Manager…"
+                    }
+                }
+                class="block w-full min-h-[46px] max-h-[150px] border-0 outline-none resize-none bg-transparent text-text-strong placeholder:text-text-muted text-[14px] leading-[1.55] px-4 pt-3 pb-2 overflow-y-auto"
+                prop:value=move || draft_text.get()
+                on:input=move |event| {
+                    draft_text.set(event_target_value(&event));
+                    sync_insert_offset_from_textarea(&textarea_ref, dictation, true);
+                }
+                on:paste=move |event| handle_composer_paste(attachments, &event)
+                on:select=move |_| {
+                    sync_insert_offset_from_textarea(&textarea_ref, dictation, false);
+                }
+                on:mouseup=move |_| {
+                    sync_insert_offset_from_textarea(&textarea_ref, dictation, false);
+                }
+                on:keyup=move |_| {
+                    sync_insert_offset_from_textarea(&textarea_ref, dictation, false);
+                }
+                on:keydown=move |event| on_keydown.run(event)
+            ></textarea>
+        </div>
+    }
+}
+
+fn handle_composer_paste(attachments: ManagerAttachments, event: &ClipboardEvent) {
+    let Some(transfer) = event.clipboard_data() else {
+        return;
+    };
+    let files = read_clipboard_files(&transfer);
+    if !files.is_empty() {
+        event.prevent_default();
+        attachments.attach_files(files);
+    }
+}
+
+fn handle_composer_drop(
+    drop_state: DragDropState,
+    attachments: ManagerAttachments,
+    event: &web_sys::DragEvent,
+) {
+    if let Some(dropped) = drop_state.handle_drop(event) {
+        if dropped.has_folders {
+            attachments.report_folders_skipped();
+        }
+        attachments.attach_files(dropped.files);
     }
 }
 
@@ -190,9 +252,10 @@ fn handle_composer_keydown(
     event: &KeyboardEvent,
     consent: Option<HarnessConsentCtx>,
     signals: ComposerSignals,
-    send: Callback<()>,
+    actions: ComposerActions,
     has_payload: Memo<bool>,
     has_model: Memo<bool>,
+    send_block: Memo<Option<&'static str>>,
 ) {
     if consent.is_some_and(|ctx| ctx.is_unlock_open()) {
         return;
@@ -205,11 +268,18 @@ fn handle_composer_keydown(
         && !event.alt_key()
     {
         event.prevent_default();
+        if let Some(reason) = send_block.get_untracked() {
+            actions.show_toast.run((
+                String::from(reason),
+                signals.attachments.has_failed_untracked(),
+            ));
+            return;
+        }
         if has_payload.get_untracked()
             && has_model.get_untracked()
             && !signals.sending.get_untracked()
         {
-            send.run(());
+            actions.send.run(());
         }
     } else if event.key() == "Escape"
         && signals.open_popover.get_untracked() != ComposerPopover::None
@@ -235,8 +305,10 @@ fn derive_active_model(signals: ComposerSignals) -> Memo<Option<ManagerModelDto>
     })
 }
 
-const fn composer_shell_class(dictating: bool) -> &'static str {
-    if dictating {
+const fn composer_shell_class(dictating: bool, dragging: bool) -> &'static str {
+    if dragging {
+        "relative w-full rounded-[16px] bg-surface shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1.5px_var(--border-strong),0_22px_48px_-16px_var(--shade)] transition-shadow flex flex-col"
+    } else if dictating {
         "relative w-full rounded-[16px] bg-surface shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--danger-ring),0_18px_42px_-20px_var(--shade)] focus-within:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--danger-ring),0_22px_48px_-18px_var(--shade)] transition-shadow flex flex-col"
     } else {
         "relative w-full rounded-[16px] bg-surface shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border),0_18px_42px_-20px_var(--shade)] focus-within:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong),0_22px_48px_-18px_var(--shade)] transition-shadow flex flex-col"
@@ -393,10 +465,10 @@ fn resize_textarea(el: &HtmlTextAreaElement) {
 #[component]
 fn ComposerTopStrip(
     quotes: RwSignal<Vec<String>>,
-    attached_files: RwSignal<Vec<String>>,
+    attachments: ManagerAttachments,
 ) -> impl IntoView {
     view! {
-        <Show when=move || !quotes.with(Vec::is_empty) || !attached_files.with(Vec::is_empty)>
+        <Show when=move || !quotes.with(Vec::is_empty) || attachments.has_any()>
             <div class="flex flex-col gap-2 px-3.5 pt-3 pb-0.5">
                 <Show when=move || !quotes.with(Vec::is_empty)>
                     <div class="flex flex-col gap-1.5">
@@ -435,41 +507,7 @@ fn ComposerTopStrip(
                     </div>
                 </Show>
 
-                <Show when=move || !attached_files.with(Vec::is_empty)>
-                    <div class="flex flex-wrap gap-1.5">
-                        {move || {
-                            attached_files
-                                .get()
-                                .into_iter()
-                                .enumerate()
-                                .map(|(idx, path)| {
-                                    let label = path.clone();
-                                    let remove_label = format!("Remove {path}");
-                                    view! {
-                                        <span class="h-7 pl-2 pr-1 rounded-[7px] bg-active shadow-[inset_0_0_0_1px_var(--border)] inline-flex items-center gap-1.5 text-[12px] text-text max-w-full min-w-0">
-                                            <IconFileText class="!w-[13px] !h-[13px] text-text-muted flex-none" />
-                                            <span class="font-mono truncate" title=path>{label}</span>
-                                            <button
-                                                type="button"
-                                                aria-label=remove_label
-                                                class="w-5 h-5 rounded-[5px] grid place-items-center text-text-muted hover:bg-danger-bg hover:text-danger-text flex-none cursor-pointer transition-colors"
-                                                on:click=move |_| {
-                                                    attached_files.update(|list| {
-                                                        if idx < list.len() {
-                                                            drop(list.remove(idx));
-                                                        }
-                                                    });
-                                                }
-                                            >
-                                                <IconClose class="!w-3 !h-3 [stroke-width:2]" />
-                                            </button>
-                                        </span>
-                                    }
-                                })
-                                .collect_view()
-                        }}
-                    </div>
-                </Show>
+                <ManagerAttachmentStrip attachments=attachments />
             </div>
         </Show>
     }
@@ -500,7 +538,7 @@ fn ComposerLeftBar(
     active_model: Memo<Option<ManagerModelDto>>,
     textarea_ref: NodeRef<Textarea>,
 ) -> impl IntoView {
-    let attach_trigger_ref = NodeRef::<Button>::new();
+    let file_picker_ref = NodeRef::<Input>::new();
     let toggle_popover = move |target: ComposerPopover| {
         signals.open_popover.update(|current| {
             *current = if *current == target {
@@ -511,20 +549,18 @@ fn ComposerLeftBar(
         });
     };
 
-    let on_attach_file = Callback::new(move |rel_path: String| {
-        signals.attached_files.update(|files| {
-            if !files.iter().any(|existing| existing == &rel_path) {
-                files.push(rel_path);
-            }
-        });
-        signals.open_popover.set(ComposerPopover::None);
+    let attach_picked_files = move || {
+        let Some(picker) = file_picker_ref.get_untracked() else {
+            return;
+        };
+        let files = picker
+            .files()
+            .map(|list| file_list_items(&list))
+            .unwrap_or_default();
+        picker.set_value("");
+        signals.attachments.attach_files(files);
         focus_textarea_ref(&textarea_ref);
-    });
-
-    let close_attach = Callback::new(move |()| {
-        signals.open_popover.set(ComposerPopover::None);
-        focus_button_ref(&attach_trigger_ref);
-    });
+    };
 
     let has_efforts = Memo::new(move |_| {
         active_model.with(|m| {
@@ -535,28 +571,30 @@ fn ComposerLeftBar(
 
     view! {
         <div class="flex items-center gap-1.5 max-sm:gap-1 min-w-0 flex-1">
-            <div class="relative max-sm:static inline-flex flex-none">
-                <button
-                    node_ref=attach_trigger_ref
-                    type="button"
-                    aria-haspopup="dialog"
-                    aria-expanded=move || if signals.open_popover.get() == ComposerPopover::Attach { "true" } else { "false" }
-                    aria-label="Attach project file"
-                    title="Attach project file"
-                    class=move || icon_trigger_class(signals.open_popover.get() == ComposerPopover::Attach)
-                    on:click=move |_| toggle_popover(ComposerPopover::Attach)
-                >
-                    <IconPaperclip class="!w-3.5 !h-3.5" />
-                </button>
-                <Show when=move || signals.open_popover.get() == ComposerPopover::Attach>
-                    <AttachFilePopover
-                        project_root=signals.project_root
-                        on_attach=on_attach_file
-                        on_close=close_attach
-                        show_toast=actions.show_toast
-                    />
-                </Show>
-            </div>
+            <input
+                node_ref=file_picker_ref
+                type="file"
+                multiple
+                class="hidden"
+                tabindex="-1"
+                aria-hidden="true"
+                on:change=move |_| attach_picked_files()
+            />
+            <button
+                type="button"
+                aria-label="Attach files"
+                title="Attach files"
+                class="w-8 h-8 rounded-[8px] grid place-items-center bg-hover hover:bg-active hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] text-text-muted hover:text-text-strong flex-none cursor-pointer transition-colors"
+                on:mousedown=move |event| event.prevent_default()
+                on:click=move |_| {
+                    signals.open_popover.set(ComposerPopover::None);
+                    if let Some(picker) = file_picker_ref.get_untracked() {
+                        picker.click();
+                    }
+                }
+            >
+                <IconPaperclip class="!w-3.5 !h-3.5" />
+            </button>
 
             <DictateButton dictation=actions.dictation textarea_ref=textarea_ref />
 
@@ -797,6 +835,7 @@ fn ComposerRightBar(
     is_running: Memo<bool>,
     has_payload: Memo<bool>,
     has_model: Memo<bool>,
+    send_block: Memo<Option<&'static str>>,
     sending: Memo<bool>,
     stopping: ReadSignal<bool>,
     on_send: Callback<()>,
@@ -810,9 +849,14 @@ fn ComposerRightBar(
                     view! {
                         <button
                             type="button"
-                            disabled=move || !has_payload.get() || !has_model.get() || sending.get()
-                            aria-label="Send message"
-                            title="Send message"
+                            disabled=move || {
+                                !has_payload.get()
+                                    || !has_model.get()
+                                    || sending.get()
+                                    || send_block.get().is_some()
+                            }
+                            aria-label=move || send_block.get().unwrap_or("Send message")
+                            title=move || send_block.get().unwrap_or("Send message")
                             class="w-8 h-8 rounded-[8px] grid place-items-center bg-brand text-on-brand hover:opacity-90 disabled:bg-hover disabled:text-text-muted disabled:opacity-55 flex-none cursor-pointer disabled:cursor-default transition-all"
                             on:click=move |_| on_send.run(())
                         >
@@ -841,230 +885,10 @@ fn ComposerRightBar(
     }
 }
 
-const fn icon_trigger_class(expanded: bool) -> &'static str {
-    if expanded {
-        "w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] flex-none cursor-pointer transition-colors"
-    } else {
-        "w-8 h-8 rounded-[8px] grid place-items-center bg-hover hover:bg-active hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] text-text-muted hover:text-text-strong flex-none cursor-pointer transition-colors"
-    }
-}
-
 const fn trigger_class(expanded: bool) -> &'static str {
     if expanded {
         "h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center gap-1.5 max-sm:gap-1 text-[12.5px] max-sm:text-[12px] font-medium text-text-strong bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] whitespace-nowrap min-w-0 max-w-full cursor-pointer transition-colors"
     } else {
         "h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center gap-1.5 max-sm:gap-1 text-[12.5px] max-sm:text-[12px] font-medium text-text bg-hover hover:bg-active hover:text-text-strong hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] whitespace-nowrap min-w-0 max-w-full cursor-pointer transition-colors"
     }
-}
-
-#[component]
-fn AttachFilePopover(
-    project_root: Memo<String>,
-    on_attach: Callback<String>,
-    on_close: Callback<()>,
-    show_toast: Callback<(String, bool)>,
-) -> impl IntoView {
-    let requested_dir = RwSignal::new(project_root.get_untracked());
-    let current_dir = RwSignal::new(project_root.get_untracked());
-    let listing = RwSignal::new(Option::<FsBrowseResponse>::None);
-    let loading = RwSignal::new(true);
-    let req_seq = RwSignal::new(0_u64);
-
-    attach_window_escape(on_close);
-
-    let reset_on_project = Effect::new(move |_| {
-        let root = project_root.get();
-        requested_dir.set(root.clone());
-        current_dir.set(root);
-        listing.set(None);
-    });
-
-    let load_dir = Effect::new(move |_| {
-        let dir = requested_dir.get();
-        let request = req_seq.get_untracked().wrapping_add(1);
-        req_seq.set(request);
-        loading.set(true);
-        spawn_local(async move {
-            let result = api::browse_fs(Some(&dir), false).await;
-            if req_seq.try_get_untracked() != Some(request) {
-                return;
-            }
-            if loading.try_set(false).is_some() {
-                return;
-            }
-            match result {
-                Ok(resp) => {
-                    if current_dir.try_set(resp.current_path.clone()).is_some()
-                        || listing.is_disposed()
-                    {
-                        return;
-                    }
-                    listing.set(Some(resp));
-                }
-                Err(err) => show_toast.run((err.to_string(), true)),
-            }
-        });
-    });
-
-    on_cleanup(move || {
-        reset_on_project.stop();
-        load_dir.stop();
-    });
-
-    let can_go_up = Memo::new(move |_| {
-        let root = normalize_root(&project_root.get());
-        let cur = normalize_root(&current_dir.get());
-        cur.len() > root.len() && cur.starts_with(&root)
-    });
-
-    let relative_dir = Memo::new(move |_| {
-        let root = project_root.get();
-        let cur = current_dir.get();
-        relative_to_root(&root, &cur)
-            .filter(|rel| !rel.is_empty())
-            .unwrap_or_else(|| String::from("."))
-    });
-
-    view! {
-        <div
-            class="absolute bottom-[calc(100%+8px)] left-0 max-sm:left-0 max-sm:right-0 max-sm:w-full w-[min(360px,calc(100vw-32px))] max-h-[320px] z-[60] flex flex-col overflow-hidden rounded-[14px] bg-glass-sheet backdrop-blur-2xl shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border),0_22px_54px_-18px_var(--shade)] motion-safe:animate-rise"
-            role="dialog"
-            aria-label="Attach project file"
-            on:click=move |event| event.stop_propagation()
-        >
-            <div class="flex-none flex items-center gap-2 px-3 py-2 border-b border-divider">
-                <button
-                    type="button"
-                    disabled=move || !can_go_up.get()
-                    aria-label="Parent folder"
-                    title="Parent folder"
-                    class="w-7 h-7 rounded-[7px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong disabled:opacity-35 disabled:cursor-default flex-none cursor-pointer transition-colors"
-                    on:click=move |_| {
-                        if let Some(parent) = listing.with_untracked(|resp| {
-                            resp.as_ref().and_then(|item| item.parent_path.clone())
-                        }) {
-                            let root = normalize_root(&project_root.get_untracked());
-                            if normalize_root(&parent).starts_with(&root) {
-                                requested_dir.set(parent);
-                            }
-                        }
-                    }
-                >
-                    <IconCornerUpLeft class="!w-3.5 !h-3.5" />
-                </button>
-                <span class="flex-1 min-w-0 font-mono text-[12px] text-text-strong truncate">
-                    {move || relative_dir.get()}
-                </span>
-                <button
-                    type="button"
-                    aria-label="Close file picker"
-                    class="w-7 h-7 rounded-[7px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong flex-none cursor-pointer transition-colors"
-                    on:click=move |_| on_close.run(())
-                >
-                    <IconClose class="!w-3.5 !h-3.5" />
-                </button>
-            </div>
-
-            <div class="flex-1 min-h-0 overflow-y-auto p-1.5 flex flex-col gap-0.5">
-                {move || {
-                    let current = listing.get();
-                    render_fs_entries(
-                        loading.get(),
-                        current.as_ref(),
-                        &project_root.get(),
-                        requested_dir,
-                        on_attach,
-                    )
-                }}
-            </div>
-        </div>
-    }
-}
-
-fn render_fs_entries(
-    loading: bool,
-    listing: Option<&FsBrowseResponse>,
-    root: &str,
-    requested_dir: RwSignal<String>,
-    on_attach: Callback<String>,
-) -> AnyView {
-    if loading {
-        return view! {
-            <div class="py-6 flex items-center justify-center gap-2 text-[12.5px] text-text-muted">
-                <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" />
-                <span>"Loading files…"</span>
-            </div>
-        }
-        .into_any();
-    }
-    let Some(entries) = listing.map(|item| &item.entries) else {
-        return view! {
-            <div class="py-6 text-center text-[12.5px] text-text-muted">
-                "No files in this directory"
-            </div>
-        }
-        .into_any();
-    };
-    if entries.is_empty() {
-        return view! {
-            <div class="py-6 text-center text-[12.5px] text-text-muted">
-                "No files in this directory"
-            </div>
-        }
-        .into_any();
-    }
-    entries
-        .iter()
-        .filter(|entry| entry.kind != FsEntryKind::Unknown)
-        .map(|entry| {
-            let is_dir = entry.kind == FsEntryKind::Directory;
-            let entry_path = entry.path.clone();
-            let rel = relative_to_root(root, &entry.path).unwrap_or_else(|| entry.name.clone());
-            let name = entry.name.clone();
-            view! {
-                <button
-                    type="button"
-                    class="w-full min-h-8 px-2.5 py-1.5 rounded-[8px] flex items-center gap-2 text-left text-[12.5px] text-text hover:bg-hover hover:text-text-strong cursor-pointer transition-colors min-w-0"
-                    on:click=move |_| {
-                        if is_dir {
-                            requested_dir.set(entry_path.clone());
-                        } else {
-                            on_attach.run(rel.clone());
-                        }
-                    }
-                >
-                    {if is_dir {
-                        view! { <IconFolder class="!w-3.5 !h-3.5 text-text-muted flex-none" /> }.into_any()
-                    } else {
-                        view! { <IconFileText class="!w-3.5 !h-3.5 text-text-muted flex-none" /> }.into_any()
-                    }}
-                    <span class="flex-1 min-w-0 font-mono text-[12px] truncate">{name}</span>
-                </button>
-            }
-        })
-        .collect_view()
-        .into_any()
-}
-
-fn normalize_root(path: &str) -> String {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        String::from("/")
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-fn relative_to_root(root: &str, full: &str) -> Option<String> {
-    let norm_root = normalize_root(root);
-    let norm_full = normalize_root(full);
-    if norm_full == norm_root {
-        return Some(String::new());
-    }
-    let prefix = if norm_root == "/" {
-        String::from("/")
-    } else {
-        format!("{norm_root}/")
-    };
-    norm_full.strip_prefix(&prefix).map(str::to_owned)
 }

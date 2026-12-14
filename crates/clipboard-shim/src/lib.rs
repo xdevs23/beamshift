@@ -32,7 +32,7 @@ const CONFIG_ENV_VAR: &str = "BEAMSHIFT_CLIPBOARD_CONFIG";
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_READ_TIMEOUT: Duration = Duration::from_secs(40);
 const FILE_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
-const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 512;
 const MAX_POLL_BODY_BYTES: u64 = 1024 * 1024;
@@ -219,7 +219,7 @@ pub fn stream_get<W: Write>(
         .and_then(|()| stream.flush())
         .map_err(|source| ShimError::Io { source })?;
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, stream);
     let head = read_response_head(&mut reader)?;
 
     if head.status == 204 {
@@ -785,7 +785,7 @@ fn decode_chunked_stream<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut TrackingWriter<'_, W>,
 ) -> Result<(), ShimError> {
-    let mut buf = [0_u8; STREAM_CHUNK_BYTES];
+    let mut buf = vec![0_u8; STREAM_CHUNK_BYTES];
     loop {
         let mut size_line = String::new();
         let read = reader
@@ -832,7 +832,7 @@ fn copy_exact_stream<R: Read, W: Write>(
     writer: &mut TrackingWriter<'_, W>,
     mut remaining: u64,
 ) -> Result<(), ShimError> {
-    let mut buf = [0_u8; STREAM_CHUNK_BYTES];
+    let mut buf = vec![0_u8; STREAM_CHUNK_BYTES];
     while remaining > 0 {
         let want =
             usize::try_from(remaining.min(STREAM_CHUNK_BYTES as u64)).unwrap_or(STREAM_CHUNK_BYTES);
@@ -852,7 +852,7 @@ fn copy_until_eof<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut TrackingWriter<'_, W>,
 ) -> Result<(), ShimError> {
-    let mut buf = [0_u8; STREAM_CHUNK_BYTES];
+    let mut buf = vec![0_u8; STREAM_CHUNK_BYTES];
     loop {
         let n = reader
             .read(&mut buf)
@@ -870,7 +870,7 @@ fn write_chunked_body<W: Write, R: Read>(
     reader: &mut R,
     trim_newline: bool,
 ) -> Result<(), ShimError> {
-    let mut buf = [0_u8; STREAM_CHUNK_BYTES];
+    let mut buf = vec![0_u8; STREAM_CHUNK_BYTES];
     let mut tail = Vec::<u8>::with_capacity(2);
     loop {
         let n = reader

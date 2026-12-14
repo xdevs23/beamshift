@@ -5,7 +5,7 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use beamshift_clipboard_shim::{load_config, percent_encode, stream_get};
+use beamshift_clipboard_shim::{STREAM_CHUNK_BYTES, load_config, percent_encode, stream_get};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PasteAction {
@@ -63,7 +63,7 @@ fn main() -> ExitCode {
         String::from("/paste")
     };
 
-    let mut stdout = io::stdout().lock();
+    let mut stdout = io::BufWriter::with_capacity(STREAM_CHUNK_BYTES, io::stdout().lock());
     match stream_get(&config, &sub_path, &mut stdout) {
         Ok(outcome) => {
             let is_text = list_types
@@ -72,13 +72,20 @@ fn main() -> ExitCode {
                     .content_type
                     .to_ascii_lowercase()
                     .starts_with("text/");
-            if !args.no_newline
+            let finish_result = if !args.no_newline
                 && is_text
                 && outcome.bytes_written > 0
                 && outcome.last_byte != Some(b'\n')
             {
-                let _nl = stdout.write_all(b"\n");
-                let _flushed = stdout.flush();
+                stdout.write_all(b"\n").and_then(|()| stdout.flush())
+            } else {
+                stdout.flush()
+            };
+            if let Err(err) = finish_result {
+                if writeln!(io::stderr(), "wl-paste: {err}").is_err() {
+                    return ExitCode::FAILURE;
+                }
+                return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
         }

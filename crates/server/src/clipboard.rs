@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::private_files::{create_private_dir, write_private_file};
 use crate::routes::ServerContext;
 
-const STREAM_PIPE_CAPACITY: usize = 4;
+const STREAM_PIPE_CAPACITY: usize = 32;
 const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(12);
 const HEADER_CLIPBOARD_STATUS: &str = "x-beamshift-clipboard-status";
 const HEADER_CLIPBOARD_ERROR: &str = "x-beamshift-clipboard-error";

@@ -6,6 +6,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use axum::http::StatusCode;
+use beamshift_confined_fs::{ConfinedPathError, ConfinedRoot};
 use beamshift_core::board_draft::validate_stored_file_name;
 use beamshift_core::project::ProjectId;
 use tokio::io::AsyncWriteExt;
@@ -236,22 +237,25 @@ pub fn resolve_managed_draft_path(
         .map_err(|_| (StatusCode::FORBIDDEN, "Invalid draft file name."))?;
     let project_dir = project_drafts_dir(data_dir, project_id)
         .ok_or((StatusCode::FORBIDDEN, "Invalid draft project directory."))?;
-    let canonical_dir = fs::canonicalize(&project_dir)
+    let root = ConfinedRoot::open(&project_dir)
         .map_err(|_| (StatusCode::NOT_FOUND, "Draft file not found."))?;
-    let candidate = canonical_dir.join(safe_name);
-    let link_meta = fs::symlink_metadata(&candidate)
-        .map_err(|_| (StatusCode::NOT_FOUND, "Draft file not found."))?;
-    if link_meta.file_type().is_symlink() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Draft file cannot be a symbolic link.",
-        ));
-    }
-    let canonical_target = fs::canonicalize(&candidate)
-        .map_err(|_| (StatusCode::NOT_FOUND, "Draft file not found."))?;
-    if !canonical_target.starts_with(&canonical_dir)
-        || canonical_target.parent() != Some(canonical_dir.as_path())
-    {
+    let canonical_target = root
+        .resolve_regular_file_nofollow(Path::new(safe_name))
+        .map_err(|err| match err {
+            ConfinedPathError::Symlink => (
+                StatusCode::FORBIDDEN,
+                "Draft file cannot be a symbolic link.",
+            ),
+            ConfinedPathError::OutsideRoot => (
+                StatusCode::FORBIDDEN,
+                "Draft file is outside the managed drafts directory.",
+            ),
+            ConfinedPathError::NotRegular => {
+                (StatusCode::BAD_REQUEST, "Path is not a regular file.")
+            }
+            _ => (StatusCode::NOT_FOUND, "Draft file not found."),
+        })?;
+    if canonical_target.parent() != Some(root.as_path()) {
         return Err((
             StatusCode::FORBIDDEN,
             "Draft file is outside the managed drafts directory.",
@@ -315,15 +319,15 @@ pub fn remove_managed_draft_file(data_dir: &Path, project_id: &ProjectId, stored
         );
         return;
     };
-    let canonical_dir = match fs::canonicalize(&project_dir) {
-        Ok(dir) => dir,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+    let root = match ConfinedRoot::open(&project_dir) {
+        Ok(root) => root,
+        Err(ConfinedPathError::NotFound) => return,
         Err(err) => {
             warn!(path = %project_dir.display(), %err, "failed to resolve managed drafts directory");
             return;
         }
     };
-    let target = canonical_dir.join(safe_name);
+    let target = root.as_path().join(safe_name);
     if let Err(err) = fs::remove_file(&target)
         && err.kind() != io::ErrorKind::NotFound
     {
@@ -340,32 +344,17 @@ pub fn remove_project_drafts_dir(data_dir: &Path, project_id: &ProjectId) {
         return;
     };
     let drafts_root = data_dir.join(DRAFTS_DIR_NAME);
-    let canonical_root = match fs::canonicalize(&drafts_root) {
-        Ok(dir) => dir,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+    let root = match ConfinedRoot::open(&drafts_root) {
+        Ok(root) => root,
+        Err(ConfinedPathError::NotFound) => return,
         Err(err) => {
             warn!(path = %drafts_root.display(), %err, "failed to resolve managed drafts root directory");
             return;
         }
     };
-    let candidate = canonical_root.join(safe_project);
-    let meta = match fs::symlink_metadata(&candidate) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
-        Err(err) => {
-            warn!(path = %candidate.display(), %err, "failed to inspect project drafts directory");
-            return;
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        warn!(
-            path = %candidate.display(),
-            "refusing to remove project drafts path that is not a real directory"
-        );
-        return;
-    }
-    match fs::canonicalize(&candidate) {
-        Ok(resolved) if resolved == candidate && resolved.starts_with(&canonical_root) => {
+    let candidate = root.as_path().join(safe_project);
+    match root.resolve_dir_nofollow(Path::new(safe_project)) {
+        Ok(resolved) if resolved == candidate => {
             if let Err(err) = fs::remove_dir_all(&resolved)
                 && err.kind() != io::ErrorKind::NotFound
             {
@@ -375,13 +364,26 @@ pub fn remove_project_drafts_dir(data_dir: &Path, project_id: &ProjectId) {
         Ok(resolved) => {
             warn!(
                 path = %resolved.display(),
-                root = %canonical_root.display(),
+                root = %root.as_path().display(),
                 "refusing to remove project drafts directory outside managed drafts root"
             );
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(ConfinedPathError::NotFound) => {}
+        Err(ConfinedPathError::Symlink | ConfinedPathError::NotDirectory) => {
+            warn!(
+                path = %candidate.display(),
+                "refusing to remove project drafts path that is not a real directory"
+            );
+        }
+        Err(ConfinedPathError::OutsideRoot) => {
+            warn!(
+                path = %candidate.display(),
+                root = %root.as_path().display(),
+                "refusing to remove project drafts directory outside managed drafts root"
+            );
+        }
         Err(err) => {
-            warn!(path = %candidate.display(), %err, "failed to canonicalize project drafts directory");
+            warn!(path = %candidate.display(), %err, "failed to resolve project drafts directory");
         }
     }
 }

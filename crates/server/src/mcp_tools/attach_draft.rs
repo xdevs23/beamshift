@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use beamshift_confined_fs::{
-    ConfinedOpenError, OpenRegularFileError, open_confined_regular_file, open_regular_file,
+    ConfinedOpenError, ConfinedPathError, ConfinedRoot, OpenRegularFileError,
+    open_confined_regular_file, open_regular_file,
 };
 use beamshift_core::board::{BoardStore, TaskId};
 use beamshift_core::board_draft::{
@@ -132,15 +132,9 @@ pub(super) async fn handle_attach_draft(
             )
             .await?
         }
-        DraftSource::Local { canonical_root } => {
-            copy_draft_from_local_project(
-                context,
-                &project.id,
-                canonical_root,
-                &parsed_path,
-                managed_name,
-            )
-            .await?
+        DraftSource::Local { root } => {
+            copy_draft_from_local_project(context, &project.id, root, &parsed_path, managed_name)
+                .await?
         }
         DraftSource::ManagerWorkspace { workspace_dir } => {
             copy_draft_from_manager_workspace(
@@ -175,7 +169,7 @@ enum DraftSource {
         vm_workdir: Option<PathBuf>,
     },
     Local {
-        canonical_root: PathBuf,
+        root: ConfinedRoot,
     },
     ManagerWorkspace {
         workspace_dir: PathBuf,
@@ -186,7 +180,7 @@ impl DraftSource {
     fn display_base(&self) -> Option<&Path> {
         match self {
             Self::Vm { vm_workdir, .. } => vm_workdir.as_deref(),
-            Self::Local { canonical_root } => Some(canonical_root.as_path()),
+            Self::Local { root } => Some(root.as_path()),
             Self::ManagerWorkspace { workspace_dir } => Some(workspace_dir.as_path()),
         }
     }
@@ -340,14 +334,14 @@ async fn resolve_draft_source(
                             DraftFileError::LocalRootUnavailable,
                         ));
                     }
-                    let root_path = project.root_path.clone();
-                    let canonical_root = task::spawn_blocking(move || fs::canonicalize(&root_path))
+                    let root_path = PathBuf::from(&project.root_path);
+                    let root = task::spawn_blocking(move || ConfinedRoot::open(&root_path))
                         .await
                         .map_err(ToolCallError::StorageJoin)?
                         .map_err(|_| {
                             ToolCallError::DraftFile(DraftFileError::LocalRootUnavailable)
                         })?;
-                    Ok(DraftSource::Local { canonical_root })
+                    Ok(DraftSource::Local { root })
                 }
             }
         }
@@ -477,7 +471,7 @@ async fn copy_draft_from_vm(
 async fn copy_draft_from_local_project(
     context: &ServerContext,
     project_id: &ProjectId,
-    canonical_root: PathBuf,
+    root: ConfinedRoot,
     source: &ParsedSourcePath,
     managed_name: ManagedDraftName,
 ) -> Result<DraftFileGuard, ToolCallError> {
@@ -488,29 +482,24 @@ async fn copy_draft_from_local_project(
 
     task::spawn_blocking(move || {
         let candidate = match normalized_rel.as_deref() {
-            Some(rel) => canonical_root.join(rel),
-            None => PathBuf::from(&raw),
+            Some(rel) => rel,
+            None => Path::new(&raw),
         };
-        let link_meta = fs::symlink_metadata(&candidate).map_err(|err| {
-            if err.kind() == io::ErrorKind::NotFound {
-                ToolCallError::DraftFile(DraftFileError::NotFound)
-            } else {
-                ToolCallError::DraftFile(DraftFileError::ReadIo(err))
-            }
-        })?;
-        if link_meta.file_type().is_symlink() {
-            return Err(ToolCallError::DraftFile(DraftFileError::Symlink));
-        }
-        let canonical_target = fs::canonicalize(&candidate).map_err(|err| {
-            if err.kind() == io::ErrorKind::NotFound {
-                ToolCallError::DraftFile(DraftFileError::NotFound)
-            } else {
-                ToolCallError::DraftFile(DraftFileError::ReadIo(err))
-            }
-        })?;
-        if !canonical_target.starts_with(&canonical_root) {
-            return Err(ToolCallError::DraftFile(DraftFileError::OutsideProject));
-        }
+        let canonical_target = root
+            .resolve_regular_file_nofollow(candidate)
+            .map_err(|err| match err {
+                ConfinedPathError::NotFound => ToolCallError::DraftFile(DraftFileError::NotFound),
+                ConfinedPathError::Symlink => ToolCallError::DraftFile(DraftFileError::Symlink),
+                ConfinedPathError::OutsideRoot => {
+                    ToolCallError::DraftFile(DraftFileError::OutsideProject)
+                }
+                ConfinedPathError::NotRegular | ConfinedPathError::NotDirectory => {
+                    ToolCallError::DraftFile(DraftFileError::NotRegular)
+                }
+                ConfinedPathError::PermissionDenied(io_err) | ConfinedPathError::Io(io_err) => {
+                    ToolCallError::DraftFile(DraftFileError::ReadIo(io_err))
+                }
+            })?;
 
         let (mut file, meta) =
             open_regular_file(&canonical_target, true).map_err(|err| match err {
@@ -606,15 +595,19 @@ fn resolve_confined_absolute_relative(
     if let Ok(stripped) = candidate.strip_prefix(workspace_dir) {
         return Ok(stripped.to_path_buf());
     }
-    let canonical_root = fs::canonicalize(workspace_dir).map_err(|io_err| {
-        if io_err.kind() == io::ErrorKind::NotFound {
+    let root = ConfinedRoot::open(workspace_dir).map_err(|err| match err {
+        ConfinedPathError::NotFound | ConfinedPathError::NotDirectory => {
             ToolCallError::DraftFile(DraftFileError::LocalRootUnavailable)
-        } else {
+        }
+        ConfinedPathError::PermissionDenied(io_err) | ConfinedPathError::Io(io_err) => {
             ToolCallError::DraftFile(DraftFileError::ReadIo(io_err))
         }
+        ConfinedPathError::NotRegular
+        | ConfinedPathError::OutsideRoot
+        | ConfinedPathError::Symlink => ToolCallError::DraftFile(DraftFileError::OutsideProject),
     })?;
     candidate
-        .strip_prefix(&canonical_root)
+        .strip_prefix(root.as_path())
         .map(Path::to_path_buf)
         .map_err(|_| ToolCallError::DraftFile(DraftFileError::OutsideProject))
 }

@@ -10,6 +10,7 @@ use std::iter;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
+use beamshift_confined_fs::{resolve_existing_path, resolve_with_existing_parent};
 use beamshift_contracts::ScratchSummary;
 use beamshift_core::terminal::ScratchSession;
 use tracing::warn;
@@ -166,7 +167,7 @@ impl ProjectRoots {
                 .into_iter()
                 .flat_map(|root_path| {
                     let spelled = PathBuf::from(root_path);
-                    let resolved = fs::canonicalize(&spelled).ok();
+                    let resolved = resolve_existing_path(&spelled).ok();
                     iter::once(spelled).chain(resolved)
                 })
                 .collect(),
@@ -222,9 +223,9 @@ pub fn identify_scratch_dir(path: &Path, project_roots: &ProjectRoots) -> Option
         return None;
     };
     let name = file_name.to_str()?;
-    let parent = fs::canonicalize(path.parent()?).ok()?;
+    let resolved = resolve_with_existing_parent(path)?;
     let dir = root.join(name);
-    (parent == root && !project_roots.holds_project_inside(&dir)).then(|| ScratchSession {
+    (resolved == dir && !project_roots.holds_project_inside(&dir)).then(|| ScratchSession {
         name: name.to_owned(),
         dir,
     })
@@ -364,7 +365,7 @@ fn inspect_scratch_root(root: &Path, uid: u32) -> Result<Option<Metadata>, Scrat
 }
 
 fn resolve_scratch_root(root: PathBuf) -> Result<PathBuf, ScratchError> {
-    fs::canonicalize(&root).map_err(|source| ScratchError::ResolveRoot { root, source })
+    resolve_existing_path(&root).map_err(|source| ScratchError::ResolveRoot { root, source })
 }
 
 fn try_create_session_dir(root: &Path, name: &str) -> Result<Option<ScratchSession>, ScratchError> {

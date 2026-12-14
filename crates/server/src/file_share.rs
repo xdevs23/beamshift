@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use beamshift_actor::lock_unpoison;
+use beamshift_confined_fs::ConfinedRoot;
 use beamshift_contracts::{ApiErrorResponse, CreateFileShareLinkRequest, FileShareLinkResponse};
 use beamshift_core::project::{ProjectSourceKind, ProjectStore};
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner};
@@ -26,9 +26,10 @@ use tokio::task;
 use tracing::{error, warn};
 
 use crate::files_api::{
-    RedirectTarget, RegisteredFile, canonicalize_regular_file, encode_segment, path_basename,
-    resolve_file_under_root, resolve_project_file_path, resolve_registered_file, resolve_tab_cwd,
-    resolve_worktree_file_path, stream_from_vm_token, stream_local_file, text_response,
+    RedirectTarget, RegisteredFile, encode_segment, path_basename, resolve_file_under_root,
+    resolve_local_regular_file, resolve_project_file_path, resolve_registered_file,
+    resolve_tab_cwd, resolve_worktree_file_path, stream_from_vm_token, stream_local_file,
+    text_response,
 };
 use crate::http_ranges::set_header;
 use crate::routes::ServerContext;
@@ -574,19 +575,19 @@ fn confine_file_to_roots(
     raw_path: &str,
     allowed_roots: &[PathBuf],
 ) -> Result<(PathBuf, PathBuf, String), (StatusCode, &'static str)> {
-    let canonical_target = canonicalize_regular_file(raw_path)?;
+    let canonical_target = resolve_local_regular_file(raw_path)?;
     let mut best_match: Option<(usize, PathBuf, PathBuf)> = None;
     for root in allowed_roots {
-        let Ok(canonical_root) = fs::canonicalize(root) else {
+        let Ok(confined_root) = ConfinedRoot::open(root) else {
             continue;
         };
-        if let Ok(rel) = canonical_target.strip_prefix(&canonical_root) {
-            let depth = canonical_root.components().count();
+        if let Ok(rel) = canonical_target.strip_prefix(confined_root.as_path()) {
+            let depth = confined_root.as_path().components().count();
             if best_match
                 .as_ref()
                 .is_none_or(|(best_depth, _, _)| depth > *best_depth)
             {
-                best_match = Some((depth, canonical_root, rel.to_path_buf()));
+                best_match = Some((depth, confined_root.into_path_buf(), rel.to_path_buf()));
             }
         }
     }

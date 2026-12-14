@@ -16,7 +16,10 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use beamshift_confined_fs::OpenRegularFileError;
+use beamshift_confined_fs::{
+    ConfinedPathError, ConfinedRoot, OpenRegularFileError, resolve_existing_path,
+    resolve_existing_regular_file,
+};
 use beamshift_contracts::{
     CheckPathsRequest, CheckPathsResponse, MAX_CHECK_PATH_BYTES, MAX_CHECK_PATHS_BATCH,
     MAX_CHECK_PATHS_TOTAL_BYTES, ResolvedPathEntry,
@@ -141,16 +144,13 @@ fn map_open_regular_file_error(
     }
 }
 
-pub(crate) fn canonicalize_regular_file(
+pub(crate) fn resolve_local_regular_file(
     raw_path: &str,
 ) -> Result<PathBuf, (StatusCode, &'static str)> {
-    let canonical =
-        fs::canonicalize(raw_path).map_err(|_| (StatusCode::NOT_FOUND, "File not found."))?;
-    let meta = fs::metadata(&canonical).map_err(|_| (StatusCode::NOT_FOUND, "File not found."))?;
-    if !meta.is_file() {
-        return Err((StatusCode::BAD_REQUEST, "Path is not a regular file."));
-    }
-    Ok(canonical)
+    resolve_existing_regular_file(Path::new(raw_path)).map_err(|err| match err {
+        ConfinedPathError::NotRegular => (StatusCode::BAD_REQUEST, "Path is not a regular file."),
+        _ => (StatusCode::NOT_FOUND, "File not found."),
+    })
 }
 
 pub(crate) fn path_basename(path: &Path) -> &str {
@@ -366,15 +366,9 @@ fn check_host_paths(cwd: Option<&str>, paths: &[String]) -> Vec<ResolvedPathEntr
             };
             base.join(raw)
         };
-        let Ok(canonical) = fs::canonicalize(&candidate) else {
+        let Ok(canonical) = resolve_existing_regular_file(&candidate) else {
             continue;
         };
-        let Ok(meta) = fs::metadata(&canonical) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
         if let Some(resolved) = canonical.to_str() {
             existing.push(ResolvedPathEntry {
                 raw: raw.clone(),
@@ -575,8 +569,8 @@ async fn try_stream_from_host_tab(
     if tab.kind != TabKind::Local {
         return None;
     }
-    let target = path.to_owned();
-    let canonical = task::spawn_blocking(move || fs::canonicalize(&target))
+    let target = PathBuf::from(path);
+    let canonical = task::spawn_blocking(move || resolve_existing_path(&target))
         .await
         .ok()?;
     let Ok(canonical_target) = canonical else {
@@ -828,11 +822,11 @@ fn consider_redirect_root(
     root_path: &str,
     target: impl FnOnce() -> RedirectTarget,
 ) {
-    let Ok(canonical_root) = fs::canonicalize(root_path) else {
+    let Ok(root) = ConfinedRoot::open(Path::new(root_path)) else {
         return;
     };
-    if let Ok(rel) = canonical_target.strip_prefix(&canonical_root) {
-        let depth = canonical_root.components().count();
+    if let Ok(rel) = canonical_target.strip_prefix(root.as_path()) {
+        let depth = root.as_path().components().count();
         if best_match
             .as_ref()
             .is_none_or(|(best_depth, _, _)| depth > *best_depth)
@@ -846,7 +840,7 @@ pub(crate) fn resolve_registered_file(
     store: &SqliteStore,
     raw_path: &str,
 ) -> Result<RegisteredFile, (StatusCode, &'static str)> {
-    let canonical_target = canonicalize_regular_file(raw_path)?;
+    let canonical_target = resolve_local_regular_file(raw_path)?;
 
     let projects = store.list_projects().map_err(|_| {
         (
@@ -953,22 +947,20 @@ pub(crate) fn resolve_file_under_root(
     root_path: impl AsRef<Path>,
     rel: &Path,
 ) -> Result<PathBuf, (StatusCode, &'static str)> {
-    let canonical_root = fs::canonicalize(root_path.as_ref()).map_err(|_| {
+    let root = ConfinedRoot::open(root_path.as_ref()).map_err(|_| {
         (
             StatusCode::NOT_FOUND,
             "Project directory is not available on the server.",
         )
     })?;
-    let candidate = canonical_root.join(rel);
-    let canonical_target =
-        fs::canonicalize(&candidate).map_err(|_| (StatusCode::NOT_FOUND, "File not found."))?;
-    if !canonical_target.starts_with(&canonical_root) {
-        return Err((
+    root.resolve_regular_file(rel).map_err(|err| match err {
+        ConfinedPathError::OutsideRoot => (
             StatusCode::FORBIDDEN,
             "File is outside the project directory.",
-        ));
-    }
-    Ok(canonical_target)
+        ),
+        ConfinedPathError::NotRegular => (StatusCode::BAD_REQUEST, "Path is not a regular file."),
+        _ => (StatusCode::NOT_FOUND, "File not found."),
+    })
 }
 
 pub(crate) fn resolve_project_file_path(

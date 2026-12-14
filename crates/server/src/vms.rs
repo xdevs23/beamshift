@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use beamshift_confined_fs::resolve_existing_path;
 use beamshift_contracts::{RunningVmSummary, ScratchSummary, VmCatalogResponse, VmEntrypoint};
 use beamshift_core::host_shell::host_shell_name;
 use beamshift_isolated_vm::{LiveVmEntry, read_live_vm_entries, scan_live_vm_entries};
@@ -130,11 +131,11 @@ fn path_matches_any(actual: &str, allowed: &[String]) -> bool {
     if actual.is_empty() {
         return false;
     }
-    let canonical_actual = fs::canonicalize(actual).ok();
+    let resolved_actual = resolve_existing_path(Path::new(actual)).ok();
     allowed.iter().any(|candidate| {
         let candidate = candidate.trim();
         !candidate.is_empty()
-            && fs_browse::paths_match(actual, canonical_actual.as_deref(), candidate)
+            && fs_browse::paths_match(actual, resolved_actual.as_deref(), candidate)
     })
 }
 

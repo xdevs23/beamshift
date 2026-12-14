@@ -8,7 +8,6 @@ mod session_copy;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -17,6 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use beamshift_actor::lock_unpoison;
+use beamshift_confined_fs::{ConfinedPathError, ConfinedRoot};
 use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_core::manager_session::{ManagerSessionStore, VmId};
@@ -1433,37 +1433,34 @@ pub(crate) fn validate_project_mount_dir(project_dir: &Path, data_dir: &Path) ->
         );
         return None;
     }
-    let canon_project = match fs::canonicalize(project_dir) {
-        Ok(path) => path,
+    let project_root = match ConfinedRoot::open(project_dir) {
+        Ok(root) => root,
+        Err(ConfinedPathError::NotDirectory) => return None,
         Err(err) => {
             debug!(
                 path = %project_dir.display(),
                 %err,
-                "skipping local project mount because path could not be canonicalized"
+                "skipping local project mount because path could not be resolved"
             );
             return None;
         }
     };
-    if !canon_project.is_dir() {
-        return None;
-    }
-    if path_has_control_chars(&canon_project) {
+    if path_has_control_chars(project_root.as_path()) {
         warn!(
-            path = %canon_project.display(),
-            "refusing to mount canonical local project directory with control characters"
+            path = %project_root.as_path().display(),
+            "refusing to mount resolved local project directory with control characters"
         );
         return None;
     }
-    let canon_data = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    if canon_project.starts_with(&canon_data) || canon_data.starts_with(&canon_project) {
+    if project_root.contains_or_overlaps(data_dir) {
         warn!(
-            project_dir = %canon_project.display(),
-            data_dir = %canon_data.display(),
+            project_dir = %project_root.as_path().display(),
+            data_dir = %data_dir.display(),
             "refusing to mount local project directory overlapping Beamshift data directory"
         );
         return None;
     }
-    Some(canon_project)
+    Some(project_root.into_path_buf())
 }
 
 fn validate_git_mount_dir(git_dir: &Path) -> Option<PathBuf> {
@@ -1481,28 +1478,26 @@ fn validate_git_mount_dir(git_dir: &Path) -> Option<PathBuf> {
         );
         return None;
     }
-    let canon_git = match fs::canonicalize(git_dir) {
-        Ok(path) => path,
+    let git_root = match ConfinedRoot::open(git_dir) {
+        Ok(root) => root,
+        Err(ConfinedPathError::NotDirectory) => return None,
         Err(err) => {
             debug!(
                 path = %git_dir.display(),
                 %err,
-                "skipping project git mount because path could not be canonicalized"
+                "skipping project git mount because path could not be resolved"
             );
             return None;
         }
     };
-    if !canon_git.is_dir() {
-        return None;
-    }
-    if path_has_control_chars(&canon_git) {
+    if path_has_control_chars(git_root.as_path()) {
         warn!(
-            path = %canon_git.display(),
-            "refusing to mount canonical project git directory with control characters"
+            path = %git_root.as_path().display(),
+            "refusing to mount resolved project git directory with control characters"
         );
         return None;
     }
-    Some(canon_git)
+    Some(git_root.into_path_buf())
 }
 
 async fn has_running_vm_for_workdir(workspace_dir: &Path) -> bool {

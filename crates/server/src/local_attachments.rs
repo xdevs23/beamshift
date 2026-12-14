@@ -7,6 +7,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use axum::body::Body;
+use beamshift_confined_fs::resolve_existing_path;
 use beamshift_core::terminal::TabId;
 use futures_util::StreamExt;
 use tokio::fs::{self, File, OpenOptions};
@@ -84,7 +85,7 @@ impl LocalAttachmentStore {
                 path: root.clone(),
                 source,
             })?;
-        let root = std::fs::canonicalize(&root)
+        let root = resolve_existing_path(&root)
             .map_err(|source| LocalAttachmentError::ResolveDirectory { path: root, source })?;
         Ok(Self { root })
     }

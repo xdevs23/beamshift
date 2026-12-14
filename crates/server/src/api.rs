@@ -10,6 +10,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use beamshift_confined_fs::{paths_equivalent, resolve_existing_path};
 use beamshift_contracts::{
     ApiErrorResponse, CreateDirectoryRequest, CreateDirectoryResponse, CreateProjectRequest,
     FsBrowseResponse, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
@@ -956,16 +957,16 @@ async fn verify_project_vm(
                 "VM project path is unavailable.",
             ));
         };
-        let canonical_vm = std::fs::canonicalize(&vm_path).map_err(|_| {
+        let resolved_vm = resolve_existing_path(FsPath::new(&vm_path)).map_err(|_| {
             ApiError::forbidden("vm_project_mismatch", "VM does not belong to this project.")
         })?;
         match project_owned.source_kind {
             ProjectSourceKind::Local => {
-                let canonical_project =
-                    std::fs::canonicalize(&project_owned.root_path).map_err(|_| {
+                let resolved_project = resolve_existing_path(FsPath::new(&project_owned.root_path))
+                    .map_err(|_| {
                         ApiError::forbidden("vm_project_mismatch", "Project path is unavailable.")
                     })?;
-                if canonical_vm != canonical_project {
+                if resolved_vm != resolved_project {
                     return Err(ApiError::forbidden(
                         "vm_project_mismatch",
                         "VM does not belong to this project.",
@@ -976,10 +977,9 @@ async fn verify_project_vm(
                 let worktrees = store
                     .list_worktrees(&project_owned.id)
                     .map_err(ApiError::from_store)?;
-                let matched = worktrees.into_iter().find(|worktree| {
-                    std::fs::canonicalize(&worktree.path)
-                        .is_ok_and(|canonical_wt| canonical_wt == canonical_vm)
-                });
+                let matched = worktrees
+                    .into_iter()
+                    .find(|worktree| paths_equivalent(FsPath::new(&worktree.path), &resolved_vm));
                 let Some(worktree) = matched else {
                     return Err(ApiError::forbidden(
                         "vm_project_mismatch",

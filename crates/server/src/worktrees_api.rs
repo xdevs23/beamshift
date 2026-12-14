@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
+use beamshift_confined_fs::resolve_existing_path;
 use beamshift_contracts::{CreateWorktreeRequest, ProjectWorktreeRecord};
 use beamshift_core::project::{Project, ProjectId, ProjectStore};
 use beamshift_core::terminal::{TabMeta, TabState};
@@ -481,7 +481,7 @@ fn worktree_has_active_session(
     live_tabs: &[TabMeta],
     store: &SqliteStore,
 ) -> Result<bool, ApiError> {
-    let target_canonical = fs::canonicalize(worktree_path).ok();
+    let target_resolved = resolve_existing_path(Path::new(worktree_path)).ok();
     let has_tab = live_tabs.iter().any(|tab| {
         if matches!(tab.state, TabState::Exited { .. }) {
             return false;
@@ -489,7 +489,7 @@ fn worktree_has_active_session(
         let Some(workdir) = tab.workdir.as_deref() else {
             return false;
         };
-        fs_browse::paths_match(worktree_path, target_canonical.as_deref(), workdir)
+        fs_browse::paths_match(worktree_path, target_resolved.as_deref(), workdir)
     });
     if has_tab {
         return Ok(true);

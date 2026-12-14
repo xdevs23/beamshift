@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use beamshift_confined_fs::{ConfinedPathError, ConfinedRoot, resolve_or_keep};
 use beamshift_core::project::ProjectId;
 use beamshift_core::worktree::WorktreeId;
 use tracing::warn;
@@ -201,13 +202,10 @@ impl Error for GitRepoError {
 }
 
 pub fn managed_storage_dirs(data_dir: &Path) -> [PathBuf; 2] {
-    let base = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let base = resolve_or_keep(data_dir.to_path_buf());
     let repos = base.join(REPOS_DIR_NAME);
     let worktrees = base.join(WORKTREES_DIR_NAME);
-    [
-        fs::canonicalize(&repos).unwrap_or(repos),
-        fs::canonicalize(&worktrees).unwrap_or(worktrees),
-    ]
+    [resolve_or_keep(repos), resolve_or_keep(worktrees)]
 }
 
 pub fn validate_remote_url(raw: &str) -> Result<String, GitRepoError> {
@@ -288,7 +286,7 @@ pub fn init_bare_repo(
         cleanup_dir_best_effort(&bare_path);
         return Err(err);
     }
-    Ok(canonicalize_or_keep(bare_path))
+    Ok(resolve_or_keep(bare_path))
 }
 
 fn init_and_seed_bare_repo(bare_path: &Path, branch: &str) -> Result<(), GitRepoError> {
@@ -360,7 +358,7 @@ pub fn clone_bare_repo(
         return Err(err);
     }
 
-    Ok(canonicalize_or_keep(bare_path))
+    Ok(resolve_or_keep(bare_path))
 }
 
 pub fn create_worktree(
@@ -409,7 +407,7 @@ pub fn create_worktree(
         return Err(err);
     }
 
-    Ok(canonicalize_or_keep(wt_path))
+    Ok(resolve_or_keep(wt_path))
 }
 
 pub fn inspect_worktree(
@@ -572,18 +570,15 @@ pub fn remove_managed_project_dirs(data_dir: &Path, project_id: &ProjectId, stor
     }
 
     let worktrees_root = data_dir.join(WORKTREES_DIR_NAME);
-    if let Ok(canonical_wt_root) = fs::canonicalize(&worktrees_root) {
-        let candidate_wt_dir = canonical_wt_root.join(project_id.as_str());
-        if let Ok(meta) = fs::symlink_metadata(&candidate_wt_dir)
-            && !meta.file_type().is_symlink()
-            && meta.is_dir()
-            && fs::canonicalize(&candidate_wt_dir).is_ok_and(|resolved| {
-                resolved == candidate_wt_dir && resolved.starts_with(&canonical_wt_root)
-            })
-            && let Err(err) = fs::remove_dir_all(&candidate_wt_dir)
+    if let Ok(wt_root) = ConfinedRoot::open(&worktrees_root) {
+        let expected_wt_dir = wt_root.as_path().join(project_id.as_str());
+        if wt_root
+            .resolve_dir_nofollow(Path::new(project_id.as_str()))
+            .is_ok_and(|resolved| resolved == expected_wt_dir)
+            && let Err(err) = fs::remove_dir_all(&expected_wt_dir)
         {
             warn!(
-                path = %candidate_wt_dir.display(),
+                path = %expected_wt_dir.display(),
                 %err,
                 "failed to remove managed project worktrees directory"
             );
@@ -591,26 +586,38 @@ pub fn remove_managed_project_dirs(data_dir: &Path, project_id: &ProjectId, stor
     }
 
     let repos_root = data_dir.join(REPOS_DIR_NAME);
-    let Ok(canonical_repos_root) = fs::canonicalize(&repos_root) else {
+    let Ok(repos_root) = ConfinedRoot::open(&repos_root) else {
         return;
     };
-    let expected_repo = canonical_repos_root.join(format!("{}.git", project_id.as_str()));
-    let Ok(meta) = fs::symlink_metadata(stored_root) else {
-        return;
+    let expected_repo = repos_root
+        .as_path()
+        .join(format!("{}.git", project_id.as_str()));
+    let canonical_stored_root = match repos_root.resolve_dir_nofollow(stored_root) {
+        Ok(path) => path,
+        Err(ConfinedPathError::Symlink | ConfinedPathError::NotDirectory) => {
+            warn!(
+                path = %stored_root.display(),
+                "refused to remove managed bare repository that is not a real directory"
+            );
+            return;
+        }
+        Err(ConfinedPathError::OutsideRoot) => {
+            warn!(
+                %project_id,
+                stored = %stored_root.display(),
+                expected = %expected_repo.display(),
+                "refused to remove bare repository outside managed repos directory"
+            );
+            return;
+        }
+        Err(
+            ConfinedPathError::NotFound
+            | ConfinedPathError::NotRegular
+            | ConfinedPathError::PermissionDenied(_)
+            | ConfinedPathError::Io(_),
+        ) => return,
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        warn!(
-            path = %stored_root.display(),
-            "refused to remove managed bare repository that is not a real directory"
-        );
-        return;
-    }
-    let Ok(canonical_stored_root) = fs::canonicalize(stored_root) else {
-        return;
-    };
-    if canonical_stored_root != expected_repo
-        || !canonical_stored_root.starts_with(&canonical_repos_root)
-    {
+    if canonical_stored_root != expected_repo {
         warn!(
             %project_id,
             stored = %canonical_stored_root.display(),
@@ -705,33 +712,18 @@ fn resolve_trusted_worktree_git_dir(
 ) -> Result<PathBuf, GitRepoError> {
     validate_single_segment(worktree_id.as_str(), "worktree identifier")?;
     let worktrees_meta_dir = bare_repo.join(WORKTREES_DIR_NAME);
-    let wt_meta_dir_stat = fs::symlink_metadata(&worktrees_meta_dir).map_err(|_| {
+    let meta_root = ConfinedRoot::open_nofollow(&worktrees_meta_dir).map_err(|_| {
         GitRepoError::UntrustedWorktreePath {
             path: worktrees_meta_dir.clone(),
         }
     })?;
-    if wt_meta_dir_stat.file_type().is_symlink() || !wt_meta_dir_stat.is_dir() {
-        return Err(GitRepoError::UntrustedWorktreePath {
-            path: worktrees_meta_dir,
-        });
-    }
-    let canonical_meta_root =
-        fs::canonicalize(&worktrees_meta_dir).map_err(|_| GitRepoError::UntrustedWorktreePath {
-            path: worktrees_meta_dir.clone(),
-        })?;
-    let candidate = canonical_meta_root.join(worktree_id.as_str());
-    let candidate_stat =
-        fs::symlink_metadata(&candidate).map_err(|_| GitRepoError::UntrustedWorktreePath {
+    let candidate = meta_root.as_path().join(worktree_id.as_str());
+    let canonical_candidate = meta_root
+        .resolve_dir_nofollow(Path::new(worktree_id.as_str()))
+        .map_err(|_| GitRepoError::UntrustedWorktreePath {
             path: candidate.clone(),
         })?;
-    if candidate_stat.file_type().is_symlink() || !candidate_stat.is_dir() {
-        return Err(GitRepoError::UntrustedWorktreePath { path: candidate });
-    }
-    let canonical_candidate =
-        fs::canonicalize(&candidate).map_err(|_| GitRepoError::UntrustedWorktreePath {
-            path: candidate.clone(),
-        })?;
-    if canonical_candidate != candidate || !canonical_candidate.starts_with(&canonical_meta_root) {
+    if canonical_candidate != candidate {
         return Err(GitRepoError::UntrustedWorktreePath {
             path: canonical_candidate,
         });
@@ -746,37 +738,33 @@ fn resolve_trusted_worktree_path(
     wt_path: &Path,
 ) -> Result<PathBuf, GitRepoError> {
     let worktrees_root = data_dir.join(WORKTREES_DIR_NAME);
-    let canonical_wt_root =
-        fs::canonicalize(&worktrees_root).map_err(|_| GitRepoError::UntrustedWorktreePath {
+    let wt_root =
+        ConfinedRoot::open(&worktrees_root).map_err(|_| GitRepoError::UntrustedWorktreePath {
             path: wt_path.to_path_buf(),
         })?;
-    let project_wt_dir = canonical_wt_root.join(project_id.as_str());
-    let project_wt_stat =
-        fs::symlink_metadata(&project_wt_dir).map_err(|_| GitRepoError::UntrustedWorktreePath {
+    let expected_project_wt = wt_root.as_path().join(project_id.as_str());
+    let canonical_project_wt = wt_root
+        .resolve_dir_nofollow(Path::new(project_id.as_str()))
+        .map_err(|_| GitRepoError::UntrustedWorktreePath {
             path: wt_path.to_path_buf(),
         })?;
-    if project_wt_stat.file_type().is_symlink() || !project_wt_stat.is_dir() {
+    if canonical_project_wt != expected_project_wt {
         return Err(GitRepoError::UntrustedWorktreePath {
             path: wt_path.to_path_buf(),
         });
     }
-    let canonical_project_wt =
-        fs::canonicalize(&project_wt_dir).map_err(|_| GitRepoError::UntrustedWorktreePath {
+    let project_wt_root = ConfinedRoot::open(&canonical_project_wt).map_err(|_| {
+        GitRepoError::UntrustedWorktreePath {
+            path: wt_path.to_path_buf(),
+        }
+    })?;
+    let expected_wt = project_wt_root.as_path().join(worktree_id.as_str());
+    let canonical_wt = project_wt_root
+        .resolve_existing_within(wt_path)
+        .map_err(|_| GitRepoError::UntrustedWorktreePath {
             path: wt_path.to_path_buf(),
         })?;
-    if canonical_project_wt != project_wt_dir
-        || !canonical_project_wt.starts_with(&canonical_wt_root)
-    {
-        return Err(GitRepoError::UntrustedWorktreePath {
-            path: wt_path.to_path_buf(),
-        });
-    }
-    let expected_wt = canonical_project_wt.join(worktree_id.as_str());
-    let canonical_wt =
-        fs::canonicalize(wt_path).map_err(|_| GitRepoError::UntrustedWorktreePath {
-            path: wt_path.to_path_buf(),
-        })?;
-    if canonical_wt != expected_wt || !canonical_wt.starts_with(&canonical_project_wt) {
+    if canonical_wt != expected_wt {
         return Err(GitRepoError::UntrustedWorktreePath { path: canonical_wt });
     }
     Ok(canonical_wt)
@@ -913,10 +901,6 @@ fn run_git_checked(
     let output = run_git_output_checked(operation, network, configure)?;
     drop(output);
     Ok(())
-}
-
-fn canonicalize_or_keep(path: PathBuf) -> PathBuf {
-    fs::canonicalize(&path).unwrap_or(path)
 }
 
 fn cleanup_dir_best_effort(path: &Path) {

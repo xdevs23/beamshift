@@ -288,6 +288,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use beamshift_confined_fs::resolve_existing_path;
     use beamshift_core::project::{Project, ProjectId, ProjectSourceKind};
     use uuid::Uuid;
 
@@ -362,7 +363,7 @@ mod tests {
         fs::create_dir_all(&sessions_dir)?;
         fs::create_dir_all(&sibling_project)?;
 
-        let expected_sibling = fs::canonicalize(&sibling_project)?;
+        let expected_sibling = resolve_existing_path(&sibling_project)?;
         assert_eq!(
             resolve_project_dir(&local_project(&sibling_project.to_string_lossy())),
             Some(sibling_project.clone())
@@ -382,7 +383,7 @@ mod tests {
         assert_eq!(validate_project_mount_dir(&sessions_dir, &data_dir), None);
         assert_eq!(validate_project_mount_dir(&base.path, &data_dir), None);
 
-        let missing_data_dir = fs::canonicalize(&base.path)?.join("future-data");
+        let missing_data_dir = resolve_existing_path(&base.path)?.join("future-data");
         assert_eq!(
             validate_project_mount_dir(&base.path, &missing_data_dir),
             None

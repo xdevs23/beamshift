@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use beamshift_confined_fs::{ConfinedRoot, resolve_existing_path};
 use beamshift_contracts::{
     SubsystemStateWire, VmGuestProcess, VmHealthStatusWire, VmObservabilityRecord,
     VmSubsystemCheck, VmSubsystemKindWire,
@@ -229,26 +230,23 @@ impl GuestMemoryFields {
 }
 
 struct TrustedVmRoots {
-    registry_root: PathBuf,
-    runtime_root: PathBuf,
+    registry_root: ConfinedRoot,
+    runtime_root: ConfinedRoot,
 }
 
 fn resolve_trusted_vm_roots() -> Option<TrustedVmRoots> {
     let raw_registry = isolated_vm_registry_dir()?;
-    let registry_root = fs::canonicalize(&raw_registry).ok()?;
+    let registry_root = ConfinedRoot::open(&raw_registry).ok()?;
     let runtime_root = registry_root
+        .as_path()
         .parent()
         .filter(|parent| parent.file_name().and_then(|name| name.to_str()) == Some("isolated-vm"))
-        .map_or_else(|| registry_root.clone(), Path::to_path_buf);
+        .and_then(|parent| ConfinedRoot::open(parent).ok())
+        .unwrap_or_else(|| registry_root.clone());
     Some(TrustedVmRoots {
         registry_root,
         runtime_root,
     })
-}
-
-fn confine_existing_path(candidate: &Path, canonical_root: &Path) -> Option<PathBuf> {
-    let canonical = fs::canonicalize(candidate).ok()?;
-    canonical.starts_with(canonical_root).then_some(canonical)
 }
 
 pub fn read_raw_vm_host_data(records: &[RunningVmRecord]) -> Vec<RawVmHostData> {
@@ -267,7 +265,7 @@ pub fn read_raw_vm_host_data(records: &[RunningVmRecord]) -> Vec<RawVmHostData> 
                 record
                     .vm_dir
                     .as_deref()
-                    .and_then(|dir| confine_existing_path(dir, &roots.registry_root))
+                    .and_then(|dir| roots.registry_root.resolve_dir_within(dir).ok())
             });
 
             let serial = confined_vm_dir
@@ -285,20 +283,20 @@ pub fn read_raw_vm_host_data(records: &[RunningVmRecord]) -> Vec<RawVmHostData> 
                 let control_ok = record
                     .voidport_control
                     .as_deref()
-                    .and_then(|path| confine_existing_path(path, &roots.runtime_root))
-                    .is_some();
-                let server_ok = record
-                    .file_server
-                    .as_deref()
-                    .and_then(|path| confine_existing_path(Path::new(path), &roots.runtime_root))
-                    .is_some();
+                    .is_some_and(|path| roots.runtime_root.resolve_existing_within(path).is_ok());
+                let server_ok = record.file_server.as_deref().is_some_and(|path| {
+                    roots
+                        .runtime_root
+                        .resolve_existing_within(Path::new(path))
+                        .is_ok()
+                });
                 control_ok || server_ok
             });
 
             let canonical_project_path = record
                 .project_path
                 .as_deref()
-                .and_then(|path| fs::canonicalize(path).ok());
+                .and_then(|path| resolve_existing_path(Path::new(path)).ok());
 
             RawVmHostData {
                 sampled_at,

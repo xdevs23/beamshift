@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use beamshift_confined_fs::{ConfinedPathError, ConfinedRoot, paths_equivalent_with_resolved};
 use beamshift_contracts::{FsBreadcrumb, FsBrowseResponse, FsEntry, FsEntryKind, FsPlace};
 
 use crate::git_repos;
@@ -101,32 +102,23 @@ pub fn validate_project_directory(
             path: trimmed.to_owned(),
         });
     }
-    let canonical = canonicalize_dir(path)?;
-    if path_has_control_chars(&canonical) {
+    let root = resolve_dir(path)?;
+    if path_has_control_chars(root.as_path()) {
         return Err(FsBrowseError::InvalidPath);
     }
     for managed_dir in git_repos::managed_storage_dirs(data_dir) {
-        if canonical == managed_dir
-            || canonical.starts_with(&managed_dir)
-            || managed_dir.starts_with(&canonical)
-        {
+        if root.contains_or_overlaps(&managed_dir) {
             return Err(FsBrowseError::ManagedStorageOverlap);
         }
     }
-    Ok(path_to_string(&canonical))
+    Ok(path_to_string(root.as_path()))
 }
 
-pub fn paths_match(left: &str, left_canonical: Option<&Path>, right: &str) -> bool {
+pub fn paths_match(left: &str, left_resolved: Option<&Path>, right: &str) -> bool {
     if left.trim().is_empty() || right.trim().is_empty() {
         return false;
     }
-    if left == right {
-        return true;
-    }
-    match (left_canonical, fs::canonicalize(right).ok()) {
-        (Some(left_canon), Some(right_canon)) => left_canon == right_canon.as_path(),
-        _ => false,
-    }
+    paths_equivalent_with_resolved(Path::new(left), left_resolved, Path::new(right))
 }
 
 pub fn browse(
@@ -135,7 +127,7 @@ pub fn browse(
 ) -> Result<FsBrowseResponse, FsBrowseError> {
     let home = resolve_home_dir();
     let target = match requested.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(raw) => resolve_requested_dir(raw, &home)?,
+        Some(raw) => resolve_requested_dir(raw, &home)?.into_path_buf(),
         None => home.clone(),
     };
 
@@ -163,13 +155,16 @@ pub fn create_directory(parent_raw: &str, name_raw: &str) -> Result<String, FsBr
     }
     let parent = resolve_requested_dir(parent_trimmed, &resolve_home_dir())?;
     let name = validate_directory_name(name_raw)?;
-    let target = parent.join(name);
+    let target = parent.as_path().join(name);
     if target.parent() != Some(parent.as_path()) || target.file_name().is_none() {
         return Err(FsBrowseError::InvalidName);
     }
-    fs::create_dir(&target).map_err(|source| map_create_error(&parent, &target, source))?;
-    let canonical = canonicalize_dir(&target)?;
-    Ok(path_to_string(&canonical))
+    fs::create_dir(&target)
+        .map_err(|source| map_create_error(parent.as_path(), &target, source))?;
+    let created = parent
+        .resolve_dir_within(Path::new(name))
+        .map_err(|err| map_confined_error(&target, err))?;
+    Ok(path_to_string(&created))
 }
 
 fn validate_directory_name(raw: &str) -> Result<&str, FsBrowseError> {
@@ -186,14 +181,14 @@ fn validate_directory_name(raw: &str) -> Result<&str, FsBrowseError> {
     Ok(trimmed)
 }
 
-fn resolve_requested_dir(raw: &str, home: &Path) -> Result<PathBuf, FsBrowseError> {
+fn resolve_requested_dir(raw: &str, home: &Path) -> Result<ConfinedRoot, FsBrowseError> {
     let expanded = expand_tilde(raw, home);
     if !expanded.is_absolute() {
         return Err(FsBrowseError::NotAbsolute {
             path: raw.to_owned(),
         });
     }
-    canonicalize_dir(&expanded)
+    resolve_dir(&expanded)
 }
 
 fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
@@ -206,23 +201,29 @@ fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn canonicalize_dir(path: &Path) -> Result<PathBuf, FsBrowseError> {
-    let canonical = fs::canonicalize(path).map_err(|source| map_io_error(path, source))?;
-    let metadata = fs::metadata(&canonical).map_err(|source| map_io_error(&canonical, source))?;
-    if !metadata.is_dir() {
-        return Err(FsBrowseError::NotDirectory {
-            path: path_to_string(&canonical),
-        });
+fn resolve_dir(path: &Path) -> Result<ConfinedRoot, FsBrowseError> {
+    ConfinedRoot::open(path).map_err(|err| map_confined_error(path, err))
+}
+
+fn map_confined_error(path: &Path, err: ConfinedPathError) -> FsBrowseError {
+    let display = path_to_string(path);
+    match err {
+        ConfinedPathError::NotFound => FsBrowseError::NotFound { path: display },
+        ConfinedPathError::PermissionDenied(_)
+        | ConfinedPathError::OutsideRoot
+        | ConfinedPathError::Symlink => FsBrowseError::PermissionDenied { path: display },
+        ConfinedPathError::NotDirectory | ConfinedPathError::NotRegular => {
+            FsBrowseError::NotDirectory { path: display }
+        }
+        ConfinedPathError::Io(source) => map_io_error(path, source),
     }
-    Ok(canonical)
 }
 
 fn resolve_home_dir() -> PathBuf {
     if let Some(raw) = env::var_os("HOME").filter(|value| !value.is_empty())
-        && let Ok(canonical) = fs::canonicalize(PathBuf::from(raw))
-        && canonical.is_dir()
+        && let Ok(root) = ConfinedRoot::open(Path::new(&raw))
     {
-        return canonical;
+        return root.into_path_buf();
     }
     PathBuf::from("/")
 }
@@ -255,14 +256,12 @@ fn discover_places(home: &Path) -> Vec<FsPlace> {
 
     for candidate in COMMON_WORKSPACE_DIRS {
         let dir = home.join(candidate);
-        if let Ok(canonical) = fs::canonicalize(&dir)
-            && canonical.is_dir()
-        {
-            let canonical_str = path_to_string(&canonical);
-            if !places.iter().any(|existing| existing.path == canonical_str) {
+        if let Ok(root) = ConfinedRoot::open(&dir) {
+            let resolved_str = path_to_string(root.as_path());
+            if !places.iter().any(|existing| existing.path == resolved_str) {
                 places.push(FsPlace {
                     label: (*candidate).to_owned(),
-                    path: canonical_str,
+                    path: resolved_str,
                 });
             }
         }

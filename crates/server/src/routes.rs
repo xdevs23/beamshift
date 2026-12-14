@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::middleware;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use beamshift_contracts::{HealthStatus, PROTOCOL_VERSION};
 use beamshift_core::store::Database;
@@ -40,6 +40,7 @@ use crate::clipboard::{self, ClipboardBroker};
 use crate::dashboard::{self, DashboardHub};
 use crate::file_share::{self, FileShareBroker};
 use crate::files_api;
+use crate::harness_consent_api;
 use crate::hostdo_api;
 use crate::local_attachments::LocalAttachmentStore;
 use crate::manager_api;
@@ -135,6 +136,18 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/api/files/share", post(file_share::create_file_share_link))
         .merge(board_routes())
         .merge(manager_routes())
+        .route(
+            "/api/harnesses/consent",
+            get(harness_consent_api::list_consents),
+        )
+        .route(
+            "/api/harnesses/{harness}/consent",
+            put(harness_consent_api::set_consent),
+        )
+        .route(
+            "/api/harnesses/revoke-nonfree",
+            post(harness_consent_api::revoke_nonfree),
+        )
         .route("/api/tabs", get(api::list_tabs))
         .route("/api/tabs/{id}", delete(api::close_tab))
         .route(

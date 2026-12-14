@@ -10,8 +10,12 @@ use std::sync::Arc;
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{DiscoveredHarness, HarnessDiscoveryError};
+use beamshift_contracts::ManagerHarnessId;
+use beamshift_core::harness_consent::HarnessConsentStore;
+use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_core::manager_session::VmId;
 use beamshift_isolated_vm::find_running_vms_for_workdir;
+use beamshift_store::StoreError;
 use tokio::process::Child;
 use tokio::sync::oneshot;
 use tokio::task;
@@ -20,6 +24,7 @@ use tracing::{debug, error, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, DISCOVERY_PREFIX, persist_catalog_updates};
+use crate::manager_catalog::catalog_to_harness;
 
 use super::{
     BootPeerTarget, ManagerVmLeaseError, ManagerVmPool, StderrDrainHandle, VmLauncherEnv,
@@ -37,6 +42,7 @@ pub enum CatalogRefreshError {
     Cancelled,
     TaskEnded,
     LauncherNotConfigured,
+    Store(Arc<StoreError>),
     VmBoot(Arc<ManagerVmLeaseError>),
     Agentd(Arc<AgentdBridgeError>),
 }
@@ -68,6 +74,7 @@ impl fmt::Display for CatalogRefreshError {
             Self::LauncherNotConfigured => {
                 formatter.write_str("catalog discovery VM launcher is not configured")
             }
+            Self::Store(_) => formatter.write_str("failed to read allowed harnesses for discovery"),
             Self::VmBoot(_) => formatter.write_str("catalog discovery VM boot failed"),
             Self::Agentd(_) => formatter.write_str("catalog discovery agentd request failed"),
         }
@@ -77,6 +84,7 @@ impl fmt::Display for CatalogRefreshError {
 impl Error for CatalogRefreshError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Store(source) => Some(source.as_ref()),
             Self::VmBoot(source) => Some(source.as_ref()),
             Self::Agentd(source) => Some(source.as_ref()),
             Self::Cancelled | Self::TaskEnded | Self::LauncherNotConfigured => None,
@@ -95,6 +103,7 @@ pub(super) struct InFlightCatalogDiscovery {
 
 struct DiscoveryWaiterGuard<'a> {
     pool: &'a ManagerVmPool,
+    key: Vec<CatalogHarness>,
     discovery_id: Uuid,
     active: bool,
 }
@@ -111,7 +120,7 @@ impl Drop for DiscoveryWaiterGuard<'_> {
             return;
         }
         let mut guard = lock_unpoison(&self.pool.in_flight_discovery);
-        if let Some(in_flight) = guard.as_mut()
+        if let Some(in_flight) = guard.get_mut(&self.key)
             && in_flight.id == self.discovery_id
         {
             in_flight.active_waiters = in_flight.active_waiters.saturating_sub(1);
@@ -124,6 +133,7 @@ impl Drop for DiscoveryWaiterGuard<'_> {
 
 struct InFlightTaskGuard {
     pool: Arc<ManagerVmPool>,
+    key: Vec<CatalogHarness>,
     discovery_id: Uuid,
     completed: bool,
 }
@@ -131,7 +141,9 @@ struct InFlightTaskGuard {
 impl InFlightTaskGuard {
     fn finish(mut self, outcome: DiscoveryResult) {
         self.completed = true;
-        let waiters = self.pool.take_in_flight_waiters(self.discovery_id);
+        let waiters = self
+            .pool
+            .take_in_flight_waiters(&self.key, self.discovery_id);
         broadcast_discovery_outcome(waiters, outcome);
     }
 }
@@ -139,7 +151,9 @@ impl InFlightTaskGuard {
 impl Drop for InFlightTaskGuard {
     fn drop(&mut self) {
         if !self.completed {
-            let waiters = self.pool.take_in_flight_waiters(self.discovery_id);
+            let waiters = self
+                .pool
+                .take_in_flight_waiters(&self.key, self.discovery_id);
             warn!(
                 discovery_id = %self.discovery_id,
                 waiters = waiters.len(),
@@ -150,15 +164,48 @@ impl Drop for InFlightTaskGuard {
 }
 
 impl ManagerVmPool {
+    pub fn spawn_background_catalog_refresh(self: &Arc<Self>) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let pool = Arc::clone(self);
+        let handle = self.discovery_tasks.spawn(async move {
+            match pool.refresh_catalog().await {
+                Ok(report) => {
+                    for err in report.errors {
+                        warn!(
+                            harness = ?err.harness,
+                            message = %err.message,
+                            "background catalog discovery reported harness error"
+                        );
+                    }
+                }
+                Err(CatalogRefreshError::Cancelled) => {}
+                Err(err) => {
+                    warn!(%err, "background catalog refresh did not populate models");
+                }
+            }
+        });
+        debug!(task_id = %handle.id(), "spawned background catalog discovery refresh");
+    }
+
     pub async fn refresh_catalog(self: &Arc<Self>) -> DiscoveryResult {
         if self.shutdown.is_cancelled() {
             return Err(CatalogRefreshError::Cancelled);
         }
 
+        let allowed_harnesses = self.load_allowed_harnesses().await?;
+        if allowed_harnesses.is_empty() {
+            return Ok(CatalogRefreshReport {
+                updated_harnesses: 0,
+                errors: Vec::new(),
+            });
+        }
+
         let (reply_tx, reply_rx) = oneshot::channel();
         let (discovery_id, spawned_cancel) = {
             let mut guard = lock_unpoison(&self.in_flight_discovery);
-            if let Some(in_flight) = guard.as_mut()
+            if let Some(in_flight) = guard.get_mut(&allowed_harnesses)
                 && in_flight.active_waiters > 0
                 && !in_flight.cancel.is_cancelled()
             {
@@ -171,12 +218,15 @@ impl ManagerVmPool {
                 }
                 let discovery_id = Uuid::new_v4();
                 let task_cancel = self.shutdown.child_token();
-                let replaced = guard.replace(InFlightCatalogDiscovery {
-                    id: discovery_id,
-                    cancel: task_cancel.clone(),
-                    active_waiters: 1,
-                    waiters: vec![reply_tx],
-                });
+                let replaced = guard.insert(
+                    allowed_harnesses.clone(),
+                    InFlightCatalogDiscovery {
+                        id: discovery_id,
+                        cancel: task_cancel.clone(),
+                        active_waiters: 1,
+                        waiters: vec![reply_tx],
+                    },
+                );
                 if let Some(previous) = replaced {
                     debug!(
                         previous_id = %previous.id,
@@ -190,19 +240,24 @@ impl ManagerVmPool {
 
         let waiter_guard = DiscoveryWaiterGuard {
             pool: self,
+            key: allowed_harnesses.clone(),
             discovery_id,
             active: true,
         };
 
         if let Some(task_cancel) = spawned_cancel {
             let pool = Arc::clone(self);
+            let task_key = allowed_harnesses.clone();
             let handle = self.discovery_tasks.spawn(async move {
                 let task_guard = InFlightTaskGuard {
                     pool: Arc::clone(&pool),
+                    key: task_key.clone(),
                     discovery_id,
                     completed: false,
                 };
-                let outcome = pool.run_catalog_refresh(discovery_id, &task_cancel).await;
+                let outcome = pool
+                    .run_catalog_refresh(discovery_id, &task_key, &task_cancel)
+                    .await;
                 task_guard.finish(outcome);
             });
             debug!(%discovery_id, task_id = %handle.id(), "spawned catalog discovery task");
@@ -214,6 +269,17 @@ impl ManagerVmPool {
         };
         waiter_guard.finish();
         outcome
+    }
+
+    async fn load_allowed_harnesses(&self) -> Result<Vec<CatalogHarness>, CatalogRefreshError> {
+        let store = Arc::clone(&self.store);
+        let mut allowed = task::spawn_blocking(move || store.allowed_harnesses())
+            .await
+            .map_err(|_| CatalogRefreshError::TaskEnded)?
+            .map_err(|err| CatalogRefreshError::Store(Arc::new(err)))?;
+        allowed.sort();
+        allowed.dedup();
+        Ok(allowed)
     }
 
     pub(super) async fn cleanup_stale_discovery_workspaces(&self) {
@@ -240,13 +306,19 @@ impl ManagerVmPool {
         }
     }
 
-    fn take_in_flight_waiters(&self, discovery_id: Uuid) -> Vec<oneshot::Sender<DiscoveryResult>> {
+    fn take_in_flight_waiters(
+        &self,
+        key: &[CatalogHarness],
+        discovery_id: Uuid,
+    ) -> Vec<oneshot::Sender<DiscoveryResult>> {
         let mut guard = lock_unpoison(&self.in_flight_discovery);
         if guard
-            .as_ref()
+            .get(key)
             .is_some_and(|in_flight| in_flight.id == discovery_id)
         {
-            guard.take().map_or_else(Vec::new, |entry| entry.waiters)
+            guard
+                .remove(key)
+                .map_or_else(Vec::new, |entry| entry.waiters)
         } else {
             Vec::new()
         }
@@ -260,6 +332,7 @@ impl ManagerVmPool {
     async fn run_catalog_refresh(
         &self,
         discovery_id: Uuid,
+        allowed_harnesses: &[CatalogHarness],
         cancel: &CancellationToken,
     ) -> DiscoveryResult {
         if cancel.is_cancelled() || self.shutdown.is_cancelled() {
@@ -332,9 +405,14 @@ impl ManagerVmPool {
         }
 
         let booted_vm_ids = lookup_booted_discovery_vm_ids(discovery_id, &workspace_dir).await;
+        let requested_harnesses: Vec<ManagerHarnessId> = allowed_harnesses
+            .iter()
+            .copied()
+            .map(catalog_to_harness)
+            .collect();
         let discover_outcome = self
             .agentd
-            .discover_catalog_on_discovery_peer(peer_id, discovery_id, cancel)
+            .discover_catalog_on_discovery_peer(peer_id, discovery_id, requested_harnesses, cancel)
             .await;
         self.cleanup_discovery_vm(
             discovery_id,

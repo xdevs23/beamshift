@@ -297,23 +297,14 @@ impl DriverRegistry {
             .cloned()
     }
 
-    #[must_use]
-    pub fn harness_ids(&self) -> Vec<ManagerHarnessId> {
-        self.drivers
-            .iter()
-            .map(|driver| driver.harness_id())
-            .collect()
-    }
-
     pub async fn discover(
         &self,
         requested: &[ManagerHarnessId],
     ) -> (Vec<DiscoveredHarness>, Vec<HarnessDiscoveryError>) {
-        let targets: Vec<ManagerHarnessId> = if requested.is_empty() {
-            self.harness_ids()
-        } else {
-            requested.to_vec()
-        };
+        if requested.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let targets: Vec<ManagerHarnessId> = requested.to_vec();
 
         let futures = targets.into_iter().map(|harness_id| {
             let driver = self.get(harness_id);
@@ -358,5 +349,89 @@ pub fn reply_oneshot<T>(reply: oneshot::Sender<T>, value: T) {
 pub fn emit_event(events: &mpsc::UnboundedSender<AgentdToHost>, message: AgentdToHost) {
     if events.send(message).is_err() {
         warn!("host outbound channel closed while emitting turn event");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use beamshift_agent_protocol::{AgentdToHost, DiscoveredModel, StartSessionSpec};
+    use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
+    use tokio::sync::mpsc;
+
+    use super::{BoxFuture, DriverError, DriverRegistry, HarnessDriver, StartedSession};
+
+    struct CountingDriver {
+        id: ManagerHarnessId,
+        discover_calls: Arc<AtomicUsize>,
+    }
+
+    impl HarnessDriver for CountingDriver {
+        fn harness_id(&self) -> ManagerHarnessId {
+            self.id
+        }
+
+        fn discover_models(&self) -> BoxFuture<'_, Result<Vec<DiscoveredModel>, DriverError>> {
+            let calls = Arc::clone(&self.discover_calls);
+            let id = self.id;
+            Box::pin(async move {
+                let prior = calls.fetch_add(1, Ordering::SeqCst);
+                assert!(prior < usize::MAX);
+                Ok(vec![DiscoveredModel {
+                    id: format!("{}-model", id.entrypoint_id()),
+                    name: id.display_name().to_owned(),
+                    harness: id,
+                    context: None,
+                    default_effort: ReasoningEffortLevel::Medium,
+                    supported_efforts: vec![ReasoningEffortLevel::Medium],
+                }])
+            })
+        }
+
+        fn start_session(
+            &self,
+            _spec: StartSessionSpec,
+            _events: mpsc::UnboundedSender<AgentdToHost>,
+        ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
+            Box::pin(async { Err(DriverError::SessionClosed) })
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_empty_targets_probes_no_drivers_and_explicit_targets_skip_others() {
+        let pi_calls = Arc::new(AtomicUsize::new(0));
+        let cc_calls = Arc::new(AtomicUsize::new(0));
+        let agy_calls = Arc::new(AtomicUsize::new(0));
+
+        let mut registry = DriverRegistry::new();
+        registry.register(Arc::new(CountingDriver {
+            id: ManagerHarnessId::Pi,
+            discover_calls: Arc::clone(&pi_calls),
+        }));
+        registry.register(Arc::new(CountingDriver {
+            id: ManagerHarnessId::Cc,
+            discover_calls: Arc::clone(&cc_calls),
+        }));
+        registry.register(Arc::new(CountingDriver {
+            id: ManagerHarnessId::Agy,
+            discover_calls: Arc::clone(&agy_calls),
+        }));
+
+        let (empty_harnesses, empty_errors) = registry.discover(&[]).await;
+        assert!(empty_harnesses.is_empty());
+        assert!(empty_errors.is_empty());
+        assert_eq!(pi_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(cc_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(agy_calls.load(Ordering::SeqCst), 0);
+
+        let (pi_only, pi_errors) = registry.discover(&[ManagerHarnessId::Pi]).await;
+        assert!(pi_errors.is_empty());
+        assert_eq!(pi_only.len(), 1);
+        assert_eq!(pi_only[0].id, ManagerHarnessId::Pi);
+        assert_eq!(pi_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cc_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(agy_calls.load(Ordering::SeqCst), 0);
     }
 }

@@ -16,11 +16,12 @@ use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::HarnessTurnEvent;
 use beamshift_contracts::ManagerHarnessId;
 use beamshift_core::change::ChangeTopic;
+use beamshift_core::harness_consent::HarnessConsentStore;
 use beamshift_core::ledger::{
     Block, BlockId, Conversation, ConversationId, LedgerStore, NewBlock, StreamId,
     StreamableBlockKind, StreamingDelta,
 };
-use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::{
     HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, TurnId,
 };
@@ -39,6 +40,7 @@ use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
 use crate::bus::ChangeHub;
+use crate::manager_catalog::filter_allowed_models;
 use crate::manager_vm::{ManagerVmLease, ManagerVmLeaseError, ManagerVmPool};
 
 use error::ManagerRunnerError;
@@ -87,6 +89,7 @@ struct TurnContext {
     existing_session: Option<ManagerSessionRecord>,
     parent_session: Option<ManagerSessionRecord>,
     parent_last_block_id: Option<BlockId>,
+    allowed_harnesses: Vec<CatalogHarness>,
     models: Vec<CatalogModel>,
 }
 
@@ -674,6 +677,11 @@ impl ManagerRunner {
             return Ok(None);
         };
         let config = resolve_turn_config(&ctx)?;
+        if !ctx.allowed_harnesses.contains(&config.catalog_harness) {
+            return Err(ManagerRunnerError::HarnessConsentRequired {
+                harness: config.harness,
+            });
+        }
         let Some(trailing_prompt) = extract_trailing_user_prompt(&ctx.blocks) else {
             return Ok(None);
         };
@@ -708,6 +716,8 @@ impl ManagerRunner {
         if turn_cancel.is_cancelled() {
             return Err(ManagerRunnerError::Cancelled);
         }
+        self.verify_harness_allowed(config.harness, config.catalog_harness)
+            .await?;
 
         let prepared = match self
             .ensure_peer_session(&ctx, &config, &lease, copied_fork_session, turn_cancel)
@@ -876,9 +886,13 @@ impl ManagerRunner {
                 }
                 None => (None, None),
             };
-            let models = store
+            let allowed_harnesses = store
+                .allowed_harnesses()
+                .map_err(|source| ManagerRunnerError::LoadConsent { source })?;
+            let raw_models = store
                 .list_catalog_models()
                 .map_err(|source| ManagerRunnerError::LoadCatalog { source })?;
+            let models = filter_allowed_models(raw_models, &allowed_harnesses);
             let git_dir = resolve_project_git_dir(&project);
             let project_dir = resolve_project_dir(&project);
             Ok(Some(TurnContext {
@@ -889,6 +903,7 @@ impl ManagerRunner {
                 existing_session,
                 parent_session,
                 parent_last_block_id,
+                allowed_harnesses,
                 models,
             }))
         })
@@ -897,6 +912,25 @@ impl ManagerRunner {
             operation: "load context",
             source,
         })?
+    }
+
+    async fn verify_harness_allowed(
+        &self,
+        harness: ManagerHarnessId,
+        catalog_harness: CatalogHarness,
+    ) -> Result<(), ManagerRunnerError> {
+        let store = Arc::clone(&self.store);
+        let allowed = task::spawn_blocking(move || store.is_harness_allowed(catalog_harness))
+            .await
+            .map_err(|source| ManagerRunnerError::BlockingTask {
+                operation: "check harness consent",
+                source,
+            })?
+            .map_err(|source| ManagerRunnerError::LoadConsent { source })?;
+        if !allowed {
+            return Err(ManagerRunnerError::HarnessConsentRequired { harness });
+        }
+        Ok(())
     }
 
     pub(super) async fn run_store_op<T, F>(

@@ -14,11 +14,13 @@ use beamshift_contracts::{
     SendManagerMessageRequest, SendManagerMessageResponse, StopManagerConversationResponse,
     UpdateManagerSettingsRequest,
 };
+use beamshift_core::harness_consent::HarnessConsentStore;
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, BlockRef, CasOutcome, Conversation, ConversationId,
     ForkContinuation, LedgerStore, NewBlock, ObservedState, Role,
 };
-use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_session::ManagerSessionStore;
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_ledger::agency::{queued_state, send_admissible};
 use beamshift_store::{LedgerError, SqliteStore, StoreError};
@@ -27,7 +29,8 @@ use tokio::task;
 use tracing::{error, warn};
 
 use crate::manager_catalog::{
-    CatalogSelectionError, catalog_response, config_block, resolve_config, validate_selection,
+    CatalogSelectionError, catalog_response, catalog_to_harness, config_block,
+    filter_allowed_models, harness_to_catalog, resolve_config, validate_selection,
 };
 use crate::manager_records::{
     active_conversation_config, blocks_to_dtos, config_to_dto, conversation_to_dto,
@@ -50,6 +53,7 @@ pub enum ManagerApiError {
     BlockNotFound { conversation_id: i64, block_id: i64 },
     EmptyMessage,
     InvalidForkTarget { block_id: i64 },
+    HarnessConsentRequired { harness: ManagerHarnessId },
     InvalidSelection(CatalogSelectionError),
     CatalogRefreshFailed,
     UnsettledForkPrefix { conversation_id: i64, block_id: i64 },
@@ -122,6 +126,11 @@ impl IntoResponse for ManagerApiError {
                 StatusCode::BAD_REQUEST,
                 "invalid_fork_target",
                 format!("Block {block_id} is not a valid fork target."),
+            ),
+            Self::HarnessConsentRequired { harness } => (
+                StatusCode::FORBIDDEN,
+                "harness_consent_required",
+                format!("{} requires consent before use.", harness.display_name()),
             ),
             Self::InvalidSelection(err) => {
                 let (status, code, message) = selection_error_details(err);
@@ -214,12 +223,7 @@ const fn selection_error_details(
 pub async fn get_catalog(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<ManagerCatalogResponse>, ManagerApiError> {
-    let models = run_storage(&context.store, |store| {
-        store
-            .list_catalog_models()
-            .map_err(|err| ManagerApiError::from_store(&err))
-    })
-    .await?;
+    let (_, models) = run_storage(&context.store, load_allowed_catalog_models).await?;
     Ok(Json(catalog_response(&models)))
 }
 
@@ -236,6 +240,7 @@ pub async fn refresh_catalog(
                 }
                 CatalogRefreshError::Cancelled
                 | CatalogRefreshError::TaskEnded
+                | CatalogRefreshError::Store(_)
                 | CatalogRefreshError::VmBoot(_)
                 | CatalogRefreshError::Agentd(_) => ManagerApiError::CatalogRefreshFailed,
             });
@@ -251,12 +256,7 @@ pub async fn refresh_catalog(
     if !report.errors.is_empty() && report.updated_harnesses == 0 {
         return Err(ManagerApiError::CatalogRefreshFailed);
     }
-    let models = run_storage(&context.store, |store| {
-        store
-            .list_catalog_models()
-            .map_err(|err| ManagerApiError::from_store(&err))
-    })
-    .await?;
+    let (_, models) = run_storage(&context.store, load_allowed_catalog_models).await?;
     Ok(Json(catalog_response(&models)))
 }
 
@@ -353,9 +353,10 @@ pub async fn send_message(
     };
 
     let response = run_storage(&context.store, move |store| {
-        let models = store
-            .list_catalog_models()
-            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let (allowed, models) = load_allowed_catalog_models(store)?;
+        if let Some(requested_harness) = selection.harness {
+            ensure_manager_harness_allowed(&allowed, requested_harness)?;
+        }
         validate_selection(
             &models,
             selection.harness,
@@ -373,6 +374,7 @@ pub async fn send_message(
                     selection.reasoning_effort,
                 )
                 .map_err(ManagerApiError::InvalidSelection)?;
+                ensure_manager_harness_allowed(&allowed, initial_config.harness)?;
                 let batch = [
                     config_block(initial_config).map_err(ManagerApiError::InvalidSelection)?,
                     NewBlock::visible(BlockPayload::Text {
@@ -395,7 +397,10 @@ pub async fn send_message(
                 ensure_project_exists(store, &project_id)?;
                 append_or_queue_user_message(
                     store,
-                    &models,
+                    &AllowedCatalog {
+                        allowed: &allowed,
+                        models: &models,
+                    },
                     &project_id,
                     ConversationId::new(raw_cid),
                     &message_text,
@@ -439,9 +444,8 @@ pub async fn update_settings(
     let conv_id = ConversationId::new(raw_conv_id);
 
     let dto = run_storage(&context.store, move |store| {
-        let models = store
-            .list_catalog_models()
-            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let (allowed, models) = load_allowed_catalog_models(store)?;
+        ensure_manager_harness_allowed(&allowed, payload.harness)?;
         let validated = resolve_config(
             &models,
             None,
@@ -450,6 +454,7 @@ pub async fn update_settings(
             Some(payload.reasoning_effort),
         )
         .map_err(ManagerApiError::InvalidSelection)?;
+        ensure_manager_harness_allowed(&allowed, validated.harness)?;
         let block = config_block(validated.clone()).map_err(ManagerApiError::InvalidSelection)?;
         ensure_project_exists(store, &project_id)?;
         let conversation = load_project_conversation(store, &project_id, conv_id)?;
@@ -485,9 +490,10 @@ pub async fn fork_conversation(
     };
 
     let (forked, appended_ids) = run_storage(&context.store, move |store| {
-        let models = store
-            .list_catalog_models()
-            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let (allowed, models) = load_allowed_catalog_models(store)?;
+        if let Some(requested_harness) = selection.harness {
+            ensure_manager_harness_allowed(&allowed, requested_harness)?;
+        }
         validate_selection(
             &models,
             selection.harness,
@@ -500,8 +506,20 @@ pub async fn fork_conversation(
         let parent_blocks = store
             .list_blocks(parent.id)
             .map_err(|err| ManagerApiError::from_store(&err))?;
-        let continuation =
-            build_fork_continuation(&models, parent.id, &parent_blocks, fork_plan, &selection)?;
+        let parent_session = store
+            .get_manager_session(parent.id)
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let continuation = build_fork_continuation(
+            &AllowedCatalog {
+                allowed: &allowed,
+                models: &models,
+            },
+            parent.id,
+            &parent_blocks,
+            parent_session.as_ref().map(|session| session.harness),
+            fork_plan,
+            &selection,
+        )?;
         store
             .fork_continuation(parent.id, continuation)
             .map_err(|err| ManagerApiError::from_store(&err))
@@ -622,10 +640,42 @@ fn parse_fork_request(
     }
 }
 
+struct AllowedCatalog<'a> {
+    allowed: &'a [CatalogHarness],
+    models: &'a [CatalogModel],
+}
+
+pub(crate) fn ensure_manager_harness_allowed(
+    allowed: &[CatalogHarness],
+    harness: ManagerHarnessId,
+) -> Result<(), ManagerApiError> {
+    if !harness.is_nonfree() {
+        return Ok(());
+    }
+    let catalog_harness = harness_to_catalog(harness).map_err(ManagerApiError::InvalidSelection)?;
+    if !allowed.contains(&catalog_harness) {
+        return Err(ManagerApiError::HarnessConsentRequired { harness });
+    }
+    Ok(())
+}
+
+fn load_allowed_catalog_models(
+    store: &SqliteStore,
+) -> Result<(Vec<CatalogHarness>, Vec<CatalogModel>), ManagerApiError> {
+    let allowed = store
+        .allowed_harnesses()
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    let models = store
+        .list_catalog_models()
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    Ok((allowed.clone(), filter_allowed_models(models, &allowed)))
+}
+
 fn build_fork_continuation(
-    models: &[CatalogModel],
+    catalog: &AllowedCatalog<'_>,
     parent_id: ConversationId,
     parent_blocks: &[Block],
+    parent_session_harness: Option<CatalogHarness>,
     plan: ParsedForkPlan,
     selection: &SelectionOverride,
 ) -> Result<ForkContinuation, ManagerApiError> {
@@ -664,24 +714,36 @@ fn build_fork_continuation(
         }
     }
 
+    let existing_config = cutoff.and_then(|cutoff_id| {
+        let prefix_len = parent_blocks
+            .iter()
+            .take_while(|block| block.id <= cutoff_id)
+            .count();
+        active_conversation_config(&parent_blocks[..prefix_len])
+    });
+
     let mut blocks = Vec::new();
     if selection.is_present() {
-        let existing_config = cutoff.and_then(|cutoff_id| {
-            let prefix_len = parent_blocks
-                .iter()
-                .take_while(|block| block.id <= cutoff_id)
-                .count();
-            active_conversation_config(&parent_blocks[..prefix_len])
-        });
         let resolved = resolve_config(
-            models,
+            catalog.models,
             existing_config.as_ref(),
             selection.harness,
             selection.model.as_deref(),
             selection.reasoning_effort,
         )
         .map_err(ManagerApiError::InvalidSelection)?;
+        ensure_manager_harness_allowed(catalog.allowed, resolved.harness)?;
         blocks.push(config_block(resolved).map_err(ManagerApiError::InvalidSelection)?);
+    } else {
+        let fires_turn = !matches!(plan, ParsedForkPlan::NewThread { content: None, .. });
+        if fires_turn
+            && let Some(inherited_harness) = existing_config
+                .as_ref()
+                .map(|cfg| cfg.harness)
+                .or_else(|| parent_session_harness.map(catalog_to_harness))
+        {
+            ensure_manager_harness_allowed(catalog.allowed, inherited_harness)?;
+        }
     }
 
     Ok(match plan {
@@ -724,7 +786,7 @@ fn build_fork_continuation(
 
 fn append_or_queue_user_message(
     store: &SqliteStore,
-    models: &[CatalogModel],
+    catalog: &AllowedCatalog<'_>,
     project_id: &ProjectId,
     conv_id: ConversationId,
     content: &str,
@@ -735,19 +797,27 @@ fn append_or_queue_user_message(
         let blocks = store
             .list_blocks(conv_id)
             .map_err(|err| ManagerApiError::from_store(&err))?;
+        let existing_config = active_conversation_config(&blocks);
         let mut batch = Vec::new();
         let has_config_override = selection.is_present();
         if has_config_override {
-            let existing_config = active_conversation_config(&blocks);
             let resolved = resolve_config(
-                models,
+                catalog.models,
                 existing_config.as_ref(),
                 selection.harness,
                 selection.model.as_deref(),
                 selection.reasoning_effort,
             )
             .map_err(ManagerApiError::InvalidSelection)?;
+            ensure_manager_harness_allowed(catalog.allowed, resolved.harness)?;
             batch.push(config_block(resolved).map_err(ManagerApiError::InvalidSelection)?);
+        } else if let Some(active_cfg) = existing_config.as_ref() {
+            ensure_manager_harness_allowed(catalog.allowed, active_cfg.harness)?;
+        } else if let Some(session) = store
+            .get_manager_session(conv_id)
+            .map_err(|err| ManagerApiError::from_store(&err))?
+        {
+            ensure_manager_harness_allowed(catalog.allowed, catalog_to_harness(session.harness))?;
         }
         let tail = blocks.last().map_or(0, |block| block.id.as_i64());
         let (queued, outcome) = if send_admissible(&conversation, &blocks) {

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod dashboard;
+mod harness_consent;
 mod manager;
 
 use std::fmt;
@@ -14,6 +15,9 @@ pub use dashboard::{
     HostSystemPill, HostVitalsSnapshot, SubsystemStateWire, VitalsHistoryPoint, VitalsSourceWire,
     VmGuestProcess, VmHealthStatusWire, VmObservabilityRecord, VmSubsystemCheck,
     VmSubsystemKindWire, WorkspaceAttentionSummary,
+};
+pub use harness_consent::{
+    HarnessConsentEntryDto, HarnessConsentResponse, SetHarnessConsentRequest,
 };
 pub use manager::{
     ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,

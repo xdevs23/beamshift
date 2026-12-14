@@ -43,7 +43,7 @@ impl TableChange {
             "conversations" | "blocks" | "conversation_blocks" | "standing_grants" => {
                 Some(ChangeTopic::Ledger)
             }
-            "manager_catalog_models" | "manager_catalog_model_efforts" => {
+            "manager_catalog_models" | "manager_catalog_model_efforts" | "harness_consent" => {
                 Some(ChangeTopic::Catalog)
             }
             table if table.starts_with("block_") => Some(ChangeTopic::Ledger),

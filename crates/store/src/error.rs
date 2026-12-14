@@ -344,6 +344,9 @@ pub enum StoreError {
     Writer(WriterError),
     Ledger(LedgerError),
     Catalog(CatalogStoreError),
+    HarnessCannotBeDisabled {
+        harness: CatalogHarness,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -446,6 +449,9 @@ impl fmt::Display for StoreError {
             Self::Writer(_) => formatter.write_str("SQLite writer failed"),
             Self::Ledger(_) => formatter.write_str("ledger operation failed"),
             Self::Catalog(err) => err.fmt(formatter),
+            Self::HarnessCannotBeDisabled { harness } => {
+                write!(formatter, "harness {harness} cannot be disabled")
+            }
         }
     }
 }
@@ -510,7 +516,8 @@ impl Error for StoreError {
             | Self::CannotNestSelf { .. }
             | Self::CannotNestUnderSubtask { .. }
             | Self::CannotNestTaskWithChildren { .. }
-            | Self::RandomSource { .. } => None,
+            | Self::RandomSource { .. }
+            | Self::HarnessCannotBeDisabled { .. } => None,
         }
     }
 }

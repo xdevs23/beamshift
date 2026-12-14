@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
+use beamshift_contracts::ManagerHarnessId;
 use beamshift_store::StoreError;
 use tokio::task;
 
@@ -33,6 +34,12 @@ pub enum ManagerRunnerError {
     },
     LoadCatalog {
         source: StoreError,
+    },
+    LoadConsent {
+        source: StoreError,
+    },
+    HarnessConsentRequired {
+        harness: ManagerHarnessId,
     },
     AppendBlocks {
         source: StoreError,
@@ -88,6 +95,16 @@ impl fmt::Display for ManagerRunnerError {
             Self::LoadCatalog { source } => {
                 write!(formatter, "Failed to load manager model catalog: {source}")
             }
+            Self::LoadConsent { source } => {
+                write!(formatter, "Failed to load harness consent state: {source}")
+            }
+            Self::HarnessConsentRequired { harness } => {
+                write!(
+                    formatter,
+                    "{} requires consent before running. Enable it in Harness access.",
+                    harness.display_name()
+                )
+            }
             Self::AppendBlocks { source } => {
                 write!(
                     formatter,
@@ -122,12 +139,16 @@ impl Error for ManagerRunnerError {
             | Self::LoadSession { source }
             | Self::LoadParentSession { source }
             | Self::LoadCatalog { source }
+            | Self::LoadConsent { source }
             | Self::AppendBlocks { source } => Some(source),
             Self::BlockingTask { source, .. } => Some(source),
             Self::ConfigSelection { source } => Some(source),
             Self::AcquireVm { source } => Some(source),
             Self::Agentd { source, .. } => Some(source),
-            Self::ProjectNotFound | Self::InvalidPathEncoding { .. } | Self::Cancelled => None,
+            Self::ProjectNotFound
+            | Self::HarnessConsentRequired { .. }
+            | Self::InvalidPathEncoding { .. }
+            | Self::Cancelled => None,
         }
     }
 }

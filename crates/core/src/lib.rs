@@ -8,6 +8,7 @@ pub mod board_draft;
 pub mod board_evidence;
 pub mod board_request;
 pub mod change;
+pub mod harness_consent;
 pub mod host_command;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host_shell;

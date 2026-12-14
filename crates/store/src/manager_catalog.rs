@@ -27,6 +27,22 @@ impl ManagerCatalogStore for SqliteStore {
         let now = unix_millis_now()?;
         self.transact(move |tx| replace_harness_models_tx(tx, harness, &models, now))
     }
+
+    fn replace_harness_models_if_allowed(
+        &self,
+        harness: CatalogHarness,
+        models: &[CatalogModel],
+    ) -> Result<bool, Self::Error> {
+        let models = models.to_vec();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            if !crate::harness_consent::is_harness_allowed_tx(tx, harness)? {
+                return Ok(false);
+            }
+            replace_harness_models_tx(tx, harness, &models, now)?;
+            Ok(true)
+        })
+    }
 }
 
 struct RawCatalogModelRow {

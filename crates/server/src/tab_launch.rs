@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::agentd_bridge::AgentdBroker;
 use crate::api::ApiError;
 use crate::clipboard::ClipboardBroker;
+use crate::harness_consent_api::ensure_entrypoint_allowed_async;
 use crate::mcp_auth::McpTokenBroker;
 use crate::opening_tabs::OpeningTab;
 use crate::routes::ServerContext;
@@ -111,6 +112,9 @@ async fn open_reserved_tab(
     spec: LaunchSpec,
     size: TerminalSize,
 ) -> Result<TabMeta, ApiError> {
+    if let LaunchSpec::LaunchVm { entrypoint, .. } = &spec {
+        ensure_entrypoint_allowed_async(&context.store, entrypoint.as_deref()).await?;
+    }
     let tab_id = opening.tab_id().clone();
     let attached = attached_vm_credentials(&spec);
     let host_files = provision_tab_host_files(context, &tab_id, &spec).await?;

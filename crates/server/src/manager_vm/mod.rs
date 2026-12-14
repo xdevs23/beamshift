@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use beamshift_actor::lock_unpoison;
 use beamshift_core::ledger::{ConversationId, LedgerStore};
+use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_core::manager_session::{ManagerSessionStore, VmId};
 use beamshift_core::project::ProjectId;
 use beamshift_daemon_protocol::run_dir::RunDirectory;
@@ -296,7 +297,7 @@ pub struct ManagerVmPool {
     conv_locks: StdMutex<HashMap<ConversationId, Arc<AsyncMutex<()>>>>,
     pressure_monitor: StdMutex<MemoryPressureMonitor>,
     memory_samples: watch::Receiver<Option<HostMemorySample>>,
-    in_flight_discovery: StdMutex<Option<InFlightCatalogDiscovery>>,
+    in_flight_discovery: StdMutex<HashMap<Vec<CatalogHarness>, InFlightCatalogDiscovery>>,
     catalog_persist_lock: AsyncMutex<()>,
     discovery_tasks: TaskTracker,
     shutdown: CancellationToken,
@@ -327,7 +328,7 @@ impl ManagerVmPool {
             conv_locks: StdMutex::new(HashMap::new()),
             pressure_monitor: StdMutex::new(MemoryPressureMonitor::default()),
             memory_samples,
-            in_flight_discovery: StdMutex::new(None),
+            in_flight_discovery: StdMutex::new(HashMap::new()),
             catalog_persist_lock: AsyncMutex::new(()),
             discovery_tasks: TaskTracker::new(),
             shutdown,

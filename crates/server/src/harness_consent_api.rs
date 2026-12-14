@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::str::FromStr;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use beamshift_contracts::{
+    HarnessConsentEntryDto, HarnessConsentResponse, ManagerHarnessId, SetHarnessConsentRequest,
+};
+use beamshift_core::change::ChangeTopic;
+use beamshift_core::harness_consent::{HarnessConsentRecord, HarnessConsentStore};
+use beamshift_core::manager_catalog::CatalogHarness;
+use beamshift_store::{SqliteStore, StoreError};
+use tokio::task;
+
+use crate::api::ApiError;
+use crate::manager_catalog::{catalog_to_harness, harness_to_catalog};
+use crate::routes::ServerContext;
+
+pub async fn list_consents(
+    State(context): State<Arc<ServerContext>>,
+) -> Result<Json<HarnessConsentResponse>, ApiError> {
+    let store = Arc::clone(&context.store);
+    let records = task::spawn_blocking(move || store.list_harness_consents())
+        .await
+        .map_err(|_| ApiError::internal("storage task failed"))?
+        .map_err(ApiError::from_store)?;
+    Ok(Json(build_consent_response(records)))
+}
+
+pub async fn set_consent(
+    State(context): State<Arc<ServerContext>>,
+    Path(raw_harness): Path<String>,
+    Json(payload): Json<SetHarnessConsentRequest>,
+) -> Result<Json<HarnessConsentResponse>, ApiError> {
+    let harness = CatalogHarness::from_str(raw_harness.trim())
+        .map_err(|_| ApiError::bad_request("unknown_harness", "Unknown harness."))?;
+    let store = Arc::clone(&context.store);
+    let (newly_allowed, records) = task::spawn_blocking(move || {
+        let newly_allowed = store
+            .set_harness_consent(harness, payload.allowed)
+            .map_err(map_consent_store_error)?;
+        let records = store
+            .list_harness_consents()
+            .map_err(ApiError::from_store)?;
+        Ok::<_, ApiError>((newly_allowed, records))
+    })
+    .await
+    .map_err(|_| ApiError::internal("storage task failed"))??;
+
+    context.bus.push(ChangeTopic::Catalog);
+    if newly_allowed {
+        context.manager_vms.spawn_background_catalog_refresh();
+    }
+    Ok(Json(build_consent_response(records)))
+}
+
+pub async fn revoke_nonfree(
+    State(context): State<Arc<ServerContext>>,
+) -> Result<Json<HarnessConsentResponse>, ApiError> {
+    let store = Arc::clone(&context.store);
+    let records = task::spawn_blocking(move || {
+        store
+            .revoke_all_nonfree_harnesses()
+            .map_err(ApiError::from_store)?;
+        store.list_harness_consents().map_err(ApiError::from_store)
+    })
+    .await
+    .map_err(|_| ApiError::internal("storage task failed"))??;
+
+    context.bus.push(ChangeTopic::Catalog);
+    Ok(Json(build_consent_response(records)))
+}
+
+pub(crate) async fn ensure_entrypoint_allowed_async(
+    store: &Arc<SqliteStore>,
+    entrypoint: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(harness) = entrypoint.and_then(ManagerHarnessId::from_entrypoint_id) else {
+        return Ok(());
+    };
+    if !harness.is_nonfree() {
+        return Ok(());
+    }
+    let store = Arc::clone(store);
+    let owned_entrypoint = entrypoint.map(str::to_owned);
+    task::spawn_blocking(move || ensure_entrypoint_allowed(&store, owned_entrypoint.as_deref()))
+        .await
+        .map_err(|_| ApiError::internal("storage task failed"))?
+}
+
+pub(crate) fn ensure_entrypoint_allowed(
+    store: &SqliteStore,
+    entrypoint: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(harness) = entrypoint.and_then(ManagerHarnessId::from_entrypoint_id) else {
+        return Ok(());
+    };
+    if !harness.is_nonfree() {
+        return Ok(());
+    }
+    let catalog_harness = harness_to_catalog(harness)
+        .map_err(|_| ApiError::bad_request("unknown_harness", "Unknown harness."))?;
+    let allowed = store
+        .is_harness_allowed(catalog_harness)
+        .map_err(ApiError::from_store)?;
+    if !allowed {
+        return Err(ApiError::forbidden(
+            "harness_consent_required",
+            format!(
+                "{} requires consent before launching",
+                harness.display_name()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn map_consent_store_error(err: StoreError) -> ApiError {
+    match err {
+        StoreError::HarnessCannotBeDisabled { harness } => ApiError::bad_request(
+            "harness_always_allowed",
+            format!(
+                "{} cannot be disabled.",
+                catalog_to_harness(harness).display_name()
+            ),
+        ),
+        other => ApiError::from_store(other),
+    }
+}
+
+fn build_consent_response(records: Vec<HarnessConsentRecord>) -> HarnessConsentResponse {
+    let harnesses = records
+        .into_iter()
+        .map(|record| {
+            let id = catalog_to_harness(record.harness);
+            HarnessConsentEntryDto {
+                harness: id,
+                allowed: record.allowed,
+                nonfree: id.is_nonfree(),
+                display_name: id.display_name().to_owned(),
+                vendor: id.vendor().map(str::to_owned),
+                package_name: id.package_name().to_owned(),
+                updated_at: record.updated_at,
+            }
+        })
+        .collect();
+    HarnessConsentResponse { harnesses }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use beamshift_contracts::ManagerHarnessId;
+    use beamshift_core::harness_consent::HarnessConsentStore;
+    use beamshift_core::manager_catalog::CatalogHarness;
+    use beamshift_store::SqliteStore;
+    use uuid::Uuid;
+
+    use super::{build_consent_response, ensure_entrypoint_allowed};
+    use crate::manager_api::{ManagerApiError, ensure_manager_harness_allowed};
+    use crate::manager_catalog::catalog_to_harness;
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.path) {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    %err,
+                    "failed to clean up harness consent test temp dir"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unconsented_nonfree_harnesses_are_omitted_from_discovery_and_rejected_by_manager_and_launcher()
+    -> Result<(), Box<dyn Error>> {
+        let dir = TempDirGuard::new("beamshift-consent-enforcement")?;
+        let store = SqliteStore::open(&dir.path)?;
+
+        let allowed = store.allowed_harnesses()?;
+        let discovery_targets: Vec<ManagerHarnessId> =
+            allowed.iter().copied().map(catalog_to_harness).collect();
+        assert_eq!(discovery_targets, vec![ManagerHarnessId::Pi]);
+
+        assert!(ensure_manager_harness_allowed(&allowed, ManagerHarnessId::Pi).is_ok());
+        for blocked in [ManagerHarnessId::Cc, ManagerHarnessId::Agy] {
+            let err = ensure_manager_harness_allowed(&allowed, blocked);
+            assert!(matches!(
+                err,
+                Err(ManagerApiError::HarnessConsentRequired { harness }) if harness == blocked
+            ));
+            if let Err(api_err) = err {
+                assert_eq!(api_err.into_response().status(), StatusCode::FORBIDDEN);
+            }
+        }
+
+        assert!(ensure_entrypoint_allowed(&store, None).is_ok());
+        assert!(ensure_entrypoint_allowed(&store, Some("shell")).is_ok());
+        assert!(ensure_entrypoint_allowed(&store, Some("pi")).is_ok());
+        for blocked_ep in ["cc", "10x", "agy"] {
+            let err = ensure_entrypoint_allowed(&store, Some(blocked_ep));
+            assert!(err.is_err());
+            if let Err(api_err) = err {
+                assert_eq!(api_err.into_response().status(), StatusCode::FORBIDDEN);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unlock_persists_across_reopen_and_revoke_blocks_again() -> Result<(), Box<dyn Error>> {
+        let dir = TempDirGuard::new("beamshift-consent-lifecycle")?;
+        {
+            let store = SqliteStore::open(&dir.path)?;
+            assert!(store.set_harness_consent(CatalogHarness::Cc, true)?);
+        }
+
+        let reopened = SqliteStore::open(&dir.path)?;
+        let allowed = reopened.allowed_harnesses()?;
+        assert_eq!(allowed, vec![CatalogHarness::Pi, CatalogHarness::Cc]);
+        assert!(ensure_manager_harness_allowed(&allowed, ManagerHarnessId::Cc).is_ok());
+        assert!(ensure_entrypoint_allowed(&reopened, Some("cc")).is_ok());
+        assert!(ensure_entrypoint_allowed(&reopened, Some("10x")).is_ok());
+        assert!(ensure_entrypoint_allowed(&reopened, Some("agy")).is_err());
+
+        let response = build_consent_response(reopened.list_harness_consents()?);
+        assert_eq!(response.harnesses.len(), 3);
+        assert_eq!(response.harnesses[0].harness, ManagerHarnessId::Pi);
+        assert!(response.harnesses[0].allowed);
+        assert!(!response.harnesses[0].nonfree);
+        assert_eq!(response.harnesses[1].harness, ManagerHarnessId::Cc);
+        assert!(response.harnesses[1].allowed);
+        assert!(response.harnesses[1].nonfree);
+        assert_eq!(response.harnesses[2].harness, ManagerHarnessId::Agy);
+        assert!(!response.harnesses[2].allowed);
+        assert!(response.harnesses[2].nonfree);
+
+        reopened.revoke_all_nonfree_harnesses()?;
+        let after_revoke = reopened.allowed_harnesses()?;
+        assert_eq!(after_revoke, vec![CatalogHarness::Pi]);
+        assert!(ensure_manager_harness_allowed(&after_revoke, ManagerHarnessId::Cc).is_err());
+        assert!(ensure_entrypoint_allowed(&reopened, Some("cc")).is_err());
+        assert!(ensure_entrypoint_allowed(&reopened, Some("10x")).is_err());
+        Ok(())
+    }
+}

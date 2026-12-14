@@ -35,6 +35,7 @@ use uuid::Uuid;
 use crate::draft_storage;
 use crate::fs_browse::{self, FsBrowseError};
 use crate::git_repos;
+use crate::harness_consent_api::ensure_entrypoint_allowed_async;
 use crate::routes::ServerContext;
 use crate::scratch::{self, ProjectRoots, ScratchError};
 use crate::scratch_cleanup::load_project_roots;
@@ -93,7 +94,7 @@ impl ApiError {
         }
     }
 
-    fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
             code,
@@ -633,6 +634,7 @@ pub async fn open_tab(
             rows,
         } => {
             let (normalized, label) = normalize_entrypoint(entrypoint.as_deref())?;
+            ensure_entrypoint_allowed_async(&context.store, normalized.as_deref()).await?;
             let size = clamp_terminal_size(cols, rows)?;
             let opened = launch_project_tab(
                 context,
@@ -805,6 +807,7 @@ pub async fn open_scratch_tab(
             rows,
         } => {
             let (normalized, label) = normalize_entrypoint(entrypoint.as_deref())?;
+            ensure_entrypoint_allowed_async(&context.store, normalized.as_deref()).await?;
             let size = clamp_terminal_size(cols, rows)?;
             let opened = launch_scratch_tab(context, normalized, label, size).await?;
             Ok(open_tab_response(StatusCode::CREATED, opened))

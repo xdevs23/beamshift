@@ -12,6 +12,74 @@ pub enum ManagerHarnessId {
     Unknown,
 }
 
+impl ManagerHarnessId {
+    pub const ALL: [Self; 3] = [Self::Pi, Self::Cc, Self::Agy];
+
+    #[must_use]
+    pub const fn is_nonfree(self) -> bool {
+        matches!(self, Self::Cc | Self::Agy)
+    }
+
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Pi => "Pi",
+            Self::Cc => "Claude Code",
+            Self::Agy => "Antigravity",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Pi => "PI",
+            Self::Cc => "CC",
+            Self::Agy => "AGY",
+            Self::Unknown => "?",
+        }
+    }
+
+    #[must_use]
+    pub const fn vendor(self) -> Option<&'static str> {
+        match self {
+            Self::Cc => Some("Anthropic"),
+            Self::Agy => Some("Google"),
+            Self::Pi | Self::Unknown => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn package_name(self) -> &'static str {
+        match self {
+            Self::Pi => "pi-coding-agent",
+            Self::Cc => "claude-code",
+            Self::Agy => "antigravity-cli",
+            Self::Unknown => "",
+        }
+    }
+
+    #[must_use]
+    pub const fn entrypoint_id(self) -> &'static str {
+        match self {
+            Self::Pi => "pi",
+            Self::Cc => "cc",
+            Self::Agy => "agy",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    #[must_use]
+    pub fn from_entrypoint_id(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "pi" => Some(Self::Pi),
+            "cc" | "10x" => Some(Self::Cc),
+            "agy" => Some(Self::Agy),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagerRole {

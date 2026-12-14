@@ -13,7 +13,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::AgentdBridgeError;
-use crate::manager_catalog::catalog_to_harness;
+use crate::manager_catalog::{catalog_to_harness, harness_to_catalog};
 use crate::manager_vm::ManagerVmLease;
 
 use super::error::ManagerRunnerError;
@@ -213,6 +213,16 @@ impl ManagerRunner {
         source: HandoffSource<'_>,
         turn_cancel: &CancellationToken,
     ) -> Result<SessionSeed, ManagerRunnerError> {
+        let prior_allowed = harness_to_catalog(source.harness)
+            .is_ok_and(|catalog_harness| ctx.allowed_harnesses.contains(&catalog_harness));
+        if !prior_allowed {
+            debug!(
+                conversation_id = ctx.conversation.id.as_i64(),
+                from_harness = ?source.harness,
+                "skipping prior harness compaction because consent is revoked; falling back to transcript"
+            );
+            return Ok(SessionSeed::PriorTranscript);
+        }
         let conv_id = ctx.conversation.id;
         let mut old_session_active = {
             let guard = lock_unpoison(&self.peer_sessions);

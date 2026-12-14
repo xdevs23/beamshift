@@ -111,7 +111,10 @@ impl DiscoveryCoalescer {
     }
 
     async fn discover(&self, requested: Vec<ManagerHarnessId>) -> Option<DiscoveryOutcome> {
-        let key = normalize_harness_targets(&self.registry, requested);
+        let key = normalize_harness_targets(requested);
+        if key.is_empty() {
+            return Some((Vec::new(), Vec::new()));
+        }
         let (waiter_tx, waiter_rx) = oneshot::channel();
         let should_spawn = {
             let mut guard = lock_unpoison(&self.in_flight);
@@ -201,15 +204,7 @@ impl Drop for DiscoveryKeyGuard {
     }
 }
 
-fn normalize_harness_targets(
-    registry: &DriverRegistry,
-    requested: Vec<ManagerHarnessId>,
-) -> Vec<ManagerHarnessId> {
-    let mut targets = if requested.is_empty() {
-        registry.harness_ids()
-    } else {
-        requested
-    };
+fn normalize_harness_targets(mut targets: Vec<ManagerHarnessId>) -> Vec<ManagerHarnessId> {
     targets.sort_by_key(|id| harness_sort_key(*id));
     targets.dedup();
     targets

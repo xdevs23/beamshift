@@ -17,29 +17,16 @@ pub struct ConversationConfig {
     pub reasoning_effort: ReasoningEffort,
 }
 
-struct HarnessSpec {
-    id: ManagerHarnessId,
-    label: &'static str,
-    short: &'static str,
+#[must_use]
+pub fn filter_allowed_models(
+    models: Vec<CatalogModel>,
+    allowed: &[CatalogHarness],
+) -> Vec<CatalogModel> {
+    models
+        .into_iter()
+        .filter(|model| allowed.contains(&model.harness))
+        .collect()
 }
-
-const HARNESSES: &[HarnessSpec] = &[
-    HarnessSpec {
-        id: ManagerHarnessId::Cc,
-        label: "Claude Code",
-        short: "CC",
-    },
-    HarnessSpec {
-        id: ManagerHarnessId::Agy,
-        label: "Antigravity",
-        short: "AGY",
-    },
-    HarnessSpec {
-        id: ManagerHarnessId::Pi,
-        label: "Pi",
-        short: "PI",
-    },
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogSelectionError {
@@ -133,12 +120,12 @@ pub const fn harness_to_stored(
 #[must_use]
 pub fn catalog_response(models: &[CatalogModel]) -> ManagerCatalogResponse {
     ManagerCatalogResponse {
-        harnesses: HARNESSES
-            .iter()
-            .map(|harness| ManagerHarnessDto {
-                id: harness.id,
-                label: harness.label.to_owned(),
-                short: harness.short.to_owned(),
+        harnesses: ManagerHarnessId::ALL
+            .into_iter()
+            .map(|id| ManagerHarnessDto {
+                id,
+                label: id.display_name().to_owned(),
+                short: id.short_label().to_owned(),
             })
             .collect(),
         models: models
@@ -170,7 +157,7 @@ pub fn validate_selection(
         return Ok(());
     }
     if let Some(harness_id) = harness
-        && !HARNESSES.iter().any(|spec| spec.id == harness_id)
+        && !ManagerHarnessId::ALL.contains(&harness_id)
     {
         return Err(CatalogSelectionError::UnknownHarness);
     }

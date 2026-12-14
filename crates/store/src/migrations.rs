@@ -562,4 +562,14 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(19),
+        name: "create_harness_consent_table",
+        sql: "CREATE TABLE harness_consent (
+            harness TEXT PRIMARY KEY CHECK (harness IN ('cc', 'agy', 'pi')),
+            allowed INTEGER NOT NULL CHECK (allowed IN (0, 1)),
+            updated_at INTEGER NOT NULL
+        ) STRICT;",
+        disables_foreign_keys: false,
+    },
 ];

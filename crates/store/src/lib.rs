@@ -13,6 +13,7 @@ mod board_snippets;
 mod change_feed;
 mod dashboard;
 mod error;
+mod harness_consent;
 mod host_command_error;
 mod host_commands;
 mod ledger;

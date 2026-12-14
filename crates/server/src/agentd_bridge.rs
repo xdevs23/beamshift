@@ -18,7 +18,7 @@ use beamshift_agent_protocol::{
     AGENT_PROTOCOL_VERSION, AgentErrorCode, AgentdClientConfig, AgentdToHost, AgentdToken,
     DiscoveredHarness, HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd, StartSessionSpec,
 };
-use beamshift_contracts::ReasoningEffortLevel;
+use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::{HarnessSessionId, TurnId};
@@ -890,12 +890,13 @@ impl AgentdBroker {
         &self,
         peer_id: Uuid,
         discovery_id: Uuid,
+        harnesses: Vec<ManagerHarnessId>,
         cancel: &CancellationToken,
     ) -> Result<(Vec<DiscoveredHarness>, Vec<HarnessDiscoveryError>), AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::DiscoverCatalog {
             request_id: request_id.clone(),
-            harnesses: Vec::new(),
+            harnesses,
         };
         match self
             .send_request_matching(peer_id, request_id, command, cancel, |owner| {
@@ -1403,22 +1404,29 @@ pub(crate) async fn persist_catalog_updates(
     discovered: Vec<DiscoveredHarness>,
 ) -> Result<usize, AgentdBridgeError> {
     let updates = build_catalog_updates(discovered);
-    let updated_harnesses = updates.len();
     if updates.is_empty() {
         return Ok(0);
     }
     let store = Arc::clone(store);
-    task::spawn_blocking(move || -> Result<(), AgentdBridgeError> {
+    task::spawn_blocking(move || -> Result<usize, AgentdBridgeError> {
+        let mut updated_harnesses = 0usize;
         for (harness, models) in updates {
-            store
-                .replace_harness_models(harness, &models)
+            let persisted = store
+                .replace_harness_models_if_allowed(harness, &models)
                 .map_err(AgentdBridgeError::Store)?;
+            if persisted {
+                updated_harnesses += 1;
+            } else {
+                debug!(
+                    harness = %harness,
+                    "discarded discovered catalog models for revoked harness"
+                );
+            }
         }
-        Ok(())
+        Ok(updated_harnesses)
     })
     .await
-    .map_err(|source| AgentdBridgeError::StorageTaskFailed { source })??;
-    Ok(updated_harnesses)
+    .map_err(|source| AgentdBridgeError::StorageTaskFailed { source })?
 }
 
 async fn send_host_command(

@@ -24,6 +24,7 @@ mod file_share;
 mod files_api;
 mod fs_browse;
 mod git_repos;
+mod harness_consent_api;
 mod hostdo_api;
 mod hostdo_reconcile;
 mod http_ranges;
@@ -61,6 +62,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::Router;
+use beamshift_core::harness_consent::HarnessConsentStore;
 use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::store::{Database, StoreStatus};
 use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError, resolve_daemon_bin};
@@ -561,10 +563,14 @@ fn spawn_initial_catalog_refresh(
     store: &Arc<SqliteStore>,
     manager_vms: &Arc<ManagerVmPool>,
 ) -> Option<task::JoinHandle<()>> {
-    match store.list_catalog_models() {
-        Ok(models) if !models.is_empty() => return None,
-        Ok(_) => {}
-        Err(err) => {
+    match (store.allowed_harnesses(), store.list_catalog_models()) {
+        (Ok(allowed), Ok(models))
+            if models.iter().any(|model| allowed.contains(&model.harness)) =>
+        {
+            return None;
+        }
+        (Ok(_), Ok(_)) => {}
+        (Err(err), _) | (_, Err(err)) => {
             warn!(%err, "failed to inspect cached manager catalog on startup");
             return None;
         }

@@ -14,6 +14,8 @@ pub enum CatalogHarness {
 }
 
 impl CatalogHarness {
+    pub const ALL: [Self; 3] = [Self::Pi, Self::Cc, Self::Agy];
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -21,6 +23,11 @@ impl CatalogHarness {
             Self::Agy => "agy",
             Self::Pi => "pi",
         }
+    }
+
+    #[must_use]
+    pub const fn is_nonfree(self) -> bool {
+        matches!(self, Self::Cc | Self::Agy)
     }
 }
 
@@ -78,4 +85,10 @@ pub trait ManagerCatalogStore: Send + Sync {
         harness: CatalogHarness,
         models: &[CatalogModel],
     ) -> Result<(), Self::Error>;
+
+    fn replace_harness_models_if_allowed(
+        &self,
+        harness: CatalogHarness,
+        models: &[CatalogModel],
+    ) -> Result<bool, Self::Error>;
 }

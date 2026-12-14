@@ -146,9 +146,6 @@ fn is_text_field(element: &Element) -> bool {
             .is_some_and(HtmlElement::is_content_editable)
 }
 
-/// Where a listener runs. `blur` on the window needs `Bubble`: element blur events never bubble,
-/// so it then fires only when the window itself loses focus, while a capture listener on the
-/// window would also see every element inside the page losing focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Capture,

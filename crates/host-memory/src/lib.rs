@@ -107,10 +107,6 @@ impl Error for HostMemoryError {
     }
 }
 
-/// # Errors
-///
-/// Returns an error when `/proc/meminfo` cannot be read or lacks a valid `MemTotal` or
-/// `MemAvailable` entry.
 pub fn read_meminfo() -> Result<HostMemory, HostMemoryError> {
     let meminfo = read(MEMINFO_PATH)?;
     Ok(HostMemory {
@@ -119,9 +115,6 @@ pub fn read_meminfo() -> Result<HostMemory, HostMemoryError> {
     })
 }
 
-/// # Errors
-///
-/// Returns an error when `/proc/pressure/memory` cannot be read or lacks a valid `full` line.
 pub fn read_full_memory_stall() -> Result<FullMemoryStall, HostMemoryError> {
     let report = read(MEMORY_PRESSURE_PATH)?;
     let fields = report

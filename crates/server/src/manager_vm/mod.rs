@@ -325,7 +325,6 @@ impl ManagerVmPool {
             .join(format!("conv-{}", conv_id.as_i64()))
     }
 
-    /// # Errors
     pub async fn acquire_vm(
         &self,
         conv_id: ConversationId,
@@ -494,7 +493,6 @@ impl ManagerVmPool {
         }
     }
 
-    /// # Errors
     pub async fn copy_session_dir(
         &self,
         parent_id: ConversationId,
@@ -717,7 +715,6 @@ impl ManagerVmPool {
         }
     }
 
-    /// # Errors
     pub fn spawn_hostdo_deny_socket(&self) -> Result<task::JoinHandle<()>, ManagerVmError> {
         hostdo_deny::spawn_hostdo_deny_socket(
             &self.data_dir,

@@ -289,7 +289,6 @@ pub struct BoardAuthor {
 }
 
 impl BoardAuthor {
-    /// # Errors
     pub fn new(kind: AuthorKind, label: &str) -> Result<Self, AuthorLabelRejection> {
         let trimmed = label.trim();
         if trimmed.chars().count() > MAX_AUTHOR_LABEL_CHARS {
@@ -349,7 +348,6 @@ pub enum BoardTextRejection {
     TooLong { max_chars: usize },
 }
 
-/// # Errors
 pub fn validate_board_title(raw: &str) -> Result<String, BoardTextRejection> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -363,7 +361,6 @@ pub fn validate_board_title(raw: &str) -> Result<String, BoardTextRejection> {
     Ok(trimmed.to_owned())
 }
 
-/// # Errors
 pub fn validate_board_description(raw: &str) -> Result<String, BoardTextRejection> {
     if raw.chars().count() > MAX_DESCRIPTION_CHARS {
         return Err(BoardTextRejection::TooLong {
@@ -638,16 +635,10 @@ pub struct ProjectBoard {
 pub trait BoardStore: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if the project does not exist or querying fails.
     fn load_board(&self, project_id: &ProjectId) -> Result<ProjectBoard, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if the project does not exist or inserting fails.
     fn create_milestone(&self, input: &NewMilestone) -> Result<Milestone, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if the milestone does not exist or updating fails.
     fn update_milestone(
         &self,
         id: MilestoneId,
@@ -655,19 +646,12 @@ pub trait BoardStore: Send + Sync {
         patch: &MilestonePatch,
     ) -> Result<Milestone, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if deleting fails.
     fn delete_milestone(&self, id: MilestoneId) -> Result<bool, Self::Error>;
 
-    /// # Errors
     fn get_task(&self, id: TaskId) -> Result<Option<Task>, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if the project, milestone, or parent task is invalid or inserting fails.
     fn create_task(&self, input: &NewTask) -> Result<Task, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if the task, milestone, or parent task is invalid or updating fails.
     fn update_task(
         &self,
         id: TaskId,
@@ -675,62 +659,41 @@ pub trait BoardStore: Send + Sync {
         guard: Option<&TaskWriteGuard>,
     ) -> Result<Task, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if deleting fails.
     fn delete_task(&self, id: TaskId) -> Result<Option<DeletedTask>, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if querying fails.
     fn subtask_rank(
         &self,
         parent_id: TaskId,
         task_id: TaskId,
     ) -> Result<Option<usize>, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if either task is outside the project, the relation already exists,
-    /// a `depends_on` relation would close a cycle, or inserting fails.
     fn create_task_relation(&self, input: &NewTaskRelation) -> Result<TaskRelation, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if deleting fails.
     fn delete_task_relation(&self, id: TaskRelationId) -> Result<bool, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if either milestone is outside the project, the dependency already
-    /// exists, it would close a cycle, or inserting fails.
     fn create_milestone_dependency(
         &self,
         input: &NewMilestoneDependency,
     ) -> Result<MilestoneDependency, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if deleting fails.
     fn delete_milestone_dependency(&self, id: MilestoneDependencyId) -> Result<bool, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if the task does not exist or inserting fails.
     fn create_task_snippet(
         &self,
         task_id: TaskId,
         input: &NewTaskSnippet,
     ) -> Result<TaskSnippet, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if deleting fails.
     fn delete_task_snippet(&self, id: TaskSnippetId) -> Result<bool, Self::Error>;
 
-    /// # Errors
     fn get_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error>;
 
-    /// # Errors
     fn create_board_draft(
         &self,
         target: DraftTarget,
         input: &NewBoardDraft,
     ) -> Result<BoardDraft, Self::Error>;
 
-    /// # Errors
     fn create_board_draft_guarded(
         &self,
         task_id: TaskId,
@@ -738,17 +701,14 @@ pub trait BoardStore: Send + Sync {
         guard: &TaskWriteGuard,
     ) -> Result<BoardDraft, Self::Error>;
 
-    /// # Errors
     fn decide_board_draft(
         &self,
         id: DraftId,
         decision: &DraftDecision,
     ) -> Result<BoardDraft, Self::Error>;
 
-    /// # Errors
     fn delete_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error>;
 
-    /// # Errors
     fn create_task_comment(
         &self,
         task_id: TaskId,
@@ -756,10 +716,8 @@ pub trait BoardStore: Send + Sync {
         guard: Option<&TaskWriteGuard>,
     ) -> Result<TaskComment, Self::Error>;
 
-    /// # Errors
     fn delete_task_comment(&self, id: TaskCommentId) -> Result<bool, Self::Error>;
 
-    /// # Errors
     fn create_task_evidence(
         &self,
         task_id: TaskId,
@@ -767,7 +725,6 @@ pub trait BoardStore: Send + Sync {
         guard: Option<&TaskWriteGuard>,
     ) -> Result<TaskEvidence, Self::Error>;
 
-    /// # Errors
     fn create_task_request(
         &self,
         task_id: TaskId,
@@ -775,13 +732,11 @@ pub trait BoardStore: Send + Sync {
         guard: Option<&TaskWriteGuard>,
     ) -> Result<TaskRequest, Self::Error>;
 
-    /// # Errors
     fn resolve_task_request(
         &self,
         id: TaskRequestId,
         resolution: &TaskRequestResolution,
     ) -> Result<TaskRequest, Self::Error>;
 
-    /// # Errors
     fn delete_task_request(&self, id: TaskRequestId) -> Result<bool, Self::Error>;
 }

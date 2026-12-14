@@ -153,7 +153,6 @@ impl MobileModifiers {
         flags
     }
 
-    /// Returns `None` instead of panicking once the owner has disposed the modifier signals.
     pub fn try_take(self) -> Option<ModifierFlags> {
         let flags = self.try_peek()?;
         self.release(flags);
@@ -338,7 +337,6 @@ pub fn MobileKeysBar(
     }
 }
 
-/// Tracks whether `query` matches, updating as the window or input devices change.
 fn watch_media_query(query: &'static str) -> ReadSignal<bool> {
     let (matches, set_matches) = signal(false);
     let list = match web_sys::window().map(|window| window.match_media(query)) {

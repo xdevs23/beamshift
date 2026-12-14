@@ -101,10 +101,6 @@ pub fn gate_outcome_for_call(blocks: &[Block], call_block_id: BlockId) -> Option
     gate_outcome(blocks, call_block_id)
 }
 
-/// Gates a tool call for approval by the user.
-///
-/// # Errors
-/// Returns [`BatchRefusal`] if `call_block_id` is not a tool call of `blocks` or is already gated.
 pub fn gate_defer_batch(
     blocks: &[Block],
     call_block_id: BlockId,
@@ -114,10 +110,6 @@ pub fn gate_defer_batch(
     Ok(deferral(call.block_id, ask).into())
 }
 
-/// Gates a tool call for approval and approves it at once under a standing grant.
-///
-/// # Errors
-/// Returns [`BatchRefusal`] if `call_block_id` is not a tool call of `blocks` or is already gated.
 pub fn gate_auto_approve_batch(
     blocks: &[Block],
     call_block_id: BlockId,
@@ -136,10 +128,6 @@ pub fn gate_auto_approve_batch(
     Ok(vec![gate, request, decision])
 }
 
-/// Refuses a tool call and closes it with a tool error carrying `reason`.
-///
-/// # Errors
-/// Returns [`BatchRefusal`] if `call_block_id` is not a tool call of `blocks` or is already gated.
 pub fn gate_refuse_batch(
     blocks: &[Block],
     call_block_id: BlockId,
@@ -160,10 +148,6 @@ pub fn gate_refuse_batch(
     ])
 }
 
-/// Denies a pending approval request and closes its tool call with a tool error.
-///
-/// # Errors
-/// Returns [`BatchRefusal`] if `for_block_id` is not a pending approval request of `blocks`.
 pub fn approval_deny_batch(
     blocks: &[Block],
     for_block_id: BlockId,

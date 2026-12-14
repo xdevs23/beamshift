@@ -12,13 +12,11 @@ use super::reply::{CLAIMED_ELSEWHERE_STATUS, RendezvousEndpoint, post_done};
 use super::text_write::{ClipboardWriteError, write_text_to_clipboard};
 use super::{base_mime, js_err_string};
 
-/// How a clipboard write request ended without an error.
 enum StreamWriteOutcome {
     Written,
     ClaimedElsewhere,
 }
 
-/// Why clipboard content streamed from the server did not reach the system clipboard.
 #[derive(Debug)]
 enum ServeWriteError {
     RequestNotBuilt(JsValue),
@@ -32,7 +30,6 @@ enum ServeWriteError {
     BlobNotWritten(BlobWriteError),
 }
 
-/// Why `navigator.clipboard.write` did not store a non-text blob.
 #[derive(Debug)]
 pub(super) enum BlobWriteError {
     ClipboardItemUnavailable,
@@ -120,8 +117,6 @@ impl Error for ServeWriteError {
 
 impl Error for BlobWriteError {}
 
-/// Downloads clipboard content the server streams for `request_id`, stores it in the system
-/// clipboard and reports the result, unless another tab claimed the stream first.
 pub(super) async fn serve_write(window: &Window, request_id: &str, mime: &str) {
     match write_streamed_content(window, request_id, mime).await {
         Ok(StreamWriteOutcome::Written) => post_done(window, request_id, None).await,
@@ -130,7 +125,6 @@ pub(super) async fn serve_write(window: &Window, request_id: &str, mime: &str) {
     }
 }
 
-/// Empties the system clipboard and reports the result.
 pub(super) async fn serve_clear(window: &Window, request_id: &str) {
     match write_text_to_clipboard(window, "").await {
         Ok(()) => post_done(window, request_id, None).await,

@@ -56,11 +56,6 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// Opens `<data_dir>/state.db` in WAL mode with foreign keys enabled and applies forward migrations.
-    ///
-    /// # Errors
-    /// Returns [`StoreError`] if the data directory cannot be created, SQLite cannot open or verify
-    /// WAL/foreign-key pragmas, or any pending migration fails.
     pub fn open(data_dir: &Path) -> Result<Self, StoreError> {
         fs::create_dir_all(data_dir).map_err(|source| StoreError::CreateDirectory {
             path: data_dir.to_path_buf(),
@@ -92,17 +87,11 @@ impl SqliteStore {
         &self.path
     }
 
-    /// Row changes of every committed transaction, in commit order.
     #[must_use]
     pub fn change_log(&self) -> &ChangeLog<TableChange> {
         &self.change_log
     }
 
-    /// Executes `work` inside a single SQLite transaction on the writer thread and waits for it.
-    ///
-    /// # Errors
-    /// Returns [`StoreError`] if starting or committing the transaction fails, the writer thread
-    /// stopped, or propagates any error returned by `work`.
     pub fn transact<T, F>(&self, work: F) -> Result<T, StoreError>
     where
         F: FnOnce(&Transaction<'_>) -> Result<T, StoreError> + Send + 'static,
@@ -112,11 +101,6 @@ impl SqliteStore {
             .run_blocking(move |connection| run_transaction(connection, work))
     }
 
-    /// Executes `work` inside a single SQLite transaction on the writer thread without blocking
-    /// the calling task.
-    ///
-    /// # Errors
-    /// Returns [`StoreError`] for the same causes as [`SqliteStore::transact`].
     pub async fn transact_async<T, F>(&self, work: F) -> Result<T, StoreError>
     where
         F: FnOnce(&Transaction<'_>) -> Result<T, StoreError> + Send + 'static,

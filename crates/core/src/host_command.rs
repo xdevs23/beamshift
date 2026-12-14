@@ -12,8 +12,6 @@ pub const MAX_HOST_DENY_REASON_CHARS: usize = 2_000;
 pub struct HostCommandId(String);
 
 impl HostCommandId {
-    /// # Errors
-    /// Returns [`HostCommandIdBlank`] if `raw` is empty after trimming.
     pub fn new(raw: &str) -> Result<Self, HostCommandIdBlank> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -276,12 +274,6 @@ pub enum HostCommandDecision {
 }
 
 impl HostCommandDecision {
-    /// Validates `action` against the kind of request it decides.
-    ///
-    /// # Errors
-    /// Returns [`HostCommandDecisionRejection`] if the action does not fit the request kind, an
-    /// answer is blank or given without the answer action, or a deny reason is too long or given
-    /// without the deny action.
     pub fn new(
         action: HostCommandDecisionAction,
         prompt_kind: Option<HostPromptKind>,
@@ -381,25 +373,16 @@ impl Error for HostCommandDecisionRejection {}
 pub trait HostCommandStore: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if querying or inserting fails.
     fn ensure_host_command(
         &self,
         input: &NewHostCommandRequest,
     ) -> Result<HostCommandRequest, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if querying fails.
     fn get_host_command(
         &self,
         id: &HostCommandId,
     ) -> Result<Option<HostCommandRequest>, Self::Error>;
 
-    /// Moves a pending request to `status`; returns `None` if the request is missing or no longer
-    /// pending.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if `status` is [`HostCommandStatus::Pending`] or updating fails.
     fn decide_host_command(
         &self,
         id: &HostCommandId,
@@ -407,23 +390,12 @@ pub trait HostCommandStore: Send + Sync {
         deny_reason: &str,
     ) -> Result<Option<HostCommandRequest>, Self::Error>;
 
-    /// Marks a pending request as cancelled; returns whether it was still pending.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if updating fails.
     fn cancel_pending_host_command(&self, id: &HostCommandId) -> Result<bool, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if querying or updating fails.
     fn expire_pending_host_commands_except(
         &self,
         keep_ids: &[HostCommandId],
     ) -> Result<usize, Self::Error>;
 
-    /// Lists every pending request oldest first and up to `recent_limit` decided requests newest
-    /// first.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if querying fails.
     fn list_host_commands(&self, recent_limit: usize) -> Result<HostCommandSnapshot, Self::Error>;
 }

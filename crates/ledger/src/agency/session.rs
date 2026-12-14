@@ -18,7 +18,6 @@ use crate::agency::ratchet::{self, CursorPosition, RatchetPlan};
 use crate::locked::with_locked;
 use crate::reactivity::{ReadSignal, WriteSignal, create_signal};
 
-/// Drives the ratchet of conversations; boots latched, so it fires no model turn until unlatched.
 pub struct SessionActor<S> {
     store: Arc<S>,
     latched: ReadSignal<bool>,
@@ -171,8 +170,6 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
         record.in_flight_turn = false;
     }
 
-    /// # Errors
-    /// Returns [`SessionError`] if the conversation does not exist or the store fails.
     pub async fn tick(
         &self,
         conversation_id: ConversationId,
@@ -181,8 +178,6 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
             .await
     }
 
-    /// # Errors
-    /// Returns [`SessionError`] if the conversation does not exist or the store fails.
     pub async fn tick_after_turn(
         &self,
         conversation_id: ConversationId,

@@ -116,7 +116,6 @@ impl FileShareBroker {
         Self::default()
     }
 
-    /// # Errors
     pub fn mint(
         &self,
         target: SharedFileTarget,

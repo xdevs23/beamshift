@@ -50,19 +50,13 @@ pub struct AuthSessionGrant {
 pub trait AuthStore: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if random generation or inserting fails.
     fn create_auth_token(&self, ttl_secs: i64) -> Result<AuthTokenGrant, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if querying, redeeming, or creating the session fails.
     fn redeem_auth_token(
         &self,
         token: &SecretToken,
         session_ttl_secs: i64,
     ) -> Result<Option<AuthSessionGrant>, Self::Error>;
 
-    /// # Errors
-    /// Returns [`Self::Error`] if querying sessions fails.
     fn is_valid_session(&self, session: &SecretToken) -> Result<bool, Self::Error>;
 }

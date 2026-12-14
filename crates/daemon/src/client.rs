@@ -47,8 +47,6 @@ pub struct DaemonClient {
 }
 
 impl DaemonClient {
-    /// # Errors
-    /// Returns [`DaemonClientError`] if no daemon answers and a new one cannot be started.
     pub async fn connect_or_spawn(
         data_dir: PathBuf,
         daemon_bin: PathBuf,
@@ -64,8 +62,6 @@ impl DaemonClient {
         Ok(client)
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if no daemon answers and a new one cannot be started.
     pub async fn ensure_running(&self) -> Result<(), DaemonClientError> {
         match self.ping().await {
             Err(err) if err.is_daemon_absent() => spawn::start_daemon(self).await,
@@ -73,8 +69,6 @@ impl DaemonClient {
         }
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
     pub async fn is_ready(&self) -> Result<bool, DaemonClientError> {
         match self.ping().await {
             Ok(()) => Ok(true),
@@ -83,8 +77,6 @@ impl DaemonClient {
         }
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
     pub async fn list_tabs(
         &self,
         project_id: Option<&ProjectId>,
@@ -98,8 +90,6 @@ impl DaemonClient {
         }
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
     pub async fn get_tab(&self, tab_id: &TabId) -> Result<Option<TabMeta>, DaemonClientError> {
         let request = RpcRequest::GetTab {
             tab_id: tab_id.as_str().to_owned(),
@@ -110,8 +100,6 @@ impl DaemonClient {
         }
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
     pub async fn open_tab(
         &self,
         tab_id: TabId,
@@ -135,8 +123,6 @@ impl DaemonClient {
         }
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
     pub async fn close_tab(&self, tab_id: &TabId) -> Result<bool, DaemonClientError> {
         let request = RpcRequest::CloseTab {
             tab_id: tab_id.as_str().to_owned(),
@@ -147,8 +133,6 @@ impl DaemonClient {
         }
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
     pub async fn write_input(&self, tab_id: &TabId, bytes: &[u8]) -> Result<(), DaemonClientError> {
         for chunk in bytes.chunks(INPUT_CHUNK_BYTES) {
             self.call_for_unit(RpcRequest::WriteInput {
@@ -160,8 +144,6 @@ impl DaemonClient {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
     pub async fn resize(
         &self,
         tab_id: &TabId,
@@ -175,8 +157,6 @@ impl DaemonClient {
         .await
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
     pub async fn scroll(&self, tab_id: &TabId, delta_lines: i32) -> Result<(), DaemonClientError> {
         self.call_for_unit(RpcRequest::Scroll {
             tab_id: tab_id.as_str().to_owned(),
@@ -185,8 +165,6 @@ impl DaemonClient {
         .await
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
     pub async fn stop_vm(&self, vm_id: &str) -> Result<(), DaemonClientError> {
         self.call_for_unit(RpcRequest::StopVm {
             vm_id: vm_id.to_owned(),
@@ -195,8 +173,6 @@ impl DaemonClient {
         .await
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
     pub async fn send_clipboard_request(
         &self,
         tab_id: &TabId,
@@ -214,8 +190,6 @@ impl DaemonClient {
         }
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
     pub async fn resolve_host_command(
         &self,
         id: &HostCommandId,
@@ -231,8 +205,6 @@ impl DaemonClient {
         }
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
     pub async fn subscribe_tab(
         &self,
         tab_id: &TabId,
@@ -256,8 +228,6 @@ impl DaemonClient {
         }
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the daemon cannot be reached or refuses the request.
     pub async fn attach_server(
         &self,
         server_id: &str,

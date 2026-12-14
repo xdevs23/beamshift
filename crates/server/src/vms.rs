@@ -136,14 +136,12 @@ pub fn is_vm_running(vm_id: &str) -> bool {
     }
 }
 
-/// # Errors
 pub fn try_is_vm_running(vm_id: &str) -> Result<bool, io::Error> {
     Ok(try_read_live_vm_registry_entries()?
         .into_iter()
         .any(|(_, entry)| entry.id == vm_id))
 }
 
-/// # Errors
 pub fn find_running_vms_for_workdir(workdir: &Path) -> Result<Vec<String>, io::Error> {
     let Some(target) = workdir.to_str() else {
         return Err(io::Error::new(
@@ -164,7 +162,6 @@ pub fn find_running_vms_for_workdir(workdir: &Path) -> Result<Vec<String>, io::E
     Ok(matches)
 }
 
-/// # Errors
 pub fn find_running_vms_under_dir(parent_dir: &Path) -> Result<Vec<String>, io::Error> {
     let canonical_parent = fs::canonicalize(parent_dir).ok();
     let mut matches: Vec<String> = try_read_live_vm_registry_entries()?

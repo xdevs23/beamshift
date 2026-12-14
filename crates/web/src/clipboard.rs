@@ -338,7 +338,6 @@ pub fn handle_clipboard_request(
     });
 }
 
-/// Whether the page holds focus, which browsers require before they let it write the clipboard.
 pub fn page_has_focus(window: &Window) -> bool {
     window
         .document()

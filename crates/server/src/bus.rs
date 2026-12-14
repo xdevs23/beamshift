@@ -12,7 +12,6 @@ pub struct ChangeHub {
 }
 
 impl ChangeHub {
-    /// Returns the hub and the signal that the Tabs change bridge reacts to.
     #[must_use]
     pub fn new() -> (Self, DeferSignal) {
         let (tabs_signal, tabs_changed) = create_defer_signal();
@@ -31,7 +30,6 @@ impl ChangeHub {
         }
     }
 
-    /// Attaches a new receiver of change signals, replaying those newer than `last_seen_seq`.
     #[must_use]
     pub fn attach(
         &self,

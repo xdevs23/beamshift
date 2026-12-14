@@ -28,11 +28,6 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 // spinning on the error.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// Serves `router` over HTTPS on `listener` until `shutdown` is cancelled, then waits for open
-/// connections to finish.
-///
-/// Each connection runs its handshake and HTTP/1.1 exchange in its own task, so a slow client
-/// never holds up `accept`.
 pub async fn serve(
     listener: TcpListener,
     config: Arc<ServerConfig>,

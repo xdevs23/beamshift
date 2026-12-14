@@ -111,7 +111,6 @@ pub struct NewTaskEvidence {
 }
 
 impl NewTaskEvidence {
-    /// # Errors
     pub fn new(
         kind: TaskEvidenceKind,
         title: &str,

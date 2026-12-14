@@ -50,7 +50,6 @@ impl RatchetPlan {
     }
 }
 
-/// Plans the next moves of a conversation from its ledger, `blocks` in ledger order.
 #[must_use]
 pub fn evaluate(conversation: &Conversation, blocks: &[Block]) -> RatchetPlan {
     let observed = ObservedState {

@@ -48,8 +48,6 @@ pub struct NewTaskSnippet {
 }
 
 impl NewTaskSnippet {
-    /// # Errors
-    /// Returns [`TaskSnippetRejection`] if `content` is blank or either field is too long.
     pub fn new(content: String, source: &str) -> Result<Self, TaskSnippetRejection> {
         if content.trim().is_empty() {
             return Err(TaskSnippetRejection::ContentBlank);

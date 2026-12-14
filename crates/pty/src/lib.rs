@@ -58,13 +58,9 @@ const BOOT_HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(500);
 // execs isolated-vm-attach before a detached tab terminates the attach client.
 const BOOT_HANDOFF_DETACH_GRACE: Duration = Duration::from_millis(250);
 
-/// Lifecycle hook for per-tab clipboard bridge credentials and VM re-attachment bindings.
 pub trait ClipboardLifecycle: Send + Sync {
-    /// Writes a protected host credential file for a newly launched VM tab and returns its path.
     fn provision_tab(&self, tab_id: &TabId) -> Option<PathBuf>;
-    /// Associates a discovered or attached VM ID with the active tab hosting its terminal.
     fn bind_vm(&self, tab_id: &TabId, vm_id: &str);
-    /// Cleans up temporary host launch files when a tab closes.
     fn release_tab(&self, tab_id: &TabId);
 }
 
@@ -178,11 +174,6 @@ impl PtyRuntime {
         *lock_unpoison(&self.toolchain) = toolchain;
     }
 
-    /// Subscribes a WebSocket client to a live terminal tab, returning its current snapshot, the
-    /// subsequent row-diff stream and the OSC 52 clipboard text stored after this call.
-    ///
-    /// # Errors
-    /// Returns [`PtyError::TabNotFound`] if the tab does not exist.
     pub fn subscribe(&self, id: &TabId) -> Result<TermSubscription, PtyError> {
         let session = self.get_session(id)?;
         let updates = session.tx.subscribe();
@@ -199,11 +190,6 @@ impl PtyRuntime {
         })
     }
 
-    /// Dispatches an on-demand clipboard request to every browser connected to this tab.
-    /// Returns the number of connected WebSocket clients notified (`0` when no browser is attached).
-    ///
-    /// # Errors
-    /// Returns [`PtyError::TabNotFound`] if the tab does not exist.
     pub fn send_clipboard_request(
         &self,
         id: &TabId,
@@ -220,7 +206,6 @@ impl PtyRuntime {
             .unwrap_or(0))
     }
 
-    /// Closes all active tabs cleanly on server shutdown, detaching VMs without stopping them.
     pub fn shutdown_all(&self) {
         let drained = lock_unpoison(&self.tabs).begin_shutdown();
         for (tab_id, session) in drained {
@@ -231,8 +216,6 @@ impl PtyRuntime {
         }
     }
 
-    /// # Errors
-    /// Returns [`PtyError`] if the command cannot be built or the PTY or child cannot start.
     pub fn open_tab_with_host_files(
         &self,
         tab_id: TabId,
@@ -368,8 +351,6 @@ impl PtyRuntime {
         Ok(meta)
     }
 
-    /// # Errors
-    /// Returns [`PtyError`] if no VM manager is given or it fails to stop the VM.
     pub fn stop_vm_with_manager(
         &self,
         vm_id: &str,
@@ -747,13 +728,9 @@ impl TerminalBackend for PtyRuntime {
     }
 }
 
-/// A browser's view of one live terminal tab.
 pub struct TermSubscription {
-    /// The screen at subscription time.
     pub snapshot: TermServerMessage,
-    /// Screen changes and other terminal messages after the snapshot.
     pub updates: broadcast::Receiver<TermServerMessage>,
-    /// OSC 52 clipboard text stored after the subscription, with any earlier text marked seen.
     pub clipboard_stores: watch::Receiver<Option<ClipboardStoreUpdate>>,
 }
 
@@ -1170,7 +1147,6 @@ fn spawn_reader_thread(mut ctx: ReaderContext) {
     }
 }
 
-/// Returns the display name of the local host shell used for regular terminal tabs.
 #[must_use]
 pub fn host_shell_name() -> String {
     resolve_host_shell().1

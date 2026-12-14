@@ -63,7 +63,6 @@ impl Drop for GuardedFd {
     }
 }
 
-/// # Errors
 pub fn open_confined_regular_file(root: &Path, relative: &Path) -> Result<File, ConfinedOpenError> {
     let mut segments: Vec<&OsStr> = Vec::new();
     for component in relative.components() {
@@ -121,7 +120,6 @@ pub fn open_confined_regular_file(root: &Path, relative: &Path) -> Result<File, 
     Ok(file)
 }
 
-/// # Errors
 pub fn copy_dir_confined(
     src_root: &Path,
     dst_root: &Path,

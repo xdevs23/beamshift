@@ -47,7 +47,6 @@ struct StreamMeta<'a> {
     mtime_secs: i64,
 }
 
-/// # Errors
 pub fn stream_file_to_bridge(
     config: &ClipboardConfig,
     req: &VmFileRequest,

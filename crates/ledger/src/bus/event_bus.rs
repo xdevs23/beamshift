@@ -61,11 +61,15 @@ pub struct EventBus<K, E> {
 }
 
 pub struct EventSubscription<E> {
+    buffered: VecDeque<E>,
     receiver: mpsc::UnboundedReceiver<E>,
 }
 
 impl<E> EventSubscription<E> {
     pub async fn recv(&mut self) -> Option<E> {
+        if let Some(event) = self.buffered.pop_front() {
+            return Some(event);
+        }
         self.receiver.recv().await
     }
 }
@@ -95,12 +99,11 @@ where
     #[must_use]
     pub fn subscribe(&self, kinds: impl IntoIterator<Item = K>) -> EventSubscription<E> {
         let (sender, receiver) = mpsc::unbounded_channel();
-        with_locked(&self.state, |state| {
+        let buffered = with_locked(&self.state, |state| {
+            let mut buffered = VecDeque::new();
             for kind in kinds {
-                for event in state.waiting.remove(&kind).into_iter().flatten() {
-                    if sender.send(event).is_err() {
-                        unreachable!("the receiver of a new subscription is alive");
-                    }
+                if let Some(mut waiting) = state.waiting.remove(&kind) {
+                    buffered.append(&mut waiting);
                 }
                 state
                     .subscribers
@@ -108,8 +111,9 @@ where
                     .or_default()
                     .push(sender.clone());
             }
+            buffered
         });
-        EventSubscription { receiver }
+        EventSubscription { buffered, receiver }
     }
 
     pub fn register_once(
@@ -141,19 +145,10 @@ where
         }
     }
 
-    /// Sends `event` to every subscriber of `kind` in [`SendMode::Strict`].
-    ///
-    /// # Errors
-    /// Returns [`BusError::UnclaimedEvent`] with the event when nothing subscribed to `kind`.
     pub fn send(&self, kind: K, event: E) -> Result<SendOutcome, BusError<K, E>> {
         self.send_with_mode(kind, event, SendMode::Strict)
     }
 
-    /// Sends `event` to every subscriber and matching one-shot handler of `kind`.
-    ///
-    /// # Errors
-    /// Returns [`BusError::UnclaimedEvent`] with the event when nothing claimed it in
-    /// [`SendMode::Strict`].
     pub fn send_with_mode(
         &self,
         kind: K,

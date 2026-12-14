@@ -40,7 +40,6 @@ impl TelemetryProbeGuard {
         }
     }
 
-    /// # Errors
     pub fn collect_and_post(
         self,
         config: &ClipboardConfig,

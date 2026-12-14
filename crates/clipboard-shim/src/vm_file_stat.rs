@@ -14,7 +14,6 @@ pub struct VmFileStatRequest {
     pub paths: Vec<String>,
 }
 
-/// # Errors
 pub fn stat_paths_for_bridge(
     config: &ClipboardConfig,
     req: &VmFileStatRequest,

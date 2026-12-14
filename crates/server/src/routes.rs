@@ -194,7 +194,6 @@ fn public_routes() -> Router<Arc<ServerContext>> {
         .merge(vm_bridge_routes())
 }
 
-/// Serves only the routes guest shims call, each authenticated by its per-tab VM token.
 pub fn build_vm_bridge_router(context: Arc<ServerContext>) -> Router {
     vm_bridge_routes().with_state(context)
 }

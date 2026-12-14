@@ -22,7 +22,6 @@ pub struct DashboardStoreData {
 }
 
 impl SqliteStore {
-    /// # Errors
     pub fn load_dashboard_data(&self) -> Result<DashboardStoreData, StoreError> {
         self.with_connection(load_dashboard_data_with_connection)
     }

@@ -211,10 +211,6 @@ impl<R> BlockPayload<R> {
         }
     }
 
-    /// Converts every block reference of the payload with `resolve`, keeping all other content.
-    ///
-    /// # Errors
-    /// Returns the first error returned by `resolve`.
     pub fn try_map_refs<T, E>(
         self,
         mut resolve: impl FnMut(R) -> Result<T, E>,

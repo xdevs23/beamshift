@@ -240,7 +240,6 @@ impl AgentdBroker {
         lock_unpoison(&self.state).peers.clear();
     }
 
-    /// # Errors
     pub fn provision_tab(&self, tab_id: &TabId) -> Result<PathBuf, AgentdBridgeError> {
         let target_path = self.config_path_for_tab(tab_id)?;
         let (target_path, replaced) = self
@@ -255,7 +254,6 @@ impl AgentdBroker {
         Ok(target_path)
     }
 
-    /// # Errors
     pub fn provision_vm(&self, vm_id: &str) -> Result<PathBuf, AgentdBridgeError> {
         let token = mint_agentd_token()?;
         let encoded = self.encode_client_config(&token)?;
@@ -566,7 +564,6 @@ impl AgentdBroker {
         }
     }
 
-    /// # Errors
     pub fn provision_conversation(
         &self,
         conv_id: ConversationId,
@@ -607,7 +604,6 @@ impl AgentdBroker {
         })
     }
 
-    /// # Errors
     pub async fn wait_for_conversation_peer(
         &self,
         conv_id: ConversationId,
@@ -617,7 +613,6 @@ impl AgentdBroker {
             .await
     }
 
-    /// # Errors
     pub fn provision_discovery(&self, discovery_id: Uuid) -> Result<PathBuf, AgentdBridgeError> {
         let target_path = self.config_path_for_discovery(discovery_id)?;
         let (target_path, replaced) = self
@@ -710,7 +705,6 @@ impl AgentdBroker {
         closed_peers
     }
 
-    /// # Errors
     pub async fn wait_for_discovery_peer(
         &self,
         discovery_id: Uuid,
@@ -745,7 +739,6 @@ impl AgentdBroker {
         }
     }
 
-    /// # Errors
     pub async fn start_session(
         &self,
         peer_id: Uuid,
@@ -766,7 +759,6 @@ impl AgentdBroker {
         }
     }
 
-    /// # Errors
     pub async fn run_turn(
         &self,
         peer_id: Uuid,
@@ -816,7 +808,6 @@ impl AgentdBroker {
         }
     }
 
-    /// # Errors
     pub fn cancel_turn(&self, peer_id: Uuid, turn_id: &TurnId) -> Result<(), AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::CancelTurn {
@@ -841,7 +832,6 @@ impl AgentdBroker {
         }
     }
 
-    /// # Errors
     pub async fn fork_session(
         &self,
         peer_id: Uuid,
@@ -864,7 +854,6 @@ impl AgentdBroker {
         }
     }
 
-    /// # Errors
     pub async fn compact_session(
         &self,
         peer_id: Uuid,
@@ -885,7 +874,6 @@ impl AgentdBroker {
         }
     }
 
-    /// # Errors
     pub fn send_close_session_nowait(&self, peer_id: Uuid) -> Result<(), AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::CloseSession { request_id };
@@ -898,7 +886,6 @@ impl AgentdBroker {
             .map_err(|_| AgentdBridgeError::ConnectionClosed)
     }
 
-    /// # Errors
     pub(crate) async fn discover_catalog_on_discovery_peer(
         &self,
         peer_id: Uuid,
@@ -1411,7 +1398,6 @@ async fn serve_agentd_socket(
     info!(peer = %peer_label, %conn_id, "agentd disconnected");
 }
 
-/// # Errors
 pub(crate) async fn persist_catalog_updates(
     store: &Arc<SqliteStore>,
     discovered: Vec<DiscoveredHarness>,

@@ -56,6 +56,7 @@
           beamshift_icon_tools beamshift-icon-tools \
           beamshift_authorize beamshift-authorize \
           beamshift_vm_filesd beamshift-vm-filesd \
+          beamshift_mcp_stdio beamshift-mcp-stdio \
           wl_copy wl-copy wl_paste wl-paste; do
           find /build/target -maxdepth 5 \
             \( -name "''${pkg}-*" -o -name "lib''${pkg}-*" -o -name "''${pkg}" -o -name "''${pkg}.*" \) \
@@ -1004,6 +1005,70 @@
           '';
         };
 
+      beamshiftTestDepsFor = pkgs:
+        let
+          depsSrc = depsSrcFor pkgs;
+          sherpaLibDir = sherpaOnnxLibDirFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          name = "beamshift-test-deps";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          SHERPA_ONNX_LIB_DIR = "${sherpaLibDir}/lib";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.zstd
+          ];
+          buildInputs = [ sherpaLibDir ];
+          configurePhase = setupCargoEnv pkgs depsSrc;
+          buildPhase = ''
+            runHook preBuild
+            cargo test --offline --frozen --no-run --workspace --exclude beamshift-web
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            ${cleanWorkspaceArtifacts}
+            ${packTargetCache}
+            runHook postInstall
+          '';
+        };
+
+      beamshiftTestCheckFor = pkgs:
+        let
+          deps = beamshiftTestDepsFor pkgs;
+          nativeSrc = nativeSrcFor pkgs;
+          sherpaLibDir = sherpaOnnxLibDirFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          name = "beamshift-check-test";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          BEAMSHIFT_WEB_DIST = "${dummyWebDistFor pkgs}";
+          SHERPA_ONNX_LIB_DIR = "${sherpaLibDir}/lib";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.zstd
+          ];
+          buildInputs = [ sherpaLibDir ];
+          configurePhase = ''
+            ${setupCargoEnv pkgs nativeSrc}
+            ${unpackTargetCache deps}
+          '';
+          buildPhase = ''
+            runHook preBuild
+            cargo test --offline --frozen --workspace --exclude beamshift-web
+            runHook postBuild
+          '';
+          installPhase = ''
+            mkdir -p "$out"
+          '';
+        };
+
       beamshiftClippyWorkspaceCheckFor = pkgs:
         let
           deps = beamshiftCheckWorkspaceDepsFor pkgs;
@@ -1090,10 +1155,11 @@
           fmt = beamshiftFmtCheckFor pkgs;
           clippyWeb = beamshiftClippyWebCheckFor pkgs;
           clippyWorkspace = beamshiftClippyWorkspaceCheckFor pkgs;
+          test = beamshiftTestCheckFor pkgs;
           noHandDrawnSvgIcons = noHandDrawnSvgIconsCheckFor pkgs;
         in
         {
-          inherit fmt;
+          inherit fmt test;
           clippy-web = clippyWeb;
           clippy-workspace = clippyWorkspace;
           no-hand-drawn-svg-icons = noHandDrawnSvgIcons;
@@ -1102,6 +1168,7 @@
             ln -s "${fmt}" "$out/fmt"
             ln -s "${clippyWeb}" "$out/clippy-web"
             ln -s "${clippyWorkspace}" "$out/clippy-workspace"
+            ln -s "${test}" "$out/test"
             ln -s "${noHandDrawnSvgIcons}" "$out/no-hand-drawn-svg-icons"
           '';
         });

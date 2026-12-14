@@ -126,33 +126,13 @@ pub struct ProjectUpdate {
 pub trait ProjectStore: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
-    /// Returns all stored projects ordered by creation time.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if querying the store fails.
     fn list_projects(&self) -> Result<Vec<Project>, Self::Error>;
 
-    /// Looks up a single project by identifier.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if querying the store fails.
     fn get_project(&self, id: &ProjectId) -> Result<Option<Project>, Self::Error>;
 
-    /// Persists a new project and returns the stored record.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if inserting fails or violates uniqueness constraints.
     fn create_project(&self, input: &NewProject) -> Result<Project, Self::Error>;
 
-    /// Updates an existing project's name and root path, returning `None` when not found.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if updating fails or violates uniqueness constraints.
     fn update_project(&self, input: &ProjectUpdate) -> Result<Option<Project>, Self::Error>;
 
-    /// Deletes a project by identifier, returning `true` if a row was removed.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if deleting fails.
     fn delete_project(&self, id: &ProjectId) -> Result<bool, Self::Error>;
 }

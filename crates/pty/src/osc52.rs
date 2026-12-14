@@ -10,16 +10,12 @@ use tracing::warn;
 // push an unbounded payload to every connected browser.
 const MAX_OSC52_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Text a terminal program most recently stored in the system clipboard through OSC 52.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardStoreUpdate {
-    /// Position of this store among all stores of the tab, counting from 1.
     pub seq: u64,
     pub text: Arc<str>,
 }
 
-/// Replaces the latest OSC 52 clipboard text of a tab, so connected browsers receive only the
-/// newest text however many stores arrive before they read it.
 pub(crate) fn publish_clipboard_store(
     tab_id: &TabId,
     latest: &watch::Sender<Option<ClipboardStoreUpdate>>,

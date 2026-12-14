@@ -26,8 +26,6 @@ impl TabStreamReader {
         Self { frames }
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the terminal stream breaks.
     pub async fn next(&mut self) -> Result<Option<TabStreamOutbound>, DaemonClientError> {
         self.frames
             .read()
@@ -41,8 +39,6 @@ impl TabStreamWriter {
         Self { frames }
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the terminal stream breaks.
     pub async fn send_input(&mut self, bytes: &[u8]) -> Result<(), DaemonClientError> {
         for chunk in bytes.chunks(INPUT_CHUNK_BYTES) {
             self.send(&TabStreamInbound::Input {
@@ -53,8 +49,6 @@ impl TabStreamWriter {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the terminal stream breaks.
     pub async fn send(&mut self, message: &TabStreamInbound) -> Result<(), DaemonClientError> {
         self.frames
             .write(message)

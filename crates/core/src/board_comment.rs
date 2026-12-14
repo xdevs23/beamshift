@@ -47,7 +47,6 @@ pub struct NewTaskComment {
 }
 
 impl NewTaskComment {
-    /// # Errors
     pub fn new(
         parent_comment_id: Option<TaskCommentId>,
         author: BoardAuthor,

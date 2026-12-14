@@ -102,7 +102,6 @@ pub struct NewTaskRequest {
 }
 
 impl NewTaskRequest {
-    /// # Errors
     pub fn new(question: &str, author: BoardAuthor) -> Result<Self, TaskRequestRejection> {
         let question = question.trim();
         if question.is_empty() {
@@ -135,7 +134,6 @@ pub enum TaskRequestResolution {
 }
 
 impl TaskRequestResolution {
-    /// # Errors
     pub fn answered(answer: &str) -> Result<Self, TaskRequestRejection> {
         let answer = answer.trim();
         if answer.is_empty() {
@@ -149,7 +147,6 @@ impl TaskRequestResolution {
         })
     }
 
-    /// # Errors
     pub fn dismissed(answer: &str) -> Result<Self, TaskRequestRejection> {
         let answer = answer.trim();
         if answer.chars().count() > MAX_REQUEST_ANSWER_CHARS {

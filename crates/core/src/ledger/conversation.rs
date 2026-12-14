@@ -26,7 +26,6 @@ impl fmt::Display for ConversationId {
     }
 }
 
-/// Block positions are block ids; `0` stands before the first block of every conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conversation {
     pub id: ConversationId,

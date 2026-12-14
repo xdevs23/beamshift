@@ -80,8 +80,6 @@ impl ServerAttachment {
 }
 
 impl ServerEventStream {
-    /// # Errors
-    /// Returns [`DaemonClientError`] if the event cannot be read or breaks the protocol.
     pub async fn next(&mut self) -> Result<AttachmentUpdate, DaemonClientError> {
         let Some(event) = read_event(&mut self.reader).await? else {
             return Ok(AttachmentUpdate::Closed);

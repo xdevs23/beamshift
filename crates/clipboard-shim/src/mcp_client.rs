@@ -37,7 +37,6 @@ fn load_mcp_config() -> Result<McpConfig, ShimError> {
     Ok(McpConfig { url, token })
 }
 
-/// # Errors
 pub fn run_mcp_stdio<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,

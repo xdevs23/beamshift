@@ -19,24 +19,16 @@ use super::{js_err_string, page_has_focus, text_to_blob};
 const HIDDEN_TEXT_AREA_CLASSES: &str =
     "fixed top-0 left-0 w-px h-px opacity-0 pointer-events-none text-[16px]";
 
-/// Why `navigator.clipboard.writeText` did not store the text.
 #[derive(Debug)]
 enum ClipboardApiFailure {
-    /// The page has no async clipboard API, such as on a plain HTTP origin.
     Unavailable,
-    /// The browser rejected the write, such as while the page lacks focus.
     Rejected(JsValue),
 }
 
-/// Why the hidden `<textarea>` copy through `document.execCommand("copy")` did not store the text.
 #[derive(Debug)]
 enum TextAreaCopyError {
-    /// The copy command copies a selection, and an empty selection leaves the clipboard unchanged.
     EmptyTextNotClearable,
-    /// Moving focus into the textarea would take focus from another window or tab.
     PageNotFocused,
-    /// The browser refuses the copy command without a recent user gesture, so moving focus into
-    /// the textarea would only disturb the page, such as by closing the on-screen keyboard.
     UserActivationInactive,
     DocumentMissing,
     DocumentNotHtml,
@@ -51,8 +43,6 @@ enum TextAreaCopyError {
     CopyCommandRefused,
 }
 
-/// Text reached the system clipboard neither through the async clipboard API nor through the
-/// textarea copy fallback.
 #[derive(Debug)]
 pub struct ClipboardWriteError {
     api: ClipboardApiFailure,
@@ -60,7 +50,6 @@ pub struct ClipboardWriteError {
 }
 
 impl ClipboardWriteError {
-    /// Logs the failure to the browser console.
     pub fn report(&self) {
         web_sys::console::warn_1(&JsValue::from_str(&format!("clipboard: {self}")));
     }
@@ -310,7 +299,6 @@ fn copy_selected_text_area(document: &HtmlDocument, text: &str) -> Result<(), Te
     }
 }
 
-/// Read-only `<textarea>` holding the text to copy, removed from the document on drop.
 struct HiddenTextArea {
     element: HtmlTextAreaElement,
 }

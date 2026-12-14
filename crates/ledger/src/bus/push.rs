@@ -107,11 +107,6 @@ impl<E: Clone> PushHub<E> {
         Self::default()
     }
 
-    /// Stamps `event` with the next sequence number, keeps it for replay and delivers it to every
-    /// attached sink. Returns the sequence number.
-    ///
-    /// # Errors
-    /// Returns [`PushError`] if the clock cannot stamp the event or sequence numbers ran out.
     pub fn publish(&self, event: E) -> Result<u64, PushError> {
         let ts_nanos = unix_nanos_now()?;
         with_locked(&self.state, |state| {
@@ -136,8 +131,6 @@ impl<E: Clone> PushHub<E> {
         })
     }
 
-    /// Attaches `sink` after replaying to it every retained event newer than `last_seen_seq`, with
-    /// no event published in between.
     pub fn attach(
         &self,
         last_seen_seq: Option<u64>,

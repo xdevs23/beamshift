@@ -12,8 +12,6 @@ pub use signal::{
     DeferSignal, DeferTrigger, ReadSignal, WriteSignal, create_defer_signal, create_signal,
 };
 
-/// Runs the body, then reruns it each time a signal, consumer or watcher read in it changes.
-/// Expands to a loop that never ends; cancel the task that awaits it to stop it.
 #[macro_export]
 macro_rules! reactive {
     ($($body:tt)*) => {

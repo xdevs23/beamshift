@@ -81,7 +81,6 @@ impl std::error::Error for OpenRegularFileError {
     }
 }
 
-/// # Errors
 #[cfg(target_os = "linux")]
 pub fn open_regular_file(
     path: &Path,
@@ -112,7 +111,6 @@ pub fn open_regular_file(
     Ok((file, meta))
 }
 
-/// # Errors
 #[cfg(not(target_os = "linux"))]
 pub fn open_regular_file(
     path: &Path,

@@ -164,10 +164,6 @@ impl std::error::Error for ShimError {
     }
 }
 
-/// Loads the clipboard bridge endpoint URL and bearer token from the protected runtime JSON file.
-///
-/// # Errors
-/// Returns [`ShimError`] if the file is unreadable or malformed.
 pub fn load_config() -> Result<ClipboardConfig, ShimError> {
     let (url, token) = load_bridge_config(CONFIG_ENV_VAR, DEFAULT_CONFIG_PATH)?;
     Ok(ClipboardConfig { url, token })
@@ -195,10 +191,6 @@ fn load_bridge_config(env_var: &str, default_path: &str) -> Result<(ParsedUrl, S
     Ok((url, token))
 }
 
-/// Streams a `GET` response body directly to `writer` without buffering the full payload.
-///
-/// # Errors
-/// Returns [`ShimError`] on transport, protocol, empty clipboard, or server errors.
 pub fn stream_get<W: Write>(
     config: &ClipboardConfig,
     sub_path: &str,
@@ -259,10 +251,6 @@ pub fn stream_get<W: Write>(
     })
 }
 
-/// Streams `reader` as a chunked HTTP `POST` directly to the clipboard bridge without full buffering.
-///
-/// # Errors
-/// Returns [`ShimError`] on transport, protocol, or server errors.
 pub fn stream_post<R: Read>(
     config: &ClipboardConfig,
     sub_path: &str,
@@ -302,10 +290,6 @@ pub fn stream_post<R: Read>(
     Ok(())
 }
 
-/// Sends an empty `POST` request to the clipboard bridge (e.g. `wl-copy --clear`).
-///
-/// # Errors
-/// Returns [`ShimError`] on transport, protocol, or server errors.
 pub fn post_empty(config: &ClipboardConfig, sub_path: &str) -> Result<(), ShimError> {
     let mut stream = connect_bridge(&config.url)?;
     let full_path = join_request_path(&config.url.base_path, sub_path);
@@ -335,10 +319,6 @@ pub fn post_empty(config: &ClipboardConfig, sub_path: &str) -> Result<(), ShimEr
     Ok(())
 }
 
-/// Polls the Beamshift server for the next pending VM file command.
-///
-/// # Errors
-/// Returns [`ShimError`] on transport, protocol, or server errors.
 pub fn poll_vm_file_command(config: &ClipboardConfig) -> Result<Option<VmFileCommand>, ShimError> {
     let mut stream =
         connect_bridge_with_timeout(&config.url, Some(POLL_READ_TIMEOUT), Some(IO_TIMEOUT))?;
@@ -566,7 +546,6 @@ fn read_bounded_body<R: BufRead>(
     Ok(out)
 }
 
-/// Percent-encodes a query parameter value for HTTP requests.
 #[must_use]
 pub fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());

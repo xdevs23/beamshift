@@ -58,13 +58,11 @@ pub struct ManagerSessionRecord {
 pub trait ManagerSessionStore: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
-    /// # Errors
     fn get_manager_session(
         &self,
         conversation_id: ConversationId,
     ) -> Result<Option<ManagerSessionRecord>, Self::Error>;
 
-    /// # Errors
     fn upsert_manager_session(
         &self,
         conversation_id: ConversationId,
@@ -73,16 +71,13 @@ pub trait ManagerSessionStore: Send + Sync {
         vm_id: Option<&VmId>,
     ) -> Result<ManagerSessionRecord, Self::Error>;
 
-    /// # Errors
     fn set_manager_session_vm(
         &self,
         conversation_id: ConversationId,
         vm_id: &VmId,
     ) -> Result<(), Self::Error>;
 
-    /// # Errors
     fn clear_manager_session_vm(&self, conversation_id: ConversationId) -> Result<(), Self::Error>;
 
-    /// # Errors
     fn list_active_manager_sessions(&self) -> Result<Vec<ManagerSessionRecord>, Self::Error>;
 }

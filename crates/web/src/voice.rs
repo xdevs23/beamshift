@@ -62,7 +62,6 @@ pub enum VoiceFailure {
 }
 
 impl VoiceFailure {
-    /// Whether trying again can succeed without the user changing anything first.
     pub const fn is_retryable(&self) -> bool {
         !matches!(
             self,
@@ -222,7 +221,6 @@ impl VoiceController {
         });
     }
 
-    /// Ends dictation: a listening session types its final words, a preparing one is cancelled.
     pub fn stop(self) {
         match self.phase.get_untracked() {
             VoicePhase::Listening => {

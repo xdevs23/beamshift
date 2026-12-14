@@ -60,21 +60,15 @@ pub struct NewProjectWorktree {
 pub trait WorktreeStore: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
-    /// # Errors
     fn list_worktrees(&self, project_id: &ProjectId) -> Result<Vec<ProjectWorktree>, Self::Error>;
 
-    /// # Errors
     fn list_all_worktrees(&self) -> Result<Vec<ProjectWorktree>, Self::Error>;
 
-    /// # Errors
     fn get_worktree(&self, id: &WorktreeId) -> Result<Option<ProjectWorktree>, Self::Error>;
 
-    /// # Errors
     fn create_worktree(&self, input: &NewProjectWorktree) -> Result<ProjectWorktree, Self::Error>;
 
-    /// # Errors
     fn touch_worktree(&self, id: &WorktreeId) -> Result<Option<ProjectWorktree>, Self::Error>;
 
-    /// # Errors
     fn delete_worktree(&self, id: &WorktreeId) -> Result<bool, Self::Error>;
 }

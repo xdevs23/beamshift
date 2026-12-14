@@ -145,57 +145,21 @@ pub enum LaunchSpec {
 pub trait TerminalBackend: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
-    /// Reports whether the terminal backend is ready to host sessions.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if checking backend readiness fails.
     fn is_ready(&self) -> Result<bool, Self::Error>;
 
-    /// Lists active terminal tabs, optionally filtered to a single project.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if querying tab state fails.
     fn list_tabs(&self, project_id: Option<&ProjectId>) -> Result<Vec<TabMeta>, Self::Error>;
 
-    /// Looks up a single terminal tab by identifier.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if querying tab state fails.
     fn get_tab(&self, id: &TabId) -> Result<Option<TabMeta>, Self::Error>;
 
-    /// Opens a new PTY terminal tab for the given launch or attach specification.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if spawning the PTY or child command fails.
     fn open_tab(&self, spec: LaunchSpec, size: TerminalSize) -> Result<TabMeta, Self::Error>;
 
-    /// Closes a terminal tab, detaching any attached VM without stopping it.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if closing the session fails.
     fn close_tab(&self, id: &TabId) -> Result<bool, Self::Error>;
 
-    /// Writes raw input bytes to the session PTY.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if the tab does not exist or writing fails.
     fn write_input(&self, id: &TabId, bytes: &[u8]) -> Result<(), Self::Error>;
 
-    /// Resizes the session PTY and terminal grid.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if the tab does not exist or resizing fails.
     fn resize(&self, id: &TabId, size: TerminalSize) -> Result<(), Self::Error>;
 
-    /// Scrolls the viewport history (`delta > 0` scrolls up, `0` jumps to live bottom).
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if the tab does not exist.
     fn scroll(&self, id: &TabId, delta_lines: i32) -> Result<(), Self::Error>;
 
-    /// Stops a running VM via the configured VM manager and closes any tabs attached to it.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if invoking the VM manager fails.
     fn stop_vm(&self, vm_id: &str) -> Result<(), Self::Error>;
 }

@@ -17,13 +17,11 @@ struct RegistryRecord {
     vm_dir: Option<String>,
 }
 
-/// Reports whether `vm_id` has completed boot handoff (`<vmDir>/handed-off` exists).
 #[must_use]
 pub fn is_vm_handed_off(vm_id: &str) -> bool {
     vm_dir(vm_id).is_some_and(|dir| dir.join("handed-off").is_file())
 }
 
-/// Returns the host-side runtime data directory (`<vmDir>/data`) mounted inside `vm_id`.
 #[must_use]
 pub fn vm_data_dir(vm_id: &str) -> Option<PathBuf> {
     let data_dir = vm_dir(vm_id)?.join("data");
@@ -44,7 +42,6 @@ fn vm_dir(vm_id: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Returns currently live VM IDs registered for `project_path`.
 #[must_use]
 pub fn live_vm_ids_for_project(project_path: &str) -> HashSet<String> {
     let wanted = project_path.trim();

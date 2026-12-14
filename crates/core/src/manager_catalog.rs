@@ -71,10 +71,8 @@ pub struct CatalogModel {
 pub trait ManagerCatalogStore: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
-    /// # Errors
     fn list_catalog_models(&self) -> Result<Vec<CatalogModel>, Self::Error>;
 
-    /// # Errors
     fn replace_harness_models(
         &self,
         harness: CatalogHarness,

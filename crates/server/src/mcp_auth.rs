@@ -520,7 +520,6 @@ impl McpTokenBroker {
         Ok(file_path)
     }
 
-    /// # Errors
     pub fn provision_manager_conversation(
         &self,
         conv_id: ConversationId,

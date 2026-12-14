@@ -35,9 +35,5 @@ pub struct StoreStatus {
 pub trait Database: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
-    /// Returns the live status of the underlying store.
-    ///
-    /// # Errors
-    /// Returns [`Self::Error`] if querying the store state fails.
     fn status(&self) -> Result<StoreStatus, Self::Error>;
 }

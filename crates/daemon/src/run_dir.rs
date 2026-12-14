@@ -48,8 +48,6 @@ impl RunDirectory {
         self.path.join("daemon.log")
     }
 
-    /// # Errors
-    /// Returns the I/O error if the directory cannot be created or restricted to its owner.
     pub fn create(&self) -> io::Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
@@ -69,8 +67,6 @@ impl RunDirectory {
         restrict_to_owner(&self.path, &metadata, OWNER_ONLY_DIR_MODE)
     }
 
-    /// # Errors
-    /// Returns the I/O error if the file cannot be opened or restricted to its owner.
     pub fn open_log(&self) -> io::Result<File> {
         open_owner_only(
             &self.log_path(),
@@ -78,8 +74,6 @@ impl RunDirectory {
         )
     }
 
-    /// # Errors
-    /// Returns the I/O error if the file cannot be opened or restricted to its owner.
     pub fn open_lock(&self) -> io::Result<File> {
         open_owner_only(
             &self.lock_path(),
@@ -88,8 +82,6 @@ impl RunDirectory {
     }
 }
 
-/// # Errors
-/// Returns the I/O error if the permissions cannot be changed.
 pub fn restrict_socket_to_owner(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, Permissions::from_mode(OWNER_ONLY_FILE_MODE))
 }

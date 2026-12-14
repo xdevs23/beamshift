@@ -380,8 +380,6 @@ impl AttachedEventListener {
         Self::attach_with_options(target, event_name, callback, &options, true)
     }
 
-    /// Browsers ignore `preventDefault` in passive listeners, so touch handlers that take over
-    /// scrolling must opt out of the passive default.
     fn attach_non_passive(
         target: EventTarget,
         event_name: &'static str,
@@ -910,8 +908,6 @@ fn TerminalInputSink(
     }
 }
 
-/// Removing the focused sink makes the browser fire `blur` synchronously, possibly after the stage
-/// owner is disposed. A disposed callback has nobody left to notify.
 fn notify_focus_change(on_focus_change: Callback<bool>, focused: bool) {
     on_focus_change.try_run(focused).unwrap_or_default();
 }

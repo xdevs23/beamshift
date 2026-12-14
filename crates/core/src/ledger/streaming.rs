@@ -4,7 +4,6 @@ use std::fmt;
 
 use crate::ledger::conversation::ConversationId;
 
-/// Key chosen by the producer of a stream, unique within its conversation and kind.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StreamId(String);
 

@@ -238,16 +238,10 @@ impl Error for ModelStoreError {
 pub enum VoiceError {
     ModelInstall(Arc<ModelStoreError>),
     DownloadInterrupted(watch::error::RecvError),
-    ModelPathNotUtf8 {
-        path: PathBuf,
-    },
+    ModelPathNotUtf8 { path: PathBuf },
     LoadTask(JoinError),
-    /// The recognizer refused the model and the files no longer match their checksums. They were
-    /// removed, so the next try downloads them again.
     ModelCorrupt(ModelStoreError),
     RemoveCorruptModel(ModelStoreError),
-    /// The recognizer refused the model although every file matches its checksum, so the files
-    /// stay installed.
     RecognizerInitFailed,
     VerifyModel(ModelStoreError),
     SessionEnded,

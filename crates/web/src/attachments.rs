@@ -106,7 +106,6 @@ impl AttachmentController {
         controller
     }
 
-    /// Registers where finished uploads type their paths until the calling component unmounts.
     pub fn connect_terminal(self, insert_text: Callback<String, bool>) {
         let id = self.last_terminal_id.get_value().wrapping_add(1);
         self.last_terminal_id.set_value(id);
@@ -121,7 +120,6 @@ impl AttachmentController {
         });
     }
 
-    /// Uploads `files` to the terminal tab, appending them to the batch already running there.
     pub fn attach_files(self, tab_id: &str, files: Vec<File>) {
         if files.is_empty() {
             return;

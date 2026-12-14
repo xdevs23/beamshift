@@ -23,7 +23,6 @@ const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const LOOPBACK_ANY_PORT: SocketAddr = SocketAddr::new(LOOPBACK, 0);
 const PORT_FILE_NAME: &str = "vm-bridge-port";
 
-/// Plain-HTTP loopback listener for the guest clipboard and file shims, which cannot speak TLS.
 pub struct VmBridgeListener {
     listener: TcpListener,
     address: SocketAddr,

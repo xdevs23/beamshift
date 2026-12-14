@@ -94,7 +94,6 @@ impl InstalledModel {
     }
 }
 
-/// Outcome of comparing the installed model files with the checksums recorded at extraction.
 #[derive(Debug)]
 pub(crate) enum ModelIntegrity {
     Intact,
@@ -155,7 +154,6 @@ impl ModelStore {
         verify_model_dir(&self.paths.install_dir).ok()
     }
 
-    /// Joins the download already running, or starts one, so concurrent callers share one transfer.
     pub(crate) fn subscribe_download(
         &self,
         server_shutdown: &CancellationToken,
@@ -192,8 +190,6 @@ impl ModelStore {
         state
     }
 
-    /// Hashes the installed files and compares them with the recorded checksums. Returns an error
-    /// only when a file could not be read, which leaves the integrity unknown.
     pub(crate) fn check_integrity(&self) -> Result<ModelIntegrity, ModelStoreError> {
         let dir = &self.paths.install_dir;
         let manifest_path = dir.join(CHECKSUMS_FILE_NAME);
@@ -521,7 +517,6 @@ fn hash_file(path: &Path) -> io::Result<String> {
     copied.map(|_| hashing.finish().1)
 }
 
-/// Writes through to `inner` while computing the SHA-256 of every byte written.
 struct HashingWriter<W> {
     inner: W,
     hasher: Sha256,
@@ -583,9 +578,6 @@ fn build_agent() -> Agent {
     Agent::with_parts(config, connector, DefaultResolver::default())
 }
 
-/// Caps every single socket wait at [`NETWORK_STALL_LIMIT`]. ureq only offers a total budget for
-/// the response body, which a 475 MB download on a slow link must not hit, so a body read from a
-/// silent peer would otherwise block forever.
 #[derive(Debug)]
 struct StallLimitConnector;
 

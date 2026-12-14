@@ -189,7 +189,6 @@ pub struct NewBoardDraft {
 }
 
 impl NewBoardDraft {
-    /// # Errors
     pub fn new(
         kind: DraftKind,
         title: &str,
@@ -217,7 +216,6 @@ impl NewBoardDraft {
         })
     }
 
-    /// # Errors
     pub fn with_stored_file(mut self, stored_file: &str) -> Result<Self, BoardDraftRejection> {
         let validated = validate_stored_file_name(stored_file)?;
         self.stored_file = Some(validated.to_owned());
@@ -250,7 +248,6 @@ impl NewBoardDraft {
     }
 }
 
-/// # Errors
 pub fn validate_stored_file_name(name: &str) -> Result<&str, BoardDraftRejection> {
     if name.is_empty()
         || name != name.trim()
@@ -352,9 +349,6 @@ pub enum DraftDecision {
 }
 
 impl DraftDecision {
-    /// # Errors
-    /// Returns [`BoardDraftRejection`] if a rejection has blank or too long `feedback`, or an
-    /// approval or dismissal carries feedback.
     pub fn new(action: DraftDecisionAction, feedback: &str) -> Result<Self, BoardDraftRejection> {
         let feedback = feedback.trim();
         match action {

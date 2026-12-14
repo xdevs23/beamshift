@@ -36,24 +36,17 @@ pub enum CursorStep {
     Parked,
 }
 
-/// How a block takes part in turn-taking, read from the ledger it belongs to.
 pub trait Agency {
-    /// Who acts next when this block is the effective frontier of the ledger.
     fn awaiting(&self, ledger: &[Block]) -> Option<Awaiting>;
 
-    /// Whether the frontier walk steps over this block.
     fn frontier_transparent(&self) -> bool;
 
-    /// Block whose turn this block concludes, stepped over by the frontier walk.
     fn fulfilled_block_id(&self) -> Option<BlockId>;
 
-    /// Queued user message this block delivers or withdraws.
     fn resolves_queued_record(&self) -> Option<BlockId>;
 
-    /// Tool call that has to run again because this block approved it.
     fn redispatch_target(&self, ledger: &[Block]) -> Option<BlockId>;
 
-    /// What the cursor does on reaching this block.
     fn step(&self, ledger: &[Block]) -> CursorStep;
 
     fn admits_user_message(&self, _ledger: &[Block]) -> bool {

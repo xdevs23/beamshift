@@ -64,8 +64,6 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         }
     }
 
-    /// # Errors
-    /// Returns [`FrameError`] if reading fails, the connection ends inside a frame, the frame exceeds [`MAX_FRAME_BYTES`] or the payload does not decode.
     pub async fn read<T: DeserializeOwned>(&mut self) -> Result<Option<T>, FrameError> {
         match self.read_frame().await? {
             Some(payload) => serde_json::from_slice(&payload)
@@ -75,8 +73,6 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         }
     }
 
-    /// # Errors
-    /// Returns [`FrameError`] if reading fails, the connection ends inside a frame, the frame exceeds [`MAX_FRAME_BYTES`] or the payload does not decode.
     pub async fn read_frame(&mut self) -> Result<Option<Bytes>, FrameError> {
         loop {
             if let Some(payload) = self.take_buffered_frame()? {
@@ -129,8 +125,6 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
         Self { sink }
     }
 
-    /// # Errors
-    /// Returns [`FrameError`] if the message does not encode, exceeds [`MAX_FRAME_BYTES`] or writing fails.
     pub async fn write<T: Serialize>(&mut self, message: &T) -> Result<(), FrameError> {
         let frame = BoundedFrame::encode(message)?;
         self.sink

@@ -25,7 +25,6 @@ pub struct TableChange {
 }
 
 impl TableChange {
-    /// Topic whose readers see this committed row change, if any reader does.
     #[must_use]
     pub fn topic(&self) -> Option<ChangeTopic> {
         match self.table.as_str() {
@@ -52,8 +51,6 @@ impl TableChange {
     }
 }
 
-/// Feeds every row change of a committed transaction into `log`; rolled back changes never
-/// reach it.
 pub fn install_change_hooks(
     connection: &mut Connection,
     log: ChangeLog<TableChange>,

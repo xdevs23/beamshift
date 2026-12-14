@@ -42,7 +42,6 @@ impl QueuedState {
         )
     }
 
-    /// Blocks that deliver every deliverable record as a user message, in queue order.
     #[must_use]
     pub fn materialization_batch(&self) -> Vec<NewBlock> {
         match self {

@@ -6,8 +6,6 @@ use web_sys::{
     SvgElement, Window,
 };
 
-/// The element that held focus before the copy fallback moved it, with its caret. Dropping it
-/// focuses that element again without scrolling and puts the caret back where it was.
 pub(super) struct SavedFocus {
     window: Window,
     target: FocusTarget,
@@ -158,7 +156,6 @@ fn document_range(window: &Window) -> Option<SavedCaret> {
     Some(SavedCaret::DocumentRange(live_range.clone_range()))
 }
 
-/// Focus options that keep the viewport where it is while focus moves.
 pub(super) fn focus_options_without_scrolling() -> FocusOptions {
     let options = FocusOptions::new();
     options.set_prevent_scroll(true);

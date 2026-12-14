@@ -86,11 +86,6 @@ impl WriteReport<'_> {
     }
 }
 
-/// Streams an upload offered by the Beamshift server into the private upload directory and
-/// reports the saved path, or the failure, back to the server.
-///
-/// # Errors
-/// Returns [`ShimError`] when the file could not be saved or the server rejected the report.
 pub fn receive_file_from_bridge(
     config: &ClipboardConfig,
     req: &VmFileWriteRequest,
@@ -175,11 +170,6 @@ fn upload_dir_error(dir: &Path, source: io::Error) -> ShimError {
     }
 }
 
-/// Removes the hidden partial files that an earlier run left behind when it stopped mid-upload.
-///
-/// # Errors
-/// Returns [`ShimError`] when the upload directory is not a private directory owned by this user or
-/// cannot be listed.
 pub fn remove_leftover_partial_uploads() -> Result<(), ShimError> {
     let dir = Path::new(UPLOAD_DIR);
     match fs::symlink_metadata(dir) {

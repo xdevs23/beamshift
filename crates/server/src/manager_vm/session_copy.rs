@@ -10,7 +10,6 @@ use tracing::warn;
 
 use crate::confined_fs::copy_dir_confined;
 
-/// # Errors
 pub(super) async fn copy_session_dir(
     src: PathBuf,
     dst: PathBuf,

@@ -23,21 +23,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum IconCommand {
-    /// Build an SVG symbol sprite from official Lucide icons with the Lucide licence embedded
     BuildSprite {
-        /// Lucide source tree holding `LICENSE` and `icons/<name>.svg`
         #[arg(long)]
         lucide_source: PathBuf,
-        /// File the sprite is written to
         #[arg(long)]
         output: PathBuf,
-        /// Lucide icon names to include
         #[arg(required = true)]
         icon_names: Vec<IconName>,
     },
-    /// Reject SVG icons drawn by hand anywhere in the workspace crates directory
     CheckNoHandDrawnSvgIcons {
-        /// Workspace crates directory to scan
         crates_dir: PathBuf,
     },
 }

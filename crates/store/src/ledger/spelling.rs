@@ -6,7 +6,6 @@ use beamshift_core::ledger::{
 
 use crate::ledger::LedgerError;
 
-/// Spelling of a closed set in the columns that store it.
 pub trait StoredSpelling: Copy + PartialEq + 'static {
     const COLUMN: &'static str;
     const ALL: &'static [Self];

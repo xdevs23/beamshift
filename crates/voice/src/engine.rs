@@ -92,8 +92,6 @@ impl VoiceRuntime {
         self.models.subscribe_install_changes()
     }
 
-    /// Drops the cached recognizer while no session uses it, it sat idle long enough and the host
-    /// runs low on memory.
     pub fn spawn_idle_reaper(&self, shutdown: CancellationToken) -> JoinHandle<()> {
         let cache = Arc::clone(&self.cache);
         tokio::spawn(async move {
@@ -107,11 +105,6 @@ impl VoiceRuntime {
         })
     }
 
-    /// Makes the recognizer ready, downloading and loading the model when needed. A download keeps
-    /// running for other callers when this future is dropped and stops only on server shutdown.
-    ///
-    /// # Errors
-    /// Returns an error when the model cannot be downloaded, verified, installed or loaded.
     pub async fn prepare(
         &self,
         server_shutdown: &CancellationToken,
@@ -183,9 +176,6 @@ impl VoiceRuntime {
     }
 }
 
-/// Removes the installed model only when its files no longer match their checksums, so a
-/// recognizer that fails for another reason (such as low memory) does not trigger a 475 MB
-/// download on every try.
 fn rejected_model_error(models: &ModelStore) -> VoiceError {
     match models.check_integrity() {
         Ok(ModelIntegrity::Intact) => VoiceError::RecognizerInitFailed,
@@ -230,7 +220,6 @@ fn release_idle_recognizer(cache: &Mutex<RecognizerCache>) {
     }
 }
 
-/// Keeps the recognizer in use: the cache counts each lease as an active session until it drops.
 pub struct RecognizerLease {
     recognizer: Arc<OnlineRecognizer>,
     cache: Arc<Mutex<RecognizerCache>>,
@@ -299,9 +288,6 @@ pub struct VoiceSession {
 }
 
 impl VoiceSession {
-    /// # Errors
-    /// Returns [`AudioRejected::QueueFull`] while the recognizer is behind and
-    /// [`AudioRejected::SessionEnded`] once the session stopped.
     pub fn push_audio(&self, samples: Vec<f32>) -> Result<(), AudioRejected> {
         self.audio
             .try_send(AudioCommand::Pcm(samples))
@@ -311,11 +297,6 @@ impl VoiceSession {
             })
     }
 
-    /// Asks the session to decode the audio still queued and the final words. Read the remaining
-    /// text with [`Self::next_delta`] until it returns `None`.
-    ///
-    /// # Errors
-    /// Returns an error when the session already ended.
     pub async fn stop(&self) -> Result<(), VoiceError> {
         match self.audio.try_send(AudioCommand::Stop) {
             Ok(()) => Ok(()),
@@ -334,15 +315,10 @@ impl VoiceSession {
         self.deltas.recv().await
     }
 
-    /// Waits until the session has stopped decoding.
-    ///
-    /// # Errors
-    /// Returns [`VoiceError::SessionTask`] when the decoding task panicked.
     pub async fn join(self) -> Result<(), VoiceError> {
         self.worker.await.map_err(VoiceError::SessionTask)
     }
 
-    /// Ends the session without decoding the audio still queued.
     pub fn cancel(self) {
         match self.audio.try_send(AudioCommand::Cancel) {
             Ok(()) | Err(TrySendError::Disconnected(_)) => {}

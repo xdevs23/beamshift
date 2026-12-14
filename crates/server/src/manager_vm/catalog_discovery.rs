@@ -150,7 +150,6 @@ impl Drop for InFlightTaskGuard {
 }
 
 impl ManagerVmPool {
-    /// # Errors
     pub async fn refresh_catalog(self: &Arc<Self>) -> DiscoveryResult {
         if self.shutdown.is_cancelled() {
             return Err(CatalogRefreshError::Cancelled);

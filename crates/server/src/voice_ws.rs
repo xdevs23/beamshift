@@ -439,8 +439,6 @@ enum DictationFailure {
 }
 
 impl DictationFailure {
-    /// The code and message the browser shows. They never carry server details such as file
-    /// paths; the full failure goes to the server log.
     fn client_error(&self) -> (VoiceErrorCode, &'static str) {
         let code = match self {
             Self::UnsupportedSampleRate(_) => VoiceErrorCode::UnsupportedSampleRate,

@@ -272,7 +272,7 @@ fn filter_check_paths(raw_paths: Vec<String>) -> Vec<String> {
     out
 }
 
-pub(crate) async fn resolve_vm_project_path(
+async fn resolve_vm_project_path(
     context: &ServerContext,
     vm_id: String,
 ) -> Result<Option<String>, (StatusCode, &'static str)> {

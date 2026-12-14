@@ -9,8 +9,6 @@ use axum::http::StatusCode;
 use beamshift_confined_fs::{ConfinedOpenError, ConfinedPathError, ConfinedRoot};
 use beamshift_core::board_draft::validate_stored_file_name;
 use beamshift_core::project::ProjectId;
-use tokio::io::AsyncWriteExt;
-use tokio::task;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -116,77 +114,6 @@ pub enum DraftCopyError {
     TooLarge,
     Read(io::Error),
     Write(io::Error),
-}
-
-pub enum DraftStreamWriteError {
-    TooLarge,
-    Io(io::Error),
-}
-
-pub struct AsyncDraftWriter {
-    file: tokio::fs::File,
-    temp: TempFileGuard,
-    final_path: PathBuf,
-    written: u64,
-}
-
-impl AsyncDraftWriter {
-    pub async fn create(
-        data_dir: PathBuf,
-        project_id: ProjectId,
-        name: ManagedDraftName,
-    ) -> io::Result<Self> {
-        let prepared =
-            task::spawn_blocking(move || prepare_draft_temp(&data_dir, &project_id, &name))
-                .await
-                .map_err(|err| io::Error::other(format!("draft staging task failed: {err}")))??;
-        Ok(Self {
-            file: tokio::fs::File::from_std(prepared.file),
-            temp: prepared.temp,
-            final_path: prepared.final_path,
-            written: 0,
-        })
-    }
-
-    pub async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), DraftStreamWriteError> {
-        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        let next_total = self.written.saturating_add(chunk_len);
-        if next_total > MAX_DRAFT_FILE_BYTES {
-            return Err(DraftStreamWriteError::TooLarge);
-        }
-        self.file
-            .write_all(chunk)
-            .await
-            .map_err(DraftStreamWriteError::Io)?;
-        self.written = next_total;
-        Ok(())
-    }
-
-    pub const fn bytes_written(&self) -> u64 {
-        self.written
-    }
-
-    pub async fn finish(self) -> io::Result<DraftFileGuard> {
-        let Self {
-            file,
-            mut temp,
-            final_path,
-            ..
-        } = self;
-        let std_file = file.into_std().await;
-        task::spawn_blocking(move || {
-            std_file.sync_all()?;
-            drop(std_file);
-            fs::rename(&temp.path, &final_path)?;
-            temp.disarm();
-            Ok(DraftFileGuard {
-                path: final_path,
-                armed: true,
-            })
-        })
-        .await
-        .map_err(|err| io::Error::other(format!("draft finalize task failed: {err}")))?
-    }
 }
 
 pub fn extract_allowed_extension(path: &str) -> Option<String> {

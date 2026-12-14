@@ -177,7 +177,6 @@ const MANUAL_SESSION_PERMISSIONS: &[McpPermission] = &[
     McpPermission::BoardEvidenceWrite,
     McpPermission::BoardRequestsRead,
     McpPermission::BoardRequestsCreate,
-    McpPermission::BoardDraftsWrite,
 ];
 
 const PROJECT_MANAGER_PERMISSIONS: &[McpPermission] = &[
@@ -498,7 +497,7 @@ mod tests {
     use crate::ledger::ConversationId;
     use crate::project::ProjectId;
 
-    use super::{McpPrincipal, McpRole, McpSubject};
+    use super::{McpPermission, McpPrincipal, McpRole, McpSubject};
 
     fn principal_for(role: McpRole) -> McpPrincipal {
         McpPrincipal::for_role(
@@ -555,5 +554,16 @@ mod tests {
         let orchestrated = principal_for(McpRole::OrchestratedAgent);
         assert!(!orchestrated.allows_create_subtask(None));
         assert!(!orchestrated.allows_create_subtask(Some(TaskStatus::Recorded)));
+    }
+
+    #[test]
+    fn board_drafts_write_is_exclusive_to_project_manager() {
+        let pm = principal_for(McpRole::ProjectManager);
+        assert!(pm.has_permission(McpPermission::BoardDraftsWrite));
+
+        for role in [McpRole::ManualSession, McpRole::OrchestratedAgent] {
+            let principal = principal_for(role);
+            assert!(!principal.has_permission(McpPermission::BoardDraftsWrite));
+        }
     }
 }

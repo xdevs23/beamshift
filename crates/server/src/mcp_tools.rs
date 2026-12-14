@@ -7,6 +7,7 @@ mod types;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -23,16 +24,11 @@ use beamshift_core::board_evidence::{
 };
 use beamshift_core::board_request::{NewTaskRequest, TaskRequestRejection, TaskRequestStatus};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal};
-use beamshift_daemon_protocol::client::DaemonClientError;
 use beamshift_store::{SqliteStore, StoreError, TaskWriteRefusal};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tokio::task;
 use tracing::error;
-
-use crate::draft_storage;
-use crate::routes::ServerContext;
-use crate::vm_files::VmFileFailure;
 
 use types::{
     AddCommentArgs, AddEvidenceArgs, CommentOutput, CreateMilestoneArgs, CreateRequestArgs,
@@ -127,7 +123,7 @@ impl BoardTool {
         BoardToolSpec {
             tool: Self::AttachDraft,
             name: "board_attach_draft",
-            description: "Attach a design or technical draft file from the workspace or VM to an authorized task for review.",
+            description: "Attach a design or technical draft file from the Project Manager workspace to an authorized task for review.",
             reply_only_description: None,
         },
         BoardToolSpec {
@@ -247,9 +243,7 @@ enum ToolCallError {
     Request(TaskRequestRejection),
     Draft(BoardDraftRejection),
     DraftFile(attach_draft::DraftFileError),
-    DaemonLookup(DaemonClientError),
-    SessionTabNotFound,
-    VmFile(VmFileFailure),
+    DraftRequiresManagerSession,
     NoFieldsToUpdate,
     ReplyRequiresParentComment,
     TrackNotAllowedForCreate(TaskTrack),
@@ -276,9 +270,6 @@ impl ToolCallError {
             }
             Self::DraftFile(attach_draft::DraftFileError::WriteIo(err)) => {
                 error!(%err, "failed to write managed draft file");
-            }
-            Self::DaemonLookup(err) => {
-                error!(%err, "failed to query terminal daemon for MCP session");
             }
             Self::Store(err) if is_unexpected_store_error(err) => {
                 error!(%err, "MCP board storage operation failed");
@@ -354,11 +345,9 @@ impl fmt::Display for ToolCallError {
             Self::Request(err) => err.fmt(formatter),
             Self::Draft(err) => err.fmt(formatter),
             Self::DraftFile(err) => err.fmt(formatter),
-            Self::DaemonLookup(_) => formatter.write_str("Failed to look up terminal session."),
-            Self::SessionTabNotFound => {
-                formatter.write_str("Terminal tab for this session was not found.")
-            }
-            Self::VmFile(failure) => format_vm_file_failure(*failure, formatter),
+            Self::DraftRequiresManagerSession => formatter.write_str(
+                "Permission denied: draft attachment is only available in Project Manager sessions.",
+            ),
             Self::NoFieldsToUpdate => formatter.write_str("No fields specified to update."),
             Self::ReplyRequiresParentComment => formatter.write_str(
                 "Your session may only reply to existing comments (provide parent_comment_id).",
@@ -426,31 +415,6 @@ fn format_store_error(err: &StoreError, formatter: &mut fmt::Formatter<'_>) -> f
     }
 }
 
-fn format_vm_file_failure(
-    failure: VmFileFailure,
-    formatter: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
-    match failure {
-        VmFileFailure::Unavailable => {
-            formatter.write_str("VM file bridge unavailable for this session.")
-        }
-        VmFileFailure::NotFound => formatter.write_str("Draft file not found in VM."),
-        VmFileFailure::NotFile => {
-            formatter.write_str("Draft file path in VM does not point to a regular file.")
-        }
-        VmFileFailure::Forbidden => formatter.write_str("Draft file cannot be read from the VM."),
-        VmFileFailure::TooLarge => write!(
-            formatter,
-            "Draft file exceeds the {} size limit.",
-            draft_storage::max_draft_size_label()
-        ),
-        VmFileFailure::Timeout => {
-            formatter.write_str("Timed out waiting to read draft file from the VM.")
-        }
-        VmFileFailure::Internal => formatter.write_str("Failed to read draft file from the VM."),
-    }
-}
-
 #[must_use]
 pub fn list_tools(principal: &McpPrincipal) -> Vec<ToolDefinition> {
     BoardTool::SPECS
@@ -462,7 +426,8 @@ pub fn list_tools(principal: &McpPrincipal) -> Vec<ToolDefinition> {
 }
 
 pub async fn call_tool(
-    context: &ServerContext,
+    store: &Arc<SqliteStore>,
+    data_dir: &Path,
     principal: &McpPrincipal,
     name: &str,
     arguments: Option<Value>,
@@ -474,27 +439,19 @@ pub async fn call_tool(
         return ToolInvocation::Result(ToolCallError::ToolNotAllowed(tool).into_tool_result());
     }
     let outcome = match tool {
-        BoardTool::GetOverview => handle_get_overview(&context.store, principal, arguments).await,
-        BoardTool::GetTask => handle_get_task(&context.store, principal, arguments).await,
-        BoardTool::CreateTask => handle_create_task(&context.store, principal, arguments).await,
-        BoardTool::UpdateTask => handle_update_task(&context.store, principal, arguments).await,
-        BoardTool::MoveTaskStatus => {
-            handle_move_task_status(&context.store, principal, arguments).await
-        }
-        BoardTool::AddComment => handle_add_comment(&context.store, principal, arguments).await,
-        BoardTool::AddEvidence => handle_add_evidence(&context.store, principal, arguments).await,
-        BoardTool::CreateRequest => {
-            handle_create_request(&context.store, principal, arguments).await
-        }
+        BoardTool::GetOverview => handle_get_overview(store, principal, arguments).await,
+        BoardTool::GetTask => handle_get_task(store, principal, arguments).await,
+        BoardTool::CreateTask => handle_create_task(store, principal, arguments).await,
+        BoardTool::UpdateTask => handle_update_task(store, principal, arguments).await,
+        BoardTool::MoveTaskStatus => handle_move_task_status(store, principal, arguments).await,
+        BoardTool::AddComment => handle_add_comment(store, principal, arguments).await,
+        BoardTool::AddEvidence => handle_add_evidence(store, principal, arguments).await,
+        BoardTool::CreateRequest => handle_create_request(store, principal, arguments).await,
         BoardTool::AttachDraft => {
-            attach_draft::handle_attach_draft(context, principal, arguments).await
+            attach_draft::handle_attach_draft(store, data_dir, principal, arguments).await
         }
-        BoardTool::CreateMilestone => {
-            handle_create_milestone(&context.store, principal, arguments).await
-        }
-        BoardTool::UpdateMilestone => {
-            handle_update_milestone(&context.store, principal, arguments).await
-        }
+        BoardTool::CreateMilestone => handle_create_milestone(store, principal, arguments).await,
+        BoardTool::UpdateMilestone => handle_update_milestone(store, principal, arguments).await,
     };
     ToolInvocation::Result(match outcome {
         Ok(result) => result,

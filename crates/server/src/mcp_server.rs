@@ -213,7 +213,15 @@ pub async fn handle_post(
             let Ok(params) = serde_json::from_value::<CallToolParams>(raw_params) else {
                 return rpc_error(id, JSONRPC_INVALID_PARAMS, "Invalid tools/call params");
             };
-            match mcp_tools::call_tool(&context, &principal, &params.name, params.arguments).await {
+            match mcp_tools::call_tool(
+                &context.store,
+                &context.data_dir,
+                &principal,
+                &params.name,
+                params.arguments,
+            )
+            .await
+            {
                 ToolInvocation::Result(result) => rpc_ok(id, result),
                 ToolInvocation::UnknownTool(name) => {
                     rpc_error(id, JSONRPC_INVALID_PARAMS, format!("Unknown tool: {name}"))

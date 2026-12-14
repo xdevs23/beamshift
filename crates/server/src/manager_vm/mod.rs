@@ -55,8 +55,16 @@ use pressure::{
 };
 
 pub(crate) const MANAGER_PROJECT_MOUNT_PATH: &str = "/project";
+const MANAGER_WORKSPACES_DIR: &str = "manager-workspaces";
 const LAUNCHER_STDERR_TAIL_BYTES: usize = 8 * 1024;
 const LAUNCHER_STDERR_READ_CHUNK_BYTES: usize = 1024;
+
+#[must_use]
+pub fn workspace_dir_for(data_dir: &Path, conv_id: ConversationId) -> PathBuf {
+    data_dir
+        .join(MANAGER_WORKSPACES_DIR)
+        .join(format!("conv-{}", conv_id.as_i64()))
+}
 
 pub type BootStatusSink = Arc<dyn Fn(ManagerRunStatusDto) + Send + Sync>;
 
@@ -373,13 +381,12 @@ impl ManagerVmPool {
 
     #[must_use]
     pub fn workspaces_root(&self) -> PathBuf {
-        self.data_dir.join("manager-workspaces")
+        self.data_dir.join(MANAGER_WORKSPACES_DIR)
     }
 
     #[must_use]
     pub fn workspace_dir(&self, conv_id: ConversationId) -> PathBuf {
-        self.workspaces_root()
-            .join(format!("conv-{}", conv_id.as_i64()))
+        workspace_dir_for(&self.data_dir, conv_id)
     }
 
     #[must_use]

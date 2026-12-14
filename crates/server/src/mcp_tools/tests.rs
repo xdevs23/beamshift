@@ -2,22 +2,29 @@
 
 use std::error::Error;
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use beamshift_core::board::{BoardStore, NewTask, TaskPatch, TaskStatus, TaskTrack};
+use beamshift_core::board_draft::{DraftKind, DraftStatus};
 use beamshift_core::ledger::ConversationId;
-use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
+use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_core::terminal::TabId;
 use beamshift_store::{SqliteStore, StoreError, TaskWriteRefusal};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::draft_storage::open_managed_draft_file;
+use crate::manager_vm::workspace_dir_for;
+
+use super::attach_draft::handle_attach_draft;
 use super::types::{CallToolResult, ToolContent};
 use super::{
-    ToolCallError, handle_create_task, handle_get_overview, handle_get_task,
-    handle_move_task_status, handle_update_task, list_tools,
+    BoardTool, ToolCallError, ToolInvocation, call_tool, handle_create_task, handle_get_overview,
+    handle_get_task, handle_move_task_status, handle_update_task, list_tools,
 };
 
 struct TempDirGuard {
@@ -87,6 +94,16 @@ struct MoveStatusProperties {
 struct StatusEnumProperty {
     #[serde(rename = "enum")]
     allowed: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct DraftPayload {
+    id: i64,
+    task_id: Option<i64>,
+    kind: String,
+    title: String,
+    file_path: String,
+    status: String,
 }
 
 fn decode_ok_json<T: serde::de::DeserializeOwned>(
@@ -522,6 +539,180 @@ async fn create_subtask_enforces_create_status_permission() -> Result<(), Box<dy
     )?;
     assert_eq!(ok_sub.status, "ready");
     assert_eq!(ok_sub.stored_status, None);
+
+    Ok(())
+}
+
+#[test]
+fn attach_draft_tool_is_visible_only_to_project_manager() {
+    let project_id = ProjectId::new("proj-draft-visibility");
+
+    for (role, expects_attach_draft) in [
+        (McpRole::ProjectManager, true),
+        (McpRole::ManualSession, false),
+        (McpRole::OrchestratedAgent, false),
+    ] {
+        let actor = principal(&project_id, role);
+        assert_eq!(
+            BoardTool::AttachDraft.is_visible_to(&actor),
+            expects_attach_draft
+        );
+        let tools = list_tools(&actor);
+        assert_eq!(
+            tools.iter().any(|tool| tool.name == "board_attach_draft"),
+            expects_attach_draft
+        );
+    }
+}
+
+#[tokio::test]
+async fn attach_draft_rejects_manual_session_and_non_manager_subjects() -> Result<(), Box<dyn Error>>
+{
+    let (dir, store, project_id) = setup_store("beamshift-mcp-draft-deny")?;
+    let task = store.create_task(&NewTask {
+        project_id: project_id.clone(),
+        parent_task_id: None,
+        milestone_id: None,
+        title: String::from("Design task"),
+        description: String::new(),
+        status: Some(TaskStatus::InProgress),
+        track: TaskTrack::Manual,
+    })?;
+
+    let args = json!({
+        "task_id": task.id.as_i64(),
+        "kind": "design",
+        "title": "Draft",
+        "file_path": "draft.html"
+    });
+
+    let manual = McpPrincipal::for_role(
+        String::from("jti-manual"),
+        McpSubject::Tab(TabId::new("tab-1")),
+        project_id.clone(),
+        McpRole::ManualSession,
+        String::from("Manual Agent"),
+    );
+
+    let invocation = call_tool(
+        &store,
+        &dir.path,
+        &manual,
+        "board_attach_draft",
+        Some(args.clone()),
+    )
+    .await;
+    let ToolInvocation::Result(tool_result) = invocation else {
+        return Err("expected ToolInvocation::Result".into());
+    };
+    assert_eq!(tool_result.is_error, Some(true));
+    let Some(ToolContent::Text { text }) = tool_result.content.into_iter().next() else {
+        return Err("missing error text".into());
+    };
+    assert!(text.contains("Permission denied"));
+
+    let direct_manual = handle_attach_draft(&store, &dir.path, &manual, Some(args.clone())).await;
+    assert!(matches!(
+        direct_manual,
+        Err(ToolCallError::MissingPermission(
+            McpPermission::BoardDraftsWrite
+        ))
+    ));
+
+    for subject in [
+        McpSubject::Tab(TabId::new("tab-2")),
+        McpSubject::Vm(String::from("vm-1")),
+    ] {
+        let non_manager_subject = McpPrincipal::for_role(
+            String::from("jti-non-mgr"),
+            subject,
+            project_id.clone(),
+            McpRole::ProjectManager,
+            String::from("Non Manager Subject"),
+        );
+        let outcome =
+            handle_attach_draft(&store, &dir.path, &non_manager_subject, Some(args.clone())).await;
+        assert!(matches!(
+            outcome,
+            Err(ToolCallError::DraftRequiresManagerSession)
+        ));
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), Box<dyn Error>> {
+    let (dir, store, project_id) = setup_store("beamshift-mcp-draft-pm")?;
+    let conv_id = ConversationId::new(42);
+    let pm = McpPrincipal::for_role(
+        String::from("jti-pm"),
+        McpSubject::ManagerConversation(conv_id),
+        project_id.clone(),
+        McpRole::ProjectManager,
+        String::from("Project Manager"),
+    );
+
+    let task = store.create_task(&NewTask {
+        project_id: project_id.clone(),
+        parent_task_id: None,
+        milestone_id: None,
+        title: String::from("Landing page"),
+        description: String::new(),
+        status: Some(TaskStatus::InProgress),
+        track: TaskTrack::Manual,
+    })?;
+
+    let workspace = workspace_dir_for(&dir.path, conv_id);
+    let draft_rel = PathBuf::from("design/landing.html");
+    let draft_source = workspace.join(&draft_rel);
+    if let Some(parent) = draft_source.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let expected_body = "<h1>Landing Draft</h1>";
+    fs::write(&draft_source, expected_body)?;
+
+    let invocation = call_tool(
+        &store,
+        &dir.path,
+        &pm,
+        "board_attach_draft",
+        Some(json!({
+            "task_id": task.id.as_i64(),
+            "kind": "design",
+            "title": "Landing layout",
+            "file_path": "design/landing.html"
+        })),
+    )
+    .await;
+    let ToolInvocation::Result(tool_result) = invocation else {
+        return Err("expected ToolInvocation::Result".into());
+    };
+    let created: DraftPayload = decode_ok_json(tool_result)?;
+    assert_eq!(created.task_id, Some(task.id.as_i64()));
+    assert_eq!(created.kind, DraftKind::Design.as_str());
+    assert_eq!(created.title, "Landing layout");
+    assert_eq!(created.file_path, "design/landing.html");
+    assert_eq!(created.status, DraftStatus::Waiting.as_str());
+
+    let board = store.load_board(&project_id)?;
+    let stored = board
+        .drafts
+        .iter()
+        .find(|draft| draft.id.as_i64() == created.id)
+        .ok_or("missing stored draft in board")?;
+    let stored_name = stored
+        .stored_file
+        .as_deref()
+        .ok_or("missing managed draft filename")?;
+    let (mut file, meta, rel_path) =
+        open_managed_draft_file(&dir.path, &project_id, stored_name).map_err(|(_, msg)| msg)?;
+    assert_eq!(meta.len(), u64::try_from(expected_body.len())?);
+    assert_eq!(rel_path, PathBuf::from(stored_name));
+    let mut actual_body = String::new();
+    let bytes_read = file.read_to_string(&mut actual_body)?;
+    assert_eq!(bytes_read, expected_body.len());
+    assert_eq!(actual_body, expected_body);
 
     Ok(())
 }

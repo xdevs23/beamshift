@@ -47,6 +47,10 @@ fn vm_dir(vm_id: &str) -> Option<PathBuf> {
 /// Returns currently live VM IDs registered for `project_path`.
 #[must_use]
 pub fn live_vm_ids_for_project(project_path: &str) -> HashSet<String> {
+    let wanted = project_path.trim();
+    if wanted.is_empty() {
+        return HashSet::new();
+    }
     let Some(dir) = registry_dir() else {
         return HashSet::new();
     };
@@ -72,7 +76,12 @@ pub fn live_vm_ids_for_project(project_path: &str) -> HashSet<String> {
         if record.name.as_deref().is_some_and(|name| !name.is_empty()) {
             continue;
         }
-        if record.project.as_deref() != Some(project_path) {
+        let record_project = record
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if record_project != Some(wanted) {
             continue;
         }
         if let Some(pid) = record.pid

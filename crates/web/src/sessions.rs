@@ -46,15 +46,18 @@ impl Workspace {
                 if vm.scratch.is_some() {
                     return false;
                 }
-                if is_managed_git(project) {
-                    return vm
-                        .project_path
-                        .as_deref()
-                        .is_some_and(|path| find_worktree_for_path(worktrees, path).is_some());
-                }
-                vm.project_path
+                let Some(path) = vm
+                    .project_path
                     .as_deref()
-                    .is_none_or(|path| path == project.root_path)
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                else {
+                    return false;
+                };
+                if is_managed_git(project) {
+                    return find_worktree_for_path(worktrees, path).is_some();
+                }
+                path == project.root_path
             }
             Self::Scratch => vm.scratch.is_some(),
         }
@@ -379,7 +382,11 @@ fn detached_vm_entry(
     let (place, branch) = if let Some(scratch) = &vm.scratch {
         (SessionPlace::Scratch(scratch.clone()), None)
     } else {
-        let path = vm.project_path.as_deref()?;
+        let path = vm
+            .project_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())?;
         if let Some(project) = projects
             .iter()
             .find(|project| !is_managed_git(project) && project.root_path == path)

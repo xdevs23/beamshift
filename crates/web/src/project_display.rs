@@ -137,10 +137,13 @@ pub fn find_worktree_for_path<'a>(
     worktrees: &'a [ProjectWorktreeRecord],
     path: &str,
 ) -> Option<&'a ProjectWorktreeRecord> {
-    let needle = path.trim_end_matches('/');
+    let needle = path.trim().trim_end_matches('/');
+    if needle.is_empty() {
+        return None;
+    }
     worktrees
         .iter()
-        .find(|worktree| worktree.path.trim_end_matches('/') == needle)
+        .find(|worktree| worktree.path.trim().trim_end_matches('/') == needle)
 }
 
 pub fn find_tab_worktree<'a>(

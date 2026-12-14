@@ -60,6 +60,20 @@ impl RawVmRecord {
     fn is_auxiliary_build(&self) -> bool {
         self.name.as_deref().is_some_and(|name| !name.is_empty())
     }
+
+    fn take_project_path(&mut self) -> Option<String> {
+        non_empty_trimmed(self.project_path.take())
+            .or_else(|| non_empty_trimmed(self.project.take()))
+            .or_else(|| non_empty_trimmed(self.workdir.take()))
+            .or_else(|| non_empty_trimmed(self.cwd.take()))
+    }
+}
+
+fn non_empty_trimmed(value: Option<String>) -> Option<String> {
+    value.and_then(|raw| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
 }
 
 pub fn discover_catalog(
@@ -161,7 +175,7 @@ pub fn discover_running_vms(
                     && vm
                         .project_path
                         .as_deref()
-                        .is_none_or(|actual| path_matches_any(actual, wanted))
+                        .is_some_and(|actual| path_matches_any(actual, wanted))
             })
         })
         .collect();
@@ -193,7 +207,7 @@ pub fn check_running_vms_for_paths(paths: &[String], project_roots: &ProjectRoot
             has_undetermined = true;
             continue;
         };
-        let Ok(record) = serde_json::from_str::<RawVmRecord>(&raw_text) else {
+        let Ok(mut record) = serde_json::from_str::<RawVmRecord>(&raw_text) else {
             has_undetermined = true;
             continue;
         };
@@ -205,13 +219,7 @@ pub fn check_running_vms_for_paths(paths: &[String], project_roots: &ProjectRoot
         {
             continue;
         }
-        let vm_project_path = record
-            .project_path
-            .or(record.project)
-            .or(record.workdir)
-            .or(record.cwd);
-        let Some(actual) = vm_project_path else {
-            has_undetermined = true;
+        let Some(actual) = record.take_project_path() else {
             continue;
         };
         if scratch::identify_scratch_dir(Path::new(&actual), project_roots).is_some() {
@@ -230,10 +238,16 @@ pub fn check_running_vms_for_paths(paths: &[String], project_roots: &ProjectRoot
 }
 
 fn path_matches_any(actual: &str, allowed: &[String]) -> bool {
+    let actual = actual.trim();
+    if actual.is_empty() {
+        return false;
+    }
     let canonical_actual = fs::canonicalize(actual).ok();
-    allowed
-        .iter()
-        .any(|candidate| fs_browse::paths_match(actual, canonical_actual.as_deref(), candidate))
+    allowed.iter().any(|candidate| {
+        let candidate = candidate.trim();
+        !candidate.is_empty()
+            && fs_browse::paths_match(actual, canonical_actual.as_deref(), candidate)
+    })
 }
 
 pub fn discover_running_vm_records(project_roots: &ProjectRoots) -> Vec<RunningVmRecord> {
@@ -278,7 +292,7 @@ fn parse_vm_record(
         return None;
     }
     let raw_text = fs::read_to_string(path).ok()?;
-    let record = serde_json::from_str::<RawVmRecord>(&raw_text).ok()?;
+    let mut record = serde_json::from_str::<RawVmRecord>(&raw_text).ok()?;
     if record.is_auxiliary_build() {
         return None;
     }
@@ -290,17 +304,14 @@ fn parse_vm_record(
 
     let id = record
         .id
+        .take()
         .or_else(|| {
             path.file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
         })
         .filter(|value| !value.is_empty())?;
 
-    let vm_project_path = record
-        .project_path
-        .or(record.project)
-        .or(record.workdir)
-        .or(record.cwd);
+    let vm_project_path = record.take_project_path();
 
     let scratch = vm_project_path
         .as_deref()

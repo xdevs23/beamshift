@@ -98,6 +98,9 @@ pub fn validate_project_directory(
 }
 
 pub fn paths_match(left: &str, left_canonical: Option<&Path>, right: &str) -> bool {
+    if left.trim().is_empty() || right.trim().is_empty() {
+        return false;
+    }
     if left == right {
         return true;
     }

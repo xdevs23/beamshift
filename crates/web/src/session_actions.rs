@@ -28,14 +28,16 @@ pub struct SessionActionDeps {
     pub recent_projects: Memo<Vec<ProjectRecord>>,
     pub set_tabs_rev: WriteSignal<u64>,
     pub set_worktrees_rev: WriteSignal<u64>,
-    pub harness_consent: HarnessConsentCtx,
     pub show_toast: Callback<(String, bool)>,
     pub closed_tab_ids: StoredValue<HashSet<String>>,
     pub reattaching_vm_ids: StoredValue<HashSet<String>>,
     pub reattached_projects: RwSignal<HashSet<String>>,
 }
 
-pub fn build_open_session_callback(deps: SessionActionDeps) -> Callback<SessionRequest> {
+pub fn build_open_session_callback(
+    deps: SessionActionDeps,
+    harness_consent: HarnessConsentCtx,
+) -> Callback<SessionRequest> {
     Callback::new(move |request: SessionRequest| {
         deps.set_open_popover.set(PopoverKind::None);
         close_overlays(deps);
@@ -71,10 +73,7 @@ pub fn build_open_session_callback(deps: SessionActionDeps) -> Callback<SessionR
                                 None
                             }
                         };
-                        if !deps
-                            .harness_consent
-                            .handle_consent_required_error(&err, harness, None)
-                        {
+                        if !harness_consent.handle_consent_required_error(&err, harness, None) {
                             deps.show_toast.run((err.to_string(), true));
                         }
                     }

@@ -292,6 +292,7 @@ impl ActionCtx {
             self.set_local_refresh,
             self.show_toast,
         );
+        setup_consent_model_fallback(self.composer.catalog, self.model, self.consent);
         setup_project_reset(self.thread.project_id, dictation, reset_targets);
         setup_conversation_loader(loader, ledger_rev, local_refresh);
         setup_draft_sync(self.draft_key, self.composer.draft_text);
@@ -517,9 +518,7 @@ fn setup_pending_harness_selection(
     show_toast: Callback<(String, bool)>,
 ) {
     let select_unlocked = Effect::new(move |prev: Option<Option<(ManagerHarnessId, u64)>>| {
-        let Some(target) = model.pending_select_harness.get() else {
-            return None;
-        };
+        let target = model.pending_select_harness.get()?;
         let seq = catalog_load_seq.get();
         let baseline_seq = match prev.flatten() {
             Some((prev_target, baseline)) if prev_target == target => baseline,
@@ -635,6 +634,53 @@ fn clear_awaiting_snapshot(
     }
 }
 
+fn pick_allowed_fallback_model(
+    loaded: &ManagerCatalogResponse,
+    consent: Option<HarnessConsentCtx>,
+    current_effort: ReasoningEffortLevel,
+) -> Option<(ManagerHarnessId, String, ReasoningEffortLevel)> {
+    let first = loaded.models.iter().find(|model| {
+        consent.is_none_or(|consent_ctx| consent_ctx.is_allowed_untracked(model.harness))
+    })?;
+    let effort = if first.supported_efforts.contains(&current_effort) {
+        current_effort
+    } else {
+        first.default_effort
+    };
+    Some((first.harness, first.id.clone(), effort))
+}
+
+fn setup_consent_model_fallback(
+    catalog: ReadSignal<Option<ManagerCatalogResponse>>,
+    model: ManagerModelState,
+    consent: Option<HarnessConsentCtx>,
+) {
+    let Some(consent_ctx) = consent else {
+        return;
+    };
+    let guard = Effect::new(move |_| {
+        if !consent_ctx.is_loaded() {
+            return;
+        }
+        let current_harness = model.harness.get();
+        if consent_ctx.is_allowed(current_harness) {
+            return;
+        }
+        let current_effort = model.effort.get_untracked();
+        let fallback = catalog.with(|cat| {
+            cat.as_ref()
+                .and_then(|loaded| pick_allowed_fallback_model(loaded, consent, current_effort))
+        });
+        let Some((next_harness, next_model, next_effort)) = fallback else {
+            return;
+        };
+        model.set_harness.set(next_harness);
+        model.set_model_id.set(next_model);
+        model.set_effort.set(next_effort);
+    });
+    on_cleanup(move || guard.stop());
+}
+
 fn apply_conversation_snapshot(
     pid: &str,
     target: ThreadTarget,
@@ -658,9 +704,10 @@ fn apply_conversation_snapshot(
             let Some(current_effort) = ctx.model_state.effort.try_get_untracked() else {
                 return false;
             };
-            let allowed = ctx
-                .consent
-                .is_none_or(|consent_ctx| consent_ctx.is_allowed_untracked(settings.harness));
+            let allowed = ctx.consent.is_none_or(|consent_ctx| {
+                !consent_ctx.is_loaded_untracked()
+                    || consent_ctx.is_allowed_untracked(settings.harness)
+            });
             let (next_harness, next_model, next_effort) = if allowed {
                 (
                     settings.harness,
@@ -668,30 +715,15 @@ fn apply_conversation_snapshot(
                     settings.reasoning_effort,
                 )
             } else {
-                let fallback = ctx.catalog.try_with_untracked(|cat| {
-                    cat.as_ref().and_then(|loaded| {
-                        loaded
-                            .models
-                            .iter()
-                            .find(|model| {
-                                ctx.consent.is_none_or(|consent_ctx| {
-                                    consent_ctx.is_allowed_untracked(model.harness)
-                                })
-                            })
-                            .cloned()
+                let fallback = ctx
+                    .catalog
+                    .try_with_untracked(|cat| {
+                        cat.as_ref().and_then(|loaded| {
+                            pick_allowed_fallback_model(loaded, ctx.consent, current_effort)
+                        })
                     })
-                });
-                match fallback.flatten() {
-                    Some(first) => {
-                        let effort = if first.supported_efforts.contains(&current_effort) {
-                            current_effort
-                        } else {
-                            first.default_effort
-                        };
-                        (first.harness, first.id, effort)
-                    }
-                    None => (current_harness, current_model.clone(), current_effort),
-                }
+                    .flatten();
+                fallback.unwrap_or_else(|| (current_harness, current_model.clone(), current_effort))
             };
             if (current_harness != next_harness
                 && ctx.model_state.set_harness.try_set(next_harness).is_some())

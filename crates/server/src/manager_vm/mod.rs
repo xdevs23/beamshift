@@ -287,6 +287,17 @@ struct ManagedVmEntry {
     last_active_at: Instant,
 }
 
+pub struct ManagerVmPoolConfig {
+    pub data_dir: PathBuf,
+    pub toolchain: VmToolchain,
+    pub store: Arc<SqliteStore>,
+    pub bus: Arc<ChangeHub>,
+    pub agentd: Arc<AgentdBroker>,
+    pub mcp_auth: Arc<McpTokenBroker>,
+    pub memory_samples: watch::Receiver<Option<HostMemorySample>>,
+    pub shutdown: CancellationToken,
+}
+
 pub struct ManagerVmPool {
     data_dir: PathBuf,
     toolchain: VmToolchain,
@@ -307,35 +318,26 @@ pub struct ManagerVmPool {
 
 impl ManagerVmPool {
     #[must_use]
-    pub fn new(
-        data_dir: PathBuf,
-        toolchain: VmToolchain,
-        store: Arc<SqliteStore>,
-        bus: Arc<ChangeHub>,
-        agentd: Arc<AgentdBroker>,
-        mcp_auth: Arc<McpTokenBroker>,
-        memory_samples: watch::Receiver<Option<HostMemorySample>>,
-        shutdown: CancellationToken,
-    ) -> Self {
-        let deny_socket_path = RunDirectory::new(&data_dir)
+    pub fn new(config: ManagerVmPoolConfig) -> Self {
+        let deny_socket_path = RunDirectory::new(&config.data_dir)
             .path()
             .join(HOSTDO_DENY_SOCKET_NAME);
         Self {
-            data_dir,
-            toolchain,
-            store,
-            bus,
-            agentd,
-            mcp_auth,
+            data_dir: config.data_dir,
+            toolchain: config.toolchain,
+            store: config.store,
+            bus: config.bus,
+            agentd: config.agentd,
+            mcp_auth: config.mcp_auth,
             deny_socket_path,
             vms: AsyncMutex::new(HashMap::new()),
             conv_locks: StdMutex::new(HashMap::new()),
             pressure_monitor: StdMutex::new(MemoryPressureMonitor::default()),
-            memory_samples,
+            memory_samples: config.memory_samples,
             in_flight_discovery: StdMutex::new(HashMap::new()),
             catalog_persist_lock: AsyncMutex::new(()),
             discovery_tasks: TaskTracker::new(),
-            shutdown,
+            shutdown: config.shutdown,
         }
     }
 

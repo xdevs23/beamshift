@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::num::TryFromIntError;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTimeError;
 
 use beamshift_core::board::{TaskStatus, TaskTrack};
@@ -349,132 +349,111 @@ pub enum StoreError {
     },
 }
 
-impl StoreError {
-    fn fmt_storage_error(&self, formatter: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
-        let result = match self {
-            Self::CreateDirectory { path, .. } => write!(
-                formatter,
-                "failed to create data directory {}",
-                path.display()
-            ),
-            Self::OpenDatabase { path, .. } => write!(
-                formatter,
-                "failed to open SQLite database {}",
-                path.display()
-            ),
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CreateDirectory { path, .. } => fmt_path_err(f, "create data directory", path),
+            Self::OpenDatabase { path, .. } => fmt_path_err(f, "open SQLite database", path),
             Self::ConfigurePragma { pragma, .. } => {
-                write!(formatter, "failed to configure SQLite pragma {pragma}")
+                write!(f, "failed to configure SQLite pragma {pragma}")
             }
             Self::VerifyPragma {
                 pragma,
                 expected,
                 actual,
-            } => write!(
-                formatter,
-                "SQLite pragma {pragma} returned {actual}, expected {expected}"
-            ),
+            } => fmt_verify_pragma(f, pragma, expected, actual),
             Self::UnexpectedRowCount {
                 operation,
                 expected,
                 actual,
-            } => write!(
-                formatter,
-                "SQLite {operation} affected {actual} rows, expected {expected}"
-            ),
-            Self::BeginTransaction { .. } => {
-                formatter.write_str("failed to start SQLite transaction")
-            }
-            Self::CommitTransaction { .. } => {
-                formatter.write_str("failed to commit SQLite transaction")
-            }
+            } => fmt_row_count(f, operation, *expected, *actual),
+            Self::BeginTransaction { .. } => f.write_str("failed to start SQLite transaction"),
+            Self::CommitTransaction { .. } => f.write_str("failed to commit SQLite transaction"),
             Self::Migration { version, name, .. } => {
-                write!(formatter, "failed to apply migration {version} ({name})")
+                write!(f, "failed to apply migration {version} ({name})")
             }
-            Self::ForeignKeyViolation(violation) => fmt::Display::fmt(violation, formatter),
+            Self::ForeignKeyViolation(err) => err.fmt(f),
             Self::Query { operation, .. } => {
-                write!(formatter, "failed to execute SQLite query for {operation}")
+                write!(f, "failed to execute SQLite query for {operation}")
             }
-            Self::Clock { .. } => formatter.write_str("system clock is before Unix epoch"),
+            Self::Clock { .. } => f.write_str("system clock is before Unix epoch"),
             Self::InvalidSchemaVersion { raw } => {
-                write!(formatter, "stored schema version {raw} is out of u32 range")
+                write!(f, "stored schema version {raw} is out of u32 range")
             }
             Self::InvalidTimestamp { raw } => {
-                write!(formatter, "timestamp {raw} ms exceeds SQLite integer range")
+                write!(f, "timestamp {raw} ms exceeds SQLite integer range")
             }
             Self::InvalidCount { operation, raw, .. } => {
-                write!(formatter, "SQLite {operation} returned invalid count {raw}")
+                write!(f, "SQLite {operation} returned invalid count {raw}")
             }
             Self::RandomSource { code } => {
-                write!(formatter, "OS random number generator failed (code {code})")
+                write!(f, "OS random number generator failed (code {code})")
             }
-            Self::Writer(_) => formatter.write_str("SQLite writer failed"),
-            Self::Ledger(_) => formatter.write_str("ledger operation failed"),
-            _ => return None,
-        };
-        Some(result)
+            Self::Writer(_) => f.write_str("SQLite writer failed"),
+            Self::Ledger(_) => f.write_str("ledger operation failed"),
+            Self::DuplicateRootPath { root_path } => {
+                write!(f, "a project already exists for {root_path}")
+            }
+            Self::ManagedGit(err) => err.fmt(f),
+            Self::ProjectNotFound { id } => write!(f, "project {id} not found"),
+            Self::MilestoneNotFound { id } => write!(f, "milestone M{id} not found"),
+            Self::TaskNotFound { id } => write!(f, "task #{id} not found"),
+            Self::TaskWriteRefused(err) => err.fmt(f),
+            Self::DraftNotFound { id } => write!(f, "draft {id} not found"),
+            Self::ParentCommentNotFound { id } => {
+                write!(f, "parent comment {id} not found on this task")
+            }
+            Self::TaskRequestNotFound { id } => write!(f, "task request {id} not found"),
+            Self::TaskRequestAlreadyResolved { id } => {
+                write!(f, "task request {id} is already resolved")
+            }
+            Self::ParentTaskNotFound { id } => {
+                write!(f, "parent task #{id} not found in this project")
+            }
+            Self::CannotNestSelf { id } => fmt_nesting_refusal(NestingRefusal::SelfParent(*id), f),
+            Self::CannotNestUnderSubtask { parent_id } => {
+                fmt_nesting_refusal(NestingRefusal::UnderSubtask(*parent_id), f)
+            }
+            Self::CannotNestTaskWithChildren { id } => {
+                fmt_nesting_refusal(NestingRefusal::HasChildren(*id), f)
+            }
+            Self::InvalidStoredValue(err) => err.fmt(f),
+            Self::BoardLink(err) => err.fmt(f),
+            Self::HostCommand(err) => err.fmt(f),
+            Self::Catalog(err) => err.fmt(f),
+            Self::HarnessCannotBeDisabled { harness } => {
+                write!(f, "harness {harness} cannot be disabled")
+            }
+        }
     }
 }
 
-impl fmt::Display for StoreError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(result) = self.fmt_storage_error(formatter) {
-            return result;
-        }
-        match self {
-            Self::DuplicateRootPath { root_path } => {
-                write!(formatter, "a project already exists for {root_path}")
-            }
-            Self::ManagedGit(err) => err.fmt(formatter),
-            Self::ProjectNotFound { id } => write!(formatter, "project {id} not found"),
-            Self::MilestoneNotFound { id } => write!(formatter, "milestone M{id} not found"),
-            Self::TaskNotFound { id } => write!(formatter, "task #{id} not found"),
-            Self::TaskWriteRefused(refusal) => refusal.fmt(formatter),
-            Self::DraftNotFound { id } => write!(formatter, "draft {id} not found"),
-            Self::ParentCommentNotFound { id } => {
-                write!(formatter, "parent comment {id} not found on this task")
-            }
-            Self::TaskRequestNotFound { id } => write!(formatter, "task request {id} not found"),
-            Self::TaskRequestAlreadyResolved { id } => {
-                write!(formatter, "task request {id} is already resolved")
-            }
-            Self::ParentTaskNotFound { id } => {
-                write!(formatter, "parent task #{id} not found in this project")
-            }
-            Self::CannotNestSelf { id } => {
-                fmt_nesting_refusal(NestingRefusal::SelfParent(*id), formatter)
-            }
-            Self::CannotNestUnderSubtask { parent_id } => {
-                fmt_nesting_refusal(NestingRefusal::UnderSubtask(*parent_id), formatter)
-            }
-            Self::CannotNestTaskWithChildren { id } => {
-                fmt_nesting_refusal(NestingRefusal::HasChildren(*id), formatter)
-            }
-            Self::InvalidStoredValue(err) => err.fmt(formatter),
-            Self::BoardLink(refusal) => refusal.fmt(formatter),
-            Self::HostCommand(refusal) => refusal.fmt(formatter),
-            Self::Catalog(err) => err.fmt(formatter),
-            Self::HarnessCannotBeDisabled { harness } => {
-                write!(formatter, "harness {harness} cannot be disabled")
-            }
-            Self::CreateDirectory { .. }
-            | Self::OpenDatabase { .. }
-            | Self::ConfigurePragma { .. }
-            | Self::VerifyPragma { .. }
-            | Self::UnexpectedRowCount { .. }
-            | Self::BeginTransaction { .. }
-            | Self::CommitTransaction { .. }
-            | Self::Migration { .. }
-            | Self::ForeignKeyViolation(_)
-            | Self::Query { .. }
-            | Self::Clock { .. }
-            | Self::InvalidSchemaVersion { .. }
-            | Self::InvalidTimestamp { .. }
-            | Self::InvalidCount { .. }
-            | Self::RandomSource { .. }
-            | Self::Writer(_)
-            | Self::Ledger(_) => Ok(()),
-        }
-    }
+fn fmt_path_err(f: &mut fmt::Formatter<'_>, action: &str, path: &Path) -> fmt::Result {
+    write!(f, "failed to {action} {}", path.display())
+}
+
+fn fmt_verify_pragma(
+    f: &mut fmt::Formatter<'_>,
+    pragma: &str,
+    expected: &str,
+    actual: &str,
+) -> fmt::Result {
+    write!(
+        f,
+        "SQLite pragma {pragma} returned {actual}, expected {expected}"
+    )
+}
+
+fn fmt_row_count(
+    f: &mut fmt::Formatter<'_>,
+    operation: &str,
+    expected: usize,
+    actual: usize,
+) -> fmt::Result {
+    write!(
+        f,
+        "SQLite {operation} affected {actual} rows, expected {expected}"
+    )
 }
 
 #[derive(Clone, Copy)]

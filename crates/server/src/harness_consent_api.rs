@@ -20,11 +20,10 @@ use crate::routes::ServerContext;
 pub async fn list_consents(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<HarnessConsentResponse>, ApiError> {
-    let store = Arc::clone(&context.store);
-    let records = task::spawn_blocking(move || store.list_harness_consents())
-        .await
-        .map_err(|_| ApiError::internal("storage task failed"))?
-        .map_err(ApiError::from_store)?;
+    let records = run_storage(&context.store, |store| {
+        store.list_harness_consents().map_err(ApiError::from_store)
+    })
+    .await?;
     Ok(Json(build_consent_response(records)))
 }
 
@@ -35,18 +34,16 @@ pub async fn set_consent(
 ) -> Result<Json<HarnessConsentResponse>, ApiError> {
     let harness = CatalogHarness::from_str(raw_harness.trim())
         .map_err(|_| ApiError::bad_request("unknown_harness", "Unknown harness."))?;
-    let store = Arc::clone(&context.store);
-    let (newly_allowed, records) = task::spawn_blocking(move || {
+    let (newly_allowed, records) = run_storage(&context.store, move |store| {
         let newly_allowed = store
             .set_harness_consent(harness, payload.allowed)
             .map_err(map_consent_store_error)?;
         let records = store
             .list_harness_consents()
             .map_err(ApiError::from_store)?;
-        Ok::<_, ApiError>((newly_allowed, records))
+        Ok((newly_allowed, records))
     })
-    .await
-    .map_err(|_| ApiError::internal("storage task failed"))??;
+    .await?;
 
     if newly_allowed {
         let allowed_harnesses = records
@@ -58,7 +55,10 @@ pub async fn set_consent(
             .manager_vms
             .spawn_background_catalog_refresh_for(allowed_harnesses);
     } else if !payload.allowed {
-        context.manager_vms.cancel_discoveries_with_harness(harness);
+        context
+            .manager_vms
+            .cancel_discoveries_with_harness(harness)
+            .await;
         context
             .manager_runner
             .cancel_turns_for_harness(harness)
@@ -70,62 +70,65 @@ pub async fn set_consent(
 pub async fn revoke_nonfree(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<HarnessConsentResponse>, ApiError> {
-    let store = Arc::clone(&context.store);
-    let records = task::spawn_blocking(move || {
+    let records = run_storage(&context.store, |store| {
         store
             .revoke_all_nonfree_harnesses()
             .map_err(ApiError::from_store)?;
         store.list_harness_consents().map_err(ApiError::from_store)
     })
-    .await
-    .map_err(|_| ApiError::internal("storage task failed"))??;
+    .await?;
 
-    context.manager_vms.cancel_nonfree_discoveries();
+    context.manager_vms.cancel_nonfree_discoveries().await;
     context.manager_runner.cancel_turns_for_nonfree().await;
     Ok(Json(build_consent_response(records)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InvalidEntrypoint {
+    raw: String,
+}
+
+impl InvalidEntrypoint {
+    pub(crate) fn into_api_error(self) -> ApiError {
+        ApiError::bad_request(
+            "unknown_entrypoint",
+            format!("Unsupported entrypoint: {}.", self.raw),
+        )
+    }
+}
+
+pub(crate) fn classify_terminal_entrypoint(
+    raw: Option<&str>,
+) -> Result<Option<ManagerHarnessId>, InvalidEntrypoint> {
+    match raw.map(str::trim) {
+        None | Some("" | "shell") => Ok(None),
+        Some(trimmed) => ManagerHarnessId::from_entrypoint_id(trimmed)
+            .map(Some)
+            .ok_or_else(|| InvalidEntrypoint {
+                raw: trimmed.to_owned(),
+            }),
+    }
 }
 
 pub(crate) async fn ensure_entrypoint_allowed_async(
     store: &Arc<SqliteStore>,
     entrypoint: Option<&str>,
 ) -> Result<(), ApiError> {
-    let Some(raw) = entrypoint else {
-        return Ok(());
-    };
-    if raw == "shell" {
-        return Ok(());
-    }
-    let Some(harness) = ManagerHarnessId::from_entrypoint_id(raw) else {
-        return Err(ApiError::bad_request(
-            "unknown_entrypoint",
-            format!("Unsupported entrypoint: {raw}."),
-        ));
-    };
-    if !harness.is_nonfree() {
-        return Ok(());
-    }
-    let store = Arc::clone(store);
-    let owned_entrypoint = raw.to_owned();
-    task::spawn_blocking(move || ensure_entrypoint_allowed(&store, Some(&owned_entrypoint)))
-        .await
-        .map_err(|_| ApiError::internal("storage task failed"))?
+    let owned = entrypoint.map(str::to_owned);
+    run_storage(store, move |s| {
+        ensure_entrypoint_allowed(s, owned.as_deref())
+    })
+    .await
 }
 
 pub(crate) fn ensure_entrypoint_allowed(
     store: &SqliteStore,
     entrypoint: Option<&str>,
 ) -> Result<(), ApiError> {
-    let Some(raw) = entrypoint else {
+    let Some(harness) =
+        classify_terminal_entrypoint(entrypoint).map_err(InvalidEntrypoint::into_api_error)?
+    else {
         return Ok(());
-    };
-    if raw == "shell" {
-        return Ok(());
-    }
-    let Some(harness) = ManagerHarnessId::from_entrypoint_id(raw) else {
-        return Err(ApiError::bad_request(
-            "unknown_entrypoint",
-            format!("Unsupported entrypoint: {raw}."),
-        ));
     };
     if !harness.is_nonfree() {
         return Ok(());
@@ -145,6 +148,17 @@ pub(crate) fn ensure_entrypoint_allowed(
         ));
     }
     Ok(())
+}
+
+async fn run_storage<T, F>(store: &Arc<SqliteStore>, work: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&SqliteStore) -> Result<T, ApiError> + Send + 'static,
+{
+    let store = Arc::clone(store);
+    task::spawn_blocking(move || work(&store))
+        .await
+        .map_err(|_| ApiError::internal("storage task failed"))?
 }
 
 fn map_consent_store_error(err: StoreError) -> ApiError {
@@ -245,6 +259,7 @@ mod tests {
         }
 
         assert!(ensure_entrypoint_allowed(&store, None).is_ok());
+        assert!(ensure_entrypoint_allowed(&store, Some("")).is_ok());
         assert!(ensure_entrypoint_allowed(&store, Some("shell")).is_ok());
         assert!(ensure_entrypoint_allowed(&store, Some("pi")).is_ok());
         for blocked_ep in ["cc", "10x", "agy"] {
@@ -254,7 +269,7 @@ mod tests {
                 assert_eq!(api_err.into_response().status(), StatusCode::FORBIDDEN);
             }
         }
-        for unknown_ep in ["", "bash", "bogus"] {
+        for unknown_ep in ["bash", "bogus"] {
             let err = ensure_entrypoint_allowed(&store, Some(unknown_ep));
             assert!(err.is_err());
             if let Err(api_err) = err {

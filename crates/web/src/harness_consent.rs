@@ -20,35 +20,61 @@ pub struct PendingUnlock {
 }
 
 #[derive(Clone, Copy)]
-pub struct HarnessConsentCtx {
-    pub entries: RwSignal<Vec<HarnessConsentEntryDto>>,
-    pub pending_unlock: RwSignal<Option<PendingUnlock>>,
-    pub submitting: RwSignal<bool>,
+struct HarnessConsentInner {
+    entries: RwSignal<Vec<HarnessConsentEntryDto>>,
+    loaded: RwSignal<bool>,
+    pending_unlock: RwSignal<Option<PendingUnlock>>,
+    submitting: RwSignal<bool>,
+    return_focus: StoredValue<Option<web_sys::HtmlElement>, LocalStorage>,
     set_catalog_rev: WriteSignal<u64>,
     show_toast: Callback<(String, bool)>,
 }
 
+#[derive(Clone, Copy)]
+pub struct HarnessConsentCtx(StoredValue<HarnessConsentInner, LocalStorage>);
+
 impl HarnessConsentCtx {
     #[must_use]
     pub fn new(set_catalog_rev: WriteSignal<u64>, show_toast: Callback<(String, bool)>) -> Self {
-        Self {
+        Self(StoredValue::new_local(HarnessConsentInner {
             entries: RwSignal::new(default_consent_entries()),
+            loaded: RwSignal::new(false),
             pending_unlock: RwSignal::new(None),
             submitting: RwSignal::new(false),
+            return_focus: StoredValue::new_local(None),
             set_catalog_rev,
             show_toast,
-        }
+        }))
+    }
+
+    fn inner(self) -> HarnessConsentInner {
+        self.0.get_value()
+    }
+
+    #[must_use]
+    pub fn is_loaded(&self) -> bool {
+        self.inner().loaded.get()
+    }
+
+    #[must_use]
+    pub fn is_loaded_untracked(&self) -> bool {
+        self.inner().loaded.get_untracked()
     }
 
     #[must_use]
     pub fn is_allowed(&self, harness: ManagerHarnessId) -> bool {
-        !harness.is_nonfree() || self.entries.with(|list| find_allowed(list, harness))
+        !harness.is_nonfree()
+            || self
+                .inner()
+                .entries
+                .with(|list| find_allowed(list, harness))
     }
 
     #[must_use]
     pub fn is_allowed_untracked(&self, harness: ManagerHarnessId) -> bool {
         !harness.is_nonfree()
             || self
+                .inner()
                 .entries
                 .with_untracked(|list| find_allowed(list, harness))
     }
@@ -61,17 +87,51 @@ impl HarnessConsentCtx {
 
     #[must_use]
     pub fn has_any_nonfree_allowed(&self) -> bool {
-        self.entries
+        self.inner()
+            .entries
             .with(|list| list.iter().any(|entry| entry.nonfree && entry.allowed))
     }
 
     #[must_use]
     pub fn is_unlock_open(&self) -> bool {
-        self.pending_unlock.with_untracked(Option::is_some)
+        self.inner().pending_unlock.with_untracked(Option::is_some)
+    }
+
+    fn open_unlock_dialog(&self, harness: ManagerHarnessId, on_allowed: Option<Callback<()>>) {
+        let inner = self.inner();
+        if !inner.return_focus.is_disposed() {
+            inner.return_focus.set_value(capture_active_html_element());
+        }
+        inner.pending_unlock.set(Some(PendingUnlock {
+            harness,
+            on_allowed,
+        }));
+    }
+
+    fn restore_unlock_focus(&self) {
+        let target = self
+            .inner()
+            .return_focus
+            .try_update_value(Option::take)
+            .flatten();
+        if let Some(element) = target {
+            request_animation_frame(move || {
+                if element.is_connected() {
+                    focus_element(&element);
+                }
+            });
+        }
+    }
+
+    fn clear_return_focus(&self) {
+        let return_focus = self.inner().return_focus;
+        if !return_focus.is_disposed() {
+            return_focus.set_value(None);
+        }
     }
 
     pub fn request_unlock(&self, harness: ManagerHarnessId, on_allowed: Option<Callback<()>>) {
-        if self.submitting.get_untracked() || self.is_unlock_open() {
+        if self.inner().submitting.get_untracked() || self.is_unlock_open() {
             return;
         }
         if !harness.is_nonfree() || self.is_allowed_untracked(harness) {
@@ -80,10 +140,7 @@ impl HarnessConsentCtx {
             }
             return;
         }
-        self.pending_unlock.set(Some(PendingUnlock {
-            harness,
-            on_allowed,
-        }));
+        self.open_unlock_dialog(harness, on_allowed);
     }
 
     pub fn handle_consent_required_error(
@@ -106,110 +163,120 @@ impl HarnessConsentCtx {
         let Some(target) = harness.filter(|h| h.is_nonfree()) else {
             return false;
         };
-        if !self.entries.is_disposed() {
-            self.entries.update(|list| {
+        let inner = self.inner();
+        if !inner.entries.is_disposed() {
+            inner.entries.update(|list| {
                 if let Some(entry) = list.iter_mut().find(|item| item.harness == target) {
                     entry.allowed = false;
                 }
             });
         }
-        if !self.submitting.get_untracked() && !self.is_unlock_open() {
-            self.pending_unlock.set(Some(PendingUnlock {
-                harness: target,
-                on_allowed,
-            }));
+        if !inner.submitting.get_untracked() && !self.is_unlock_open() {
+            self.open_unlock_dialog(target, on_allowed);
             return true;
         }
         false
     }
 
     fn bump_catalog_rev(&self) {
-        if !self.set_catalog_rev.is_disposed() {
-            self.set_catalog_rev
-                .update(|rev| *rev = rev.wrapping_add(1));
+        let set_catalog_rev = self.inner().set_catalog_rev;
+        if !set_catalog_rev.is_disposed() {
+            set_catalog_rev.update(|rev| *rev = rev.wrapping_add(1));
         }
     }
 
     pub fn close_unlock(&self) {
-        if self.submitting.get_untracked() {
+        let inner = self.inner();
+        if inner.submitting.get_untracked() {
             return;
         }
-        self.pending_unlock.set(None);
+        inner.pending_unlock.set(None);
+        self.restore_unlock_focus();
     }
 
     pub fn confirm_unlock(&self) {
-        if self.submitting.get_untracked() {
+        let inner = self.inner();
+        if inner.submitting.get_untracked() {
             return;
         }
-        let Some(pending) = self.pending_unlock.get_untracked() else {
+        let Some(pending) = inner.pending_unlock.get_untracked() else {
             return;
         };
         let harness = pending.harness;
         let on_allowed = pending.on_allowed;
         let ctx = *self;
-        self.submitting.set(true);
+        inner.submitting.set(true);
         spawn_local(async move {
             let outcome = api::set_harness_consent(harness, true).await;
-            if ctx.submitting.try_set(false).is_some() {
+            let inner = ctx.inner();
+            if inner.submitting.try_set(false).is_some() {
                 return;
             }
             match outcome {
                 Ok(response) => {
-                    ctx.entries.set(response.harnesses);
+                    inner.entries.set(response.harnesses);
+                    inner.loaded.set(true);
                     ctx.bump_catalog_rev();
-                    ctx.pending_unlock.set(None);
+                    inner.pending_unlock.set(None);
+                    ctx.clear_return_focus();
                     if let Some(callback) = on_allowed {
                         callback.run(());
                     }
                 }
                 Err(err) => {
-                    ctx.show_toast.run((err.to_string(), true));
+                    inner.show_toast.run((err.to_string(), true));
                 }
             }
         });
     }
 
     pub fn toggle_harness(&self, harness: ManagerHarnessId, allowed: bool) {
-        if !harness.is_nonfree() || self.submitting.get_untracked() {
+        let inner = self.inner();
+        if !harness.is_nonfree() || inner.submitting.get_untracked() {
             return;
         }
         let ctx = *self;
-        self.submitting.set(true);
+        inner.submitting.set(true);
         spawn_local(async move {
             let outcome = api::set_harness_consent(harness, allowed).await;
-            if ctx.submitting.try_set(false).is_some() {
+            let inner = ctx.inner();
+            if inner.submitting.try_set(false).is_some() {
                 return;
             }
             match outcome {
                 Ok(response) => {
-                    ctx.entries.set(response.harnesses);
+                    inner.entries.set(response.harnesses);
+                    inner.loaded.set(true);
                     ctx.bump_catalog_rev();
                 }
                 Err(err) => {
-                    ctx.show_toast.run((err.to_string(), true));
+                    inner.show_toast.run((err.to_string(), true));
                 }
             }
         });
     }
 
     pub fn revoke_all_nonfree(&self) {
-        if self.submitting.get_untracked() || !self.has_any_nonfree_allowed() {
+        let inner = self.inner();
+        if inner.submitting.get_untracked() || !self.has_any_nonfree_allowed() {
             return;
         }
         let ctx = *self;
-        self.submitting.set(true);
+        inner.submitting.set(true);
         spawn_local(async move {
             let outcome = api::revoke_nonfree_harnesses().await;
-            if ctx.submitting.try_set(false).is_some() {
+            let inner = ctx.inner();
+            if inner.submitting.try_set(false).is_some() {
                 return;
             }
             match outcome {
                 Ok(response) => {
-                    ctx.entries.set(response.harnesses);
+                    inner.entries.set(response.harnesses);
+                    inner.loaded.set(true);
                     ctx.bump_catalog_rev();
                 }
                 Err(err) => {
-                    ctx.show_toast.run((err.to_string(), true));
+                    inner.show_toast.run((err.to_string(), true));
                 }
             }
         });
@@ -235,8 +302,12 @@ pub fn setup_harness_consent_loader(catalog_rev: ReadSignal<u64>, ctx: HarnessCo
             }
             match fetched {
                 Ok(response) => {
-                    if ctx.entries.try_set(response.harnesses).is_some() {
+                    let inner = ctx.inner();
+                    if inner.entries.try_set(response.harnesses).is_some() {
                         return;
+                    }
+                    if !inner.loaded.is_disposed() {
+                        inner.loaded.set(true);
                     }
                 }
                 Err(err) => {
@@ -283,7 +354,7 @@ pub fn HarnessAccessPopover(
 
             <div class="p-2 flex flex-col gap-1">
                 <For
-                    each=move || ctx.entries.get()
+                    each=move || ctx.inner().entries.get()
                     key=|entry| entry.harness
                     let:entry
                 >
@@ -295,7 +366,7 @@ pub fn HarnessAccessPopover(
                 <button
                     type="button"
                     class=format!("{BTN_DANGER} !min-h-[34px] !px-3 !text-[12.5px] disabled:opacity-40")
-                    disabled=move || !ctx.has_any_nonfree_allowed() || ctx.submitting.get()
+                    disabled=move || !ctx.has_any_nonfree_allowed() || ctx.inner().submitting.get()
                     on:click=move |_| ctx.revoke_all_nonfree()
                 >
                     <IconLock class="!w-3.5 !h-3.5" />
@@ -333,7 +404,7 @@ fn HarnessAccessRow(ctx: HarnessConsentCtx, entry: HarnessConsentEntryDto) -> im
                         role="switch"
                         aria-checked=move || if ctx.is_allowed(harness) { "true" } else { "false" }
                         aria-label=switch_label
-                        disabled=move || ctx.submitting.get()
+                        disabled=move || ctx.inner().submitting.get()
                         class=move || {
                             let bg = if ctx.is_allowed(harness) {
                                 "bg-live"
@@ -392,36 +463,110 @@ impl Drop for CaptureEscapeGuard {
     }
 }
 
+fn capture_active_html_element() -> Option<web_sys::HtmlElement> {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|doc| doc.active_element())
+        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+}
+
+fn trap_unlock_dialog_tab(
+    cancel_ref: NodeRef<html::Button>,
+    confirm_ref: NodeRef<html::Button>,
+    backwards: bool,
+) {
+    let buttons: Vec<web_sys::HtmlButtonElement> = [
+        cancel_ref.try_get_untracked().flatten(),
+        confirm_ref.try_get_untracked().flatten(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|button| !button.disabled())
+    .collect();
+    if buttons.is_empty() {
+        return;
+    }
+    let active = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|doc| doc.active_element());
+    let current_idx = active.as_ref().and_then(|el| {
+        buttons
+            .iter()
+            .position(|button| button.is_same_node(Some(el.as_ref())))
+    });
+    let next_idx = match (current_idx, backwards) {
+        (Some(idx), false) => (idx + 1) % buttons.len(),
+        (Some(idx), true) => (idx + buttons.len() - 1) % buttons.len(),
+        (None, false) => 0,
+        (None, true) => buttons.len() - 1,
+    };
+    focus_element(&buttons[next_idx]);
+}
+
+fn attach_unlock_dialog_keydown(
+    ctx: HarnessConsentCtx,
+    cancel_ref: NodeRef<html::Button>,
+    confirm_ref: NodeRef<html::Button>,
+) -> Option<CaptureEscapeGuard> {
+    let window = web_sys::window()?;
+    let target: EventTarget = window.into();
+    let callback = Closure::<dyn FnMut(KeyboardEvent)>::new(move |event: KeyboardEvent| {
+        if !ctx.is_unlock_open() {
+            return;
+        }
+        if event.key() == "Escape" {
+            event.prevent_default();
+            event.stop_propagation();
+            event.stop_immediate_propagation();
+            ctx.close_unlock();
+        } else if event.key() == "Tab" {
+            event.prevent_default();
+            event.stop_propagation();
+            event.stop_immediate_propagation();
+            trap_unlock_dialog_tab(cancel_ref, confirm_ref, event.shift_key());
+        }
+    });
+    match target.add_event_listener_with_callback_and_bool(
+        "keydown",
+        callback.as_ref().unchecked_ref(),
+        true,
+    ) {
+        Ok(()) => Some(CaptureEscapeGuard { target, callback }),
+        Err(err) => {
+            web_sys::console::warn_2(&"unlock escape listener attach failed".into(), &err);
+            None
+        }
+    }
+}
+
+#[component]
+fn UnlockDialogFacts(vendor: Option<&'static str>, package: &'static str) -> impl IntoView {
+    view! {
+        <div class="mx-[22px] mb-[18px] rounded-[11px] bg-well shadow-[inset_0_0_0_1px_var(--border)] overflow-hidden">
+            {vendor.map(|v| view! {
+                <div class="px-[13px] py-2.5 grid grid-cols-[118px_minmax(0,1fr)] max-sm:grid-cols-1 max-sm:gap-0.5 gap-2.5 text-[12.5px] items-baseline">
+                    <span class="text-text-muted font-medium">"Vendor"</span>
+                    <span class="text-text-strong wrap-anywhere">{v}</span>
+                </div>
+            })}
+            <div class="px-[13px] py-2.5 grid grid-cols-[118px_minmax(0,1fr)] max-sm:grid-cols-1 max-sm:gap-0.5 gap-2.5 text-[12.5px] items-baseline bg-[color-mix(in_oklch,var(--surface)_45%,var(--well))]">
+                <span class="text-text-muted font-medium">"Package"</span>
+                <span class="font-mono text-text-strong wrap-anywhere">{package}</span>
+            </div>
+        </div>
+    }
+}
+
 #[component]
 pub fn HarnessUnlockDialog(ctx: HarnessConsentCtx) -> impl IntoView {
     let cancel_ref = NodeRef::<html::Button>::new();
+    let confirm_ref = NodeRef::<html::Button>::new();
 
-    let escape_guard = web_sys::window().and_then(|window| {
-        let target: EventTarget = window.into();
-        let callback = Closure::<dyn FnMut(KeyboardEvent)>::new(move |event: KeyboardEvent| {
-            if event.key() == "Escape" && ctx.is_unlock_open() {
-                event.prevent_default();
-                event.stop_propagation();
-                event.stop_immediate_propagation();
-                ctx.close_unlock();
-            }
-        });
-        match target.add_event_listener_with_callback_and_bool(
-            "keydown",
-            callback.as_ref().unchecked_ref(),
-            true,
-        ) {
-            Ok(()) => Some(CaptureEscapeGuard { target, callback }),
-            Err(err) => {
-                web_sys::console::warn_2(&"unlock escape listener attach failed".into(), &err);
-                None
-            }
-        }
-    });
-    let escape_holder = StoredValue::new_local(escape_guard);
+    let escape_holder =
+        StoredValue::new_local(attach_unlock_dialog_keydown(ctx, cancel_ref, confirm_ref));
 
     let focus_dialog = Effect::new(move |_| {
-        if ctx.pending_unlock.with(Option::is_some) {
+        if ctx.inner().pending_unlock.with(Option::is_some) {
             request_animation_frame(move || {
                 if let Some(button) = cancel_ref.try_get_untracked().flatten() {
                     focus_element(&button);
@@ -436,9 +581,9 @@ pub fn HarnessUnlockDialog(ctx: HarnessConsentCtx) -> impl IntoView {
     });
 
     view! {
-        <Show when=move || ctx.pending_unlock.with(Option::is_some)>
+        <Show when=move || ctx.inner().pending_unlock.with(Option::is_some)>
             {move || {
-                let pending = ctx.pending_unlock.get()?;
+                let pending = ctx.inner().pending_unlock.get()?;
                 let harness = pending.harness;
                 let name = harness.display_name();
                 let vendor = harness.vendor();
@@ -482,37 +627,27 @@ pub fn HarnessUnlockDialog(ctx: HarnessConsentCtx) -> impl IntoView {
                                 </div>
                             </div>
 
-                            <div class="mx-[22px] mb-[18px] rounded-[11px] bg-well shadow-[inset_0_0_0_1px_var(--border)] overflow-hidden">
-                                {vendor.map(|v| view! {
-                                    <div class="px-[13px] py-2.5 grid grid-cols-[118px_minmax(0,1fr)] max-sm:grid-cols-1 max-sm:gap-0.5 gap-2.5 text-[12.5px] items-baseline">
-                                        <span class="text-text-muted font-medium">"Vendor"</span>
-                                        <span class="text-text-strong wrap-anywhere">{v}</span>
-                                    </div>
-                                })}
-                                <div class="px-[13px] py-2.5 grid grid-cols-[118px_minmax(0,1fr)] max-sm:grid-cols-1 max-sm:gap-0.5 gap-2.5 text-[12.5px] items-baseline bg-[color-mix(in_oklch,var(--surface)_45%,var(--well))]">
-                                    <span class="text-text-muted font-medium">"Package"</span>
-                                    <span class="font-mono text-text-strong wrap-anywhere">{package}</span>
-                                </div>
-                            </div>
+                            <UnlockDialogFacts vendor=vendor package=package />
 
                             <div class="px-[22px] pt-3.5 pb-[18px] bg-surface shadow-[inset_0_1px_0_0_var(--divider)] flex items-center justify-end gap-2 max-sm:flex-col-reverse max-sm:items-stretch">
                                 <button
                                     node_ref=cancel_ref
                                     type="button"
                                     class=format!("{BTN} max-sm:min-h-11 max-sm:w-full")
-                                    disabled=move || ctx.submitting.get()
+                                    disabled=move || ctx.inner().submitting.get()
                                     on:click=move |_| ctx.close_unlock()
                                 >
                                     "Cancel"
                                 </button>
                                 <button
+                                    node_ref=confirm_ref
                                     type="button"
                                     class=format!("{BTN_PRIMARY} max-sm:min-h-11 max-sm:w-full font-semibold")
-                                    disabled=move || ctx.submitting.get()
+                                    disabled=move || ctx.inner().submitting.get()
                                     on:click=move |_| ctx.confirm_unlock()
                                 >
                                     {move || {
-                                        if ctx.submitting.get() {
+                                        if ctx.inner().submitting.get() {
                                             String::from("Allowing…")
                                         } else {
                                             confirm_label.clone()

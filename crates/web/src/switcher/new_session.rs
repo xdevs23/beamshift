@@ -311,7 +311,7 @@ fn HarnessRow(ctx: SwitcherCtx, option: HarnessOption, position: usize) -> impl 
             .and_then(|ep| consent.and_then(|c| c.is_entrypoint_locked(ep)));
         let req = request.clone();
         if let (Some(consent_ctx), Some(locked)) = (consent, locked_harness) {
-            let vendor = locked.vendor().unwrap_or("");
+            let vendor = locked.vendor();
             view! {
                 <button
                     type="button"
@@ -341,7 +341,9 @@ fn HarnessRow(ctx: SwitcherCtx, option: HarnessOption, position: usize) -> impl 
                             <span class="text-[13px] font-medium text-text truncate">{label.clone()}</span>
                             <NonFreeChip />
                         </span>
-                        <span class="text-[11px] text-text-muted truncate">{vendor}</span>
+                        {vendor.map(|name| view! {
+                            <span class="text-[11px] text-text-muted truncate">{name}</span>
+                        })}
                     </span>
                     <span class="flex-none inline-flex items-center gap-0.5 text-[12px] font-medium text-warn whitespace-nowrap">
                         <span>"Unlock"</span>

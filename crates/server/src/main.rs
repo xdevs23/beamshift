@@ -94,7 +94,7 @@ use error::ServerError;
 use file_share::FileShareBroker;
 use local_attachments::LocalAttachmentStore;
 use manager_runner::ManagerRunner;
-use manager_vm::{CatalogRefreshError, ManagerVmPool};
+use manager_vm::{CatalogRefreshError, ManagerVmPool, ManagerVmPoolConfig};
 use mcp_auth::{McpTokenBroker, load_or_create_signing_key};
 use opening_tabs::OpeningTabs;
 use routes::{ServerContext, build_router};
@@ -462,16 +462,16 @@ async fn start_manager_runtime(
     dashboard: &Arc<DashboardHub>,
     shutdown: &CancellationToken,
 ) -> Result<Option<ManagerRuntime>, ServerError> {
-    let pool = Arc::new(ManagerVmPool::new(
+    let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
         data_dir,
         toolchain,
-        Arc::clone(store),
-        Arc::clone(bus),
-        Arc::clone(&brokers.agentd),
-        Arc::clone(&brokers.mcp_auth),
-        dashboard.subscribe_memory_samples(),
-        shutdown.clone(),
-    ));
+        store: Arc::clone(store),
+        bus: Arc::clone(bus),
+        agentd: Arc::clone(&brokers.agentd),
+        mcp_auth: Arc::clone(&brokers.mcp_auth),
+        memory_samples: dashboard.subscribe_memory_samples(),
+        shutdown: shutdown.clone(),
+    }));
     let (runner, wake_rx) = ManagerRunner::new(
         Arc::clone(store),
         Arc::clone(bus),

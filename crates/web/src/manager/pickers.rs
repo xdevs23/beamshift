@@ -119,6 +119,49 @@ pub fn EffortMeter(level: u8) -> impl IntoView {
     }
 }
 
+fn wire_model_picker_effects(
+    search_ref: NodeRef<Input>,
+    consent: Option<HarnessConsentCtx>,
+    rail: RwSignal<RailFilter>,
+    hi_index: RwSignal<usize>,
+    sections: Memo<ModelSections>,
+) {
+    let focus_search = Effect::new(move |_| {
+        if let Some(input) = search_ref.get()
+            && let Err(err) = input.focus()
+        {
+            web_sys::console::warn_2(&"model search focus failed".into(), &err);
+        }
+    });
+
+    let reset_revoked_rail = Effect::new(move |_| {
+        let Some(consent_ctx) = consent else {
+            return;
+        };
+        if let RailFilter::Harness(hid) = rail.get()
+            && !consent_ctx.is_allowed(hid)
+        {
+            rail.set(RailFilter::All);
+            hi_index.set(0);
+        }
+    });
+
+    let clamp_highlight = Effect::new(move |_| {
+        let total = sections.with(ModelSections::total_rows);
+        if total == 0 {
+            hi_index.set(0);
+        } else if hi_index.get_untracked() >= total {
+            hi_index.set(total - 1);
+        }
+    });
+
+    on_cleanup(move || {
+        focus_search.stop();
+        reset_revoked_rail.stop();
+        clamp_highlight.stop();
+    });
+}
+
 #[component]
 pub fn ModelPickerPopover(
     catalog: ReadSignal<Option<ManagerCatalogResponse>>,
@@ -146,26 +189,6 @@ pub fn ModelPickerPopover(
     });
     attach_window_escape(guarded_close);
 
-    let focus_search = Effect::new(move |_| {
-        if let Some(input) = search_ref.get()
-            && let Err(err) = input.focus()
-        {
-            web_sys::console::warn_2(&"model search focus failed".into(), &err);
-        }
-    });
-
-    let reset_revoked_rail = Effect::new(move |_| {
-        let Some(consent_ctx) = consent else {
-            return;
-        };
-        if let RailFilter::Harness(hid) = rail.get()
-            && !consent_ctx.is_allowed(hid)
-        {
-            rail.set(RailFilter::All);
-            hi_index.set(0);
-        }
-    });
-
     let catalog_has_models = Memo::new(move |_| {
         catalog.with(|cat| cat.as_ref().is_some_and(|item| !item.models.is_empty()))
     });
@@ -180,20 +203,7 @@ pub fn ModelPickerPopover(
         })
     });
 
-    let clamp_highlight = Effect::new(move |_| {
-        let total = sections.with(ModelSections::total_rows);
-        if total == 0 {
-            hi_index.set(0);
-        } else if hi_index.get_untracked() >= total {
-            hi_index.set(total - 1);
-        }
-    });
-
-    on_cleanup(move || {
-        focus_search.stop();
-        reset_revoked_rail.stop();
-        clamp_highlight.stop();
-    });
+    wire_model_picker_effects(search_ref, consent, rail, hi_index, sections);
 
     let on_keydown = move |event: KeyboardEvent| {
         if consent.is_some_and(|ctx| ctx.is_unlock_open()) {
@@ -606,7 +616,8 @@ fn ModelPickerList(
                         let:model
                     >
                         <ModelPickerRow
-                            model=model
+                            harness_id=model.harness
+                            model_id=model.id
                             in_recent=true
                             signals=row_signals
                         />
@@ -706,7 +717,8 @@ fn ModelPickerList(
                                             let:model
                                         >
                                             <ModelPickerRow
-                                                model=model
+                                                harness_id=model.harness
+                                                model_id=model.id
                                                 in_recent=false
                                                 signals=row_signals
                                             />
@@ -738,14 +750,24 @@ fn ModelPickerList(
 
 #[component]
 fn ModelPickerRow(
-    model: ManagerModelDto,
+    harness_id: ManagerHarnessId,
+    model_id: String,
     in_recent: bool,
     signals: ModelRowSignals,
 ) -> impl IntoView {
     let row_ref = NodeRef::<Div>::new();
-    let model_id = StoredValue::new(model.id.clone());
-    let pick_model = StoredValue::new(model.clone());
-    let harness_id = model.harness;
+    let model_id = StoredValue::new(model_id);
+
+    let live_model = Memo::new(move |_| {
+        model_id.with_value(|id| {
+            signals.sections.with(|sec| {
+                let list = if in_recent { &sec.recent } else { &sec.all };
+                list.iter()
+                    .find(|item| item.harness == harness_id && item.id == *id)
+                    .cloned()
+            })
+        })
+    });
 
     let is_selected = Memo::new(move |_| {
         signals.selected_harness.get() == harness_id
@@ -776,10 +798,6 @@ fn ModelPickerRow(
     on_cleanup(move || scroll_watch.stop());
 
     let label = harness_id.display_name();
-    let subtitle = match model.context.as_deref() {
-        Some(ctx) => format!("{label} · {ctx} context"),
-        None => label.to_owned(),
-    };
 
     view! {
         <div
@@ -798,7 +816,9 @@ fn ModelPickerRow(
                 }
             }
             on:click=move |_| {
-                signals.on_select.run(pick_model.get_value());
+                if let Some(current) = live_model.get_untracked() {
+                    signals.on_select.run(current);
+                }
             }
         >
             <span class="w-4 h-4 flex-none grid place-items-center text-brand-text" aria-hidden="true">
@@ -808,26 +828,40 @@ fn ModelPickerRow(
             </span>
             <div class="flex-1 min-w-0 flex flex-col gap-0.5">
                 <span class="text-[13.5px] font-semibold text-text-strong leading-[1.3] truncate">
-                    {model.name}
+                    {move || {
+                        live_model
+                            .with(|m| m.as_ref().map(|item| item.name.clone()).unwrap_or_default())
+                    }}
                 </span>
                 <span class="text-[12px] text-text-muted leading-[1.3] truncate">
-                    {subtitle}
+                    {move || {
+                        live_model.with(|m| {
+                            match m.as_ref().and_then(|item| item.context.as_deref()) {
+                                Some(ctx) => format!("{label} · {ctx} context"),
+                                None => label.to_owned(),
+                            }
+                        })
+                    }}
                 </span>
             </div>
             <div class="flex items-center gap-1.5 flex-none">
-                {model.context.map(|ctx| {
-                    view! {
-                        <span class=move || {
-                            if is_selected.get() {
-                                "h-5 px-1.5 rounded-[6px] bg-surface-hi font-mono text-[11px] font-medium text-text inline-flex items-center justify-center whitespace-nowrap flex-none tabular-nums"
-                            } else {
-                                "h-5 px-1.5 rounded-[6px] bg-hover font-mono text-[11px] font-medium text-text-muted inline-flex items-center justify-center whitespace-nowrap flex-none tabular-nums"
+                {move || {
+                    live_model
+                        .with(|m| m.as_ref().and_then(|item| item.context.clone()))
+                        .map(|ctx| {
+                            view! {
+                                <span class=move || {
+                                    if is_selected.get() {
+                                        "h-5 px-1.5 rounded-[6px] bg-surface-hi font-mono text-[11px] font-medium text-text inline-flex items-center justify-center whitespace-nowrap flex-none tabular-nums"
+                                    } else {
+                                        "h-5 px-1.5 rounded-[6px] bg-hover font-mono text-[11px] font-medium text-text-muted inline-flex items-center justify-center whitespace-nowrap flex-none tabular-nums"
+                                    }
+                                }>
+                                    {ctx}
+                                </span>
                             }
-                        }>
-                            {ctx}
-                        </span>
-                    }
-                })}
+                        })
+                }}
                 <button
                     type="button"
                     aria-pressed=move || if is_starred.get() { "true" } else { "false" }

@@ -35,7 +35,9 @@ use uuid::Uuid;
 use crate::draft_storage;
 use crate::fs_browse::{self, FsBrowseError};
 use crate::git_repos;
-use crate::harness_consent_api::ensure_entrypoint_allowed_async;
+use crate::harness_consent_api::{
+    InvalidEntrypoint, classify_terminal_entrypoint, ensure_entrypoint_allowed_async,
+};
 use crate::routes::ServerContext;
 use crate::scratch::{self, ProjectRoots, ScratchError};
 use crate::scratch_cleanup::load_project_roots;
@@ -1053,16 +1055,14 @@ fn clamp_terminal_size(cols: u16, rows: u16) -> Result<TerminalSize, ApiError> {
 }
 
 fn normalize_entrypoint(raw: Option<&str>) -> Result<(Option<String>, String), ApiError> {
-    match raw.map(str::trim) {
-        None | Some("" | "shell") => Ok((None, String::from("shell"))),
-        Some("agy") => Ok((Some(String::from("agy")), String::from("agy"))),
-        Some("cc") => Ok((Some(String::from("cc")), String::from("cc"))),
-        Some("10x") => Ok((Some(String::from("10x")), String::from("10x"))),
-        Some("pi") => Ok((Some(String::from("pi")), String::from("pi"))),
-        Some(other) => Err(ApiError::bad_request(
-            "unknown_entrypoint",
-            format!("Unsupported entrypoint: {other}."),
-        )),
+    if classify_terminal_entrypoint(raw)
+        .map_err(InvalidEntrypoint::into_api_error)?
+        .is_some()
+    {
+        let trimmed = raw.map_or("", str::trim);
+        Ok((Some(trimmed.to_owned()), trimmed.to_owned()))
+    } else {
+        Ok((None, String::from("shell")))
     }
 }
 

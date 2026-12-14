@@ -40,7 +40,7 @@ use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
 use crate::bus::ChangeHub;
-use crate::manager_catalog::{catalog_to_harness, filter_allowed_models};
+use crate::manager_catalog::{filter_allowed_models, harness_to_catalog};
 use crate::manager_vm::{ManagerVmLease, ManagerVmLeaseError, ManagerVmPool};
 
 use error::ManagerRunnerError;
@@ -440,38 +440,57 @@ impl ManagerRunner {
                 })
                 .collect()
         };
-        let matching_peers: Vec<(Uuid, ConversationId)> = {
+        {
             let guard = lock_unpoison(&self.peer_sessions);
-            guard
-                .iter()
-                .filter_map(|(&peer_id, session)| {
-                    CatalogHarness::ALL
-                        .into_iter()
-                        .find(|&h| catalog_to_harness(h) == session.harness && matches_harness(h))
-                        .map(|_| (peer_id, session.conv_id))
-                })
-                .collect()
-        };
-        for &(_, conv_id) in &matching_peers {
-            conv_ids.push(conv_id);
+            for session in guard.values() {
+                if manager_harness_matches(session.harness, &matches_harness) {
+                    conv_ids.push(session.conv_id);
+                }
+            }
         }
         conv_ids.sort_unstable();
         conv_ids.dedup();
 
-        for &conv_id in &conv_ids {
+        for conv_id in conv_ids {
             let stop_lock = self.conversation_stop_lock(conv_id);
             let stop_guard = stop_lock.lock().await;
-            self.cancel_turn_locked(conv_id).await;
+
+            let active_matches = {
+                let guard = lock_unpoison(&self.active_turns);
+                guard
+                    .get(&conv_id)
+                    .and_then(|handle| handle.harness)
+                    .is_some_and(&matches_harness)
+            };
+            if active_matches {
+                self.cancel_turn_locked(conv_id).await;
+            }
+
+            let has_other_active_turn = lock_unpoison(&self.active_turns).contains_key(&conv_id);
+            if !has_other_active_turn {
+                let stale_peers: Vec<Uuid> = {
+                    let guard = lock_unpoison(&self.peer_sessions);
+                    guard
+                        .iter()
+                        .filter_map(|(&peer_id, session)| {
+                            (session.conv_id == conv_id
+                                && manager_harness_matches(session.harness, &matches_harness))
+                            .then_some(peer_id)
+                        })
+                        .collect()
+                };
+                let had_stale_peer = !stale_peers.is_empty();
+                for peer_id in stale_peers {
+                    self.abort_cancelled_peer_session(peer_id);
+                }
+                if active_matches || had_stale_peer {
+                    self.manager_vms.evict_conversation(conv_id).await;
+                }
+            }
+
             drop(stop_guard);
             drop(stop_lock);
             self.prune_stop_lock(conv_id);
-        }
-
-        for (peer_id, _) in matching_peers {
-            self.abort_cancelled_peer_session(peer_id);
-        }
-        for conv_id in conv_ids {
-            self.manager_vms.evict_conversation(conv_id).await;
         }
     }
 
@@ -726,6 +745,66 @@ impl ManagerRunner {
         self.finalize_turn(conv_id, state, turn_cancel).await;
     }
 
+    fn record_turn_harness(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        harness: CatalogHarness,
+    ) {
+        let mut guard = lock_unpoison(&self.active_turns);
+        if let Some(handle) = guard
+            .get_mut(&conv_id)
+            .filter(|handle| handle.turn_id == *turn_id)
+        {
+            handle.harness = Some(harness);
+        }
+    }
+
+    async fn acquire_turn_vm(
+        &self,
+        conv_id: ConversationId,
+        ctx: &TurnContext,
+        turn_cancel: &CancellationToken,
+    ) -> Result<ManagerVmLease, ManagerRunnerError> {
+        self.manager_vms
+            .acquire_vm(
+                conv_id,
+                &ctx.conversation.project_id,
+                ctx.git_dir.as_deref(),
+                ctx.project_dir.as_deref(),
+                turn_cancel,
+            )
+            .await
+            .map_err(|source| match source {
+                ManagerVmLeaseError::Cancelled => ManagerRunnerError::Cancelled,
+                other => ManagerRunnerError::AcquireVm { source: other },
+            })
+    }
+
+    fn map_run_turn_error(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        peer_id: Uuid,
+        has_commit_session: bool,
+        source: AgentdBridgeError,
+    ) -> ManagerRunnerError {
+        self.forget_peer_session(peer_id);
+        match source {
+            AgentdBridgeError::Cancelled => {
+                self.send_cancel_turn_once(conv_id, turn_id, peer_id);
+                if has_commit_session {
+                    self.abort_cancelled_peer_session(peer_id);
+                }
+                ManagerRunnerError::Cancelled
+            }
+            other => ManagerRunnerError::Agentd {
+                operation: "run turn",
+                source: other,
+            },
+        }
+    }
+
     async fn start_turn_stream(
         &self,
         conv_id: ConversationId,
@@ -736,15 +815,7 @@ impl ManagerRunner {
             return Ok(None);
         };
         let config = resolve_turn_config(&ctx)?;
-        {
-            let mut guard = lock_unpoison(&self.active_turns);
-            if let Some(handle) = guard
-                .get_mut(&conv_id)
-                .filter(|handle| handle.turn_id == *turn_id)
-            {
-                handle.harness = Some(config.catalog_harness);
-            }
-        }
+        self.record_turn_harness(conv_id, turn_id, config.catalog_harness);
         let Some(trailing_prompt) = extract_trailing_user_prompt(&ctx.blocks) else {
             return Ok(None);
         };
@@ -759,21 +830,7 @@ impl ManagerRunner {
             return Err(ManagerRunnerError::Cancelled);
         }
 
-        let lease = self
-            .manager_vms
-            .acquire_vm(
-                conv_id,
-                &ctx.conversation.project_id,
-                ctx.git_dir.as_deref(),
-                ctx.project_dir.as_deref(),
-                turn_cancel,
-            )
-            .await
-            .map_err(|source| match source {
-                ManagerVmLeaseError::Cancelled => ManagerRunnerError::Cancelled,
-                other => ManagerRunnerError::AcquireVm { source: other },
-            })?;
-
+        let lease = self.acquire_turn_vm(conv_id, &ctx, turn_cancel).await?;
         self.bind_turn_peer_and_vm(conv_id, turn_id, &ctx, &config, &lease)
             .await;
         if turn_cancel.is_cancelled() {
@@ -800,7 +857,7 @@ impl ManagerRunner {
         }
 
         let prompt = build_turn_prompt(&ctx.blocks, &trailing_prompt, &prepared.seed);
-
+        let has_commit_session = prepared.commit_session_id.is_some();
         let event_rx = self
             .agentd
             .run_turn(
@@ -813,20 +870,7 @@ impl ManagerRunner {
             )
             .await
             .map_err(|source| {
-                self.forget_peer_session(lease.peer_id);
-                match source {
-                    AgentdBridgeError::Cancelled => {
-                        self.send_cancel_turn_once(conv_id, turn_id, lease.peer_id);
-                        if prepared.commit_session_id.is_some() {
-                            self.abort_cancelled_peer_session(lease.peer_id);
-                        }
-                        ManagerRunnerError::Cancelled
-                    }
-                    other => ManagerRunnerError::Agentd {
-                        operation: "run turn",
-                        source: other,
-                    },
-                }
+                self.map_run_turn_error(conv_id, turn_id, lease.peer_id, has_commit_session, source)
             })?;
 
         if let Some(session_id) = prepared.commit_session_id {
@@ -1182,6 +1226,13 @@ fn recover_conversation_blocks(
         );
     }
     Ok(true)
+}
+
+fn manager_harness_matches(
+    harness: ManagerHarnessId,
+    matches_harness: &impl Fn(CatalogHarness) -> bool,
+) -> bool {
+    harness_to_catalog(harness).is_ok_and(matches_harness)
 }
 
 fn remove_active_turn_if_matching(

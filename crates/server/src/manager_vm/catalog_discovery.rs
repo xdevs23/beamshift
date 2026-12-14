@@ -95,6 +95,15 @@ impl Error for CatalogRefreshError {
 
 type DiscoveryResult = Result<CatalogRefreshReport, CatalogRefreshError>;
 
+struct BootedDiscoveryVm {
+    discovery_id: Uuid,
+    workspace_dir: PathBuf,
+    peer_id: Uuid,
+    booted_vm_ids: Vec<VmId>,
+    child: Option<Child>,
+    stderr_drain: Option<StderrDrainHandle>,
+}
+
 pub(super) struct InFlightCatalogDiscovery {
     id: Uuid,
     cancel: CancellationToken,
@@ -185,45 +194,65 @@ impl ManagerVmPool {
             .collect()
     }
 
-    pub fn cancel_discoveries_with_harness(&self, harness: CatalogHarness) {
-        let mut cancelled = 0;
-        {
-            let guard = lock_unpoison(&self.in_flight_discovery);
-            for (key, in_flight) in guard.iter() {
-                if key.contains(&harness) && !in_flight.cancel.is_cancelled() {
-                    in_flight.cancel.cancel();
-                    cancelled += 1;
-                }
-            }
-        }
-        if cancelled > 0 {
-            debug!(
-                %harness,
-                cancelled, "cancelled in-flight catalog discoveries for revoked harness"
-            );
-            self.bus.push(ChangeTopic::Catalog);
-        }
+    pub async fn cancel_discoveries_with_harness(self: &Arc<Self>, harness: CatalogHarness) {
+        self.cancel_discoveries_matching(|candidate| candidate == harness)
+            .await;
     }
 
-    pub fn cancel_nonfree_discoveries(&self) {
-        let mut cancelled = 0;
-        {
+    pub async fn cancel_nonfree_discoveries(self: &Arc<Self>) {
+        self.cancel_discoveries_matching(CatalogHarness::is_nonfree)
+            .await;
+    }
+
+    async fn cancel_discoveries_matching(
+        self: &Arc<Self>,
+        matches_revoked: impl Fn(CatalogHarness) -> bool,
+    ) {
+        let (cancelled, rescued) = {
             let guard = lock_unpoison(&self.in_flight_discovery);
+            let mut cancelled = 0_usize;
+            let mut rescued = BTreeSet::new();
             for (key, in_flight) in guard.iter() {
-                if key.iter().any(|harness| harness.is_nonfree())
-                    && !in_flight.cancel.is_cancelled()
-                {
+                if !in_flight.cancel.is_cancelled() && key.iter().any(|&h| matches_revoked(h)) {
                     in_flight.cancel.cancel();
                     cancelled += 1;
+                    rescued.extend(key.iter().copied().filter(|&h| !matches_revoked(h)));
                 }
             }
+            for (key, in_flight) in guard.iter() {
+                if !in_flight.cancel.is_cancelled() {
+                    rescued.retain(|harness| !key.contains(harness));
+                }
+            }
+            (cancelled, rescued)
+        };
+        if cancelled == 0 {
+            return;
         }
-        if cancelled > 0 {
-            debug!(
-                cancelled,
-                "cancelled in-flight non-free catalog discoveries"
-            );
-            self.bus.push(ChangeTopic::Catalog);
+        debug!(
+            cancelled,
+            "cancelled in-flight catalog discoveries for revoked harness"
+        );
+        self.bus.push(ChangeTopic::Catalog);
+        if rescued.is_empty() || self.shutdown.is_cancelled() {
+            return;
+        }
+        match self.load_allowed_harnesses().await {
+            Ok(allowed) => {
+                let replacement: Vec<CatalogHarness> = allowed
+                    .into_iter()
+                    .filter(|harness| rescued.contains(harness) && !matches_revoked(*harness))
+                    .collect();
+                if !replacement.is_empty() {
+                    self.spawn_background_catalog_refresh_for(replacement);
+                }
+            }
+            Err(err) => {
+                warn!(
+                    %err,
+                    "could not reload allowed harnesses to reschedule surviving discovery targets"
+                );
+            }
         }
     }
 
@@ -332,6 +361,7 @@ impl ManagerVmPool {
         };
 
         if let Some(task_cancel) = spawned_cancel {
+            self.bus.push(ChangeTopic::Catalog);
             let pool = Arc::clone(self);
             let task_key = allowed_harnesses;
             let handle = self.discovery_tasks.spawn(async move {
@@ -410,24 +440,11 @@ impl ManagerVmPool {
             .join(format!("{DISCOVERY_PREFIX}{discovery_id}"))
     }
 
-    async fn run_catalog_refresh(
+    async fn boot_discovery_vm(
         &self,
         discovery_id: Uuid,
-        allowed_harnesses: &[CatalogHarness],
         cancel: &CancellationToken,
-    ) -> DiscoveryResult {
-        if cancel.is_cancelled() || self.shutdown.is_cancelled() {
-            return Err(CatalogRefreshError::Cancelled);
-        }
-        if self.toolchain.launcher_command(None).is_none() {
-            return Err(CatalogRefreshError::LauncherNotConfigured);
-        }
-
-        self.evict_idle_under_pressure_excluding(None).await;
-        if cancel.is_cancelled() || self.shutdown.is_cancelled() {
-            return Err(CatalogRefreshError::Cancelled);
-        }
-
+    ) -> Result<BootedDiscoveryVm, CatalogRefreshError> {
         let workspace_dir = self.discovery_workspace_dir(discovery_id);
         let agentd_host_file = match self
             .prepare_discovery_boot(discovery_id, &workspace_dir)
@@ -484,48 +501,76 @@ impl ManagerVmPool {
         if let Some(ref drain) = stderr_drain {
             drain.switch_to_discard();
         }
-
         let booted_vm_ids = lookup_booted_discovery_vm_ids(discovery_id, &workspace_dir).await;
-        let current_allowed = match self.load_allowed_harnesses().await {
-            Ok(allowed) => allowed,
-            Err(err) => {
-                self.cleanup_discovery_vm(
-                    discovery_id,
-                    &workspace_dir,
-                    &booted_vm_ids,
-                    child,
-                    stderr_drain,
-                )
-                .await;
-                return Err(err);
-            }
-        };
+        Ok(BootedDiscoveryVm {
+            discovery_id,
+            workspace_dir,
+            peer_id,
+            booted_vm_ids,
+            child,
+            stderr_drain,
+        })
+    }
+
+    async fn recheck_allowed_harnesses(
+        &self,
+        allowed_harnesses: &[CatalogHarness],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ManagerHarnessId>, CatalogRefreshError> {
+        let current_allowed = self.load_allowed_harnesses().await?;
         if cancel.is_cancelled() || self.shutdown.is_cancelled() {
-            self.cleanup_discovery_vm(
-                discovery_id,
-                &workspace_dir,
-                &booted_vm_ids,
-                child,
-                stderr_drain,
-            )
-            .await;
             return Err(CatalogRefreshError::Cancelled);
         }
-        let requested_harnesses: Vec<ManagerHarnessId> = allowed_harnesses
+        Ok(allowed_harnesses
             .iter()
             .copied()
             .filter(|harness| current_allowed.contains(harness))
             .map(catalog_to_harness)
-            .collect();
+            .collect())
+    }
+
+    async fn cleanup_booted_discovery_vm(&self, booted: BootedDiscoveryVm) {
+        self.cleanup_discovery_vm(
+            booted.discovery_id,
+            &booted.workspace_dir,
+            &booted.booted_vm_ids,
+            booted.child,
+            booted.stderr_drain,
+        )
+        .await;
+    }
+
+    async fn run_catalog_refresh(
+        &self,
+        discovery_id: Uuid,
+        allowed_harnesses: &[CatalogHarness],
+        cancel: &CancellationToken,
+    ) -> DiscoveryResult {
+        if cancel.is_cancelled() || self.shutdown.is_cancelled() {
+            return Err(CatalogRefreshError::Cancelled);
+        }
+        if self.toolchain.launcher_command(None).is_none() {
+            return Err(CatalogRefreshError::LauncherNotConfigured);
+        }
+
+        self.evict_idle_under_pressure_excluding(None).await;
+        if cancel.is_cancelled() || self.shutdown.is_cancelled() {
+            return Err(CatalogRefreshError::Cancelled);
+        }
+
+        let booted = self.boot_discovery_vm(discovery_id, cancel).await?;
+        let requested_harnesses = match self
+            .recheck_allowed_harnesses(allowed_harnesses, cancel)
+            .await
+        {
+            Ok(harnesses) => harnesses,
+            Err(err) => {
+                self.cleanup_booted_discovery_vm(booted).await;
+                return Err(err);
+            }
+        };
         if requested_harnesses.is_empty() {
-            self.cleanup_discovery_vm(
-                discovery_id,
-                &workspace_dir,
-                &booted_vm_ids,
-                child,
-                stderr_drain,
-            )
-            .await;
+            self.cleanup_booted_discovery_vm(booted).await;
             return Ok(CatalogRefreshReport {
                 updated_harnesses: 0,
                 errors: Vec::new(),
@@ -533,16 +578,14 @@ impl ManagerVmPool {
         }
         let discover_outcome = self
             .agentd
-            .discover_catalog_on_discovery_peer(peer_id, discovery_id, requested_harnesses, cancel)
+            .discover_catalog_on_discovery_peer(
+                booted.peer_id,
+                discovery_id,
+                requested_harnesses,
+                cancel,
+            )
             .await;
-        self.cleanup_discovery_vm(
-            discovery_id,
-            &workspace_dir,
-            &booted_vm_ids,
-            child,
-            stderr_drain,
-        )
-        .await;
+        self.cleanup_booted_discovery_vm(booted).await;
 
         let (discovered, errors) =
             discover_outcome.map_err(CatalogRefreshError::from_agentd_error)?;
@@ -800,6 +843,7 @@ mod tests {
 
     use beamshift_actor::lock_unpoison;
     use beamshift_contracts::ManagerHarnessId;
+    use beamshift_core::harness_consent::HarnessConsentStore;
     use beamshift_core::manager_catalog::CatalogHarness;
     use beamshift_isolated_vm::VmToolchain;
     use beamshift_store::SqliteStore;
@@ -810,6 +854,7 @@ mod tests {
     use super::{InFlightCatalogDiscovery, ManagerVmPool};
     use crate::agentd_bridge::AgentdBroker;
     use crate::bus::ChangeHub;
+    use crate::manager_vm::ManagerVmPoolConfig;
     use crate::mcp_auth::{McpTokenBroker, load_or_create_signing_key};
 
     struct TempDirGuard {
@@ -836,8 +881,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn harness_consent_revoke_cancels_matching_in_flight_discoveries_only()
+    #[tokio::test]
+    async fn harness_consent_revoke_cancels_matching_in_flight_discoveries_only()
     -> Result<(), Box<dyn Error>> {
         let dir = TempDirGuard::new("beamshift-discovery-cancel")?;
         let store = Arc::new(SqliteStore::open(&dir.path)?);
@@ -855,16 +900,16 @@ mod tests {
         )?);
         let (mem_tx, mem_rx) = watch::channel(None);
         let shutdown = CancellationToken::new();
-        let pool = ManagerVmPool::new(
-            dir.path.clone(),
-            VmToolchain::with_default_nix(),
+        let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
+            data_dir: dir.path.clone(),
+            toolchain: VmToolchain::with_default_nix(),
             store,
             bus,
             agentd,
             mcp_auth,
-            mem_rx,
-            shutdown.clone(),
-        );
+            memory_samples: mem_rx,
+            shutdown: shutdown.clone(),
+        }));
 
         let pi_cancel = shutdown.child_token();
         let cc_cancel = shutdown.child_token();
@@ -921,7 +966,8 @@ mod tests {
             ]
         );
 
-        pool.cancel_discoveries_with_harness(CatalogHarness::Cc);
+        pool.cancel_discoveries_with_harness(CatalogHarness::Cc)
+            .await;
         assert!(cc_cancel.is_cancelled());
         assert!(!pi_cancel.is_cancelled());
         assert!(!agy_cancel.is_cancelled());
@@ -930,13 +976,78 @@ mod tests {
             vec![ManagerHarnessId::Pi, ManagerHarnessId::Agy]
         );
 
-        pool.cancel_nonfree_discoveries();
+        pool.cancel_nonfree_discoveries().await;
         assert!(agy_cancel.is_cancelled());
         assert!(!pi_cancel.is_cancelled());
         assert_eq!(
             pool.in_flight_discovery_harnesses(),
             vec![ManagerHarnessId::Pi]
         );
+        assert!(!mem_tx.is_closed());
+        drop(defer_signal);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn harness_consent_revoke_respawns_still_allowed_harnesses_from_cancelled_batch()
+    -> Result<(), Box<dyn Error>> {
+        let dir = TempDirGuard::new("beamshift-discovery-rescue")?;
+        let store = Arc::new(SqliteStore::open(&dir.path)?);
+        assert!(store.set_harness_consent(CatalogHarness::Agy, true)?);
+        let (bus, defer_signal) = ChangeHub::new();
+        let bus = Arc::new(bus);
+        let agentd = Arc::new(AgentdBroker::new(
+            String::from("ws://127.0.0.1:0/agentd"),
+            dir.path.join("agentd-runtime"),
+        ));
+        let signing_key = load_or_create_signing_key(&dir.path)?;
+        let mcp_auth = Arc::new(McpTokenBroker::new(
+            String::from("http://127.0.0.1:0/mcp"),
+            dir.path.join("mcp-runtime"),
+            signing_key,
+        )?);
+        let (mem_tx, mem_rx) = watch::channel(None);
+        let shutdown = CancellationToken::new();
+        let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
+            data_dir: dir.path.clone(),
+            toolchain: VmToolchain::with_default_nix(),
+            store,
+            bus,
+            agentd,
+            mcp_auth,
+            memory_samples: mem_rx,
+            shutdown: shutdown.clone(),
+        }));
+
+        let combined_cancel = shutdown.child_token();
+        {
+            let mut guard = lock_unpoison(&pool.in_flight_discovery);
+            assert!(
+                guard
+                    .insert(
+                        vec![CatalogHarness::Pi, CatalogHarness::Cc, CatalogHarness::Agy],
+                        InFlightCatalogDiscovery {
+                            id: Uuid::new_v4(),
+                            cancel: combined_cancel.clone(),
+                            active_waiters: 1,
+                            waiters: Vec::new(),
+                        },
+                    )
+                    .is_none()
+            );
+        }
+
+        pool.cancel_discoveries_with_harness(CatalogHarness::Cc)
+            .await;
+        assert!(combined_cancel.is_cancelled());
+        assert_eq!(
+            pool.in_flight_discovery_harnesses(),
+            vec![ManagerHarnessId::Pi, ManagerHarnessId::Agy]
+        );
+
+        shutdown.cancel();
+        assert!(pool.discovery_tasks.close());
+        pool.discovery_tasks.wait().await;
         assert!(!mem_tx.is_closed());
         drop(defer_signal);
         Ok(())

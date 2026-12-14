@@ -246,7 +246,6 @@ fn App() -> impl IntoView {
         recent_projects,
         set_tabs_rev,
         set_worktrees_rev,
-        harness_consent,
         show_toast,
         closed_tab_ids: StoredValue::new(HashSet::new()),
         reattaching_vm_ids: StoredValue::new(HashSet::new()),
@@ -454,7 +453,7 @@ fn App() -> impl IntoView {
         });
     });
 
-    let open_session = build_open_session_callback(session_deps);
+    let open_session = build_open_session_callback(session_deps, harness_consent);
     let select_session: Callback<SessionEntry> =
         build_select_session_callback(session_deps, open_session);
     let select_project = build_select_project_callback(session_deps);

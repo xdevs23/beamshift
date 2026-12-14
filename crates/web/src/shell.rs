@@ -1364,7 +1364,7 @@ fn VmCatalogGroups(
                         let label = ep.label.clone();
                         let ep_opt = is_non_shell_entrypoint(&ep.id).then_some(ep.id);
                         if let (Some(consent_ctx), Some(locked)) = (consent, locked_harness) {
-                            let vendor = locked.vendor().unwrap_or("");
+                            let vendor = locked.vendor();
                             view! {
                                 <button
                                     type="button"
@@ -1398,7 +1398,9 @@ fn VmCatalogGroups(
                                                 <span class="text-[13px] font-medium text-text truncate">{ep.label}</span>
                                                 <NonFreeChip />
                                             </span>
-                                            <span class="text-[11.5px] text-text-muted truncate">{vendor}</span>
+                                            {vendor.map(|name| view! {
+                                                <span class="text-[11.5px] text-text-muted truncate">{name}</span>
+                                            })}
                                         </span>
                                     </span>
                                     <span class="inline-flex items-center gap-0.5 text-[12px] font-medium text-warn flex-none">

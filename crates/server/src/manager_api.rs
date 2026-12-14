@@ -673,6 +673,40 @@ fn load_allowed_catalog_models(
     Ok((allowed.clone(), filter_allowed_models(models, &allowed)))
 }
 
+fn validate_fork_target(
+    parent_id: ConversationId,
+    parent_blocks: &[Block],
+    plan: &ParsedForkPlan,
+    target_id: BlockId,
+) -> Result<(), ManagerApiError> {
+    let block = parent_blocks
+        .iter()
+        .find(|candidate| candidate.id == target_id)
+        .ok_or(ManagerApiError::BlockNotFound {
+            conversation_id: parent_id.as_i64(),
+            block_id: target_id.as_i64(),
+        })?;
+    let valid_target = match plan {
+        ParsedForkPlan::Rerun { .. } => {
+            block.frontend_visible
+                && matches!(
+                    block.payload,
+                    BlockPayload::Text {
+                        role: Role::User,
+                        ..
+                    }
+                )
+        }
+        ParsedForkPlan::Edit { .. } | ParsedForkPlan::NewThread { .. } => block.frontend_visible,
+    };
+    if !valid_target {
+        return Err(ManagerApiError::InvalidForkTarget {
+            block_id: target_id.as_i64(),
+        });
+    }
+    Ok(())
+}
+
 fn build_fork_continuation(
     catalog: &AllowedCatalog<'_>,
     parent_id: ConversationId,
@@ -687,33 +721,7 @@ fn build_fork_continuation(
         | ParsedForkPlan::NewThread { up_to_block_id, .. } => *up_to_block_id,
     };
     if let Some(target_id) = cutoff {
-        let block = parent_blocks
-            .iter()
-            .find(|candidate| candidate.id == target_id)
-            .ok_or(ManagerApiError::BlockNotFound {
-                conversation_id: parent_id.as_i64(),
-                block_id: target_id.as_i64(),
-            })?;
-        let valid_target = match &plan {
-            ParsedForkPlan::Rerun { .. } => {
-                block.frontend_visible
-                    && matches!(
-                        block.payload,
-                        BlockPayload::Text {
-                            role: Role::User,
-                            ..
-                        }
-                    )
-            }
-            ParsedForkPlan::Edit { .. } | ParsedForkPlan::NewThread { .. } => {
-                block.frontend_visible
-            }
-        };
-        if !valid_target {
-            return Err(ManagerApiError::InvalidForkTarget {
-                block_id: target_id.as_i64(),
-            });
-        }
+        validate_fork_target(parent_id, parent_blocks, &plan, target_id)?;
     }
 
     let existing_config = cutoff.and_then(|cutoff_id| {

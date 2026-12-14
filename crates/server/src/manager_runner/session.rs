@@ -205,6 +205,63 @@ impl ManagerRunner {
         })
     }
 
+    async fn ensure_prior_session_active(
+        &self,
+        ctx: &TurnContext,
+        lease: &ManagerVmLease,
+        paths: &SessionPaths<'_>,
+        source: &HandoffSource<'_>,
+        turn_cancel: &CancellationToken,
+    ) -> Result<bool, ManagerRunnerError> {
+        let conv_id = ctx.conversation.id;
+        let already_active = {
+            let guard = lock_unpoison(&self.peer_sessions);
+            guard.get(&lease.peer_id).is_some_and(|started| {
+                started.conv_id == conv_id && started.harness == source.harness
+            })
+        };
+        if already_active {
+            return Ok(true);
+        }
+        let Some(old_config) = resolve_prior_harness_config(ctx, source.harness) else {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                from_harness = ?source.harness,
+                "failed to resolve prior harness config for handoff compaction; falling back to transcript"
+            );
+            return Ok(false);
+        };
+        let resume_spec = build_start_session_spec(&old_config, paths, Some(source.session_id));
+        match self
+            .agentd
+            .start_session(lease.peer_id, resume_spec, turn_cancel)
+            .await
+        {
+            Ok(resumed_sid) => {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    from_harness = ?source.harness,
+                    resumed_session_id = %resumed_sid,
+                    "resumed prior harness session for handoff compaction"
+                );
+                Ok(true)
+            }
+            Err(AgentdBridgeError::Cancelled) => {
+                self.abort_cancelled_peer_session(lease.peer_id);
+                Err(ManagerRunnerError::Cancelled)
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    from_harness = ?source.harness,
+                    error = &err as &dyn Error,
+                    "failed to resume prior harness session for handoff compaction; falling back to transcript"
+                );
+                Ok(false)
+            }
+        }
+    }
+
     async fn compact_prior_harness_session(
         &self,
         ctx: &TurnContext,
@@ -223,55 +280,13 @@ impl ManagerRunner {
             );
             return Ok(SessionSeed::PriorTranscript);
         }
-        let conv_id = ctx.conversation.id;
-        let mut old_session_active = {
-            let guard = lock_unpoison(&self.peer_sessions);
-            guard.get(&lease.peer_id).is_some_and(|started| {
-                started.conv_id == conv_id && started.harness == source.harness
-            })
-        };
-        if !old_session_active {
-            if let Some(old_config) = resolve_prior_harness_config(ctx, source.harness) {
-                let resume_spec =
-                    build_start_session_spec(&old_config, paths, Some(source.session_id));
-                match self
-                    .agentd
-                    .start_session(lease.peer_id, resume_spec, turn_cancel)
-                    .await
-                {
-                    Ok(resumed_sid) => {
-                        debug!(
-                            conversation_id = conv_id.as_i64(),
-                            from_harness = ?source.harness,
-                            resumed_session_id = %resumed_sid,
-                            "resumed prior harness session for handoff compaction"
-                        );
-                        old_session_active = true;
-                    }
-                    Err(AgentdBridgeError::Cancelled) => {
-                        self.abort_cancelled_peer_session(lease.peer_id);
-                        return Err(ManagerRunnerError::Cancelled);
-                    }
-                    Err(err) => {
-                        warn!(
-                            conversation_id = conv_id.as_i64(),
-                            from_harness = ?source.harness,
-                            error = &err as &dyn Error,
-                            "failed to resume prior harness session for handoff compaction; falling back to transcript"
-                        );
-                    }
-                }
-            } else {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    from_harness = ?source.harness,
-                    "failed to resolve prior harness config for handoff compaction; falling back to transcript"
-                );
-            }
-        }
-        if !old_session_active {
+        if !self
+            .ensure_prior_session_active(ctx, lease, paths, &source, turn_cancel)
+            .await?
+        {
             return Ok(SessionSeed::PriorTranscript);
         }
+        let conv_id = ctx.conversation.id;
         match self
             .agentd
             .compact_session(

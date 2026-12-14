@@ -209,13 +209,17 @@ fn map_confined_error(path: &Path, err: ConfinedPathError) -> FsBrowseError {
     let display = path_to_string(path);
     match err {
         ConfinedPathError::NotFound => FsBrowseError::NotFound { path: display },
-        ConfinedPathError::PermissionDenied(_)
-        | ConfinedPathError::OutsideRoot
-        | ConfinedPathError::Symlink => FsBrowseError::PermissionDenied { path: display },
-        ConfinedPathError::NotDirectory | ConfinedPathError::NotRegular => {
-            FsBrowseError::NotDirectory { path: display }
-        }
+        ConfinedPathError::PermissionDenied(_) => FsBrowseError::PermissionDenied { path: display },
+        ConfinedPathError::NotDirectory(resolved) => FsBrowseError::NotDirectory {
+            path: path_to_string(&resolved),
+        },
         ConfinedPathError::Io(source) => map_io_error(path, source),
+        ConfinedPathError::OutsideRoot
+        | ConfinedPathError::Symlink
+        | ConfinedPathError::NotRegular => FsBrowseError::Io {
+            path: display,
+            source: io::Error::other(err),
+        },
     }
 }
 

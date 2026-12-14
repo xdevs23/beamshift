@@ -592,9 +592,9 @@ pub fn remove_managed_project_dirs(data_dir: &Path, project_id: &ProjectId, stor
     let expected_repo = repos_root
         .as_path()
         .join(format!("{}.git", project_id.as_str()));
-    let canonical_stored_root = match repos_root.resolve_dir_nofollow(stored_root) {
+    let canonical_stored_root = match repos_root.resolve_absolute_dir_nofollow(stored_root) {
         Ok(path) => path,
-        Err(ConfinedPathError::Symlink | ConfinedPathError::NotDirectory) => {
+        Err(ConfinedPathError::Symlink | ConfinedPathError::NotDirectory(_)) => {
             warn!(
                 path = %stored_root.display(),
                 "refused to remove managed bare repository that is not a real directory"
@@ -610,12 +610,16 @@ pub fn remove_managed_project_dirs(data_dir: &Path, project_id: &ProjectId, stor
             );
             return;
         }
-        Err(
-            ConfinedPathError::NotFound
-            | ConfinedPathError::NotRegular
-            | ConfinedPathError::PermissionDenied(_)
-            | ConfinedPathError::Io(_),
-        ) => return,
+        Err(ConfinedPathError::NotFound | ConfinedPathError::NotRegular) => return,
+        Err(ConfinedPathError::PermissionDenied(err) | ConfinedPathError::Io(err)) => {
+            warn!(
+                %project_id,
+                path = %stored_root.display(),
+                %err,
+                "failed to inspect managed bare repository before removal"
+            );
+            return;
+        }
     };
     if canonical_stored_root != expected_repo {
         warn!(
@@ -753,14 +757,14 @@ fn resolve_trusted_worktree_path(
             path: wt_path.to_path_buf(),
         });
     }
-    let project_wt_root = ConfinedRoot::open(&canonical_project_wt).map_err(|_| {
+    let project_wt_root = ConfinedRoot::open_nofollow(&canonical_project_wt).map_err(|_| {
         GitRepoError::UntrustedWorktreePath {
             path: wt_path.to_path_buf(),
         }
     })?;
     let expected_wt = project_wt_root.as_path().join(worktree_id.as_str());
     let canonical_wt = project_wt_root
-        .resolve_existing_within(wt_path)
+        .resolve_absolute_dir_nofollow(wt_path)
         .map_err(|_| GitRepoError::UntrustedWorktreePath {
             path: wt_path.to_path_buf(),
         })?;

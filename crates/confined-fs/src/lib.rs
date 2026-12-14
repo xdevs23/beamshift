@@ -8,8 +8,8 @@ mod root;
 pub use confined::{ConfinedOpenError, copy_dir_confined, open_confined_regular_file};
 pub use regular_file::{OpenRegularFileError, open_regular_file};
 pub use root::{
-    ConfinedPathError, ConfinedRoot, paths_equivalent, paths_equivalent_with_resolved,
-    resolve_existing_dir, resolve_existing_path, resolve_existing_regular_file, resolve_or_keep,
+    ConfinedPathError, ConfinedRoot, find_deepest_containing_root, paths_equivalent_with_resolved,
+    resolve_existing_path, resolve_existing_regular_file, resolve_or_keep,
     resolve_with_existing_parent,
 };
 

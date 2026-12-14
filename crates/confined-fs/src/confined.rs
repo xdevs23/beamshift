@@ -3,14 +3,15 @@
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, open, openat};
-use nix::sys::stat::{Mode, SFlag, fchmod, fstat, mkdirat};
+use nix::sys::stat::{FileStat, Mode, SFlag, fchmod, fstat, mkdirat};
 use nix::unistd::{SysconfVar, close, mkdir, sysconf};
 use tracing::debug;
 
@@ -44,10 +45,10 @@ impl Error for ConfinedOpenError {
     }
 }
 
-struct GuardedFd(RawFd);
+pub(crate) struct GuardedFd(RawFd);
 
 impl GuardedFd {
-    const fn raw(&self) -> RawFd {
+    pub(crate) const fn raw(&self) -> RawFd {
         self.0
     }
 }
@@ -60,26 +61,39 @@ impl Drop for GuardedFd {
     }
 }
 
-pub fn open_confined_regular_file(root: &Path, relative: &Path) -> Result<File, ConfinedOpenError> {
+pub(crate) enum WalkNofollowError {
+    InvalidRelative,
+    NotFound,
+    PermissionDenied(io::Error),
+    Symlink,
+    IntermediateNotDirectory(io::Error),
+    Io(io::Error),
+}
+
+pub(crate) fn has_trailing_slash(path: &Path) -> bool {
+    path.as_os_str().as_bytes().ends_with(b"/")
+}
+
+pub(crate) fn walk_confined_relative_nofollow(
+    root: &Path,
+    relative: &Path,
+) -> Result<(GuardedFd, FileStat), WalkNofollowError> {
     let mut segments: Vec<&OsStr> = Vec::new();
     for component in relative.components() {
         match component {
             Component::Normal(segment) => segments.push(segment),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(ConfinedOpenError::InvalidPath);
+                return Err(WalkNofollowError::InvalidRelative);
             }
         }
     }
     let Some((leaf, parents)) = segments.split_last() else {
-        return Err(ConfinedOpenError::InvalidPath);
+        return Err(WalkNofollowError::InvalidRelative);
     };
 
-    let mut dir_fd = open_guarded(
-        root,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-    )
-    .map_err(map_open_errno)?;
+    let mut dir_fd = open_guarded(root, OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+        .map_err(map_walk_errno)?;
 
     for segment in parents {
         let next_fd = openat_guarded(
@@ -88,15 +102,17 @@ pub fn open_confined_regular_file(root: &Path, relative: &Path) -> Result<File, 
             OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
-        .map_err(map_open_errno)?;
+        .map_err(map_walk_errno)?;
         let stat =
-            fstat(next_fd.raw()).map_err(|errno| ConfinedOpenError::Io(io::Error::from(errno)))?;
+            fstat(next_fd.raw()).map_err(|errno| WalkNofollowError::Io(io::Error::from(errno)))?;
         let file_type = stat.st_mode & SFlag::S_IFMT.bits();
         if file_type == SFlag::S_IFLNK.bits() {
-            return Err(ConfinedOpenError::Symlink);
+            return Err(WalkNofollowError::Symlink);
         }
         if file_type != SFlag::S_IFDIR.bits() {
-            return Err(ConfinedOpenError::NotRegular);
+            return Err(WalkNofollowError::IntermediateNotDirectory(
+                io::Error::from(Errno::ENOTDIR),
+            ));
         }
         dir_fd = next_fd;
     }
@@ -107,15 +123,35 @@ pub fn open_confined_regular_file(root: &Path, relative: &Path) -> Result<File, 
         OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         Mode::empty(),
     )
-    .map_err(map_open_errno)?;
+    .map_err(map_walk_errno)?;
 
     let stat =
-        fstat(leaf_fd.raw()).map_err(|errno| ConfinedOpenError::Io(io::Error::from(errno)))?;
+        fstat(leaf_fd.raw()).map_err(|errno| WalkNofollowError::Io(io::Error::from(errno)))?;
     let file_type = stat.st_mode & SFlag::S_IFMT.bits();
     if file_type == SFlag::S_IFLNK.bits() {
-        return Err(ConfinedOpenError::Symlink);
+        return Err(WalkNofollowError::Symlink);
     }
-    if file_type != SFlag::S_IFREG.bits() {
+    Ok((leaf_fd, stat))
+}
+
+pub fn open_confined_regular_file(
+    root: &Path,
+    relative: &Path,
+) -> Result<(File, Metadata), ConfinedOpenError> {
+    let trailing_slash = has_trailing_slash(relative);
+    let (leaf_fd, stat) =
+        walk_confined_relative_nofollow(root, relative).map_err(|err| match err {
+            WalkNofollowError::InvalidRelative => ConfinedOpenError::InvalidPath,
+            WalkNofollowError::NotFound => ConfinedOpenError::NotFound,
+            WalkNofollowError::Symlink => ConfinedOpenError::Symlink,
+            WalkNofollowError::IntermediateNotDirectory(_) => ConfinedOpenError::NotRegular,
+            WalkNofollowError::PermissionDenied(io_err) | WalkNofollowError::Io(io_err) => {
+                ConfinedOpenError::Io(io_err)
+            }
+        })?;
+
+    let file_type = stat.st_mode & SFlag::S_IFMT.bits();
+    if trailing_slash || file_type != SFlag::S_IFREG.bits() {
         return Err(ConfinedOpenError::NotRegular);
     }
 
@@ -124,7 +160,7 @@ pub fn open_confined_regular_file(root: &Path, relative: &Path) -> Result<File, 
     if !metadata.is_file() {
         return Err(ConfinedOpenError::NotRegular);
     }
-    Ok(file)
+    Ok((file, metadata))
 }
 
 pub fn copy_dir_confined(
@@ -359,7 +395,7 @@ fn cancelled_io_error() -> io::Error {
     )
 }
 
-fn open_guarded(path: &Path, flags: OFlag) -> nix::Result<GuardedFd> {
+pub(crate) fn open_guarded(path: &Path, flags: OFlag) -> nix::Result<GuardedFd> {
     open(path, flags, Mode::empty()).map(GuardedFd)
 }
 
@@ -367,15 +403,16 @@ fn openat_guarded(dir_fd: RawFd, name: &OsStr, flags: OFlag, mode: Mode) -> nix:
     openat(Some(dir_fd), name, flags, mode).map(GuardedFd)
 }
 
-fn proc_fd_path(fd: RawFd) -> PathBuf {
+pub(crate) fn proc_fd_path(fd: RawFd) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{fd}"))
 }
 
-fn map_open_errno(errno: Errno) -> ConfinedOpenError {
+fn map_walk_errno(errno: Errno) -> WalkNofollowError {
     match errno {
-        Errno::ENOENT => ConfinedOpenError::NotFound,
-        Errno::ELOOP => ConfinedOpenError::Symlink,
-        Errno::ENOTDIR => ConfinedOpenError::NotRegular,
-        other => ConfinedOpenError::Io(io::Error::from(other)),
+        Errno::ENOENT => WalkNofollowError::NotFound,
+        Errno::ELOOP => WalkNofollowError::Symlink,
+        Errno::EACCES | Errno::EPERM => WalkNofollowError::PermissionDenied(io::Error::from(errno)),
+        Errno::ENOTDIR => WalkNofollowError::IntermediateNotDirectory(io::Error::from(errno)),
+        other => WalkNofollowError::Io(io::Error::from(other)),
     }
 }

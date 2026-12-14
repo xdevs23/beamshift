@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use beamshift_actor::lock_unpoison;
-use beamshift_confined_fs::{ConfinedPathError, ConfinedRoot};
+use beamshift_confined_fs::ConfinedRoot;
 use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_core::manager_session::{ManagerSessionStore, VmId};
@@ -1435,7 +1435,6 @@ pub(crate) fn validate_project_mount_dir(project_dir: &Path, data_dir: &Path) ->
     }
     let project_root = match ConfinedRoot::open(project_dir) {
         Ok(root) => root,
-        Err(ConfinedPathError::NotDirectory) => return None,
         Err(err) => {
             debug!(
                 path = %project_dir.display(),
@@ -1480,7 +1479,6 @@ fn validate_git_mount_dir(git_dir: &Path) -> Option<PathBuf> {
     }
     let git_root = match ConfinedRoot::open(git_dir) {
         Ok(root) => root,
-        Err(ConfinedPathError::NotDirectory) => return None,
         Err(err) => {
             debug!(
                 path = %git_dir.display(),

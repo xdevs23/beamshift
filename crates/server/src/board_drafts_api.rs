@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::path::PathBuf;
+use std::fs::{File as StdFile, Metadata};
+use std::io;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use axum::Json;
@@ -8,6 +10,7 @@ use axum::extract::{Path, State};
 use axum::http::header::CONTENT_SECURITY_POLICY;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
+use beamshift_confined_fs::{ConfinedOpenError, ConfinedRoot};
 use beamshift_contracts::{
     BoardDraftRecord, CreateBoardDraftRequest, DecideBoardDraftRequest, DraftDecisionActionWire,
     DraftKindWire, DraftStatusWire,
@@ -25,11 +28,9 @@ use tracing::{error, warn};
 use crate::board_api::BoardApiError;
 use crate::board_relations_api::storage_task_failed;
 use crate::draft_storage::{
-    is_draft_inline_asset, remove_managed_draft_file, resolve_managed_draft_path,
+    is_draft_inline_asset, open_managed_draft_file, remove_managed_draft_file,
 };
-use crate::files_api::{
-    resolve_file_under_root, stream_local_file, text_response, validate_relative_file_path,
-};
+use crate::files_api::{stream_opened_local_file, text_response, validate_relative_file_path};
 use crate::http_ranges::set_header;
 use crate::routes::ServerContext;
 
@@ -82,25 +83,33 @@ pub async fn serve_draft_content(
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
     let draft_id = DraftId::new(id);
-    let resolved = match task::spawn_blocking(move || {
-        resolve_draft_content_path(store.as_ref(), &data_dir, draft_id)
+    let opened = match task::spawn_blocking(move || {
+        open_draft_content_file(store.as_ref(), &data_dir, draft_id)
     })
     .await
     {
         Ok(result) => result,
         Err(err) => {
-            error!(%err, draft_id = id, "draft content resolution task failed");
+            error!(%err, draft_id = id, "draft content open task failed");
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to resolve draft file.",
+                "Failed to open draft file.",
             ))
         }
     };
 
-    let mut response = match resolved {
-        Ok(canonical_target) => {
-            let force_download = !is_draft_inline_asset(&canonical_target);
-            stream_local_file(canonical_target, force_download, &method, &headers).await
+    let mut response = match opened {
+        Ok(draft_file) => {
+            let force_download = !is_draft_inline_asset(&draft_file.display_path);
+            stream_opened_local_file(
+                tokio::fs::File::from_std(draft_file.file),
+                &draft_file.metadata,
+                &draft_file.display_path,
+                force_download,
+                &method,
+                &headers,
+            )
+            .await
         }
         Err((status, msg)) => text_response(status, msg),
     };
@@ -145,11 +154,17 @@ pub async fn delete_draft(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn resolve_draft_content_path(
+struct OpenedDraftFile {
+    file: StdFile,
+    metadata: Metadata,
+    display_path: PathBuf,
+}
+
+fn open_draft_content_file(
     store: &SqliteStore,
-    data_dir: &std::path::Path,
+    data_dir: &FsPath,
     draft_id: DraftId,
-) -> Result<PathBuf, (StatusCode, &'static str)> {
+) -> Result<OpenedDraftFile, (StatusCode, &'static str)> {
     let draft = store
         .get_board_draft(draft_id)
         .map_err(|err| {
@@ -159,7 +174,13 @@ fn resolve_draft_content_path(
         .ok_or((StatusCode::NOT_FOUND, "Draft not found."))?;
 
     if let Some(stored_file) = draft.stored_file.as_deref() {
-        return resolve_managed_draft_path(data_dir, &draft.project_id, stored_file);
+        let (file, metadata, display_path) =
+            open_managed_draft_file(data_dir, &draft.project_id, stored_file)?;
+        return Ok(OpenedDraftFile {
+            file,
+            metadata,
+            display_path,
+        });
     }
 
     let project = store
@@ -177,7 +198,41 @@ fn resolve_draft_content_path(
         return Err((StatusCode::NOT_FOUND, "Draft file not found."));
     }
     let rel = validate_relative_file_path(&draft.file_path)?;
-    resolve_file_under_root(&project.root_path, rel)
+    let root = ConfinedRoot::open(FsPath::new(&project.root_path)).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "Project directory is not available on the server.",
+        )
+    })?;
+    let (file, metadata) = root
+        .open_regular_file_within(rel)
+        .map_err(|err| match err {
+            ConfinedOpenError::InvalidPath => (
+                StatusCode::FORBIDDEN,
+                "File is outside the project directory.",
+            ),
+            ConfinedOpenError::Symlink => (
+                StatusCode::FORBIDDEN,
+                "Draft path cannot be a symbolic link.",
+            ),
+            ConfinedOpenError::NotRegular => {
+                (StatusCode::BAD_REQUEST, "Path is not a regular file.")
+            }
+            ConfinedOpenError::NotFound => (StatusCode::NOT_FOUND, "File not found."),
+            ConfinedOpenError::Io(io_err) if io_err.kind() == io::ErrorKind::PermissionDenied => {
+                warn!(%io_err, path = %rel.display(), "local draft file access denied");
+                (StatusCode::FORBIDDEN, "File cannot be read.")
+            }
+            ConfinedOpenError::Io(io_err) => {
+                warn!(%io_err, path = %rel.display(), "failed to open local draft file");
+                (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file.")
+            }
+        })?;
+    Ok(OpenedDraftFile {
+        file,
+        metadata,
+        display_path: rel.to_path_buf(),
+    })
 }
 
 async fn create_draft(

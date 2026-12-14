@@ -10,7 +10,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use beamshift_confined_fs::{paths_equivalent, resolve_existing_path};
+use beamshift_confined_fs::{paths_equivalent_with_resolved, resolve_existing_path};
 use beamshift_contracts::{
     ApiErrorResponse, CreateDirectoryRequest, CreateDirectoryResponse, CreateProjectRequest,
     FsBrowseResponse, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
@@ -977,9 +977,13 @@ async fn verify_project_vm(
                 let worktrees = store
                     .list_worktrees(&project_owned.id)
                     .map_err(ApiError::from_store)?;
-                let matched = worktrees
-                    .into_iter()
-                    .find(|worktree| paths_equivalent(FsPath::new(&worktree.path), &resolved_vm));
+                let matched = worktrees.into_iter().find(|worktree| {
+                    paths_equivalent_with_resolved(
+                        FsPath::new(&vm_path),
+                        Some(&resolved_vm),
+                        FsPath::new(&worktree.path),
+                    )
+                });
                 let Some(worktree) = matched else {
                     return Err(ApiError::forbidden(
                         "vm_project_mismatch",

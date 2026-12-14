@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use axum::http::StatusCode;
-use beamshift_confined_fs::{ConfinedPathError, ConfinedRoot};
+use beamshift_confined_fs::{ConfinedOpenError, ConfinedPathError, ConfinedRoot};
 use beamshift_core::board_draft::validate_stored_file_name;
 use beamshift_core::project::ProjectId;
 use tokio::io::AsyncWriteExt;
@@ -228,40 +228,42 @@ pub fn is_draft_inline_asset(path: &Path) -> bool {
     matches!(ext.as_deref(), Some("md" | "txt"))
 }
 
-pub fn resolve_managed_draft_path(
+pub fn open_managed_draft_file(
     data_dir: &Path,
     project_id: &ProjectId,
     stored_file: &str,
-) -> Result<PathBuf, (StatusCode, &'static str)> {
+) -> Result<(File, Metadata, PathBuf), (StatusCode, &'static str)> {
     let safe_name = validate_stored_file_name(stored_file)
         .map_err(|_| (StatusCode::FORBIDDEN, "Invalid draft file name."))?;
     let project_dir = project_drafts_dir(data_dir, project_id)
         .ok_or((StatusCode::FORBIDDEN, "Invalid draft project directory."))?;
     let root = ConfinedRoot::open(&project_dir)
         .map_err(|_| (StatusCode::NOT_FOUND, "Draft file not found."))?;
-    let canonical_target = root
-        .resolve_regular_file_nofollow(Path::new(safe_name))
+    let (file, metadata) = root
+        .open_regular_file_within(Path::new(safe_name))
         .map_err(|err| match err {
-            ConfinedPathError::Symlink => (
+            ConfinedOpenError::Symlink => (
                 StatusCode::FORBIDDEN,
                 "Draft file cannot be a symbolic link.",
             ),
-            ConfinedPathError::OutsideRoot => (
+            ConfinedOpenError::InvalidPath => (
                 StatusCode::FORBIDDEN,
                 "Draft file is outside the managed drafts directory.",
             ),
-            ConfinedPathError::NotRegular => {
+            ConfinedOpenError::NotRegular => {
                 (StatusCode::BAD_REQUEST, "Path is not a regular file.")
             }
-            _ => (StatusCode::NOT_FOUND, "Draft file not found."),
+            ConfinedOpenError::NotFound => (StatusCode::NOT_FOUND, "Draft file not found."),
+            ConfinedOpenError::Io(io_err) if io_err.kind() == io::ErrorKind::PermissionDenied => {
+                warn!(%io_err, stored_file = safe_name, "managed draft file access denied");
+                (StatusCode::FORBIDDEN, "File cannot be read.")
+            }
+            ConfinedOpenError::Io(io_err) => {
+                warn!(%io_err, stored_file = safe_name, "failed to open managed draft file");
+                (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file.")
+            }
         })?;
-    if canonical_target.parent() != Some(root.as_path()) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Draft file is outside the managed drafts directory.",
-        ));
-    }
-    Ok(canonical_target)
+    Ok((file, metadata, PathBuf::from(safe_name)))
 }
 
 pub fn stream_reader_to_managed_draft(
@@ -369,7 +371,7 @@ pub fn remove_project_drafts_dir(data_dir: &Path, project_id: &ProjectId) {
             );
         }
         Err(ConfinedPathError::NotFound) => {}
-        Err(ConfinedPathError::Symlink | ConfinedPathError::NotDirectory) => {
+        Err(ConfinedPathError::Symlink | ConfinedPathError::NotDirectory(_)) => {
             warn!(
                 path = %candidate.display(),
                 "refusing to remove project drafts path that is not a real directory"

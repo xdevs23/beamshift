@@ -7,8 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use beamshift_confined_fs::{
-    ConfinedOpenError, ConfinedPathError, ConfinedRoot, OpenRegularFileError,
-    open_confined_regular_file, open_regular_file,
+    ConfinedOpenError, ConfinedPathError, ConfinedRoot, open_confined_regular_file,
 };
 use beamshift_core::board::{BoardStore, TaskId};
 use beamshift_core::board_draft::{
@@ -222,6 +221,11 @@ fn parse_draft_source_path(raw: &str) -> Result<ParsedSourcePath, ToolCallError>
 }
 
 fn normalize_safe_relative(raw: &str) -> Result<PathBuf, ToolCallError> {
+    if raw.ends_with('/') {
+        return Err(ToolCallError::Draft(
+            BoardDraftRejection::FilePathHasUnsafeSegment,
+        ));
+    }
     let mut normalized = PathBuf::new();
     for component in Path::new(raw).components() {
         match component {
@@ -481,54 +485,16 @@ async fn copy_draft_from_local_project(
     let normalized_rel = source.normalized_relative.clone();
 
     task::spawn_blocking(move || {
-        let candidate = match normalized_rel.as_deref() {
+        let relative = match normalized_rel {
             Some(rel) => rel,
-            None => Path::new(&raw),
+            None => root
+                .relative_path_of_absolute(Path::new(&raw))
+                .ok_or(ToolCallError::DraftFile(DraftFileError::OutsideProject))?,
         };
-        let canonical_target = root
-            .resolve_regular_file_nofollow(candidate)
-            .map_err(|err| match err {
-                ConfinedPathError::NotFound => ToolCallError::DraftFile(DraftFileError::NotFound),
-                ConfinedPathError::Symlink => ToolCallError::DraftFile(DraftFileError::Symlink),
-                ConfinedPathError::OutsideRoot => {
-                    ToolCallError::DraftFile(DraftFileError::OutsideProject)
-                }
-                ConfinedPathError::NotRegular | ConfinedPathError::NotDirectory => {
-                    ToolCallError::DraftFile(DraftFileError::NotRegular)
-                }
-                ConfinedPathError::PermissionDenied(io_err) | ConfinedPathError::Io(io_err) => {
-                    ToolCallError::DraftFile(DraftFileError::ReadIo(io_err))
-                }
-            })?;
-
-        let (mut file, meta) =
-            open_regular_file(&canonical_target, true).map_err(|err| match err {
-                OpenRegularFileError::NotFound => {
-                    ToolCallError::DraftFile(DraftFileError::NotFound)
-                }
-                OpenRegularFileError::NotRegular => {
-                    ToolCallError::DraftFile(DraftFileError::NotRegular)
-                }
-                OpenRegularFileError::PermissionDenied(io_err)
-                | OpenRegularFileError::Io(io_err) => {
-                    ToolCallError::DraftFile(DraftFileError::ReadIo(io_err))
-                }
-            })?;
-        if meta.len() > MAX_DRAFT_FILE_BYTES {
-            return Err(ToolCallError::DraftFile(DraftFileError::TooLarge));
-        }
-
-        stream_reader_to_managed_draft(&data_dir, &project_id, &managed_name, &mut file).map_err(
-            |err| match err {
-                DraftCopyError::TooLarge => ToolCallError::DraftFile(DraftFileError::TooLarge),
-                DraftCopyError::Read(io_err) => {
-                    ToolCallError::DraftFile(DraftFileError::ReadIo(io_err))
-                }
-                DraftCopyError::Write(io_err) => {
-                    ToolCallError::DraftFile(DraftFileError::WriteIo(io_err))
-                }
-            },
-        )
+        let (mut file, meta) = root
+            .open_regular_file_within(&relative)
+            .map_err(map_confined_open_error)?;
+        copy_opened_draft_file(&data_dir, &project_id, &managed_name, &mut file, &meta)
     })
     .await
     .map_err(ToolCallError::StorageJoin)?
@@ -551,52 +517,53 @@ async fn copy_draft_from_manager_workspace(
             Some(rel) => rel,
             None => resolve_confined_absolute_relative(&workspace_dir, Path::new(&raw))?,
         };
-        let mut file =
-            open_confined_regular_file(&workspace_dir, &relative).map_err(|err| match err {
-                ConfinedOpenError::InvalidPath => {
-                    ToolCallError::DraftFile(DraftFileError::OutsideProject)
-                }
-                ConfinedOpenError::NotFound => ToolCallError::DraftFile(DraftFileError::NotFound),
-                ConfinedOpenError::Symlink => ToolCallError::DraftFile(DraftFileError::Symlink),
-                ConfinedOpenError::NotRegular => {
-                    ToolCallError::DraftFile(DraftFileError::NotRegular)
-                }
-                ConfinedOpenError::Io(io_err) => {
-                    ToolCallError::DraftFile(DraftFileError::ReadIo(io_err))
-                }
-            })?;
-        let meta = file
-            .metadata()
-            .map_err(|io_err| ToolCallError::DraftFile(DraftFileError::ReadIo(io_err)))?;
-        if meta.len() > MAX_DRAFT_FILE_BYTES {
-            return Err(ToolCallError::DraftFile(DraftFileError::TooLarge));
-        }
-
-        stream_reader_to_managed_draft(&data_dir, &project_id, &managed_name, &mut file).map_err(
-            |err| match err {
-                DraftCopyError::TooLarge => ToolCallError::DraftFile(DraftFileError::TooLarge),
-                DraftCopyError::Read(io_err) => {
-                    ToolCallError::DraftFile(DraftFileError::ReadIo(io_err))
-                }
-                DraftCopyError::Write(io_err) => {
-                    ToolCallError::DraftFile(DraftFileError::WriteIo(io_err))
-                }
-            },
-        )
+        let (mut file, meta) = open_confined_regular_file(&workspace_dir, &relative)
+            .map_err(map_confined_open_error)?;
+        copy_opened_draft_file(&data_dir, &project_id, &managed_name, &mut file, &meta)
     })
     .await
     .map_err(ToolCallError::StorageJoin)?
+}
+
+fn map_confined_open_error(err: ConfinedOpenError) -> ToolCallError {
+    match err {
+        ConfinedOpenError::InvalidPath => ToolCallError::DraftFile(DraftFileError::OutsideProject),
+        ConfinedOpenError::NotFound => ToolCallError::DraftFile(DraftFileError::NotFound),
+        ConfinedOpenError::Symlink => ToolCallError::DraftFile(DraftFileError::Symlink),
+        ConfinedOpenError::NotRegular => ToolCallError::DraftFile(DraftFileError::NotRegular),
+        ConfinedOpenError::Io(io_err) => ToolCallError::DraftFile(DraftFileError::ReadIo(io_err)),
+    }
+}
+
+fn copy_opened_draft_file(
+    data_dir: &Path,
+    project_id: &ProjectId,
+    managed_name: &ManagedDraftName,
+    file: &mut std::fs::File,
+    meta: &std::fs::Metadata,
+) -> Result<DraftFileGuard, ToolCallError> {
+    if meta.len() > MAX_DRAFT_FILE_BYTES {
+        return Err(ToolCallError::DraftFile(DraftFileError::TooLarge));
+    }
+    stream_reader_to_managed_draft(data_dir, project_id, managed_name, file).map_err(
+        |err| match err {
+            DraftCopyError::TooLarge => ToolCallError::DraftFile(DraftFileError::TooLarge),
+            DraftCopyError::Read(io_err) => {
+                ToolCallError::DraftFile(DraftFileError::ReadIo(io_err))
+            }
+            DraftCopyError::Write(io_err) => {
+                ToolCallError::DraftFile(DraftFileError::WriteIo(io_err))
+            }
+        },
+    )
 }
 
 fn resolve_confined_absolute_relative(
     workspace_dir: &Path,
     candidate: &Path,
 ) -> Result<PathBuf, ToolCallError> {
-    if let Ok(stripped) = candidate.strip_prefix(workspace_dir) {
-        return Ok(stripped.to_path_buf());
-    }
     let root = ConfinedRoot::open(workspace_dir).map_err(|err| match err {
-        ConfinedPathError::NotFound | ConfinedPathError::NotDirectory => {
+        ConfinedPathError::NotFound | ConfinedPathError::NotDirectory(_) => {
             ToolCallError::DraftFile(DraftFileError::LocalRootUnavailable)
         }
         ConfinedPathError::PermissionDenied(io_err) | ConfinedPathError::Io(io_err) => {
@@ -606,10 +573,8 @@ fn resolve_confined_absolute_relative(
         | ConfinedPathError::OutsideRoot
         | ConfinedPathError::Symlink => ToolCallError::DraftFile(DraftFileError::OutsideProject),
     })?;
-    candidate
-        .strip_prefix(root.as_path())
-        .map(Path::to_path_buf)
-        .map_err(|_| ToolCallError::DraftFile(DraftFileError::OutsideProject))
+    root.relative_path_of_absolute(candidate)
+        .ok_or(ToolCallError::DraftFile(DraftFileError::OutsideProject))
 }
 
 fn build_display_path(

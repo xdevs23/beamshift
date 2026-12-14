@@ -20,7 +20,7 @@ use beamshift_guest_wire::VmTelemetryReport;
 use beamshift_isolated_vm::isolated_vm_registry_dir;
 use nix::fcntl::OFlag;
 use nix::unistd::{SysconfVar, sysconf};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::vitals::{parse_proc_kib_field, read_host_uptime_seconds};
 use crate::fs_browse;
@@ -241,7 +241,17 @@ fn resolve_trusted_vm_roots() -> Option<TrustedVmRoots> {
         .as_path()
         .parent()
         .filter(|parent| parent.file_name().and_then(|name| name.to_str()) == Some("isolated-vm"))
-        .and_then(|parent| ConfinedRoot::open(parent).ok())
+        .and_then(|parent| match ConfinedRoot::open(parent) {
+            Ok(root) => Some(root),
+            Err(err) => {
+                debug!(
+                    path = %parent.display(),
+                    %err,
+                    "failed to open isolated-vm runtime root; falling back to registry root"
+                );
+                None
+            }
+        })
         .unwrap_or_else(|| registry_root.clone());
     Some(TrustedVmRoots {
         registry_root,
@@ -265,7 +275,7 @@ pub fn read_raw_vm_host_data(records: &[RunningVmRecord]) -> Vec<RawVmHostData> 
                 record
                     .vm_dir
                     .as_deref()
-                    .and_then(|dir| roots.registry_root.resolve_dir_within(dir).ok())
+                    .and_then(|dir| roots.registry_root.resolve_existing_absolute_dir(dir).ok())
             });
 
             let serial = confined_vm_dir
@@ -283,11 +293,11 @@ pub fn read_raw_vm_host_data(records: &[RunningVmRecord]) -> Vec<RawVmHostData> 
                 let control_ok = record
                     .voidport_control
                     .as_deref()
-                    .is_some_and(|path| roots.runtime_root.resolve_existing_within(path).is_ok());
+                    .is_some_and(|path| roots.runtime_root.resolve_existing_absolute(path).is_ok());
                 let server_ok = record.file_server.as_deref().is_some_and(|path| {
                     roots
                         .runtime_root
-                        .resolve_existing_within(Path::new(path))
+                        .resolve_existing_absolute(Path::new(path))
                         .is_ok()
                 });
                 control_ok || server_ok

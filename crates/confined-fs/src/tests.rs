@@ -11,9 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
     ConfinedOpenError, ConfinedPathError, ConfinedRoot, OpenRegularFileError, copy_dir_confined,
-    open_confined_regular_file, open_regular_file, paths_equivalent,
-    paths_equivalent_with_resolved, resolve_existing_dir, resolve_existing_path,
-    resolve_existing_regular_file, resolve_or_keep, resolve_with_existing_parent,
+    find_deepest_containing_root, open_confined_regular_file, open_regular_file,
+    paths_equivalent_with_resolved, resolve_existing_path, resolve_existing_regular_file,
+    resolve_or_keep, resolve_with_existing_parent,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -60,10 +60,11 @@ fn open_confined_regular_file_opens_nested_file_and_rejects_unsafe_paths()
     fs::write(root.join("nested/sub/note.txt"), b"confined content")?;
     fs::write(outside.join("secret.txt"), b"outside content")?;
 
-    let mut file = open_confined_regular_file(&root, Path::new("nested/sub/note.txt"))?;
+    let (mut file, meta) = open_confined_regular_file(&root, Path::new("nested/sub/note.txt"))?;
     let mut contents = String::new();
     let bytes_read = file.read_to_string(&mut contents)?;
     assert_eq!(bytes_read, "confined content".len());
+    assert_eq!(meta.len(), "confined content".len() as u64);
     assert_eq!(contents, "confined content");
 
     assert!(matches!(
@@ -95,6 +96,10 @@ fn open_confined_regular_file_opens_nested_file_and_rejects_unsafe_paths()
         Err(ConfinedOpenError::NotRegular)
     ));
     assert!(matches!(
+        open_confined_regular_file(&root, Path::new("nested/sub/note.txt/")),
+        Err(ConfinedOpenError::NotRegular)
+    ));
+    assert!(matches!(
         open_confined_regular_file(&root, Path::new("nested/sub/note.txt/child")),
         Err(ConfinedOpenError::NotRegular)
     ));
@@ -108,6 +113,12 @@ fn open_confined_regular_file_opens_nested_file_and_rejects_unsafe_paths()
     symlink(&outside, root.join("dir-link"))?;
     assert!(matches!(
         open_confined_regular_file(&root, Path::new("dir-link/secret.txt")),
+        Err(ConfinedOpenError::Symlink)
+    ));
+
+    symlink(root.join("nested"), root.join("internal-dir"))?;
+    assert!(matches!(
+        open_confined_regular_file(&root, Path::new("internal-dir/sub/note.txt")),
         Err(ConfinedOpenError::Symlink)
     ));
     Ok(())
@@ -216,11 +227,14 @@ fn confined_root_open_and_open_nofollow_validate_directory_roots() -> Result<(),
     let real_dir = dir.path().join("real");
     let file_path = dir.path().join("plain.txt");
     let link_dir = dir.path().join("link-dir");
+    let link_file = dir.path().join("link-file");
     fs::create_dir(&real_dir)?;
     fs::write(&file_path, b"not a directory")?;
     symlink(&real_dir, &link_dir)?;
+    symlink(&file_path, &link_file)?;
 
     let expected = resolve_existing_path(&real_dir)?;
+    let expected_file = resolve_existing_path(&file_path)?;
     let opened = ConfinedRoot::open(&real_dir)?;
     assert_eq!(opened.as_path(), expected.as_path());
     assert_eq!(opened.clone().into_path_buf(), expected);
@@ -231,13 +245,25 @@ fn confined_root_open_and_open_nofollow_validate_directory_roots() -> Result<(),
     let nofollow_real = ConfinedRoot::open_nofollow(&real_dir)?;
     assert_eq!(nofollow_real.as_path(), expected.as_path());
 
+    let trailing_slash_real = PathBuf::from(format!("{}/", real_dir.display()));
+    assert_eq!(
+        ConfinedRoot::open_nofollow(&trailing_slash_real)?.as_path(),
+        expected.as_path()
+    );
+
     assert!(matches!(
         ConfinedRoot::open(&dir.path().join("missing")),
         Err(ConfinedPathError::NotFound)
     ));
+    match ConfinedRoot::open(&link_file) {
+        Err(ConfinedPathError::NotDirectory(resolved)) => assert_eq!(resolved, expected_file),
+        other => {
+            return Err(io::Error::other(format!("expected NotDirectory, got {other:?}")).into());
+        }
+    }
     assert!(matches!(
-        ConfinedRoot::open(&file_path),
-        Err(ConfinedPathError::NotDirectory)
+        ConfinedRoot::open(&file_path.join("child")),
+        Err(ConfinedPathError::Io(ref err)) if err.kind() == io::ErrorKind::NotADirectory
     ));
     assert!(matches!(
         ConfinedRoot::open_nofollow(&link_dir),
@@ -250,13 +276,22 @@ fn confined_root_open_and_open_nofollow_validate_directory_roots() -> Result<(),
     ));
     assert!(matches!(
         ConfinedRoot::open_nofollow(&file_path),
-        Err(ConfinedPathError::NotDirectory)
+        Err(ConfinedPathError::NotDirectory(ref resolved)) if resolved == &expected_file
+    ));
+    let trailing_slash_file = PathBuf::from(format!("{}/", file_path.display()));
+    assert!(matches!(
+        ConfinedRoot::open_nofollow(&trailing_slash_file),
+        Err(ConfinedPathError::NotDirectory(ref resolved)) if resolved == &expected_file
+    ));
+    assert!(matches!(
+        ConfinedRoot::open_nofollow(&file_path.join("child")),
+        Err(ConfinedPathError::Io(ref err)) if err.kind() == io::ErrorKind::NotADirectory
     ));
     Ok(())
 }
 
 #[test]
-fn confined_root_resolves_directories_within_and_blocks_escapes() -> Result<(), Box<dyn Error>> {
+fn confined_root_enforces_relative_dir_and_intermediate_nofollow() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new("confined-root-dirs")?;
     let root_dir = dir.path().join("root");
     let outside_dir = dir.path().join("outside");
@@ -264,25 +299,13 @@ fn confined_root_resolves_directories_within_and_blocks_escapes() -> Result<(), 
     fs::create_dir_all(&outside_dir)?;
 
     let nested_file = root_dir.join("nested/sub/note.txt");
-    let outside_file = outside_dir.join("secret.txt");
     fs::write(&nested_file, b"inside")?;
-    fs::write(&outside_file, b"outside")?;
-
     symlink(&outside_dir, root_dir.join("escape-dir"))?;
     symlink(root_dir.join("nested"), root_dir.join("internal-dir"))?;
 
     let root = ConfinedRoot::open(&root_dir)?;
     let expected_nested = resolve_existing_path(&nested_file)?;
     let expected_sub = resolve_existing_path(&root_dir.join("nested/sub"))?;
-
-    assert_eq!(
-        root.resolve_existing_within(Path::new("nested/sub/note.txt"))?,
-        expected_nested
-    );
-    assert_eq!(root.resolve_existing_within(&nested_file)?, expected_nested);
-    assert!(root.contains_path(Path::new("nested/sub/note.txt"))?);
-    assert!(!root.contains_path(&outside_file)?);
-    assert!(!root.contains_path(Path::new("../outside/secret.txt"))?);
 
     assert_eq!(
         root.resolve_dir_within(Path::new("nested/sub"))?,
@@ -294,7 +317,15 @@ fn confined_root_resolves_directories_within_and_blocks_escapes() -> Result<(), 
     );
     assert!(matches!(
         root.resolve_dir_within(Path::new("nested/sub/note.txt")),
-        Err(ConfinedPathError::NotDirectory)
+        Err(ConfinedPathError::NotDirectory(ref resolved)) if resolved == &expected_nested
+    ));
+    assert!(matches!(
+        root.resolve_dir_within(&root_dir.join("nested/sub")),
+        Err(ConfinedPathError::OutsideRoot)
+    ));
+    assert!(matches!(
+        root.resolve_dir_nofollow(&root_dir.join("nested/sub")),
+        Err(ConfinedPathError::OutsideRoot)
     ));
     assert!(matches!(
         root.resolve_dir_nofollow(Path::new("internal-dir")),
@@ -305,14 +336,105 @@ fn confined_root_resolves_directories_within_and_blocks_escapes() -> Result<(), 
         Err(ConfinedPathError::Symlink)
     ));
     assert!(matches!(
+        root.resolve_dir_nofollow(Path::new("internal-dir/sub")),
+        Err(ConfinedPathError::Symlink)
+    ));
+    assert!(matches!(
         root.resolve_dir_within(Path::new("escape-dir")),
         Err(ConfinedPathError::OutsideRoot)
+    ));
+    assert!(matches!(
+        root.resolve_dir_nofollow(Path::new("nested/sub/note.txt/child")),
+        Err(ConfinedPathError::Io(ref err)) if err.kind() == io::ErrorKind::NotADirectory
     ));
     Ok(())
 }
 
 #[test]
-fn confined_root_resolves_regular_files_and_enforces_symlink_policies() -> Result<(), Box<dyn Error>>
+fn confined_root_enforces_absolute_containment_and_rejects_relative_candidates()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("confined-root-abs")?;
+    let root_dir = dir.path().join("root");
+    let outside_dir = dir.path().join("outside");
+    let alias_root = dir.path().join("root-alias");
+    fs::create_dir_all(root_dir.join("nested/sub"))?;
+    fs::create_dir_all(&outside_dir)?;
+    symlink(&root_dir, &alias_root)?;
+
+    let nested_file = root_dir.join("nested/sub/note.txt");
+    let outside_file = outside_dir.join("secret.txt");
+    fs::write(&nested_file, b"inside")?;
+    fs::write(&outside_file, b"outside")?;
+    symlink(root_dir.join("nested"), root_dir.join("internal-dir"))?;
+
+    let root = ConfinedRoot::open(&root_dir)?;
+    let expected_nested = resolve_existing_path(&nested_file)?;
+    let expected_sub = resolve_existing_path(&root_dir.join("nested/sub"))?;
+
+    assert_eq!(
+        root.resolve_existing_absolute(&nested_file)?,
+        expected_nested
+    );
+    assert_eq!(
+        root.resolve_existing_absolute_dir(&root_dir.join("nested/sub"))?,
+        expected_sub
+    );
+    assert!(matches!(
+        root.resolve_existing_absolute(Path::new("nested/sub/note.txt")),
+        Err(ConfinedPathError::OutsideRoot)
+    ));
+    assert!(matches!(
+        root.resolve_existing_absolute_dir(Path::new("nested/sub")),
+        Err(ConfinedPathError::OutsideRoot)
+    ));
+    assert!(matches!(
+        root.resolve_existing_absolute(&outside_file),
+        Err(ConfinedPathError::OutsideRoot)
+    ));
+
+    assert_eq!(
+        root.resolve_absolute_dir_nofollow(&root_dir.join("nested/sub"))?,
+        expected_sub
+    );
+    assert_eq!(
+        root.resolve_absolute_dir_nofollow(&alias_root.join("nested/sub"))?,
+        expected_sub
+    );
+    assert!(matches!(
+        root.resolve_absolute_dir_nofollow(Path::new("nested/sub")),
+        Err(ConfinedPathError::OutsideRoot)
+    ));
+    assert!(matches!(
+        root.resolve_absolute_dir_nofollow(&root_dir.join("internal-dir/sub")),
+        Err(ConfinedPathError::Symlink)
+    ));
+    assert!(matches!(
+        root.resolve_absolute_dir_nofollow(&alias_root.join("internal-dir/sub")),
+        Err(ConfinedPathError::Symlink)
+    ));
+    assert!(matches!(
+        root.resolve_absolute_dir_nofollow(&outside_dir),
+        Err(ConfinedPathError::OutsideRoot)
+    ));
+
+    assert_eq!(
+        root.relative_path_of_absolute(&root_dir.join("nested/sub/note.txt")),
+        Some(PathBuf::from("nested/sub/note.txt"))
+    );
+    assert_eq!(
+        root.relative_path_of_absolute(&alias_root.join("nested/sub/note.txt")),
+        Some(PathBuf::from("nested/sub/note.txt"))
+    );
+    assert_eq!(
+        root.relative_path_of_absolute(Path::new("nested/sub/note.txt")),
+        None
+    );
+    assert_eq!(root.relative_path_of_absolute(&outside_file), None);
+    Ok(())
+}
+
+#[test]
+fn confined_root_resolves_regular_files_following_internal_symlinks() -> Result<(), Box<dyn Error>>
 {
     let dir = TempDir::new("confined-root-files")?;
     let root_dir = dir.path().join("root");
@@ -346,6 +468,10 @@ fn confined_root_resolves_regular_files_and_enforces_symlink_policies() -> Resul
         expected_nested
     );
     assert!(matches!(
+        root.resolve_regular_file(&nested_file),
+        Err(ConfinedPathError::OutsideRoot)
+    ));
+    assert!(matches!(
         root.resolve_regular_file(Path::new("escape-link.txt")),
         Err(ConfinedPathError::OutsideRoot)
     ));
@@ -361,11 +487,39 @@ fn confined_root_resolves_regular_files_and_enforces_symlink_policies() -> Resul
         root.resolve_regular_file(Path::new("nested/sub")),
         Err(ConfinedPathError::NotRegular)
     ));
+    Ok(())
+}
+
+#[test]
+fn confined_root_regular_file_nofollow_and_open_reject_intermediate_symlinks_and_trailing_slash()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("confined-root-files-nofollow")?;
+    let root_dir = dir.path().join("root");
+    let outside_dir = dir.path().join("outside");
+    fs::create_dir_all(root_dir.join("nested/sub"))?;
+    fs::create_dir_all(&outside_dir)?;
+
+    let nested_file = root_dir.join("nested/sub/note.txt");
+    let outside_file = outside_dir.join("secret.txt");
+    fs::write(&nested_file, b"inside")?;
+    fs::write(&outside_file, b"outside")?;
+
+    symlink(&nested_file, root_dir.join("internal-link.txt"))?;
+    symlink(&outside_file, root_dir.join("escape-link.txt"))?;
+    symlink(&outside_dir, root_dir.join("escape-dir"))?;
+    symlink(root_dir.join("nested"), root_dir.join("internal-dir"))?;
+
+    let root = ConfinedRoot::open(&root_dir)?;
+    let expected_nested = resolve_existing_path(&nested_file)?;
 
     assert_eq!(
         root.resolve_regular_file_nofollow(Path::new("nested/sub/note.txt"))?,
         expected_nested
     );
+    assert!(matches!(
+        root.resolve_regular_file_nofollow(&nested_file),
+        Err(ConfinedPathError::OutsideRoot)
+    ));
     assert!(matches!(
         root.resolve_regular_file_nofollow(Path::new("internal-link.txt")),
         Err(ConfinedPathError::Symlink)
@@ -375,49 +529,62 @@ fn confined_root_resolves_regular_files_and_enforces_symlink_policies() -> Resul
         Err(ConfinedPathError::Symlink)
     ));
     assert!(matches!(
+        root.resolve_regular_file_nofollow(Path::new("internal-dir/sub/note.txt")),
+        Err(ConfinedPathError::Symlink)
+    ));
+    assert!(matches!(
         root.resolve_regular_file_nofollow(Path::new("escape-dir/secret.txt")),
-        Err(ConfinedPathError::OutsideRoot)
+        Err(ConfinedPathError::Symlink)
     ));
     assert!(matches!(
         root.resolve_regular_file_nofollow(Path::new("nested/sub")),
         Err(ConfinedPathError::NotRegular)
     ));
+    assert!(matches!(
+        root.resolve_regular_file_nofollow(Path::new("nested/sub/note.txt/")),
+        Err(ConfinedPathError::NotRegular)
+    ));
+    assert!(matches!(
+        root.resolve_regular_file_nofollow(Path::new("nested/sub/note.txt/child")),
+        Err(ConfinedPathError::Io(ref err)) if err.kind() == io::ErrorKind::NotADirectory
+    ));
 
-    let mut opened = root.open_regular_file_within(Path::new("nested/sub/note.txt"))?;
+    let (mut opened, meta) = root.open_regular_file_within(Path::new("nested/sub/note.txt"))?;
     let mut text = String::new();
     let bytes = opened.read_to_string(&mut text)?;
     assert_eq!(bytes, "inside".len());
+    assert_eq!(meta.len(), "inside".len() as u64);
     assert_eq!(text, "inside");
     assert!(matches!(
         root.open_regular_file_within(Path::new("internal-link.txt")),
         Err(ConfinedOpenError::Symlink)
     ));
+    assert!(matches!(
+        root.open_regular_file_within(Path::new("internal-dir/sub/note.txt")),
+        Err(ConfinedOpenError::Symlink)
+    ));
+    assert!(matches!(
+        root.open_regular_file_within(Path::new("nested/sub/note.txt/")),
+        Err(ConfinedOpenError::NotRegular)
+    ));
     Ok(())
 }
 
 #[test]
-fn path_equivalence_overlap_and_resolution_helpers_handle_symlinks_and_missing_paths()
+fn path_helpers_handle_multilevel_missing_symlinks_bare_names_and_deepest_root()
 -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new("path-helpers")?;
     let base = dir.path().join("base");
     let child = base.join("child");
     let sibling = dir.path().join("sibling");
-    let file_path = base.join("item.txt");
+    let file_path = child.join("item.txt");
     let alias_base = dir.path().join("base-alias");
+    let link_into_base = dir.path().join("a");
     fs::create_dir_all(&child)?;
     fs::create_dir_all(&sibling)?;
     fs::write(&file_path, b"item")?;
     symlink(&base, &alias_base)?;
-
-    assert!(paths_equivalent(&base, &base));
-    assert!(paths_equivalent(&base, &alias_base));
-    assert!(!paths_equivalent(&base, &sibling));
-    assert!(!paths_equivalent(Path::new(""), &base));
-    assert!(!paths_equivalent(&base, &dir.path().join("nonexistent")));
-    assert!(paths_equivalent(
-        &dir.path().join("missing-a"),
-        &dir.path().join("missing-a")
-    ));
+    symlink(&child, &link_into_base)?;
 
     let resolved_base = resolve_existing_path(&base)?;
     assert!(paths_equivalent_with_resolved(
@@ -425,17 +592,30 @@ fn path_equivalence_overlap_and_resolution_helpers_handle_symlinks_and_missing_p
         Some(&resolved_base),
         &alias_base
     ));
+    assert!(paths_equivalent_with_resolved(
+        &dir.path().join("missing-a"),
+        None,
+        &dir.path().join("missing-a")
+    ));
     assert!(!paths_equivalent_with_resolved(&base, None, &alias_base));
+    assert!(!paths_equivalent_with_resolved(
+        Path::new(""),
+        Some(&resolved_base),
+        &base
+    ));
 
     let base_root = ConfinedRoot::open(&base)?;
+    let child_root = ConfinedRoot::open(&child)?;
+    let sibling_root = ConfinedRoot::open(&sibling)?;
     assert!(base_root.contains_or_overlaps(&base));
     assert!(base_root.contains_or_overlaps(&alias_base));
     assert!(base_root.contains_or_overlaps(&child));
     assert!(base_root.contains_or_overlaps(dir.path()));
     assert!(base_root.contains_or_overlaps(&base.join("future-child")));
     assert!(base_root.contains_or_overlaps(&alias_base.join("future-child")));
+    assert!(base_root.contains_or_overlaps(&link_into_base.join("b/c")));
     assert!(!base_root.contains_or_overlaps(&sibling));
-    assert!(!base_root.contains_or_overlaps(&sibling.join("future-child")));
+    assert!(!base_root.contains_or_overlaps(&sibling.join("future/child")));
 
     assert_eq!(
         resolve_with_existing_parent(&alias_base.join("future-child")),
@@ -445,20 +625,26 @@ fn path_equivalence_overlap_and_resolution_helpers_handle_symlinks_and_missing_p
         resolve_with_existing_parent(&dir.path().join("no-parent/child")),
         None
     );
-
-    assert_eq!(resolve_existing_dir(&alias_base)?, resolved_base);
-    assert!(matches!(
-        resolve_existing_dir(&file_path),
-        Err(ConfinedPathError::NotDirectory)
-    ));
     assert_eq!(
-        resolve_existing_regular_file(&alias_base.join("item.txt"))?,
-        resolved_base.join("item.txt")
+        resolve_with_existing_parent(Path::new("bare-relative")),
+        None
     );
+
+    let resolved_file = resolve_existing_regular_file(&alias_base.join("child/item.txt"))?;
+    assert_eq!(resolved_file, resolved_base.join("child/item.txt"));
     assert!(matches!(
         resolve_existing_regular_file(&base),
         Err(ConfinedPathError::NotRegular)
     ));
+
+    let roots = [base_root.clone(), sibling_root, child_root.clone()];
+    let Some((deepest_idx, rel)) = find_deepest_containing_root(&roots, &resolved_file) else {
+        return Err(io::Error::other("expected deepest containing root").into());
+    };
+    assert_eq!(&roots[deepest_idx], &child_root);
+    assert_eq!(rel, PathBuf::from("item.txt"));
+    assert!(find_deepest_containing_root(&roots, Path::new("item.txt")).is_none());
+    assert!(find_deepest_containing_root(&roots, &dir.path().join("unrelated.txt")).is_none());
 
     let missing = dir.path().join("still-missing");
     assert_eq!(resolve_or_keep(alias_base), resolved_base);

@@ -17,8 +17,8 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use beamshift_confined_fs::{
-    ConfinedPathError, ConfinedRoot, OpenRegularFileError, resolve_existing_path,
-    resolve_existing_regular_file,
+    ConfinedPathError, ConfinedRoot, OpenRegularFileError, find_deepest_containing_root,
+    resolve_existing_path, resolve_existing_regular_file,
 };
 use beamshift_contracts::{
     CheckPathsRequest, CheckPathsResponse, MAX_CHECK_PATH_BYTES, MAX_CHECK_PATHS_BATCH,
@@ -444,7 +444,25 @@ pub(crate) async fn stream_local_file(
             return text_response(status, msg);
         }
     };
+    stream_opened_local_file(
+        file,
+        &meta,
+        &canonical_target,
+        force_download,
+        method,
+        req_headers,
+    )
+    .await
+}
 
+pub(crate) async fn stream_opened_local_file(
+    file: File,
+    meta: &fs::Metadata,
+    display_path: &Path,
+    force_download: bool,
+    method: &Method,
+    req_headers: &HeaderMap,
+) -> Response {
     let size = meta.len();
     if !force_download && size > MAX_PREVIEW_BYTES {
         return text_response(
@@ -453,7 +471,7 @@ pub(crate) async fn stream_local_file(
         );
     }
 
-    let validators = FileValidators::from_metadata(&meta);
+    let validators = FileValidators::from_metadata(meta);
     let conditions = FileRequestConditions::from_request(method, req_headers);
     if conditions
         .if_none_match()
@@ -462,11 +480,11 @@ pub(crate) async fn stream_local_file(
         return build_not_modified_response(&validators, true);
     }
 
-    let filename = path_basename(&canonical_target);
+    let filename = path_basename(display_path);
     let content_type = if force_download {
         "application/octet-stream"
     } else {
-        content_type_for_path(&canonical_target)
+        content_type_for_path(display_path)
     };
     let download_name = force_download.then_some(filename);
 
@@ -816,26 +834,6 @@ pub(crate) struct RegisteredFile {
     pub(crate) canonical_target: PathBuf,
 }
 
-fn consider_redirect_root(
-    best_match: &mut Option<(usize, RedirectTarget, PathBuf)>,
-    canonical_target: &Path,
-    root_path: &str,
-    target: impl FnOnce() -> RedirectTarget,
-) {
-    let Ok(root) = ConfinedRoot::open(Path::new(root_path)) else {
-        return;
-    };
-    if let Ok(rel) = canonical_target.strip_prefix(root.as_path()) {
-        let depth = root.as_path().components().count();
-        if best_match
-            .as_ref()
-            .is_none_or(|(best_depth, _, _)| depth > *best_depth)
-        {
-            *best_match = Some((depth, target(), rel.to_path_buf()));
-        }
-    }
-}
-
 pub(crate) fn resolve_registered_file(
     store: &SqliteStore,
     raw_path: &str,
@@ -860,38 +858,37 @@ pub(crate) fn resolve_registered_file(
         .filter(|project| project.source_kind == ProjectSourceKind::ManagedGit)
         .map(|project| project.id.clone())
         .collect();
-    let mut best_match: Option<(usize, RedirectTarget, PathBuf)> = None;
+    let mut roots = Vec::new();
+    let mut targets = Vec::new();
     for project in projects {
-        if project.source_kind == ProjectSourceKind::Local {
-            let project_id = project.id.into_inner();
-            consider_redirect_root(
-                &mut best_match,
-                &canonical_target,
-                &project.root_path,
-                || RedirectTarget::Project(project_id),
-            );
+        if project.source_kind == ProjectSourceKind::Local
+            && let Ok(root) = ConfinedRoot::open(Path::new(&project.root_path))
+        {
+            roots.push(root);
+            targets.push(RedirectTarget::Project(project.id.into_inner()));
         }
     }
     for worktree in worktrees {
         if !managed_project_ids.contains(&worktree.project_id) {
             continue;
         }
-        let project_id = worktree.project_id.into_inner();
-        let worktree_id = worktree.id.into_inner();
-        consider_redirect_root(&mut best_match, &canonical_target, &worktree.path, || {
-            RedirectTarget::Worktree {
-                project_id,
-                worktree_id,
-            }
-        });
+        if let Ok(root) = ConfinedRoot::open(Path::new(&worktree.path)) {
+            roots.push(root);
+            targets.push(RedirectTarget::Worktree {
+                project_id: worktree.project_id.into_inner(),
+                worktree_id: worktree.id.into_inner(),
+            });
+        }
     }
 
-    let Some((_, owner, rel_path)) = best_match else {
+    let Some((best_index, rel_path)) = find_deepest_containing_root(&roots, &canonical_target)
+    else {
         return Err((
             StatusCode::FORBIDDEN,
             "Only files inside registered Beamshift projects can be opened in the browser.",
         ));
     };
+    let owner = targets.swap_remove(best_index);
 
     Ok(RegisteredFile {
         owner,

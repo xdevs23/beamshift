@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use beamshift_actor::lock_unpoison;
-use beamshift_confined_fs::ConfinedRoot;
+use beamshift_confined_fs::{ConfinedRoot, find_deepest_containing_root};
 use beamshift_contracts::{ApiErrorResponse, CreateFileShareLinkRequest, FileShareLinkResponse};
 use beamshift_core::project::{ProjectSourceKind, ProjectStore};
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner};
@@ -576,26 +576,21 @@ fn confine_file_to_roots(
     allowed_roots: &[PathBuf],
 ) -> Result<(PathBuf, PathBuf, String), (StatusCode, &'static str)> {
     let canonical_target = resolve_local_regular_file(raw_path)?;
-    let mut best_match: Option<(usize, PathBuf, PathBuf)> = None;
-    for root in allowed_roots {
-        let Ok(confined_root) = ConfinedRoot::open(root) else {
-            continue;
-        };
-        if let Ok(rel) = canonical_target.strip_prefix(confined_root.as_path()) {
-            let depth = confined_root.as_path().components().count();
-            if best_match
-                .as_ref()
-                .is_none_or(|(best_depth, _, _)| depth > *best_depth)
-            {
-                best_match = Some((depth, confined_root.into_path_buf(), rel.to_path_buf()));
-            }
-        }
-    }
-    let Some((_, canonical_root, rel_path)) = best_match else {
+    let mut confined_roots: Vec<ConfinedRoot> = allowed_roots
+        .iter()
+        .filter_map(|root| ConfinedRoot::open(root).ok())
+        .collect();
+    let Some((best_index, rel_path)) =
+        find_deepest_containing_root(&confined_roots, &canonical_target)
+    else {
         return Err((StatusCode::FORBIDDEN, SHARE_SCOPE_ERROR));
     };
     let filename = path_basename(&canonical_target).to_owned();
-    Ok((canonical_root, rel_path, filename))
+    Ok((
+        confined_roots.swap_remove(best_index).into_path_buf(),
+        rel_path,
+        filename,
+    ))
 }
 
 fn share_error_response(status: StatusCode, code: &'static str, message: &'static str) -> Response {

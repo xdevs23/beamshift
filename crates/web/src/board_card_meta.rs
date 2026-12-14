@@ -85,6 +85,7 @@ fn OpenRequestsPill(count: usize) -> impl IntoView {
 #[component]
 pub fn CardMeta(
     subtasks_done: Vec<bool>,
+    subtasks_paused: bool,
     links: CardLinks,
     quote_count: usize,
     open_request_count: usize,
@@ -113,20 +114,28 @@ pub fn CardMeta(
 
     has_meta.then(|| view! {
         <div class="flex items-center gap-2.5 @max-[195px]:gap-1.5 h-[22px] max-md:h-6 min-w-0 overflow-hidden text-[11.5px] font-medium text-text-muted tabular-nums">
-            {(total > 0).then(|| view! {
-                <span
-                    class="inline-flex items-center gap-1 flex-none"
-                    title=format!("{done_count} of {total} sub-tasks done")
-                    aria-label=format!("{done_count} of {total} sub-tasks done")
-                >
-                    <span class="inline-flex gap-0.5 @max-[195px]:hidden" aria-hidden="true">
-                        {subtasks_done.into_iter().map(|done| {
-                            let fill = if done { "bg-done" } else { "bg-bar-track" };
-                            view! { <i class=format!("block w-2 h-1 rounded-[2px] {fill}")></i> }
-                        }).collect_view()}
+            {(total > 0).then(|| {
+                let progress_label = if subtasks_paused {
+                    format!("{done_count} of {total} sub-tasks done (paused)")
+                } else {
+                    format!("{done_count} of {total} sub-tasks done")
+                };
+                let progress_tone = if subtasks_paused { "opacity-60" } else { "" };
+                view! {
+                    <span
+                        class=format!("inline-flex items-center gap-1 flex-none {progress_tone}")
+                        title=progress_label.clone()
+                        aria-label=progress_label
+                    >
+                        <span class="inline-flex gap-0.5 @max-[195px]:hidden" aria-hidden="true">
+                            {subtasks_done.into_iter().map(|done| {
+                                let fill = if done { "bg-done" } else { "bg-bar-track" };
+                                view! { <i class=format!("block w-2 h-1 rounded-[2px] {fill}")></i> }
+                            }).collect_view()}
+                        </span>
+                        <span>{format!("{done_count}/{total}")}</span>
                     </span>
-                    <span>{format!("{done_count}/{total}")}</span>
-                </span>
+                }
             })}
             {(evidence_count > 0).then(|| view! {
                 <MetaCount count=evidence_count singular="evidence item" plural="evidence items">

@@ -649,6 +649,7 @@ fn TaskCard(
                     <h3 class=format!("text-[13.4px] leading-[18.8px] font-[540] line-clamp-2 min-h-[37.6px] break-words {title_tone}")>{card.title}</h3>
                     <CardMeta
                         subtasks_done=card.subtasks_done
+                        subtasks_paused=card.subtasks_paused
                         links=card.links
                         quote_count=card.quote_count
                         open_request_count=card.open_request_count

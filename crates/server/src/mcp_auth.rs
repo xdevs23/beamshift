@@ -200,6 +200,8 @@ struct JwtClaims {
     perms: Vec<String>,
     tracks: Vec<String>,
     target_statuses: Vec<String>,
+    #[serde(default)]
+    subtask_target_statuses: Option<Vec<String>>,
     iat: i64,
 }
 
@@ -948,6 +950,13 @@ fn mint_jwt(
             .iter()
             .map(|status| status.as_str().to_owned())
             .collect(),
+        subtask_target_statuses: Some(
+            principal
+                .allowed_subtask_target_statuses
+                .iter()
+                .map(|status| status.as_str().to_owned())
+                .collect(),
+        ),
         iat: OffsetDateTime::now_utc().unix_timestamp(),
     };
     let header_json =
@@ -1037,6 +1046,19 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
         .map(|raw| raw.parse::<TaskStatus>())
         .collect::<Result<_, _>>()
         .map_err(|_| McpAuthError::InvalidClaims)?;
+    let allowed_subtask_target_statuses: BTreeSet<TaskStatus> = match claims.subtask_target_statuses
+    {
+        Some(raw_statuses) => raw_statuses
+            .iter()
+            .map(|raw| raw.parse::<TaskStatus>())
+            .collect::<Result<_, _>>()
+            .map_err(|_| McpAuthError::InvalidClaims)?,
+        None => role
+            .default_allowed_subtask_target_statuses()
+            .iter()
+            .copied()
+            .collect(),
+    };
 
     Ok(McpPrincipal {
         jti: claims.jti,
@@ -1047,6 +1069,7 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
         permissions,
         allowed_tracks,
         allowed_target_statuses,
+        allowed_subtask_target_statuses,
     })
 }
 
@@ -1141,5 +1164,46 @@ fn remove_host_file(path: &Path) {
         && err.kind() != io::ErrorKind::NotFound
     {
         warn!(path = %path.display(), %err, "failed to remove MCP credential file");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use beamshift_core::board::TaskStatus;
+    use beamshift_core::ledger::ConversationId;
+    use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
+    use beamshift_core::project::ProjectId;
+
+    use super::{McpSigningKey, mint_jwt, verify_jwt};
+
+    #[test]
+    fn jwt_round_trip_preserves_subtask_target_statuses() -> Result<(), Box<dyn Error>> {
+        let key = McpSigningKey([7_u8; 32]);
+        let pm = McpPrincipal::for_role(
+            String::from("jti-pm"),
+            McpSubject::ManagerConversation(ConversationId::new(1)),
+            ProjectId::new("proj-1"),
+            McpRole::ProjectManager,
+            String::from("Project Manager"),
+        );
+        let token = mint_jwt(&key, &pm)?;
+        let decoded = verify_jwt(&key, token.as_str())?;
+        assert!(!decoded.allows_target_status(TaskStatus::Done));
+        assert!(decoded.allows_subtask_target_status(TaskStatus::Done));
+
+        let manual = McpPrincipal::for_role(
+            String::from("jti-manual"),
+            McpSubject::ManagerConversation(ConversationId::new(2)),
+            ProjectId::new("proj-1"),
+            McpRole::ManualSession,
+            String::from("Manual"),
+        );
+        let manual_token = mint_jwt(&key, &manual)?;
+        let decoded_manual = verify_jwt(&key, manual_token.as_str())?;
+        assert!(!decoded_manual.allows_target_status(TaskStatus::Done));
+        assert!(!decoded_manual.allows_subtask_target_status(TaskStatus::Done));
+        Ok(())
     }
 }

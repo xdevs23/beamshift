@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod attach_draft;
+#[cfg(test)]
+mod tests;
 mod types;
 
 use std::collections::HashMap;
@@ -22,7 +24,7 @@ use beamshift_core::board_evidence::{
 use beamshift_core::board_request::{NewTaskRequest, TaskRequestRejection, TaskRequestStatus};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal};
 use beamshift_daemon_protocol::client::DaemonClientError;
-use beamshift_store::{StoreError, TaskWriteRefusal};
+use beamshift_store::{SqliteStore, StoreError, TaskWriteRefusal};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tokio::task;
@@ -294,6 +296,7 @@ fn is_unexpected_store_error(err: &StoreError) -> bool {
             | StoreError::MilestoneNotFound { .. }
             | StoreError::TaskNotFound { .. }
             | StoreError::TaskWriteRefused(_)
+            | StoreError::BoardTransition(_)
             | StoreError::ParentTaskNotFound { .. }
             | StoreError::ParentCommentNotFound { .. }
             | StoreError::CannotNestSelf { .. }
@@ -418,6 +421,7 @@ fn format_store_error(err: &StoreError, formatter: &mut fmt::Formatter<'_>) -> f
         StoreError::CannotNestTaskWithChildren { .. } => {
             formatter.write_str("A task with sub-tasks cannot be nested.")
         }
+        StoreError::BoardTransition(refusal) => fmt::Display::fmt(refusal, formatter),
         _ => formatter.write_str("Board storage operation failed."),
     }
 }
@@ -470,19 +474,27 @@ pub async fn call_tool(
         return ToolInvocation::Result(ToolCallError::ToolNotAllowed(tool).into_tool_result());
     }
     let outcome = match tool {
-        BoardTool::GetOverview => handle_get_overview(context, principal, arguments).await,
-        BoardTool::GetTask => handle_get_task(context, principal, arguments).await,
-        BoardTool::CreateTask => handle_create_task(context, principal, arguments).await,
-        BoardTool::UpdateTask => handle_update_task(context, principal, arguments).await,
-        BoardTool::MoveTaskStatus => handle_move_task_status(context, principal, arguments).await,
-        BoardTool::AddComment => handle_add_comment(context, principal, arguments).await,
-        BoardTool::AddEvidence => handle_add_evidence(context, principal, arguments).await,
-        BoardTool::CreateRequest => handle_create_request(context, principal, arguments).await,
+        BoardTool::GetOverview => handle_get_overview(&context.store, principal, arguments).await,
+        BoardTool::GetTask => handle_get_task(&context.store, principal, arguments).await,
+        BoardTool::CreateTask => handle_create_task(&context.store, principal, arguments).await,
+        BoardTool::UpdateTask => handle_update_task(&context.store, principal, arguments).await,
+        BoardTool::MoveTaskStatus => {
+            handle_move_task_status(&context.store, principal, arguments).await
+        }
+        BoardTool::AddComment => handle_add_comment(&context.store, principal, arguments).await,
+        BoardTool::AddEvidence => handle_add_evidence(&context.store, principal, arguments).await,
+        BoardTool::CreateRequest => {
+            handle_create_request(&context.store, principal, arguments).await
+        }
         BoardTool::AttachDraft => {
             attach_draft::handle_attach_draft(context, principal, arguments).await
         }
-        BoardTool::CreateMilestone => handle_create_milestone(context, principal, arguments).await,
-        BoardTool::UpdateMilestone => handle_update_milestone(context, principal, arguments).await,
+        BoardTool::CreateMilestone => {
+            handle_create_milestone(&context.store, principal, arguments).await
+        }
+        BoardTool::UpdateMilestone => {
+            handle_update_milestone(&context.store, principal, arguments).await
+        }
     };
     ToolInvocation::Result(match outcome {
         Ok(result) => result,
@@ -491,7 +503,7 @@ pub async fn call_tool(
 }
 
 async fn handle_get_overview(
-    context: &ServerContext,
+    store: &Arc<SqliteStore>,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -506,7 +518,7 @@ async fn handle_get_overview(
     };
     let milestone_filter = args.milestone_id.map(MilestoneId::new);
 
-    let store = Arc::clone(&context.store);
+    let store = Arc::clone(store);
     let project_id = principal.project_id.clone();
     let board = run_store(move || store.load_board(&project_id)).await?;
     let keys = compute_task_keys(&board.tasks);
@@ -533,6 +545,8 @@ async fn handle_get_overview(
                     .unwrap_or_else(|| task.id.display_key()),
                 title: task.title.clone(),
                 status: task.status.as_str(),
+                stored_status: task.stored_status.map(TaskStatus::as_str),
+                paused_by_parent: task.paused_by_parent,
                 track: task.track.as_str(),
                 milestone_id: task.milestone_id.map(MilestoneId::as_i64),
                 parent_task_id: task.parent_task_id.map(TaskId::as_i64),
@@ -548,8 +562,24 @@ async fn handle_get_overview(
     encode_json_result(&OverviewOutput { milestones, tasks })
 }
 
+fn build_subtask_output(child: &Task, keys: &HashMap<TaskId, String>) -> SubtaskOutput {
+    SubtaskOutput {
+        id: child.id.as_i64(),
+        key: keys
+            .get(&child.id)
+            .cloned()
+            .unwrap_or_else(|| child.id.display_key()),
+        title: child.title.clone(),
+        status: child.status.as_str(),
+        stored_status: child.stored_status.map(TaskStatus::as_str),
+        paused_by_parent: child.paused_by_parent,
+        track: child.track.as_str(),
+        milestone_id: child.milestone_id.map(MilestoneId::as_i64),
+    }
+}
+
 async fn handle_get_task(
-    context: &ServerContext,
+    store: &Arc<SqliteStore>,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -557,7 +587,7 @@ async fn handle_get_task(
     let args: GetTaskArgs = parse_args(arguments)?;
     let task_id = TaskId::new(args.task_id);
 
-    let store = Arc::clone(&context.store);
+    let store = Arc::clone(store);
     let project_id = principal.project_id.clone();
     let board = run_store(move || store.load_board(&project_id)).await?;
     let keys = compute_task_keys(&board.tasks);
@@ -571,17 +601,7 @@ async fn handle_get_task(
         .tasks
         .iter()
         .filter(|candidate| candidate.parent_task_id == Some(task_id))
-        .map(|child| SubtaskOutput {
-            id: child.id.as_i64(),
-            key: keys
-                .get(&child.id)
-                .cloned()
-                .unwrap_or_else(|| child.id.display_key()),
-            title: child.title.clone(),
-            status: child.status.as_str(),
-            track: child.track.as_str(),
-            milestone_id: child.milestone_id.map(MilestoneId::as_i64),
-        })
+        .map(|child| build_subtask_output(child, &keys))
         .collect();
     let relations = board
         .task_relations
@@ -641,6 +661,8 @@ async fn handle_get_task(
         title: task.title.clone(),
         description: task.description.clone(),
         status: task.status.as_str(),
+        stored_status: task.stored_status.map(TaskStatus::as_str),
+        paused_by_parent: task.paused_by_parent,
         track: task.track.as_str(),
         milestone_id: task.milestone_id.map(MilestoneId::as_i64),
         parent_task_id: task.parent_task_id.map(TaskId::as_i64),
@@ -657,7 +679,7 @@ async fn handle_get_task(
 }
 
 async fn handle_create_task(
-    context: &ServerContext,
+    store: &Arc<SqliteStore>,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -676,24 +698,36 @@ async fn handle_create_task(
     if !principal.allows_track(track) {
         return Err(ToolCallError::TrackNotAllowedForCreate(track));
     }
-    let status = match args.status.as_deref() {
-        Some(raw) => parse_status(raw)?,
-        None => TaskStatus::Recorded,
+    let parent_task_id = args.parent_task_id.map(TaskId::new);
+    let status = if parent_task_id.is_some() {
+        let requested = args.status.as_deref().map(parse_status).transpose()?;
+        if !principal.allows_create_subtask(requested) {
+            return Err(ToolCallError::CreateStatusNotAllowed(
+                requested.unwrap_or(TaskStatus::Recorded),
+            ));
+        }
+        requested
+    } else {
+        let requested = match args.status.as_deref() {
+            Some(raw) => parse_status(raw)?,
+            None => TaskStatus::Recorded,
+        };
+        if !principal.allows_create_status(requested) {
+            return Err(ToolCallError::CreateStatusNotAllowed(requested));
+        }
+        Some(requested)
     };
-    if !principal.allows_create_status(status) {
-        return Err(ToolCallError::CreateStatusNotAllowed(status));
-    }
 
     let input = NewTask {
         project_id: principal.project_id.clone(),
-        parent_task_id: args.parent_task_id.map(TaskId::new),
+        parent_task_id,
         milestone_id: args.milestone_id.map(MilestoneId::new),
         title,
         description,
         status,
         track,
     };
-    let store = Arc::clone(&context.store);
+    let store = Arc::clone(store);
     let (created, rank) = run_store(move || {
         let task = store.create_task(&input)?;
         let rank = match task.parent_task_id {
@@ -708,7 +742,7 @@ async fn handle_create_task(
 }
 
 async fn handle_update_task(
-    context: &ServerContext,
+    store: &Arc<SqliteStore>,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -739,7 +773,7 @@ async fn handle_update_task(
         Some(raw) => {
             require_permission(principal, McpPermission::BoardTasksMoveStatus)?;
             let parsed = parse_status(raw)?;
-            if !principal.allows_target_status(parsed) {
+            if !principal.allows_any_target_status(parsed) {
                 return Err(ToolCallError::TargetStatusNotAllowed(parsed));
             }
             Some(parsed)
@@ -759,7 +793,7 @@ async fn handle_update_task(
     };
 
     let task_id = TaskId::new(args.task_id);
-    let guard = principal.task_write_guard(status.is_some());
+    let guard = principal.task_write_guard(status.is_some() || args.parent_task_id.is_changed());
     let patch = TaskPatch {
         title,
         description,
@@ -768,7 +802,7 @@ async fn handle_update_task(
         milestone_id: args.milestone_id.into_field_patch(MilestoneId::new),
         parent_task_id: args.parent_task_id.into_field_patch(TaskId::new),
     };
-    let store = Arc::clone(&context.store);
+    let store = Arc::clone(store);
     let (updated, rank) = run_store(move || {
         let updated = store.update_task(task_id, &patch, Some(&guard))?;
         let rank = match updated.parent_task_id {
@@ -783,14 +817,14 @@ async fn handle_update_task(
 }
 
 async fn handle_move_task_status(
-    context: &ServerContext,
+    store: &Arc<SqliteStore>,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
     require_permission(principal, McpPermission::BoardTasksMoveStatus)?;
     let args: MoveTaskStatusArgs = parse_args(arguments)?;
     let status = parse_status(&args.status)?;
-    if !principal.allows_target_status(status) {
+    if !principal.allows_any_target_status(status) {
         return Err(ToolCallError::TargetStatusNotAllowed(status));
     }
 
@@ -800,7 +834,7 @@ async fn handle_move_task_status(
         status: Some(status),
         ..TaskPatch::default()
     };
-    let store = Arc::clone(&context.store);
+    let store = Arc::clone(store);
     let (updated, rank) = run_store(move || {
         let updated = store.update_task(task_id, &patch, Some(&guard))?;
         let rank = match updated.parent_task_id {
@@ -815,7 +849,7 @@ async fn handle_move_task_status(
 }
 
 async fn handle_add_comment(
-    context: &ServerContext,
+    store: &Arc<SqliteStore>,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -836,7 +870,7 @@ async fn handle_add_comment(
     .map_err(ToolCallError::Comment)?;
     let task_id = TaskId::new(args.task_id);
     let guard = principal.task_write_guard(false);
-    let store = Arc::clone(&context.store);
+    let store = Arc::clone(store);
     let created =
         run_store(move || store.create_task_comment(task_id, &input, Some(&guard))).await?;
 
@@ -844,7 +878,7 @@ async fn handle_add_comment(
 }
 
 async fn handle_add_evidence(
-    context: &ServerContext,
+    store: &Arc<SqliteStore>,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -866,7 +900,7 @@ async fn handle_add_evidence(
     .map_err(ToolCallError::Evidence)?;
     let task_id = TaskId::new(args.task_id);
     let guard = principal.task_write_guard(false);
-    let store = Arc::clone(&context.store);
+    let store = Arc::clone(store);
     let created =
         run_store(move || store.create_task_evidence(task_id, &input, Some(&guard))).await?;
 
@@ -874,7 +908,7 @@ async fn handle_add_evidence(
 }
 
 async fn handle_create_request(
-    context: &ServerContext,
+    store: &Arc<SqliteStore>,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -885,7 +919,7 @@ async fn handle_create_request(
     let input = NewTaskRequest::new(&args.question, author).map_err(ToolCallError::Request)?;
     let task_id = TaskId::new(args.task_id);
     let guard = principal.task_write_guard(false);
-    let store = Arc::clone(&context.store);
+    let store = Arc::clone(store);
     let created =
         run_store(move || store.create_task_request(task_id, &input, Some(&guard))).await?;
 
@@ -893,7 +927,7 @@ async fn handle_create_request(
 }
 
 async fn handle_create_milestone(
-    context: &ServerContext,
+    store: &Arc<SqliteStore>,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -907,14 +941,14 @@ async fn handle_create_milestone(
         title,
         description,
     };
-    let store = Arc::clone(&context.store);
+    let store = Arc::clone(store);
     let created = run_store(move || store.create_milestone(&input)).await?;
 
     encode_json_result(&MilestoneOutput::from(&created))
 }
 
 async fn handle_update_milestone(
-    context: &ServerContext,
+    store: &Arc<SqliteStore>,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -938,7 +972,7 @@ async fn handle_update_milestone(
     let milestone_id = MilestoneId::new(args.milestone_id);
     let expected_project = principal.project_id.clone();
     let patch = MilestonePatch { title, description };
-    let store = Arc::clone(&context.store);
+    let store = Arc::clone(store);
     let updated =
         run_store(move || store.update_milestone(milestone_id, Some(&expected_project), &patch))
             .await?;

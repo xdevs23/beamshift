@@ -207,6 +207,8 @@ pub(crate) struct OverviewTaskOutput {
     pub key: String,
     pub title: String,
     pub status: &'static str,
+    pub stored_status: Option<&'static str>,
+    pub paused_by_parent: bool,
     pub track: &'static str,
     pub milestone_id: Option<i64>,
     pub parent_task_id: Option<i64>,
@@ -229,6 +231,8 @@ pub(crate) struct SubtaskOutput {
     pub key: String,
     pub title: String,
     pub status: &'static str,
+    pub stored_status: Option<&'static str>,
+    pub paused_by_parent: bool,
     pub track: &'static str,
     pub milestone_id: Option<i64>,
 }
@@ -393,6 +397,8 @@ pub(crate) struct TaskDetailOutput {
     pub title: String,
     pub description: String,
     pub status: &'static str,
+    pub stored_status: Option<&'static str>,
+    pub paused_by_parent: bool,
     pub track: &'static str,
     pub milestone_id: Option<i64>,
     pub parent_task_id: Option<i64>,
@@ -417,6 +423,8 @@ pub(crate) struct TaskMutationOutput {
     pub title: String,
     pub description: String,
     pub status: &'static str,
+    pub stored_status: Option<&'static str>,
+    pub paused_by_parent: bool,
     pub track: &'static str,
     pub milestone_id: Option<i64>,
     pub parent_task_id: Option<i64>,
@@ -432,6 +440,8 @@ impl TaskMutationOutput {
             title: task.title.clone(),
             description: task.description.clone(),
             status: task.status.as_str(),
+            stored_status: task.stored_status.map(TaskStatus::as_str),
+            paused_by_parent: task.paused_by_parent,
             track: task.track.as_str(),
             milestone_id: task.milestone_id.map(MilestoneId::as_i64),
             parent_task_id: task.parent_task_id.map(TaskId::as_i64),
@@ -449,7 +459,7 @@ fn allowed_target_status_names(principal: &McpPrincipal) -> Vec<&'static str> {
     TaskStatus::ALL
         .iter()
         .copied()
-        .filter(|&status| principal.allows_target_status(status))
+        .filter(|&status| principal.allows_any_target_status(status))
         .map(TaskStatus::as_str)
         .collect()
 }

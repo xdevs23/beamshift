@@ -177,7 +177,7 @@ pub(super) fn resolve_project_dir(project: &Project) -> Option<PathBuf> {
 
 pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -> String {
     let mut prompt = String::from(
-        "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. Do not run host commands or launch subagents.",
+        "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. You may mark subtasks done after review; top-level tasks remain user-confirmed. Do not run host commands or launch subagents.",
     );
     if has_project_dir {
         prompt.push_str(

@@ -572,4 +572,63 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(20),
+        name: "subtask_nullable_stored_status",
+        sql: "CREATE TEMP TABLE _tasks_seq_backup (
+            seq INTEGER NOT NULL
+        ) STRICT;
+        INSERT INTO _tasks_seq_backup (seq)
+        SELECT MAX(seq) FROM (
+            SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'tasks'), 0) AS seq
+            UNION ALL
+            SELECT COALESCE((SELECT MAX(id) FROM tasks), 0) AS seq
+        );
+        CREATE TABLE tasks_next (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            parent_task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+            milestone_id INTEGER REFERENCES milestones(id) ON DELETE SET NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            status TEXT,
+            track TEXT NOT NULL DEFAULT 'manual' CHECK (track IN ('manual', 'orchestrated')),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            CHECK (parent_task_id IS NULL OR parent_task_id <> id),
+            CHECK (
+                status IS NULL
+                OR (parent_task_id IS NULL AND status IN ('recorded', 'ready', 'in_progress', 'in_review', 'done'))
+                OR (parent_task_id IS NOT NULL AND status IN ('in_progress', 'in_review', 'done'))
+            )
+        ) STRICT;
+        INSERT INTO tasks_next (
+            id, project_id, parent_task_id, milestone_id, title, description, status, track, created_at, updated_at
+        )
+        SELECT
+            id,
+            project_id,
+            parent_task_id,
+            milestone_id,
+            title,
+            description,
+            CASE
+                WHEN parent_task_id IS NOT NULL AND status IN ('recorded', 'ready') THEN NULL
+                ELSE status
+            END,
+            track,
+            created_at,
+            updated_at
+        FROM tasks;
+        DROP TABLE tasks;
+        ALTER TABLE tasks_next RENAME TO tasks;
+        DELETE FROM sqlite_sequence WHERE name = 'tasks';
+        INSERT INTO sqlite_sequence (name, seq)
+        SELECT 'tasks', seq FROM _tasks_seq_backup WHERE seq > 0;
+        DROP TABLE _tasks_seq_backup;
+        CREATE INDEX idx_tasks_project ON tasks(project_id);
+        CREATE INDEX idx_tasks_milestone ON tasks(milestone_id);
+        CREATE INDEX idx_tasks_parent ON tasks(parent_task_id);",
+        disables_foreign_keys: true,
+    },
 ];

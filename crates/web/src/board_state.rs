@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    BoardDraftRecord, BoardSnapshot, MilestoneRecord, PatchField, StatusBuckets, TaskCommentRecord,
-    TaskEvidenceRecord, TaskRecord, TaskRequestRecord, TaskRequestStatusWire, TaskSnippetRecord,
-    TaskStatusWire, TaskTrackWire, UpdateTaskRequest,
+    BoardDraftRecord, BoardSnapshot, MilestoneRecord, PatchField, StatusBuckets, SubTaskRecord,
+    TaskCommentRecord, TaskEvidenceRecord, TaskRecord, TaskRequestRecord, TaskRequestStatusWire,
+    TaskSnippetRecord, TaskStatusWire, TaskTrackWire, UpdateTaskRequest,
 };
 use leptos::prelude::*;
 
@@ -244,6 +244,16 @@ impl TaskQuery {
     }
 }
 
+pub const fn subtask_counts_as_done(subtask: &SubTaskRecord) -> bool {
+    matches!(subtask.status, TaskStatusWire::Done)
+        || matches!(subtask.stored_status, Some(TaskStatusWire::Done))
+}
+
+pub fn has_paused_subtasks(parent_status: TaskStatusWire, subtasks: &[SubTaskRecord]) -> bool {
+    parent_status == TaskStatusWire::Recorded
+        && subtasks.iter().any(|subtask| subtask.paused_by_parent)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardView {
     pub key: String,
@@ -251,6 +261,7 @@ pub struct CardView {
     pub status: TaskStatusWire,
     pub track: TaskTrackWire,
     pub subtasks_done: Vec<bool>,
+    pub subtasks_paused: bool,
     pub links: CardLinks,
     pub quote_count: usize,
     pub open_request_count: usize,
@@ -272,11 +283,8 @@ pub fn build_cards(snapshot: Option<&BoardSnapshot>) -> HashMap<i64, CardView> {
                     title: task.title.clone(),
                     status,
                     track: task.track,
-                    subtasks_done: task
-                        .subtasks
-                        .iter()
-                        .map(|subtask| subtask.status == TaskStatusWire::Done)
-                        .collect(),
+                    subtasks_done: task.subtasks.iter().map(subtask_counts_as_done).collect(),
+                    subtasks_paused: has_paused_subtasks(status, &task.subtasks),
                     quote_count: indices.snippets.for_card(task).count(),
                     open_request_count: indices
                         .requests
@@ -538,6 +546,7 @@ pub enum BoardMenu {
     PhoneFilter,
     PhoneCreate,
     InspectorMilestone,
+    InspectorSubtaskStatus(i64),
     InspectorRelationTarget,
     InspectorMilestoneDependency,
     InspectorQuoteTarget,

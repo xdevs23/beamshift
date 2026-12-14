@@ -18,6 +18,30 @@ const JSONRPC_VERSION: &str = "2.0";
 const PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 
+const BOARD_WORKFLOW_INSTRUCTIONS: &str = "\
+Beamshift Board Workflow Guide
+
+Statuses: recorded, ready, in_progress, in_review, done.
+
+Subtask status derivation:
+- Every task payload returns its effective `status`, its backing `stored_status`, and `paused_by_parent`.
+- Top-level tasks derive `status` from `stored_status` (`null` derives to `recorded`, e.g. after promoting an untouched subtask).
+- Subtasks start with `stored_status: null` (inheriting from their parent) and never store `recorded` or `ready`.
+- While a parent is `recorded`, every subtask has effective `status: recorded`; any prior `stored_status` (`in_progress`, `in_review`, `done`) is preserved untouched with `paused_by_parent: true`.
+- While a parent is `ready`, every subtask has effective `status: ready`.
+- While a parent is `in_progress`, subtasks with `stored_status: null` have effective `status: ready`; subtasks with stored work resume their stored status.
+
+Transition rules:
+- Create subtasks under parents in `recorded`, `ready`, or `in_progress` (omit `status` so they inherit from the parent).
+- Subtasks can only change status (`ready`, `in_progress`, `in_review`, or `done` where permitted) while their parent task is `in_progress`. Moving a subtask back to `ready` clears `stored_status` to `null`.
+- Never set a subtask directly to `recorded`; shelve the parent task instead.
+- A parent task cannot move to `in_review` or `done` until every subtask is `done`.
+- A parent task with any started or completed subtask (`stored_status != null`) cannot move back to `ready`; keep it `in_progress` or move it to `recorded` to shelve it.
+
+Role permissions:
+- Top-level tasks can move between `ready`, `in_progress`, and `in_review` via MCP; only the user marks top-level tasks `done`.
+- Subtasks can be marked `done` (or reopened while the parent is `in_progress`) by the Project Manager and the user. Manual session and orchestrated agents move subtasks up to `in_review`.";
+
 const JSONRPC_PARSE_ERROR: i32 = -32700;
 const JSONRPC_INVALID_REQUEST: i32 = -32600;
 const JSONRPC_METHOD_NOT_FOUND: i32 = -32601;
@@ -65,6 +89,7 @@ struct InitializeResult {
     protocol_version: &'static str,
     capabilities: ServerCapabilities,
     server_info: ServerInfo,
+    instructions: &'static str,
 }
 
 #[derive(Serialize)]
@@ -170,6 +195,7 @@ pub async fn handle_post(
                         name: "beamshift",
                         version: env!("CARGO_PKG_VERSION"),
                     },
+                    instructions: BOARD_WORKFLOW_INSTRUCTIONS,
                 },
             )
         }
@@ -264,4 +290,51 @@ fn rpc_error(id: Value, code: i32, message: impl Into<String>) -> Response {
         }),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use serde::Deserialize;
+
+    use super::{
+        BOARD_WORKFLOW_INSTRUCTIONS, DEFAULT_PROTOCOL_VERSION, InitializeResult,
+        ServerCapabilities, ServerInfo, ToolsCapability,
+    };
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DecodedInitialize {
+        protocol_version: String,
+        instructions: String,
+    }
+
+    #[test]
+    fn initialize_result_includes_concise_board_workflow_instructions() -> Result<(), Box<dyn Error>>
+    {
+        let payload = InitializeResult {
+            protocol_version: DEFAULT_PROTOCOL_VERSION,
+            capabilities: ServerCapabilities {
+                tools: ToolsCapability {
+                    list_changed: false,
+                },
+            },
+            server_info: ServerInfo {
+                name: "beamshift",
+                version: env!("CARGO_PKG_VERSION"),
+            },
+            instructions: BOARD_WORKFLOW_INSTRUCTIONS,
+        };
+        let encoded = serde_json::to_string(&payload)?;
+        let decoded: DecodedInitialize = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded.protocol_version, DEFAULT_PROTOCOL_VERSION);
+        assert!(decoded.instructions.contains("stored_status"));
+        assert!(decoded.instructions.contains("paused_by_parent"));
+        assert!(decoded.instructions.contains("Project Manager"));
+        assert!(decoded.instructions.contains("in_progress"));
+        let line_count = decoded.instructions.lines().count();
+        assert!((15..=30).contains(&line_count));
+        Ok(())
+    }
 }

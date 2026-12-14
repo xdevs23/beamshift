@@ -103,6 +103,17 @@ impl TaskStatus {
         }
     }
 
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Recorded => "Recorded",
+            Self::Ready => "Ready",
+            Self::InProgress => "In progress",
+            Self::InReview => "In review",
+            Self::Done => "Done",
+        }
+    }
+
     const fn sort_rank(self) -> u8 {
         match self {
             Self::Recorded => 0,
@@ -393,6 +404,36 @@ pub struct MilestonePatch {
     pub description: Option<String>,
 }
 
+#[must_use]
+pub const fn derive_effective_status(
+    stored: Option<TaskStatus>,
+    parent_effective: Option<TaskStatus>,
+) -> TaskStatus {
+    match parent_effective {
+        None => match stored {
+            Some(status) => status,
+            None => TaskStatus::Recorded,
+        },
+        Some(TaskStatus::Recorded) => TaskStatus::Recorded,
+        Some(TaskStatus::Ready) => TaskStatus::Ready,
+        Some(TaskStatus::InProgress | TaskStatus::InReview | TaskStatus::Done) => match stored {
+            Some(status) => status,
+            None => TaskStatus::Ready,
+        },
+    }
+}
+
+#[must_use]
+pub const fn is_paused_by_parent(
+    stored: Option<TaskStatus>,
+    parent_effective: Option<TaskStatus>,
+) -> bool {
+    matches!(
+        parent_effective,
+        Some(TaskStatus::Recorded | TaskStatus::Ready)
+    ) && stored.is_some()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub id: TaskId,
@@ -402,12 +443,19 @@ pub struct Task {
     pub title: String,
     pub description: String,
     pub status: TaskStatus,
+    pub stored_status: Option<TaskStatus>,
+    pub paused_by_parent: bool,
     pub track: TaskTrack,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 impl Task {
+    #[must_use]
+    pub const fn is_subtask(&self) -> bool {
+        self.parent_task_id.is_some()
+    }
+
     #[must_use]
     pub fn display_key_with_rank(&self, rank: Option<usize>) -> String {
         match (self.parent_task_id, rank) {
@@ -422,6 +470,9 @@ pub struct TaskWriteGuard {
     pub project_id: ProjectId,
     pub allowed_tracks: BTreeSet<TaskTrack>,
     pub allowed_source_statuses: Option<BTreeSet<TaskStatus>>,
+    pub allowed_subtask_source_statuses: Option<BTreeSet<TaskStatus>>,
+    pub allowed_target_statuses: Option<BTreeSet<TaskStatus>>,
+    pub allowed_subtask_target_statuses: Option<BTreeSet<TaskStatus>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -437,7 +488,7 @@ pub struct NewTask {
     pub milestone_id: Option<MilestoneId>,
     pub title: String,
     pub description: String,
-    pub status: TaskStatus,
+    pub status: Option<TaskStatus>,
     pub track: TaskTrack,
 }
 
@@ -739,4 +790,99 @@ pub trait BoardStore: Send + Sync {
     ) -> Result<TaskRequest, Self::Error>;
 
     fn delete_task_request(&self, id: TaskRequestId) -> Result<bool, Self::Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TaskStatus, derive_effective_status, is_paused_by_parent};
+
+    #[test]
+    fn derive_effective_status_covers_top_level_and_subtask_matrix() {
+        for &status in TaskStatus::ALL {
+            assert_eq!(derive_effective_status(Some(status), None), status);
+        }
+        assert_eq!(derive_effective_status(None, None), TaskStatus::Recorded);
+
+        for stored in [
+            None,
+            Some(TaskStatus::InProgress),
+            Some(TaskStatus::InReview),
+            Some(TaskStatus::Done),
+        ] {
+            assert_eq!(
+                derive_effective_status(stored, Some(TaskStatus::Recorded)),
+                TaskStatus::Recorded
+            );
+            assert_eq!(
+                derive_effective_status(stored, Some(TaskStatus::Ready)),
+                TaskStatus::Ready
+            );
+        }
+
+        for parent in [
+            TaskStatus::InProgress,
+            TaskStatus::InReview,
+            TaskStatus::Done,
+        ] {
+            assert_eq!(
+                derive_effective_status(None, Some(parent)),
+                TaskStatus::Ready
+            );
+            assert_eq!(
+                derive_effective_status(Some(TaskStatus::InProgress), Some(parent)),
+                TaskStatus::InProgress
+            );
+            assert_eq!(
+                derive_effective_status(Some(TaskStatus::InReview), Some(parent)),
+                TaskStatus::InReview
+            );
+            assert_eq!(
+                derive_effective_status(Some(TaskStatus::Done), Some(parent)),
+                TaskStatus::Done
+            );
+        }
+    }
+
+    #[test]
+    fn paused_by_parent_follows_parent_status_structurally() {
+        for &status in TaskStatus::ALL {
+            assert!(!is_paused_by_parent(Some(status), None));
+        }
+        assert!(!is_paused_by_parent(None, None));
+
+        for parent in [TaskStatus::Recorded, TaskStatus::Ready] {
+            assert!(!is_paused_by_parent(None, Some(parent)));
+            for stored in [
+                TaskStatus::InProgress,
+                TaskStatus::InReview,
+                TaskStatus::Done,
+            ] {
+                assert!(is_paused_by_parent(Some(stored), Some(parent)));
+            }
+        }
+
+        for parent in [
+            TaskStatus::InProgress,
+            TaskStatus::InReview,
+            TaskStatus::Done,
+        ] {
+            assert!(!is_paused_by_parent(None, Some(parent)));
+            for stored in [
+                TaskStatus::InProgress,
+                TaskStatus::InReview,
+                TaskStatus::Done,
+            ] {
+                assert!(!is_paused_by_parent(Some(stored), Some(parent)));
+            }
+        }
+    }
+
+    #[test]
+    fn task_status_display_label_covers_all_variants() {
+        assert_eq!(TaskStatus::Recorded.display_label(), "Recorded");
+        assert_eq!(TaskStatus::Ready.display_label(), "Ready");
+        assert_eq!(TaskStatus::InProgress.display_label(), "In progress");
+        assert_eq!(TaskStatus::InReview.display_label(), "In review");
+        assert_eq!(TaskStatus::Done.display_label(), "Done");
+    }
 }

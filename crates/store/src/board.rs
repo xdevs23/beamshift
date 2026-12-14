@@ -6,7 +6,7 @@ use beamshift_core::board::{
     BoardStore, DeletedTask, FieldPatch, Milestone, MilestoneDependency, MilestoneDependencyId,
     MilestoneId, MilestonePatch, NewMilestone, NewMilestoneDependency, NewTask, NewTaskRelation,
     ProjectBoard, Task, TaskId, TaskPatch, TaskRelation, TaskRelationId, TaskStatus, TaskTrack,
-    TaskWriteGuard,
+    TaskWriteGuard, derive_effective_status, is_paused_by_parent,
 };
 use beamshift_core::board_comment::{NewTaskComment, TaskComment, TaskCommentId};
 use beamshift_core::board_draft::{BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft};
@@ -34,7 +34,10 @@ use crate::board_requests::{
     insert_task_request, query_task_requests, remove_task_request, update_task_request_resolution,
 };
 use crate::board_snippets::{insert_task_snippet, query_task_snippets, remove_task_snippet};
-use crate::{SqliteStore, StoreError, StoredValueError, TaskWriteRefusal, unix_millis_now};
+use crate::{
+    BoardTransitionError, SqliteStore, StoreError, StoredValueError, TaskWriteRefusal,
+    unix_millis_now,
+};
 
 impl BoardStore for SqliteStore {
     type Error = StoreError;
@@ -162,13 +165,34 @@ impl BoardStore for SqliteStore {
         self.transact(move |transaction| {
             ensure_project_exists(transaction, &input.project_id)?;
 
-            let parent_milestone = match input.parent_task_id {
-                Some(parent_id) => {
+            let (parent_milestone, stored_status, effective_status, paused_by_parent) =
+                if let Some(parent_id) = input.parent_task_id {
                     let parent = fetch_parent_candidate(transaction, &input.project_id, parent_id)?;
-                    parent.milestone_id
-                }
-                None => None,
-            };
+                    if matches!(parent.status, TaskStatus::InReview | TaskStatus::Done) {
+                        return Err(BoardTransitionError::CannotCreateSubtaskUnderParentStatus {
+                            parent_task_id: parent_id,
+                            parent_status: parent.status,
+                        }
+                        .into());
+                    }
+                    match input.status {
+                        None | Some(TaskStatus::Recorded | TaskStatus::Ready) => {}
+                        Some(status) => {
+                            return Err(BoardTransitionError::SubtaskInitialStatusNotAllowed {
+                                status,
+                            }
+                            .into());
+                        }
+                    }
+                    let effective = derive_effective_status(None, Some(parent.status));
+                    let paused = is_paused_by_parent(None, Some(parent.status));
+                    (parent.milestone_id, None, effective, paused)
+                } else {
+                    let concrete = input.status.unwrap_or(TaskStatus::Recorded);
+                    let effective = derive_effective_status(Some(concrete), None);
+                    let paused = is_paused_by_parent(Some(concrete), None);
+                    (None, Some(concrete), effective, paused)
+                };
 
             let resolved_milestone = match input.milestone_id {
                 Some(mid) => {
@@ -191,7 +215,7 @@ impl BoardStore for SqliteStore {
                         resolved_milestone.map(MilestoneId::as_i64),
                         input.title.as_str(),
                         input.description.as_str(),
-                        input.status.as_str(),
+                        stored_status.map(TaskStatus::as_str),
                         input.track.as_str(),
                         now,
                         now,
@@ -217,7 +241,9 @@ impl BoardStore for SqliteStore {
                 milestone_id: resolved_milestone,
                 title: input.title,
                 description: input.description,
-                status: input.status,
+                status: effective_status,
+                stored_status,
+                paused_by_parent,
                 track: input.track,
                 created_at: now,
                 updated_at: now,
@@ -442,6 +468,19 @@ enum InheritedMilestone {
     FromParent(Option<MilestoneId>),
 }
 
+struct ParentResolution {
+    next_parent: Option<TaskId>,
+    parent_status: Option<TaskStatus>,
+    milestone_hint: InheritedMilestone,
+}
+
+struct StatusResolution {
+    effective: TaskStatus,
+    stored: Option<TaskStatus>,
+    paused_by_parent: bool,
+    write_column: bool,
+}
+
 fn apply_task_update(
     transaction: &Transaction<'_>,
     id: TaskId,
@@ -450,21 +489,57 @@ fn apply_task_update(
     now: i64,
 ) -> Result<Task, StoreError> {
     let existing = fetch_task(transaction, id)?;
+    let changes_status_or_parent =
+        patch.status.is_some() || !matches!(patch.parent_task_id, FieldPatch::Unchanged);
     if let Some(guard) = guard {
-        enforce_task_write_guard(&existing, guard, patch.status)?;
+        enforce_task_write_guard_access(&existing, guard, patch.status)?;
     }
     let previous_milestone = existing.milestone_id;
-    let (next_parent, parent_milestone_hint) =
-        resolve_parent_patch(transaction, &existing, &patch)?;
-    let inherited_milestone = matches!(parent_milestone_hint, InheritedMilestone::FromParent(_));
-    let next_milestone =
-        resolve_milestone_patch(transaction, &existing, &patch, parent_milestone_hint)?;
+    let parent_resolution = resolve_parent_patch(transaction, &existing, &patch)?;
+    if let Some(guard) = guard
+        && let Some(target_status) = patch.status
+    {
+        enforce_task_write_guard_target(
+            &existing,
+            parent_resolution.next_parent.is_some(),
+            guard,
+            target_status,
+        )?;
+    }
+    let inherited_milestone = matches!(
+        parent_resolution.milestone_hint,
+        InheritedMilestone::FromParent(_)
+    );
+    let next_milestone = resolve_milestone_patch(
+        transaction,
+        &existing,
+        &patch,
+        parent_resolution.milestone_hint,
+    )?;
+    let status_resolution = resolve_status_transition(
+        transaction,
+        &existing,
+        &patch,
+        parent_resolution.next_parent,
+        parent_resolution.parent_status,
+    )?;
+    if let Some(guard) = guard
+        && changes_status_or_parent
+    {
+        enforce_task_write_guard_target(
+            &existing,
+            parent_resolution.next_parent.is_some(),
+            guard,
+            status_resolution.effective,
+        )?;
+    }
     let (sql, values, next_task) = build_task_update_query(
         existing,
         patch,
-        next_parent,
+        parent_resolution.next_parent,
         next_milestone,
         inherited_milestone,
+        &status_resolution,
         now,
     );
 
@@ -478,7 +553,7 @@ fn apply_task_update(
         return Err(StoreError::TaskNotFound { id: id.as_i64() });
     }
 
-    if next_parent.is_none() && next_milestone != previous_milestone {
+    if parent_resolution.next_parent.is_none() && next_milestone != previous_milestone {
         let children_synced = transaction
             .execute(
                 "UPDATE tasks
@@ -505,10 +580,24 @@ fn resolve_parent_patch(
     transaction: &Transaction<'_>,
     existing: &Task,
     patch: &TaskPatch,
-) -> Result<(Option<TaskId>, InheritedMilestone), StoreError> {
+) -> Result<ParentResolution, StoreError> {
     match patch.parent_task_id {
-        FieldPatch::Unchanged => Ok((existing.parent_task_id, InheritedMilestone::Unchanged)),
-        FieldPatch::Clear => Ok((None, InheritedMilestone::Unchanged)),
+        FieldPatch::Unchanged => {
+            let parent_status = match existing.parent_task_id {
+                Some(parent_id) => Some(fetch_task(transaction, parent_id)?.status),
+                None => None,
+            };
+            Ok(ParentResolution {
+                next_parent: existing.parent_task_id,
+                parent_status,
+                milestone_hint: InheritedMilestone::Unchanged,
+            })
+        }
+        FieldPatch::Clear => Ok(ParentResolution {
+            next_parent: None,
+            parent_status: None,
+            milestone_hint: InheritedMilestone::Unchanged,
+        }),
         FieldPatch::Set(new_parent) => {
             if new_parent == existing.id {
                 return Err(StoreError::CannotNestSelf {
@@ -521,12 +610,266 @@ fn resolve_parent_patch(
                     id: existing.id.as_i64(),
                 });
             }
-            Ok((
-                Some(new_parent),
-                InheritedMilestone::FromParent(parent.milestone_id),
-            ))
+            Ok(ParentResolution {
+                next_parent: Some(new_parent),
+                parent_status: Some(parent.status),
+                milestone_hint: InheritedMilestone::FromParent(parent.milestone_id),
+            })
         }
     }
+}
+
+enum SubtaskTargetStored {
+    Inherit,
+    Explicit(TaskStatus),
+}
+
+impl SubtaskTargetStored {
+    const fn from_target(target: TaskStatus) -> Option<Self> {
+        match target {
+            TaskStatus::Recorded => None,
+            TaskStatus::Ready => Some(Self::Inherit),
+            TaskStatus::InProgress | TaskStatus::InReview | TaskStatus::Done => {
+                Some(Self::Explicit(target))
+            }
+        }
+    }
+
+    const fn into_option(self) -> Option<TaskStatus> {
+        match self {
+            Self::Inherit => None,
+            Self::Explicit(status) => Some(status),
+        }
+    }
+}
+
+fn resolve_status_transition(
+    transaction: &Transaction<'_>,
+    existing: &Task,
+    patch: &TaskPatch,
+    next_parent: Option<TaskId>,
+    parent_status: Option<TaskStatus>,
+) -> Result<StatusResolution, StoreError> {
+    match (existing.parent_task_id, next_parent) {
+        (Some(_), None) => Ok(resolve_promote_status(existing, patch.status)),
+        (None, None) => resolve_top_level_status_transition(transaction, existing, patch.status),
+        (Some(parent_id), Some(target_parent)) if parent_id == target_parent => {
+            resolve_subtask_status_transition(existing, parent_id, parent_status, patch.status)
+        }
+        (_, Some(target_parent)) => {
+            resolve_reparent_status_transition(existing, target_parent, parent_status, patch.status)
+        }
+    }
+}
+
+fn resolve_promote_status(existing: &Task, requested: Option<TaskStatus>) -> StatusResolution {
+    match requested {
+        Some(target) => StatusResolution {
+            effective: target,
+            stored: Some(target),
+            paused_by_parent: false,
+            write_column: true,
+        },
+        None => StatusResolution {
+            effective: derive_effective_status(existing.stored_status, None),
+            stored: existing.stored_status,
+            paused_by_parent: false,
+            write_column: false,
+        },
+    }
+}
+
+fn resolve_top_level_status_transition(
+    transaction: &Transaction<'_>,
+    existing: &Task,
+    requested: Option<TaskStatus>,
+) -> Result<StatusResolution, StoreError> {
+    let Some(target) = requested else {
+        return Ok(StatusResolution {
+            effective: existing.status,
+            stored: existing.stored_status,
+            paused_by_parent: false,
+            write_column: false,
+        });
+    };
+    if target == TaskStatus::Ready {
+        let active_count = count_active_subtasks(transaction, existing.id)?;
+        if active_count > 0 {
+            return Err(
+                BoardTransitionError::ParentCannotMoveToReadyWithActiveSubtasks {
+                    task_id: existing.id,
+                    active_count,
+                }
+                .into(),
+            );
+        }
+    } else if matches!(target, TaskStatus::InReview | TaskStatus::Done) {
+        let incomplete_count = count_incomplete_subtasks(transaction, existing.id)?;
+        if incomplete_count > 0 {
+            return Err(
+                BoardTransitionError::ParentCannotCompleteWithIncompleteSubtasks {
+                    task_id: existing.id,
+                    target_status: target,
+                    incomplete_count,
+                }
+                .into(),
+            );
+        }
+    }
+    Ok(StatusResolution {
+        effective: target,
+        stored: Some(target),
+        paused_by_parent: false,
+        write_column: true,
+    })
+}
+
+fn resolve_subtask_status_transition(
+    existing: &Task,
+    parent_id: TaskId,
+    parent_status: Option<TaskStatus>,
+    requested: Option<TaskStatus>,
+) -> Result<StatusResolution, StoreError> {
+    let Some(target) = requested else {
+        return Ok(StatusResolution {
+            effective: existing.status,
+            stored: existing.stored_status,
+            paused_by_parent: existing.paused_by_parent,
+            write_column: false,
+        });
+    };
+    let Some(target_stored) = SubtaskTargetStored::from_target(target) else {
+        return Err(BoardTransitionError::SubtaskCannotSetRecorded {
+            task_id: existing.id,
+        }
+        .into());
+    };
+    let p_status = parent_status.ok_or(StoreError::ParentTaskNotFound {
+        id: parent_id.as_i64(),
+    })?;
+    if p_status != TaskStatus::InProgress {
+        return Err(BoardTransitionError::SubtaskMoveRequiresParentInProgress {
+            task_id: existing.id,
+            parent_task_id: parent_id,
+            parent_status: p_status,
+        }
+        .into());
+    }
+    let next_stored = target_stored.into_option();
+    Ok(StatusResolution {
+        effective: derive_effective_status(next_stored, Some(p_status)),
+        stored: next_stored,
+        paused_by_parent: is_paused_by_parent(next_stored, Some(p_status)),
+        write_column: true,
+    })
+}
+
+fn resolve_reparent_status_transition(
+    existing: &Task,
+    target_parent: TaskId,
+    parent_status: Option<TaskStatus>,
+    requested: Option<TaskStatus>,
+) -> Result<StatusResolution, StoreError> {
+    let p_status = parent_status.ok_or(StoreError::ParentTaskNotFound {
+        id: target_parent.as_i64(),
+    })?;
+    if matches!(p_status, TaskStatus::InReview | TaskStatus::Done) {
+        return Err(BoardTransitionError::CannotNestIntoParentStatus {
+            task_id: existing.id,
+            parent_task_id: target_parent,
+            parent_status: p_status,
+        }
+        .into());
+    }
+    if let Some(target) = requested {
+        if target == TaskStatus::Recorded {
+            return Err(BoardTransitionError::SubtaskCannotSetRecorded {
+                task_id: existing.id,
+            }
+            .into());
+        }
+        if p_status != TaskStatus::InProgress {
+            return Err(BoardTransitionError::SubtaskMoveRequiresParentInProgress {
+                task_id: existing.id,
+                parent_task_id: target_parent,
+                parent_status: p_status,
+            }
+            .into());
+        }
+    }
+    let candidate = requested
+        .or(existing.stored_status)
+        .unwrap_or(existing.status);
+    let next_stored = match candidate {
+        TaskStatus::Recorded | TaskStatus::Ready => None,
+        TaskStatus::InProgress | TaskStatus::InReview | TaskStatus::Done => Some(candidate),
+    };
+    if p_status == TaskStatus::Ready && next_stored.is_some() {
+        return Err(BoardTransitionError::CannotNestActiveTaskUnderReadyParent {
+            task_id: existing.id,
+            parent_task_id: target_parent,
+            task_status: candidate,
+        }
+        .into());
+    }
+    Ok(StatusResolution {
+        effective: derive_effective_status(next_stored, Some(p_status)),
+        stored: next_stored,
+        paused_by_parent: is_paused_by_parent(next_stored, Some(p_status)),
+        write_column: true,
+    })
+}
+
+fn count_active_subtasks(
+    transaction: &Transaction<'_>,
+    parent_id: TaskId,
+) -> Result<usize, StoreError> {
+    let raw: i64 = transaction
+        .query_row(
+            "WITH RECURSIVE descendants(id, status) AS (
+                 SELECT id, status FROM tasks WHERE parent_task_id = ?1
+                 UNION ALL
+                 SELECT t.id, t.status FROM tasks t JOIN descendants d ON t.parent_task_id = d.id
+             )
+             SELECT COUNT(*) FROM descendants WHERE status IS NOT NULL;",
+            params![parent_id.as_i64()],
+            |row| row.get(0),
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "count_active_subtasks",
+            source,
+        })?;
+    usize::try_from(raw).map_err(|source| StoreError::InvalidCount {
+        operation: "count_active_subtasks",
+        raw,
+        source,
+    })
+}
+
+fn count_incomplete_subtasks(
+    transaction: &Transaction<'_>,
+    parent_id: TaskId,
+) -> Result<usize, StoreError> {
+    let raw: i64 = transaction
+        .query_row(
+            "WITH RECURSIVE descendants(id, status) AS (
+                 SELECT id, status FROM tasks WHERE parent_task_id = ?1
+                 UNION ALL
+                 SELECT t.id, t.status FROM tasks t JOIN descendants d ON t.parent_task_id = d.id
+             )
+             SELECT COUNT(*) FROM descendants WHERE status IS NULL OR status <> ?2;",
+            params![parent_id.as_i64(), TaskStatus::Done.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "count_incomplete_subtasks",
+            source,
+        })?;
+    usize::try_from(raw).map_err(|source| StoreError::InvalidCount {
+        operation: "count_incomplete_subtasks",
+        raw,
+        source,
+    })
 }
 
 fn resolve_milestone_patch(
@@ -597,6 +940,7 @@ fn build_task_update_query(
     next_parent: Option<TaskId>,
     next_milestone: Option<MilestoneId>,
     inherited_milestone: bool,
+    status_resolution: &StatusResolution,
     now: i64,
 ) -> (String, Vec<SqlValue>, Task) {
     let mut set_clauses: Vec<String> = Vec::new();
@@ -632,13 +976,14 @@ fn build_task_update_query(
         }
         None => existing.description,
     };
-    let next_status = match patch.status {
-        Some(status) => {
-            push_param("status", SqlValue::Text(status.as_str().to_owned()));
-            status
-        }
-        None => existing.status,
-    };
+    if status_resolution.write_column {
+        push_param(
+            "status",
+            status_resolution.stored.map_or(SqlValue::Null, |status| {
+                SqlValue::Text(status.as_str().to_owned())
+            }),
+        );
+    }
     let next_track = match patch.track {
         Some(track) => {
             push_param("track", SqlValue::Text(track.as_str().to_owned()));
@@ -656,7 +1001,9 @@ fn build_task_update_query(
         milestone_id: next_milestone,
         title: next_title,
         description: next_description,
-        status: next_status,
+        status: status_resolution.effective,
+        stored_status: status_resolution.stored,
+        paused_by_parent: status_resolution.paused_by_parent,
         track: next_track,
         created_at: existing.created_at,
         updated_at: now,
@@ -671,7 +1018,7 @@ pub(crate) fn ensure_task_writable(
 ) -> Result<(), StoreError> {
     let task = fetch_task(transaction, task_id)?;
     if let Some(guard) = guard {
-        enforce_task_write_guard(&task, guard, None)?;
+        enforce_task_write_guard_access(&task, guard, None)?;
     }
     Ok(())
 }
@@ -682,11 +1029,11 @@ pub(crate) fn fetch_guarded_task(
     guard: &TaskWriteGuard,
 ) -> Result<Task, StoreError> {
     let task = fetch_task(transaction, task_id)?;
-    enforce_task_write_guard(&task, guard, None)?;
+    enforce_task_write_guard_access(&task, guard, None)?;
     Ok(task)
 }
 
-fn enforce_task_write_guard(
+fn enforce_task_write_guard_access(
     task: &Task,
     guard: &TaskWriteGuard,
     target_status: Option<TaskStatus>,
@@ -703,7 +1050,15 @@ fn enforce_task_write_guard(
         }
         .into());
     }
-    if let Some(ref allowed_sources) = guard.allowed_source_statuses
+    let allowed_sources = if task.is_subtask() {
+        guard
+            .allowed_subtask_source_statuses
+            .as_ref()
+            .or(guard.allowed_source_statuses.as_ref())
+    } else {
+        guard.allowed_source_statuses.as_ref()
+    };
+    if let Some(allowed_sources) = allowed_sources
         && !allowed_sources.contains(&task.status)
     {
         return Err(match target_status {
@@ -716,6 +1071,33 @@ fn enforce_task_write_guard(
                 id: task.id.as_i64(),
                 status: task.status,
             },
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn enforce_task_write_guard_target(
+    task: &Task,
+    next_is_subtask: bool,
+    guard: &TaskWriteGuard,
+    target_status: TaskStatus,
+) -> Result<(), StoreError> {
+    let allowed_targets = if next_is_subtask {
+        guard
+            .allowed_subtask_target_statuses
+            .as_ref()
+            .or(guard.allowed_target_statuses.as_ref())
+    } else {
+        guard.allowed_target_statuses.as_ref()
+    };
+    if let Some(allowed_targets) = allowed_targets
+        && !allowed_targets.contains(&target_status)
+    {
+        return Err(TaskWriteRefusal::StatusTransitionNotAllowed {
+            id: task.id.as_i64(),
+            from: task.status,
+            to: target_status,
         }
         .into());
     }
@@ -792,10 +1174,11 @@ fn fetch_milestone(
 fn query_task_opt(connection: &Connection, id: TaskId) -> Result<Option<Task>, StoreError> {
     let raw = connection
         .query_row(
-            "SELECT id, project_id, parent_task_id, milestone_id, title, description, status,
-                    track, created_at, updated_at
-             FROM tasks
-             WHERE id = ?1;",
+            "SELECT t.id, t.project_id, t.parent_task_id, t.milestone_id, t.title, t.description,
+                    t.status, p.status, t.track, t.created_at, t.updated_at
+             FROM tasks t
+             LEFT JOIN tasks p ON p.id = t.parent_task_id
+             WHERE t.id = ?1;",
             params![id.as_i64()],
             read_raw_task_row,
         )
@@ -856,10 +1239,11 @@ fn fetch_parent_candidate(
 ) -> Result<Task, StoreError> {
     let raw = transaction
         .query_row(
-            "SELECT id, project_id, parent_task_id, milestone_id, title, description, status,
-                    track, created_at, updated_at
-             FROM tasks
-             WHERE id = ?1 AND project_id = ?2;",
+            "SELECT t.id, t.project_id, t.parent_task_id, t.milestone_id, t.title, t.description,
+                    t.status, p.status, t.track, t.created_at, t.updated_at
+             FROM tasks t
+             LEFT JOIN tasks p ON p.id = t.parent_task_id
+             WHERE t.id = ?1 AND t.project_id = ?2;",
             params![parent_id.as_i64(), project_id.as_str()],
             read_raw_task_row,
         )
@@ -932,11 +1316,12 @@ fn query_tasks(
 ) -> Result<Vec<Task>, StoreError> {
     let mut stmt = transaction
         .prepare(
-            "SELECT id, project_id, parent_task_id, milestone_id, title, description, status,
-                    track, created_at, updated_at
-             FROM tasks
-             WHERE project_id = ?1
-             ORDER BY id ASC;",
+            "SELECT t.id, t.project_id, t.parent_task_id, t.milestone_id, t.title, t.description,
+                    t.status, p.status, t.track, t.created_at, t.updated_at
+             FROM tasks t
+             LEFT JOIN tasks p ON p.id = t.parent_task_id
+             WHERE t.project_id = ?1
+             ORDER BY t.id ASC;",
         )
         .map_err(|source| StoreError::Query {
             operation: "prepare query_tasks",
@@ -966,7 +1351,8 @@ struct RawTaskRow {
     milestone_id: Option<i64>,
     title: String,
     description: String,
-    status: String,
+    status: Option<String>,
+    parent_status: Option<String>,
     track: String,
     created_at: i64,
     updated_at: i64,
@@ -992,25 +1378,67 @@ fn read_raw_task_row(row: &Row<'_>) -> rusqlite::Result<RawTaskRow> {
         title: row.get(4)?,
         description: row.get(5)?,
         status: row.get(6)?,
-        track: row.get(7)?,
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
+        parent_status: row.get(7)?,
+        track: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
     })
 }
 
 fn parse_raw_task(raw: RawTaskRow) -> Result<Task, StoreError> {
-    let status = TaskStatus::from_str(&raw.status)
-        .map_err(|_| StoredValueError::TaskStatus { raw: raw.status })?;
     let track = TaskTrack::from_str(&raw.track)
         .map_err(|_| StoredValueError::TaskTrack { raw: raw.track })?;
+    let parent_task_id = raw.parent_task_id.map(TaskId::new);
+    let (stored_status, parent_effective) = if parent_task_id.is_none() {
+        let stored = raw
+            .status
+            .map(|raw_status| {
+                TaskStatus::from_str(&raw_status)
+                    .map_err(|_| StoredValueError::TaskStatus { raw: raw_status })
+            })
+            .transpose()?;
+        (stored, None)
+    } else {
+        let stored = match raw.status {
+            None => None,
+            Some(raw_status) => {
+                let parsed = TaskStatus::from_str(&raw_status).map_err(|_| {
+                    StoredValueError::TaskStatus {
+                        raw: raw_status.clone(),
+                    }
+                })?;
+                if matches!(parsed, TaskStatus::Recorded | TaskStatus::Ready) {
+                    return Err(StoredValueError::SubtaskStatus {
+                        id: raw.id,
+                        raw: raw_status,
+                    }
+                    .into());
+                }
+                Some(parsed)
+            }
+        };
+        let parent_stored = raw
+            .parent_status
+            .map(|raw_parent| {
+                TaskStatus::from_str(&raw_parent)
+                    .map_err(|_| StoredValueError::TaskStatus { raw: raw_parent })
+            })
+            .transpose()?;
+        let parent_status = derive_effective_status(parent_stored, None);
+        (stored, Some(parent_status))
+    };
+    let status = derive_effective_status(stored_status, parent_effective);
+    let paused_by_parent = is_paused_by_parent(stored_status, parent_effective);
     Ok(Task {
         id: TaskId::new(raw.id),
         project_id: ProjectId::new(raw.project_id),
-        parent_task_id: raw.parent_task_id.map(TaskId::new),
+        parent_task_id,
         milestone_id: raw.milestone_id.map(MilestoneId::new),
         title: raw.title,
         description: raw.description,
         status,
+        stored_status,
+        paused_by_parent,
         track,
         created_at: raw.created_at,
         updated_at: raw.updated_at,

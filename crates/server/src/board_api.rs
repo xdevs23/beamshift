@@ -20,7 +20,7 @@ use beamshift_core::board::{
 };
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
 use beamshift_core::project::ProjectId;
-use beamshift_store::StoreError;
+use beamshift_store::{BoardTransitionError, StoreError};
 use tokio::task;
 use tracing::{error, warn};
 
@@ -113,11 +113,38 @@ impl BoardApiError {
                 format!("Task #{id} has sub-tasks and cannot be nested."),
             ),
             StoreError::BoardLink(refusal) => Self::from_board_link(refusal),
+            StoreError::BoardTransition(refusal) => Self::from_board_transition(refusal),
             other => {
                 error!(%other, "board storage operation failed");
                 Self::internal("Failed to persist board change.")
             }
         }
+    }
+
+    fn from_board_transition(refusal: &BoardTransitionError) -> Self {
+        let code = match refusal {
+            BoardTransitionError::ParentCannotMoveToReadyWithActiveSubtasks { .. } => {
+                "parent_has_active_subtasks"
+            }
+            BoardTransitionError::CannotNestActiveTaskUnderReadyParent { .. } => {
+                "cannot_nest_active_task_under_ready_parent"
+            }
+            BoardTransitionError::ParentCannotCompleteWithIncompleteSubtasks { .. } => {
+                "parent_has_incomplete_subtasks"
+            }
+            BoardTransitionError::SubtaskCannotSetRecorded { .. } => "subtask_cannot_set_recorded",
+            BoardTransitionError::SubtaskMoveRequiresParentInProgress { .. } => {
+                "parent_not_in_progress"
+            }
+            BoardTransitionError::CannotCreateSubtaskUnderParentStatus { .. }
+            | BoardTransitionError::CannotNestIntoParentStatus { .. } => {
+                "parent_cannot_accept_subtasks"
+            }
+            BoardTransitionError::SubtaskInitialStatusNotAllowed { .. } => {
+                "invalid_subtask_initial_status"
+            }
+        };
+        Self::conflict(code, refusal.to_string())
     }
 }
 
@@ -219,10 +246,7 @@ pub async fn create_task(
 ) -> Result<(StatusCode, Json<TaskRecord>), BoardApiError> {
     let title = validate_title(&payload.title)?;
     let description = validate_description(&payload.description)?;
-    let status = match payload.status {
-        Some(raw) => wire_to_status(raw)?,
-        None => TaskStatus::Recorded,
-    };
+    let status = payload.status.map(wire_to_status).transpose()?;
     let track = match payload.track {
         Some(raw) => wire_to_track(raw)?,
         None => TaskTrack::Manual,
@@ -430,10 +454,30 @@ fn task_to_record(task: Task, rank: Option<usize>) -> TaskRecord {
         title: task.title,
         description: task.description,
         status: status_to_wire(task.status),
+        stored_status: task.stored_status.map(status_to_wire),
+        paused_by_parent: task.paused_by_parent,
         track: track_to_wire(task.track),
         created_at: task.created_at,
         updated_at: task.updated_at,
         subtasks: Vec::new(),
+    }
+}
+
+fn subtask_to_record(parent_id: TaskId, rank: usize, child: Task) -> SubTaskRecord {
+    SubTaskRecord {
+        id: child.id.as_i64(),
+        key: TaskId::subtask_key(parent_id, rank),
+        parent_task_id: parent_id.as_i64(),
+        project_id: child.project_id.into_inner(),
+        milestone_id: child.milestone_id.map(MilestoneId::as_i64),
+        title: child.title,
+        description: child.description,
+        status: status_to_wire(child.status),
+        stored_status: child.stored_status.map(status_to_wire),
+        paused_by_parent: child.paused_by_parent,
+        track: track_to_wire(child.track),
+        created_at: child.created_at,
+        updated_at: child.updated_at,
     }
 }
 
@@ -503,19 +547,7 @@ fn build_board_snapshot(project_id: String, board: ProjectBoard) -> BoardSnapsho
             .unwrap_or_default()
             .into_iter()
             .enumerate()
-            .map(|(idx, child)| SubTaskRecord {
-                id: child.id.as_i64(),
-                key: TaskId::subtask_key(task.id, idx + 1),
-                parent_task_id: task.id.as_i64(),
-                project_id: child.project_id.into_inner(),
-                milestone_id: child.milestone_id.map(MilestoneId::as_i64),
-                title: child.title,
-                description: child.description,
-                status: status_to_wire(child.status),
-                track: track_to_wire(child.track),
-                created_at: child.created_at,
-                updated_at: child.updated_at,
-            })
+            .map(|(idx, child)| subtask_to_record(task.id, idx + 1, child))
             .collect();
 
         let status = task.status;
@@ -576,5 +608,144 @@ const fn evidence_kind_to_wire(kind: TaskEvidenceKind) -> TaskEvidenceKindWire {
         TaskEvidenceKind::File => TaskEvidenceKindWire::File,
         TaskEvidenceKind::Link => TaskEvidenceKindWire::Link,
         TaskEvidenceKind::Note => TaskEvidenceKindWire::Note,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use beamshift_contracts::TaskStatusWire;
+    use beamshift_core::board::{ProjectBoard, Task, TaskId, TaskStatus, TaskTrack};
+    use beamshift_core::project::ProjectId;
+    use beamshift_store::{BoardTransitionError, StoreError};
+
+    use super::{BoardApiError, build_board_snapshot};
+
+    #[test]
+    fn board_transition_errors_map_to_http_409_conflict() {
+        let cases = [
+            (
+                BoardTransitionError::ParentCannotMoveToReadyWithActiveSubtasks {
+                    task_id: TaskId::new(1),
+                    active_count: 1,
+                },
+                "parent_has_active_subtasks",
+            ),
+            (
+                BoardTransitionError::ParentCannotCompleteWithIncompleteSubtasks {
+                    task_id: TaskId::new(1),
+                    target_status: TaskStatus::Done,
+                    incomplete_count: 2,
+                },
+                "parent_has_incomplete_subtasks",
+            ),
+            (
+                BoardTransitionError::SubtaskCannotSetRecorded {
+                    task_id: TaskId::new(2),
+                },
+                "subtask_cannot_set_recorded",
+            ),
+            (
+                BoardTransitionError::SubtaskMoveRequiresParentInProgress {
+                    task_id: TaskId::new(2),
+                    parent_task_id: TaskId::new(1),
+                    parent_status: TaskStatus::Recorded,
+                },
+                "parent_not_in_progress",
+            ),
+            (
+                BoardTransitionError::CannotCreateSubtaskUnderParentStatus {
+                    parent_task_id: TaskId::new(1),
+                    parent_status: TaskStatus::InReview,
+                },
+                "parent_cannot_accept_subtasks",
+            ),
+            (
+                BoardTransitionError::SubtaskInitialStatusNotAllowed {
+                    status: TaskStatus::InProgress,
+                },
+                "invalid_subtask_initial_status",
+            ),
+            (
+                BoardTransitionError::CannotNestIntoParentStatus {
+                    task_id: TaskId::new(3),
+                    parent_task_id: TaskId::new(1),
+                    parent_status: TaskStatus::Done,
+                },
+                "parent_cannot_accept_subtasks",
+            ),
+            (
+                BoardTransitionError::CannotNestActiveTaskUnderReadyParent {
+                    task_id: TaskId::new(3),
+                    parent_task_id: TaskId::new(1),
+                    task_status: TaskStatus::InProgress,
+                },
+                "cannot_nest_active_task_under_ready_parent",
+            ),
+        ];
+
+        for (refusal, expected_code) in cases {
+            let api_error = BoardApiError::from_store(&StoreError::BoardTransition(refusal));
+            assert_eq!(api_error.status, StatusCode::CONFLICT);
+            assert_eq!(api_error.code, expected_code);
+            assert!(!api_error.message.is_empty());
+        }
+    }
+
+    #[test]
+    fn board_snapshot_exposes_effective_stored_and_paused_status() {
+        let project_id = ProjectId::new("proj-snap");
+        let board = ProjectBoard {
+            milestones: Vec::new(),
+            tasks: vec![
+                Task {
+                    id: TaskId::new(1),
+                    project_id: project_id.clone(),
+                    parent_task_id: None,
+                    milestone_id: None,
+                    title: String::from("Shelved Parent"),
+                    description: String::new(),
+                    status: TaskStatus::Recorded,
+                    stored_status: Some(TaskStatus::Recorded),
+                    paused_by_parent: false,
+                    track: TaskTrack::Manual,
+                    created_at: 1,
+                    updated_at: 1,
+                },
+                Task {
+                    id: TaskId::new(2),
+                    project_id: project_id.clone(),
+                    parent_task_id: Some(TaskId::new(1)),
+                    milestone_id: None,
+                    title: String::from("Paused Subtask"),
+                    description: String::new(),
+                    status: TaskStatus::Recorded,
+                    stored_status: Some(TaskStatus::InProgress),
+                    paused_by_parent: true,
+                    track: TaskTrack::Manual,
+                    created_at: 2,
+                    updated_at: 2,
+                },
+            ],
+            task_relations: Vec::new(),
+            milestone_dependencies: Vec::new(),
+            task_snippets: Vec::new(),
+            drafts: Vec::new(),
+            comments: Vec::new(),
+            evidence: Vec::new(),
+            requests: Vec::new(),
+        };
+
+        let snapshot = build_board_snapshot(project_id.into_inner(), board);
+        assert_eq!(snapshot.unassigned.recorded.len(), 1);
+        let parent = &snapshot.unassigned.recorded[0];
+        assert_eq!(parent.status, TaskStatusWire::Recorded);
+        assert_eq!(parent.stored_status, Some(TaskStatusWire::Recorded));
+        assert!(!parent.paused_by_parent);
+        assert_eq!(parent.subtasks.len(), 1);
+        let child = &parent.subtasks[0];
+        assert_eq!(child.status, TaskStatusWire::Recorded);
+        assert_eq!(child.stored_status, Some(TaskStatusWire::InProgress));
+        assert!(child.paused_by_parent);
     }
 }

@@ -217,6 +217,13 @@ const ACTIVE_MOVE_STATUSES: &[TaskStatus] = &[
     TaskStatus::InReview,
 ];
 
+const SUBTASK_MANAGER_STATUSES: &[TaskStatus] = &[
+    TaskStatus::Ready,
+    TaskStatus::InProgress,
+    TaskStatus::InReview,
+    TaskStatus::Done,
+];
+
 const RECORDED_ONLY_CREATE_STATUSES: &[TaskStatus] = &[TaskStatus::Recorded];
 
 const OPEN_DRAFT_STATUSES: &[TaskStatus] = &[
@@ -279,6 +286,22 @@ impl McpRole {
     }
 
     #[must_use]
+    pub const fn default_allowed_subtask_source_statuses(self) -> &'static [TaskStatus] {
+        match self {
+            Self::ProjectManager => SUBTASK_MANAGER_STATUSES,
+            Self::ManualSession | Self::OrchestratedAgent => ACTIVE_MOVE_STATUSES,
+        }
+    }
+
+    #[must_use]
+    pub const fn default_allowed_subtask_target_statuses(self) -> &'static [TaskStatus] {
+        match self {
+            Self::ProjectManager => SUBTASK_MANAGER_STATUSES,
+            Self::ManualSession | Self::OrchestratedAgent => ACTIVE_MOVE_STATUSES,
+        }
+    }
+
+    #[must_use]
     pub const fn default_allowed_create_statuses(self) -> &'static [TaskStatus] {
         match self {
             Self::ManualSession | Self::ProjectManager => RECORDED_ONLY_CREATE_STATUSES,
@@ -331,6 +354,7 @@ pub struct McpPrincipal {
     pub permissions: BTreeSet<McpPermission>,
     pub allowed_tracks: BTreeSet<TaskTrack>,
     pub allowed_target_statuses: BTreeSet<TaskStatus>,
+    pub allowed_subtask_target_statuses: BTreeSet<TaskStatus>,
 }
 
 impl McpPrincipal {
@@ -352,6 +376,11 @@ impl McpPrincipal {
             allowed_tracks: role.default_allowed_tracks().iter().copied().collect(),
             allowed_target_statuses: role
                 .default_allowed_target_statuses()
+                .iter()
+                .copied()
+                .collect(),
+            allowed_subtask_target_statuses: role
+                .default_allowed_subtask_target_statuses()
                 .iter()
                 .copied()
                 .collect(),
@@ -378,10 +407,30 @@ impl McpPrincipal {
     }
 
     #[must_use]
+    pub fn allows_subtask_target_status(&self, status: TaskStatus) -> bool {
+        self.allowed_subtask_target_statuses.contains(&status)
+            && self
+                .role
+                .default_allowed_subtask_target_statuses()
+                .contains(&status)
+    }
+
+    #[must_use]
+    pub fn allows_any_target_status(&self, status: TaskStatus) -> bool {
+        self.allows_target_status(status) || self.allows_subtask_target_status(status)
+    }
+
+    #[must_use]
     pub fn allows_create_status(&self, status: TaskStatus) -> bool {
         self.role
             .default_allowed_create_statuses()
             .contains(&status)
+    }
+
+    #[must_use]
+    pub fn allows_create_subtask(&self, requested_status: Option<TaskStatus>) -> bool {
+        !self.role.default_allowed_create_statuses().is_empty()
+            && matches!(requested_status, None | Some(TaskStatus::Recorded))
     }
 
     #[must_use]
@@ -406,6 +455,27 @@ impl McpPrincipal {
                     .copied()
                     .collect()
             }),
+            allowed_subtask_source_statuses: check_status_transition.then(|| {
+                self.role
+                    .default_allowed_subtask_source_statuses()
+                    .iter()
+                    .copied()
+                    .collect()
+            }),
+            allowed_target_statuses: check_status_transition.then(|| {
+                TaskStatus::ALL
+                    .iter()
+                    .copied()
+                    .filter(|&status| self.allows_target_status(status))
+                    .collect()
+            }),
+            allowed_subtask_target_statuses: check_status_transition.then(|| {
+                TaskStatus::ALL
+                    .iter()
+                    .copied()
+                    .filter(|&status| self.allows_subtask_target_status(status))
+                    .collect()
+            }),
         }
     }
 
@@ -415,6 +485,75 @@ impl McpPrincipal {
             project_id: self.project_id.clone(),
             allowed_tracks: self.allowed_tracks.clone(),
             allowed_source_statuses: Some(OPEN_DRAFT_STATUSES.iter().copied().collect()),
+            allowed_subtask_source_statuses: None,
+            allowed_target_statuses: None,
+            allowed_subtask_target_statuses: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::board::TaskStatus;
+    use crate::ledger::ConversationId;
+    use crate::project::ProjectId;
+
+    use super::{McpPrincipal, McpRole, McpSubject};
+
+    fn principal_for(role: McpRole) -> McpPrincipal {
+        McpPrincipal::for_role(
+            String::from("jti-1"),
+            McpSubject::ManagerConversation(ConversationId::new(1)),
+            ProjectId::new("proj-1"),
+            role,
+            String::from("Agent"),
+        )
+    }
+
+    #[test]
+    fn project_manager_allows_done_only_for_subtasks() {
+        let pm = principal_for(McpRole::ProjectManager);
+        assert!(!pm.allows_target_status(TaskStatus::Done));
+        assert!(!pm.allows_target_status(TaskStatus::Recorded));
+        assert!(pm.allows_target_status(TaskStatus::Ready));
+        assert!(pm.allows_target_status(TaskStatus::InProgress));
+        assert!(pm.allows_target_status(TaskStatus::InReview));
+
+        assert!(pm.allows_subtask_target_status(TaskStatus::Done));
+        assert!(!pm.allows_subtask_target_status(TaskStatus::Recorded));
+        assert!(pm.allows_subtask_target_status(TaskStatus::Ready));
+        assert!(pm.allows_subtask_target_status(TaskStatus::InProgress));
+        assert!(pm.allows_subtask_target_status(TaskStatus::InReview));
+        assert!(pm.allows_any_target_status(TaskStatus::Done));
+    }
+
+    #[test]
+    fn manual_and_orchestrated_roles_never_allow_done() {
+        for role in [McpRole::ManualSession, McpRole::OrchestratedAgent] {
+            let principal = principal_for(role);
+            assert!(!principal.allows_target_status(TaskStatus::Done));
+            assert!(!principal.allows_subtask_target_status(TaskStatus::Done));
+            assert!(!principal.allows_any_target_status(TaskStatus::Done));
+            assert!(principal.allows_subtask_target_status(TaskStatus::Ready));
+            assert!(principal.allows_subtask_target_status(TaskStatus::InProgress));
+            assert!(principal.allows_subtask_target_status(TaskStatus::InReview));
+        }
+    }
+
+    #[test]
+    fn subtask_create_check_requires_create_role_and_recorded_or_omitted_status() {
+        for role in [McpRole::ProjectManager, McpRole::ManualSession] {
+            let principal = principal_for(role);
+            assert!(principal.allows_create_subtask(None));
+            assert!(principal.allows_create_subtask(Some(TaskStatus::Recorded)));
+            assert!(!principal.allows_create_subtask(Some(TaskStatus::Ready)));
+            assert!(!principal.allows_create_subtask(Some(TaskStatus::InProgress)));
+            assert!(!principal.allows_create_subtask(Some(TaskStatus::InReview)));
+            assert!(!principal.allows_create_subtask(Some(TaskStatus::Done)));
+        }
+
+        let orchestrated = principal_for(McpRole::OrchestratedAgent);
+        assert!(!orchestrated.allows_create_subtask(None));
+        assert!(!orchestrated.allows_create_subtask(Some(TaskStatus::Recorded)));
     }
 }

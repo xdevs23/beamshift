@@ -12,6 +12,7 @@ use beamshift_core::manager_catalog::{CatalogHarness, ParseCatalogHarnessError};
 use beamshift_core::project::UnknownProjectSourceKind;
 
 use crate::board_link_error::BoardLinkError;
+use crate::board_transition_error::BoardTransitionError;
 use crate::host_command_error::HostCommandStoreError;
 use crate::ledger::LedgerError;
 use crate::writer::WriterError;
@@ -84,6 +85,7 @@ impl Error for TaskWriteRefusal {}
 #[derive(Debug)]
 pub enum StoredValueError {
     TaskStatus { raw: String },
+    SubtaskStatus { id: i64, raw: String },
     TaskTrack { raw: String },
     AuthorKind { raw: String },
     TaskEvidenceKind { raw: String },
@@ -101,6 +103,9 @@ impl fmt::Display for StoredValueError {
         match self {
             Self::TaskStatus { raw } => {
                 write!(formatter, "stored task status is invalid: {raw}")
+            }
+            Self::SubtaskStatus { id, raw } => {
+                write!(formatter, "sub-task #{id} has invalid stored status: {raw}")
             }
             Self::TaskTrack { raw } => {
                 write!(formatter, "stored task track is invalid: {raw}")
@@ -145,6 +150,7 @@ impl Error for StoredValueError {
             Self::ProjectSourceKind(source) => Some(source),
             Self::CatalogHarness(source) => Some(source),
             Self::TaskStatus { .. }
+            | Self::SubtaskStatus { .. }
             | Self::TaskTrack { .. }
             | Self::AuthorKind { .. }
             | Self::TaskEvidenceKind { .. }
@@ -337,6 +343,7 @@ pub enum StoreError {
     },
     InvalidStoredValue(StoredValueError),
     BoardLink(BoardLinkError),
+    BoardTransition(BoardTransitionError),
     HostCommand(HostCommandStoreError),
     RandomSource {
         code: u32,
@@ -419,6 +426,7 @@ impl fmt::Display for StoreError {
             }
             Self::InvalidStoredValue(err) => err.fmt(f),
             Self::BoardLink(err) => err.fmt(f),
+            Self::BoardTransition(err) => err.fmt(f),
             Self::HostCommand(err) => err.fmt(f),
             Self::Catalog(err) => err.fmt(f),
             Self::HarnessCannotBeDisabled { harness } => {
@@ -498,6 +506,7 @@ impl Error for StoreError {
             Self::TaskWriteRefused(source) => Some(source),
             Self::InvalidStoredValue(source) => Some(source),
             Self::BoardLink(refusal) => refusal.source(),
+            Self::BoardTransition(source) => Some(source),
             Self::HostCommand(refusal) => refusal.source(),
             Self::ManagedGit(source) => Some(source),
             Self::VerifyPragma { .. }
@@ -543,6 +552,12 @@ impl From<LedgerError> for StoreError {
 impl From<BoardLinkError> for StoreError {
     fn from(error: BoardLinkError) -> Self {
         Self::BoardLink(error)
+    }
+}
+
+impl From<BoardTransitionError> for StoreError {
+    fn from(error: BoardTransitionError) -> Self {
+        Self::BoardTransition(error)
     }
 }
 

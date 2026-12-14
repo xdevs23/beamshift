@@ -710,6 +710,10 @@ pub struct SubTaskRecord {
     pub description: String,
     pub status: TaskStatusWire,
     #[serde(default)]
+    pub stored_status: Option<TaskStatusWire>,
+    #[serde(default)]
+    pub paused_by_parent: bool,
+    #[serde(default)]
     pub track: TaskTrackWire,
     pub created_at: i64,
     pub updated_at: i64,
@@ -725,6 +729,10 @@ pub struct TaskRecord {
     pub title: String,
     pub description: String,
     pub status: TaskStatusWire,
+    #[serde(default)]
+    pub stored_status: Option<TaskStatusWire>,
+    #[serde(default)]
+    pub paused_by_parent: bool,
     #[serde(default)]
     pub track: TaskTrackWire,
     pub created_at: i64,

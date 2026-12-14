@@ -52,10 +52,10 @@ pub(crate) fn insert_board_draft_guarded(
     now: i64,
 ) -> Result<BoardDraft, StoreError> {
     let task = fetch_guarded_task(transaction, task_id, guard)?;
-    if task.status == TaskStatus::Done {
+    if task.status == TaskStatus::Done || task.stored_status == Some(TaskStatus::Done) {
         return Err(TaskWriteRefusal::StatusNotAllowed {
             id: task.id.as_i64(),
-            status: task.status,
+            status: TaskStatus::Done,
         }
         .into());
     }

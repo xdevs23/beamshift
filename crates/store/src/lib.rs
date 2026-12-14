@@ -10,6 +10,9 @@ mod board_link_error;
 mod board_relations;
 mod board_requests;
 mod board_snippets;
+#[cfg(test)]
+mod board_tests;
+mod board_transition_error;
 mod change_feed;
 mod dashboard;
 mod error;
@@ -36,6 +39,7 @@ use beamshift_ledger::reactivity::ChangeLog;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, params};
 
 pub use board_link_error::BoardLinkError;
+pub use board_transition_error::BoardTransitionError;
 pub use change_feed::{RowAction, TableChange};
 pub use dashboard::DashboardStoreData;
 pub use error::{

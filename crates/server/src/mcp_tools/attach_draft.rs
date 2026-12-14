@@ -277,11 +277,17 @@ async fn verify_task_and_load_project(
             .into(),
         ));
     }
-    if !principal.allows_draft_task_status(task.status) {
+    let blocked_status = (!principal.allows_draft_task_status(task.status))
+        .then_some(task.status)
+        .or_else(|| {
+            task.stored_status
+                .filter(|&stored| !principal.allows_draft_task_status(stored))
+        });
+    if let Some(status) = blocked_status {
         return Err(ToolCallError::Store(
             TaskWriteRefusal::StatusNotAllowed {
                 id: task_id.as_i64(),
-                status: task.status,
+                status,
             }
             .into(),
         ));

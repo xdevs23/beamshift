@@ -365,6 +365,7 @@ fn App() -> impl IntoView {
     setup_project_ui_tracking(active_project, url_state, tabs, session_deps.closed_tab_ids);
 
     let active_tab_id = Memo::new(move |_| active_tab.get().map(|tab| tab.id));
+    let active_vm_id = Memo::new(move |_| active_tab.get().and_then(|tab| tab.vm_id));
     let active_scratch = Memo::new(move |_| {
         active_tab
             .get()
@@ -550,7 +551,8 @@ fn App() -> impl IntoView {
         active_worktrees,
         can_open_session,
         tabs,
-        active_tab,
+        active_tab_id,
+        active_vm_id,
         detached_vms,
         url_state,
         set_url_state,
@@ -583,6 +585,7 @@ fn App() -> impl IntoView {
         theme,
         host_commands,
         session_deps,
+        term_bar: term_bar_ctx,
         worktree_launcher,
         voice,
         attachments,
@@ -649,6 +652,7 @@ struct WorkspaceStageDeps {
     theme: ReadSignal<ThemeMode>,
     host_commands: HostCommandsCtx,
     session_deps: SessionActionDeps,
+    term_bar: TerminalBarCtx,
     worktree_launcher: WorktreeLauncherCtx,
     voice: VoiceController,
     attachments: AttachmentController,
@@ -742,6 +746,8 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
                             on_toast=deps.show_toast
                             voice=deps.voice
                             attachments=deps.attachments
+                            term_bar=deps.term_bar
+                            worktree_launcher=deps.worktree_launcher
                         />
                     </Show>
                 }

@@ -29,9 +29,11 @@ use crate::links::{self, LinkHit, LinkStyle, LinkTarget};
 use crate::mobile_keys::{
     MobileExtraKey, MobileKeyAction, MobileKeysBar, MobileModifiers, ModifierFlags,
 };
+use crate::shell::TerminalBarCtx;
 use crate::theme::ThemeMode;
 use crate::timer::BrowserTimer;
 use crate::voice::{VoiceController, VoicePhase};
+use crate::worktree_launcher::WorktreeLauncherCtx;
 
 mod canvas_cursor;
 mod input_sink;
@@ -539,6 +541,8 @@ pub fn TerminalStage(
     on_toast: Callback<(String, bool)>,
     voice: VoiceController,
     attachments: AttachmentController,
+    term_bar: TerminalBarCtx,
+    worktree_launcher: WorktreeLauncherCtx,
 ) -> impl IntoView {
     let paste_ctx = PasteCtx::new();
     let modifiers = MobileModifiers::new();
@@ -579,15 +583,11 @@ pub fn TerminalStage(
 
     view! {
         <main
-            class="fixed top-0 left-0 right-0 bottom-[var(--kb-inset,0px)] z-[1] flex flex-col bg-term-bg overscroll-contain max-md:pb-[64px] [@media(pointer:coarse)]:pb-[64px] [[data-kb=open]_&]:pb-0"
-            on:pointerdown:capture=move |_| {
-                grid.with_value(|state| state.borrow_mut().touch.clear_compat_suppression());
-            }
+            class="fixed top-0 left-0 right-0 bottom-[var(--kb-inset,0px)] z-[1] flex flex-col bg-term-bg overscroll-contain"
+            on:pointerdown:capture=move |_| clear_compat_suppression(grid)
             on:pointermove:capture=move |event| clear_compat_suppression_for_non_touch(&event, grid)
             on:pointerup:capture=move |event| clear_compat_suppression_for_non_touch(&event, grid)
-            on:keydown:capture=move |_| {
-                grid.with_value(|state| state.borrow_mut().touch.clear_compat_suppression());
-            }
+            on:keydown:capture=move |_| clear_compat_suppression(grid)
             on:click=move |_| handle_stage_click(paste_ctx, grid, on_backdrop_click)
             on:dragenter=move |event| file_drop.handle_drag_enter(&event)
             on:dragover=move |event| FileDropZone::handle_drag_over(&event)
@@ -637,7 +637,8 @@ pub fn TerminalStage(
                 on_key=on_mobile_key
                 voice=voice
                 attachments=attachments
-                active_tab_id=tab_id
+                term_bar=term_bar
+                worktree_launcher=worktree_launcher
             />
             <TerminalOverlays hovered_url=ui.hovered_url exited_code=ui.exited_code />
             <FileDropOverlay active=file_drop.active />
@@ -1577,6 +1578,10 @@ fn pasted_text_input(
         text.into()
     };
     TermClientMessage::Input { data }
+}
+
+fn clear_compat_suppression(grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>) {
+    grid.with_value(|state| state.borrow_mut().touch.clear_compat_suppression());
 }
 
 fn clear_compat_suppression_for_non_touch(

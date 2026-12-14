@@ -17,8 +17,10 @@ use key_repeat::KeyRepeat;
 use crate::attachments::AttachmentController;
 use crate::attachments_ui::AttachFilesMobile;
 use crate::icons::{IconArrowDown, IconArrowLeft, IconArrowRight, IconArrowUp, IconKeyboard};
+use crate::shell::{MobileTerminalBarIsland, PopoverKind, TerminalBarCtx};
 use crate::voice::VoiceController;
 use crate::voice_ui::VoiceCompanionMobile;
+use crate::worktree_launcher::WorktreeLauncherCtx;
 
 // Matches the Tailwind variants that show this bar (`max-md:` and `[@media(pointer:coarse)]:`) and
 // hide the desktop dictation control.
@@ -32,6 +34,11 @@ const SWIPE_EXPAND_PROGRESS: f64 = 0.76;
 const MORPH_SLOT_TRANSITION: &str = "transition-[height] duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none";
 const MORPH_SHELL_TRANSITION: &str = "transition-[width,height,left,bottom,border-radius,background-color,box-shadow] duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none";
 const MORPH_LAYER_TRANSITION: &str = "transition-[opacity,scale,background-color] duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none";
+const DOCK_INTERACTIVE_SELECTOR: &str = "[data-dock-interactive]";
+const COLLAPSED_PILL_SURFACE: &str = "bg-glass-fill shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_14px_32px_-12px_var(--shade)]";
+const EXPANDED_KEYS_SURFACE: &str = "bg-surface shadow-[inset_0_1px_0_0_var(--border-strong)]";
+const MORPH_SHELL_BASE: &str =
+    "absolute z-10 overflow-hidden backdrop-blur-2xl select-none touch-pan-y";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MobileExtraKey {
@@ -228,14 +235,15 @@ pub fn MobileKeysBar(
     on_key: Callback<MobileKeyAction>,
     voice: VoiceController,
     attachments: AttachmentController,
-    active_tab_id: Memo<Option<String>>,
+    term_bar: TerminalBarCtx,
+    worktree_launcher: WorktreeLauncherCtx,
 ) -> impl IntoView {
     let slot_ref = NodeRef::<html::Div>::new();
-    let shell_ref = NodeRef::<html::Div>::new();
     let drag = StoredValue::new_local(Rc::new(Cell::new(MorphDrag::default())));
     let (dragging, set_dragging) = signal(false);
     let mobile_layout = watch_media_query(MOBILE_LAYOUT_QUERY);
     let key_repeat = KeyRepeat::new(on_key, modifiers, collapsed, dragging);
+    let compact_row = Memo::new(move |_| collapsed.get() && !dragging.get());
 
     // The expanded bar covers the dictation control, so expanding it, or the window entering the
     // mobile layout while it is expanded, stops dictation instead of leaving the microphone
@@ -272,43 +280,100 @@ pub fn MobileKeysBar(
 
     view! {
         <div
-            node_ref=slot_ref
-            class=move || {
-                let motion = if dragging.get() { "" } else { MORPH_SLOT_TRANSITION };
-                format!(
-                    "hidden max-md:block [@media(pointer:coarse)]:block flex-none relative bg-term-bg h-[calc(90px_-_36px_*_var(--morph,0))] {motion}"
-                )
-            }
-            on:mousedown=move |event| {
-                event.prevent_default();
-                event.stop_propagation();
-            }
+            data-switcher-floor=""
+            class=move || dock_class(compact_row.get())
+            on:mousedown=move |event| handle_dock_mousedown(&event)
             on:click=move |event| event.stop_propagation()
+        >
+            <div class=move || {
+                tab_bar_wrapper_class(
+                    compact_row.get(),
+                    term_bar.open_popover.get() == PopoverKind::NewTab,
+                )
+            }>
+                <div data-dock-interactive="">
+                    <MobileTerminalBarIsland
+                        ctx=term_bar
+                        worktree_launcher=worktree_launcher
+                    />
+                </div>
+            </div>
+
+            <div class=move || action_cluster_class(compact_row.get())>
+                <ExtraKeysMorphSlot
+                    slot_ref=slot_ref
+                    drag=drag
+                    modifiers=modifiers
+                    collapsed=collapsed
+                    set_collapsed=set_collapsed
+                    dragging=dragging
+                    set_dragging=set_dragging
+                    compact_row=compact_row
+                    key_repeat=key_repeat
+                    on_press=press_key
+                    on_expand=restore_expand
+                />
+
+                <Show when=move || compact_row.get() && term_bar.active_tab_id.get().is_some()>
+                    <VoiceCompanionMobile voice=voice active_tab_id=term_bar.active_tab_id />
+                    <AttachFilesMobile attachments=attachments active_tab_id=term_bar.active_tab_id />
+                </Show>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn ExtraKeysMorphSlot(
+    slot_ref: NodeRef<html::Div>,
+    drag: StoredValue<Rc<Cell<MorphDrag>>, LocalStorage>,
+    modifiers: MobileModifiers,
+    collapsed: ReadSignal<bool>,
+    set_collapsed: WriteSignal<bool>,
+    dragging: ReadSignal<bool>,
+    set_dragging: WriteSignal<bool>,
+    compact_row: Memo<bool>,
+    key_repeat: KeyRepeat,
+    on_press: Callback<(MobileExtraKey, MouseEvent)>,
+    on_expand: Callback<()>,
+) -> impl IntoView {
+    let shell_ref = NodeRef::<html::Div>::new();
+
+    view! {
+        <div
+            node_ref=slot_ref
+            class=move || morph_slot_class(collapsed.get(), dragging.get())
         >
             <div
                 node_ref=shell_ref
                 role="toolbar"
                 aria-label="Terminal extra keys"
-                class=move || {
-                    let motion = if dragging.get() { "" } else { MORPH_SHELL_TRANSITION };
-                    let surface = if collapsed.get() {
-                        "bg-glass-fill shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_14px_32px_-12px_var(--shade)]"
-                    } else {
-                        "bg-surface shadow-[inset_0_1px_0_0_var(--border-strong)]"
-                    };
-                    format!(
-                        "absolute overflow-hidden backdrop-blur-2xl select-none touch-pan-y w-[calc(44px_+_(100%_-_44px)_*_(1_-_var(--morph,0)))] h-[calc(90px_-_46px_*_var(--morph,0))] left-[calc(10px_*_var(--morph,0))] bottom-[calc(5px_*_var(--morph,0))] rounded-[calc(11px_*_var(--morph,0))] {surface} {motion}"
-                    )
+                class=move || morph_shell_class(collapsed.get(), dragging.get())
+                on:pointerdown=move |event| {
+                    handle_drag_down(&event, drag, collapsed.get_untracked());
                 }
-                on:pointerdown=move |event| handle_drag_down(&event, drag, collapsed.get_untracked())
                 on:pointermove=move |event| {
                     handle_drag_move(&event, slot_ref, shell_ref, drag, set_dragging);
                 }
                 on:pointerup=move |event| {
-                    handle_drag_finish(&event, slot_ref, shell_ref, drag, set_dragging, set_collapsed);
+                    handle_drag_finish(
+                        &event,
+                        slot_ref,
+                        shell_ref,
+                        drag,
+                        set_dragging,
+                        set_collapsed,
+                    );
                 }
                 on:pointercancel=move |event| {
-                    handle_drag_finish(&event, slot_ref, shell_ref, drag, set_dragging, set_collapsed);
+                    handle_drag_finish(
+                        &event,
+                        slot_ref,
+                        shell_ref,
+                        drag,
+                        set_dragging,
+                        set_collapsed,
+                    );
                 }
             >
                 <ExtraKeysGrid
@@ -316,25 +381,99 @@ pub fn MobileKeysBar(
                     collapsed=collapsed
                     dragging=dragging
                     key_repeat=key_repeat
-                    on_press=press_key
+                    on_press=on_press
                 />
                 <RestoreOverlayButton
                     collapsed=collapsed
                     dragging=dragging
-                    on_expand=restore_expand
+                    on_expand=on_expand
                 />
             </div>
 
-            <CollapsedModifierBadge modifiers=modifiers collapsed=collapsed />
-
-            <Show when=move || collapsed.get() && !dragging.get() && active_tab_id.get().is_some()>
-                <div class="absolute left-[66px] bottom-[5px] z-20 flex items-center gap-2">
-                    <VoiceCompanionMobile voice=voice active_tab_id=active_tab_id />
-                    <AttachFilesMobile attachments=attachments active_tab_id=active_tab_id />
-                </div>
-            </Show>
+            <CollapsedModifierBadge modifiers=modifiers visible=compact_row />
         </div>
     }
+}
+
+fn handle_dock_mousedown(event: &MouseEvent) {
+    if is_in_dock_interactive(event) {
+        return;
+    }
+    event.prevent_default();
+    event.stop_propagation();
+}
+
+fn is_in_dock_interactive(event: &MouseEvent) -> bool {
+    let Some(target) = event.target() else {
+        return false;
+    };
+    let element = target.dyn_ref::<web_sys::Element>().cloned().or_else(|| {
+        target
+            .dyn_ref::<web_sys::Node>()
+            .and_then(web_sys::Node::parent_element)
+    });
+    element.is_some_and(|el| {
+        el.closest(DOCK_INTERACTIVE_SELECTOR)
+            .ok()
+            .flatten()
+            .is_some()
+    })
+}
+
+const fn dock_class(compact_row: bool) -> &'static str {
+    if compact_row {
+        "hidden max-md:flex [@media(pointer:coarse)]:flex flex-none relative z-20 bg-term-bg pt-1 pb-2.5 [[data-kb=open]_&]:py-1.5 flex-row-reverse flex-wrap-reverse items-center justify-end gap-y-2"
+    } else {
+        "hidden max-md:flex [@media(pointer:coarse)]:flex flex-none relative z-20 bg-term-bg flex-row-reverse flex-wrap-reverse items-center justify-end"
+    }
+}
+
+const fn tab_bar_wrapper_class(compact_row: bool, new_tab_open: bool) -> &'static str {
+    match (compact_row, new_tab_open) {
+        (true, true) => "relative z-20 flex-1 min-w-[min(100%,21.25rem)] max-w-full px-2.5",
+        (true, false) => {
+            "relative z-20 flex-1 min-w-[min(100%,21.25rem)] max-w-full px-2.5 [[data-kb=open]_&]:hidden"
+        }
+        (false, true) => "relative z-20 w-full flex-none px-2.5 pt-2 pb-2.5",
+        (false, false) => {
+            "relative z-20 w-full flex-none px-2.5 pt-2 pb-2.5 [[data-kb=open]_&]:hidden"
+        }
+    }
+}
+
+const fn action_cluster_class(compact_row: bool) -> &'static str {
+    if compact_row {
+        "relative z-10 flex-none flex items-center gap-2"
+    } else {
+        "relative z-10 w-full flex-none"
+    }
+}
+
+fn morph_slot_class(collapsed: bool, dragging: bool) -> String {
+    if collapsed && !dragging {
+        return format!("relative w-[54px] h-11 flex-none {MORPH_SLOT_TRANSITION}");
+    }
+    let motion = if dragging { "" } else { MORPH_SLOT_TRANSITION };
+    format!(
+        "relative w-full h-[calc(90px_-_42px_*_var(--morph,0))] [[data-kb=open]_&]:h-[calc(90px_-_34px_*_var(--morph,0))] {motion}"
+    )
+}
+
+fn morph_shell_class(collapsed: bool, dragging: bool) -> String {
+    if collapsed && !dragging {
+        return format!(
+            "{MORPH_SHELL_BASE} w-11 h-11 left-[10px] bottom-0 rounded-[11px] {COLLAPSED_PILL_SURFACE} {MORPH_SHELL_TRANSITION}"
+        );
+    }
+    let motion = if dragging { "" } else { MORPH_SHELL_TRANSITION };
+    let surface = if collapsed {
+        COLLAPSED_PILL_SURFACE
+    } else {
+        EXPANDED_KEYS_SURFACE
+    };
+    format!(
+        "{MORPH_SHELL_BASE} w-[calc(44px_+_(100%_-_44px)_*_(1_-_var(--morph,0)))] h-[calc(90px_-_46px_*_var(--morph,0))] left-[calc(10px_*_var(--morph,0))] bottom-0 [[data-kb=open]_&]:bottom-[calc(6px_*_var(--morph,0))] rounded-[calc(11px_*_var(--morph,0))] {surface} {motion}"
+    )
 }
 
 fn watch_media_query(query: &'static str) -> ReadSignal<bool> {
@@ -397,7 +536,7 @@ fn ExtraKeysGrid(
                     "pointer-events-auto"
                 };
                 format!(
-                    "absolute left-0 bottom-0 w-screen h-[90px] pt-px bg-border-strong grid grid-cols-7 gap-px origin-left [-webkit-touch-callout:none] opacity-[clamp(0,calc(1_-_var(--morph,0)_*_1.65),1)] scale-[calc(1_-_0.1_*_var(--morph,0))] {interact} {motion}"
+                    "absolute left-0 bottom-0 w-[100cqw] h-[90px] pt-px bg-border-strong grid grid-cols-7 gap-px origin-left [-webkit-touch-callout:none] opacity-[clamp(0,calc(1_-_var(--morph,0)_*_1.65),1)] scale-[calc(1_-_0.1_*_var(--morph,0))] {interact} {motion}"
                 )
             }
             on:pointerdown:capture=move |_| key_repeat.stop_for_new_press()
@@ -455,10 +594,7 @@ fn RestoreOverlayButton(
 }
 
 #[component]
-fn CollapsedModifierBadge(
-    modifiers: MobileModifiers,
-    collapsed: ReadSignal<bool>,
-) -> impl IntoView {
+fn CollapsedModifierBadge(modifiers: MobileModifiers, visible: Memo<bool>) -> impl IntoView {
     let badge_text = move || match (modifiers.ctrl(), modifiers.alt()) {
         (true, true) => Some("C·M"),
         (true, false) => Some("^"),
@@ -467,9 +603,9 @@ fn CollapsedModifierBadge(
     };
 
     view! {
-        <Show when=move || collapsed.get() && badge_text().is_some()>
+        <Show when=move || visible.get() && badge_text().is_some()>
             <span
-                class="absolute left-[42px] bottom-[37px] z-10 min-w-4 h-4 px-1 rounded-[5px] bg-brand text-on-brand font-mono text-[10px] font-bold grid place-items-center pointer-events-none"
+                class="absolute left-[42px] bottom-[32px] z-20 min-w-4 h-4 px-1 rounded-[5px] bg-brand text-on-brand font-mono text-[10px] font-bold grid place-items-center pointer-events-none"
                 aria-hidden="true"
             >
                 {move || badge_text().unwrap_or_default()}

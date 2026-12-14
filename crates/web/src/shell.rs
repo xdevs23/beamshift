@@ -100,7 +100,8 @@ pub struct TerminalBarCtx {
     pub active_worktrees: Memo<Vec<ProjectWorktreeRecord>>,
     pub can_open_session: Memo<bool>,
     pub tabs: Memo<Vec<TabSummary>>,
-    pub active_tab: Memo<Option<TabSummary>>,
+    pub active_tab_id: Memo<Option<String>>,
+    pub active_vm_id: Memo<Option<String>>,
     pub detached_vms: Memo<Vec<RunningVmSummary>>,
     pub url_state: ReadSignal<UrlState>,
     pub set_url_state: WriteSignal<UrlState>,
@@ -547,13 +548,11 @@ pub fn TerminalTabsBar(
     attachments: AttachmentController,
     voice: VoiceController,
 ) -> impl IntoView {
-    let active_tab_id = Memo::new(move |_| ctx.active_tab.get().map(|tab| tab.id));
-    let active_vm_id = Memo::new(move |_| ctx.active_tab.get().and_then(|tab| tab.vm_id));
     let desktop_bar_cls = move || {
         if ctx.open_popover.get() == PopoverKind::NewTab {
-            "max-md:hidden fixed left-1/2 bottom-[calc(1rem+var(--kb-inset,0px))] -translate-x-1/2 z-40 max-w-[min(max(50vw,440px),calc(100cqw-24px))] flex items-center gap-2"
+            "max-md:hidden [@media(pointer:coarse)]:hidden fixed left-1/2 bottom-[calc(1rem+var(--kb-inset,0px))] -translate-x-1/2 z-40 max-w-[min(max(50vw,440px),calc(100cqw-24px))] flex items-center gap-2"
         } else {
-            "max-md:hidden fixed left-1/2 bottom-4 -translate-x-1/2 z-40 max-w-[min(max(50vw,440px),calc(100cqw-24px))] [[data-kb=open]_&]:hidden flex items-center gap-2"
+            "max-md:hidden [@media(pointer:coarse)]:hidden fixed left-1/2 bottom-4 -translate-x-1/2 z-40 max-w-[min(max(50vw,440px),calc(100cqw-24px))] [[data-kb=open]_&]:hidden flex items-center gap-2"
         }
     };
 
@@ -587,7 +586,7 @@ pub fn TerminalTabsBar(
                                 detached_vms=ctx.detached_vms
                                 active_worktrees=ctx.active_worktrees
                                 vm_catalog=ctx.vm_catalog
-                                active_tab_id=active_tab_id
+                                active_tab_id=ctx.active_tab_id
                                 set_url_state=ctx.set_url_state
                                 on_attach_vm=ctx.attach_vm
                                 on_close_tab=ctx.close_tab
@@ -608,89 +607,91 @@ pub fn TerminalTabsBar(
                     </div>
                 </div>
 
-                <Show when=move || active_tab_id.get().is_some()>
-                    <AttachFilesDesktop attachments=attachments active_tab_id=active_tab_id />
-                    <VoiceCompanionDesktop voice=voice active_tab_id=active_tab_id />
+                <Show when=move || ctx.active_tab_id.get().is_some()>
+                    <AttachFilesDesktop attachments=attachments active_tab_id=ctx.active_tab_id />
+                    <VoiceCompanionDesktop voice=voice active_tab_id=ctx.active_tab_id />
                 </Show>
             </div>
 
-            <MobileTerminalBar
-                ctx=ctx
-                worktree_launcher=worktree_launcher
-                active_tab_id=active_tab_id
-                active_vm_id=active_vm_id
-            />
+            <Show when=move || ctx.active_tab_id.get().is_none()>
+                <MobileTerminalBar ctx=ctx worktree_launcher=worktree_launcher />
+            </Show>
         </Show>
     }
 }
 
 #[component]
-fn MobileTerminalBar(
-    ctx: TerminalBarCtx,
-    worktree_launcher: WorktreeLauncherCtx,
-    active_tab_id: Memo<Option<String>>,
-    active_vm_id: Memo<Option<String>>,
-) -> impl IntoView {
+fn MobileTerminalBar(ctx: TerminalBarCtx, worktree_launcher: WorktreeLauncherCtx) -> impl IntoView {
     let mobile_bar_cls = move || {
         if ctx.open_popover.get() == PopoverKind::NewTab {
-            "hidden max-md:flex fixed inset-x-2.5 bottom-[calc(0.625rem+var(--kb-inset,0px))] z-40"
+            "hidden max-md:flex [@media(pointer:coarse)]:flex fixed inset-x-2.5 bottom-[calc(0.625rem+var(--kb-inset,0px))] z-40"
         } else {
-            "hidden max-md:flex fixed inset-x-2.5 bottom-2.5 z-40 [[data-kb=open]_&]:hidden"
+            "hidden max-md:flex [@media(pointer:coarse)]:flex fixed inset-x-2.5 bottom-2.5 z-40 [[data-kb=open]_&]:hidden"
         }
     };
 
     view! {
         <div data-switcher-floor="" class=mobile_bar_cls>
-            <div class=format!("relative w-full flex items-center gap-1 p-1 {ISLAND}")>
-                <Show when=move || ctx.open_popover.get() == PopoverKind::NewTab>
-                    <NewTabLauncherPopover
-                        is_managed_git_project=ctx.active_is_managed_git
-                        worktree_launcher=worktree_launcher
-                        vm_catalog=ctx.vm_catalog
-                        vm_loading=ctx.vm_loading
-                        on_open_tab=ctx.open_tab
-                        worktree_placement="absolute inset-x-0 bottom-[calc(100%+8px)] w-full max-h-[calc(100vh-150px-var(--kb-inset,0px))] z-50 !bg-surface"
-                        local_placement="absolute right-0 bottom-[calc(100%+10px)] w-[min(310px,calc(100vw-20px))] z-50"
-                    />
-                </Show>
+            <MobileTerminalBarIsland ctx=ctx worktree_launcher=worktree_launcher />
+        </div>
+    }
+}
 
-                <div
-                    class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] pr-2 [mask-image:linear-gradient(to_right,#000_86%,transparent_100%)]"
-                    role="tablist"
-                    aria-label="Terminal tabs"
-                >
-                    <TabListItems
-                        tabs=ctx.tabs
-                        detached_vms=ctx.detached_vms
-                        active_worktrees=ctx.active_worktrees
-                        vm_catalog=ctx.vm_catalog
-                        active_tab_id=active_tab_id
-                        set_url_state=ctx.set_url_state
-                        on_attach_vm=ctx.attach_vm
-                        on_close_tab=ctx.close_tab
-                    />
-                </div>
+#[component]
+pub fn MobileTerminalBarIsland(
+    ctx: TerminalBarCtx,
+    worktree_launcher: WorktreeLauncherCtx,
+) -> impl IntoView {
+    view! {
+        <div class=format!("relative w-full flex items-center gap-1 p-1 {ISLAND}")>
+            <Show when=move || ctx.open_popover.get() == PopoverKind::NewTab>
+                <NewTabLauncherPopover
+                    is_managed_git_project=ctx.active_is_managed_git
+                    worktree_launcher=worktree_launcher
+                    vm_catalog=ctx.vm_catalog
+                    vm_loading=ctx.vm_loading
+                    on_open_tab=ctx.open_tab
+                    worktree_placement="absolute right-0 bottom-[calc(100%+8px)] w-[min(368px,calc(100cqw-20px))] max-h-[calc(100vh-150px-var(--kb-inset,0px))] z-50 !bg-surface"
+                    local_placement="absolute right-0 bottom-[calc(100%+10px)] w-[min(310px,calc(100cqw-20px))] z-50"
+                />
+            </Show>
 
-                <Show when=move || active_vm_id.get().is_some()>
-                    <StopVmTrigger
-                        open_popover=ctx.open_popover
-                        set_open_popover=ctx.set_open_popover
-                        compact=true
-                        class=""
-                    />
-                </Show>
-
-                <button
-                    type="button"
-                    aria-label="Open terminal tab"
-                    disabled=move || !ctx.can_open_session.get()
-                    aria-expanded=move || if ctx.open_popover.get() == PopoverKind::NewTab { "true" } else { "false" }
-                    class="w-10 h-10 rounded-[10px] grid place-items-center text-text-muted hover:bg-active hover:text-text-strong disabled:opacity-45 flex-none cursor-pointer disabled:cursor-default"
-                    on:click=move |_| ctx.toggle_new_tab.run(())
-                >
-                    <IconPlus class="[stroke-width:1.9]" />
-                </button>
+            <div
+                class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] pr-2 [mask-image:linear-gradient(to_right,#000_86%,transparent_100%)]"
+                role="tablist"
+                aria-label="Terminal tabs"
+            >
+                <TabListItems
+                    tabs=ctx.tabs
+                    detached_vms=ctx.detached_vms
+                    active_worktrees=ctx.active_worktrees
+                    vm_catalog=ctx.vm_catalog
+                    active_tab_id=ctx.active_tab_id
+                    set_url_state=ctx.set_url_state
+                    on_attach_vm=ctx.attach_vm
+                    on_close_tab=ctx.close_tab
+                />
             </div>
+
+            <Show when=move || ctx.active_vm_id.get().is_some()>
+                <StopVmTrigger
+                    open_popover=ctx.open_popover
+                    set_open_popover=ctx.set_open_popover
+                    compact=true
+                    class="md:hidden"
+                />
+            </Show>
+
+            <button
+                type="button"
+                aria-label="Open terminal tab"
+                disabled=move || !ctx.can_open_session.get()
+                aria-expanded=move || if ctx.open_popover.get() == PopoverKind::NewTab { "true" } else { "false" }
+                class="w-10 h-10 rounded-[10px] grid place-items-center text-text-muted hover:bg-active hover:text-text-strong disabled:opacity-45 flex-none cursor-pointer disabled:cursor-default"
+                on:click=move |_| ctx.toggle_new_tab.run(())
+            >
+                <IconPlus class="[stroke-width:1.9]" />
+            </button>
         </div>
     }
 }

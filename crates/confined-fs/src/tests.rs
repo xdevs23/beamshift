@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -10,10 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
-    ConfinedOpenError, ConfinedPathError, ConfinedRoot, OpenRegularFileError, copy_dir_confined,
-    find_deepest_containing_root, open_confined_regular_file, open_regular_file,
-    paths_equivalent_with_resolved, resolve_existing_path, resolve_existing_regular_file,
-    resolve_or_keep, resolve_with_existing_parent,
+    ConfinedDir, ConfinedFileMoveError, ConfinedOpenError, ConfinedPathError, ConfinedRoot,
+    OpenRegularFileError, copy_dir_confined, find_deepest_containing_root,
+    open_confined_regular_file, open_regular_file, paths_equivalent_with_resolved,
+    resolve_existing_path, resolve_existing_regular_file, resolve_or_keep,
+    resolve_with_existing_parent,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -649,5 +651,64 @@ fn path_helpers_handle_multilevel_missing_symlinks_bare_names_and_deepest_root()
     let missing = dir.path().join("still-missing");
     assert_eq!(resolve_or_keep(alias_base), resolved_base);
     assert_eq!(resolve_or_keep(missing.clone()), missing);
+    Ok(())
+}
+
+#[test]
+fn confined_dir_rejects_symlink_subdir_without_chmod_and_stays_pinned_across_swap()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("confined-dir")?;
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside)?;
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755))?;
+    fs::write(outside.join("secret.txt"), b"host secret")?;
+
+    let workspace = ConfinedDir::ensure_private(&dir.path().join("workspace"))?;
+    symlink(&outside, workspace.as_path().join("attachments"))?;
+
+    let symlink_err = workspace.ensure_private_subdir(OsStr::new("attachments"));
+    assert!(matches!(symlink_err, Err(ConfinedPathError::Symlink)));
+    let outside_mode = fs::metadata(&outside)?.permissions().mode() & 0o777;
+    assert_eq!(outside_mode, 0o755);
+
+    fs::remove_file(workspace.as_path().join("attachments"))?;
+    let attachments = workspace.ensure_private_subdir(OsStr::new("attachments"))?;
+    let staging = ConfinedDir::ensure_private(&dir.path().join("staging"))?;
+    fs::write(staging.as_path().join("note.txt"), b"staged payload")?;
+
+    let moved_aside = workspace.as_path().join("attachments-real");
+    fs::rename(workspace.as_path().join("attachments"), &moved_aside)?;
+    symlink(&outside, workspace.as_path().join("attachments"))?;
+
+    staging.move_regular_file_non_overwriting(
+        OsStr::new("note.txt"),
+        &attachments,
+        OsStr::new("note.txt"),
+    )?;
+    assert!(!outside.join("note.txt").exists());
+    assert_eq!(fs::read(moved_aside.join("note.txt"))?, b"staged payload");
+
+    fs::write(staging.as_path().join("second.txt"), b"second")?;
+    assert!(matches!(
+        staging.move_regular_file_non_overwriting(
+            OsStr::new("second.txt"),
+            &attachments,
+            OsStr::new("note.txt"),
+        ),
+        Err(ConfinedFileMoveError::AlreadyExists)
+    ));
+
+    fs::remove_file(moved_aside.join("note.txt"))?;
+    symlink(outside.join("secret.txt"), moved_aside.join("note.txt"))?;
+    let rollback_symlink = attachments.move_regular_file_replacing(
+        OsStr::new("note.txt"),
+        &staging,
+        OsStr::new("note.txt"),
+    );
+    assert!(matches!(
+        rollback_symlink,
+        Err(ConfinedFileMoveError::Symlink)
+    ));
+    assert!(!staging.as_path().join("note.txt").exists());
     Ok(())
 }

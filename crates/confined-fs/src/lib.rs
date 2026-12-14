@@ -2,10 +2,12 @@
 #![forbid(unsafe_code)]
 
 mod confined;
+mod dir;
 mod regular_file;
 mod root;
 
 pub use confined::{ConfinedOpenError, copy_dir_confined, open_confined_regular_file};
+pub use dir::{ConfinedDir, ConfinedFileMoveError};
 pub use regular_file::{OpenRegularFileError, open_regular_file};
 pub use root::{
     ConfinedPathError, ConfinedRoot, find_deepest_containing_root, paths_equivalent_with_resolved,

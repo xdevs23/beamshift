@@ -45,6 +45,7 @@ impl Error for ConfinedOpenError {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct GuardedFd(RawFd);
 
 impl GuardedFd {
@@ -399,7 +400,12 @@ pub(crate) fn open_guarded(path: &Path, flags: OFlag) -> nix::Result<GuardedFd> 
     open(path, flags, Mode::empty()).map(GuardedFd)
 }
 
-fn openat_guarded(dir_fd: RawFd, name: &OsStr, flags: OFlag, mode: Mode) -> nix::Result<GuardedFd> {
+pub(crate) fn openat_guarded(
+    dir_fd: RawFd,
+    name: &OsStr,
+    flags: OFlag,
+    mode: Mode,
+) -> nix::Result<GuardedFd> {
     openat(Some(dir_fd), name, flags, mode).map(GuardedFd)
 }
 

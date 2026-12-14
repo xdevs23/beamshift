@@ -15,6 +15,7 @@ use crate::confined::{
     ConfinedOpenError, WalkNofollowError, has_trailing_slash, open_confined_regular_file,
     open_guarded, proc_fd_path, walk_confined_relative_nofollow,
 };
+use crate::dir::ConfinedDir;
 
 #[derive(Debug)]
 pub enum ConfinedPathError {
@@ -107,6 +108,23 @@ impl ConfinedRoot {
             return Err(ConfinedPathError::NotDirectory(resolved));
         }
         Ok(resolved)
+    }
+
+    pub fn open_dir_handle(&self) -> Result<ConfinedDir, ConfinedPathError> {
+        ConfinedDir::open_nofollow(&self.path)
+    }
+
+    pub fn open_dir_handle_nofollow(
+        &self,
+        relative: &Path,
+    ) -> Result<ConfinedDir, ConfinedPathError> {
+        let (leaf_fd, _) =
+            walk_confined_relative_nofollow(&self.path, relative).map_err(map_walk_error)?;
+        let dir = ConfinedDir::from_verified_path_fd(&leaf_fd)?;
+        if !dir.as_path().starts_with(&self.path) {
+            return Err(ConfinedPathError::OutsideRoot);
+        }
+        Ok(dir)
     }
 
     pub fn resolve_dir_nofollow(&self, relative: &Path) -> Result<PathBuf, ConfinedPathError> {
@@ -349,7 +367,7 @@ fn resolve_deepest_existing_ancestor(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn trim_trailing_slashes(path: &Path) -> &Path {
+pub(crate) fn trim_trailing_slashes(path: &Path) -> &Path {
     let bytes = path.as_os_str().as_bytes();
     let mut end = bytes.len();
     while end > 1 && bytes[end - 1] == b'/' {
@@ -370,7 +388,7 @@ fn map_walk_error(err: WalkNofollowError) -> ConfinedPathError {
     }
 }
 
-fn map_path_io_error(err: io::Error) -> ConfinedPathError {
+pub(crate) fn map_path_io_error(err: io::Error) -> ConfinedPathError {
     match err.kind() {
         io::ErrorKind::NotFound => ConfinedPathError::NotFound,
         io::ErrorKind::PermissionDenied => ConfinedPathError::PermissionDenied(err),

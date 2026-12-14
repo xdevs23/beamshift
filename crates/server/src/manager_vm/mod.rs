@@ -49,7 +49,10 @@ pub use catalog_discovery::CatalogRefreshError;
 use catalog_discovery::InFlightCatalogDiscovery;
 use hostdo_deny::HOSTDO_DENY_SOCKET_NAME;
 use nix_progress::NixProgressTracker;
-use pressure::{EvictionContext, MemoryPressureMonitor, ObservedMemoryTick, read_vm_rss_bytes};
+use pressure::{
+    MemoryPressureMonitor, ObservedMemoryTick, evaluate_before_cold_boot, read_vm_rss_bytes,
+    select_oldest_candidate_with_rss,
+};
 
 const LAUNCHER_STDERR_TAIL_BYTES: usize = 8 * 1024;
 const LAUNCHER_STDERR_READ_CHUNK_BYTES: usize = 1024;
@@ -854,48 +857,58 @@ impl ManagerVmPool {
         hostdo_deny::remove_socket_file(&self.deny_socket_path);
     }
 
-    async fn oldest_idle_candidate(&self) -> Option<IdleVmCandidate> {
-        self.oldest_idle_candidate_excluding(None).await
-    }
-
-    async fn oldest_idle_candidate_excluding(
+    async fn idle_candidates_oldest_first(
         &self,
         excluded: Option<ConversationId>,
-    ) -> Option<IdleVmCandidate> {
+    ) -> Vec<IdleVmCandidate> {
         let guard = self.vms.lock().await;
-        guard
+        let mut candidates: Vec<(Instant, IdleVmCandidate)> = guard
             .iter()
             .filter(|(conv_id, entry)| excluded != Some(**conv_id) && !entry.busy)
-            .min_by_key(|(conv_id, entry)| (entry.last_active_at, **conv_id))
-            .map(|(&conv_id, entry)| IdleVmCandidate {
-                conv_id,
-                vm_id: entry.vm_id.clone(),
+            .map(|(&conv_id, entry)| {
+                (
+                    entry.last_active_at,
+                    IdleVmCandidate {
+                        conv_id,
+                        vm_id: entry.vm_id.clone(),
+                    },
+                )
             })
+            .collect();
+        candidates.sort_by_key(|(last_active_at, candidate)| (*last_active_at, candidate.conv_id));
+        candidates
+            .into_iter()
+            .map(|(_, candidate)| candidate)
+            .collect()
     }
 
     fn record_memory_sample(&self, sample: HostMemorySample) -> ObservedMemoryTick {
         lock_unpoison(&self.pressure_monitor).record_sample(sample)
     }
 
-    fn reset_pressure_monitor(&self) {
-        lock_unpoison(&self.pressure_monitor).reset();
+    fn record_pressure_eviction(&self, sample: HostMemorySample) {
+        lock_unpoison(&self.pressure_monitor).record_eviction(sample);
+    }
+
+    fn last_observed_drop_bytes(&self) -> u64 {
+        lock_unpoison(&self.pressure_monitor).last_observed_drop_bytes()
     }
 
     pub(super) async fn evict_idle_under_pressure_excluding(
         &self,
         excluded: Option<ConversationId>,
     ) {
-        let Some(candidate) = self.oldest_idle_candidate_excluding(excluded).await else {
+        let candidates = self.idle_candidates_oldest_first(excluded).await;
+        let Some(oldest_conv_id) = candidates.first().map(|candidate| candidate.conv_id) else {
             return;
         };
-        let vm_id = candidate.vm_id.map(VmId::into_inner);
-        let (sample, candidate_rss_bytes) = match task::spawn_blocking(move || {
-            let sample = read_host_memory_sample();
-            let candidate_rss_bytes = sample
-                .available_bytes
+        let observed_drop_bytes = self.last_observed_drop_bytes();
+        let (available_bytes, selected) = match task::spawn_blocking(move || {
+            let available_bytes = read_host_memory_sample().available_bytes;
+            let selected = available_bytes
                 .filter(|&bytes| bytes > 0)
-                .and_then(|_| vm_id.as_deref().and_then(read_vm_rss_bytes));
-            (sample, candidate_rss_bytes)
+                .and_then(|_| select_oldest_candidate_with_rss(&candidates, read_vm_rss_bytes));
+            (available_bytes, selected)
         })
         .await
         {
@@ -905,16 +918,35 @@ impl ManagerVmPool {
                 return;
             }
         };
-        let tick = self.record_memory_sample(sample);
-        if let Some(pressure) = tick.evaluate(EvictionContext::BeforeColdBoot, candidate_rss_bytes)
-            && self.evict_if_idle(candidate.conv_id).await
+        let Some(available_bytes) = available_bytes else {
+            warn!(
+                conversation_id = oldest_conv_id.as_i64(),
+                "host available memory is unreadable; skipping pre-boot eviction check"
+            );
+            return;
+        };
+        let (target_conv_id, candidate_rss_bytes) = if available_bytes == 0 {
+            (oldest_conv_id, None)
+        } else if let Some(selected) = selected {
+            (selected.conv_id, Some(selected.rss_bytes))
+        } else {
+            warn!(
+                conversation_id = oldest_conv_id.as_i64(),
+                "no idle manager VM has readable live RSS; skipping pre-boot headroom eviction"
+            );
+            return;
+        };
+        if let Some(pressure) = evaluate_before_cold_boot(
+            Some(available_bytes),
+            observed_drop_bytes,
+            candidate_rss_bytes,
+        ) && self.evict_if_idle(target_conv_id).await
         {
             info!(
-                conversation_id = candidate.conv_id.as_i64(),
+                conversation_id = target_conv_id.as_i64(),
                 %pressure,
                 "evicting idle manager VM before cold boot under host memory pressure"
             );
-            self.reset_pressure_monitor();
         }
     }
 

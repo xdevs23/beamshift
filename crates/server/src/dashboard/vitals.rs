@@ -13,7 +13,7 @@ use beamshift_contracts::{
     HostCpuVitals, HostDiskVitals, HostMemoryVitals, HostNetworkVitals, HostSystemPill,
     HostVitalsSnapshot, VitalsHistoryPoint, VitalsSourceWire,
 };
-use beamshift_host_memory::parse_proc_kib_field;
+use beamshift_host_memory::{KIB_BYTES, parse_proc_kib_field};
 use nix::unistd::{SysconfVar, sysconf};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -22,7 +22,6 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-const KIB_BYTES: u64 = 1024;
 const SECTOR_BYTES: u64 = 512;
 pub(super) const HISTORY_CAPACITY: usize = 60;
 const MODERN_UXD_SOCKET_NAME: &str = "modern-uxd.sock";

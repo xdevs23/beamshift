@@ -10,7 +10,7 @@ use std::{fmt, fs, io};
 const PROC_ROOT: &str = "/proc";
 const MEMINFO_PATH: &str = "/proc/meminfo";
 const MEMORY_PRESSURE_PATH: &str = "/proc/pressure/memory";
-const KIB_BYTES: u64 = 1024;
+pub const KIB_BYTES: u64 = 1024;
 const FULL_STALL_AVG10: &str = "avg10";
 const FULL_STALL_TOTAL: &str = "total";
 
@@ -212,11 +212,6 @@ pub fn parse_proc_kib_field(content: &str, field: &str) -> Option<u64> {
 }
 
 #[must_use]
-pub fn collect_process_tree_pids(root_pid: u32) -> Vec<u32> {
-    collect_process_tree_pids_in(Path::new(PROC_ROOT), root_pid)
-}
-
-#[must_use]
 pub fn read_process_tree_rss_bytes(root_pid: u32) -> Option<u64> {
     read_process_tree_rss_bytes_in(Path::new(PROC_ROOT), root_pid)
 }
@@ -231,7 +226,7 @@ fn read_process_tree_rss_bytes_in(proc_root: &Path, root_pid: u32) -> Option<u64
     collect_process_tree_pids_in(proc_root, root_pid)
         .into_iter()
         .filter_map(|pid| read_process_rss_bytes_in(proc_root, pid))
-        .max()
+        .reduce(u64::saturating_add)
 }
 
 fn collect_process_tree_pids_in(proc_root: &Path, root_pid: u32) -> Vec<u32> {
@@ -289,24 +284,45 @@ fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{fs, io, process};
 
     use super::{
         KIB_BYTES, collect_process_tree_pids_in, parse_proc_kib_field, parse_proc_stat_ppid,
         read_process_rss_bytes_in, read_process_tree_rss_bytes_in,
     };
 
-    fn unique_temp_dir(label: &str) -> Result<PathBuf, Box<dyn Error>> {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "beamshift-host-memory-{label}-{}-{nanos}",
-            process::id()
-        ));
-        fs::create_dir_all(&dir)?;
-        Ok(dir)
+    static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn create(label: &str) -> Result<Self, Box<dyn Error>> {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+            let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "beamshift-host-memory-{label}-{}-{nanos}-{seq}",
+                process::id()
+            ));
+            fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.0)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!("failed to remove temp dir {}: {err}", self.0.display());
+            }
+        }
     }
 
     fn write_proc_entry(
@@ -338,7 +354,7 @@ mod tests {
 
     #[test]
     fn parse_proc_kib_field_extracts_valid_entries_and_rejects_malformed() {
-        let status = "Name:\tqemu\nVmSize:\t2048000 kB\nVmRSS:\t  1572864 kB\nBadUnit:\t128 MB\nBadInt:\tabc kB\n";
+        let status = "Name:\thypervisor\nVmSize:\t2048000 kB\nVmRSS:\t  1572864 kB\nBadUnit:\t128 MB\nBadInt:\tabc kB\n";
         assert_eq!(parse_proc_kib_field(status, "VmRSS"), Some(1_572_864));
         assert_eq!(parse_proc_kib_field(status, "VmSize"), Some(2_048_000));
         assert_eq!(parse_proc_kib_field(status, "BadUnit"), None);
@@ -349,31 +365,60 @@ mod tests {
     #[test]
     fn parse_proc_stat_ppid_handles_spaces_and_parentheses_in_comm() {
         assert_eq!(
-            parse_proc_stat_ppid("42 (qemu (vcpu 0)) S 17 17 17 0"),
+            parse_proc_stat_ppid("42 (vm-worker (vcpu 0)) S 17 17 17 0"),
             Some(17)
         );
         assert_eq!(parse_proc_stat_ppid("malformed"), None);
     }
 
     #[test]
-    fn process_tree_rss_picks_largest_descendant_and_filters_mismatched_ppid()
-    -> Result<(), Box<dyn Error>> {
-        let proc_root = unique_temp_dir("tree")?;
-        write_proc_entry(&proc_root, 100, 1, 4_096, &[200, 300])?;
-        write_proc_entry(&proc_root, 200, 100, 1_572_864, &[400])?;
-        write_proc_entry(&proc_root, 300, 999, 4_194_304, &[])?;
-        write_proc_entry(&proc_root, 400, 200, 16_384, &[])?;
+    fn process_tree_rss_sums_descendants_and_filters_mismatched_ppid() -> Result<(), Box<dyn Error>>
+    {
+        let proc_root = TempDirGuard::create("tree")?;
+        write_proc_entry(proc_root.path(), 100, 1, 4_096, &[200, 300])?;
+        write_proc_entry(proc_root.path(), 200, 100, 1_572_864, &[400])?;
+        write_proc_entry(proc_root.path(), 300, 999, 4_194_304, &[])?;
+        write_proc_entry(proc_root.path(), 400, 200, 16_384, &[])?;
 
-        let pids = collect_process_tree_pids_in(&proc_root, 100);
-        let tree_rss = read_process_tree_rss_bytes_in(&proc_root, 100);
-        let root_only_rss = read_process_rss_bytes_in(&proc_root, 100);
-        let missing_rss = read_process_tree_rss_bytes_in(&proc_root, 9999);
-        fs::remove_dir_all(&proc_root)?;
+        let pids = collect_process_tree_pids_in(proc_root.path(), 100);
+        let tree_rss = read_process_tree_rss_bytes_in(proc_root.path(), 100);
+        let root_only_rss = read_process_rss_bytes_in(proc_root.path(), 100);
+        let missing_rss = read_process_tree_rss_bytes_in(proc_root.path(), 9999);
 
         assert_eq!(pids, vec![100, 200, 400]);
-        assert_eq!(tree_rss, Some(1_572_864 * KIB_BYTES));
+        assert_eq!(tree_rss, Some((4_096 + 1_572_864 + 16_384) * KIB_BYTES));
         assert_eq!(root_only_rss, Some(4_096 * KIB_BYTES));
         assert_eq!(missing_rss, None);
+        Ok(())
+    }
+
+    #[test]
+    fn process_tree_rss_handles_cycles_missing_children_and_unreadable_status()
+    -> Result<(), Box<dyn Error>> {
+        let proc_root = TempDirGuard::create("edge-cases")?;
+        write_proc_entry(proc_root.path(), 100, 1, 4_096, &[200, 400])?;
+        write_proc_entry(proc_root.path(), 200, 100, 8_192, &[100, 300])?;
+
+        let pid_300_dir = proc_root.path().join("300");
+        fs::create_dir_all(pid_300_dir.join("task").join("300"))?;
+        fs::write(pid_300_dir.join("status"), "Name:\tvm\nVmRSS:\t2048 kB\n")?;
+        fs::write(pid_300_dir.join("stat"), "300 (vm proc) S 200 1 1 0\n")?;
+
+        let pid_400_dir = proc_root.path().join("400");
+        fs::create_dir_all(pid_400_dir.join("status"))?;
+        fs::write(pid_400_dir.join("stat"), "400 (vm proc) S 100 1 1 0\n")?;
+
+        let pid_500_dir = proc_root.path().join("500");
+        fs::create_dir_all(pid_500_dir.join("status"))?;
+        fs::write(pid_500_dir.join("stat"), "500 (vm proc) S 1 1 1 0\n")?;
+
+        let pids = collect_process_tree_pids_in(proc_root.path(), 100);
+        let tree_rss = read_process_tree_rss_bytes_in(proc_root.path(), 100);
+        let unreadable_only_rss = read_process_tree_rss_bytes_in(proc_root.path(), 500);
+
+        assert_eq!(pids, vec![100, 200, 400, 300]);
+        assert_eq!(tree_rss, Some((4_096 + 8_192 + 2_048) * KIB_BYTES));
+        assert_eq!(unreadable_only_rss, None);
         Ok(())
     }
 }

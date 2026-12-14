@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use tracing::{debug, warn};
 
+const PROC_ROOT: &str = "/proc";
+
 #[derive(Debug, Deserialize)]
 struct IsolatedVmRecord {
     id: Option<String>,
@@ -122,7 +124,7 @@ pub fn vm_data_dir(vm_id: &str) -> Option<PathBuf> {
 #[must_use]
 pub fn vm_pid(vm_id: &str) -> Option<u32> {
     let dir = isolated_vm_registry_dir()?;
-    vm_pid_in(&dir, vm_id)
+    vm_pid_in(&dir, Path::new(PROC_ROOT), vm_id)
 }
 
 pub fn scan_live_vm_entries() -> Result<RegistryScan, io::Error> {
@@ -132,7 +134,7 @@ pub fn scan_live_vm_entries() -> Result<RegistryScan, io::Error> {
             "isolated-vm registry path could not be resolved",
         ));
     };
-    scan_live_vm_entries_in(&registry_dir)
+    scan_live_vm_entries_in(&registry_dir, Path::new(PROC_ROOT))
 }
 
 fn try_read_live_vm_entries() -> Result<Vec<LiveVmEntry>, io::Error> {
@@ -234,7 +236,9 @@ fn live_vm_ids_for_project_in(registry_dir: &Path, project_path: &str) -> HashSe
     if wanted.is_empty() {
         return HashSet::new();
     }
-    let Ok(scan) = scan_raw_live_vm_entries_in(registry_dir, ScanVerbosity::Quiet) else {
+    let Ok(scan) =
+        scan_raw_live_vm_entries_in(registry_dir, Path::new(PROC_ROOT), ScanVerbosity::Quiet)
+    else {
         return HashSet::new();
     };
     scan.entries
@@ -246,34 +250,40 @@ fn live_vm_ids_for_project_in(registry_dir: &Path, project_path: &str) -> HashSe
         .collect()
 }
 
-fn vm_pid_in(registry_dir: &Path, vm_id: &str) -> Option<u32> {
-    let record = read_vm_record_in(registry_dir, vm_id)?;
-    if record.is_auxiliary_build() {
-        return None;
-    }
-    record.pid.filter(|&pid| is_process_alive(pid))
+fn vm_pid_in(registry_dir: &Path, proc_root: &Path, vm_id: &str) -> Option<u32> {
+    let path = vm_record_path(registry_dir, vm_id)?;
+    let record = read_vm_record_at(&path)?;
+    let scanned = parse_live_vm_record_in(&path, record, proc_root)?;
+    (scanned.entry.id == vm_id).then_some(scanned.entry.pid?)
 }
 
-fn read_vm_record_in(registry_dir: &Path, vm_id: &str) -> Option<IsolatedVmRecord> {
+fn vm_record_path(registry_dir: &Path, vm_id: &str) -> Option<PathBuf> {
     if vm_id.is_empty() || vm_id.contains('/') || vm_id.contains("..") {
         return None;
     }
-    let path = registry_dir.join(format!("{vm_id}.json"));
+    Some(registry_dir.join(format!("{vm_id}.json")))
+}
+
+fn read_vm_record_at(path: &Path) -> Option<IsolatedVmRecord> {
     let text = fs::read_to_string(path).ok()?;
     serde_json::from_str::<IsolatedVmRecord>(&text).ok()
 }
 
 fn vm_dir(vm_id: &str) -> Option<PathBuf> {
     let dir = isolated_vm_registry_dir()?;
-    let record = read_vm_record_in(&dir, vm_id)?;
+    let path = vm_record_path(&dir, vm_id)?;
+    let record = read_vm_record_at(&path)?;
     record
         .vm_dir
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
 }
 
-fn scan_live_vm_entries_in(registry_dir: &Path) -> Result<RegistryScan, io::Error> {
-    let scan = scan_raw_live_vm_entries_in(registry_dir, ScanVerbosity::Warn)?;
+fn scan_live_vm_entries_in(
+    registry_dir: &Path,
+    proc_root: &Path,
+) -> Result<RegistryScan, io::Error> {
+    let scan = scan_raw_live_vm_entries_in(registry_dir, proc_root, ScanVerbosity::Warn)?;
     Ok(RegistryScan {
         entries: scan
             .entries
@@ -286,6 +296,7 @@ fn scan_live_vm_entries_in(registry_dir: &Path) -> Result<RegistryScan, io::Erro
 
 fn scan_raw_live_vm_entries_in(
     registry_dir: &Path,
+    proc_root: &Path,
     verbosity: ScanVerbosity,
 ) -> Result<RawRegistryScan, io::Error> {
     let entries = match fs::read_dir(registry_dir) {
@@ -322,7 +333,7 @@ fn scan_raw_live_vm_entries_in(
             }
         };
         let path = entry.path();
-        match read_live_vm_entry(&path, verbosity) {
+        match read_live_vm_entry(&path, proc_root, verbosity) {
             EntryReadOutcome::Live(parsed) => records.push(*parsed),
             EntryReadOutcome::Skipped => {}
             EntryReadOutcome::Unreadable => had_unreadable_entries = true,
@@ -334,7 +345,7 @@ fn scan_raw_live_vm_entries_in(
     })
 }
 
-fn read_live_vm_entry(path: &Path, verbosity: ScanVerbosity) -> EntryReadOutcome {
+fn read_live_vm_entry(path: &Path, proc_root: &Path, verbosity: ScanVerbosity) -> EntryReadOutcome {
     if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
         return EntryReadOutcome::Skipped;
     }
@@ -360,18 +371,22 @@ fn read_live_vm_entry(path: &Path, verbosity: ScanVerbosity) -> EntryReadOutcome
             return EntryReadOutcome::Unreadable;
         }
     };
-    match parse_live_vm_record(path, record) {
+    match parse_live_vm_record_in(path, record, proc_root) {
         Some(entry) => EntryReadOutcome::Live(Box::new(entry)),
         None => EntryReadOutcome::Skipped,
     }
 }
 
-fn parse_live_vm_record(path: &Path, record: IsolatedVmRecord) -> Option<ScannedVmEntry> {
+fn parse_live_vm_record_in(
+    path: &Path,
+    record: IsolatedVmRecord,
+    proc_root: &Path,
+) -> Option<ScannedVmEntry> {
     if record.is_auxiliary_build() {
         return None;
     }
     if let Some(pid) = record.pid
-        && !is_process_alive(pid)
+        && !is_process_alive_in(proc_root, pid)
     {
         return None;
     }
@@ -420,31 +435,74 @@ fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
     })
 }
 
-fn is_process_alive(pid: u32) -> bool {
-    Path::new("/proc").join(pid.to_string()).exists()
+fn parse_proc_stat_state(stat: &str) -> Option<char> {
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    after_comm.split_whitespace().next()?.chars().next()
+}
+
+fn is_process_alive_in(proc_root: &Path, pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let stat_path = proc_root.join(pid.to_string()).join("stat");
+    let Ok(raw) = fs::read_to_string(stat_path) else {
+        return false;
+    };
+    parse_proc_stat_state(&raw).is_some_and(|state| !matches!(state, 'Z' | 'X' | 'x'))
 }
 
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::fs;
-    use std::path::Path;
-    use std::process;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{fs, io, process};
 
     use super::{
-        IsolatedVmRecord, find_running_vms_for_workdir_in, live_vm_ids_for_project_in,
+        IsolatedVmRecord, PROC_ROOT, find_running_vms_for_workdir_in, live_vm_ids_for_project_in,
         scan_live_vm_entries_in, vm_pid_in,
     };
 
-    fn unique_temp_dir(label: &str) -> Result<std::path::PathBuf, Box<dyn Error>> {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "beamshift-isolated-vm-{label}-{}-{nanos}",
-            process::id()
-        ));
-        fs::create_dir_all(&dir)?;
-        Ok(dir)
+    static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn create(label: &str) -> Result<Self, Box<dyn Error>> {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+            let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "beamshift-isolated-vm-{label}-{}-{nanos}-{seq}",
+                process::id()
+            ));
+            fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.0)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!("failed to remove temp dir {}: {err}", self.0.display());
+            }
+        }
+    }
+
+    fn write_proc_stat(proc_root: &Path, pid: u32, state: char) -> Result<(), Box<dyn Error>> {
+        let pid_dir = proc_root.join(pid.to_string());
+        fs::create_dir_all(&pid_dir)?;
+        fs::write(
+            pid_dir.join("stat"),
+            format!("{pid} (vm-worker (vcpu 0)) {state} 1 1 1 0\n"),
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -471,23 +529,22 @@ mod tests {
 
     #[test]
     fn scan_filters_auxiliary_and_marks_malformed_json() -> Result<(), Box<dyn Error>> {
-        let dir = unique_temp_dir("scan")?;
+        let dir = TempDirGuard::create("scan")?;
         let pid = process::id();
         fs::write(
-            dir.join("live.json"),
+            dir.path().join("live.json"),
             format!(
                 r#"{{"id":"vm-live","pid":{pid},"project":"/work/app","vmDir":"/var/vm/live"}}"#
             ),
         )?;
         fs::write(
-            dir.join("aux.json"),
+            dir.path().join("aux.json"),
             format!(r#"{{"id":"vm-aux","pid":{pid},"name":"builder","project":"/work/app"}}"#),
         )?;
-        fs::write(dir.join("broken.json"), "{not-json")?;
-        fs::write(dir.join("ignored.txt"), "not json")?;
+        fs::write(dir.path().join("broken.json"), "{not-json")?;
+        fs::write(dir.path().join("ignored.txt"), "not json")?;
 
-        let scan = scan_live_vm_entries_in(&dir)?;
-        fs::remove_dir_all(&dir)?;
+        let scan = scan_live_vm_entries_in(dir.path(), Path::new(PROC_ROOT))?;
 
         assert!(scan.had_unreadable_entries);
         assert_eq!(scan.entries.len(), 1);
@@ -498,75 +555,73 @@ mod tests {
 
     #[test]
     fn live_vm_ids_for_project_requires_explicit_project_and_id() -> Result<(), Box<dyn Error>> {
-        let dir = unique_temp_dir("live-ids")?;
+        let dir = TempDirGuard::create("live-ids")?;
         let pid = process::id();
         fs::write(
-            dir.join("exact.json"),
+            dir.path().join("exact.json"),
             format!(r#"{{"id":"vm-exact","pid":{pid},"project":"  /work/app  "}}"#),
         )?;
         fs::write(
-            dir.join("workdir-only.json"),
+            dir.path().join("workdir-only.json"),
             format!(r#"{{"id":"vm-workdir","pid":{pid},"workdir":"/work/app"}}"#),
         )?;
         fs::write(
-            dir.join("cwd-only.json"),
+            dir.path().join("cwd-only.json"),
             format!(r#"{{"id":"vm-cwd","pid":{pid},"cwd":"/work/app"}}"#),
         )?;
         fs::write(
-            dir.join("project-path-only.json"),
+            dir.path().join("project-path-only.json"),
             format!(r#"{{"id":"vm-projpath","pid":{pid},"project_path":"/work/app"}}"#),
         )?;
         fs::write(
-            dir.join("missing-id.json"),
+            dir.path().join("missing-id.json"),
             format!(r#"{{"pid":{pid},"project":"/work/app"}}"#),
         )?;
         fs::write(
-            dir.join("empty-id.json"),
+            dir.path().join("empty-id.json"),
             format!(r#"{{"id":"","pid":{pid},"project":"/work/app"}}"#),
         )?;
         fs::write(
-            dir.join("aux.json"),
+            dir.path().join("aux.json"),
             format!(r#"{{"id":"vm-aux","pid":{pid},"name":"builder","project":"/work/app"}}"#),
         )?;
         fs::write(
-            dir.join("other-project.json"),
+            dir.path().join("other-project.json"),
             format!(r#"{{"id":"vm-other","pid":{pid},"project":"/work/other"}}"#),
         )?;
 
-        let ids = live_vm_ids_for_project_in(&dir, " /work/app ");
-        fs::remove_dir_all(&dir)?;
+        let ids = live_vm_ids_for_project_in(dir.path(), " /work/app ");
 
         assert_eq!(ids.len(), 1);
         assert!(ids.contains("vm-exact"));
-        assert!(live_vm_ids_for_project_in(&dir, "   ").is_empty());
+        assert!(live_vm_ids_for_project_in(dir.path(), "   ").is_empty());
         Ok(())
     }
 
     #[test]
     fn find_running_vms_for_workdir_matches_exact_and_canonical_without_trimming()
     -> Result<(), Box<dyn Error>> {
-        let dir = unique_temp_dir("workdir-match")?;
-        let real_work = dir.join("real");
-        let link_work = dir.join("link");
+        let dir = TempDirGuard::create("workdir-match")?;
+        let real_work = dir.path().join("real");
+        let link_work = dir.path().join("link");
         fs::create_dir_all(&real_work)?;
         std::os::unix::fs::symlink(&real_work, &link_work)?;
         let pid = process::id();
         fs::write(
-            dir.join("vm-real.json"),
+            dir.path().join("vm-real.json"),
             format!(
                 r#"{{"id":"vm-real","pid":{pid},"project":"{}"}}"#,
                 real_work.display()
             ),
         )?;
 
-        let scan = scan_live_vm_entries_in(&dir)?;
+        let scan = scan_live_vm_entries_in(dir.path(), Path::new(PROC_ROOT))?;
         let exact = find_running_vms_for_workdir_in(&scan.entries, &real_work)?;
         let via_symlink = find_running_vms_for_workdir_in(&scan.entries, &link_work)?;
         let with_trailing_space = find_running_vms_for_workdir_in(
             &scan.entries,
             Path::new(&format!("{} ", real_work.display())),
         )?;
-        fs::remove_dir_all(&dir)?;
 
         assert_eq!(exact, vec![String::from("vm-real")]);
         assert_eq!(via_symlink, vec![String::from("vm-real")]);
@@ -577,37 +632,87 @@ mod tests {
     #[test]
     fn vm_pid_reads_single_live_record_and_rejects_dead_auxiliary_or_invalid_ids()
     -> Result<(), Box<dyn Error>> {
-        let dir = unique_temp_dir("vm-pid")?;
+        let dir = TempDirGuard::create("vm-pid")?;
+        let proc_root = Path::new(PROC_ROOT);
         let pid = process::id();
+        let dead_pid = u32::MAX;
         fs::write(
-            dir.join("vm-live.json"),
+            dir.path().join("vm-live.json"),
             format!(r#"{{"id":"vm-live","pid":{pid}}}"#),
         )?;
-        fs::write(dir.join("vm-dead.json"), r#"{"id":"vm-dead","pid":0}"#)?;
         fs::write(
-            dir.join("vm-aux.json"),
+            dir.path().join("vm-dead.json"),
+            format!(r#"{{"id":"vm-dead","pid":{dead_pid}}}"#),
+        )?;
+        fs::write(
+            dir.path().join("vm-zero.json"),
+            r#"{"id":"vm-zero","pid":0}"#,
+        )?;
+        fs::write(
+            dir.path().join("vm-mismatched.json"),
+            format!(r#"{{"id":"other-vm","pid":{pid}}}"#),
+        )?;
+        fs::write(
+            dir.path().join("vm-aux.json"),
             format!(r#"{{"id":"vm-aux","pid":{pid},"name":"builder"}}"#),
         )?;
-        fs::write(dir.join("vm-broken.json"), "{broken")?;
+        fs::write(dir.path().join("vm-broken.json"), "{broken")?;
 
-        let live = vm_pid_in(&dir, "vm-live");
-        let dead = vm_pid_in(&dir, "vm-dead");
-        let aux = vm_pid_in(&dir, "vm-aux");
-        let broken = vm_pid_in(&dir, "vm-broken");
-        let missing = vm_pid_in(&dir, "vm-missing");
-        let empty = vm_pid_in(&dir, "");
-        let slash = vm_pid_in(&dir, "nested/vm-live");
-        let traversal = vm_pid_in(&dir, "../vm-live");
-        fs::remove_dir_all(&dir)?;
+        assert_eq!(vm_pid_in(dir.path(), proc_root, "vm-live"), Some(pid));
+        assert_eq!(vm_pid_in(dir.path(), proc_root, "vm-dead"), None);
+        assert_eq!(vm_pid_in(dir.path(), proc_root, "vm-zero"), None);
+        assert_eq!(vm_pid_in(dir.path(), proc_root, "vm-mismatched"), None);
+        assert_eq!(vm_pid_in(dir.path(), proc_root, "vm-aux"), None);
+        assert_eq!(vm_pid_in(dir.path(), proc_root, "vm-broken"), None);
+        assert_eq!(vm_pid_in(dir.path(), proc_root, "vm-missing"), None);
+        assert_eq!(vm_pid_in(dir.path(), proc_root, ""), None);
+        assert_eq!(vm_pid_in(dir.path(), proc_root, "nested/vm-live"), None);
+        assert_eq!(vm_pid_in(dir.path(), proc_root, "../vm-live"), None);
+        Ok(())
+    }
 
-        assert_eq!(live, Some(pid));
-        assert_eq!(dead, None);
-        assert_eq!(aux, None);
-        assert_eq!(broken, None);
-        assert_eq!(missing, None);
-        assert_eq!(empty, None);
-        assert_eq!(slash, None);
-        assert_eq!(traversal, None);
+    #[test]
+    fn registry_liveness_rejects_zombie_dead_and_missing_non_zero_pids()
+    -> Result<(), Box<dyn Error>> {
+        let dir = TempDirGuard::create("liveness-reg")?;
+        let proc_root = TempDirGuard::create("liveness-proc")?;
+
+        write_proc_stat(proc_root.path(), 4201, 'S')?;
+        write_proc_stat(proc_root.path(), 4202, 'Z')?;
+        write_proc_stat(proc_root.path(), 4203, 'X')?;
+
+        fs::write(
+            dir.path().join("vm-running.json"),
+            r#"{"id":"vm-running","pid":4201}"#,
+        )?;
+        fs::write(
+            dir.path().join("vm-zombie.json"),
+            r#"{"id":"vm-zombie","pid":4202}"#,
+        )?;
+        fs::write(
+            dir.path().join("vm-dead-state.json"),
+            r#"{"id":"vm-dead-state","pid":4203}"#,
+        )?;
+        fs::write(
+            dir.path().join("vm-gone.json"),
+            r#"{"id":"vm-gone","pid":4204}"#,
+        )?;
+
+        assert_eq!(
+            vm_pid_in(dir.path(), proc_root.path(), "vm-running"),
+            Some(4201)
+        );
+        assert_eq!(vm_pid_in(dir.path(), proc_root.path(), "vm-zombie"), None);
+        assert_eq!(
+            vm_pid_in(dir.path(), proc_root.path(), "vm-dead-state"),
+            None
+        );
+        assert_eq!(vm_pid_in(dir.path(), proc_root.path(), "vm-gone"), None);
+
+        let scan = scan_live_vm_entries_in(dir.path(), proc_root.path())?;
+        assert_eq!(scan.entries.len(), 1);
+        assert_eq!(scan.entries[0].id, "vm-running");
+        assert_eq!(scan.entries[0].pid, Some(4201));
         Ok(())
     }
 }

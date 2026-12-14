@@ -7,6 +7,8 @@ mod session;
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::future::Future;
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -21,9 +23,10 @@ use beamshift_core::manager_session::{ManagerSessionRecord, ManagerSessionStore,
 use beamshift_core::project::ProjectStore;
 use beamshift_ledger::agency::{
     SessionActor, WorkRequest, interrupted_recovery_batch, ratchet, turn_error_batch,
+    unresolved_tool_error_batch,
 };
 use beamshift_store::{SqliteStore, StoreError};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -36,7 +39,9 @@ use crate::manager_vm::{ManagerVmLease, ManagerVmLeaseError, ManagerVmPool};
 use crate::unpoison::lock_unpoison;
 
 use error::ManagerRunnerError;
+use events::CANCELLED_TOOL_ERROR;
 use prompt::{ResolvedTurnConfig, build_turn_prompt, resolve_project_git_dir, resolve_turn_config};
+use session::native_pi_fork_source;
 
 const RESTART_INTERRUPTED_TOOL_ERROR: &str = "Interrupted by server restart.";
 const PANICKED_TURN_ERROR: &str = "Manager turn terminated unexpectedly.";
@@ -58,7 +63,14 @@ struct StartedPeerSession {
 struct StartedTurn {
     config: ResolvedTurnConfig,
     lease: ManagerVmLease,
-    event_rx: mpsc::UnboundedReceiver<HarnessTurnEvent>,
+    event_rx: mpsc::Receiver<HarnessTurnEvent>,
+}
+
+struct ScheduledTurn {
+    turn_id: TurnId,
+    turn_cancel: CancellationToken,
+    done_tx: watch::Sender<bool>,
+    guard: ActiveTurnGuard,
 }
 
 struct TurnContext {
@@ -78,6 +90,7 @@ pub struct ManagerRunner {
     manager_vms: Arc<ManagerVmPool>,
     session: Arc<SessionActor<SqliteStore>>,
     active_turns: Arc<StdMutex<HashMap<ConversationId, ActiveTurnHandle>>>,
+    stop_locks: StdMutex<HashMap<ConversationId, Arc<AsyncMutex<()>>>>,
     peer_sessions: Arc<StdMutex<HashMap<Uuid, StartedPeerSession>>>,
     waker_tx: mpsc::UnboundedSender<ConversationId>,
     tasks: TaskTracker,
@@ -102,6 +115,7 @@ impl ManagerRunner {
             manager_vms,
             session,
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
+            stop_locks: StdMutex::new(HashMap::new()),
             peer_sessions: Arc::new(StdMutex::new(HashMap::new())),
             waker_tx,
             tasks: TaskTracker::new(),
@@ -189,7 +203,34 @@ impl ManagerRunner {
         lock_unpoison(&self.active_turns).contains_key(&conv_id)
     }
 
+    pub async fn stop_and_commit<T, Fut>(
+        &self,
+        conv_id: ConversationId,
+        commit_stop: impl FnOnce() -> Fut,
+    ) -> T
+    where
+        Fut: Future<Output = T>,
+    {
+        let stop_lock = self.conversation_stop_lock(conv_id);
+        let stop_guard = stop_lock.lock().await;
+        self.cancel_turn_locked(conv_id).await;
+        let result = commit_stop().await;
+        drop(stop_guard);
+        drop(stop_lock);
+        self.prune_stop_lock(conv_id);
+        result
+    }
+
     pub async fn cancel_turn(&self, conv_id: ConversationId) {
+        let stop_lock = self.conversation_stop_lock(conv_id);
+        let stop_guard = stop_lock.lock().await;
+        self.cancel_turn_locked(conv_id).await;
+        drop(stop_guard);
+        drop(stop_lock);
+        self.prune_stop_lock(conv_id);
+    }
+
+    async fn cancel_turn_locked(&self, conv_id: ConversationId) {
         let (cancel_target, done_rx) = {
             let mut guard = lock_unpoison(&self.active_turns);
             match guard.get_mut(&conv_id) {
@@ -238,6 +279,96 @@ impl ManagerRunner {
         self.bus.push(ChangeTopic::Ledger);
     }
 
+    fn conversation_stop_lock(&self, conv_id: ConversationId) -> Arc<AsyncMutex<()>> {
+        let mut locks = lock_unpoison(&self.stop_locks);
+        Arc::clone(
+            locks
+                .entry(conv_id)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn prune_stop_lock(&self, conv_id: ConversationId) {
+        let mut locks = lock_unpoison(&self.stop_locks);
+        if locks
+            .get(&conv_id)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+            && locks.remove(&conv_id).is_none()
+        {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "manager stop lock already pruned"
+            );
+        }
+    }
+
+    fn register_active_turn(&self, conv_id: ConversationId) -> ScheduledTurn {
+        let turn_id = TurnId::new(Uuid::new_v4().to_string());
+        let turn_cancel = self.shutdown.child_token();
+        let (done_tx, done_rx) = watch::channel(false);
+        {
+            let mut guard = lock_unpoison(&self.active_turns);
+            if guard
+                .insert(
+                    conv_id,
+                    ActiveTurnHandle {
+                        turn_id: turn_id.clone(),
+                        peer_id: None,
+                        turn_accepted: false,
+                        cancel: turn_cancel.clone(),
+                        cancel_sent: false,
+                        done_rx,
+                    },
+                )
+                .is_some()
+            {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    "replaced existing active manager turn handle"
+                );
+            }
+        }
+        self.bus.push(ChangeTopic::Ledger);
+        ScheduledTurn {
+            guard: ActiveTurnGuard {
+                active_turns: Arc::clone(&self.active_turns),
+                conv_id,
+                turn_id: turn_id.clone(),
+                armed: true,
+            },
+            turn_id,
+            turn_cancel,
+            done_tx,
+        }
+    }
+
+    pub(super) fn send_cancel_turn_once(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        peer_id: Uuid,
+    ) {
+        let should_send_cancel = {
+            let mut guard = lock_unpoison(&self.active_turns);
+            guard.get_mut(&conv_id).is_some_and(|handle| {
+                if handle.turn_id != *turn_id || handle.cancel_sent {
+                    false
+                } else {
+                    handle.cancel_sent = true;
+                    true
+                }
+            })
+        };
+        if should_send_cancel && let Err(err) = self.agentd.cancel_turn(peer_id, turn_id) {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                %peer_id,
+                error = &err as &dyn Error,
+                "agentd cancel_turn returned error"
+            );
+        }
+    }
+
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
         let active: Vec<(TurnId, Uuid)> = {
@@ -271,66 +402,51 @@ impl ManagerRunner {
     }
 
     async fn handle_tick(self: &Arc<Self>, conv_id: ConversationId) {
-        match self.session.tick(conv_id).await {
-            Ok(outcome) => {
-                if outcome.dispatch.contains(&WorkRequest::ModelTurn)
-                    && !self.shutdown.is_cancelled()
-                {
-                    let runner = Arc::clone(self);
-                    let handle = self.tasks.spawn(async move {
-                        runner.run_model_turn(conv_id).await;
-                    });
-                    debug!(
-                        conversation_id = conv_id.as_i64(),
-                        task_id = %handle.id(),
-                        "spawned manager model turn task"
-                    );
+        let stop_lock = self.conversation_stop_lock(conv_id);
+        let stop_guard = stop_lock.lock().await;
+        if !self.shutdown.is_cancelled() {
+            match self.session.tick(conv_id).await {
+                Ok(outcome) => {
+                    if outcome.dispatch.contains(&WorkRequest::ModelTurn) {
+                        if self.shutdown.is_cancelled() {
+                            self.session.mark_turn_finished(conv_id).await;
+                        } else {
+                            let scheduled = self.register_active_turn(conv_id);
+                            let runner = Arc::clone(self);
+                            let handle = self.tasks.spawn(async move {
+                                runner.run_model_turn(conv_id, scheduled).await;
+                            });
+                            debug!(
+                                conversation_id = conv_id.as_i64(),
+                                task_id = %handle.id(),
+                                "spawned manager model turn task"
+                            );
+                        }
+                    }
                 }
-            }
-            Err(err) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    error = &err as &dyn Error,
-                    "manager session tick failed"
-                );
-            }
-        }
-    }
-
-    async fn run_model_turn(self: Arc<Self>, conv_id: ConversationId) {
-        loop {
-            let turn_id = TurnId::new(Uuid::new_v4().to_string());
-            let turn_cancel = self.shutdown.child_token();
-            let (done_tx, done_rx) = watch::channel(false);
-            {
-                let mut guard = lock_unpoison(&self.active_turns);
-                if guard
-                    .insert(
-                        conv_id,
-                        ActiveTurnHandle {
-                            turn_id: turn_id.clone(),
-                            peer_id: None,
-                            turn_accepted: false,
-                            cancel: turn_cancel.clone(),
-                            cancel_sent: false,
-                            done_rx,
-                        },
-                    )
-                    .is_some()
-                {
+                Err(err) => {
                     warn!(
                         conversation_id = conv_id.as_i64(),
-                        "replaced existing active manager turn handle"
+                        error = &err as &dyn Error,
+                        "manager session tick failed"
                     );
                 }
             }
-            self.bus.push(ChangeTopic::Ledger);
+        }
+        drop(stop_guard);
+        drop(stop_lock);
+        self.prune_stop_lock(conv_id);
+    }
 
-            let mut drop_guard = ActiveTurnGuard {
-                active_turns: Arc::clone(&self.active_turns),
-                conv_id,
-                armed: true,
-            };
+    async fn run_model_turn(self: Arc<Self>, conv_id: ConversationId, initial: ScheduledTurn) {
+        let mut current = initial;
+        loop {
+            let ScheduledTurn {
+                turn_id,
+                turn_cancel,
+                done_tx,
+                guard: mut drop_guard,
+            } = current;
 
             let turn_runner = Arc::clone(&self);
             let turn_id_for_task = turn_id.clone();
@@ -359,14 +475,14 @@ impl ManagerRunner {
             }
 
             self.manager_vms.mark_idle(conv_id).await;
-            self.session.mark_turn_finished(conv_id).await;
             drop_guard.disarm();
-            if lock_unpoison(&self.active_turns).remove(&conv_id).is_none() {
+            if !remove_active_turn_if_matching(&self.active_turns, conv_id, &turn_id) {
                 debug!(
                     conversation_id = conv_id.as_i64(),
                     "active manager turn handle already removed before cleanup"
                 );
             }
+            self.session.mark_turn_finished(conv_id).await;
             if done_tx.send(true).is_err() {
                 debug!(
                     conversation_id = conv_id.as_i64(),
@@ -378,18 +494,40 @@ impl ManagerRunner {
             if panicked || turn_cancel.is_cancelled() || self.shutdown.is_cancelled() {
                 break;
             }
-            match self.session.tick_after_turn(conv_id).await {
-                Ok(outcome) if outcome.dispatch.contains(&WorkRequest::ModelTurn) => {}
-                Ok(_) => break,
-                Err(err) => {
-                    warn!(
-                        conversation_id = conv_id.as_i64(),
-                        error = &err as &dyn Error,
-                        "manager session post-turn tick failed"
-                    );
-                    break;
+
+            let stop_lock = self.conversation_stop_lock(conv_id);
+            let stop_guard = stop_lock.lock().await;
+            let next_turn = if self.shutdown.is_cancelled() {
+                None
+            } else {
+                match self.session.tick_after_turn(conv_id).await {
+                    Ok(outcome) if outcome.dispatch.contains(&WorkRequest::ModelTurn) => {
+                        if self.shutdown.is_cancelled() {
+                            self.session.mark_turn_finished(conv_id).await;
+                            None
+                        } else {
+                            Some(self.register_active_turn(conv_id))
+                        }
+                    }
+                    Ok(_) => None,
+                    Err(err) => {
+                        warn!(
+                            conversation_id = conv_id.as_i64(),
+                            error = &err as &dyn Error,
+                            "manager session post-turn tick failed"
+                        );
+                        None
+                    }
                 }
-            }
+            };
+            drop(stop_guard);
+            drop(stop_lock);
+            self.prune_stop_lock(conv_id);
+
+            let Some(scheduled) = next_turn else {
+                break;
+            };
+            current = scheduled;
         }
     }
 
@@ -401,13 +539,34 @@ impl ManagerRunner {
     ) {
         let peer_id = lock_unpoison(&self.active_turns)
             .get(&conv_id)
+            .filter(|handle| handle.turn_id == *turn_id)
             .and_then(|handle| handle.peer_id);
         if let Some(peer_id) = peer_id {
+            self.send_cancel_turn_once(conv_id, turn_id, peer_id);
             self.agentd.unsubscribe_turn(peer_id, turn_id);
             self.forget_peer_session(peer_id);
         }
         self.clear_streaming_tails(conv_id).await;
-        if !turn_cancel.is_cancelled() {
+        if turn_cancel.is_cancelled() {
+            let include_interrupted_status = self.shutdown.is_cancelled();
+            if self
+                .run_store_op(conv_id, "recover panicked cancelled turn", move |store| {
+                    recover_conversation_blocks(
+                        store,
+                        conv_id,
+                        CANCELLED_TOOL_ERROR,
+                        include_interrupted_status,
+                    )
+                })
+                .await
+                .is_some_and(|recovered| recovered)
+            {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    "recovered unresolved blocks after panicked cancelled manager turn"
+                );
+            }
+        } else {
             self.record_turn_error(conv_id, String::from(PANICKED_TURN_ERROR))
                 .await;
         }
@@ -432,7 +591,10 @@ impl ManagerRunner {
 
         {
             let mut guard = lock_unpoison(&self.active_turns);
-            if let Some(handle) = guard.get_mut(&conv_id) {
+            if let Some(handle) = guard
+                .get_mut(&conv_id)
+                .filter(|handle| handle.turn_id == *turn_id)
+            {
                 handle.turn_accepted = true;
             }
         }
@@ -465,6 +627,13 @@ impl ManagerRunner {
             return Err(ManagerRunnerError::Cancelled);
         }
 
+        let copied_fork_session = self
+            .prepare_fork_session_copy(&ctx, &config, turn_cancel)
+            .await?;
+        if turn_cancel.is_cancelled() {
+            return Err(ManagerRunnerError::Cancelled);
+        }
+
         let lease = self
             .manager_vms
             .acquire_vm(
@@ -481,16 +650,30 @@ impl ManagerRunner {
 
         {
             let mut guard = lock_unpoison(&self.active_turns);
-            if let Some(handle) = guard.get_mut(&conv_id) {
+            if let Some(handle) = guard
+                .get_mut(&conv_id)
+                .filter(|handle| handle.turn_id == *turn_id)
+            {
                 handle.peer_id = Some(lease.peer_id);
             }
         }
+        let existing_sid = ctx
+            .existing_session
+            .as_ref()
+            .and_then(|record| record.harness_session_id.clone());
+        self.persist_manager_session(
+            conv_id,
+            config.catalog_harness,
+            existing_sid,
+            lease.vm_id.clone(),
+        )
+        .await;
         if turn_cancel.is_cancelled() {
             return Err(ManagerRunnerError::Cancelled);
         }
 
         let include_prior_transcript = match self
-            .ensure_peer_session(&ctx, &config, &lease, turn_cancel)
+            .ensure_peer_session(&ctx, &config, &lease, copied_fork_session, turn_cancel)
             .await
         {
             Ok(include_transcript) => include_transcript,
@@ -515,13 +698,16 @@ impl ManagerRunner {
                 prompt,
                 Some(config.model.clone()),
                 Some(config.effort),
-                &self.shutdown,
+                turn_cancel,
             )
             .await
             .map_err(|source| {
                 self.forget_peer_session(lease.peer_id);
                 match source {
-                    AgentdBridgeError::Cancelled => ManagerRunnerError::Cancelled,
+                    AgentdBridgeError::Cancelled => {
+                        self.send_cancel_turn_once(conv_id, turn_id, lease.peer_id);
+                        ManagerRunnerError::Cancelled
+                    }
                     other => ManagerRunnerError::Agentd {
                         operation: "run turn",
                         source: other,
@@ -534,6 +720,48 @@ impl ManagerRunner {
             lease,
             event_rx,
         }))
+    }
+
+    async fn prepare_fork_session_copy(
+        &self,
+        ctx: &TurnContext,
+        config: &ResolvedTurnConfig,
+        turn_cancel: &CancellationToken,
+    ) -> Result<bool, ManagerRunnerError> {
+        let conv_id = ctx.conversation.id;
+        let Some(parent_id) = ctx.conversation.parent_id else {
+            return Ok(false);
+        };
+        if ctx.existing_session.is_some() || native_pi_fork_source(ctx, config).is_none() {
+            return Ok(false);
+        }
+        if self.is_running(parent_id) {
+            debug!(
+                parent_id = parent_id.as_i64(),
+                conversation_id = conv_id.as_i64(),
+                "parent manager conversation is active; skipping native fork session copy"
+            );
+            return Ok(false);
+        }
+        match self
+            .manager_vms
+            .copy_session_dir(parent_id, conv_id, turn_cancel)
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted || turn_cancel.is_cancelled() => {
+                Err(ManagerRunnerError::Cancelled)
+            }
+            Err(err) => {
+                warn!(
+                    parent_id = parent_id.as_i64(),
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "failed to copy parent manager session directory for fork; starting fresh session with prior transcript"
+                );
+                Ok(false)
+            }
+        }
     }
 
     async fn load_turn_context(
@@ -719,30 +947,68 @@ fn recover_conversations_in_store(store: &SqliteStore) -> Result<usize, StoreErr
     let conversations = store.list_all_conversations()?;
     let mut recovered = 0usize;
     for conversation in conversations {
-        let blocks = store.list_blocks(conversation.id)?;
-        let batch =
-            interrupted_recovery_batch(&conversation, &blocks, RESTART_INTERRUPTED_TOOL_ERROR);
-        if batch.is_empty() {
-            continue;
+        if recover_conversation_blocks(
+            store,
+            conversation.id,
+            RESTART_INTERRUPTED_TOOL_ERROR,
+            true,
+        )? {
+            recovered += 1;
         }
-        let ids = store.append_blocks(conversation.id, &batch)?;
-        if let Some(&last_id) = ids.last() {
-            let advance = store.advance_cursor(conversation.id, last_id)?;
-            debug!(
-                conversation_id = conversation.id.as_i64(),
-                blocks_appended = ids.len(),
-                ?advance,
-                "recovered interrupted manager conversation"
-            );
-        }
-        recovered += 1;
     }
     Ok(recovered)
+}
+
+fn recover_conversation_blocks(
+    store: &SqliteStore,
+    conv_id: ConversationId,
+    unresolved_tool_message: &str,
+    include_interrupted_status: bool,
+) -> Result<bool, StoreError> {
+    let Some(conversation) = store.get_conversation(conv_id)? else {
+        return Ok(false);
+    };
+    let blocks = store.list_blocks(conv_id)?;
+    let batch = if include_interrupted_status {
+        interrupted_recovery_batch(&conversation, &blocks, unresolved_tool_message)
+    } else {
+        unresolved_tool_error_batch(&blocks, unresolved_tool_message)
+    };
+    if batch.is_empty() {
+        return Ok(false);
+    }
+    let ids = store.append_blocks(conv_id, &batch)?;
+    if include_interrupted_status && let Some(&last_id) = ids.last() {
+        let advance = store.advance_cursor(conv_id, last_id)?;
+        debug!(
+            conversation_id = conv_id.as_i64(),
+            blocks_appended = ids.len(),
+            ?advance,
+            "recovered interrupted manager conversation"
+        );
+    }
+    Ok(true)
+}
+
+fn remove_active_turn_if_matching(
+    active_turns: &StdMutex<HashMap<ConversationId, ActiveTurnHandle>>,
+    conv_id: ConversationId,
+    turn_id: &TurnId,
+) -> bool {
+    let mut guard = lock_unpoison(active_turns);
+    if guard
+        .get(&conv_id)
+        .is_some_and(|handle| handle.turn_id == *turn_id)
+    {
+        return guard.remove(&conv_id).is_some();
+    }
+    false
 }
 
 struct ActiveTurnGuard {
     active_turns: Arc<StdMutex<HashMap<ConversationId, ActiveTurnHandle>>>,
     conv_id: ConversationId,
+    turn_id: TurnId,
     armed: bool,
 }
 
@@ -757,10 +1023,7 @@ impl Drop for ActiveTurnGuard {
         if !self.armed {
             return;
         }
-        if lock_unpoison(&self.active_turns)
-            .remove(&self.conv_id)
-            .is_some()
-        {
+        if remove_active_turn_if_matching(&self.active_turns, self.conv_id, &self.turn_id) {
             debug!(
                 conversation_id = self.conv_id.as_i64(),
                 "removed active manager turn handle on drop"

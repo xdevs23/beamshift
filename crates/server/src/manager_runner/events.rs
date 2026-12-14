@@ -15,12 +15,11 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::manager_vm::ManagerVmLease;
-use crate::unpoison::lock_unpoison;
 
 use super::ManagerRunner;
 use super::prompt::ResolvedTurnConfig;
 
-const CANCELLED_TOOL_ERROR: &str = "Cancelled.";
+pub(super) const CANCELLED_TOOL_ERROR: &str = "Cancelled.";
 const EMPTY_RESPONSE_TURN_ERROR: &str =
     "Manager harness ended the turn without producing a response.";
 const UNFINISHED_TOOL_TURN_ERROR: &str =
@@ -45,7 +44,7 @@ impl ManagerRunner {
         turn_id: &TurnId,
         config: &ResolvedTurnConfig,
         lease: &ManagerVmLease,
-        mut event_rx: mpsc::UnboundedReceiver<HarnessTurnEvent>,
+        mut event_rx: mpsc::Receiver<HarnessTurnEvent>,
         turn_cancel: &CancellationToken,
     ) -> TurnStreamState {
         let mut state = TurnStreamState::default();
@@ -53,8 +52,7 @@ impl ManagerRunner {
             let next_event = tokio::select! {
                 biased;
                 () = turn_cancel.cancelled() => {
-                    self.cancel_and_drain_turn(conv_id, turn_id, lease.peer_id, &mut event_rx)
-                        .await;
+                    self.abort_cancelled_turn(conv_id, turn_id, lease.peer_id);
                     break;
                 }
                 event = event_rx.recv() => event,
@@ -87,62 +85,10 @@ impl ManagerRunner {
         state
     }
 
-    async fn cancel_and_drain_turn(
-        &self,
-        conv_id: ConversationId,
-        turn_id: &TurnId,
-        peer_id: Uuid,
-        event_rx: &mut mpsc::UnboundedReceiver<HarnessTurnEvent>,
-    ) {
-        let should_send_cancel = {
-            let mut guard = lock_unpoison(&self.active_turns);
-            guard.get_mut(&conv_id).is_some_and(|handle| {
-                if handle.cancel_sent {
-                    false
-                } else {
-                    handle.cancel_sent = true;
-                    true
-                }
-            })
-        };
-        if should_send_cancel && let Err(err) = self.agentd.cancel_turn(peer_id, turn_id) {
-            debug!(
-                conversation_id = conv_id.as_i64(),
-                %peer_id,
-                error = &err as &dyn Error,
-                "agentd cancel_turn during turn stream returned error"
-            );
-            self.agentd.unsubscribe_turn(peer_id, turn_id);
-            self.forget_peer_session(peer_id);
-            return;
-        }
-
-        loop {
-            let next_event = tokio::select! {
-                biased;
-                () = self.shutdown.cancelled() => {
-                    self.agentd.unsubscribe_turn(peer_id, turn_id);
-                    self.forget_peer_session(peer_id);
-                    return;
-                }
-                event = event_rx.recv() => event,
-            };
-            match next_event {
-                Some(HarnessTurnEvent::TurnCompleted { .. }) => {
-                    return;
-                }
-                Some(HarnessTurnEvent::TurnFailed { .. }) => {
-                    self.forget_peer_session(peer_id);
-                    return;
-                }
-                Some(_) => {}
-                None => {
-                    self.agentd.unsubscribe_turn(peer_id, turn_id);
-                    self.forget_peer_session(peer_id);
-                    return;
-                }
-            }
-        }
+    fn abort_cancelled_turn(&self, conv_id: ConversationId, turn_id: &TurnId, peer_id: Uuid) {
+        self.send_cancel_turn_once(conv_id, turn_id, peer_id);
+        self.agentd.unsubscribe_turn(peer_id, turn_id);
+        self.forget_peer_session(peer_id);
     }
 
     async fn apply_turn_event(

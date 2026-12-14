@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::error::Error;
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use axum::Json;
@@ -14,6 +16,7 @@ use beamshift_contracts::{
     ProjectSourceKindWire, ScratchSummary, StopVmResponse, TabKindWire, TabOwnerWire, TabStateWire,
     TabSummary, UpdateProjectRequest, VmCatalogResponse,
 };
+use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::project::{
     NewProject, Project, ProjectId, ProjectSourceKind, ProjectStore, ProjectUpdate,
 };
@@ -412,11 +415,11 @@ pub async fn delete_project(
     };
 
     let store = Arc::clone(&context.store);
-    let data_dir = context.data_dir.clone();
-    let deleted = task::spawn_blocking(move || -> Result<bool, ApiError> {
-        if let Some(bare_repo) = project.managed_git_dir() {
+    let project_for_check = project.clone();
+    let conversation_ids = task::spawn_blocking(move || -> Result<Vec<ConversationId>, ApiError> {
+        if let Some(bare_repo) = project_for_check.managed_git_dir() {
             let worktrees = store
-                .list_worktrees(&project.id)
+                .list_worktrees(&project_for_check.id)
                 .map_err(ApiError::from_store)?;
             if worktrees_api::project_has_active_sessions(store.as_ref(), &worktrees, &live_tabs)? {
                 return Err(ApiError::conflict(
@@ -429,7 +432,7 @@ pub async fn delete_project(
                     git_repos::inspect_worktree(
                         bare_repo,
                         &worktree.id,
-                        std::path::Path::new(&worktree.path),
+                        FsPath::new(&worktree.path),
                     )
                     .dirty
                 })
@@ -440,16 +443,38 @@ pub async fn delete_project(
                 ));
             }
         }
+        let conversations = store
+            .list_conversations(&project_for_check.id)
+            .map_err(ApiError::from_store)?;
+        Ok(conversations.into_iter().map(|conv| conv.id).collect())
+    })
+    .await
+    .map_err(|_| ApiError::internal("storage task failed"))??;
+
+    let mut manager_dirs = Vec::with_capacity(conversation_ids.len() * 2);
+    for conv_id in conversation_ids {
+        context.manager_runner.cancel_turn(conv_id).await;
+        context.manager_vms.evict_conversation(conv_id).await;
+        manager_dirs.push((context.manager_vms.workspace_dir(conv_id), "workspace"));
+        manager_dirs.push((context.manager_vms.session_dir(conv_id), "session"));
+    }
+
+    let store = Arc::clone(&context.store);
+    let data_dir = context.data_dir.clone();
+    let deleted = task::spawn_blocking(move || -> Result<bool, ApiError> {
         let removed = store
             .delete_project(&project_id)
             .map_err(ApiError::from_store)?;
         if removed {
+            for (dir, kind) in manager_dirs {
+                remove_manager_dir(&dir, kind);
+            }
             draft_storage::remove_project_drafts_dir(&data_dir, &project.id);
             if project.source_kind == ProjectSourceKind::ManagedGit {
                 git_repos::remove_managed_project_dirs(
                     &data_dir,
                     &project.id,
-                    std::path::Path::new(&project.root_path),
+                    FsPath::new(&project.root_path),
                 );
             }
         }
@@ -467,6 +492,19 @@ pub async fn delete_project(
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn remove_manager_dir(path: &FsPath, kind: &'static str) {
+    if let Err(err) = fs::remove_dir_all(path)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        warn!(
+            path = %path.display(),
+            kind,
+            %err,
+            "failed to remove manager conversation directory on project deletion"
+        );
+    }
 }
 
 pub async fn browse_fs(

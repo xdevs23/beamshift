@@ -8,7 +8,7 @@ use beamshift_core::ledger::ConversationId;
 use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::debug;
 use uuid::Uuid;
 
 use crate::agentd_bridge::AgentdBridgeError;
@@ -31,6 +31,7 @@ impl ManagerRunner {
         ctx: &TurnContext,
         config: &ResolvedTurnConfig,
         lease: &ManagerVmLease,
+        copied_fork_session: bool,
         turn_cancel: &CancellationToken,
     ) -> Result<bool, ManagerRunnerError> {
         let conv_id = ctx.conversation.id;
@@ -60,11 +61,12 @@ impl ManagerRunner {
             has_git_repo: ctx.git_dir.is_some(),
         };
 
-        if ctx.existing_session.is_none()
-            && let Some(parent_id) = ctx.conversation.parent_id
-        {
+        if ctx.existing_session.is_none() && ctx.conversation.parent_id.is_some() {
+            let fork_source = copied_fork_session
+                .then(|| native_pi_fork_source(ctx, config))
+                .flatten();
             return self
-                .start_forked_peer_session(ctx, config, lease, parent_id, &paths, turn_cancel)
+                .start_forked_peer_session(conv_id, config, lease, &paths, fork_source, turn_cancel)
                 .await;
         }
 
@@ -125,55 +127,41 @@ impl ManagerRunner {
 
     async fn start_forked_peer_session(
         &self,
-        ctx: &TurnContext,
+        conv_id: ConversationId,
         config: &ResolvedTurnConfig,
         lease: &ManagerVmLease,
-        parent_id: ConversationId,
         paths: &SessionPaths<'_>,
+        fork_source: Option<&HarnessSessionId>,
         turn_cancel: &CancellationToken,
     ) -> Result<bool, ManagerRunnerError> {
-        let conv_id = ctx.conversation.id;
-        if let Some(parent_sid) = native_pi_fork_source(ctx, config) {
-            match self.manager_vms.copy_session_dir(parent_id, conv_id).await {
-                Ok(()) => {
-                    let resume_spec = build_start_session_spec(config, paths, Some(parent_sid));
-                    let native_fork = match self
-                        .agentd
-                        .start_session(lease.peer_id, resume_spec, turn_cancel)
+        if let Some(parent_sid) = fork_source {
+            let resume_spec = build_start_session_spec(config, paths, Some(parent_sid));
+            let native_fork = match self
+                .agentd
+                .start_session(lease.peer_id, resume_spec, turn_cancel)
+                .await
+            {
+                Ok(_) => {
+                    self.agentd
+                        .fork_session(lease.peer_id, parent_sid, None, turn_cancel)
                         .await
-                    {
-                        Ok(_) => {
-                            self.agentd
-                                .fork_session(lease.peer_id, parent_sid, None, turn_cancel)
-                                .await
-                        }
-                        Err(err) => Err(err),
-                    };
-                    match native_fork {
-                        Ok(forked_sid) => {
-                            self.record_peer_session(conv_id, config, lease, forked_sid)
-                                .await;
-                            return Ok(false);
-                        }
-                        Err(AgentdBridgeError::Cancelled) => {
-                            return Err(ManagerRunnerError::Cancelled);
-                        }
-                        Err(err) => {
-                            debug!(
-                                parent_id = parent_id.as_i64(),
-                                conversation_id = conv_id.as_i64(),
-                                error = &err as &dyn Error,
-                                "native harness fork unavailable; starting fresh session with prior transcript"
-                            );
-                        }
-                    }
+                }
+                Err(err) => Err(err),
+            };
+            match native_fork {
+                Ok(forked_sid) => {
+                    self.record_peer_session(conv_id, config, lease, forked_sid)
+                        .await;
+                    return Ok(false);
+                }
+                Err(AgentdBridgeError::Cancelled) => {
+                    return Err(ManagerRunnerError::Cancelled);
                 }
                 Err(err) => {
-                    warn!(
-                        parent_id = parent_id.as_i64(),
+                    debug!(
                         conversation_id = conv_id.as_i64(),
-                        %err,
-                        "failed to copy parent manager session directory for fork; starting fresh session with prior transcript"
+                        error = &err as &dyn Error,
+                        "native harness fork unavailable; starting fresh session with prior transcript"
                     );
                 }
             }
@@ -236,7 +224,7 @@ impl ManagerRunner {
         self.persist_manager_session(
             conv_id,
             config.catalog_harness,
-            session_id,
+            Some(session_id),
             lease.vm_id.clone(),
         )
         .await;
@@ -251,17 +239,17 @@ impl ManagerRunner {
         }
     }
 
-    async fn persist_manager_session(
+    pub(super) async fn persist_manager_session(
         &self,
         conv_id: ConversationId,
         harness: CatalogHarness,
-        session_id: HarnessSessionId,
+        session_id: Option<HarnessSessionId>,
         vm_id: Option<VmId>,
     ) {
         if self
             .run_store_op(conv_id, "persist manager session", move |store| {
                 store
-                    .upsert_manager_session(conv_id, harness, Some(&session_id), vm_id.as_ref())
+                    .upsert_manager_session(conv_id, harness, session_id.as_ref(), vm_id.as_ref())
                     .map(|_| ())
             })
             .await
@@ -275,7 +263,7 @@ impl ManagerRunner {
     }
 }
 
-fn native_pi_fork_source<'a>(
+pub(super) fn native_pi_fork_source<'a>(
     ctx: &'a TurnContext,
     config: &ResolvedTurnConfig,
 ) -> Option<&'a HarnessSessionId> {

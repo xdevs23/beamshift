@@ -44,6 +44,7 @@ use crate::vm_files::extract_bearer_token;
 
 const AGENTD_BINARY_NAME: &str = "beamshift-agentd";
 const VM_AGENTD_CONFIG_FILE_NAME: &str = "beamshift-agentd.json";
+const TURN_EVENT_CHANNEL_CAPACITY: usize = 64;
 
 #[derive(Debug)]
 pub enum AgentdBridgeError {
@@ -189,7 +190,7 @@ struct PeerHandle {
     conversation_id: Option<ConversationId>,
     outbound_tx: mpsc::UnboundedSender<HostToAgentd>,
     pending_requests: HashMap<String, oneshot::Sender<AgentdToHost>>,
-    turn_subscribers: HashMap<String, mpsc::UnboundedSender<HarnessTurnEvent>>,
+    turn_subscribers: HashMap<String, mpsc::Sender<HarnessTurnEvent>>,
 }
 
 #[derive(Default)]
@@ -244,20 +245,23 @@ impl AgentdBroker {
         let token = mint_agentd_token()?;
         let encoded = self.encode_client_config(&token)?;
         let target_path = self.config_path_for_tab(tab_id)?;
-        write_private_file_atomic(&target_path, encoded.as_bytes()).map_err(|source| {
-            AgentdBridgeError::WriteConfig {
-                path: target_path.clone(),
-                source,
-            }
-        })?;
-        let replaced = lock_unpoison(&self.state).tokens_by_tab.insert(
-            tab_id.clone(),
-            ProvisionedCredential {
-                token,
-                host_file: target_path.clone(),
-                launch_file: Some(target_path.clone()),
-            },
-        );
+        let replaced = {
+            let mut guard = lock_unpoison(&self.state);
+            write_private_file_atomic(&target_path, encoded.as_bytes()).map_err(|source| {
+                AgentdBridgeError::WriteConfig {
+                    path: target_path.clone(),
+                    source,
+                }
+            })?;
+            guard.tokens_by_tab.insert(
+                tab_id.clone(),
+                ProvisionedCredential {
+                    token,
+                    host_file: target_path.clone(),
+                    launch_file: Some(target_path.clone()),
+                },
+            )
+        };
         if let Some(previous) = replaced
             && previous.host_file != target_path
         {
@@ -271,20 +275,23 @@ impl AgentdBroker {
         let token = mint_agentd_token()?;
         let encoded = self.encode_client_config(&token)?;
         let target_path = self.config_path_for_vm(vm_id)?;
-        write_private_file_atomic(&target_path, encoded.as_bytes()).map_err(|source| {
-            AgentdBridgeError::WriteConfig {
-                path: target_path.clone(),
-                source,
-            }
-        })?;
-        let replaced = lock_unpoison(&self.state).tokens_by_vm.insert(
-            vm_id.to_owned(),
-            ProvisionedCredential {
-                token,
-                host_file: target_path.clone(),
-                launch_file: None,
-            },
-        );
+        let replaced = {
+            let mut guard = lock_unpoison(&self.state);
+            write_private_file_atomic(&target_path, encoded.as_bytes()).map_err(|source| {
+                AgentdBridgeError::WriteConfig {
+                    path: target_path.clone(),
+                    source,
+                }
+            })?;
+            guard.tokens_by_vm.insert(
+                vm_id.to_owned(),
+                ProvisionedCredential {
+                    token,
+                    host_file: target_path.clone(),
+                    launch_file: None,
+                },
+            )
+        };
         if let Some(previous) = replaced {
             if previous.host_file != target_path {
                 remove_config_file(&previous.host_file);
@@ -575,20 +582,23 @@ impl AgentdBroker {
         let token = mint_agentd_token()?;
         let encoded = self.encode_client_config(&token)?;
         let target_path = self.config_path_for_conversation(conv_id)?;
-        write_private_file_atomic(&target_path, encoded.as_bytes()).map_err(|source| {
-            AgentdBridgeError::WriteConfig {
-                path: target_path.clone(),
-                source,
-            }
-        })?;
-        let replaced = lock_unpoison(&self.state).tokens_by_conversation.insert(
-            conv_id,
-            ProvisionedCredential {
-                token,
-                host_file: target_path.clone(),
-                launch_file: Some(target_path.clone()),
-            },
-        );
+        let replaced = {
+            let mut guard = lock_unpoison(&self.state);
+            write_private_file_atomic(&target_path, encoded.as_bytes()).map_err(|source| {
+                AgentdBridgeError::WriteConfig {
+                    path: target_path.clone(),
+                    source,
+                }
+            })?;
+            guard.tokens_by_conversation.insert(
+                conv_id,
+                ProvisionedCredential {
+                    token,
+                    host_file: target_path.clone(),
+                    launch_file: Some(target_path.clone()),
+                },
+            )
+        };
         if let Some(previous) = replaced
             && previous.host_file != target_path
         {
@@ -699,8 +709,8 @@ impl AgentdBroker {
         model: Option<String>,
         reasoning_effort: Option<ReasoningEffortLevel>,
         cancel: &CancellationToken,
-    ) -> Result<mpsc::UnboundedReceiver<HarnessTurnEvent>, AgentdBridgeError> {
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+    ) -> Result<mpsc::Receiver<HarnessTurnEvent>, AgentdBridgeError> {
+        let (event_tx, event_rx) = mpsc::channel(TURN_EVENT_CHANNEL_CAPACITY);
         {
             let mut guard = lock_unpoison(&self.state);
             let Some(peer) = guard.peers.get_mut(&peer_id) else {
@@ -789,22 +799,16 @@ impl AgentdBroker {
     }
 
     /// # Errors
-    pub async fn close_session(
-        &self,
-        peer_id: Uuid,
-        cancel: &CancellationToken,
-    ) -> Result<(), AgentdBridgeError> {
+    pub fn send_close_session_nowait(&self, peer_id: Uuid) -> Result<(), AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
-        let command = HostToAgentd::CloseSession {
-            request_id: request_id.clone(),
+        let command = HostToAgentd::CloseSession { request_id };
+        let guard = lock_unpoison(&self.state);
+        let Some(peer) = guard.peers.get(&peer_id) else {
+            return Err(AgentdBridgeError::ConnectionClosed);
         };
-        match self
-            .send_request(peer_id, request_id, command, cancel)
-            .await?
-        {
-            AgentdToHost::SessionClosed { .. } => Ok(()),
-            _ => Err(AgentdBridgeError::UnexpectedReply),
-        }
+        peer.outbound_tx
+            .send(command)
+            .map_err(|_| AgentdBridgeError::ConnectionClosed)
     }
 
     /// # Errors
@@ -943,18 +947,16 @@ impl AgentdBroker {
     }
 
     fn remove_stale_runtime_files(&self) {
-        let active_filenames: HashSet<OsString> = {
-            let guard = lock_unpoison(&self.state);
-            guard
-                .tokens_by_tab
-                .values()
-                .chain(guard.tokens_by_vm.values())
-                .chain(guard.tokens_by_conversation.values())
-                .flat_map(|cred| std::iter::once(&cred.host_file).chain(cred.launch_file.iter()))
-                .filter(|path| path.parent() == Some(self.runtime_dir.as_path()))
-                .filter_map(|path| path.file_name().map(OsStr::to_os_string))
-                .collect()
-        };
+        let guard = lock_unpoison(&self.state);
+        let active_filenames: HashSet<OsString> = guard
+            .tokens_by_tab
+            .values()
+            .chain(guard.tokens_by_vm.values())
+            .chain(guard.tokens_by_conversation.values())
+            .flat_map(|cred| std::iter::once(&cred.host_file).chain(cred.launch_file.iter()))
+            .filter(|path| path.parent() == Some(self.runtime_dir.as_path()))
+            .filter_map(|path| path.file_name().map(OsStr::to_os_string))
+            .collect();
         let entries = match fs::read_dir(&self.runtime_dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return,
@@ -1091,12 +1093,13 @@ impl AgentdBroker {
         }
     }
 
-    fn handle_incoming(&self, peer_label: &str, conn_id: Uuid, message: AgentdToHost) {
-        let mut guard = lock_unpoison(&self.state);
-        let Some(peer) = guard.peers.get_mut(&conn_id) else {
-            return;
-        };
-
+    async fn handle_incoming(
+        &self,
+        peer_label: &str,
+        conn_id: Uuid,
+        message: AgentdToHost,
+        shutdown: &CancellationToken,
+    ) {
         match message {
             AgentdToHost::Hello { .. } => {
                 debug!(peer = peer_label, "ignoring duplicate agentd hello message");
@@ -1106,12 +1109,36 @@ impl AgentdBroker {
                     event,
                     HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. }
                 );
-                let disconnected = peer
-                    .turn_subscribers
-                    .get(&turn_id)
-                    .is_some_and(|tx| tx.send(event).is_err());
-                if (disconnected || terminal) && peer.turn_subscribers.remove(&turn_id).is_some() {
-                    debug!(peer = peer_label, %turn_id, "removed turn event subscriber");
+                let subscriber = {
+                    let mut guard = lock_unpoison(&self.state);
+                    let Some(peer) = guard.peers.get_mut(&conn_id) else {
+                        return;
+                    };
+                    if terminal {
+                        peer.turn_subscribers.remove(&turn_id)
+                    } else {
+                        peer.turn_subscribers.get(&turn_id).cloned()
+                    }
+                };
+                if let Some(tx) = subscriber {
+                    let send_outcome = tokio::select! {
+                        () = shutdown.cancelled() => return,
+                        outcome = tx.send(event) => outcome,
+                    };
+                    if send_outcome.is_err() && !terminal {
+                        let mut guard = lock_unpoison(&self.state);
+                        if let Some(peer) = guard.peers.get_mut(&conn_id)
+                            && peer
+                                .turn_subscribers
+                                .get(&turn_id)
+                                .is_some_and(|current| current.same_channel(&tx))
+                            && peer.turn_subscribers.remove(&turn_id).is_some()
+                        {
+                            debug!(peer = peer_label, %turn_id, "removed turn event subscriber");
+                        }
+                    } else if terminal {
+                        debug!(peer = peer_label, %turn_id, "removed terminal turn event subscriber");
+                    }
                 }
             }
             AgentdToHost::CommandError {
@@ -1128,6 +1155,10 @@ impl AgentdBroker {
             }
             reply => {
                 let Some(request_id) = reply_request_id(&reply) else {
+                    return;
+                };
+                let mut guard = lock_unpoison(&self.state);
+                let Some(peer) = guard.peers.get_mut(&conn_id) else {
                     return;
                 };
                 if let Some(waiter) = peer.pending_requests.remove(request_id)
@@ -1320,7 +1351,7 @@ async fn serve_agentd_socket(
                 let Some(frame_result) = incoming else {
                     break;
                 };
-                if !handle_socket_frame(&context, &mut sink, &peer_label, conn_id, frame_result).await {
+                if !handle_socket_frame(&context, &mut sink, &peer_label, conn_id, frame_result, &shutdown).await {
                     break;
                 }
             }
@@ -1422,11 +1453,17 @@ async fn handle_socket_frame(
     peer_label: &str,
     conn_id: Uuid,
     frame_result: Result<Message, axum::Error>,
+    shutdown: &CancellationToken,
 ) -> bool {
     match frame_result {
         Ok(Message::Text(text)) => {
             match serde_json::from_str::<AgentdToHost>(text.as_str()) {
-                Ok(message) => context.agentd.handle_incoming(peer_label, conn_id, message),
+                Ok(message) => {
+                    context
+                        .agentd
+                        .handle_incoming(peer_label, conn_id, message, shutdown)
+                        .await;
+                }
                 Err(err) => {
                     warn!(peer = peer_label, %err, "ignoring invalid JSON frame from agentd");
                 }

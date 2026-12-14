@@ -10,6 +10,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
@@ -21,7 +22,7 @@ use beamshift_pty::VmToolchain;
 use beamshift_store::SqliteStore;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, Command};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -218,9 +219,21 @@ pub struct ManagerVmLease {
     pub session_dir: PathBuf,
 }
 
+struct StderrDrainHandle {
+    discard_only: Arc<AtomicBool>,
+    task: task::JoinHandle<String>,
+}
+
+impl StderrDrainHandle {
+    fn switch_to_discard(&self) {
+        self.discard_only.store(true, Ordering::Release);
+    }
+}
+
 struct ManagedVmEntry {
     vm_id: Option<VmId>,
     child: Option<Child>,
+    stderr_drain: Option<StderrDrainHandle>,
     busy: bool,
     last_active_at: Instant,
 }
@@ -375,7 +388,7 @@ impl ManagerVmPool {
                 return Err(err);
             }
         };
-        let mut stderr_task = spawned_child.stderr.take().map(spawn_stderr_drain);
+        let mut stderr_drain = spawned_child.stderr.take().map(spawn_stderr_drain);
 
         let mut child = Some(spawned_child);
         let peer_id = match self
@@ -383,32 +396,46 @@ impl ManagerVmPool {
                 conv_id,
                 &workspace_dir,
                 &mut child,
-                &mut stderr_task,
+                &mut stderr_drain,
                 cancel,
             )
             .await
         {
             Ok(peer_id) => peer_id,
             Err(err) => {
-                abort_stderr_task(conv_id, stderr_task).await;
-                self.store_boot_child(conv_id, child).await;
+                self.store_boot_handles(conv_id, child, stderr_drain).await;
                 self.evict_conversation_locked(conv_id).await;
                 return Err(err);
             }
         };
-        abort_stderr_task(conv_id, stderr_task).await;
+        if let Some(ref drain) = stderr_drain {
+            drain.switch_to_discard();
+        }
 
         let lookup_dir = workspace_dir.clone();
-        let vm_ids = task::spawn_blocking(move || vms::find_running_vms_for_workdir(&lookup_dir))
-            .await
-            .unwrap_or_else(|err| {
+        let vm_ids = match task::spawn_blocking(move || {
+            vms::find_running_vms_for_workdir(&lookup_dir)
+        })
+        .await
+        {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "failed to read VM registry while discovering booted manager VM id"
+                );
+                Vec::new()
+            }
+            Err(err) => {
                 warn!(
                     conversation_id = conv_id.as_i64(),
                     %err,
                     "manager VM id discovery task ended abnormally"
                 );
                 Vec::new()
-            });
+            }
+        };
         if vm_ids.len() > 1 {
             warn!(
                 conversation_id = conv_id.as_i64(),
@@ -418,7 +445,7 @@ impl ManagerVmPool {
         }
         let vm_id = vm_ids.into_iter().next().map(VmId::new);
 
-        self.record_booted_entry(conv_id, vm_id.clone(), child)
+        self.record_booted_entry(conv_id, vm_id.clone(), child, stderr_drain)
             .await;
         if let Some(ref discovered_vm_id) = vm_id {
             self.persist_vm_id(conv_id, discovered_vm_id).await;
@@ -445,9 +472,86 @@ impl ManagerVmPool {
         &self,
         parent_id: ConversationId,
         child_id: ConversationId,
+        cancel: &CancellationToken,
     ) -> Result<(), io::Error> {
-        session_copy::copy_session_dir(self.session_dir(parent_id), self.session_dir(child_id))
-            .await
+        if parent_id == child_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot copy manager session directory onto itself",
+            ));
+        }
+        if cancel.is_cancelled() || self.shutdown.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "session copy cancelled",
+            ));
+        }
+        let (first_id, second_id) = if parent_id < child_id {
+            (parent_id, child_id)
+        } else {
+            (child_id, parent_id)
+        };
+        let Some(first_guard) = self.lock_conversation_cancellable(first_id, cancel).await else {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "session copy cancelled",
+            ));
+        };
+        let Some(second_guard) = self.lock_conversation_cancellable(second_id, cancel).await else {
+            drop(first_guard);
+            self.prune_conversation_lock(first_id);
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "session copy cancelled",
+            ));
+        };
+
+        let outcome = {
+            let busy_conflict = {
+                let guard = self.vms.lock().await;
+                if guard.get(&parent_id).is_some_and(|entry| entry.busy) {
+                    Some("parent manager VM is busy")
+                } else if guard.contains_key(&child_id) {
+                    Some("child manager VM is already active")
+                } else {
+                    None
+                }
+            };
+            if let Some(reason) = busy_conflict {
+                Err(io::Error::new(io::ErrorKind::ResourceBusy, reason))
+            } else {
+                session_copy::copy_session_dir(
+                    self.session_dir(parent_id),
+                    self.session_dir(child_id),
+                    cancel.clone(),
+                )
+                .await
+            }
+        };
+
+        drop(second_guard);
+        drop(first_guard);
+        self.prune_conversation_lock(second_id);
+        self.prune_conversation_lock(first_id);
+        outcome
+    }
+
+    async fn lock_conversation_cancellable(
+        &self,
+        conv_id: ConversationId,
+        cancel: &CancellationToken,
+    ) -> Option<OwnedMutexGuard<()>> {
+        let lock = self.conversation_lock(conv_id);
+        let guard = tokio::select! {
+            () = cancel.cancelled() => None,
+            () = self.shutdown.cancelled() => None,
+            guard = Arc::clone(&lock).lock_owned() => Some(guard),
+        };
+        drop(lock);
+        if guard.is_none() {
+            self.prune_conversation_lock(conv_id);
+        }
+        guard
     }
 
     pub async fn reconcile_startup(&self) {
@@ -501,6 +605,7 @@ impl ManagerVmPool {
                         ManagedVmEntry {
                             vm_id: session.vm_id,
                             child: None,
+                            stderr_drain: None,
                             busy: false,
                             last_active_at: now,
                         },
@@ -525,24 +630,39 @@ impl ManagerVmPool {
             return;
         }
 
+        self.stop_orphan_manager_vms().await;
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+
+        self.sweep_stale_credentials().await;
+    }
+
+    async fn stop_orphan_manager_vms(&self) {
         let workspaces_root = self.workspaces_root();
         let orphan_vm_ids =
-            task::spawn_blocking(move || vms::find_running_vms_under_dir(&workspaces_root))
+            match task::spawn_blocking(move || vms::find_running_vms_under_dir(&workspaces_root))
                 .await
-                .unwrap_or_else(|err| {
+            {
+                Ok(Ok(ids)) => ids,
+                Ok(Err(err)) => {
+                    warn!(%err, "failed to read VM registry during startup orphan manager VM scan");
+                    Vec::new()
+                }
+                Err(err) => {
                     warn!(%err, "startup orphan manager VM scan task ended abnormally");
                     Vec::new()
-                });
+                }
+            };
         for vm_id in orphan_vm_ids {
             if self.shutdown.is_cancelled() {
                 return;
             }
             self.stop_running_vm(None, &vm_id).await;
         }
-        if self.shutdown.is_cancelled() {
-            return;
-        }
+    }
 
+    async fn sweep_stale_credentials(&self) {
         let mcp_auth = Arc::clone(&self.mcp_auth);
         let agentd = Arc::clone(&self.agentd);
         if let Err(err) = task::spawn_blocking(move || {
@@ -730,6 +850,7 @@ impl ManagerVmPool {
                 ManagedVmEntry {
                     vm_id: None,
                     child: None,
+                    stderr_drain: None,
                     busy: true,
                     last_active_at: Instant::now(),
                 },
@@ -743,10 +864,16 @@ impl ManagerVmPool {
         }
     }
 
-    async fn store_boot_child(&self, conv_id: ConversationId, child: Option<Child>) {
+    async fn store_boot_handles(
+        &self,
+        conv_id: ConversationId,
+        child: Option<Child>,
+        stderr_drain: Option<StderrDrainHandle>,
+    ) {
         let mut guard = self.vms.lock().await;
         if let Some(entry) = guard.get_mut(&conv_id) {
             entry.child = child;
+            entry.stderr_drain = stderr_drain;
         }
     }
 
@@ -755,6 +882,7 @@ impl ManagerVmPool {
         conv_id: ConversationId,
         vm_id: Option<VmId>,
         child: Option<Child>,
+        stderr_drain: Option<StderrDrainHandle>,
     ) {
         let mut guard = self.vms.lock().await;
         if guard
@@ -763,6 +891,7 @@ impl ManagerVmPool {
                 ManagedVmEntry {
                     vm_id,
                     child,
+                    stderr_drain,
                     busy: true,
                     last_active_at: Instant::now(),
                 },
@@ -807,7 +936,7 @@ impl ManagerVmPool {
         conv_id: ConversationId,
         workspace_dir: &Path,
         child: &mut Option<Child>,
-        stderr_task: &mut Option<task::JoinHandle<String>>,
+        stderr_drain: &mut Option<StderrDrainHandle>,
         cancel: &CancellationToken,
     ) -> Result<Uuid, ManagerVmLeaseError> {
         let peer_wait = self.agentd.wait_for_conversation_peer(conv_id, cancel);
@@ -841,13 +970,13 @@ impl ManagerVmPool {
                                 if let Some(peer_id) = self.agentd.connected_peer_for_conversation(conv_id) {
                                     return Ok(peer_id);
                                 }
-                                let stderr = join_stderr_task(stderr_task.take()).await;
+                                let stderr = join_stderr_drain(stderr_drain.take(), cancel, &self.shutdown).await;
                                 return Err(ManagerVmLeaseError::LauncherExitedWithoutPeer { stderr });
                             }
                         }
                         Ok(status) => {
                             *child = None;
-                            let stderr = join_stderr_task(stderr_task.take()).await;
+                            let stderr = join_stderr_drain(stderr_drain.take(), cancel, &self.shutdown).await;
                             return Err(ManagerVmLeaseError::LauncherExited {
                                 status: status.code(),
                                 stderr,
@@ -866,7 +995,7 @@ impl ManagerVmPool {
                         if let Some(peer_id) = self.agentd.connected_peer_for_conversation(conv_id) {
                             return Ok(peer_id);
                         }
-                        let stderr = join_stderr_task(stderr_task.take()).await;
+                        let stderr = join_stderr_drain(stderr_drain.take(), cancel, &self.shutdown).await;
                         return Err(ManagerVmLeaseError::LauncherExitedWithoutPeer { stderr });
                     }
                 }
@@ -949,20 +1078,20 @@ impl ManagerVmPool {
 
     async fn evict_conversation_locked(&self, conv_id: ConversationId) {
         let entry = self.vms.lock().await.remove(&conv_id);
-        let (tracked_vm_id, child) = match entry {
-            Some(item) => (item.vm_id, item.child),
-            None => (None, None),
+        let (tracked_vm_id, child, stderr_drain) = match entry {
+            Some(item) => (item.vm_id, item.child, item.stderr_drain),
+            None => (None, None, None),
         };
 
         if !self.shutdown.is_cancelled()
             && let Some(peer_id) = self.agentd.connected_peer_for_conversation(conv_id)
-            && let Err(err) = self.agentd.close_session(peer_id, &self.shutdown).await
+            && let Err(err) = self.agentd.send_close_session_nowait(peer_id)
         {
             debug!(
                 conversation_id = conv_id.as_i64(),
                 %peer_id,
                 error = &err as &dyn Error,
-                "closing manager agentd session before eviction returned an error"
+                "queuing close session for manager agentd before eviction returned an error"
             );
         }
 
@@ -983,16 +1112,27 @@ impl ManagerVmPool {
 
         let workspace_dir = self.workspace_dir(conv_id);
         let discovered_vm_ids =
-            task::spawn_blocking(move || vms::find_running_vms_for_workdir(&workspace_dir))
+            match task::spawn_blocking(move || vms::find_running_vms_for_workdir(&workspace_dir))
                 .await
-                .unwrap_or_else(|err| {
+            {
+                Ok(Ok(ids)) => ids,
+                Ok(Err(err)) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        %err,
+                        "failed to read VM registry during manager VM eviction lookup"
+                    );
+                    Vec::new()
+                }
+                Err(err) => {
                     warn!(
                         conversation_id = conv_id.as_i64(),
                         %err,
                         "manager VM lookup task ended abnormally"
                     );
                     Vec::new()
-                });
+                }
+            };
 
         let vm_ids: BTreeSet<String> = tracked_vm_id
             .map(VmId::into_inner)
@@ -1006,6 +1146,7 @@ impl ManagerVmPool {
         if let Some(child) = child {
             terminate_launcher_child(conv_id, child).await;
         }
+        abort_stderr_drain(conv_id, stderr_drain).await;
 
         let store = Arc::clone(&self.store);
         match task::spawn_blocking(move || store.clear_manager_session_vm(conv_id)).await {
@@ -1029,17 +1170,29 @@ impl ManagerVmPool {
 
     async fn stop_running_vm(&self, conv_id: Option<ConversationId>, vm_id: &str) {
         let vm_id_check = vm_id.to_owned();
-        let is_running = task::spawn_blocking(move || vms::is_vm_running(&vm_id_check))
+        let is_running = match task::spawn_blocking(move || vms::try_is_vm_running(&vm_id_check))
             .await
-            .unwrap_or_else(|err| {
+        {
+            Ok(Ok(running)) => running,
+            Ok(Err(err)) => {
                 warn!(
                     conversation_id = conv_id.map(ConversationId::as_i64),
                     %vm_id,
                     %err,
-                    "checking manager VM status task ended abnormally"
+                    "failed to read VM registry while checking manager VM status; attempting stop anyway"
                 );
-                false
-            });
+                true
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.map(ConversationId::as_i64),
+                    %vm_id,
+                    %err,
+                    "checking manager VM status task ended abnormally; attempting stop anyway"
+                );
+                true
+            }
+        };
         if !is_running {
             return;
         }
@@ -1088,12 +1241,23 @@ impl ManagerVmPool {
 
 async fn has_running_vm_for_workdir(workspace_dir: &Path) -> bool {
     let lookup_dir = workspace_dir.to_path_buf();
-    task::spawn_blocking(move || !vms::find_running_vms_for_workdir(&lookup_dir).is_empty())
-        .await
-        .unwrap_or_else(|err| {
-            warn!(%err, "manager VM liveness check task ended abnormally");
-            false
-        })
+    match task::spawn_blocking(move || vms::find_running_vms_for_workdir(&lookup_dir)).await {
+        Ok(Ok(vm_ids)) => !vm_ids.is_empty(),
+        Ok(Err(err)) => {
+            warn!(
+                %err,
+                "failed to read VM registry during manager VM liveness check; assuming VM is still running"
+            );
+            true
+        }
+        Err(err) => {
+            warn!(
+                %err,
+                "manager VM liveness check task ended abnormally; assuming VM is still running"
+            );
+            true
+        }
+    }
 }
 
 fn prepare_private_directory(path: &Path) -> Result<(), ManagerVmLeaseError> {
@@ -1112,29 +1276,25 @@ fn prepare_private_directory(path: &Path) -> Result<(), ManagerVmLeaseError> {
     Ok(())
 }
 
-fn spawn_stderr_drain(mut stderr: ChildStderr) -> task::JoinHandle<String> {
-    tokio::spawn(async move {
+fn spawn_stderr_drain(mut stderr: ChildStderr) -> StderrDrainHandle {
+    let discard_only = Arc::new(AtomicBool::new(false));
+    let discard_flag = Arc::clone(&discard_only);
+    let task = tokio::spawn(async move {
         let mut tail = VecDeque::<u8>::with_capacity(LAUNCHER_STDERR_TAIL_BYTES);
         let mut chunk = [0_u8; LAUNCHER_STDERR_READ_CHUNK_BYTES];
         loop {
             match stderr.read(&mut chunk).await {
                 Ok(0) => break,
                 Ok(read_len) => {
-                    let slice = &chunk[..read_len];
-                    let keep = if slice.len() >= LAUNCHER_STDERR_TAIL_BYTES {
-                        tail.clear();
-                        &slice[slice.len() - LAUNCHER_STDERR_TAIL_BYTES..]
-                    } else {
-                        let overflow = tail
-                            .len()
-                            .saturating_add(slice.len())
-                            .saturating_sub(LAUNCHER_STDERR_TAIL_BYTES);
-                        if overflow > 0 {
-                            drop(tail.drain(..overflow));
+                    if discard_flag.load(Ordering::Acquire) {
+                        if !tail.is_empty() {
+                            tail.clear();
+                            tail.shrink_to_fit();
                         }
-                        slice
-                    };
-                    tail.extend(keep.iter().copied());
+                        continue;
+                    }
+                    tail.extend(chunk[..read_len].iter().copied());
+                    while tail.len() > LAUNCHER_STDERR_TAIL_BYTES && tail.pop_front().is_some() {}
                 }
                 Err(err) => {
                     debug!(%err, "failed reading manager VM launcher stderr");
@@ -1144,28 +1304,54 @@ fn spawn_stderr_drain(mut stderr: ChildStderr) -> task::JoinHandle<String> {
         }
         let bytes: Vec<u8> = tail.into_iter().collect();
         String::from_utf8_lossy(&bytes).trim().to_owned()
-    })
+    });
+    StderrDrainHandle { discard_only, task }
 }
 
-async fn join_stderr_task(task: Option<task::JoinHandle<String>>) -> String {
-    let Some(handle) = task else {
+async fn join_stderr_drain(
+    drain: Option<StderrDrainHandle>,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> String {
+    let Some(drain) = drain else {
         return String::new();
     };
-    match handle.await {
-        Ok(stderr) => stderr,
-        Err(err) => {
-            debug!(%err, "manager VM stderr drain task did not finish cleanly");
+    let mut task = drain.task;
+    tokio::select! {
+        () = cancel.cancelled() => {
+            task.abort();
+            if let Err(err) = task.await
+                && !err.is_cancelled()
+            {
+                debug!(%err, "manager VM stderr drain task ended abnormally on cancel");
+            }
             String::new()
+        }
+        () = shutdown.cancelled() => {
+            task.abort();
+            if let Err(err) = task.await
+                && !err.is_cancelled()
+            {
+                debug!(%err, "manager VM stderr drain task ended abnormally on shutdown");
+            }
+            String::new()
+        }
+        outcome = &mut task => match outcome {
+            Ok(stderr) => stderr,
+            Err(err) => {
+                debug!(%err, "manager VM stderr drain task did not finish cleanly");
+                String::new()
+            }
         }
     }
 }
 
-async fn abort_stderr_task(conv_id: ConversationId, task: Option<task::JoinHandle<String>>) {
-    let Some(handle) = task else {
+async fn abort_stderr_drain(conv_id: ConversationId, drain: Option<StderrDrainHandle>) {
+    let Some(drain) = drain else {
         return;
     };
-    handle.abort();
-    if let Err(err) = handle.await
+    drain.task.abort();
+    if let Err(err) = drain.task.await
         && !err.is_cancelled()
     {
         debug!(

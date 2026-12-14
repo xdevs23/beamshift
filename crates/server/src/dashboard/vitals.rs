@@ -320,11 +320,30 @@ pub struct HostMemorySample {
     pub full_stall_avg10_percent: Option<f64>,
 }
 
+fn read_meminfo_logged() -> Option<beamshift_host_memory::HostMemory> {
+    match beamshift_host_memory::read_meminfo() {
+        Ok(mem) => Some(mem),
+        Err(err) => {
+            debug!(%err, "failed to read /proc/meminfo");
+            None
+        }
+    }
+}
+
+fn read_full_memory_stall_logged() -> Option<beamshift_host_memory::FullMemoryStall> {
+    match beamshift_host_memory::read_full_memory_stall() {
+        Ok(stall) => Some(stall),
+        Err(err) => {
+            debug!(%err, "failed to read /proc/pressure/memory");
+            None
+        }
+    }
+}
+
 pub fn read_host_memory_sample() -> HostMemorySample {
-    let available_bytes = beamshift_host_memory::read_meminfo()
-        .ok()
-        .map(beamshift_host_memory::HostMemory::available_bytes);
-    let full_stall = beamshift_host_memory::read_full_memory_stall().ok();
+    let available_bytes =
+        read_meminfo_logged().map(beamshift_host_memory::HostMemory::available_bytes);
+    let full_stall = read_full_memory_stall_logged();
     HostMemorySample {
         available_bytes,
         full_stall_total_micros: full_stall
@@ -362,7 +381,7 @@ pub struct RawHostVitals {
 pub fn read_raw_host_vitals() -> RawHostVitals {
     let sampled_at = Instant::now();
     let ksm_saved_bytes = read_ksm_saved_bytes();
-    let meminfo = beamshift_host_memory::read_meminfo().ok();
+    let meminfo = read_meminfo_logged();
     let (mem_total_bytes, mem_available_bytes) = meminfo.map_or((0, 0), |mem| {
         (
             mem.total_kib().saturating_mul(KIB_BYTES),
@@ -370,7 +389,7 @@ pub fn read_raw_host_vitals() -> RawHostVitals {
         )
     });
     let mem_used_bytes = mem_total_bytes.saturating_sub(mem_available_bytes);
-    let full_stall = beamshift_host_memory::read_full_memory_stall().ok();
+    let full_stall = read_full_memory_stall_logged();
     let mem_pressure_avg10 =
         full_stall.map_or(0.0, beamshift_host_memory::FullMemoryStall::avg10_percent);
     let memory_sample = HostMemorySample {

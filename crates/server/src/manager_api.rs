@@ -546,13 +546,17 @@ pub async fn stop_conversation(
     })
     .await?;
 
-    context.manager_runner.cancel_turn(validated_conv_id).await;
-
-    let demoted_messages = run_storage(&context.store, move |store| {
-        ensure_project_exists(store, &project_id)?;
-        stop_conversation_cas(store, &project_id, validated_conv_id)
-    })
-    .await?;
+    let store = Arc::clone(&context.store);
+    let demoted_messages = context
+        .manager_runner
+        .stop_and_commit(validated_conv_id, || async move {
+            run_storage(&store, move |store| {
+                ensure_project_exists(store, &project_id)?;
+                stop_conversation_cas(store, &project_id, validated_conv_id)
+            })
+            .await
+        })
+        .await?;
 
     Ok((
         StatusCode::OK,

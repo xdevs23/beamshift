@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use beamshift_contracts::{RunningVmSummary, ScratchSummary, VmCatalogResponse, VmEntrypoint};
 use serde::Deserialize;
+use tracing::{debug, warn};
 
 use crate::fs_browse;
 use crate::scratch::{self, ProjectRoots};
@@ -126,16 +127,31 @@ pub fn find_running_vm(vm_id: &str, project_roots: &ProjectRoots) -> Option<Runn
 }
 
 pub fn is_vm_running(vm_id: &str) -> bool {
-    read_live_vm_registry_entries()
-        .into_iter()
-        .any(|(_, entry)| entry.id == vm_id)
+    match try_is_vm_running(vm_id) {
+        Ok(running) => running,
+        Err(err) => {
+            warn!(%vm_id, %err, "failed to read isolated-vm registry while checking VM liveness");
+            false
+        }
+    }
 }
 
-pub fn find_running_vms_for_workdir(workdir: &Path) -> Vec<String> {
+/// # Errors
+pub fn try_is_vm_running(vm_id: &str) -> Result<bool, io::Error> {
+    Ok(try_read_live_vm_registry_entries()?
+        .into_iter()
+        .any(|(_, entry)| entry.id == vm_id))
+}
+
+/// # Errors
+pub fn find_running_vms_for_workdir(workdir: &Path) -> Result<Vec<String>, io::Error> {
     let Some(target) = workdir.to_str() else {
-        return Vec::new();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workdir path is not valid UTF-8",
+        ));
     };
-    let mut matches: Vec<String> = read_live_vm_registry_entries()
+    let mut matches: Vec<String> = try_read_live_vm_registry_entries()?
         .into_iter()
         .filter_map(|(_, entry)| {
             let actual = entry.project_path?;
@@ -145,12 +161,13 @@ pub fn find_running_vms_for_workdir(workdir: &Path) -> Vec<String> {
         .collect();
     matches.sort();
     matches.dedup();
-    matches
+    Ok(matches)
 }
 
-pub fn find_running_vms_under_dir(parent_dir: &Path) -> Vec<String> {
+/// # Errors
+pub fn find_running_vms_under_dir(parent_dir: &Path) -> Result<Vec<String>, io::Error> {
     let canonical_parent = fs::canonicalize(parent_dir).ok();
-    let mut matches: Vec<String> = read_live_vm_registry_entries()
+    let mut matches: Vec<String> = try_read_live_vm_registry_entries()?
         .into_iter()
         .filter_map(|(_, entry)| {
             let actual = entry.project_path?;
@@ -164,7 +181,7 @@ pub fn find_running_vms_under_dir(parent_dir: &Path) -> Vec<String> {
         .collect();
     matches.sort();
     matches.dedup();
-    matches
+    Ok(matches)
 }
 
 struct LiveVmRegistryEntry {
@@ -173,51 +190,80 @@ struct LiveVmRegistryEntry {
     project_path: Option<String>,
 }
 
-fn read_live_vm_registry_entry(path: &Path) -> Option<LiveVmRegistryEntry> {
+fn try_read_live_vm_registry_entry(path: &Path) -> Result<Option<LiveVmRegistryEntry>, io::Error> {
     if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-        return None;
+        return Ok(None);
     }
-    let raw_text = fs::read_to_string(path).ok()?;
-    let mut record = serde_json::from_str::<RawVmRecord>(&raw_text).ok()?;
+    let raw_text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut record = match serde_json::from_str::<RawVmRecord>(&raw_text) {
+        Ok(record) => record,
+        Err(err) => {
+            debug!(path = %path.display(), %err, "ignoring malformed VM registry entry");
+            return Ok(None);
+        }
+    };
     if record.is_auxiliary_build() {
-        return None;
+        return Ok(None);
     }
     if let Some(pid) = record.pid
         && !is_process_alive(pid)
     {
-        return None;
+        return Ok(None);
     }
-    let id = record
+    let Some(id) = record
         .id
         .take()
         .or_else(|| {
             path.file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
         })
-        .filter(|value| !value.is_empty())?;
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
     let project_path = record.take_project_path();
-    Some(LiveVmRegistryEntry {
+    Ok(Some(LiveVmRegistryEntry {
         id,
         record,
         project_path,
-    })
+    }))
+}
+
+fn try_read_live_vm_registry_entries() -> Result<Vec<(PathBuf, LiveVmRegistryEntry)>, io::Error> {
+    let Some(registry_dir) = isolated_vm_registry_path() else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "isolated-vm registry path could not be resolved",
+        ));
+    };
+    let entries = match fs::read_dir(&registry_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut records = Vec::new();
+    for entry_result in entries {
+        let entry = entry_result?;
+        let path = entry.path();
+        if let Some(parsed) = try_read_live_vm_registry_entry(&path)? {
+            records.push((path, parsed));
+        }
+    }
+    Ok(records)
 }
 
 fn read_live_vm_registry_entries() -> Vec<(PathBuf, LiveVmRegistryEntry)> {
-    let Some(registry_dir) = isolated_vm_registry_dir() else {
-        return Vec::new();
-    };
-    let Ok(entries) = fs::read_dir(&registry_dir) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let path = entry.path();
-            let parsed = read_live_vm_registry_entry(&path)?;
-            Some((path, parsed))
-        })
-        .collect()
+    match try_read_live_vm_registry_entries() {
+        Ok(entries) => entries,
+        Err(err) => {
+            warn!(%err, "failed to read isolated-vm registry");
+            Vec::new()
+        }
+    }
 }
 
 pub fn discover_running_vms(

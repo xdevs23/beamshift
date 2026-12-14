@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::error::Error;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::fd::RawFd;
 use std::path::{Component, Path, PathBuf};
 
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::{Mode, SFlag, fchmod, fstat, mkdirat};
-use nix::unistd::close;
+use nix::unistd::{SysconfVar, close, sysconf};
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::private_files::{PreviousAccess, create_private_dir};
@@ -121,8 +122,15 @@ pub fn open_confined_regular_file(root: &Path, relative: &Path) -> Result<File, 
 }
 
 /// # Errors
-pub fn copy_dir_confined(src_root: &Path, dst_root: &Path) -> Result<(), io::Error> {
-    let src_fd = match open_guarded(
+pub fn copy_dir_confined(
+    src_root: &Path,
+    dst_root: &Path,
+    cancel: &CancellationToken,
+) -> Result<(), io::Error> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_io_error());
+    }
+    let src_root_fd = match open_guarded(
         src_root,
         OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
     ) {
@@ -140,14 +148,53 @@ pub fn copy_dir_confined(src_root: &Path, dst_root: &Path) -> Result<(), io::Err
         );
     }
 
-    let dst_fd = open_guarded(
+    let dst_root_fd = open_guarded(
         dst_root,
         OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
     )
     .map_err(io::Error::from)?;
 
+    let mut pending_dirs = vec![PathBuf::new()];
+    let mut copy_buf = vec![0_u8; copy_chunk_size()];
     let mut total_bytes = 0_u64;
-    copy_dir_fd(&src_fd, &dst_fd, &mut total_bytes)?;
+
+    while let Some(rel_dir) = pending_dirs.pop() {
+        if cancel.is_cancelled() {
+            return Err(cancelled_io_error());
+        }
+        let src_dir = open_confined_dir_rel(&src_root_fd, &rel_dir)?;
+        let dst_dir = open_confined_dir_rel(&dst_root_fd, &rel_dir)?;
+        let entry_names = collect_dir_entry_names(src_dir.raw(), cancel)?;
+
+        for name in entry_names {
+            if cancel.is_cancelled() {
+                return Err(cancelled_io_error());
+            }
+            let entry_fd = openat_guarded(
+                src_dir.raw(),
+                name.as_os_str(),
+                OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?;
+            let stat = fstat(entry_fd.raw()).map_err(io::Error::from)?;
+            let file_type = stat.st_mode & SFlag::S_IFMT.bits();
+            if file_type == SFlag::S_IFDIR.bits() {
+                ensure_confined_subdir(dst_dir.raw(), name.as_os_str())?;
+                pending_dirs.push(rel_dir.join(name));
+            } else if file_type == SFlag::S_IFREG.bits() {
+                let copied = copy_regular_file_confined(
+                    &entry_fd,
+                    dst_dir.raw(),
+                    name.as_os_str(),
+                    &mut copy_buf,
+                    cancel,
+                )?;
+                total_bytes = total_bytes.saturating_add(copied);
+            }
+        }
+    }
+
     debug!(
         src = %src_root.display(),
         dst = %dst_root.display(),
@@ -157,68 +204,134 @@ pub fn copy_dir_confined(src_root: &Path, dst_root: &Path) -> Result<(), io::Err
     Ok(())
 }
 
-fn copy_dir_fd(
-    src_fd: &GuardedFd,
-    dst_fd: &GuardedFd,
-    total_bytes: &mut u64,
-) -> Result<(), io::Error> {
-    for entry_result in fs::read_dir(proc_fd_path(src_fd.raw()))? {
-        let entry = entry_result?;
-        let name = entry.file_name();
-        let entry_fd = openat_guarded(
-            src_fd.raw(),
-            name.as_os_str(),
-            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+enum DirFdRef<'a> {
+    Borrowed(&'a GuardedFd),
+    Owned(GuardedFd),
+}
+
+impl DirFdRef<'_> {
+    const fn raw(&self) -> RawFd {
+        match self {
+            Self::Borrowed(fd) => fd.raw(),
+            Self::Owned(fd) => fd.raw(),
+        }
+    }
+}
+
+fn open_confined_dir_rel<'a>(
+    root_fd: &'a GuardedFd,
+    rel: &Path,
+) -> Result<DirFdRef<'a>, io::Error> {
+    let mut current: Option<GuardedFd> = None;
+    for component in rel.components() {
+        let Component::Normal(segment) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "relative directory path contains non-normal component",
+            ));
+        };
+        let parent_raw = current.as_ref().map_or(root_fd.raw(), GuardedFd::raw);
+        let next = openat_guarded(
+            parent_raw,
+            segment,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
         .map_err(io::Error::from)?;
-        let stat = fstat(entry_fd.raw()).map_err(io::Error::from)?;
-        let file_type = stat.st_mode & SFlag::S_IFMT.bits();
-        if file_type == SFlag::S_IFDIR.bits() {
-            let child_src_fd = open_guarded(
-                &proc_fd_path(entry_fd.raw()),
-                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-            )
-            .map_err(io::Error::from)?;
-            match mkdirat(Some(dst_fd.raw()), name.as_os_str(), Mode::S_IRWXU) {
-                Ok(()) | Err(Errno::EEXIST) => {}
-                Err(errno) => return Err(io::Error::from(errno)),
-            }
-            let child_dst_fd = openat_guarded(
-                dst_fd.raw(),
-                name.as_os_str(),
-                OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(io::Error::from)?;
-            fchmod(child_dst_fd.raw(), Mode::S_IRWXU).map_err(io::Error::from)?;
-            copy_dir_fd(&child_src_fd, &child_dst_fd, total_bytes)?;
-        } else if file_type == SFlag::S_IFREG.bits() {
-            let mut src_file = File::open(proc_fd_path(entry_fd.raw()))?;
-            if !src_file.metadata()?.is_file() {
-                continue;
-            }
-            let file_mode = Mode::S_IRUSR | Mode::S_IWUSR;
-            let dst_file_fd = openat_guarded(
-                dst_fd.raw(),
-                name.as_os_str(),
-                OFlag::O_WRONLY
-                    | OFlag::O_CREAT
-                    | OFlag::O_TRUNC
-                    | OFlag::O_NOFOLLOW
-                    | OFlag::O_CLOEXEC,
-                file_mode,
-            )
-            .map_err(io::Error::from)?;
-            fchmod(dst_file_fd.raw(), file_mode).map_err(io::Error::from)?;
-            let mut dst_file = OpenOptions::new()
-                .write(true)
-                .open(proc_fd_path(dst_file_fd.raw()))?;
-            let copied = io::copy(&mut src_file, &mut dst_file)?;
-            *total_bytes = total_bytes.saturating_add(copied);
-        }
+        current = Some(next);
     }
-    Ok(())
+    Ok(match current {
+        Some(owned) => DirFdRef::Owned(owned),
+        None => DirFdRef::Borrowed(root_fd),
+    })
+}
+
+fn collect_dir_entry_names(
+    dir_fd: RawFd,
+    cancel: &CancellationToken,
+) -> Result<Vec<OsString>, io::Error> {
+    let mut names = Vec::new();
+    for entry_result in fs::read_dir(proc_fd_path(dir_fd))? {
+        if cancel.is_cancelled() {
+            return Err(cancelled_io_error());
+        }
+        names.push(entry_result?.file_name());
+    }
+    Ok(names)
+}
+
+fn ensure_confined_subdir(dst_dir_fd: RawFd, name: &OsStr) -> Result<(), io::Error> {
+    match mkdirat(Some(dst_dir_fd), name, Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(errno) => return Err(io::Error::from(errno)),
+    }
+    let child_dst_fd = openat_guarded(
+        dst_dir_fd,
+        name,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    fchmod(child_dst_fd.raw(), Mode::S_IRWXU).map_err(io::Error::from)
+}
+
+fn copy_regular_file_confined(
+    src_entry_fd: &GuardedFd,
+    dst_dir_fd: RawFd,
+    name: &OsStr,
+    buf: &mut [u8],
+    cancel: &CancellationToken,
+) -> Result<u64, io::Error> {
+    let mut src_file = File::open(proc_fd_path(src_entry_fd.raw()))?;
+    if !src_file.metadata()?.is_file() {
+        return Ok(0);
+    }
+    let file_mode = Mode::S_IRUSR | Mode::S_IWUSR;
+    let dst_file_fd = openat_guarded(
+        dst_dir_fd,
+        name,
+        OFlag::O_WRONLY
+            | OFlag::O_CREAT
+            | OFlag::O_EXCL
+            | OFlag::O_NOFOLLOW
+            | OFlag::O_CLOEXEC
+            | OFlag::O_NONBLOCK,
+        file_mode,
+    )
+    .map_err(io::Error::from)?;
+    fchmod(dst_file_fd.raw(), file_mode).map_err(io::Error::from)?;
+    let mut dst_file = OpenOptions::new()
+        .write(true)
+        .open(proc_fd_path(dst_file_fd.raw()))?;
+
+    let mut copied = 0_u64;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(cancelled_io_error());
+        }
+        let read_len = match src_file.read(buf) {
+            Ok(0) => break,
+            Ok(len) => len,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        dst_file.write_all(&buf[..read_len])?;
+        copied = copied.saturating_add(u64::try_from(read_len).unwrap_or(u64::MAX));
+    }
+    Ok(copied)
+}
+
+fn copy_chunk_size() -> usize {
+    sysconf(SysconfVar::PAGE_SIZE)
+        .ok()
+        .flatten()
+        .and_then(|size| usize::try_from(size).ok())
+        .filter(|&size| size > 0)
+        .unwrap_or(4096)
+}
+
+fn cancelled_io_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "session copy cancelled")
 }
 
 fn open_guarded(path: &Path, flags: OFlag) -> nix::Result<GuardedFd> {

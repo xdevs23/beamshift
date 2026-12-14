@@ -19,7 +19,6 @@ use beamshift_core::ledger::{
     ForkContinuation, LedgerStore, NewBlock, ObservedState, Role,
 };
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
-use beamshift_core::manager_session::ManagerSessionStore;
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_ledger::agency::{queued_state, send_admissible};
 use beamshift_store::{LedgerError, SqliteStore, StoreError};
@@ -28,8 +27,7 @@ use tokio::task;
 use tracing::{error, warn};
 
 use crate::manager_catalog::{
-    CatalogSelectionError, catalog_response, catalog_to_harness, config_block, resolve_config,
-    validate_selection,
+    CatalogSelectionError, catalog_response, config_block, resolve_config, validate_selection,
 };
 use crate::manager_records::{
     active_conversation_config, blocks_to_dtos, config_to_dto, conversation_to_dto,
@@ -57,7 +55,6 @@ pub enum ManagerApiError {
     UnsettledForkPrefix { conversation_id: i64, block_id: i64 },
     QueueFull,
     QueuedNotWaiting { block_id: i64 },
-    HarnessSwitchUnsupported,
     Conflict,
     Storage,
 }
@@ -154,11 +151,6 @@ impl IntoResponse for ManagerApiError {
                 StatusCode::CONFLICT,
                 "queued_not_waiting",
                 format!("Queued message {block_id} is no longer waiting."),
-            ),
-            Self::HarnessSwitchUnsupported => (
-                StatusCode::CONFLICT,
-                "harness_switch_unsupported",
-                String::from("Switching harness in an active conversation is not supported yet."),
             ),
             Self::Conflict => (
                 StatusCode::CONFLICT,
@@ -461,7 +453,6 @@ pub async fn update_settings(
         let block = config_block(validated.clone()).map_err(ManagerApiError::InvalidSelection)?;
         ensure_project_exists(store, &project_id)?;
         let conversation = load_project_conversation(store, &project_id, conv_id)?;
-        ensure_session_harness_unchanged(store, conversation.id, validated.harness)?;
         let ids = store
             .append_blocks(conversation.id, &[block])
             .map_err(|err| ManagerApiError::from_store(&err))?;
@@ -756,7 +747,6 @@ fn append_or_queue_user_message(
                 selection.reasoning_effort,
             )
             .map_err(ManagerApiError::InvalidSelection)?;
-            ensure_session_harness_unchanged(store, conv_id, resolved.harness)?;
             batch.push(config_block(resolved).map_err(ManagerApiError::InvalidSelection)?);
         }
         let tail = blocks.last().map_or(0, |block| block.id.as_i64());
@@ -885,25 +875,6 @@ fn stop_conversation_cas(
             demoted_messages,
         ))
     })
-}
-
-fn ensure_session_harness_unchanged(
-    store: &SqliteStore,
-    conv_id: ConversationId,
-    requested_harness: ManagerHarnessId,
-) -> Result<(), ManagerApiError> {
-    let Some(session) = store
-        .get_manager_session(conv_id)
-        .map_err(|err| ManagerApiError::from_store(&err))?
-    else {
-        return Ok(());
-    };
-    if session.harness_session_id.is_some()
-        && catalog_to_harness(session.harness) != requested_harness
-    {
-        return Err(ManagerApiError::HarnessSwitchUnsupported);
-    }
-    Ok(())
 }
 
 fn ensure_project_exists(

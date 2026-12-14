@@ -108,6 +108,10 @@ struct ClaudeIncoming {
     event: Option<ClaudeStreamEvent>,
     #[serde(default)]
     message: Option<ClaudeMessageBody>,
+    #[serde(default, rename = "isSynthetic")]
+    is_synthetic: bool,
+    #[serde(default, rename = "isReplay")]
+    is_replay: bool,
     #[serde(default)]
     is_error: Option<bool>,
     #[serde(default)]
@@ -189,9 +193,43 @@ struct ClaudeDelta {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum ClaudeMessageContent {
+    Text(String),
+    Blocks(Vec<ClaudeMessageBlock>),
+}
+
+impl Default for ClaudeMessageContent {
+    fn default() -> Self {
+        Self::Blocks(Vec::new())
+    }
+}
+
+impl ClaudeMessageContent {
+    fn into_blocks(self) -> Vec<ClaudeMessageBlock> {
+        match self {
+            Self::Text(_) => Vec::new(),
+            Self::Blocks(blocks) => blocks,
+        }
+    }
+
+    fn into_text(self) -> String {
+        match self {
+            Self::Text(text) => text,
+            Self::Blocks(blocks) => blocks
+                .into_iter()
+                .filter(|block| block.kind == "text")
+                .filter_map(|block| block.text)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct ClaudeMessageBody {
     #[serde(default)]
-    content: Vec<ClaudeMessageBlock>,
+    content: ClaudeMessageContent,
 }
 
 #[derive(Deserialize)]
@@ -775,7 +813,10 @@ impl ClaudeSessionActor {
         };
         self.child.send_json(&user_msg)?;
 
-        let mut summary = String::new();
+        let mut saw_compact_boundary = false;
+        let mut compact_summary = String::new();
+        let mut captured_synthetic = false;
+        let mut stream_summary = String::new();
         loop {
             let Some(line_result) = self.child.recv_line().await else {
                 return Err(DriverError::Protocol {
@@ -791,13 +832,28 @@ impl ClaudeSessionActor {
             if let Some(sid) = incoming.session_id {
                 self.update_session_id(sid, None);
             }
-            if incoming.kind == "stream_event"
+            if incoming.kind == "system" && incoming.subtype.as_deref() == Some("compact_boundary")
+            {
+                saw_compact_boundary = true;
+            } else if saw_compact_boundary
+                && incoming.kind == "user"
+                && !incoming.is_replay
+                && let Some(message) = incoming.message
+            {
+                let text = message.content.into_text();
+                if !text.trim().is_empty() && (incoming.is_synthetic || !captured_synthetic) {
+                    compact_summary = text;
+                    if incoming.is_synthetic {
+                        captured_synthetic = true;
+                    }
+                }
+            } else if incoming.kind == "stream_event"
                 && let Some(event) = incoming.event
                 && event.kind == "content_block_delta"
                 && let Some(delta) = event.delta
                 && let Some(text) = delta.text
             {
-                summary.push_str(&text);
+                stream_summary.push_str(&text);
             } else if incoming.kind == "result" {
                 if incoming.is_error == Some(true) {
                     let message = incoming
@@ -809,12 +865,13 @@ impl ClaudeSessionActor {
                         .unwrap_or_else(|| "claude compact failed".to_owned());
                     return Err(DriverError::Protocol { message });
                 }
-                if summary.is_empty()
-                    && let Some(result_text) = incoming.result
-                {
-                    summary = result_text;
+                if !compact_summary.trim().is_empty() {
+                    return Ok(compact_summary);
                 }
-                return Ok(summary);
+                if !stream_summary.trim().is_empty() {
+                    return Ok(stream_summary);
+                }
+                return Ok(incoming.result.unwrap_or_default());
             }
         }
     }
@@ -1052,7 +1109,7 @@ impl ClaudeSessionActor {
         let Some(turn) = &self.active_turn else {
             return;
         };
-        for block in message.content {
+        for block in message.content.into_blocks() {
             if block.kind != "tool_result" {
                 continue;
             }
@@ -1085,7 +1142,7 @@ impl ClaudeSessionActor {
         if turn.saw_stream_events {
             return;
         }
-        for (idx, block) in message.content.into_iter().enumerate() {
+        for (idx, block) in message.content.into_blocks().into_iter().enumerate() {
             if block.kind == "text"
                 && let Some(text) = block.text
             {

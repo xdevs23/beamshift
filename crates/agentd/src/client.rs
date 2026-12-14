@@ -241,9 +241,26 @@ enum SessionWorkerCommand {
         request_id: String,
         instructions: Option<String>,
     },
-    CloseSession {
-        request_id: String,
-    },
+}
+
+struct ConnectionDispatch {
+    coalescer: Arc<DiscoveryCoalescer>,
+    outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
+    session_tx: mpsc::UnboundedSender<SessionWorkerCommand>,
+    close_tx: mpsc::UnboundedSender<String>,
+    active_sender: ActiveSessionSender,
+}
+
+enum WorkerStep {
+    Disconnect,
+    Close(String),
+    Command(SessionWorkerCommand),
+}
+
+enum CommandOutcome {
+    Completed,
+    Disconnected,
+    CloseRequested(String),
 }
 
 pub async fn run_client(
@@ -355,12 +372,14 @@ where
     let (mut ws_tx, mut ws_rx) = stream.split();
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<AgentdToHost>();
     let (session_tx, session_rx) = mpsc::unbounded_channel::<SessionWorkerCommand>();
+    let (close_tx, close_rx) = mpsc::unbounded_channel::<String>();
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let active_sender: ActiveSessionSender = Arc::new(StdMutex::new(None));
     let mut async_tasks = JoinSet::new();
 
     let session_worker = tokio::spawn(run_session_worker(
         session_rx,
+        close_rx,
         registry,
         outbound_tx.clone(),
         Arc::clone(&active_sender),
@@ -368,6 +387,14 @@ where
     ));
 
     emit_hello(&outbound_tx);
+
+    let dispatch = ConnectionDispatch {
+        coalescer,
+        outbound_tx,
+        session_tx,
+        close_tx,
+        active_sender,
+    };
 
     let mut shutdown_requested = false;
     loop {
@@ -399,10 +426,7 @@ where
                 if !handle_ws_incoming(
                     incoming,
                     &mut ws_tx,
-                    &coalescer,
-                    &outbound_tx,
-                    &session_tx,
-                    &active_sender,
+                    &dispatch,
                     &mut async_tasks,
                 )
                 .await
@@ -416,7 +440,7 @@ where
     if cancel_tx.send(true).is_err() {
         debug!("session worker exited before disconnect cancellation");
     }
-    drop(session_tx);
+    drop(dispatch);
     async_tasks.abort_all();
     while let Some(res) = async_tasks.join_next().await {
         if let Err(err) = res
@@ -474,10 +498,7 @@ where
 async fn handle_ws_incoming<S>(
     incoming: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
     ws_tx: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
-    coalescer: &Arc<DiscoveryCoalescer>,
-    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
-    session_tx: &mpsc::UnboundedSender<SessionWorkerCommand>,
-    active_sender: &ActiveSessionSender,
+    dispatch: &ConnectionDispatch,
     async_tasks: &mut JoinSet<()>,
 ) -> bool
 where
@@ -485,14 +506,7 @@ where
 {
     match incoming {
         Some(Ok(Message::Text(text))) => {
-            dispatch_host_text(
-                text.as_str(),
-                coalescer,
-                outbound_tx,
-                session_tx,
-                active_sender,
-                async_tasks,
-            );
+            dispatch_host_text(text.as_str(), dispatch, async_tasks);
             true
         }
         Some(Ok(Message::Ping(payload))) => {
@@ -515,20 +529,13 @@ where
     }
 }
 
-fn dispatch_host_text(
-    text: &str,
-    coalescer: &Arc<DiscoveryCoalescer>,
-    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
-    session_tx: &mpsc::UnboundedSender<SessionWorkerCommand>,
-    active_sender: &ActiveSessionSender,
-    async_tasks: &mut JoinSet<()>,
-) {
+fn dispatch_host_text(text: &str, dispatch: &ConnectionDispatch, async_tasks: &mut JoinSet<()>) {
     let command: HostToAgentd = match serde_json::from_str(text) {
         Ok(cmd) => cmd,
         Err(err) => {
             warn!(error = %err, "failed to parse host command");
             emit_command_error(
-                outbound_tx,
+                &dispatch.outbound_tx,
                 String::new(),
                 AgentErrorCode::InvalidRequest,
                 format!("invalid host message: {err}"),
@@ -542,8 +549,8 @@ fn dispatch_host_text(
             request_id,
             harnesses,
         } => {
-            let coalescer = Arc::clone(coalescer);
-            let tx = outbound_tx.clone();
+            let coalescer = Arc::clone(&dispatch.coalescer);
+            let tx = dispatch.outbound_tx.clone();
             let handle = async_tasks.spawn(async move {
                 if let Some((discovered, errors)) = coalescer.discover(harnesses).await {
                     emit_event(
@@ -562,14 +569,24 @@ fn dispatch_host_text(
             request_id,
             turn_id,
         } => {
-            let sender = lock_unpoison(active_sender).clone();
-            let tx = outbound_tx.clone();
+            let sender = lock_unpoison(&dispatch.active_sender).clone();
+            let tx = dispatch.outbound_tx.clone();
             let handle = async_tasks.spawn(async move {
                 handle_cancel_turn(request_id, turn_id, &tx, sender).await;
             });
             debug!(?handle, "dispatched turn cancel task");
         }
-        other => dispatch_session_command(other, session_tx, outbound_tx),
+        HostToAgentd::CloseSession { request_id } => {
+            if dispatch.close_tx.send(request_id.clone()).is_err() {
+                emit_command_error(
+                    &dispatch.outbound_tx,
+                    request_id,
+                    AgentErrorCode::Internal,
+                    "session worker is not running".to_owned(),
+                );
+            }
+        }
+        other => dispatch_session_command(other, &dispatch.session_tx, &dispatch.outbound_tx),
     }
 }
 
@@ -623,11 +640,9 @@ fn dispatch_session_command(
                 instructions,
             },
         ),
-        HostToAgentd::CloseSession { request_id } => (
-            request_id.clone(),
-            SessionWorkerCommand::CloseSession { request_id },
-        ),
-        HostToAgentd::DiscoverCatalog { .. } | HostToAgentd::CancelTurn { .. } => return,
+        HostToAgentd::DiscoverCatalog { .. }
+        | HostToAgentd::CancelTurn { .. }
+        | HostToAgentd::CloseSession { .. } => return,
     };
     enqueue_session_command(session_tx, outbound_tx, &request_id, worker_cmd);
 }
@@ -650,41 +665,80 @@ fn enqueue_session_command(
 
 async fn run_session_worker(
     mut rx: mpsc::UnboundedReceiver<SessionWorkerCommand>,
+    mut close_rx: mpsc::UnboundedReceiver<String>,
     registry: Arc<DriverRegistry>,
     outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
     active_sender: ActiveSessionSender,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let mut active_session: Option<LiveSessionHandle> = None;
+    let mut interrupted_in_flight = false;
 
     loop {
-        let next_cmd = tokio::select! {
-            () = wait_cancelled(&mut cancel_rx) => None,
-            cmd = rx.recv() => cmd,
+        let step = tokio::select! {
+            biased;
+            () = wait_cancelled(&mut cancel_rx) => WorkerStep::Disconnect,
+            Some(close_req) = close_rx.recv() => WorkerStep::Close(close_req),
+            cmd = rx.recv() => match cmd {
+                Some(cmd) => WorkerStep::Command(cmd),
+                None => WorkerStep::Disconnect,
+            },
         };
-        let Some(cmd) = next_cmd else {
-            break;
-        };
-        let cancelled = tokio::select! {
-            () = wait_cancelled(&mut cancel_rx) => true,
-            () = process_session_command(
-                cmd,
-                &registry,
-                &outbound_tx,
-                &active_sender,
-                &mut active_session,
-            ) => false,
-        };
-        if cancelled {
-            break;
+        match step {
+            WorkerStep::Disconnect => break,
+            WorkerStep::Close(request_id) => {
+                let disconnected = tokio::select! {
+                    biased;
+                    () = wait_cancelled(&mut cancel_rx) => true,
+                    () = handle_close_session(
+                        request_id,
+                        &outbound_tx,
+                        &active_sender,
+                        &mut active_session,
+                    ) => false,
+                };
+                if disconnected {
+                    break;
+                }
+            }
+            WorkerStep::Command(cmd) => {
+                let outcome = tokio::select! {
+                    biased;
+                    () = wait_cancelled(&mut cancel_rx) => CommandOutcome::Disconnected,
+                    Some(close_req) = close_rx.recv() => CommandOutcome::CloseRequested(close_req),
+                    () = process_session_command(
+                        cmd,
+                        &registry,
+                        &outbound_tx,
+                        &active_sender,
+                        &mut active_session,
+                    ) => CommandOutcome::Completed,
+                };
+                match outcome {
+                    CommandOutcome::Completed => {}
+                    CommandOutcome::Disconnected => {
+                        interrupted_in_flight = true;
+                        break;
+                    }
+                    CommandOutcome::CloseRequested(request_id) => {
+                        *lock_unpoison(&active_sender) = None;
+                        if let Some(session) = active_session.take() {
+                            session.abort_and_join().await;
+                        }
+                        emit_event(&outbound_tx, AgentdToHost::SessionClosed { request_id });
+                    }
+                }
+            }
         }
     }
 
     *lock_unpoison(&active_sender) = None;
-    if let Some(session) = active_session.take()
-        && let Err(err) = session.close().await
-    {
-        warn!(error = %err, "failed to close active session on disconnect");
+    if let Some(session) = active_session.take() {
+        if interrupted_in_flight {
+            session.abort_and_join().await;
+        } else if let Err(err) = session.close().await {
+            warn!(error = %err, "failed to close active session on disconnect");
+        }
     }
 }
 
@@ -749,9 +803,6 @@ async fn process_session_command(
                 active_session.as_ref(),
             )
             .await;
-        }
-        SessionWorkerCommand::CloseSession { request_id } => {
-            handle_close_session(request_id, outbound_tx, active_sender, active_session).await;
         }
     }
 }

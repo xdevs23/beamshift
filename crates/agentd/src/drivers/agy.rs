@@ -26,6 +26,7 @@ use crate::drivers::{
 const AGY_BIN_ENV: &str = "BEAMSHIFT_AGY_BIN";
 const AGY_PROGRAM: &str = "agy";
 const AGY_HARNESS_NAME: &str = "agy";
+const AGY_COMPACT_PROMPT: &str = "Produce a concise, self-contained handoff summary of this conversation so another assistant can continue seamlessly. Preserve all user goals, decisions, constraints, board task or milestone IDs, exact identifiers, and open questions. Output only the summary.";
 
 fn agy_program() -> OsString {
     resolve_harness_program(AGY_BIN_ENV, AGY_PROGRAM)
@@ -1008,13 +1009,12 @@ impl AgySessionActor {
                 reply_oneshot(reply, outcome);
                 false
             }
-            SessionCommand::CompactSession { reply, .. } => {
-                reply_oneshot(
-                    reply,
-                    Err(DriverError::CompactUnsupported {
-                        harness: ManagerHarnessId::Agy,
-                    }),
-                );
+            SessionCommand::CompactSession {
+                instructions,
+                reply,
+            } => {
+                let outcome = self.compact_session(instructions).await;
+                reply_oneshot(reply, outcome);
                 false
             }
             SessionCommand::Close { reply } => {
@@ -1136,6 +1136,81 @@ impl AgySessionActor {
             serde_json::from_value(value).map_err(|source| DriverError::Deserialize { source })?;
         self.session_id.clone_from(&parsed.session_id);
         Ok(parsed.session_id)
+    }
+
+    async fn compact_session(
+        &mut self,
+        instructions: Option<String>,
+    ) -> Result<String, DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        let prompt_text = match instructions {
+            Some(extra) if !extra.trim().is_empty() => {
+                format!(
+                    "{AGY_COMPACT_PROMPT}\n\nAdditional focus:\n{}",
+                    extra.trim()
+                )
+            }
+            _ => AGY_COMPACT_PROMPT.to_owned(),
+        };
+        let rpc_id = self.alloc_rpc_id();
+        let prompt_req = JsonRpcRequest {
+            jsonrpc: "2.0",
+            id: rpc_id,
+            method: "session/prompt",
+            params: SessionPromptParams {
+                session_id: self.session_id.clone(),
+                prompt: vec![PromptContentBlock {
+                    kind: "text",
+                    text: prompt_text,
+                }],
+            },
+        };
+        self.child.send_json(&prompt_req)?;
+
+        let mut summary = String::new();
+        loop {
+            let Some(line_result) = self.child.recv_line().await else {
+                return Err(DriverError::Protocol {
+                    message: "agy closed stdout during compact".to_owned(),
+                });
+            };
+            let line = line_result?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let incoming: JsonRpcIncoming = serde_json::from_str(&line)
+                .map_err(|source| DriverError::Deserialize { source })?;
+            if incoming.id.as_ref().and_then(Value::as_u64) == Some(rpc_id) {
+                if let Some(error) = incoming.error {
+                    return Err(DriverError::Protocol {
+                        message: format!(
+                            "agy session/prompt compact error ({}): {}",
+                            error.code, error.message
+                        ),
+                    });
+                }
+                return Ok(summary);
+            }
+            if incoming.method.is_some() && incoming.id.is_some() {
+                reply_server_request(&self.child, incoming)?;
+            } else if incoming.method.as_deref() == Some("session/update")
+                && let Some(params) = incoming.params
+            {
+                match serde_json::from_value::<SessionUpdateParams>(params) {
+                    Ok(parsed) if parsed.update.session_update == "agent_message_chunk" => {
+                        if let Some(text) = extract_chunk_text(parsed.update.content) {
+                            summary.push_str(&text);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        debug!(error = %err, "ignoring unrecognized agy session/update during compact");
+                    }
+                }
+            }
+        }
     }
 
     fn handle_stdout_line(&mut self, line: &str) {

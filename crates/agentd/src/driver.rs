@@ -48,9 +48,6 @@ pub enum DriverError {
         harness: ManagerHarnessId,
         reason: &'static str,
     },
-    CompactUnsupported {
-        harness: ManagerHarnessId,
-    },
     SignalFailed {
         source: nix::errno::Errno,
     },
@@ -62,7 +59,6 @@ impl DriverError {
         match self {
             Self::SpawnFailed { .. } => AgentErrorCode::HarnessUnavailable,
             Self::ForkUnsupported { .. } => AgentErrorCode::ForkUnsupported,
-            Self::CompactUnsupported { .. } => AgentErrorCode::CompactUnsupported,
             Self::SessionClosed => AgentErrorCode::SessionNotActive,
             Self::TurnAlreadyRunning => AgentErrorCode::InvalidRequest,
             Self::Io { .. }
@@ -103,9 +99,6 @@ impl fmt::Display for DriverError {
                     "session fork is not supported by {harness:?}: {reason}"
                 )
             }
-            Self::CompactUnsupported { harness } => {
-                write!(formatter, "session compact is not supported by {harness:?}")
-            }
             Self::SignalFailed { source } => {
                 write!(formatter, "failed to signal harness process: {source}")
             }
@@ -123,8 +116,7 @@ impl Error for DriverError {
             Self::Protocol { .. }
             | Self::SessionClosed
             | Self::TurnAlreadyRunning
-            | Self::ForkUnsupported { .. }
-            | Self::CompactUnsupported { .. } => None,
+            | Self::ForkUnsupported { .. } => None,
         }
     }
 }
@@ -241,9 +233,17 @@ impl LiveSessionHandle {
         Ok(())
     }
 
+    pub async fn abort_and_join(mut self) {
+        if let Some(handle) = self.task.as_ref() {
+            handle.abort();
+        }
+        self.join_task().await;
+    }
+
     async fn join_task(&mut self) {
         if let Some(handle) = self.task.take()
             && let Err(err) = handle.await
+            && !err.is_cancelled()
         {
             warn!(error = %err, "session actor task join failed");
         }

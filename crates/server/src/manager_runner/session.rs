@@ -8,16 +8,32 @@ use beamshift_core::ledger::ConversationId;
 use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::AgentdBridgeError;
+use crate::manager_catalog::catalog_to_harness;
 use crate::manager_vm::ManagerVmLease;
 use crate::unpoison::lock_unpoison;
 
 use super::error::ManagerRunnerError;
-use super::prompt::{ResolvedTurnConfig, first_trailing_user_block_id, manager_system_prompt};
+use super::prompt::{
+    ResolvedTurnConfig, SessionSeed, first_trailing_user_block_id, manager_system_prompt,
+    resolve_prior_harness_config,
+};
 use super::{ManagerRunner, StartedPeerSession, TurnContext};
+
+const HANDOFF_COMPACT_INSTRUCTIONS: &str = "Summarize this conversation so another assistant can continue seamlessly. Preserve user goals, decisions, constraints, board task and milestone IDs, exact identifiers, and open questions.";
+
+pub(super) struct PreparedPeerSession {
+    pub(super) seed: SessionSeed,
+    pub(super) commit_session_id: Option<HarnessSessionId>,
+}
+
+struct HandoffSource<'a> {
+    harness: ManagerHarnessId,
+    session_id: &'a HarnessSessionId,
+}
 
 struct SessionPaths<'a> {
     cwd: &'a str,
@@ -33,7 +49,7 @@ impl ManagerRunner {
         lease: &ManagerVmLease,
         copied_fork_session: bool,
         turn_cancel: &CancellationToken,
-    ) -> Result<bool, ManagerRunnerError> {
+    ) -> Result<PreparedPeerSession, ManagerRunnerError> {
         let conv_id = ctx.conversation.id;
         {
             let guard = lock_unpoison(&self.peer_sessions);
@@ -41,7 +57,10 @@ impl ManagerRunner {
                 && started.conv_id == conv_id
                 && started.harness == config.harness
             {
-                return Ok(false);
+                return Ok(PreparedPeerSession {
+                    seed: SessionSeed::ContinueNative,
+                    commit_session_id: None,
+                });
             }
         }
 
@@ -61,6 +80,25 @@ impl ManagerRunner {
             has_git_repo: ctx.git_dir.is_some(),
         };
 
+        if let Some(prev_session) = &ctx.existing_session
+            && let Some(prev_sid) = &prev_session.harness_session_id
+        {
+            let old_harness = catalog_to_harness(prev_session.harness);
+            if old_harness != config.harness {
+                let source = HandoffSource {
+                    harness: old_harness,
+                    session_id: prev_sid,
+                };
+                let seed = self
+                    .compact_prior_harness_session(ctx, lease, &paths, source, turn_cancel)
+                    .await?;
+                self.forget_peer_session(lease.peer_id);
+                return self
+                    .start_fresh_peer_session(lease.peer_id, config, &paths, seed, turn_cancel)
+                    .await;
+            }
+        }
+
         if ctx.existing_harness_session_id().is_none() && ctx.conversation.parent_id.is_some() {
             let fork_source = copied_fork_session
                 .then(|| native_pi_fork_source(ctx, config))
@@ -72,54 +110,192 @@ impl ManagerRunner {
 
         if ctx.existing_harness_session_id().is_none() && ctx.conversation.inherited_block_count > 0
         {
-            let fresh_spec = build_start_session_spec(config, &paths, None);
-            let session_id = self
-                .start_agentd_session(lease.peer_id, fresh_spec, turn_cancel)
-                .await?;
-            self.record_peer_session(conv_id, config, lease, session_id)
+            return self
+                .start_fresh_peer_session(
+                    lease.peer_id,
+                    config,
+                    &paths,
+                    SessionSeed::PriorTranscript,
+                    turn_cancel,
+                )
                 .await;
-            return Ok(true);
         }
 
         if let Some(prev_sid) = ctx.existing_harness_session_id() {
-            let resume_spec = build_start_session_spec(config, &paths, Some(prev_sid));
-            match self
-                .agentd
-                .start_session(lease.peer_id, resume_spec, turn_cancel)
-                .await
-            {
-                Ok(session_id) => {
-                    self.record_peer_session(conv_id, config, lease, session_id)
-                        .await;
-                    return Ok(false);
-                }
-                Err(AgentdBridgeError::Cancelled) => {
-                    return Err(ManagerRunnerError::Cancelled);
-                }
-                Err(err) => {
-                    debug!(
-                        conversation_id = conv_id.as_i64(),
-                        error = &err as &dyn Error,
-                        "resuming prior manager harness session failed; starting fresh with transcript"
-                    );
-                    let fresh_spec = build_start_session_spec(config, &paths, None);
-                    let session_id = self
-                        .start_agentd_session(lease.peer_id, fresh_spec, turn_cancel)
-                        .await?;
-                    self.record_peer_session(conv_id, config, lease, session_id)
-                        .await;
-                    return Ok(true);
-                }
-            }
+            return self
+                .resume_or_restart_peer_session(
+                    conv_id,
+                    config,
+                    lease.peer_id,
+                    &paths,
+                    prev_sid,
+                    turn_cancel,
+                )
+                .await;
         }
 
-        let fresh_spec = build_start_session_spec(config, &paths, None);
+        self.start_fresh_peer_session(
+            lease.peer_id,
+            config,
+            &paths,
+            SessionSeed::ContinueNative,
+            turn_cancel,
+        )
+        .await
+    }
+
+    async fn resume_or_restart_peer_session(
+        &self,
+        conv_id: ConversationId,
+        config: &ResolvedTurnConfig,
+        peer_id: Uuid,
+        paths: &SessionPaths<'_>,
+        prev_sid: &HarnessSessionId,
+        turn_cancel: &CancellationToken,
+    ) -> Result<PreparedPeerSession, ManagerRunnerError> {
+        let resume_spec = build_start_session_spec(config, paths, Some(prev_sid));
+        match self
+            .agentd
+            .start_session(peer_id, resume_spec, turn_cancel)
+            .await
+        {
+            Ok(session_id) => Ok(PreparedPeerSession {
+                seed: SessionSeed::ContinueNative,
+                commit_session_id: Some(session_id),
+            }),
+            Err(AgentdBridgeError::Cancelled) => {
+                self.abort_cancelled_peer_session(peer_id);
+                Err(ManagerRunnerError::Cancelled)
+            }
+            Err(err) => {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "resuming prior manager harness session failed; starting fresh with transcript"
+                );
+                self.start_fresh_peer_session(
+                    peer_id,
+                    config,
+                    paths,
+                    SessionSeed::PriorTranscript,
+                    turn_cancel,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn start_fresh_peer_session(
+        &self,
+        peer_id: Uuid,
+        config: &ResolvedTurnConfig,
+        paths: &SessionPaths<'_>,
+        seed: SessionSeed,
+        turn_cancel: &CancellationToken,
+    ) -> Result<PreparedPeerSession, ManagerRunnerError> {
+        let fresh_spec = build_start_session_spec(config, paths, None);
         let session_id = self
-            .start_agentd_session(lease.peer_id, fresh_spec, turn_cancel)
+            .start_agentd_session(peer_id, fresh_spec, turn_cancel)
             .await?;
-        self.record_peer_session(conv_id, config, lease, session_id)
-            .await;
-        Ok(false)
+        Ok(PreparedPeerSession {
+            seed,
+            commit_session_id: Some(session_id),
+        })
+    }
+
+    async fn compact_prior_harness_session(
+        &self,
+        ctx: &TurnContext,
+        lease: &ManagerVmLease,
+        paths: &SessionPaths<'_>,
+        source: HandoffSource<'_>,
+        turn_cancel: &CancellationToken,
+    ) -> Result<SessionSeed, ManagerRunnerError> {
+        let conv_id = ctx.conversation.id;
+        let mut old_session_active = {
+            let guard = lock_unpoison(&self.peer_sessions);
+            guard.get(&lease.peer_id).is_some_and(|started| {
+                started.conv_id == conv_id && started.harness == source.harness
+            })
+        };
+        if !old_session_active {
+            if let Some(old_config) = resolve_prior_harness_config(ctx, source.harness) {
+                let resume_spec =
+                    build_start_session_spec(&old_config, paths, Some(source.session_id));
+                match self
+                    .agentd
+                    .start_session(lease.peer_id, resume_spec, turn_cancel)
+                    .await
+                {
+                    Ok(_) => {
+                        old_session_active = true;
+                    }
+                    Err(AgentdBridgeError::Cancelled) => {
+                        self.abort_cancelled_peer_session(lease.peer_id);
+                        return Err(ManagerRunnerError::Cancelled);
+                    }
+                    Err(err) => {
+                        warn!(
+                            conversation_id = conv_id.as_i64(),
+                            from_harness = ?source.harness,
+                            error = &err as &dyn Error,
+                            "failed to resume prior harness session for handoff compaction; falling back to transcript"
+                        );
+                    }
+                }
+            } else {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    from_harness = ?source.harness,
+                    "failed to resolve prior harness config for handoff compaction; falling back to transcript"
+                );
+            }
+        }
+        if !old_session_active {
+            return Ok(SessionSeed::PriorTranscript);
+        }
+        match self
+            .agentd
+            .compact_session(
+                lease.peer_id,
+                Some(HANDOFF_COMPACT_INSTRUCTIONS.to_owned()),
+                turn_cancel,
+            )
+            .await
+        {
+            Ok(summary) => {
+                let trimmed = summary.trim();
+                if trimmed.is_empty() {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        from_harness = ?source.harness,
+                        "prior harness compaction returned empty summary; falling back to transcript"
+                    );
+                    Ok(SessionSeed::PriorTranscript)
+                } else {
+                    debug!(
+                        conversation_id = conv_id.as_i64(),
+                        from_harness = ?source.harness,
+                        summary_len = trimmed.len(),
+                        "compacted prior harness session for handoff"
+                    );
+                    Ok(SessionSeed::HandoffSummary(trimmed.to_owned()))
+                }
+            }
+            Err(AgentdBridgeError::Cancelled) => {
+                self.abort_cancelled_peer_session(lease.peer_id);
+                Err(ManagerRunnerError::Cancelled)
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    from_harness = ?source.harness,
+                    error = &err as &dyn Error,
+                    "compacting prior harness session failed; falling back to transcript"
+                );
+                Ok(SessionSeed::PriorTranscript)
+            }
+        }
     }
 
     async fn start_forked_peer_session(
@@ -130,7 +306,7 @@ impl ManagerRunner {
         paths: &SessionPaths<'_>,
         fork_source: Option<&HarnessSessionId>,
         turn_cancel: &CancellationToken,
-    ) -> Result<bool, ManagerRunnerError> {
+    ) -> Result<PreparedPeerSession, ManagerRunnerError> {
         if let Some(parent_sid) = fork_source {
             let resume_spec = build_start_session_spec(config, paths, Some(parent_sid));
             let native_fork = match self
@@ -147,11 +323,13 @@ impl ManagerRunner {
             };
             match native_fork {
                 Ok(forked_sid) => {
-                    self.record_peer_session(conv_id, config, lease, forked_sid)
-                        .await;
-                    return Ok(false);
+                    return Ok(PreparedPeerSession {
+                        seed: SessionSeed::ContinueNative,
+                        commit_session_id: Some(forked_sid),
+                    });
                 }
                 Err(AgentdBridgeError::Cancelled) => {
+                    self.abort_cancelled_peer_session(lease.peer_id);
                     return Err(ManagerRunnerError::Cancelled);
                 }
                 Err(err) => {
@@ -164,13 +342,14 @@ impl ManagerRunner {
             }
         }
 
-        let fresh_spec = build_start_session_spec(config, paths, None);
-        let session_id = self
-            .start_agentd_session(lease.peer_id, fresh_spec, turn_cancel)
-            .await?;
-        self.record_peer_session(conv_id, config, lease, session_id)
-            .await;
-        Ok(true)
+        self.start_fresh_peer_session(
+            lease.peer_id,
+            config,
+            paths,
+            SessionSeed::PriorTranscript,
+            turn_cancel,
+        )
+        .await
     }
 
     async fn start_agentd_session(
@@ -183,12 +362,26 @@ impl ManagerRunner {
             .start_session(peer_id, spec, turn_cancel)
             .await
             .map_err(|source| match source {
-                AgentdBridgeError::Cancelled => ManagerRunnerError::Cancelled,
+                AgentdBridgeError::Cancelled => {
+                    self.abort_cancelled_peer_session(peer_id);
+                    ManagerRunnerError::Cancelled
+                }
                 other => ManagerRunnerError::Agentd {
                     operation: "start session",
                     source: other,
                 },
             })
+    }
+
+    pub(super) fn abort_cancelled_peer_session(&self, peer_id: Uuid) {
+        self.forget_peer_session(peer_id);
+        if let Err(err) = self.agentd.send_close_session_nowait(peer_id) {
+            debug!(
+                %peer_id,
+                error = &err as &dyn Error,
+                "sending close session after cancelled agentd operation returned error"
+            );
+        }
     }
 
     pub(super) async fn record_peer_session(

@@ -671,42 +671,30 @@ impl ManagerRunner {
                 other => ManagerRunnerError::AcquireVm { source: other },
             })?;
 
-        {
-            let mut guard = lock_unpoison(&self.active_turns);
-            if let Some(handle) = guard
-                .get_mut(&conv_id)
-                .filter(|handle| handle.turn_id == *turn_id)
-            {
-                handle.peer_id = Some(lease.peer_id);
-            }
-        }
-        let existing_sid = ctx.existing_harness_session_id().cloned();
-        self.persist_manager_session(
-            conv_id,
-            config.catalog_harness,
-            existing_sid,
-            lease.vm_id.clone(),
-        )
-        .await;
+        self.bind_turn_peer_and_vm(conv_id, turn_id, &ctx, &config, &lease)
+            .await;
         if turn_cancel.is_cancelled() {
             return Err(ManagerRunnerError::Cancelled);
         }
 
-        let include_prior_transcript = match self
+        let prepared = match self
             .ensure_peer_session(&ctx, &config, &lease, copied_fork_session, turn_cancel)
             .await
         {
-            Ok(include_transcript) => include_transcript,
+            Ok(prepared) => prepared,
             Err(err) => {
                 self.forget_peer_session(lease.peer_id);
                 return Err(err);
             }
         };
         if turn_cancel.is_cancelled() {
+            if prepared.commit_session_id.is_some() {
+                self.abort_cancelled_peer_session(lease.peer_id);
+            }
             return Err(ManagerRunnerError::Cancelled);
         }
 
-        let Some(prompt) = build_turn_prompt(&ctx.blocks, include_prior_transcript) else {
+        let Some(prompt) = build_turn_prompt(&ctx.blocks, &prepared.seed) else {
             return Ok(None);
         };
 
@@ -726,6 +714,9 @@ impl ManagerRunner {
                 match source {
                     AgentdBridgeError::Cancelled => {
                         self.send_cancel_turn_once(conv_id, turn_id, lease.peer_id);
+                        if prepared.commit_session_id.is_some() {
+                            self.abort_cancelled_peer_session(lease.peer_id);
+                        }
                         ManagerRunnerError::Cancelled
                     }
                     other => ManagerRunnerError::Agentd {
@@ -735,11 +726,43 @@ impl ManagerRunner {
                 }
             })?;
 
+        if let Some(session_id) = prepared.commit_session_id {
+            self.record_peer_session(conv_id, &config, &lease, session_id)
+                .await;
+        }
+
         Ok(Some(StartedTurn {
             config,
             lease,
             event_rx,
         }))
+    }
+
+    async fn bind_turn_peer_and_vm(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        ctx: &TurnContext,
+        config: &ResolvedTurnConfig,
+        lease: &ManagerVmLease,
+    ) {
+        {
+            let mut guard = lock_unpoison(&self.active_turns);
+            if let Some(handle) = guard
+                .get_mut(&conv_id)
+                .filter(|handle| handle.turn_id == *turn_id)
+            {
+                handle.peer_id = Some(lease.peer_id);
+            }
+        }
+        let (session_harness, existing_sid) = match &ctx.existing_session {
+            Some(existing) if existing.harness_session_id.is_some() => {
+                (existing.harness, existing.harness_session_id.clone())
+            }
+            _ => (config.catalog_harness, None),
+        };
+        self.persist_manager_session(conv_id, session_harness, existing_sid, lease.vm_id.clone())
+            .await;
     }
 
     async fn prepare_fork_session_copy(

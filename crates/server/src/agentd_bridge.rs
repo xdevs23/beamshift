@@ -865,6 +865,27 @@ impl AgentdBroker {
     }
 
     /// # Errors
+    pub async fn compact_session(
+        &self,
+        peer_id: Uuid,
+        instructions: Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<String, AgentdBridgeError> {
+        let request_id = Uuid::new_v4().to_string();
+        let command = HostToAgentd::CompactSession {
+            request_id: request_id.clone(),
+            instructions,
+        };
+        match self
+            .send_request(peer_id, request_id, command, cancel)
+            .await?
+        {
+            AgentdToHost::CompactResult { summary, .. } => Ok(summary),
+            _ => Err(AgentdBridgeError::UnexpectedReply),
+        }
+    }
+
+    /// # Errors
     pub fn send_close_session_nowait(&self, peer_id: Uuid) -> Result<(), AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::CloseSession { request_id };

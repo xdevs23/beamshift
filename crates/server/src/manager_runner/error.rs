@@ -44,7 +44,6 @@ pub enum ManagerRunnerError {
     ConfigSelection {
         source: CatalogSelectionError,
     },
-    HarnessSwitchUnsupported,
     InvalidPathEncoding {
         kind: &'static str,
     },
@@ -101,9 +100,6 @@ impl fmt::Display for ManagerRunnerError {
             Self::ConfigSelection { source } => {
                 write!(formatter, "Invalid manager model configuration: {source}")
             }
-            Self::HarnessSwitchUnsupported => formatter.write_str(
-                "Switching harnesses inside an existing manager session is not supported.",
-            ),
             Self::InvalidPathEncoding { kind } => {
                 write!(formatter, "Manager {kind} path is not valid UTF-8.")
             }
@@ -131,10 +127,7 @@ impl Error for ManagerRunnerError {
             Self::ConfigSelection { source } => Some(source),
             Self::AcquireVm { source } => Some(source),
             Self::Agentd { source, .. } => Some(source),
-            Self::ProjectNotFound
-            | Self::HarnessSwitchUnsupported
-            | Self::InvalidPathEncoding { .. }
-            | Self::Cancelled => None,
+            Self::ProjectNotFound | Self::InvalidPathEncoding { .. } | Self::Cancelled => None,
         }
     }
 }

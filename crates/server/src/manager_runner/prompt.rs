@@ -9,7 +9,8 @@ use beamshift_core::project::Project;
 use beamshift_ledger::agency::Agency;
 
 use crate::manager_catalog::{
-    catalog_to_harness, effort_to_wire, harness_to_catalog, resolve_config,
+    ConversationConfig, catalog_to_harness, effort_to_wire, harness_from_stored,
+    harness_to_catalog, resolve_config,
 };
 use crate::manager_records::active_conversation_config;
 
@@ -23,6 +24,12 @@ pub(super) struct ResolvedTurnConfig {
     pub(super) effort: ReasoningEffortLevel,
 }
 
+pub(super) enum SessionSeed {
+    ContinueNative,
+    PriorTranscript,
+    HandoffSummary(String),
+}
+
 pub(super) fn resolve_turn_config(
     ctx: &TurnContext,
 ) -> Result<ResolvedTurnConfig, ManagerRunnerError> {
@@ -32,20 +39,54 @@ pub(super) fn resolve_turn_config(
         .filter(|session| session.harness_session_id.is_some())
         .map(|session| catalog_to_harness(session.harness));
     let config = match active_conversation_config(&ctx.blocks) {
-        Some(cfg) => {
-            if let Some(session_harness) = pinned_harness
-                && cfg.harness != session_harness
-            {
-                return Err(ManagerRunnerError::HarnessSwitchUnsupported);
-            }
-            cfg
-        }
+        Some(cfg) => cfg,
         None => resolve_config(&ctx.models, None, pinned_harness, None, None)
             .map_err(|source| ManagerRunnerError::ConfigSelection { source })?,
     };
     let catalog_harness = harness_to_catalog(config.harness)
         .map_err(|source| ManagerRunnerError::ConfigSelection { source })?;
     Ok(ResolvedTurnConfig {
+        harness: config.harness,
+        catalog_harness,
+        model: config.model,
+        effort: effort_to_wire(config.reasoning_effort),
+    })
+}
+
+pub(super) fn resolve_prior_harness_config(
+    ctx: &TurnContext,
+    harness: ManagerHarnessId,
+) -> Option<ResolvedTurnConfig> {
+    let catalog_harness = harness_to_catalog(harness).ok()?;
+    let prior = ctx
+        .blocks
+        .iter()
+        .rev()
+        .find_map(|block| match &block.payload {
+            BlockPayload::ConversationConfig {
+                harness: stored_harness,
+                model,
+                reasoning_effort,
+            } if harness_from_stored(stored_harness) == harness => Some(ConversationConfig {
+                harness,
+                model: model.clone(),
+                reasoning_effort: *reasoning_effort,
+            }),
+            _ => None,
+        });
+    let config = match prior {
+        Some(cfg) => resolve_config(
+            &ctx.models,
+            Some(&cfg),
+            Some(harness),
+            Some(&cfg.model),
+            Some(effort_to_wire(cfg.reasoning_effort)),
+        )
+        .or_else(|_| resolve_config(&ctx.models, None, Some(harness), None, None))
+        .unwrap_or(cfg),
+        None => resolve_config(&ctx.models, None, Some(harness), None, None).ok()?,
+    };
+    Some(ResolvedTurnConfig {
         harness: config.harness,
         catalog_harness,
         model: config.model,
@@ -79,22 +120,24 @@ pub(super) fn first_trailing_user_block_id(blocks: &[Block]) -> Option<BlockId> 
     blocks.get(split_idx).map(|block| block.id)
 }
 
-pub(super) fn build_turn_prompt(
-    blocks: &[Block],
-    include_prior_transcript: bool,
-) -> Option<String> {
+pub(super) fn build_turn_prompt(blocks: &[Block], seed: &SessionSeed) -> Option<String> {
     let (split_idx, user_segments) = trailing_user_segments(blocks)?;
     let latest_prompt = user_segments.join("\n\n");
-    if !include_prior_transcript {
-        return Some(latest_prompt);
+    match seed {
+        SessionSeed::ContinueNative => Some(latest_prompt),
+        SessionSeed::PriorTranscript => {
+            let transcript = format_prior_transcript(&blocks[..split_idx]);
+            if transcript.is_empty() {
+                return Some(latest_prompt);
+            }
+            Some(format!(
+                "Here is the prior conversation history for context:\n\n{transcript}\n\nContinue the conversation and respond to the latest user message:\n\n{latest_prompt}"
+            ))
+        }
+        SessionSeed::HandoffSummary(summary) => Some(format!(
+            "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}\n\nContinue the conversation directly and respond to the latest user message:\n\n{latest_prompt}"
+        )),
     }
-    let transcript = format_prior_transcript(&blocks[..split_idx]);
-    if transcript.is_empty() {
-        return Some(latest_prompt);
-    }
-    Some(format!(
-        "Here is the prior conversation history for context:\n\n{transcript}\n\nContinue the conversation and respond to the latest user message:\n\n{latest_prompt}"
-    ))
 }
 
 fn trailing_user_segments(blocks: &[Block]) -> Option<(usize, Vec<&str>)> {

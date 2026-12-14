@@ -13,6 +13,7 @@ use beamshift_contracts::{
     HostCpuVitals, HostDiskVitals, HostMemoryVitals, HostNetworkVitals, HostSystemPill,
     HostVitalsSnapshot, VitalsHistoryPoint, VitalsSourceWire,
 };
+use beamshift_host_memory::parse_proc_kib_field;
 use nix::unistd::{SysconfVar, sysconf};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1125,21 +1126,6 @@ fn read_disk_counters() -> Option<DiskCounters> {
     }
 
     Some(if found_physical { physical } else { fallback })
-}
-
-pub fn parse_proc_kib_field(content: &str, key: &str) -> Option<u64> {
-    content.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        if name.trim() != key {
-            return None;
-        }
-        value
-            .trim()
-            .strip_suffix("kB")?
-            .trim_end()
-            .parse::<u64>()
-            .ok()
-    })
 }
 
 pub fn ratio_percent_u64(numerator: u64, denominator: u64) -> f64 {

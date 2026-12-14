@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
@@ -17,12 +17,13 @@ use beamshift_core::project::Project;
 use beamshift_core::terminal::{TabMeta, TabOwner};
 use beamshift_core::worktree::ProjectWorktree;
 use beamshift_guest_wire::VmTelemetryReport;
+use beamshift_host_memory::{collect_process_tree_pids, parse_proc_kib_field};
 use beamshift_isolated_vm::isolated_vm_registry_dir;
 use nix::fcntl::OFlag;
 use nix::unistd::{SysconfVar, sysconf};
 use tracing::{debug, warn};
 
-use super::vitals::{parse_proc_kib_field, read_host_uptime_seconds};
+use super::vitals::read_host_uptime_seconds;
 use crate::fs_browse;
 use crate::mcp_auth::McpTokenBroker;
 use crate::routes::ServerContext;
@@ -35,7 +36,6 @@ const MAX_DIAGNOSTIC_LINES: usize = 8;
 const MAX_DIAGNOSTIC_LINE_CHARS: usize = 256;
 const MEMORY_PRESSURE_AVAILABLE_PERCENT: u64 = 10;
 const STORAGE_WARNING_USED_PERCENT: u64 = 85;
-const MAX_PROCESS_TREE_PIDS: usize = 128;
 
 const HUNG_PATTERNS: &[&str] = &[
     "blocked for more than",
@@ -118,7 +118,6 @@ impl VmCpuTracker {
 
 struct RawProcStat {
     state_char: char,
-    ppid: Option<u32>,
     cpu_ticks: u64,
     start_ticks: Option<u64>,
 }
@@ -872,58 +871,6 @@ fn read_single_proc(pid: u32) -> SingleProcSample {
     }
 }
 
-fn read_proc_ppid(pid: u32) -> Option<u32> {
-    let stat_path = Path::new("/proc").join(pid.to_string()).join("stat");
-    read_proc_stat(&stat_path)?.ppid
-}
-
-fn collect_process_tree_pids(root_pid: u32) -> Vec<u32> {
-    let mut result = Vec::new();
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    if visited.insert(root_pid) {
-        queue.push_back(root_pid);
-    }
-    while let Some(pid) = queue.pop_front() {
-        result.push(pid);
-        if result.len() >= MAX_PROCESS_TREE_PIDS {
-            break;
-        }
-        let task_dir = Path::new("/proc").join(pid.to_string()).join("task");
-        let Ok(tasks) = fs::read_dir(&task_dir) else {
-            continue;
-        };
-        let mut child_pids = Vec::new();
-        for task_entry in tasks.flatten() {
-            let Ok(raw_children) = fs::read_to_string(task_entry.path().join("children")) else {
-                continue;
-            };
-            for token in raw_children.split_whitespace() {
-                if let Ok(child_pid) = token.parse::<u32>() {
-                    child_pids.push(child_pid);
-                }
-            }
-        }
-        child_pids.sort_unstable();
-        child_pids.dedup();
-        for child_pid in child_pids {
-            if visited.len() >= MAX_PROCESS_TREE_PIDS {
-                break;
-            }
-            if visited.contains(&child_pid) {
-                continue;
-            }
-            if read_proc_ppid(child_pid) != Some(pid) {
-                continue;
-            }
-            if visited.insert(child_pid) {
-                queue.push_back(child_pid);
-            }
-        }
-    }
-    result
-}
-
 const fn sum_optional_bytes(acc: &mut Option<u64>, value: Option<u64>) {
     if let Some(val) = value {
         *acc = Some(match *acc {
@@ -1017,13 +964,11 @@ fn read_proc_stat(path: &Path) -> Option<RawProcStat> {
     let (_, after_comm) = raw.rsplit_once(')')?;
     let fields: Vec<&str> = after_comm.split_whitespace().collect();
     let state_char = fields.first()?.chars().next()?;
-    let ppid = fields.get(1).and_then(|val| val.parse::<u32>().ok());
     let utime = fields.get(11)?.parse::<u64>().ok()?;
     let stime = fields.get(12)?.parse::<u64>().ok()?;
     let start_ticks = fields.get(19).and_then(|val| val.parse::<u64>().ok());
     Some(RawProcStat {
         state_char,
-        ppid,
         cpu_ticks: utime.saturating_add(stime),
         start_ticks,
     })

@@ -3,28 +3,31 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use leptos::prelude::Callback;
 use wasm_bindgen_futures::spawn_local;
 
+use super::link_copy::show_terminal_toast;
 use crate::clipboard;
 
-/// Writes text that terminal programs store through OSC 52 to the system clipboard, one write at a
-/// time. Text arriving while a write runs replaces any text still waiting, so after the running
-/// write only the newest text is written.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct Osc52ClipboardWriter {
     slot: Rc<RefCell<LatestCopySlot>>,
+    on_toast: Callback<(String, bool)>,
 }
 
-#[derive(Default)]
 enum LatestCopySlot {
-    #[default]
     Idle,
-    Writing {
-        pending: Option<String>,
-    },
+    Writing { pending: Option<String> },
 }
 
 impl Osc52ClipboardWriter {
+    pub(super) fn new(on_toast: Callback<(String, bool)>) -> Self {
+        Self {
+            slot: Rc::new(RefCell::new(LatestCopySlot::Idle)),
+            on_toast,
+        }
+    }
+
     pub(super) fn write_latest(&self, text: String) {
         {
             let mut slot = self.slot.borrow_mut();
@@ -35,10 +38,11 @@ impl Osc52ClipboardWriter {
             *slot = LatestCopySlot::Writing { pending: None };
         }
         let slot = Rc::clone(&self.slot);
+        let on_toast = self.on_toast;
         spawn_local(async move {
             let mut next = Some(text);
             while let Some(text) = next {
-                write_while_focused(&text).await;
+                write_while_focused(&text, on_toast).await;
                 next = slot.borrow_mut().take_pending_or_finish();
             }
         });
@@ -58,9 +62,7 @@ impl LatestCopySlot {
     }
 }
 
-/// Browsers refuse clipboard writes from unfocused pages, so a page in the background, such as
-/// the other half of a split screen, leaves the clipboard to the focused page.
-async fn write_while_focused(text: &str) {
+async fn write_while_focused(text: &str, on_toast: Callback<(String, bool)>) {
     let Some(window) = web_sys::window() else {
         return;
     };
@@ -69,5 +71,6 @@ async fn write_while_focused(text: &str) {
     }
     if let Err(failure) = clipboard::write_text_to_clipboard(&window, text).await {
         failure.report();
+        show_terminal_toast(on_toast, "Copy failed", true);
     }
 }

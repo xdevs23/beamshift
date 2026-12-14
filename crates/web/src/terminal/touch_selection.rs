@@ -430,13 +430,14 @@ impl SelectionTarget {
             show_terminal_toast(on_toast, "Nothing selected", false);
             return;
         };
+        let Some(window) = web_sys::window() else {
+            return;
+        };
         self.paste_ctx.clear_captured_clipboard();
+        let pending = clipboard::start_clipboard_text_write(&window, text);
         let canvas_ref = self.paste_ctx.canvas_ref;
         spawn_local(async move {
-            let Some(window) = web_sys::window() else {
-                return;
-            };
-            match clipboard::write_text_to_clipboard(&window, &text).await {
+            match pending.finish().await {
                 Ok(()) => {
                     clear_selection_if_unchanged(canvas_ref, &grid, copied_selection);
                     show_terminal_toast(on_toast, "Copied", false);

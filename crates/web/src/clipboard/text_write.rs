@@ -173,7 +173,6 @@ where
 }
 
 impl<E> DeferredTextClipboardWrite<E> {
-    /// # Errors
     pub async fn finish(self) -> Result<(), DeferredClipboardWriteError<E>> {
         if let Some(write_promise) = self.write_promise
             && JsFuture::from(write_promise).await.is_ok()
@@ -205,31 +204,72 @@ impl<E> DeferredTextClipboardWrite<E> {
     }
 }
 
-/// Stores `text` in the system clipboard through `navigator.clipboard.writeText`, falling back to
-/// a hidden `<textarea>` copied with `document.execCommand("copy")` when the API is missing or
-/// rejects the write. The fallback runs only when it can succeed: for non-empty text, on a
-/// focused page with a recent user gesture.
-///
-/// # Errors
-/// Returns [`ClipboardWriteError`] carrying both the API failure and the fallback failure when
-/// neither path stored the text.
+enum TextWriteState {
+    Immediate(Result<(), ClipboardWriteError>),
+    Pending {
+        window: Window,
+        navigator: Option<NavigatorOptionalApis>,
+        api_write: JsFuture,
+        text: String,
+    },
+}
+
+#[must_use]
+pub struct PendingClipboardTextWrite(TextWriteState);
+
+pub fn start_clipboard_text_write(window: &Window, text: String) -> PendingClipboardTextWrite {
+    let navigator = window.navigator().dyn_into::<NavigatorOptionalApis>().ok();
+    if let Some(clipboard) = navigator
+        .as_ref()
+        .and_then(NavigatorOptionalApis::clipboard)
+    {
+        let api_write = JsFuture::from(clipboard.write_text(&text));
+        PendingClipboardTextWrite(TextWriteState::Pending {
+            window: window.clone(),
+            navigator,
+            api_write,
+            text,
+        })
+    } else {
+        let outcome =
+            copy_through_text_area(window, navigator.as_ref(), &text).map_err(|fallback| {
+                ClipboardWriteError {
+                    api: ClipboardApiFailure::Unavailable,
+                    fallback,
+                }
+            });
+        PendingClipboardTextWrite(TextWriteState::Immediate(outcome))
+    }
+}
+
+impl PendingClipboardTextWrite {
+    pub async fn finish(self) -> Result<(), ClipboardWriteError> {
+        match self.0 {
+            TextWriteState::Immediate(outcome) => outcome,
+            TextWriteState::Pending {
+                window,
+                navigator,
+                api_write,
+                text,
+            } => match api_write.await {
+                Ok(_) => Ok(()),
+                Err(rejection) => copy_through_text_area(&window, navigator.as_ref(), &text)
+                    .map_err(|fallback| ClipboardWriteError {
+                        api: ClipboardApiFailure::Rejected(rejection),
+                        fallback,
+                    }),
+            },
+        }
+    }
+}
+
 pub async fn write_text_to_clipboard(
     window: &Window,
     text: &str,
 ) -> Result<(), ClipboardWriteError> {
-    let navigator = window.navigator().dyn_into::<NavigatorOptionalApis>().ok();
-    let api = match navigator
-        .as_ref()
-        .and_then(NavigatorOptionalApis::clipboard)
-    {
-        Some(clipboard) => match JsFuture::from(clipboard.write_text(text)).await {
-            Ok(_undefined) => return Ok(()),
-            Err(rejection) => ClipboardApiFailure::Rejected(rejection),
-        },
-        None => ClipboardApiFailure::Unavailable,
-    };
-    copy_through_text_area(window, navigator.as_ref(), text)
-        .map_err(|fallback| ClipboardWriteError { api, fallback })
+    start_clipboard_text_write(window, text.to_owned())
+        .finish()
+        .await
 }
 
 fn copy_through_text_area(

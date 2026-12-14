@@ -832,7 +832,7 @@ impl EventListener for TermEventProxy {
             Event::Title(title) => TermSideEffect::Title(title),
             Event::ResetTitle => TermSideEffect::ResetTitle,
             Event::PtyWrite(text) => TermSideEffect::PtyWrite(text),
-            Event::ClipboardStore(ClipboardType::Clipboard, text) => {
+            Event::ClipboardStore(ClipboardType::Clipboard | ClipboardType::Selection, text) => {
                 TermSideEffect::ClipboardStore(text)
             }
             _ => return,

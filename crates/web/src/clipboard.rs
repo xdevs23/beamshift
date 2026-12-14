@@ -20,8 +20,8 @@ use reply::{RendezvousEndpoint, post_blob_stream, post_error_status, post_reply_
 use stream_write::{serve_clear, serve_write};
 pub use text_read::{ClipboardReadError, start_clipboard_text_read};
 pub use text_write::{
-    ClipboardWriteError, DeferredClipboardWriteError, start_deferred_text_write,
-    write_text_to_clipboard,
+    ClipboardWriteError, DeferredClipboardWriteError, start_clipboard_text_write,
+    start_deferred_text_write, write_text_to_clipboard,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

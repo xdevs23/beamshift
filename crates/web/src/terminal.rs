@@ -47,6 +47,7 @@ mod window_clipboard_events;
 use canvas_cursor::CanvasCursorState;
 use input_sink::{CompositionMode, InputSinkState, SinkAction};
 use link_context_menu::{LinkContextMenuOverlay, LinkContextMenuState};
+use link_copy::show_terminal_toast;
 use osc52_copy::Osc52ClipboardWriter;
 use path_cache::{PathCheckState, PathScanScheduler, probe_candidates, probe_tap_at_cell};
 use pending_pastes::{PendingPastes, flush_pending_pastes, queue_or_send_pasted_text};
@@ -152,6 +153,13 @@ struct LinkInteractionState {
     suppress_click: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingLinkMousePress {
+    btn: u8,
+    pos: CellPos,
+    mod_bits: u8,
+}
+
 struct TermGridState {
     cols: u16,
     rows: u16,
@@ -166,6 +174,7 @@ struct TermGridState {
     wheel_accum_y: f64,
     touch: TouchGestureState,
     mouse_button_down: Option<u8>,
+    pending_link_mouse_press: Option<PendingLinkMousePress>,
     last_mouse_cell: Option<CellPos>,
     selection: Option<SelectionState>,
     touch_selected_link: Option<LinkTarget>,
@@ -210,6 +219,7 @@ impl TermGridState {
             wheel_accum_y: 0.0,
             touch: TouchGestureState::default(),
             mouse_button_down: None,
+            pending_link_mouse_press: None,
             last_mouse_cell: None,
             selection: None,
             touch_selected_link: None,
@@ -239,6 +249,12 @@ impl TermGridState {
         let previous = self.selection;
         self.set_selection(None);
         previous
+    }
+
+    fn clear_pointer_press_state(&mut self) {
+        self.mouse_button_down = None;
+        self.pending_link_mouse_press = None;
+        self.last_mouse_cell = None;
     }
 }
 
@@ -513,6 +529,7 @@ struct TermUiSignals {
     hovered_url: WriteSignal<Option<String>>,
     retry_rev: WriteSignal<u64>,
     link_context_menu: RwSignal<Option<LinkContextMenuState>>,
+    on_toast: Callback<(String, bool)>,
 }
 
 #[component]
@@ -532,7 +549,7 @@ pub fn TerminalStage(
     let link_context_menu = RwSignal::new(Option::<LinkContextMenuState>::None);
     let grid = TermGridState::new_shared(touch_selection_layout);
     let conn = StoredValue::new_local(Rc::new(RefCell::new(Option::<LiveTermConn>::None)));
-    let ui = TermStageUi::new(link_context_menu);
+    let ui = TermStageUi::new(link_context_menu, on_toast);
     let (reconnect, path_scanner) = setup_terminal_effects(
         tab_id,
         theme,
@@ -574,7 +591,6 @@ pub fn TerminalStage(
                 grid.with_value(|state| state.borrow_mut().touch.clear_compat_suppression());
             }
             on:click=move |_| handle_stage_click(paste_ctx, grid, on_backdrop_click)
-            on:mouseup=move |event| handle_mouse_up(&event, paste_ctx, grid, conn)
             on:dragenter=move |event| file_drop.handle_drag_enter(&event)
             on:dragover=move |event| FileDropZone::handle_drag_over(&event)
             on:dragleave=move |event| file_drop.handle_drag_leave(&event)
@@ -586,6 +602,7 @@ pub fn TerminalStage(
                 grid=grid
                 conn=conn
                 on_focus_change=on_focus_change
+                on_toast=on_toast
             />
             <div class="flex-1 min-h-0 min-w-0 pt-[72px] px-6 pb-[86px] max-md:pt-[68px] max-md:px-2.5 max-md:pb-1 [@media(pointer:coarse)]:pt-[68px] [@media(pointer:coarse)]:px-2.5 [@media(pointer:coarse)]:pb-1">
                 <div class="relative w-full h-full">
@@ -601,6 +618,7 @@ pub fn TerminalStage(
                         set_hovered_url=ui.signals.hovered_url
                         link_context_menu=link_context_menu
                         on_focus_change=on_focus_change
+                        on_toast=on_toast
                     />
                     <TerminalSelectionOverlays
                         touch_layout=touch_selection_layout
@@ -636,7 +654,10 @@ struct TermStageUi {
 }
 
 impl TermStageUi {
-    fn new(link_context_menu: RwSignal<Option<LinkContextMenuState>>) -> Self {
+    fn new(
+        link_context_menu: RwSignal<Option<LinkContextMenuState>>,
+        on_toast: Callback<(String, bool)>,
+    ) -> Self {
         let (exited_code, set_exited_code) = signal(Option::<i32>::None);
         let (hovered_url, set_hovered_url) = signal(Option::<String>::None);
         let (retry_rev, set_retry_rev) = signal(0_u64);
@@ -649,6 +670,7 @@ impl TermStageUi {
                 hovered_url: set_hovered_url,
                 retry_rev: set_retry_rev,
                 link_context_menu,
+                on_toast,
             },
         }
     }
@@ -762,6 +784,7 @@ fn TerminalCanvas(
     set_hovered_url: WriteSignal<Option<String>>,
     link_context_menu: RwSignal<Option<LinkContextMenuState>>,
     on_focus_change: Callback<bool>,
+    on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
     let canvas_ref = paste_ctx.canvas_ref;
     let canvas_cursor = grid.with_value(|state| state.borrow().canvas_cursor);
@@ -776,7 +799,7 @@ fn TerminalCanvas(
             }
             tabindex="-1"
             aria-label="Live VM terminal"
-            on:keydown=move |event| handle_keydown_event(&event, paste_ctx, modifiers, grid, conn)
+            on:keydown=move |event| handle_keydown_event(&event, paste_ctx, modifiers, grid, conn, on_toast)
             on:keyup=move |_| handle_keyup_event(paste_ctx, grid, conn)
             on:copy=move |event| handle_copy_event(&event, grid)
             on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
@@ -852,6 +875,7 @@ fn TerminalInputSink(
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
     on_focus_change: Callback<bool>,
+    on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
     view! {
         <div
@@ -867,7 +891,7 @@ fn TerminalInputSink(
             spellcheck="false"
             aria-label="Live VM terminal input"
             tabindex="0"
-            on:keydown=move |event| handle_keydown_event(&event, paste_ctx, modifiers, grid, conn)
+            on:keydown=move |event| handle_keydown_event(&event, paste_ctx, modifiers, grid, conn, on_toast)
             on:keyup=move |_| handle_keyup_event(paste_ctx, grid, conn)
             on:input=move |event| handle_input_event(&event, paste_ctx, modifiers, grid, conn)
             on:compositionstart=move |_| paste_ctx.begin_composition()
@@ -943,7 +967,7 @@ fn setup_terminal_effects(
         grid.get_value(),
         ui.hovered_url,
     ));
-    let osc52_copies = StoredValue::new_local(Osc52ClipboardWriter::default());
+    let osc52_copies = StoredValue::new_local(Osc52ClipboardWriter::new(ui.on_toast));
 
     let _theme_paint = Effect::new(move |_| {
         let mode = theme.get();
@@ -1048,13 +1072,7 @@ fn install_terminal_listeners(
         Rc::clone(conn_rc),
         path_scanner_rc,
     );
-    install_term_lifecycle_listeners(
-        paste_ctx.paste_ref,
-        reconnect_rc,
-        grid_rc,
-        conn_rc,
-        retry_rev,
-    );
+    install_term_lifecycle_listeners(paste_ctx, reconnect_rc, grid_rc, conn_rc, retry_rev);
     reconnect_rc
         .borrow_mut()
         .listeners
@@ -1074,7 +1092,11 @@ fn reset_terminal_for_tab_switch(
     ui.link_context_menu.set(None);
     reconnect.with_value(|state| state.borrow_mut().reset_for_tab());
     path_scanner.with_value(|state| state.borrow_mut().cancel());
-    grid.with_value(|state| state.borrow_mut().path_checks.reset_for_tab(next_tab));
+    grid.with_value(|state| {
+        let mut guard = state.borrow_mut();
+        guard.path_checks.reset_for_tab(next_tab);
+        guard.clear_pointer_press_state();
+    });
     paste_ctx.clear_captured_clipboard();
     paste_ctx.reset_input_sink();
     if is_touch_primary() {
@@ -1298,6 +1320,7 @@ fn handle_keydown_event(
     modifiers: MobileModifiers,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    on_toast: Callback<(String, bool)>,
 ) {
     let key = event.key();
     if event.is_composing() || matches!(key.as_str(), "Unidentified" | "Process" | "Dead") {
@@ -1311,7 +1334,7 @@ fn handle_keydown_event(
             event.prevent_default();
             event.stop_propagation();
             paste_ctx.clear_captured_clipboard();
-            write_clipboard_text(text);
+            write_clipboard_text(text, on_toast);
             return;
         }
     }
@@ -1578,10 +1601,7 @@ fn send_scroll_steps(
         TermClientMessage::Scroll { delta: steps }
     };
 
-    if matches!(msg, TermClientMessage::Input { .. }) {
-        paste_ctx.reset_input_sink_if_dirty();
-    }
-    send_or_report_dropped(conn, &msg);
+    send_terminal_message_to_conn(paste_ctx, conn, &msg);
 }
 
 fn link_hit_bounds(hit: &LinkHit) -> Option<(CellPos, CellPos)> {
@@ -1627,11 +1647,12 @@ fn inspect_interactive_link_at(
     (inspection.hit, inspection.uncached_candidates)
 }
 
+fn should_ignore_mouse_event_state(state: &TermGridState) -> bool {
+    state.touch.is_tracking() || state.touch.is_suppressing_compat_mouse()
+}
+
 fn should_ignore_mouse_event(grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>) -> bool {
-    grid.with_value(|state| {
-        let guard = state.borrow();
-        guard.touch.is_tracking() || guard.touch.is_suppressing_compat_mouse()
-    })
+    grid.with_value(|state| should_ignore_mouse_event_state(&state.borrow()))
 }
 
 fn handle_mouse_down(
@@ -1667,55 +1688,41 @@ fn handle_mouse_down(
         paste_ctx.focus_preserving_active();
     }
 
-    if let Some(target) = hit_link {
+    if modes.mouse_reporting() && !event.shift_key() {
+        event.prevent_default();
+        let mod_bits = mouse_mod_bits(event.shift_key(), event.alt_key(), event.ctrl_key());
+        if let Some(target) = hit_link {
+            grid.with_value(|state| {
+                let mut guard = state.borrow_mut();
+                guard.links.pending_click = Some((pos, target));
+                guard.links.suppress_click = false;
+                guard.mouse_button_down = None;
+                guard.pending_link_mouse_press = Some(PendingLinkMousePress { btn, pos, mod_bits });
+                guard.last_mouse_cell = Some(pos);
+            });
+            return;
+        }
         grid.with_value(|state| {
             let mut guard = state.borrow_mut();
-            guard.links.pending_click = Some((pos, target));
+            guard.links.pending_click = None;
             guard.links.suppress_click = false;
-            if !modes.mouse_reporting() {
-                guard.set_selection(Some(SelectionState {
-                    anchor: pos,
-                    active: pos,
-                    dragging: true,
-                    has_range: false,
-                    origin: SelectionOrigin::Pointer,
-                }));
-                paint_canvas(&canvas, &guard);
-            }
+            guard.pending_link_mouse_press = None;
+            guard.mouse_button_down = Some(btn);
+            guard.last_mouse_cell = Some(pos);
+            guard.set_selection(None);
+        });
+        conn.with_value(|slot| {
+            send_mouse_report(paste_ctx, slot, modes, btn | mod_bits, pos, false);
         });
         return;
     }
 
     grid.with_value(|state| {
         let mut guard = state.borrow_mut();
-        guard.links.pending_click = None;
+        guard.links.pending_click = hit_link.map(|target| (pos, target));
         guard.links.suppress_click = false;
-    });
-
-    if modes.mouse_reporting() && !event.shift_key() {
-        event.prevent_default();
-        grid.with_value(|state| {
-            let mut guard = state.borrow_mut();
-            guard.mouse_button_down = Some(btn);
-            guard.last_mouse_cell = Some(pos);
-            guard.set_selection(None);
-        });
-        let code = btn | mouse_mod_bits(event.shift_key(), event.alt_key(), event.ctrl_key());
-        if let Some(seq) = encode_mouse_seq(
-            code,
-            pos.col.saturating_add(1),
-            pos.row.saturating_add(1),
-            false,
-            modes.sgr_mouse(),
-        ) {
-            send_terminal_message(paste_ctx, conn, &TermClientMessage::Input { data: seq });
-        }
-        return;
-    }
-
-    if btn == 0 {
-        grid.with_value(|state| {
-            let mut guard = state.borrow_mut();
+        guard.pending_link_mouse_press = None;
+        if btn == 0 {
             guard.set_selection(Some(SelectionState {
                 anchor: pos,
                 active: pos,
@@ -1724,27 +1731,54 @@ fn handle_mouse_down(
                 origin: SelectionOrigin::Pointer,
             }));
             paint_canvas(&canvas, &guard);
-        });
-    }
+        }
+    });
+}
+
+enum MouseUpAction {
+    FinishSelection,
+    DeferredLinkDrag {
+        modes: TermModes,
+        pos: CellPos,
+        pending: PendingLinkMousePress,
+        selection_cleared: bool,
+    },
+    ReleaseReportedMouse {
+        modes: TermModes,
+        pos: CellPos,
+        btn: u8,
+    },
+    None,
 }
 
 fn handle_mouse_up(
     event: &MouseEvent,
     paste_ctx: PasteCtx,
-    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
-    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    grid: &RefCell<TermGridState>,
+    conn: &RefCell<Option<LiveTermConn>>,
 ) {
-    if should_ignore_mouse_event(grid) {
+    let active_drag = {
+        let guard = grid.borrow();
+        !should_ignore_mouse_event_state(&guard)
+            && (guard.mouse_button_down.is_some()
+                || guard.pending_link_mouse_press.is_some()
+                || guard.selection.is_some_and(|sel| sel.dragging))
+    };
+    if !active_drag {
         return;
     }
-    let Some(canvas) = paste_ctx.canvas_ref.get_untracked() else {
+    let Some(canvas) = paste_ctx.canvas_ref.try_get_untracked().flatten() else {
         return;
     };
-    let (modes, pos, down_btn, finish_select) = grid.with_value(|state| {
-        let mut guard = state.borrow_mut();
+    let action = {
+        let mut guard = grid.borrow_mut();
         let pos = event_to_cell(&canvas, &guard, event.client_x(), event.client_y());
         let down = guard.mouse_button_down.take();
-        let mut finished = false;
+        let pending_press = guard.pending_link_mouse_press.take();
+        if down.is_some() && guard.last_mouse_cell != Some(pos) {
+            guard.links.pending_click = None;
+            guard.links.suppress_click = true;
+        }
         if let Some(mut sel) = guard.selection
             && sel.dragging
         {
@@ -1758,30 +1792,84 @@ fn handle_mouse_up(
                 guard.links.pending_click = None;
                 guard.links.suppress_click = true;
             }
-            finished = true;
+            MouseUpAction::FinishSelection
+        } else if let Some(pending) = pending_press {
+            if pos == pending.pos {
+                MouseUpAction::None
+            } else {
+                guard.links.pending_click = None;
+                guard.links.suppress_click = true;
+                let selection_cleared = guard.selection.is_some();
+                guard.set_selection(None);
+                MouseUpAction::DeferredLinkDrag {
+                    modes: guard.modes,
+                    pos,
+                    pending,
+                    selection_cleared,
+                }
+            }
+        } else if let Some(btn) = down
+            && guard.modes.mouse_reporting()
+        {
+            MouseUpAction::ReleaseReportedMouse {
+                modes: guard.modes,
+                pos,
+                btn,
+            }
+        } else {
+            MouseUpAction::None
         }
-        (guard.modes, pos, down, finished)
-    });
+    };
 
-    if finish_select {
-        grid.with_value(|state| paint_canvas(&canvas, &state.borrow()));
-        return;
-    }
-
-    if let Some(btn) = down_btn
-        && modes.mouse_reporting()
-    {
-        let code = btn | mouse_mod_bits(event.shift_key(), event.alt_key(), event.ctrl_key());
-        if let Some(seq) = encode_mouse_seq(
-            code,
-            pos.col.saturating_add(1),
-            pos.row.saturating_add(1),
-            true,
-            modes.sgr_mouse(),
-        ) {
-            send_terminal_message(paste_ctx, conn, &TermClientMessage::Input { data: seq });
+    match action {
+        MouseUpAction::FinishSelection => {
+            paint_canvas(&canvas, &grid.borrow());
         }
+        MouseUpAction::DeferredLinkDrag {
+            modes,
+            pos,
+            pending,
+            selection_cleared,
+        } => {
+            if selection_cleared {
+                paint_canvas(&canvas, &grid.borrow());
+            }
+            paste_ctx.focus_preserving_active();
+            if modes.mouse_reporting() {
+                send_mouse_report(
+                    paste_ctx,
+                    conn,
+                    modes,
+                    pending.btn | pending.mod_bits,
+                    pending.pos,
+                    false,
+                );
+                let release_code = pending.btn
+                    | mouse_mod_bits(event.shift_key(), event.alt_key(), event.ctrl_key());
+                send_mouse_report(paste_ctx, conn, modes, release_code, pos, true);
+            }
+        }
+        MouseUpAction::ReleaseReportedMouse { modes, pos, btn } => {
+            let code = btn | mouse_mod_bits(event.shift_key(), event.alt_key(), event.ctrl_key());
+            send_mouse_report(paste_ctx, conn, modes, code, pos, true);
+        }
+        MouseUpAction::None => {}
     }
+}
+
+enum HoverUrlUpdate {
+    Unchanged,
+    Changed(Option<String>),
+}
+
+struct MouseMoveOutcome {
+    modes: TermModes,
+    pos: CellPos,
+    needs_paint: bool,
+    hover_url: HoverUrlUpdate,
+    deferred_press: Option<PendingLinkMousePress>,
+    motion_btn: Option<u8>,
+    probe_list: Vec<String>,
 }
 
 fn handle_mouse_move(
@@ -1799,105 +1887,177 @@ fn handle_mouse_move(
         return;
     };
     publish_event_shift_held(event, grid);
-    let (modes, pos, needs_paint, next_hover_url, motion_btn, probe_list) =
-        grid.with_value(|state| {
-            let mut guard = state.borrow_mut();
-            let pos = event_to_cell(&canvas, &guard, event.client_x(), event.client_y());
-            let shift = event.shift_key();
-            guard.links.pointer_cell = Some(pos);
-            if let Some(mut sel) = guard.selection
-                && sel.dragging
-            {
-                guard.links.last_hover_cell = None;
-                if sel.active != pos {
-                    sel.active = pos;
-                    sel.has_range = sel.anchor != sel.active;
-                    guard.set_selection(Some(sel));
-                    guard.links.pending_click = None;
-                    let hover_cleared = guard.links.hovered.take().is_some();
-                    return (
-                        guard.modes,
-                        pos,
-                        true,
-                        hover_cleared.then_some(None),
-                        None,
-                        Vec::new(),
-                    );
-                }
-                return (guard.modes, pos, false, None, None, Vec::new());
-            }
+    let outcome = grid.with_value(|state| {
+        let mut guard = state.borrow_mut();
+        let pos = event_to_cell(&canvas, &guard, event.client_x(), event.client_y());
+        advance_mouse_move(&mut guard, pos, event.shift_key())
+    });
 
-            let hover_unchanged =
-                guard.links.last_hover_cell == Some(pos) && guard.links.last_hover_shift == shift;
-            let (hover_changed, hover_update, probe_list) = if hover_unchanged {
-                (false, None, Vec::new())
-            } else {
-                guard.links.last_hover_cell = Some(pos);
-                guard.links.last_hover_shift = shift;
-                let (next_link, candidates) = if shift {
-                    (None, Vec::new())
-                } else {
-                    inspect_interactive_link_at(&guard, pos)
-                };
-                if guard.links.hovered == next_link {
-                    (false, None, candidates)
-                } else {
-                    let label = next_link.as_ref().map(|item| item.target.display_label());
-                    guard.links.hovered = next_link;
-                    (true, Some(label), candidates)
-                }
-            };
-
-            let wants_motion = guard.modes.mouse_reporting()
-                && (guard.modes.mouse_motion()
-                    || (guard.modes.mouse_drag() && guard.mouse_button_down.is_some()));
-            if wants_motion && guard.last_mouse_cell != Some(pos) {
-                guard.last_mouse_cell = Some(pos);
-                let btn = guard.mouse_button_down.unwrap_or(3);
-                return (
-                    guard.modes,
-                    pos,
-                    hover_changed,
-                    hover_update,
-                    Some(btn),
-                    probe_list,
-                );
-            }
-            (
-                guard.modes,
-                pos,
-                hover_changed,
-                hover_update,
-                None,
-                probe_list,
-            )
-        });
-
-    if let Some(url_opt) = next_hover_url {
+    if let HoverUrlUpdate::Changed(url_opt) = outcome.hover_url {
         set_hovered_url.set(url_opt);
     }
 
-    if needs_paint {
+    if outcome.needs_paint {
         grid.with_value(|state| paint_canvas(&canvas, &state.borrow()));
     }
 
-    if !probe_list.is_empty() {
-        path_scanner.with_value(|scanner| probe_candidates(scanner, probe_list));
+    if !outcome.probe_list.is_empty() {
+        path_scanner.with_value(|scanner| probe_candidates(scanner, outcome.probe_list));
     }
 
-    if let Some(btn) = motion_btn {
-        let code =
-            (32 + btn) | mouse_mod_bits(event.shift_key(), event.alt_key(), event.ctrl_key());
-        if let Some(seq) = encode_mouse_seq(
-            code,
-            pos.col.saturating_add(1),
-            pos.row.saturating_add(1),
-            false,
-            modes.sgr_mouse(),
-        ) {
-            send_terminal_message(paste_ctx, conn, &TermClientMessage::Input { data: seq });
+    if let Some(pending) = outcome.deferred_press {
+        paste_ctx.focus_preserving_active();
+        if outcome.modes.mouse_reporting() {
+            conn.with_value(|slot| {
+                send_mouse_report(
+                    paste_ctx,
+                    slot,
+                    outcome.modes,
+                    pending.btn | pending.mod_bits,
+                    pending.pos,
+                    false,
+                );
+            });
         }
     }
+
+    if let Some(btn) = outcome.motion_btn {
+        let code =
+            (32 + btn) | mouse_mod_bits(event.shift_key(), event.alt_key(), event.ctrl_key());
+        conn.with_value(|slot| {
+            send_mouse_report(paste_ctx, slot, outcome.modes, code, outcome.pos, false);
+        });
+    }
+}
+
+fn advance_mouse_move(guard: &mut TermGridState, pos: CellPos, shift: bool) -> MouseMoveOutcome {
+    guard.links.pointer_cell = Some(pos);
+    if let Some(mut sel) = guard.selection
+        && sel.dragging
+    {
+        guard.links.last_hover_cell = None;
+        if sel.active != pos {
+            sel.active = pos;
+            sel.has_range = sel.anchor != sel.active;
+            guard.set_selection(Some(sel));
+            guard.links.pending_click = None;
+            let hover_url = if guard.links.hovered.take().is_some() {
+                HoverUrlUpdate::Changed(None)
+            } else {
+                HoverUrlUpdate::Unchanged
+            };
+            return MouseMoveOutcome {
+                modes: guard.modes,
+                pos,
+                needs_paint: true,
+                hover_url,
+                deferred_press: None,
+                motion_btn: None,
+                probe_list: Vec::new(),
+            };
+        }
+        return MouseMoveOutcome {
+            modes: guard.modes,
+            pos,
+            needs_paint: false,
+            hover_url: HoverUrlUpdate::Unchanged,
+            deferred_press: None,
+            motion_btn: None,
+            probe_list: Vec::new(),
+        };
+    }
+
+    let hover_unchanged =
+        guard.links.last_hover_cell == Some(pos) && guard.links.last_hover_shift == shift;
+    let (hover_changed, hover_url, probe_list) = if hover_unchanged {
+        (false, HoverUrlUpdate::Unchanged, Vec::new())
+    } else {
+        guard.links.last_hover_cell = Some(pos);
+        guard.links.last_hover_shift = shift;
+        let (next_link, candidates) = if shift {
+            (None, Vec::new())
+        } else {
+            inspect_interactive_link_at(guard, pos)
+        };
+        if guard.links.hovered == next_link {
+            (false, HoverUrlUpdate::Unchanged, candidates)
+        } else {
+            let label = next_link.as_ref().map(|item| item.target.display_label());
+            guard.links.hovered = next_link;
+            (true, HoverUrlUpdate::Changed(label), candidates)
+        }
+    };
+
+    let (deferred_press, selection_cleared, motion_btn) =
+        if let Some((pending, cleared, motion)) = take_pending_link_drag(guard, pos) {
+            (Some(pending), cleared, motion)
+        } else {
+            (None, false, take_reported_mouse_motion(guard, pos))
+        };
+    MouseMoveOutcome {
+        modes: guard.modes,
+        pos,
+        needs_paint: hover_changed || selection_cleared,
+        hover_url,
+        deferred_press,
+        motion_btn,
+        probe_list,
+    }
+}
+
+fn take_pending_link_drag(
+    guard: &mut TermGridState,
+    pos: CellPos,
+) -> Option<(PendingLinkMousePress, bool, Option<u8>)> {
+    let pending = guard.pending_link_mouse_press?;
+    if pos == pending.pos {
+        return None;
+    }
+    guard.pending_link_mouse_press = None;
+    guard.links.pending_click = None;
+    guard.links.suppress_click = true;
+    guard.mouse_button_down = Some(pending.btn);
+    guard.last_mouse_cell = Some(pos);
+    let selection_cleared = guard.selection.is_some();
+    guard.set_selection(None);
+    let motion_btn = (guard.modes.mouse_reporting()
+        && (guard.modes.mouse_drag() || guard.modes.mouse_motion()))
+    .then_some(pending.btn);
+    Some((pending, selection_cleared, motion_btn))
+}
+
+fn send_mouse_report(
+    paste_ctx: PasteCtx,
+    conn: &RefCell<Option<LiveTermConn>>,
+    modes: TermModes,
+    code: u8,
+    pos: CellPos,
+    release: bool,
+) {
+    if let Some(seq) = encode_mouse_seq(
+        code,
+        pos.col.saturating_add(1),
+        pos.row.saturating_add(1),
+        release,
+        modes.sgr_mouse(),
+    ) {
+        send_terminal_message_to_conn(paste_ctx, conn, &TermClientMessage::Input { data: seq });
+    }
+}
+
+fn take_reported_mouse_motion(guard: &mut TermGridState, pos: CellPos) -> Option<u8> {
+    let wants_motion = guard.modes.mouse_reporting()
+        && (guard.modes.mouse_motion()
+            || (guard.modes.mouse_drag() && guard.mouse_button_down.is_some()));
+    if !wants_motion || guard.last_mouse_cell == Some(pos) {
+        return None;
+    }
+    if guard.mouse_button_down.is_some() {
+        guard.links.pending_click = None;
+        guard.links.suppress_click = true;
+    }
+    guard.last_mouse_cell = Some(pos);
+    Some(guard.mouse_button_down.unwrap_or(3))
 }
 
 fn publish_event_shift_held(
@@ -2128,13 +2288,15 @@ fn encode_mouse_seq(code: u8, col: u16, row: u16, release: bool, sgr: bool) -> O
     ))
 }
 
-fn write_clipboard_text(text: String) {
+fn write_clipboard_text(text: String, on_toast: Callback<(String, bool)>) {
     let Some(window) = web_sys::window() else {
         return;
     };
+    let pending = clipboard::start_clipboard_text_write(&window, text);
     spawn_local(async move {
-        if let Err(failure) = clipboard::write_text_to_clipboard(&window, &text).await {
+        if let Err(failure) = pending.finish().await {
             failure.report();
+            show_terminal_toast(on_toast, "Copy failed", true);
         }
     });
 }
@@ -2277,10 +2439,18 @@ fn send_terminal_message(
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
     message: &TermClientMessage,
 ) {
+    conn.with_value(|slot| send_terminal_message_to_conn(paste_ctx, slot, message));
+}
+
+fn send_terminal_message_to_conn(
+    paste_ctx: PasteCtx,
+    conn: &RefCell<Option<LiveTermConn>>,
+    message: &TermClientMessage,
+) {
     if matches!(message, TermClientMessage::Input { .. }) {
         paste_ctx.reset_input_sink_if_dirty();
     }
-    conn.with_value(|slot| send_or_report_dropped(slot, message));
+    send_or_report_dropped(conn, message);
 }
 
 fn send_or_report_dropped(conn: &RefCell<Option<LiveTermConn>>, message: &TermClientMessage) {
@@ -2334,8 +2504,7 @@ fn connect_terminal_socket(
                 guard.focused = false;
             }
         }
-        guard.mouse_button_down = None;
-        guard.last_mouse_cell = None;
+        guard.clear_pointer_press_state();
         guard.wheel_accum_y = 0.0;
         touch_selection::publish_layout(&guard);
     }
@@ -2480,7 +2649,7 @@ fn request_term_resync(
 }
 
 fn install_term_lifecycle_listeners(
-    paste_ref: NodeRef<html::Div>,
+    paste_ctx: PasteCtx,
     reconnect_rc: &Rc<RefCell<TermReconnectState>>,
     grid_rc: &Rc<RefCell<TermGridState>>,
     conn_rc: &Rc<RefCell<Option<LiveTermConn>>>,
@@ -2489,6 +2658,7 @@ fn install_term_lifecycle_listeners(
     let Some(window) = web_sys::window() else {
         return;
     };
+    let paste_ref = paste_ctx.paste_ref;
     let mut listeners = Vec::new();
 
     if let Some(document) = window.document() {
@@ -2564,7 +2734,22 @@ fn install_term_lifecycle_listeners(
         request_term_resync(&online_reconnect, &online_grid, set_retry_rev);
     }));
     listeners.extend(AttachedEventListener::attach(
-        win_target, "online", &on_online,
+        win_target.clone(),
+        "online",
+        &on_online,
+    ));
+
+    let up_grid = Rc::clone(grid_rc);
+    let up_conn = Rc::clone(conn_rc);
+    let on_mouseup = Rc::new(Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+        if let Some(mouse_event) = event.dyn_ref::<MouseEvent>() {
+            handle_mouse_up(mouse_event, paste_ctx, &up_grid, &up_conn);
+        }
+    }));
+    listeners.extend(AttachedEventListener::attach(
+        win_target,
+        "mouseup",
+        &on_mouseup,
     ));
 
     reconnect_rc.borrow_mut().listeners.extend(listeners);

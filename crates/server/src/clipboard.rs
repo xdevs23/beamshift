@@ -15,7 +15,10 @@ use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use beamshift_contracts::{ClipboardOp, ClipboardReplyStatus};
+use beamshift_contracts::{
+    CLIPBOARD_STAGE_ID_HEADER, CLIPBOARD_STAGE_MODE_HEADER, ClipboardOp, ClipboardReplyStatus,
+    ClipboardStageMode, UnknownClipboardStageMode,
+};
 use beamshift_core::terminal::{TabId, TabMeta};
 use beamshift_pty::ClipboardLifecycle;
 use futures_util::{StreamExt, stream};
@@ -116,6 +119,31 @@ impl TokenRegistry {
             .collect();
         self.by_token.retain(|token, _| referenced.contains(token));
     }
+
+    fn live_staged_key(&self, tab_id: &TabId) -> Option<StagedKey> {
+        let token = self.token_by_tab.get(tab_id)?;
+        let vm_id = self
+            .by_token
+            .get(token)
+            .and_then(|binding| binding.vm_id.as_deref());
+        Some(match vm_id {
+            Some(vm_id) => StagedKey::Vm(vm_id.to_owned()),
+            None => StagedKey::Tab(tab_id.clone()),
+        })
+    }
+
+    fn vm_id_for_tab(&self, tab_id: &TabId) -> Option<String> {
+        if let Some(token) = self.token_by_tab.get(tab_id) {
+            return self
+                .by_token
+                .get(token)
+                .and_then(|binding| binding.vm_id.clone());
+        }
+        self.by_token
+            .values()
+            .find(|binding| &binding.active_tab == tab_id)
+            .and_then(|binding| binding.vm_id.clone())
+    }
 }
 
 struct StreamHead {
@@ -203,11 +231,59 @@ impl PendingRendezvous {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum StagedKey {
+    Tab(TabId),
+    Vm(String),
+}
+
+struct StagedClipboard {
+    stage_id: String,
+    entries: Vec<(String, Bytes)>,
+}
+
+pub enum StageEntryOutcome {
+    Staged,
+    TabGone,
+    StageMismatch,
+}
+
+pub enum StagedReadOutcome {
+    NoStagedClipboard,
+    Empty,
+    Hit { content_type: String, body: Bytes },
+}
+
+impl StagedClipboard {
+    fn types(&self) -> Vec<String> {
+        self.entries.iter().map(|(mime, _)| mime.clone()).collect()
+    }
+
+    fn find_index(&self, wanted_mime: Option<&str>) -> Option<usize> {
+        if let Some(target) = wanted_mime {
+            let target_base = base_mime(target);
+            if let Some(idx) = self
+                .entries
+                .iter()
+                .position(|(mime, _)| mime.eq_ignore_ascii_case(target))
+            {
+                return Some(idx);
+            }
+            return self
+                .entries
+                .iter()
+                .position(|(mime, _)| base_mime(mime).eq_ignore_ascii_case(target_base));
+        }
+        (!self.entries.is_empty()).then_some(0)
+    }
+}
+
 pub struct ClipboardBroker {
     base_url: String,
     runtime_dir: PathBuf,
     tokens: Mutex<TokenRegistry>,
     pending: Mutex<HashMap<String, PendingRendezvous>>,
+    staged: Mutex<HashMap<StagedKey, StagedClipboard>>,
 }
 
 impl ClipboardBroker {
@@ -219,11 +295,112 @@ impl ClipboardBroker {
             runtime_dir,
             tokens: Mutex::new(TokenRegistry::default()),
             pending: Mutex::new(HashMap::new()),
+            staged: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn clear_pending(&self) {
         lock_unpoison(&self.pending).clear();
+    }
+
+    pub fn has_live_tab(&self, tab_id: &TabId) -> bool {
+        lock_unpoison(&self.tokens)
+            .token_by_tab
+            .contains_key(tab_id)
+    }
+
+    pub fn stage_entry(
+        &self,
+        tab_id: &TabId,
+        stage_id: String,
+        mime: String,
+        body: Bytes,
+        mode: ClipboardStageMode,
+    ) -> StageEntryOutcome {
+        let reg = lock_unpoison(&self.tokens);
+        let Some(key) = reg.live_staged_key(tab_id) else {
+            return StageEntryOutcome::TabGone;
+        };
+        let mut map = lock_unpoison(&self.staged);
+        match mode {
+            ClipboardStageMode::Replace => {
+                let previous = map.insert(
+                    key,
+                    StagedClipboard {
+                        stage_id,
+                        entries: vec![(mime, body)],
+                    },
+                );
+                if previous.is_some() {
+                    debug!(tab = %tab_id, "replaced staged clipboard");
+                }
+                StageEntryOutcome::Staged
+            }
+            ClipboardStageMode::Append => {
+                let Some(staged) = map.get_mut(&key) else {
+                    return StageEntryOutcome::StageMismatch;
+                };
+                if staged.stage_id != stage_id {
+                    return StageEntryOutcome::StageMismatch;
+                }
+                if let Some(existing) = staged
+                    .entries
+                    .iter_mut()
+                    .find(|(existing_mime, _)| existing_mime.eq_ignore_ascii_case(&mime))
+                {
+                    *existing = (mime, body);
+                } else {
+                    staged.entries.push((mime, body));
+                }
+                StageEntryOutcome::Staged
+            }
+        }
+    }
+
+    pub fn clear_staged(&self, tab_id: &TabId, expected_stage_id: Option<&str>) {
+        let reg = lock_unpoison(&self.tokens);
+        let vm_id = reg.vm_id_for_tab(tab_id);
+        let mut map = lock_unpoison(&self.staged);
+        remove_staged_key(
+            &mut map,
+            &StagedKey::Tab(tab_id.clone()),
+            expected_stage_id,
+            tab_id,
+        );
+        if let Some(vm_id) = vm_id {
+            remove_staged_key(&mut map, &StagedKey::Vm(vm_id), expected_stage_id, tab_id);
+        }
+    }
+
+    pub fn staged_types(&self, tab_id: &TabId) -> Option<Vec<String>> {
+        let reg = lock_unpoison(&self.tokens);
+        let key = reg.live_staged_key(tab_id)?;
+        let map = lock_unpoison(&self.staged);
+        let types = map.get(&key)?.types();
+        (!types.is_empty()).then_some(types)
+    }
+
+    pub fn read_staged_entry(
+        &self,
+        tab_id: &TabId,
+        wanted_mime: Option<&str>,
+    ) -> StagedReadOutcome {
+        let reg = lock_unpoison(&self.tokens);
+        let Some(key) = reg.live_staged_key(tab_id) else {
+            return StagedReadOutcome::NoStagedClipboard;
+        };
+        let map = lock_unpoison(&self.staged);
+        let Some(staged) = map.get(&key) else {
+            return StagedReadOutcome::NoStagedClipboard;
+        };
+        let Some(matched_index) = staged.find_index(wanted_mime) else {
+            return StagedReadOutcome::Empty;
+        };
+        let (content_type, body) = &staged.entries[matched_index];
+        StagedReadOutcome::Hit {
+            content_type: content_type.clone(),
+            body: body.clone(),
+        }
     }
 
     pub fn reconcile_live_tabs(&self, adopted_tabs: &[TabMeta], is_kept: impl Fn(&TabId) -> bool) {
@@ -236,14 +413,28 @@ impl ClipboardBroker {
             .iter()
             .filter_map(|tab| tab.vm_id.as_deref())
             .collect();
-        lock_unpoison(&self.tokens).forget_tabs(&stale_tabs, &live_vm_ids);
+        {
+            let mut reg = lock_unpoison(&self.tokens);
+            reg.forget_tabs(&stale_tabs, &live_vm_ids);
+            lock_unpoison(&self.staged).retain(|key, _| match key {
+                StagedKey::Tab(tab_id) => is_kept(tab_id),
+                StagedKey::Vm(vm_id) => live_vm_ids.contains(vm_id.as_str()),
+            });
+        }
         for tab in adopted_tabs {
             self.adopt_host_file(&tab.id);
             if let Some(vm_id) = tab.vm_id.as_deref() {
                 self.bind_vm(&tab.id, vm_id);
             }
         }
-        lock_unpoison(&self.tokens).forget_unreferenced_tokens();
+        {
+            let mut reg = lock_unpoison(&self.tokens);
+            reg.forget_unreferenced_tokens();
+            lock_unpoison(&self.staged).retain(|key, _| match key {
+                StagedKey::Tab(tab_id) => reg.token_by_tab.contains_key(tab_id),
+                StagedKey::Vm(vm_id) => reg.token_by_vm.contains_key(vm_id),
+            });
+        }
         self.remove_host_files_of_other_tabs(is_kept);
     }
 
@@ -441,30 +632,55 @@ impl ClipboardLifecycle for ClipboardBroker {
             if let Some(binding) = reg.by_token.get_mut(&token) {
                 binding.vm_id = Some(vm_id.to_owned());
             }
-            let _prev = reg.token_by_vm.insert(vm_id.to_owned(), token);
+            if reg.token_by_vm.insert(vm_id.to_owned(), token).is_some() {
+                debug!(tab = %tab_id, %vm_id, "replaced VM clipboard token mapping");
+            }
+            migrate_tab_staged_to_vm(&mut lock_unpoison(&self.staged), tab_id, vm_id);
             return;
         }
         if let Some(token) = reg.token_by_vm.get(vm_id).cloned() {
             if let Some(binding) = reg.by_token.get_mut(&token) {
                 binding.active_tab = tab_id.clone();
             }
-            let _prev = reg.token_by_tab.insert(tab_id.clone(), token);
+            if reg.token_by_tab.insert(tab_id.clone(), token).is_some() {
+                debug!(tab = %tab_id, %vm_id, "replaced tab clipboard token mapping");
+            }
+            migrate_tab_staged_to_vm(&mut lock_unpoison(&self.staged), tab_id, vm_id);
             return;
         }
         drop(reg);
 
         if let Some(token) = load_vm_clipboard_token(vm_id) {
             let mut reg = lock_unpoison(&self.tokens);
-            let _prev_tab = reg.token_by_tab.insert(tab_id.clone(), token.clone());
-            let _prev_vm = reg.token_by_vm.insert(vm_id.to_owned(), token.clone());
-            let _prev_tok = reg.by_token.insert(
-                token,
-                TokenBinding {
-                    active_tab: tab_id.clone(),
-                    vm_id: Some(vm_id.to_owned()),
-                    host_file: None,
-                },
-            );
+            if reg
+                .token_by_tab
+                .insert(tab_id.clone(), token.clone())
+                .is_some()
+            {
+                debug!(tab = %tab_id, %vm_id, "replaced tab clipboard token on reload");
+            }
+            if reg
+                .token_by_vm
+                .insert(vm_id.to_owned(), token.clone())
+                .is_some()
+            {
+                debug!(tab = %tab_id, %vm_id, "replaced VM clipboard token on reload");
+            }
+            if reg
+                .by_token
+                .insert(
+                    token,
+                    TokenBinding {
+                        active_tab: tab_id.clone(),
+                        vm_id: Some(vm_id.to_owned()),
+                        host_file: None,
+                    },
+                )
+                .is_some()
+            {
+                debug!(tab = %tab_id, %vm_id, "replaced clipboard token binding on reload");
+            }
+            migrate_tab_staged_to_vm(&mut lock_unpoison(&self.staged), tab_id, vm_id);
             debug!(tab = %tab_id, %vm_id, "reloaded clipboard token from VM runtime directory");
         }
     }
@@ -472,7 +688,16 @@ impl ClipboardLifecycle for ClipboardBroker {
     fn release_tab(&self, tab_id: &TabId) {
         let file_to_remove = {
             let mut reg = lock_unpoison(&self.tokens);
-            let Some(token) = reg.token_by_tab.remove(tab_id) else {
+            let vm_id = reg.vm_id_for_tab(tab_id);
+            let token = reg.token_by_tab.remove(tab_id);
+            {
+                let mut staged = lock_unpoison(&self.staged);
+                remove_staged_key(&mut staged, &StagedKey::Tab(tab_id.clone()), None, tab_id);
+                if let Some(vm_id) = vm_id {
+                    remove_staged_key(&mut staged, &StagedKey::Vm(vm_id), None, tab_id);
+                }
+            }
+            let Some(token) = token else {
                 return;
             };
             let keep_for_vm = reg
@@ -531,6 +756,10 @@ async fn handle_browser_to_vm(
         return text_error(StatusCode::UNAUTHORIZED, "Invalid clipboard token");
     };
 
+    if let Some(response) = serve_staged_clipboard(&context.clipboard, &tab_id, &op) {
+        return response;
+    }
+
     let request_id = Uuid::new_v4().to_string();
     let (head_tx, head_rx) = oneshot::channel();
     context.clipboard.insert_pending(
@@ -554,13 +783,7 @@ async fn handle_browser_to_vm(
             let body_stream = stream::unfold(head.chunks, |mut rx| async move {
                 rx.recv().await.map(|chunk| (chunk, rx))
             });
-            let mut builder = Response::builder().status(StatusCode::OK);
-            if let Ok(ct) = HeaderValue::from_str(&head.content_type) {
-                builder = builder.header(CONTENT_TYPE, ct);
-            }
-            builder
-                .body(Body::from_stream(body_stream))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            build_clipboard_response(&head.content_type, Body::from_stream(body_stream))
         }
         Ok(Ok(Err(failure))) => failure.into_response(),
         Ok(Err(_)) => text_error(
@@ -572,6 +795,61 @@ async fn handle_browser_to_vm(
             "Timed out waiting for browser clipboard stream",
         ),
     }
+}
+
+pub async fn stage_browser_clipboard(
+    AxumPath(tab_id): AxumPath<String>,
+    State(context): State<Arc<ServerContext>>,
+    request: Request,
+) -> Response {
+    let tab_id = TabId::new(tab_id);
+    let Ok(mode) = parse_stage_mode(request.headers()) else {
+        return text_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid clipboard stage mode header",
+        );
+    };
+    let Some(stage_id) = header_str(request.headers(), CLIPBOARD_STAGE_ID_HEADER) else {
+        return text_error(StatusCode::BAD_REQUEST, "Missing clipboard stage id header");
+    };
+    if !context.clipboard.has_live_tab(&tab_id) {
+        return StatusCode::GONE.into_response();
+    }
+    let content_type = request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|val| val.to_str().ok())
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+        .map_or_else(|| String::from("application/octet-stream"), str::to_owned);
+    let body = match axum::body::to_bytes(request.into_body(), usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            warn!(tab = %tab_id, %err, "failed to read staged clipboard payload");
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    };
+    match context
+        .clipboard
+        .stage_entry(&tab_id, stage_id, content_type, body, mode)
+    {
+        StageEntryOutcome::Staged => StatusCode::NO_CONTENT.into_response(),
+        StageEntryOutcome::TabGone => StatusCode::GONE.into_response(),
+        StageEntryOutcome::StageMismatch => StatusCode::CONFLICT.into_response(),
+    }
+}
+
+pub async fn clear_staged_clipboard(
+    AxumPath(tab_id): AxumPath<String>,
+    headers: HeaderMap,
+    State(context): State<Arc<ServerContext>>,
+) -> Response {
+    let tab_id = TabId::new(tab_id);
+    let expected_stage_id = header_str(&headers, CLIPBOARD_STAGE_ID_HEADER);
+    context
+        .clipboard
+        .clear_staged(&tab_id, expected_stage_id.as_deref());
+    StatusCode::NO_CONTENT.into_response()
 }
 
 pub async fn browser_upload_stream(
@@ -645,6 +923,7 @@ pub async fn copy_from_vm(State(context): State<Arc<ServerContext>>, request: Re
     let Some(tab_id) = authenticate_vm_request(request.headers(), &context.clipboard) else {
         return text_error(StatusCode::UNAUTHORIZED, "Invalid clipboard token");
     };
+    context.clipboard.clear_staged(&tab_id, None);
 
     let content_type = request
         .headers()
@@ -730,6 +1009,7 @@ pub async fn clear_from_vm(
     let Some(tab_id) = authenticate_vm_request(&headers, &context.clipboard) else {
         return text_error(StatusCode::UNAUTHORIZED, "Invalid clipboard token");
     };
+    context.clipboard.clear_staged(&tab_id, None);
 
     let request_id = Uuid::new_v4().to_string();
     let (done_tx, done_rx) = oneshot::channel();
@@ -862,6 +1142,82 @@ fn authenticate_vm_request(headers: &HeaderMap, broker: &ClipboardBroker) -> Opt
         return None;
     }
     broker.resolve_token(token)
+}
+
+fn serve_staged_clipboard(
+    broker: &ClipboardBroker,
+    tab_id: &TabId,
+    op: &ClipboardOp,
+) -> Option<Response> {
+    match op {
+        ClipboardOp::ListTypes => {
+            let types = broker.staged_types(tab_id)?;
+            let body = format!("{}\n", types.join("\n"));
+            Some(build_clipboard_response(
+                "text/plain; charset=utf-8",
+                Body::from(body),
+            ))
+        }
+        ClipboardOp::Read { mime } => match broker.read_staged_entry(tab_id, mime.as_deref()) {
+            StagedReadOutcome::NoStagedClipboard => None,
+            StagedReadOutcome::Empty => Some(StatusCode::NO_CONTENT.into_response()),
+            StagedReadOutcome::Hit { content_type, body } => {
+                Some(build_clipboard_response(&content_type, Body::from(body)))
+            }
+        },
+        ClipboardOp::Write { .. } | ClipboardOp::Clear | ClipboardOp::Unknown => None,
+    }
+}
+
+fn migrate_tab_staged_to_vm(
+    staged: &mut HashMap<StagedKey, StagedClipboard>,
+    tab_id: &TabId,
+    vm_id: &str,
+) {
+    if let Some(entry) = staged.remove(&StagedKey::Tab(tab_id.clone()))
+        && staged
+            .insert(StagedKey::Vm(vm_id.to_owned()), entry)
+            .is_some()
+    {
+        debug!(tab = %tab_id, %vm_id, "replaced staged clipboard when binding VM");
+    }
+}
+
+fn remove_staged_key(
+    staged: &mut HashMap<StagedKey, StagedClipboard>,
+    key: &StagedKey,
+    expected_stage_id: Option<&str>,
+    tab_id: &TabId,
+) {
+    let should_remove = match (staged.get(key), expected_stage_id) {
+        (Some(_), None) => true,
+        (Some(entry), Some(stage_id)) => entry.stage_id == stage_id,
+        (None, _) => false,
+    };
+    if should_remove && staged.remove(key).is_some() {
+        debug!(tab = %tab_id, "cleared staged clipboard");
+    }
+}
+
+fn build_clipboard_response(content_type: &str, body: Body) -> Response {
+    let mut builder = Response::builder().status(StatusCode::OK);
+    if let Ok(ct) = HeaderValue::from_str(content_type) {
+        builder = builder.header(CONTENT_TYPE, ct);
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn parse_stage_mode(headers: &HeaderMap) -> Result<ClipboardStageMode, UnknownClipboardStageMode> {
+    let Some(raw) = header_str(headers, CLIPBOARD_STAGE_MODE_HEADER) else {
+        return Ok(ClipboardStageMode::Replace);
+    };
+    raw.parse()
+}
+
+fn base_mime(mime: &str) -> &str {
+    mime.split(';').next().unwrap_or(mime).trim()
 }
 
 fn reply_status(headers: &HeaderMap) -> Option<ClipboardReplyStatus> {

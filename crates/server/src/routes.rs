@@ -132,6 +132,10 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
             post(attachments_api::upload_attachment),
         )
         .route(
+            "/api/tabs/{id}/clipboard/stage",
+            post(clipboard::stage_browser_clipboard).delete(clipboard::clear_staged_clipboard),
+        )
+        .route(
             "/api/tabs/{id}/paths/check",
             post(files_api::check_tab_paths),
         )

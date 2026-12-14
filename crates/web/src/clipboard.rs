@@ -7,16 +7,20 @@ mod stream_write;
 mod text_read;
 mod text_write;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use beamshift_contracts::{ClipboardOp, ClipboardReplyStatus};
+use beamshift_contracts::{ClipboardOp, ClipboardReplyStatus, ClipboardStageMode};
 use js_sys::{Array, Function, Promise, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{Blob, BlobPropertyBag, ClipboardEvent, VisibilityState, Window};
 
-use reply::{RendezvousEndpoint, post_blob_stream, post_error_status, post_reply_status};
+pub use reply::delete_staged_clipboard_now;
+use reply::{
+    RendezvousEndpoint, delete_staged_clipboard, fire_delete_staged_clipboard, post_blob_stream,
+    post_error_status, post_reply_status, post_staged_blob,
+};
 use stream_write::{serve_clear, serve_write};
 pub use text_read::{ClipboardReadError, start_clipboard_text_read};
 pub use text_write::{
@@ -28,6 +32,13 @@ pub use text_write::{
 pub enum PasteMode {
     DirectPtyText,
     CaptureForAgent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageOutcome {
+    Staged,
+    Superseded,
+    Failed,
 }
 
 #[derive(Clone)]
@@ -68,11 +79,24 @@ impl CapturedClipboard {
 #[derive(Default)]
 pub struct BrowserClipboard {
     captured: RefCell<Option<CapturedClipboard>>,
+    staged_tab: RefCell<Option<String>>,
+    generation: Cell<u64>,
 }
 
 impl BrowserClipboard {
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.get()
+    }
+
+    fn advance_generation(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
     pub fn capture_from_paste_event(&self, event: &ClipboardEvent) {
+        self.advance_generation();
         let Some(data) = event.clipboard_data() else {
+            *self.captured.borrow_mut() = None;
             return;
         };
         let mut raw_entries = Vec::<(String, Blob)>::new();
@@ -152,12 +176,117 @@ impl BrowserClipboard {
     }
 
     pub fn clear_capture(&self) {
+        if let Some(tab_id) = self.clear_capture_and_take_staged_tab() {
+            fire_delete_staged_clipboard(&tab_id, None);
+        }
+    }
+
+    pub fn clear_capture_and_take_staged_tab(&self) -> Option<String> {
+        self.advance_generation();
         *self.captured.borrow_mut() = None;
+        self.staged_tab.borrow_mut().take()
+    }
+
+    pub fn take_staged_tab(&self) -> Option<String> {
+        self.staged_tab.borrow_mut().take()
+    }
+
+    pub fn has_captured_entries(&self) -> bool {
+        self.captured
+            .borrow()
+            .as_ref()
+            .is_some_and(|captured| !captured.entries.is_empty())
+    }
+
+    fn set_staged_tab(&self, tab_id: &str) -> Option<String> {
+        let previous = self.staged_tab.borrow_mut().replace(tab_id.to_owned());
+        previous.filter(|prev| prev != tab_id)
+    }
+
+    fn clear_staged_tab_for(&self, tab_id: &str) {
+        let mut slot = self.staged_tab.borrow_mut();
+        if slot.as_deref() == Some(tab_id) {
+            *slot = None;
+        }
     }
 
     fn snapshot(&self) -> Option<CapturedClipboard> {
         self.captured.borrow().clone()
     }
+}
+
+#[must_use]
+pub fn generate_stage_id(window: &Window, generation: u64) -> String {
+    let mut bytes = [0_u8; 16];
+    if let Ok(crypto) = window.crypto()
+        && crypto.get_random_values_with_u8_array(&mut bytes).is_ok()
+    {
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let p1 = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let p2 = u16::from_be_bytes([bytes[4], bytes[5]]);
+        let p3 = u16::from_be_bytes([bytes[6], bytes[7]]);
+        let p4 = u16::from_be_bytes([bytes[8], bytes[9]]);
+        let p5 = u64::from_be_bytes([
+            0, 0, bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        return format!("{p1:08x}-{p2:04x}-{p3:04x}-{p4:04x}-{p5:012x}");
+    }
+    format!("gen-{generation}")
+}
+
+pub async fn stage_captured_clipboard(
+    window: &Window,
+    tab_id: &str,
+    clipboard: &BrowserClipboard,
+    expected_gen: u64,
+    stage_id: &str,
+) -> StageOutcome {
+    if clipboard.generation() != expected_gen {
+        return StageOutcome::Superseded;
+    }
+    let Some(snapshot) = clipboard.snapshot() else {
+        return StageOutcome::Superseded;
+    };
+    if snapshot.entries.is_empty() {
+        return StageOutcome::Superseded;
+    }
+    if let Some(previous_tab) = clipboard.set_staged_tab(tab_id) {
+        fire_delete_staged_clipboard(&previous_tab, None);
+    }
+    for (idx, (mime, blob)) in snapshot.entries.iter().enumerate() {
+        if clipboard.generation() != expected_gen {
+            if idx > 0 {
+                delete_staged_clipboard(window, tab_id, Some(stage_id)).await;
+            }
+            return StageOutcome::Superseded;
+        }
+        let mode = if idx == 0 {
+            ClipboardStageMode::Replace
+        } else {
+            ClipboardStageMode::Append
+        };
+        if post_staged_blob(window, tab_id, stage_id, mime, mode, blob)
+            .await
+            .is_err()
+        {
+            if clipboard.generation() != expected_gen {
+                return StageOutcome::Superseded;
+            }
+            clipboard.clear_staged_tab_for(tab_id);
+            delete_staged_clipboard_now(window, tab_id).await;
+            return StageOutcome::Failed;
+        }
+    }
+    if clipboard.generation() != expected_gen {
+        delete_staged_clipboard(window, tab_id, Some(stage_id)).await;
+        return StageOutcome::Superseded;
+    }
+    StageOutcome::Staged
+}
+
+pub fn clear_staged_clipboard_if_matching(tab_id: &str, stage_id: &str) {
+    fire_delete_staged_clipboard(tab_id, Some(stage_id));
 }
 
 pub fn handle_clipboard_request(

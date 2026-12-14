@@ -18,6 +18,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use crate::clipboard::ClipboardBroker;
 use crate::routes::ServerContext;
 
 pub async fn upgrade(
@@ -61,7 +62,7 @@ async fn serve_terminal(
         stop.cancel();
     };
     let to_browser = async {
-        pump_daemon_to_browser(reader, &mut sink, &tab_id, &stop).await;
+        pump_daemon_to_browser(reader, &mut sink, &tab_id, &context.clipboard, &stop).await;
         stop.cancel();
     };
     let ((), ()) = tokio::join!(to_daemon, to_browser);
@@ -112,6 +113,7 @@ async fn pump_daemon_to_browser(
     mut terminal: TabStreamReader,
     sink: &mut SplitSink<WebSocket, Message>,
     tab_id: &TabId,
+    clipboard: &ClipboardBroker,
     stop: &CancellationToken,
 ) {
     loop {
@@ -130,6 +132,9 @@ async fn pump_daemon_to_browser(
                 return;
             }
         };
+        if matches!(message, TermServerMessage::ClipboardCopy { .. }) {
+            clipboard.clear_staged(tab_id, None);
+        }
         let sent = tokio::select! {
             () = stop.cancelled() => return,
             sent = send_term_message(sink, &message) => sent,

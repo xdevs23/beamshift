@@ -23,7 +23,7 @@ use web_sys::{
 
 use crate::attachment_drop::{FileDropOverlay, FileDropZone};
 use crate::attachments::AttachmentController;
-use crate::clipboard::{self, BrowserClipboard, PasteMode};
+use crate::clipboard::{self, BrowserClipboard, PasteMode, StageOutcome};
 use crate::float_convert::{float_to_u16, float_to_u32};
 use crate::links::{self, LinkHit, LinkStyle, LinkTarget};
 use crate::mobile_keys::{
@@ -601,6 +601,7 @@ pub fn TerminalStage(
                 modifiers=modifiers
                 grid=grid
                 conn=conn
+                tab_id=tab_id
                 on_focus_change=on_focus_change
                 on_toast=on_toast
             />
@@ -800,9 +801,9 @@ fn TerminalCanvas(
             tabindex="-1"
             aria-label="Live VM terminal"
             on:keydown=move |event| handle_keydown_event(&event, paste_ctx, modifiers, grid, conn, on_toast)
-            on:keyup=move |_| handle_keyup_event(paste_ctx, grid, conn)
+            on:keyup=move |_| handle_keyup_event(paste_ctx, grid, conn, tab_id)
             on:copy=move |event| handle_copy_event(&event, grid)
-            on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
+            on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn, tab_id)
             on:wheel=move |event| handle_wheel_event(&event, paste_ctx, grid, conn)
             on:mousedown=move |event| handle_mouse_down(&event, paste_ctx, grid, conn)
             on:mousemove=move |event| {
@@ -874,6 +875,7 @@ fn TerminalInputSink(
     modifiers: MobileModifiers,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    tab_id: Memo<Option<String>>,
     on_focus_change: Callback<bool>,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
@@ -892,12 +894,12 @@ fn TerminalInputSink(
             aria-label="Live VM terminal input"
             tabindex="0"
             on:keydown=move |event| handle_keydown_event(&event, paste_ctx, modifiers, grid, conn, on_toast)
-            on:keyup=move |_| handle_keyup_event(paste_ctx, grid, conn)
+            on:keyup=move |_| handle_keyup_event(paste_ctx, grid, conn, tab_id)
             on:input=move |event| handle_input_event(&event, paste_ctx, modifiers, grid, conn)
             on:compositionstart=move |_| paste_ctx.begin_composition()
             on:compositionend=move |_| handle_composition_end(paste_ctx, modifiers, grid, conn)
             on:copy=move |event| handle_copy_event(&event, grid)
-            on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn)
+            on:paste=move |event| handle_paste_event(&event, paste_ctx, grid, conn, tab_id)
             on:focus=move |_| notify_focus_change(on_focus_change, true)
             on:blur=move |_| {
                 paste_ctx.disarm_paste();
@@ -1044,6 +1046,7 @@ fn setup_terminal_effects(
     );
 
     on_cleanup(move || {
+        paste_ctx.clear_captured_clipboard();
         reconnect.with_value(|state| state.borrow_mut().teardown());
         path_scanner.with_value(|state| state.borrow_mut().teardown());
         conn.with_value(|slot| {
@@ -1395,15 +1398,47 @@ fn handle_keyup_event(
     paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    tab_id: Memo<Option<String>>,
 ) {
     match paste_ctx.take_armed_paste() {
         Some(PasteMode::CaptureForAgent) => {
-            paste_ctx.clear_captured_clipboard();
-            send_agent_paste_key(paste_ctx, conn);
+            let (prev_tab, expected_gen) = paste_ctx.clipboard.with_value(|cb| {
+                let prev_tab = cb.clear_capture_and_take_staged_tab();
+                (prev_tab, cb.generation())
+            });
+            send_agent_paste_after_clear(paste_ctx, conn, tab_id, prev_tab, expected_gen);
         }
         Some(PasteMode::DirectPtyText) => paste_clipboard_text(paste_ctx, grid, conn),
         None => {}
     }
+}
+
+fn send_agent_paste_after_clear(
+    paste_ctx: PasteCtx,
+    conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    tab_id: Memo<Option<String>>,
+    prev_tab: Option<String>,
+    expected_gen: u64,
+) {
+    let Some(prev_tab) = prev_tab else {
+        send_agent_paste_key(paste_ctx, conn);
+        return;
+    };
+    let Some(window) = web_sys::window() else {
+        send_agent_paste_key(paste_ctx, conn);
+        return;
+    };
+    let active_tab = tab_id.get_untracked();
+    let clipboard_rc = paste_ctx.clipboard.get_value();
+    let conn_rc = conn.get_value();
+    spawn_local(async move {
+        clipboard::delete_staged_clipboard_now(&window, &prev_tab).await;
+        if clipboard_rc.generation() == expected_gen
+            && tab_id.try_get_untracked().flatten() == active_tab
+        {
+            send_agent_paste_key_to_conn(paste_ctx, &conn_rc);
+        }
+    });
 }
 
 fn paste_clipboard_text(
@@ -1438,7 +1473,11 @@ fn send_agent_paste_key(
     paste_ctx: PasteCtx,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
-    send_terminal_message(
+    conn.with_value(|slot| send_agent_paste_key_to_conn(paste_ctx, slot));
+}
+
+fn send_agent_paste_key_to_conn(paste_ctx: PasteCtx, conn: &RefCell<Option<LiveTermConn>>) {
+    send_terminal_message_to_conn(
         paste_ctx,
         conn,
         &TermClientMessage::Input {
@@ -1465,6 +1504,7 @@ fn handle_paste_event(
     paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
+    tab_id: Memo<Option<String>>,
 ) {
     let mode = paste_ctx
         .take_armed_paste()
@@ -1472,10 +1512,41 @@ fn handle_paste_event(
     event.prevent_default();
     paste_ctx.reset_and_focus();
     if mode == PasteMode::CaptureForAgent {
-        paste_ctx
-            .clipboard
-            .with_value(|cb| cb.capture_from_paste_event(event));
-        send_agent_paste_key(paste_ctx, conn);
+        let (has_entries, expected_gen) = paste_ctx.clipboard.with_value(|cb| {
+            cb.capture_from_paste_event(event);
+            (cb.has_captured_entries(), cb.generation())
+        });
+        if has_entries
+            && let Some(active_tab) = tab_id.get_untracked()
+            && let Some(window) = web_sys::window()
+        {
+            let clipboard_rc = paste_ctx.clipboard.get_value();
+            let conn_rc = conn.get_value();
+            let stage_id = clipboard::generate_stage_id(&window, expected_gen);
+            spawn_local(async move {
+                let outcome = clipboard::stage_captured_clipboard(
+                    &window,
+                    &active_tab,
+                    &clipboard_rc,
+                    expected_gen,
+                    &stage_id,
+                )
+                .await;
+                if outcome == StageOutcome::Superseded {
+                    return;
+                }
+                if clipboard_rc.generation() == expected_gen
+                    && tab_id.try_get_untracked().flatten().as_deref() == Some(active_tab.as_str())
+                {
+                    send_agent_paste_key_to_conn(paste_ctx, &conn_rc);
+                } else if outcome == StageOutcome::Staged {
+                    clipboard::clear_staged_clipboard_if_matching(&active_tab, &stage_id);
+                }
+            });
+        } else {
+            let prev_tab = paste_ctx.clipboard.with_value(|cb| cb.take_staged_tab());
+            send_agent_paste_after_clear(paste_ctx, conn, tab_id, prev_tab, expected_gen);
+        }
         return;
     }
     let Some(text) = event

@@ -26,7 +26,8 @@ pub(super) fn attach_window_clipboard_listeners(paste_ctx: PasteCtx) -> Vec<Atta
     [
         AttachedEventListener::attach(window.clone().into(), "copy", &on_clipboard_change),
         AttachedEventListener::attach(window.clone().into(), "cut", &on_clipboard_change),
-        AttachedEventListener::attach(window.into(), "blur", &on_leave),
+        AttachedEventListener::attach(window.clone().into(), "blur", &on_leave),
+        AttachedEventListener::attach(window.into(), "pagehide", &on_leave),
         AttachedEventListener::attach(document.into(), "visibilitychange", &on_leave),
     ]
     .into_iter()

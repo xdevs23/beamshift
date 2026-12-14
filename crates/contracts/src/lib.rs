@@ -533,6 +533,48 @@ impl fmt::Display for UnknownClipboardReplyStatus {
 
 impl std::error::Error for UnknownClipboardReplyStatus {}
 
+pub const CLIPBOARD_STAGE_MODE_HEADER: &str = "x-beamshift-clipboard-stage-mode";
+pub const CLIPBOARD_STAGE_ID_HEADER: &str = "x-beamshift-clipboard-stage-id";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardStageMode {
+    Replace,
+    Append,
+}
+
+impl ClipboardStageMode {
+    #[must_use]
+    pub const fn header_value(self) -> &'static str {
+        match self {
+            Self::Replace => "replace",
+            Self::Append => "append",
+        }
+    }
+}
+
+impl FromStr for ClipboardStageMode {
+    type Err = UnknownClipboardStageMode;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "replace" => Ok(Self::Replace),
+            "append" => Ok(Self::Append),
+            _ => Err(UnknownClipboardStageMode),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownClipboardStageMode;
+
+impl fmt::Display for UnknownClipboardStageMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("unknown clipboard stage mode")
+    }
+}
+
+impl std::error::Error for UnknownClipboardStageMode {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum TermServerMessage {

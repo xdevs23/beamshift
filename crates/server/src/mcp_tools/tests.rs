@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use beamshift_core::board::{BoardStore, NewTask, TaskPatch, TaskStatus, TaskTrack};
-use beamshift_core::board_draft::{DraftKind, DraftStatus};
+use beamshift_core::board_draft::{BoardDraftRejection, DraftKind, DraftStatus};
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::draft_storage::open_managed_draft_file;
 use crate::manager_vm::workspace_dir_for;
 
-use super::attach_draft::handle_attach_draft;
+use super::attach_draft::{DraftFileError, handle_attach_draft};
 use super::types::{CallToolResult, ToolContent};
 use super::{
     BoardTool, ToolCallError, ToolInvocation, call_tool, handle_create_task, handle_get_overview,
@@ -566,18 +566,20 @@ fn attach_draft_tool_is_visible_only_to_project_manager() {
 }
 
 #[tokio::test]
-async fn attach_draft_rejects_manual_session_and_non_manager_subjects() -> Result<(), Box<dyn Error>>
-{
-    let (dir, store, project_id) = setup_store("beamshift-mcp-draft-deny")?;
-    let task = store.create_task(&NewTask {
-        project_id: project_id.clone(),
-        parent_task_id: None,
-        milestone_id: None,
-        title: String::from("Design task"),
-        description: String::new(),
-        status: Some(TaskStatus::InProgress),
-        track: TaskTrack::Manual,
-    })?;
+async fn attach_draft_rejects_manual_session_and_non_manager_subjects() -> Result<(), String> {
+    let (dir, store, project_id) =
+        setup_store("beamshift-mcp-draft-deny").map_err(|err| err.to_string())?;
+    let task = store
+        .create_task(&NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Design task"),
+            description: String::new(),
+            status: Some(TaskStatus::InProgress),
+            track: TaskTrack::Manual,
+        })
+        .map_err(|err| err.to_string())?;
 
     let args = json!({
         "task_id": task.id.as_i64(),
@@ -603,13 +605,16 @@ async fn attach_draft_rejects_manual_session_and_non_manager_subjects() -> Resul
     )
     .await;
     let ToolInvocation::Result(tool_result) = invocation else {
-        return Err("expected ToolInvocation::Result".into());
+        return Err(String::from("expected ToolInvocation::Result"));
     };
     assert_eq!(tool_result.is_error, Some(true));
     let Some(ToolContent::Text { text }) = tool_result.content.into_iter().next() else {
-        return Err("missing error text".into());
+        return Err(String::from("missing error text"));
     };
-    assert!(text.contains("Permission denied"));
+    assert_eq!(
+        text,
+        "Permission denied: tool 'board_attach_draft' is not available for your session."
+    );
 
     let direct_manual = handle_attach_draft(&store, &dir.path, &manual, Some(args.clone())).await;
     assert!(matches!(
@@ -630,6 +635,11 @@ async fn attach_draft_rejects_manual_session_and_non_manager_subjects() -> Resul
             McpRole::ProjectManager,
             String::from("Non Manager Subject"),
         );
+        assert!(
+            !list_tools(&non_manager_subject)
+                .iter()
+                .any(|tool| tool.name == "board_attach_draft")
+        );
         let outcome =
             handle_attach_draft(&store, &dir.path, &non_manager_subject, Some(args.clone())).await;
         assert!(matches!(
@@ -642,8 +652,9 @@ async fn attach_draft_rejects_manual_session_and_non_manager_subjects() -> Resul
 }
 
 #[tokio::test]
-async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), Box<dyn Error>> {
-    let (dir, store, project_id) = setup_store("beamshift-mcp-draft-pm")?;
+async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), String> {
+    let (dir, store, project_id) =
+        setup_store("beamshift-mcp-draft-pm").map_err(|err| err.to_string())?;
     let conv_id = ConversationId::new(42);
     let pm = McpPrincipal::for_role(
         String::from("jti-pm"),
@@ -653,24 +664,25 @@ async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), B
         String::from("Project Manager"),
     );
 
-    let task = store.create_task(&NewTask {
-        project_id: project_id.clone(),
-        parent_task_id: None,
-        milestone_id: None,
-        title: String::from("Landing page"),
-        description: String::new(),
-        status: Some(TaskStatus::InProgress),
-        track: TaskTrack::Manual,
-    })?;
+    let task = store
+        .create_task(&NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Landing page"),
+            description: String::new(),
+            status: Some(TaskStatus::InProgress),
+            track: TaskTrack::Manual,
+        })
+        .map_err(|err| err.to_string())?;
 
     let workspace = workspace_dir_for(&dir.path, conv_id);
-    let draft_rel = PathBuf::from("design/landing.html");
-    let draft_source = workspace.join(&draft_rel);
+    let draft_source = workspace.join("design/landing.html");
     if let Some(parent) = draft_source.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
     let expected_body = "<h1>Landing Draft</h1>";
-    fs::write(&draft_source, expected_body)?;
+    fs::write(&draft_source, expected_body).map_err(|err| err.to_string())?;
 
     let invocation = call_tool(
         &store,
@@ -686,33 +698,152 @@ async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), B
     )
     .await;
     let ToolInvocation::Result(tool_result) = invocation else {
-        return Err("expected ToolInvocation::Result".into());
+        return Err(String::from("expected ToolInvocation::Result"));
     };
-    let created: DraftPayload = decode_ok_json(tool_result)?;
+    let created: DraftPayload = decode_ok_json(tool_result).map_err(|err| err.to_string())?;
     assert_eq!(created.task_id, Some(task.id.as_i64()));
     assert_eq!(created.kind, DraftKind::Design.as_str());
     assert_eq!(created.title, "Landing layout");
     assert_eq!(created.file_path, "design/landing.html");
     assert_eq!(created.status, DraftStatus::Waiting.as_str());
 
-    let board = store.load_board(&project_id)?;
+    let board = store
+        .load_board(&project_id)
+        .map_err(|err| err.to_string())?;
     let stored = board
         .drafts
         .iter()
         .find(|draft| draft.id.as_i64() == created.id)
-        .ok_or("missing stored draft in board")?;
+        .ok_or_else(|| String::from("missing stored draft in board"))?;
     let stored_name = stored
         .stored_file
         .as_deref()
-        .ok_or("missing managed draft filename")?;
-    let (mut file, meta, rel_path) =
-        open_managed_draft_file(&dir.path, &project_id, stored_name).map_err(|(_, msg)| msg)?;
-    assert_eq!(meta.len(), u64::try_from(expected_body.len())?);
+        .ok_or_else(|| String::from("missing managed draft filename"))?;
+    let (mut file, meta, rel_path) = open_managed_draft_file(&dir.path, &project_id, stored_name)
+        .map_err(|(_, msg)| msg.to_owned())?;
+    assert_eq!(
+        meta.len(),
+        u64::try_from(expected_body.len()).map_err(|err| err.to_string())?
+    );
     assert_eq!(rel_path, PathBuf::from(stored_name));
     let mut actual_body = String::new();
-    let bytes_read = file.read_to_string(&mut actual_body)?;
+    let bytes_read = file
+        .read_to_string(&mut actual_body)
+        .map_err(|err| err.to_string())?;
     assert_eq!(bytes_read, expected_body.len());
     assert_eq!(actual_body, expected_body);
+
+    let abs_ok = handle_attach_draft(
+        &store,
+        &dir.path,
+        &pm,
+        Some(json!({
+            "task_id": task.id.as_i64(),
+            "kind": "technical",
+            "title": "Absolute in workspace",
+            "file_path": draft_source.to_string_lossy()
+        })),
+    )
+    .await;
+    assert!(abs_ok.is_ok());
+
+    Ok(())
+}
+
+fn attach_draft_args(task_id: i64, kind: &str, title: &str, file_path: &str) -> serde_json::Value {
+    json!({
+        "task_id": task_id,
+        "kind": kind,
+        "title": title,
+        "file_path": file_path,
+    })
+}
+
+#[tokio::test]
+async fn project_manager_draft_confinement_rejects_missing_escape_and_symlink() -> Result<(), String>
+{
+    let (dir, store, project_id) =
+        setup_store("beamshift-mcp-draft-confine").map_err(|err| err.to_string())?;
+    let conv_id = ConversationId::new(42);
+    let other_conv_id = ConversationId::new(99);
+    let pm = McpPrincipal::for_role(
+        String::from("jti-pm"),
+        McpSubject::ManagerConversation(conv_id),
+        project_id.clone(),
+        McpRole::ProjectManager,
+        String::from("Project Manager"),
+    );
+
+    let task = store
+        .create_task(&NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Confinement task"),
+            description: String::new(),
+            status: Some(TaskStatus::InProgress),
+            track: TaskTrack::Manual,
+        })
+        .map_err(|err| err.to_string())?;
+    let task_id = task.id.as_i64();
+
+    let workspace = workspace_dir_for(&dir.path, conv_id);
+    for file_path in [
+        String::from("design/landing.html"),
+        workspace
+            .join("design/landing.html")
+            .to_string_lossy()
+            .into_owned(),
+    ] {
+        let args = attach_draft_args(task_id, "design", "Missing workspace", &file_path);
+        let missing = handle_attach_draft(&store, &dir.path, &pm, Some(args)).await;
+        assert!(matches!(
+            missing,
+            Err(ToolCallError::DraftFile(
+                DraftFileError::WorkspaceUnavailable
+            ))
+        ));
+    }
+
+    let draft_source = workspace.join("design/landing.html");
+    if let Some(parent) = draft_source.parent() {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    fs::write(&draft_source, "<h1>Draft</h1>").map_err(|err| err.to_string())?;
+
+    let other_workspace = workspace_dir_for(&dir.path, other_conv_id);
+    fs::create_dir_all(&other_workspace).map_err(|err| err.to_string())?;
+    let other_draft = other_workspace.join("secret.html");
+    fs::write(&other_draft, "<p>other</p>").map_err(|err| err.to_string())?;
+    let cross_args = attach_draft_args(
+        task_id,
+        "design",
+        "Cross conversation escape",
+        &other_draft.to_string_lossy(),
+    );
+    let cross_conv = handle_attach_draft(&store, &dir.path, &pm, Some(cross_args)).await;
+    assert!(matches!(
+        cross_conv,
+        Err(ToolCallError::DraftFile(DraftFileError::OutsideWorkspace))
+    ));
+
+    let dotdot_args = attach_draft_args(task_id, "design", "Dotdot escape", "../secret.html");
+    let dotdot = handle_attach_draft(&store, &dir.path, &pm, Some(dotdot_args)).await;
+    assert!(matches!(
+        dotdot,
+        Err(ToolCallError::Draft(
+            BoardDraftRejection::FilePathHasUnsafeSegment
+        ))
+    ));
+
+    let link_path = workspace.join("design/link.html");
+    std::os::unix::fs::symlink(&draft_source, &link_path).map_err(|err| err.to_string())?;
+    let link_args = attach_draft_args(task_id, "design", "Symlink draft", "design/link.html");
+    let symlink_outcome = handle_attach_draft(&store, &dir.path, &pm, Some(link_args)).await;
+    assert!(matches!(
+        symlink_outcome,
+        Err(ToolCallError::DraftFile(DraftFileError::Symlink))
+    ));
 
     Ok(())
 }

@@ -23,7 +23,7 @@ use beamshift_core::board_evidence::{
     NewTaskEvidence, TaskEvidenceKind, TaskEvidenceKindParseError, TaskEvidenceRejection,
 };
 use beamshift_core::board_request::{NewTaskRequest, TaskRequestRejection, TaskRequestStatus};
-use beamshift_core::mcp_auth::{McpPermission, McpPrincipal};
+use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpSubject};
 use beamshift_store::{SqliteStore, StoreError, TaskWriteRefusal};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -179,7 +179,10 @@ impl BoardTool {
             }
             Self::AddEvidence => principal.has_permission(McpPermission::BoardEvidenceWrite),
             Self::CreateRequest => principal.has_permission(McpPermission::BoardRequestsCreate),
-            Self::AttachDraft => principal.has_permission(McpPermission::BoardDraftsWrite),
+            Self::AttachDraft => {
+                principal.has_permission(McpPermission::BoardDraftsWrite)
+                    && matches!(principal.sub, McpSubject::ManagerConversation(_))
+            }
             Self::CreateMilestone | Self::UpdateMilestone => {
                 principal.has_permission(McpPermission::BoardMilestonesWrite)
             }

@@ -245,9 +245,12 @@ async fn copy_draft_from_manager_workspace(
     let normalized_rel = source.normalized_relative.clone();
 
     task::spawn_blocking(move || {
+        let root = open_workspace_root(&workspace_dir)?;
         let relative = match normalized_rel {
             Some(rel) => rel,
-            None => resolve_confined_absolute_relative(&workspace_dir, Path::new(&raw))?,
+            None => root
+                .relative_path_of_absolute(Path::new(&raw))
+                .ok_or(ToolCallError::DraftFile(DraftFileError::OutsideWorkspace))?,
         };
         let (mut file, meta) = open_confined_regular_file(&workspace_dir, &relative)
             .map_err(map_confined_open_error)?;
@@ -255,6 +258,20 @@ async fn copy_draft_from_manager_workspace(
     })
     .await
     .map_err(ToolCallError::StorageJoin)?
+}
+
+fn open_workspace_root(workspace_dir: &Path) -> Result<ConfinedRoot, ToolCallError> {
+    ConfinedRoot::open(workspace_dir).map_err(|err| match err {
+        ConfinedPathError::NotFound | ConfinedPathError::NotDirectory(_) => {
+            ToolCallError::DraftFile(DraftFileError::WorkspaceUnavailable)
+        }
+        ConfinedPathError::PermissionDenied(io_err) | ConfinedPathError::Io(io_err) => {
+            ToolCallError::DraftFile(DraftFileError::ReadIo(io_err))
+        }
+        ConfinedPathError::NotRegular
+        | ConfinedPathError::OutsideRoot
+        | ConfinedPathError::Symlink => ToolCallError::DraftFile(DraftFileError::OutsideWorkspace),
+    })
 }
 
 fn map_confined_open_error(err: ConfinedOpenError) -> ToolCallError {
@@ -290,25 +307,6 @@ fn copy_opened_draft_file(
             }
         },
     )
-}
-
-fn resolve_confined_absolute_relative(
-    workspace_dir: &Path,
-    candidate: &Path,
-) -> Result<PathBuf, ToolCallError> {
-    let root = ConfinedRoot::open(workspace_dir).map_err(|err| match err {
-        ConfinedPathError::NotFound | ConfinedPathError::NotDirectory(_) => {
-            ToolCallError::DraftFile(DraftFileError::WorkspaceUnavailable)
-        }
-        ConfinedPathError::PermissionDenied(io_err) | ConfinedPathError::Io(io_err) => {
-            ToolCallError::DraftFile(DraftFileError::ReadIo(io_err))
-        }
-        ConfinedPathError::NotRegular
-        | ConfinedPathError::OutsideRoot
-        | ConfinedPathError::Symlink => ToolCallError::DraftFile(DraftFileError::OutsideWorkspace),
-    })?;
-    root.relative_path_of_absolute(candidate)
-        .ok_or(ToolCallError::DraftFile(DraftFileError::OutsideWorkspace))
 }
 
 fn build_display_path(

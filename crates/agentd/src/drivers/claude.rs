@@ -380,6 +380,8 @@ fn spawn_claude_live(
         "--output-format".to_owned(),
         "stream-json".to_owned(),
         "--include-partial-messages".to_owned(),
+        "--thinking-display".to_owned(),
+        "summarized".to_owned(),
         "--verbose".to_owned(),
         "--dangerously-skip-permissions".to_owned(),
         "--permission-mode".to_owned(),
@@ -509,6 +511,214 @@ impl ActiveClaudeTurn {
             emit_block_end(&self.turn_id, block, events);
         }
     }
+
+    fn handle_stream_event(
+        &mut self,
+        event: ClaudeStreamEvent,
+        events: &mpsc::UnboundedSender<AgentdToHost>,
+    ) {
+        let index = event.index.unwrap_or(0);
+        self.saw_stream_events = true;
+        match event.kind.as_str() {
+            "content_block_start" => {
+                if let Some(block) = event.content_block {
+                    self.handle_content_block_start(index, block, events);
+                }
+            }
+            "content_block_delta" => {
+                if let Some(delta) = event.delta {
+                    self.handle_content_block_delta(index, delta, events);
+                }
+            }
+            "content_block_stop" => {
+                if let Some(block) = self.open_blocks.remove(&index) {
+                    emit_block_end(&self.turn_id, block, events);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_content_block_start(
+        &mut self,
+        index: usize,
+        block: ClaudeContentBlock,
+        events: &mpsc::UnboundedSender<AgentdToHost>,
+    ) {
+        let open = match block.kind.as_str() {
+            "text" => {
+                let stream_id = format!("{}-text-{index}", self.turn_id);
+                let initial = block.text.unwrap_or_default();
+                emit_turn_event(
+                    events,
+                    &self.turn_id,
+                    HarnessTurnEvent::TextStart {
+                        stream_id: stream_id.clone(),
+                    },
+                );
+                if !initial.is_empty() {
+                    emit_turn_event(
+                        events,
+                        &self.turn_id,
+                        HarnessTurnEvent::TextDelta {
+                            stream_id: stream_id.clone(),
+                            delta: initial.clone(),
+                        },
+                    );
+                }
+                OpenBlock::Text {
+                    stream_id,
+                    content: initial,
+                }
+            }
+            "thinking" => {
+                let stream_id = format!("{}-thinking-{index}", self.turn_id);
+                let initial = block.thinking.unwrap_or_default();
+                let open = OpenBlock::Thinking {
+                    stream_id,
+                    content: String::new(),
+                };
+                if let Some(previous) = self.open_blocks.insert(index, open) {
+                    emit_block_end(&self.turn_id, previous, events);
+                }
+                self.append_thinking_delta(index, &initial, events);
+                return;
+            }
+            "tool_use" => {
+                let stream_id = format!("{}-tool-{index}", self.turn_id);
+                let call_id = block
+                    .id
+                    .unwrap_or_else(|| format!("{}-call-{index}", self.turn_id));
+                let name = block.name.unwrap_or_else(|| "tool".to_owned());
+                let input = block
+                    .input
+                    .and_then(|val| {
+                        (!val.as_object().is_some_and(serde_json::Map::is_empty))
+                            .then(|| serde_json::to_string(&val).ok())
+                            .flatten()
+                    })
+                    .unwrap_or_default();
+                emit_turn_event(
+                    events,
+                    &self.turn_id,
+                    HarnessTurnEvent::ToolCallStart {
+                        stream_id: stream_id.clone(),
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                    },
+                );
+                OpenBlock::ToolCall {
+                    stream_id,
+                    call_id,
+                    name,
+                    input,
+                }
+            }
+            _ => return,
+        };
+        if let Some(previous) = self.open_blocks.insert(index, open) {
+            emit_block_end(&self.turn_id, previous, events);
+        }
+    }
+
+    fn handle_content_block_delta(
+        &mut self,
+        index: usize,
+        delta: ClaudeDelta,
+        events: &mpsc::UnboundedSender<AgentdToHost>,
+    ) {
+        if delta.kind == "thinking_delta" {
+            if let Some(thinking) = delta.thinking {
+                self.append_thinking_delta(index, &thinking, events);
+            }
+            return;
+        }
+        let Some(open_block) = self.open_blocks.get_mut(&index) else {
+            return;
+        };
+        match (open_block, delta.kind.as_str()) {
+            (OpenBlock::Text { stream_id, content }, "text_delta") => {
+                if let Some(text) = delta.text {
+                    content.push_str(&text);
+                    emit_turn_event(
+                        events,
+                        &self.turn_id,
+                        HarnessTurnEvent::TextDelta {
+                            stream_id: stream_id.clone(),
+                            delta: text,
+                        },
+                    );
+                }
+            }
+            (
+                OpenBlock::ToolCall {
+                    stream_id,
+                    call_id,
+                    input,
+                    ..
+                },
+                "input_json_delta",
+            ) => {
+                if let Some(partial) = delta.partial_json {
+                    input.push_str(&partial);
+                    emit_turn_event(
+                        events,
+                        &self.turn_id,
+                        HarnessTurnEvent::ToolCallDelta {
+                            stream_id: stream_id.clone(),
+                            call_id: call_id.clone(),
+                            delta: partial,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn append_thinking_delta(
+        &mut self,
+        index: usize,
+        delta: &str,
+        events: &mpsc::UnboundedSender<AgentdToHost>,
+    ) {
+        if delta.is_empty() {
+            return;
+        }
+        let Some(OpenBlock::Thinking { stream_id, content }) = self.open_blocks.get_mut(&index)
+        else {
+            return;
+        };
+        let was_visible = !content.trim().is_empty();
+        content.push_str(delta);
+        let is_visible = !content.trim().is_empty();
+        if !was_visible && is_visible {
+            emit_turn_event(
+                events,
+                &self.turn_id,
+                HarnessTurnEvent::ThinkingStart {
+                    stream_id: stream_id.clone(),
+                },
+            );
+            emit_turn_event(
+                events,
+                &self.turn_id,
+                HarnessTurnEvent::ThinkingDelta {
+                    stream_id: stream_id.clone(),
+                    delta: content.clone(),
+                },
+            );
+        } else if was_visible {
+            emit_turn_event(
+                events,
+                &self.turn_id,
+                HarnessTurnEvent::ThinkingDelta {
+                    stream_id: stream_id.clone(),
+                    delta: delta.to_owned(),
+                },
+            );
+        }
+    }
 }
 
 fn emit_turn_event(
@@ -529,6 +739,9 @@ fn emit_block_end(turn_id: &str, block: OpenBlock, events: &mpsc::UnboundedSende
     let event = match block {
         OpenBlock::Text { stream_id, content } => HarnessTurnEvent::TextEnd { stream_id, content },
         OpenBlock::Thinking { stream_id, content } => {
+            if content.trim().is_empty() {
+                return;
+            }
             HarnessTurnEvent::ThinkingEnd { stream_id, content }
         }
         OpenBlock::ToolCall {
@@ -924,189 +1137,8 @@ impl ClaudeSessionActor {
     }
 
     fn handle_stream_event(&mut self, event: ClaudeStreamEvent) {
-        let index = event.index.unwrap_or(0);
         if let Some(turn) = &mut self.active_turn {
-            turn.saw_stream_events = true;
-        } else {
-            return;
-        }
-        match event.kind.as_str() {
-            "content_block_start" => {
-                if let Some(block) = event.content_block {
-                    self.handle_content_block_start(index, block);
-                }
-            }
-            "content_block_delta" => {
-                if let Some(delta) = event.delta {
-                    self.handle_content_block_delta(index, delta);
-                }
-            }
-            "content_block_stop" => {
-                if let Some(turn) = &mut self.active_turn
-                    && let Some(block) = turn.open_blocks.remove(&index)
-                {
-                    emit_block_end(&turn.turn_id, block, &self.events);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_content_block_start(&mut self, index: usize, block: ClaudeContentBlock) {
-        let Some(turn) = &mut self.active_turn else {
-            return;
-        };
-        let open = match block.kind.as_str() {
-            "text" => {
-                let stream_id = format!("{}-text-{index}", turn.turn_id);
-                let initial = block.text.unwrap_or_default();
-                emit_turn_event(
-                    &self.events,
-                    &turn.turn_id,
-                    HarnessTurnEvent::TextStart {
-                        stream_id: stream_id.clone(),
-                    },
-                );
-                if !initial.is_empty() {
-                    emit_turn_event(
-                        &self.events,
-                        &turn.turn_id,
-                        HarnessTurnEvent::TextDelta {
-                            stream_id: stream_id.clone(),
-                            delta: initial.clone(),
-                        },
-                    );
-                }
-                OpenBlock::Text {
-                    stream_id,
-                    content: initial,
-                }
-            }
-            "thinking" => {
-                let stream_id = format!("{}-thinking-{index}", turn.turn_id);
-                let initial = block.thinking.unwrap_or_default();
-                emit_turn_event(
-                    &self.events,
-                    &turn.turn_id,
-                    HarnessTurnEvent::ThinkingStart {
-                        stream_id: stream_id.clone(),
-                    },
-                );
-                if !initial.is_empty() {
-                    emit_turn_event(
-                        &self.events,
-                        &turn.turn_id,
-                        HarnessTurnEvent::ThinkingDelta {
-                            stream_id: stream_id.clone(),
-                            delta: initial.clone(),
-                        },
-                    );
-                }
-                OpenBlock::Thinking {
-                    stream_id,
-                    content: initial,
-                }
-            }
-            "tool_use" => {
-                let stream_id = format!("{}-tool-{index}", turn.turn_id);
-                let call_id = block
-                    .id
-                    .unwrap_or_else(|| format!("{}-call-{index}", turn.turn_id));
-                let name = block.name.unwrap_or_else(|| "tool".to_owned());
-                let input = block
-                    .input
-                    .and_then(|val| {
-                        (!val.as_object().is_some_and(serde_json::Map::is_empty))
-                            .then(|| serde_json::to_string(&val).ok())
-                            .flatten()
-                    })
-                    .unwrap_or_default();
-                emit_turn_event(
-                    &self.events,
-                    &turn.turn_id,
-                    HarnessTurnEvent::ToolCallStart {
-                        stream_id: stream_id.clone(),
-                        call_id: call_id.clone(),
-                        name: name.clone(),
-                    },
-                );
-                OpenBlock::ToolCall {
-                    stream_id,
-                    call_id,
-                    name,
-                    input,
-                }
-            }
-            _ => return,
-        };
-        if let Some(previous) = turn.open_blocks.insert(index, open) {
-            emit_block_end(&turn.turn_id, previous, &self.events);
-        }
-    }
-
-    fn handle_content_block_delta(&mut self, index: usize, delta: ClaudeDelta) {
-        let Some(turn) = &mut self.active_turn else {
-            return;
-        };
-        let Some(open_block) = turn.open_blocks.get_mut(&index) else {
-            return;
-        };
-        match (open_block, delta.kind.as_str()) {
-            (OpenBlock::Text { stream_id, content }, "text_delta") => {
-                if let Some(text) = delta.text {
-                    content.push_str(&text);
-                    emit_event(
-                        &self.events,
-                        AgentdToHost::TurnEvent {
-                            turn_id: turn.turn_id.clone(),
-                            event: HarnessTurnEvent::TextDelta {
-                                stream_id: stream_id.clone(),
-                                delta: text,
-                            },
-                        },
-                    );
-                }
-            }
-            (OpenBlock::Thinking { stream_id, content }, "thinking_delta") => {
-                if let Some(thinking) = delta.thinking {
-                    content.push_str(&thinking);
-                    emit_event(
-                        &self.events,
-                        AgentdToHost::TurnEvent {
-                            turn_id: turn.turn_id.clone(),
-                            event: HarnessTurnEvent::ThinkingDelta {
-                                stream_id: stream_id.clone(),
-                                delta: thinking,
-                            },
-                        },
-                    );
-                }
-            }
-            (
-                OpenBlock::ToolCall {
-                    stream_id,
-                    call_id,
-                    input,
-                    ..
-                },
-                "input_json_delta",
-            ) => {
-                if let Some(partial) = delta.partial_json {
-                    input.push_str(&partial);
-                    emit_event(
-                        &self.events,
-                        AgentdToHost::TurnEvent {
-                            turn_id: turn.turn_id.clone(),
-                            event: HarnessTurnEvent::ToolCallDelta {
-                                stream_id: stream_id.clone(),
-                                call_id: call_id.clone(),
-                                delta: partial,
-                            },
-                        },
-                    );
-                }
-            }
-            _ => {}
+            turn.handle_stream_event(event, &self.events);
         }
     }
 
@@ -1255,4 +1287,142 @@ fn extract_claude_tool_content(content: Option<Value>) -> String {
         }
     }
     serde_json::to_string(&value).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent};
+    use tokio::sync::mpsc;
+
+    use super::{ActiveClaudeTurn, ClaudeContentBlock, ClaudeDelta, ClaudeStreamEvent};
+
+    fn new_turn() -> ActiveClaudeTurn {
+        ActiveClaudeTurn {
+            turn_id: String::from("turn-1"),
+            cancel_requested: false,
+            open_blocks: BTreeMap::new(),
+            saw_stream_events: false,
+        }
+    }
+
+    fn drain_turn_events(rx: &mut mpsc::UnboundedReceiver<AgentdToHost>) -> Vec<HarnessTurnEvent> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let AgentdToHost::TurnEvent { event, .. } = msg {
+                out.push(event);
+            }
+        }
+        out
+    }
+
+    fn thinking_start(index: usize, initial: Option<&str>) -> ClaudeStreamEvent {
+        ClaudeStreamEvent {
+            kind: String::from("content_block_start"),
+            index: Some(index),
+            content_block: Some(ClaudeContentBlock {
+                kind: String::from("thinking"),
+                id: None,
+                name: None,
+                text: None,
+                thinking: initial.map(str::to_owned),
+                input: None,
+            }),
+            delta: None,
+        }
+    }
+
+    fn thinking_delta(index: usize, text: &str) -> ClaudeStreamEvent {
+        ClaudeStreamEvent {
+            kind: String::from("content_block_delta"),
+            index: Some(index),
+            content_block: None,
+            delta: Some(ClaudeDelta {
+                kind: String::from("thinking_delta"),
+                text: None,
+                thinking: Some(text.to_owned()),
+                partial_json: None,
+            }),
+        }
+    }
+
+    fn signature_delta(index: usize) -> ClaudeStreamEvent {
+        ClaudeStreamEvent {
+            kind: String::from("content_block_delta"),
+            index: Some(index),
+            content_block: None,
+            delta: Some(ClaudeDelta {
+                kind: String::from("signature_delta"),
+                text: None,
+                thinking: None,
+                partial_json: None,
+            }),
+        }
+    }
+
+    fn block_stop(index: usize) -> ClaudeStreamEvent {
+        ClaudeStreamEvent {
+            kind: String::from("content_block_stop"),
+            index: Some(index),
+            content_block: None,
+            delta: None,
+        }
+    }
+
+    #[test]
+    fn whitespace_then_content_emits_start_once_and_preserves_prefix() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut turn = new_turn();
+
+        turn.handle_stream_event(thinking_start(0, Some("  ")), &tx);
+        turn.handle_stream_event(thinking_delta(0, "\n"), &tx);
+        assert!(drain_turn_events(&mut rx).is_empty());
+
+        turn.handle_stream_event(thinking_delta(0, "Checking"), &tx);
+        assert_eq!(
+            drain_turn_events(&mut rx),
+            vec![
+                HarnessTurnEvent::ThinkingStart {
+                    stream_id: String::from("turn-1-thinking-0"),
+                },
+                HarnessTurnEvent::ThinkingDelta {
+                    stream_id: String::from("turn-1-thinking-0"),
+                    delta: String::from("  \nChecking"),
+                },
+            ]
+        );
+
+        turn.handle_stream_event(thinking_delta(0, " files"), &tx);
+        turn.handle_stream_event(block_stop(0), &tx);
+        assert_eq!(
+            drain_turn_events(&mut rx),
+            vec![
+                HarnessTurnEvent::ThinkingDelta {
+                    stream_id: String::from("turn-1-thinking-0"),
+                    delta: String::from(" files"),
+                },
+                HarnessTurnEvent::ThinkingEnd {
+                    stream_id: String::from("turn-1-thinking-0"),
+                    content: String::from("  \nChecking files"),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn signature_only_and_empty_thinking_blocks_emit_nothing() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut turn = new_turn();
+
+        turn.handle_stream_event(thinking_start(0, Some("")), &tx);
+        turn.handle_stream_event(signature_delta(0), &tx);
+        turn.handle_stream_event(block_stop(0), &tx);
+
+        turn.handle_stream_event(thinking_start(1, None), &tx);
+        turn.handle_stream_event(thinking_delta(1, "  \t\n "), &tx);
+        turn.handle_stream_event(block_stop(1), &tx);
+
+        assert!(drain_turn_events(&mut rx).is_empty());
+    }
 }

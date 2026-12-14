@@ -6,7 +6,7 @@ use std::error::Error;
 use beamshift_agent_protocol::HarnessTurnEvent;
 use beamshift_core::ledger::{
     BlockId, BlockPayload, BlockRef, ConversationId, NewBlock, RenderVersion, Role, StatusKind,
-    StreamId, StreamingDelta, StreamingKind,
+    StreamId, StreamableBlockKind, StreamingDelta, StreamingKind,
 };
 use beamshift_core::manager_session::{HarnessSessionId, TurnId};
 use tokio::sync::mpsc;
@@ -25,8 +25,23 @@ const EMPTY_RESPONSE_TURN_ERROR: &str =
 const UNFINISHED_TOOL_TURN_ERROR: &str =
     "Manager harness ended the turn with an unfinished tool call.";
 
+enum ThinkingStreamState {
+    Buffered(String),
+    Persisted,
+}
+
+enum ThinkingFinishAction {
+    Ignore,
+    DeleteTail(StreamId),
+    FinalizeBlock {
+        stream_id: StreamId,
+        content: String,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct TurnStreamState {
+    thinking_streams: HashMap<String, ThinkingStreamState>,
     stream_id_by_call_id: HashMap<String, StreamId>,
     name_by_call_id: HashMap<String, String>,
     committed_tool_calls: HashMap<String, BlockId>,
@@ -35,6 +50,66 @@ pub(super) struct TurnStreamState {
     emitted_assistant_text_since_tool: bool,
     failure_message: Option<String>,
     cancelled_by_harness: bool,
+}
+
+impl TurnStreamState {
+    fn start_thinking(&mut self, stream_id: &str) {
+        if self
+            .thinking_streams
+            .insert(
+                stream_id.to_owned(),
+                ThinkingStreamState::Buffered(String::new()),
+            )
+            .is_some()
+        {
+            debug!(%stream_id, "replaced pending thinking stream state");
+        }
+    }
+
+    fn push_thinking_delta(&mut self, stream_id: String, delta: String) -> Option<StreamingDelta> {
+        let entry = self
+            .thinking_streams
+            .entry(stream_id.clone())
+            .or_insert_with(|| ThinkingStreamState::Buffered(String::new()));
+        match entry {
+            ThinkingStreamState::Persisted => Some(StreamingDelta {
+                stream_id: StreamId::new(stream_id),
+                kind: StreamingKind::Thinking,
+                delta,
+            }),
+            ThinkingStreamState::Buffered(buffered) => {
+                buffered.push_str(&delta);
+                if buffered.trim().is_empty() {
+                    None
+                } else {
+                    let flushed = std::mem::take(buffered);
+                    *entry = ThinkingStreamState::Persisted;
+                    Some(StreamingDelta {
+                        stream_id: StreamId::new(stream_id),
+                        kind: StreamingKind::Thinking,
+                        delta: flushed,
+                    })
+                }
+            }
+        }
+    }
+
+    fn finish_thinking(&mut self, stream_id: String, content: String) -> ThinkingFinishAction {
+        let prior = self.thinking_streams.remove(&stream_id);
+        let typed_stream_id = StreamId::new(stream_id);
+        if content.trim().is_empty() {
+            if matches!(prior, Some(ThinkingStreamState::Persisted)) {
+                ThinkingFinishAction::DeleteTail(typed_stream_id)
+            } else {
+                ThinkingFinishAction::Ignore
+            }
+        } else {
+            ThinkingFinishAction::FinalizeBlock {
+                stream_id: typed_stream_id,
+                content,
+            }
+        }
+    }
 }
 
 impl ManagerRunner {
@@ -138,35 +213,33 @@ impl ManagerRunner {
                 }
             }
             HarnessTurnEvent::ThinkingStart { stream_id } => {
-                self.upsert_tail(
-                    conv_id,
-                    StreamingDelta {
-                        stream_id: StreamId::new(stream_id),
-                        kind: StreamingKind::Thinking,
-                        delta: String::new(),
-                    },
-                )
-                .await;
+                state.start_thinking(&stream_id);
             }
             HarnessTurnEvent::ThinkingDelta { stream_id, delta } => {
-                self.upsert_tail(
-                    conv_id,
-                    StreamingDelta {
-                        stream_id: StreamId::new(stream_id),
-                        kind: StreamingKind::Thinking,
-                        delta,
-                    },
-                )
-                .await;
+                if let Some(streaming_delta) = state.push_thinking_delta(stream_id, delta) {
+                    self.upsert_tail(conv_id, streaming_delta).await;
+                }
             }
             HarnessTurnEvent::ThinkingEnd { stream_id, content } => {
-                let block = NewBlock::visible(BlockPayload::Thinking { content });
-                if self
-                    .finalize_tail(conv_id, StreamId::new(stream_id), block)
-                    .await
-                    .is_some()
-                {
-                    state.appended_any_block = true;
+                match state.finish_thinking(stream_id, content) {
+                    ThinkingFinishAction::Ignore => {}
+                    ThinkingFinishAction::DeleteTail(typed_stream_id) => {
+                        self.delete_tail(conv_id, typed_stream_id, StreamableBlockKind::Thinking)
+                            .await;
+                    }
+                    ThinkingFinishAction::FinalizeBlock {
+                        stream_id: typed_stream_id,
+                        content,
+                    } => {
+                        let block = NewBlock::visible(BlockPayload::Thinking { content });
+                        if self
+                            .finalize_tail(conv_id, typed_stream_id, block)
+                            .await
+                            .is_some()
+                        {
+                            state.appended_any_block = true;
+                        }
+                    }
                 }
             }
             HarnessTurnEvent::ToolCallStart { .. }
@@ -491,4 +564,161 @@ fn unresolved_tool_error_blocks(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use beamshift_core::ledger::{
+        BlockPayload, ConversationId, LedgerStore, NewBlock, StreamableBlockKind,
+    };
+    use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+    use beamshift_store::SqliteStore;
+    use uuid::Uuid;
+
+    use super::{ThinkingFinishAction, TurnStreamState};
+
+    struct TempDataDir {
+        path: PathBuf,
+    }
+
+    impl TempDataDir {
+        fn new() -> Result<Self, std::io::Error> {
+            let path = std::env::temp_dir().join(format!("beamshift-events-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempDataDir {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.path) {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    %err,
+                    "failed to clean up test data directory"
+                );
+            }
+        }
+    }
+
+    fn apply_thinking_finish(
+        store: &SqliteStore,
+        conv_id: ConversationId,
+        action: ThinkingFinishAction,
+    ) -> Result<(), Box<dyn Error>> {
+        match action {
+            ThinkingFinishAction::Ignore => {}
+            ThinkingFinishAction::DeleteTail(stream_id) => {
+                store.delete_streaming_tail(conv_id, &stream_id, StreamableBlockKind::Thinking)?;
+            }
+            ThinkingFinishAction::FinalizeBlock { stream_id, content } => {
+                let block = NewBlock::visible(BlockPayload::Thinking { content });
+                let block_id = store.finalize_streaming_block(conv_id, &stream_id, &block)?;
+                assert!(block_id.as_i64() > 0);
+            }
+        }
+        Ok(())
+    }
+
+    fn open_test_conversation() -> Result<(TempDataDir, SqliteStore, ConversationId), Box<dyn Error>>
+    {
+        let dir = TempDataDir::new()?;
+        let store = SqliteStore::open(&dir.path)?;
+        let project_id = ProjectId::new("proj-events");
+        let created_project = store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Events Test"),
+            root_path: String::from("/tmp/events-test"),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(created_project.id, project_id);
+        let conversation = store.create_conversation(&project_id)?;
+        Ok((dir, store, conversation.id))
+    }
+
+    #[test]
+    fn empty_and_whitespace_thinking_produces_no_tails_or_blocks() -> Result<(), Box<dyn Error>> {
+        let (temp_dir, store, conv_id) = open_test_conversation()?;
+        let mut state = TurnStreamState::default();
+
+        state.start_thinking("stream-empty");
+        assert_eq!(
+            state.push_thinking_delta(String::from("stream-empty"), String::from("  \n\t ")),
+            None
+        );
+        assert!(store.list_streaming_tails(conv_id)?.is_empty());
+
+        let finish = state.finish_thinking(String::from("stream-empty"), String::from("  \n\t "));
+        assert!(matches!(finish, ThinkingFinishAction::Ignore));
+        apply_thinking_finish(&store, conv_id, finish)?;
+
+        assert!(store.list_streaming_tails(conv_id)?.is_empty());
+        assert!(store.list_blocks(conv_id)?.is_empty());
+        drop(store);
+        drop(temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn thinking_buffers_until_visible_then_finalizes_or_deletes_tail() -> Result<(), Box<dyn Error>>
+    {
+        let (temp_dir, store, conv_id) = open_test_conversation()?;
+        let mut state = TurnStreamState::default();
+
+        state.start_thinking("stream-1");
+        assert_eq!(
+            state.push_thinking_delta(String::from("stream-1"), String::from("  ")),
+            None
+        );
+        let first = state.push_thinking_delta(String::from("stream-1"), String::from("Plan"));
+        let Some(first_delta) = first else {
+            return Err("expected first visible thinking delta".into());
+        };
+        assert_eq!(first_delta.delta, "  Plan");
+        let tail = store.upsert_streaming_tail(conv_id, &first_delta)?;
+        assert_eq!(tail.content, "  Plan");
+
+        let second = state.push_thinking_delta(String::from("stream-1"), String::from(" step"));
+        let Some(second_delta) = second else {
+            return Err("expected subsequent thinking delta".into());
+        };
+        let tail = store.upsert_streaming_tail(conv_id, &second_delta)?;
+        assert_eq!(tail.content, "  Plan step");
+
+        let finish = state.finish_thinking(String::from("stream-1"), String::from("  Plan step"));
+        apply_thinking_finish(&store, conv_id, finish)?;
+        assert!(store.list_streaming_tails(conv_id)?.is_empty());
+        let blocks = store.list_blocks(conv_id)?;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].payload,
+            BlockPayload::Thinking {
+                content: String::from("  Plan step"),
+            }
+        );
+
+        state.start_thinking("stream-2");
+        let Some(delta) =
+            state.push_thinking_delta(String::from("stream-2"), String::from("Draft"))
+        else {
+            return Err("expected visible delta for stream-2".into());
+        };
+        let persisted = store.upsert_streaming_tail(conv_id, &delta)?;
+        assert_eq!(persisted.content, "Draft");
+        assert_eq!(store.list_streaming_tails(conv_id)?.len(), 1);
+
+        let clear = state.finish_thinking(String::from("stream-2"), String::new());
+        assert!(matches!(clear, ThinkingFinishAction::DeleteTail(_)));
+        apply_thinking_finish(&store, conv_id, clear)?;
+        assert!(store.list_streaming_tails(conv_id)?.is_empty());
+        assert_eq!(store.list_blocks(conv_id)?.len(), 1);
+        drop(store);
+        drop(temp_dir);
+        Ok(())
+    }
 }

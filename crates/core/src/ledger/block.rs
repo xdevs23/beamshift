@@ -123,6 +123,44 @@ pub enum BlockKind {
     ConversationConfig,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamableBlockKind {
+    Text,
+    Thinking,
+    ToolCall,
+}
+
+impl StreamableBlockKind {
+    #[must_use]
+    pub const fn block_kind(self) -> BlockKind {
+        match self {
+            Self::Text => BlockKind::Text,
+            Self::Thinking => BlockKind::Thinking,
+            Self::ToolCall => BlockKind::ToolCall,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_block_kind(kind: BlockKind) -> Option<Self> {
+        match kind {
+            BlockKind::Text => Some(Self::Text),
+            BlockKind::Thinking => Some(Self::Thinking),
+            BlockKind::ToolCall => Some(Self::ToolCall),
+            BlockKind::ToolResult
+            | BlockKind::ToolError
+            | BlockKind::GateResponse
+            | BlockKind::ApprovalRequest
+            | BlockKind::ApprovalDecision
+            | BlockKind::QueuedUserMessage
+            | BlockKind::QueuedRemoved
+            | BlockKind::Status
+            | BlockKind::TurnError
+            | BlockKind::TurnRetry
+            | BlockKind::ConversationConfig => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockPayload<R = BlockId> {
     Text {

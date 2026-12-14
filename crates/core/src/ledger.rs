@@ -7,7 +7,7 @@ mod streaming;
 
 pub use block::{
     ApprovalDecisionKind, Awaiting, Block, BlockId, BlockKind, BlockPayload, BlockRef, GateOutcome,
-    NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind,
+    NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind, StreamableBlockKind,
 };
 pub use conversation::{
     CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation, ObservedState,

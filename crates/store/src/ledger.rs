@@ -9,8 +9,8 @@ mod streaming;
 
 use beamshift_core::ledger::{
     Block, BlockId, CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation,
-    LedgerStore, NewBlock, ObservedState, StandingGrant, StandingMode, StreamId, StreamingDelta,
-    StreamingTail,
+    LedgerStore, NewBlock, ObservedState, StandingGrant, StandingMode, StreamId,
+    StreamableBlockKind, StreamingDelta, StreamingTail,
 };
 use beamshift_core::project::ProjectId;
 use beamshift_ledger::agency::{active_queued_count, is_prefix_settled};
@@ -286,8 +286,27 @@ impl LedgerStore for SqliteStore {
         let now = unix_millis_now()?;
         self.transact(move |tx| {
             ensure_conversation_exists(tx, id)?;
-            streaming::delete_tail(tx, id, &stream_id, block.payload.kind())?;
+            let kind = block.payload.kind();
+            let streamable_kind = StreamableBlockKind::from_block_kind(kind).ok_or_else(|| {
+                StoreError::from(LedgerError::BlockNotStreamable {
+                    block_type: kind.spelling(),
+                })
+            })?;
+            streaming::delete_tail(tx, id, &stream_id, streamable_kind)?;
             block_insert::insert_block(tx, id, &block, &[], now)
+        })
+    }
+
+    fn delete_streaming_tail(
+        &self,
+        id: ConversationId,
+        stream_id: &StreamId,
+        kind: StreamableBlockKind,
+    ) -> Result<(), Self::Error> {
+        let stream_id = stream_id.clone();
+        self.transact(move |tx| {
+            ensure_conversation_exists(tx, id)?;
+            streaming::delete_tail(tx, id, &stream_id, kind)
         })
     }
 

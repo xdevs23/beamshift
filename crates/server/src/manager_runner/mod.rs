@@ -17,7 +17,8 @@ use beamshift_agent_protocol::HarnessTurnEvent;
 use beamshift_contracts::ManagerHarnessId;
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
-    Block, BlockId, Conversation, ConversationId, LedgerStore, NewBlock, StreamId, StreamingDelta,
+    Block, BlockId, Conversation, ConversationId, LedgerStore, NewBlock, StreamId,
+    StreamableBlockKind, StreamingDelta,
 };
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::{
@@ -947,6 +948,26 @@ impl ManagerRunner {
             store.finalize_streaming_block(conv_id, &stream_id, &block)
         })
         .await
+    }
+
+    pub(super) async fn delete_tail(
+        &self,
+        conv_id: ConversationId,
+        stream_id: StreamId,
+        kind: StreamableBlockKind,
+    ) {
+        if self
+            .run_store_op(conv_id, "delete streaming tail", move |store| {
+                store.delete_streaming_tail(conv_id, &stream_id, kind)
+            })
+            .await
+            .is_some()
+        {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "deleted manager streaming tail"
+            );
+        }
     }
 
     pub(super) async fn append_blocks(

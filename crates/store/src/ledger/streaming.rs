@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_core::ledger::{
-    BlockKind, ConversationId, StreamId, StreamingDelta, StreamingKind, StreamingTail,
+    ConversationId, StreamId, StreamableBlockKind, StreamingDelta, StreamingKind, StreamingTail,
 };
 use rusqlite::{Connection, params};
 use tracing::debug;
 
 use crate::StoreError;
-use crate::ledger::LedgerError;
 use crate::ledger::rows::{execute, query_rows};
-use crate::ledger::spelling::StoredSpelling;
 
 pub fn upsert_tail(
     connection: &Connection,
@@ -85,33 +83,17 @@ pub fn delete_tail(
     connection: &Connection,
     conversation_id: ConversationId,
     stream_id: &StreamId,
-    final_kind: BlockKind,
+    kind: StreamableBlockKind,
 ) -> Result<(), StoreError> {
-    let sql = match final_kind {
-        BlockKind::Text => {
+    let sql = match kind {
+        StreamableBlockKind::Text => {
             "DELETE FROM block_streaming_text WHERE conversation_id = ?1 AND stream_key = ?2;"
         }
-        BlockKind::Thinking => {
+        StreamableBlockKind::Thinking => {
             "DELETE FROM block_streaming_thinking WHERE conversation_id = ?1 AND stream_key = ?2;"
         }
-        BlockKind::ToolCall => {
+        StreamableBlockKind::ToolCall => {
             "DELETE FROM block_streaming_tool_call WHERE conversation_id = ?1 AND stream_key = ?2;"
-        }
-        BlockKind::ToolResult
-        | BlockKind::ToolError
-        | BlockKind::GateResponse
-        | BlockKind::ApprovalRequest
-        | BlockKind::ApprovalDecision
-        | BlockKind::QueuedUserMessage
-        | BlockKind::QueuedRemoved
-        | BlockKind::Status
-        | BlockKind::TurnError
-        | BlockKind::TurnRetry
-        | BlockKind::ConversationConfig => {
-            return Err(LedgerError::BlockNotStreamable {
-                block_type: final_kind.spelling(),
-            }
-            .into());
         }
     };
     let deleted = execute(

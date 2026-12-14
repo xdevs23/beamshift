@@ -2,7 +2,7 @@
 
 use std::error::Error;
 
-use crate::ledger::block::{Block, BlockId, NewBlock};
+use crate::ledger::block::{Block, BlockId, NewBlock, StreamableBlockKind};
 use crate::ledger::conversation::{
     CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation, ObservedState,
     StandingGrant, StandingMode,
@@ -82,6 +82,13 @@ pub trait LedgerStore: Send + Sync {
         stream_id: &StreamId,
         block: &NewBlock,
     ) -> Result<BlockId, Self::Error>;
+
+    fn delete_streaming_tail(
+        &self,
+        id: ConversationId,
+        stream_id: &StreamId,
+        kind: StreamableBlockKind,
+    ) -> Result<(), Self::Error>;
 
     fn clear_streaming_tails(&self, id: ConversationId) -> Result<(), Self::Error>;
 

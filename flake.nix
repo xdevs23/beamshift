@@ -597,10 +597,10 @@
               fi
             '';
           };
-          clipboardGuestModule = { ... }: {
+          clipboardGuestModule = { lib, ... }: {
             environment.systemPackages = [ shim ];
             environment.variables = {
-              WAYLAND_DISPLAY = "beamshift";
+              WAYLAND_DISPLAY = lib.mkForce "beamshift";
               CLAUDE_CODE_NO_FLICKER = "1";
             };
             systemd.services.beamshift-vm-filesd = {

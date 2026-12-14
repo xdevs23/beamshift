@@ -479,18 +479,30 @@ fn schema_noun(tools: &[ToolExecution], plural_form: bool) -> &'static str {
     }
 }
 
-fn schema_batch_state(tools: &[ToolExecution]) -> SchemaBatchState {
-    if tools.iter().any(|t| t.status == ToolRunStatus::Running) {
-        return SchemaBatchState::Running;
+fn classify_schema_tools<'a>(
+    tools: impl IntoIterator<Item = &'a ToolExecution>,
+) -> SchemaBatchState {
+    let mut any_real_error = false;
+    let mut any_done = false;
+    for tool in tools {
+        match tool.status {
+            ToolRunStatus::Running => return SchemaBatchState::Running,
+            ToolRunStatus::Done => any_done = true,
+            ToolRunStatus::Error if !is_soft_schema_error(tool) => any_real_error = true,
+            ToolRunStatus::Error => {}
+        }
     }
-    if has_real_exploration_error(tools) {
-        return SchemaBatchState::Failed;
-    }
-    if tools.iter().any(|t| t.status == ToolRunStatus::Done) {
+    if any_real_error {
+        SchemaBatchState::Failed
+    } else if any_done {
         SchemaBatchState::Loaded
     } else {
         SchemaBatchState::NotFound
     }
+}
+
+fn schema_batch_state(tools: &[ToolExecution]) -> SchemaBatchState {
+    classify_schema_tools(tools)
 }
 
 fn step_action_verb(kind: ManagerToolKind, is_running: bool) -> &'static str {
@@ -611,13 +623,42 @@ fn build_schema_only_title(tools: &[ToolExecution]) -> String {
     }
 }
 
-fn format_exploration_parts(tools: &[ToolExecution]) -> Vec<String> {
+fn format_mixed_schema_clause(tools: &[ToolExecution]) -> Option<String> {
+    if !tools
+        .iter()
+        .any(|tool| tool.kind == ManagerToolKind::Schema)
+    {
+        return None;
+    }
+    let all_board = tools
+        .iter()
+        .filter(|tool| tool.kind == ManagerToolKind::Schema)
+        .all(is_beamshift_schema);
+    let noun = if all_board {
+        "board tools"
+    } else {
+        "MCP tools"
+    };
+    let state = classify_schema_tools(
+        tools
+            .iter()
+            .filter(|tool| tool.kind == ManagerToolKind::Schema),
+    );
+    let clause = match state {
+        SchemaBatchState::Running => format!("Loading {noun}…"),
+        SchemaBatchState::Loaded => format!("Loaded {noun}"),
+        SchemaBatchState::NotFound => format!("Checked {noun}"),
+        SchemaBatchState::Failed => format!("Failed to load {noun}"),
+    };
+    Some(clause)
+}
+
+fn format_exploration_title(tools: &[ToolExecution]) -> String {
     let mut file_reads = 0usize;
     let mut searches = 0usize;
     let mut commands = 0usize;
     let mut board_reads = 0usize;
     let mut web_lookups = 0usize;
-    let mut schemas = 0usize;
     let mut other = 0usize;
 
     for tool in tools {
@@ -627,7 +668,7 @@ fn format_exploration_parts(tools: &[ToolExecution]) -> Vec<String> {
             ManagerToolKind::Command => commands += 1,
             ManagerToolKind::BoardRead => board_reads += 1,
             ManagerToolKind::Web => web_lookups += 1,
-            ManagerToolKind::Schema => schemas += 1,
+            ManagerToolKind::Schema => {}
             ManagerToolKind::BoardWrite
             | ManagerToolKind::Edit
             | ManagerToolKind::Think
@@ -636,41 +677,49 @@ fn format_exploration_parts(tools: &[ToolExecution]) -> Vec<String> {
         }
     }
 
-    let mut parts = Vec::new();
+    let mut clauses = Vec::new();
     if file_reads > 0 {
-        parts.push(plural(file_reads, "file", "files"));
+        clauses.push(format!("Explored {}", plural(file_reads, "file", "files")));
     }
     if searches > 0 {
-        parts.push(plural(searches, "search", "searches"));
+        clauses.push(format!("Ran {}", plural(searches, "search", "searches")));
     }
     if commands > 0 {
-        parts.push(plural(commands, "command", "commands"));
+        clauses.push(format!("Ran {}", plural(commands, "command", "commands")));
     }
     if board_reads > 0 {
-        if board_reads == 1 {
-            parts.push(String::from("board"));
-        } else {
-            parts.push(format!("{board_reads} board checks"));
-        }
+        clauses.push(String::from("Checked board"));
     }
     if web_lookups > 0 {
-        parts.push(plural(web_lookups, "web lookup", "web lookups"));
+        clauses.push(String::from("Searched web"));
     }
-    if schemas > 0 {
-        let all_board = tools
-            .iter()
-            .filter(|t| t.kind == ManagerToolKind::Schema)
-            .all(is_beamshift_schema);
-        parts.push(String::from(if all_board {
-            "board tools"
-        } else {
-            "MCP tools"
-        }));
+    if let Some(schema_clause) = format_mixed_schema_clause(tools) {
+        clauses.push(schema_clause);
     }
     if other > 0 {
-        parts.push(plural(other, "item", "items"));
+        clauses.push(format!("Explored {}", plural(other, "item", "items")));
     }
-    parts
+    if clauses.is_empty() {
+        String::from("Explored")
+    } else {
+        clauses.join(" · ")
+    }
+}
+
+const fn running_header_title(kind: ManagerToolKind) -> &'static str {
+    match kind {
+        ManagerToolKind::Command => "Running…",
+        ManagerToolKind::BoardRead => "Checking…",
+        ManagerToolKind::Web => "Searching web…",
+        ManagerToolKind::Schema => "Loading…",
+        ManagerToolKind::FileRead
+        | ManagerToolKind::Search
+        | ManagerToolKind::BoardWrite
+        | ManagerToolKind::Edit
+        | ManagerToolKind::Think
+        | ManagerToolKind::Other
+        | ManagerToolKind::Unknown => "Exploring…",
+    }
 }
 
 fn build_exploration_header(tools: &[ToolExecution]) -> ExplorationHeader {
@@ -690,16 +739,17 @@ fn build_exploration_header(tools: &[ToolExecution]) -> ExplorationHeader {
             (!chip.is_empty()).then_some(chip)
         };
         return ExplorationHeader {
-            title: String::from("Exploring…"),
+            title: String::from(running_header_title(running.kind)),
             live_target,
             chips: Vec::new(),
             overflow_count: 0,
         };
     }
 
-    if tools
-        .iter()
-        .all(|tool| tool.kind == ManagerToolKind::Schema)
+    if !tools.is_empty()
+        && tools
+            .iter()
+            .all(|tool| tool.kind == ManagerToolKind::Schema)
     {
         return ExplorationHeader {
             title: build_schema_only_title(tools),
@@ -718,10 +768,9 @@ fn build_exploration_header(tools: &[ToolExecution]) -> ExplorationHeader {
         };
     }
 
-    let parts = format_exploration_parts(tools);
     let (chips, overflow_count) = collect_preview_chips(tools);
     ExplorationHeader {
-        title: format!("Explored {}", parts.join(" · ")),
+        title: format_exploration_title(tools),
         live_target: None,
         chips,
         overflow_count,
@@ -763,7 +812,7 @@ fn single_tool_title(tool: &ToolExecution) -> String {
         }
         ManagerToolKind::Web => {
             if target.is_empty() {
-                String::from("Web lookup")
+                String::from("Searched web")
             } else {
                 format!("Looked up {target}")
             }
@@ -934,7 +983,7 @@ mod tests {
         let header = build_exploration_header(&tools);
         assert_eq!(
             header.title,
-            "Explored 3 files · 1 command · board · board tools"
+            "Explored 3 files · Ran 1 command · Checked board · Loaded board tools"
         );
         assert_eq!(
             header.chips,
@@ -1036,7 +1085,152 @@ mod tests {
             ),
         ];
         let header = build_exploration_header(&running);
-        assert_eq!(header.title, "Exploring…");
+        assert_eq!(header.title, "Running…");
         assert_eq!(header.live_target.as_deref(), Some("git log -n 5"));
+    }
+
+    fn done_tool(block_id: i64, kind: ManagerToolKind, label: &str) -> ToolExecution {
+        sample_tool(
+            block_id,
+            kind,
+            label,
+            label,
+            ToolRunStatus::Done,
+            Some("ok"),
+        )
+    }
+
+    #[test]
+    fn commands_only_and_mixed_command_groups_use_ran_verb() {
+        let four_commands = vec![
+            done_tool(1, ManagerToolKind::Command, "git status"),
+            done_tool(2, ManagerToolKind::Command, "git diff"),
+            done_tool(3, ManagerToolKind::Command, "cargo check"),
+            done_tool(4, ManagerToolKind::Command, "cargo test"),
+        ];
+        let header = build_exploration_header(&four_commands);
+        assert_eq!(header.title, "Ran 4 commands");
+        assert_eq!(header.chips, vec!["git status", "git diff", "cargo check"]);
+        assert_eq!(header.overflow_count, 1);
+
+        let files_and_one_command = vec![
+            done_tool(5, ManagerToolKind::FileRead, "spine.rs"),
+            done_tool(6, ManagerToolKind::FileRead, "exploration.rs"),
+            done_tool(7, ManagerToolKind::Command, "git log -n 3"),
+        ];
+        assert_eq!(
+            build_exploration_header(&files_and_one_command).title,
+            "Explored 2 files · Ran 1 command"
+        );
+
+        let files_and_three_commands = vec![
+            done_tool(8, ManagerToolKind::FileRead, "a.rs"),
+            done_tool(9, ManagerToolKind::FileRead, "b.rs"),
+            done_tool(10, ManagerToolKind::Command, "cmd 1"),
+            done_tool(11, ManagerToolKind::Command, "cmd 2"),
+            done_tool(12, ManagerToolKind::Command, "cmd 3"),
+        ];
+        assert_eq!(
+            build_exploration_header(&files_and_three_commands).title,
+            "Explored 2 files · Ran 3 commands"
+        );
+
+        let single_command = vec![done_tool(13, ManagerToolKind::Command, "git status")];
+        assert_eq!(
+            build_exploration_header(&single_command).title,
+            "Ran git status"
+        );
+    }
+
+    #[test]
+    fn searches_web_board_and_mixed_schema_clauses_use_natural_verbs() {
+        let two_searches = vec![
+            done_tool(1, ManagerToolKind::Search, "shimmer"),
+            done_tool(2, ManagerToolKind::Search, "live-pulse"),
+        ];
+        assert_eq!(
+            build_exploration_header(&two_searches).title,
+            "Ran 2 searches"
+        );
+
+        let two_web = vec![
+            done_tool(3, ManagerToolKind::Web, "leptos"),
+            done_tool(4, ManagerToolKind::Web, "tailwind"),
+        ];
+        assert_eq!(build_exploration_header(&two_web).title, "Searched web");
+
+        let two_board = vec![
+            done_tool(5, ManagerToolKind::BoardRead, "Board overview"),
+            done_tool(6, ManagerToolKind::BoardRead, "Task #65"),
+        ];
+        assert_eq!(build_exploration_header(&two_board).title, "Checked board");
+
+        let file_and_web_and_not_found_schema = vec![
+            done_tool(7, ManagerToolKind::FileRead, "style.css"),
+            done_tool(8, ManagerToolKind::Web, "css mask"),
+            sample_tool(
+                9,
+                ManagerToolKind::Schema,
+                "instructions.md",
+                "github/instructions.md",
+                ToolRunStatus::Error,
+                Some("file does not exist"),
+            ),
+        ];
+        assert_eq!(
+            build_exploration_header(&file_and_web_and_not_found_schema).title,
+            "Explored 1 file · Searched web · Checked MCP tools"
+        );
+    }
+
+    #[test]
+    fn running_headers_match_active_tool_kind() {
+        let cases = [
+            (
+                ManagerToolKind::FileRead,
+                "style.css",
+                "crates/web/style.css",
+                "Exploring…",
+                "style.css",
+            ),
+            (
+                ManagerToolKind::Web,
+                "rust wasm",
+                "rust wasm",
+                "Searching web…",
+                "rust wasm",
+            ),
+            (
+                ManagerToolKind::BoardRead,
+                "Board overview",
+                "Board overview",
+                "Checking…",
+                "Board overview",
+            ),
+            (
+                ManagerToolKind::Schema,
+                "board_get_overview",
+                "beamshift/board_get_overview.json",
+                "Loading…",
+                "board tool schemas",
+            ),
+        ];
+
+        for (idx, (kind, label, summary, expected_title, expected_target)) in
+            cases.into_iter().enumerate()
+        {
+            let block_id = i64::try_from(idx).unwrap_or(0) + 10;
+            let running = vec![sample_tool(
+                block_id,
+                kind,
+                label,
+                summary,
+                ToolRunStatus::Running,
+                None,
+            )];
+            let header = build_exploration_header(&running);
+            assert_eq!(header.title, expected_title);
+            assert_eq!(header.live_target.as_deref(), Some(expected_target));
+        }
     }
 }

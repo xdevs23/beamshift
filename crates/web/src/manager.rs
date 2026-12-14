@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod boot_status;
 mod composer;
 mod dictate;
 mod pickers;
@@ -11,8 +12,8 @@ use std::collections::HashSet;
 use beamshift_contracts::{
     ForkManagerContinuationKind, ForkManagerContinuationRequest, ManagerBlockDto,
     ManagerCatalogResponse, ManagerConversationDto, ManagerConversationResponse, ManagerHarnessId,
-    ManagerModelDto, ManagerQueuedMessageDto, ManagerStreamingTailDto, ProjectRecord,
-    ReasoningEffortLevel, SendManagerMessageRequest, UpdateManagerSettingsRequest,
+    ManagerModelDto, ManagerQueuedMessageDto, ManagerRunStatusDto, ManagerStreamingTailDto,
+    ProjectRecord, ReasoningEffortLevel, SendManagerMessageRequest, UpdateManagerSettingsRequest,
 };
 use leptos::html::Div;
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
@@ -103,6 +104,7 @@ struct ThreadSignals {
     queued_messages: Memo<Vec<ManagerQueuedMessageDto>>,
     queued_parked_by_stop: Memo<bool>,
     is_running: Memo<bool>,
+    run_status: Memo<Option<ManagerRunStatusDto>>,
     active_working: Memo<bool>,
     has_messages: Memo<bool>,
 }
@@ -1073,6 +1075,21 @@ fn derive_thread_signals(
         thread_target.get() != ThreadTarget::NewChat
             && snapshot.with(|snap| snap.as_ref().is_some_and(|resp| resp.is_running))
     });
+    let run_status = Memo::new(move |_| {
+        let target = thread_target.get();
+        if target == ThreadTarget::NewChat {
+            return None;
+        }
+        snapshot.with(|snap| {
+            let resp = snap.as_ref()?;
+            if let ThreadTarget::Selected(cid) = target
+                && resp.active_conversation.as_ref().map(|c| c.id) != Some(cid)
+            {
+                return None;
+            }
+            resp.is_running.then(|| resp.run_status.clone()).flatten()
+        })
+    });
     let awaiting_snapshot = Memo::new(move |_| {
         let target_conv_id = match thread_target.get() {
             ThreadTarget::Selected(id) => Some(id),
@@ -1097,6 +1114,7 @@ fn derive_thread_signals(
         queued_messages,
         queued_parked_by_stop,
         is_running,
+        run_status,
         active_working,
         has_messages,
     }
@@ -1678,6 +1696,7 @@ fn ScrollableThreadPane(
         thread.blocks.track();
         thread.streaming_tails.track();
         thread.active_working.track();
+        thread.run_status.track();
         if pinned_to_bottom.get_untracked() {
             schedule_animation_frame(scroll_frame, "manager thread scroll", move || {
                 if pinned_to_bottom.try_get_untracked() == Some(true)
@@ -1763,6 +1782,7 @@ fn ScrollableThreadPane(
                             blocks=thread.blocks
                             streaming_tails=thread.streaming_tails
                             active_working=thread.active_working
+                            run_status=thread.run_status
                             project_id=thread.project_id
                             project_root=project_root
                             ui=spine_ui

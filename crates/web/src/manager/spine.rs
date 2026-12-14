@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
     ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole,
-    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory,
+    ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto,
+    ManagerToolCategory,
 };
 use leptos::html::Textarea;
 use leptos::prelude::*;
@@ -19,10 +20,11 @@ use crate::icons::{
     IconMessageSquare, IconPencil, IconShield, IconStop,
 };
 use crate::manager::COPY_FEEDBACK_MS;
+use crate::manager::boot_status::{format_run_detail, format_stage_label};
 use crate::manager::tool_view::{
     BranchedToolCard, ExpandKey, MilestoneToolRow, ToolExecution, ToolRunStatus, is_expanded,
     rotating_chevron_class, running_spine_dot_node, spine_item_class, toggle_expand,
-    truncate_chars,
+    truncate_chars, working_spine_dot_node,
 };
 use crate::markdown::{render_markdown, render_markdown_prose};
 use crate::styles::{BTN, BTN_PRIMARY, POP_SHEET};
@@ -129,6 +131,7 @@ pub fn ManagerThreadView(
     blocks: Memo<Vec<ManagerBlockDto>>,
     streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
     active_working: Memo<bool>,
+    run_status: Memo<Option<ManagerRunStatusDto>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
     ui: SpineUiState,
@@ -152,6 +155,7 @@ pub fn ManagerThreadView(
                     turn_key=turn_key
                     turns=turns
                     active_working=active_working
+                    run_status=run_status
                     project_id=project_id
                     project_root=project_root
                     ui=ui
@@ -160,7 +164,7 @@ pub fn ManagerThreadView(
             </For>
             <Show when=move || show_standalone_working.get()>
                 <div class="pr-8 max-md:pr-7 min-w-0">
-                    <WorkingSpineRow />
+                    <WorkingSpineRow run_status=run_status />
                 </div>
             </Show>
         </div>
@@ -168,14 +172,31 @@ pub fn ManagerThreadView(
 }
 
 #[component]
-fn WorkingSpineRow() -> impl IntoView {
+fn WorkingSpineRow(run_status: Memo<Option<ManagerRunStatusDto>>) -> impl IntoView {
+    let progress_bps = Memo::new(move |_| {
+        run_status.with(|status| status.as_ref().and_then(|item| item.progress_bps))
+    });
+    let label = Memo::new(move |_| run_status.with(|status| format_stage_label(status.as_ref())));
+    let detail = Memo::new(move |_| run_status.with(|status| format_run_detail(status.as_ref())));
+
     view! {
         <div class=spine_item_class(false)>
-            {running_spine_dot_node()}
-            <div class="min-h-[34px] px-2 pl-1.5 flex items-center gap-2 min-w-0">
+            {working_spine_dot_node(progress_bps, label)}
+            <div class="min-h-[34px] px-2 pl-1.5 py-1.5 flex flex-col justify-center gap-0.5 min-w-0">
                 <span class=SHIMMER_LABEL_CLASS>
-                    "Working…"
+                    {move || label.get()}
                 </span>
+                <span class="sr-only" role="status" aria-live="polite">
+                    {move || label.get()}
+                </span>
+                <Show when=move || detail.with(Option::is_some)>
+                    <span
+                        class="text-[11.5px] leading-[1.35] text-text-muted/85 font-mono tabular-nums truncate"
+                        title=move || detail.get().unwrap_or_default()
+                    >
+                        {move || detail.get().unwrap_or_default()}
+                    </span>
+                </Show>
             </div>
         </div>
     }
@@ -205,6 +226,7 @@ fn KeyedTurnSlot(
     turn_key: String,
     turns: Memo<Vec<TurnItem>>,
     active_working: Memo<bool>,
+    run_status: Memo<Option<ManagerRunStatusDto>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
     ui: SpineUiState,
@@ -259,6 +281,7 @@ fn KeyedTurnSlot(
                         segments=segments
                         copy_text=copy_text
                         show_working=show_inline_working
+                        run_status=run_status
                         project_id=project_id
                         project_root=project_root
                         ui=ui
@@ -509,6 +532,7 @@ fn AssistantTurnItem(
     segments: Vec<AssistantSegment>,
     copy_text: String,
     show_working: Memo<bool>,
+    run_status: Memo<Option<ManagerRunStatusDto>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
     ui: SpineUiState,
@@ -598,6 +622,7 @@ fn AssistantTurnItem(
                                 <SpineRun
                                     nodes=nodes
                                     show_trailing_working=is_last.then_some(show_working)
+                                    run_status=run_status
                                     expanded=ui.expanded
                                     project_id=project_id
                                     project_root=project_root
@@ -616,7 +641,7 @@ fn AssistantTurnItem(
                     .collect_view()}
                 <Show when=move || !ends_with_spine && show_working.get()>
                     <div class="flex flex-col gap-2 min-w-0 pr-8 max-md:pr-7">
-                        <WorkingSpineRow />
+                        <WorkingSpineRow run_status=run_status />
                     </div>
                 </Show>
             </div>
@@ -628,6 +653,7 @@ fn AssistantTurnItem(
 fn SpineRun(
     nodes: Vec<SpineNode>,
     show_trailing_working: Option<Memo<bool>>,
+    run_status: Memo<Option<ManagerRunStatusDto>>,
     expanded: RwSignal<HashSet<ExpandKey>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
@@ -705,7 +731,7 @@ fn SpineRun(
             {show_trailing_working.map(|show| {
                 view! {
                     <Show when=move || show.get()>
-                        <WorkingSpineRow />
+                        <WorkingSpineRow run_status=run_status />
                     </Show>
                 }
             })}

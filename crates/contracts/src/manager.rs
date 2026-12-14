@@ -278,6 +278,91 @@ pub struct ManagerConversationDto {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerRunStage {
+    Preparing,
+    BuildingVm,
+    LaunchingVm,
+    WaitingForAgent,
+    StartingHarness,
+    Working,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ManagerRunStage {
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Preparing => 1,
+            Self::BuildingVm => 2,
+            Self::LaunchingVm => 3,
+            Self::WaitingForAgent => 4,
+            Self::StartingHarness => 5,
+            Self::Working => 6,
+        }
+    }
+
+    #[must_use]
+    pub const fn cold_boot_progress_bps(self) -> Option<u16> {
+        match self {
+            Self::Unknown => None,
+            Self::Preparing => Some(1_000),
+            Self::BuildingVm => Some(1_400),
+            Self::LaunchingVm => Some(7_400),
+            Self::WaitingForAgent => Some(8_600),
+            Self::StartingHarness => Some(9_400),
+            Self::Working => Some(ManagerRunStatusDto::MAX_PROGRESS_BPS),
+        }
+    }
+
+    #[must_use]
+    pub fn building_vm_progress_bps(sub_bps: u16) -> u16 {
+        const MIN: u16 = 1_400;
+        const MAX: u16 = 6_800;
+        let span = u32::from(MAX - MIN);
+        let max_bps = u32::from(ManagerRunStatusDto::MAX_PROGRESS_BPS);
+        let clamped = u32::from(sub_bps.min(ManagerRunStatusDto::MAX_PROGRESS_BPS));
+        let offset = (clamped * span) / max_bps;
+        MIN + u16::try_from(offset).unwrap_or(MAX - MIN)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerNixProgressDto {
+    pub builds_done: u64,
+    pub builds_expected: u64,
+    pub copies_done: u64,
+    pub copies_expected: u64,
+    pub download_done_bytes: u64,
+    pub download_expected_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_derivation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_phase: Option<String>,
+    #[serde(default)]
+    pub querying: bool,
+    #[serde(default)]
+    pub fetching: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerRunStatusDto {
+    pub stage: ManagerRunStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<ManagerHarnessId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nix: Option<ManagerNixProgressDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_bps: Option<u16>,
+}
+
+impl ManagerRunStatusDto {
+    pub const MAX_PROGRESS_BPS: u16 = 10_000;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerConversationResponse {
     pub conversations: Vec<ManagerConversationDto>,
@@ -288,6 +373,8 @@ pub struct ManagerConversationResponse {
     pub queued_parked_by_stop: bool,
     pub settings: Option<ManagerConversationSettingsDto>,
     pub is_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_status: Option<ManagerRunStatusDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

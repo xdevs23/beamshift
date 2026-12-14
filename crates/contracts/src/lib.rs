@@ -23,10 +23,11 @@ pub use manager::{
     ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,
     ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCatalogResponse,
     ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
-    ManagerHarnessDto, ManagerHarnessId, ManagerModelDto, ManagerQueuedMessageDto, ManagerRole,
-    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory,
-    ManagerToolPresentationDto, ReasoningEffortLevel, SendManagerMessageRequest,
-    SendManagerMessageResponse, StopManagerConversationResponse, UpdateManagerSettingsRequest,
+    ManagerHarnessDto, ManagerHarnessId, ManagerModelDto, ManagerNixProgressDto,
+    ManagerQueuedMessageDto, ManagerRole, ManagerRunStage, ManagerRunStatusDto, ManagerStatusKind,
+    ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory, ManagerToolPresentationDto,
+    ReasoningEffortLevel, SendManagerMessageRequest, SendManagerMessageResponse,
+    StopManagerConversationResponse, UpdateManagerSettingsRequest,
 };
 
 // Product contract: bumped whenever wire messages change incompatibly between server and web client.

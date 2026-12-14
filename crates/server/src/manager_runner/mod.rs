@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::HarnessTurnEvent;
-use beamshift_contracts::ManagerHarnessId;
+use beamshift_contracts::{
+    ManagerHarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto,
+};
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::harness_consent::HarnessConsentStore;
 use beamshift_core::ledger::{
@@ -41,7 +43,7 @@ use uuid::Uuid;
 use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
 use crate::bus::ChangeHub;
 use crate::manager_catalog::{filter_allowed_models, harness_to_catalog};
-use crate::manager_vm::{ManagerVmLease, ManagerVmLeaseError, ManagerVmPool};
+use crate::manager_vm::{BootStatusSink, ManagerVmLease, ManagerVmLeaseError, ManagerVmPool};
 
 use error::ManagerRunnerError;
 use events::CANCELLED_TOOL_ERROR;
@@ -53,12 +55,15 @@ use session::native_pi_fork_source;
 
 const RESTART_INTERRUPTED_TOOL_ERROR: &str = "Interrupted by server restart.";
 const PANICKED_TURN_ERROR: &str = "Manager turn terminated unexpectedly.";
+const NIX_DOWNLOAD_QUANTIZE_BYTES: u64 = 1024 * 1024;
 
 struct ActiveTurnHandle {
     turn_id: TurnId,
     harness: Option<CatalogHarness>,
     peer_id: Option<Uuid>,
     turn_accepted: bool,
+    did_cold_boot: bool,
+    run_status: Option<ManagerRunStatusDto>,
     cancel: CancellationToken,
     cancel_sent: bool,
     done_rx: watch::Receiver<bool>,
@@ -232,6 +237,13 @@ impl ManagerRunner {
             || lock_unpoison(&self.pending_wakes).contains(&conv_id)
     }
 
+    #[must_use]
+    pub fn run_status(&self, conv_id: ConversationId) -> Option<ManagerRunStatusDto> {
+        lock_unpoison(&self.active_turns)
+            .get(&conv_id)
+            .and_then(|handle| handle.run_status.clone())
+    }
+
     pub async fn stop_and_commit<T, Fut>(
         &self,
         conv_id: ConversationId,
@@ -364,6 +376,8 @@ impl ManagerRunner {
                         harness: None,
                         peer_id: None,
                         turn_accepted: false,
+                        did_cold_boot: false,
+                        run_status: Some(preparing_session_status()),
                         cancel: turn_cancel.clone(),
                         cancel_sent: false,
                         done_rx,
@@ -721,14 +735,9 @@ impl ManagerRunner {
             }
         };
 
-        {
-            let mut guard = lock_unpoison(&self.active_turns);
-            if let Some(handle) = guard
-                .get_mut(&conv_id)
-                .filter(|handle| handle.turn_id == *turn_id)
-            {
-                handle.turn_accepted = true;
-            }
+        let status_changed = mark_turn_accepted(&self.active_turns, conv_id, turn_id);
+        if status_changed {
+            self.bus.push(ChangeTopic::Ledger);
         }
 
         let state = self
@@ -760,12 +769,32 @@ impl ManagerRunner {
         }
     }
 
+    fn set_run_status(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        status: ManagerRunStatusDto,
+    ) {
+        apply_run_status_update(&self.active_turns, &self.bus, conv_id, turn_id, status);
+    }
+
+    fn make_boot_status_sink(&self, conv_id: ConversationId, turn_id: &TurnId) -> BootStatusSink {
+        let active_turns = Arc::clone(&self.active_turns);
+        let bus = Arc::clone(&self.bus);
+        let turn_id = turn_id.clone();
+        Arc::new(move |status| {
+            apply_run_status_update(&active_turns, &bus, conv_id, &turn_id, status);
+        })
+    }
+
     async fn acquire_turn_vm(
         &self,
         conv_id: ConversationId,
+        turn_id: &TurnId,
         ctx: &TurnContext,
         turn_cancel: &CancellationToken,
     ) -> Result<ManagerVmLease, ManagerRunnerError> {
+        let status_sink = self.make_boot_status_sink(conv_id, turn_id);
         self.manager_vms
             .acquire_vm(
                 conv_id,
@@ -773,6 +802,7 @@ impl ManagerRunner {
                 ctx.git_dir.as_deref(),
                 ctx.project_dir.as_deref(),
                 turn_cancel,
+                Some(status_sink),
             )
             .await
             .map_err(|source| match source {
@@ -811,6 +841,7 @@ impl ManagerRunner {
         turn_id: &TurnId,
         turn_cancel: &CancellationToken,
     ) -> Result<Option<StartedTurn>, ManagerRunnerError> {
+        self.set_run_status(conv_id, turn_id, preparing_session_status());
         let Some(ctx) = self.load_turn_context(conv_id).await? else {
             return Ok(None);
         };
@@ -830,7 +861,9 @@ impl ManagerRunner {
             return Err(ManagerRunnerError::Cancelled);
         }
 
-        let lease = self.acquire_turn_vm(conv_id, &ctx, turn_cancel).await?;
+        let lease = self
+            .acquire_turn_vm(conv_id, turn_id, &ctx, turn_cancel)
+            .await?;
         self.bind_turn_peer_and_vm(conv_id, turn_id, &ctx, &config, &lease)
             .await;
         if turn_cancel.is_cancelled() {
@@ -839,6 +872,7 @@ impl ManagerRunner {
         self.verify_harness_allowed(config.harness, config.catalog_harness)
             .await?;
 
+        self.set_run_status(conv_id, turn_id, starting_harness_status(config.harness));
         let prepared = match self
             .ensure_peer_session(&ctx, &config, &lease, copied_fork_session, turn_cancel)
             .await
@@ -1086,6 +1120,16 @@ impl ManagerRunner {
         .unwrap_or(false)
     }
 
+    fn clear_accepted_run_status(&self, conv_id: ConversationId) {
+        let mut guard = lock_unpoison(&self.active_turns);
+        if let Some(handle) = guard
+            .get_mut(&conv_id)
+            .filter(|handle| handle.turn_accepted)
+        {
+            handle.run_status = None;
+        }
+    }
+
     pub(super) async fn upsert_tail(&self, conv_id: ConversationId, delta: StreamingDelta) {
         if self
             .run_store_op(conv_id, "upsert streaming tail", move |store| {
@@ -1094,6 +1138,7 @@ impl ManagerRunner {
             .await
             .is_some()
         {
+            self.clear_accepted_run_status(conv_id);
             debug!(
                 conversation_id = conv_id.as_i64(),
                 "upserted manager streaming tail"
@@ -1107,10 +1152,15 @@ impl ManagerRunner {
         stream_id: StreamId,
         block: NewBlock,
     ) -> Option<BlockId> {
-        self.run_store_op(conv_id, "finalize streaming block", move |store| {
-            store.finalize_streaming_block(conv_id, &stream_id, &block)
-        })
-        .await
+        let block_id = self
+            .run_store_op(conv_id, "finalize streaming block", move |store| {
+                store.finalize_streaming_block(conv_id, &stream_id, &block)
+            })
+            .await;
+        if block_id.is_some() {
+            self.clear_accepted_run_status(conv_id);
+        }
+        block_id
     }
 
     pub(super) async fn delete_tail(
@@ -1139,13 +1189,17 @@ impl ManagerRunner {
         batch: Vec<NewBlock>,
     ) -> Result<Vec<BlockId>, ManagerRunnerError> {
         let store = Arc::clone(&self.store);
-        task::spawn_blocking(move || store.append_blocks(conv_id, &batch))
+        let ids = task::spawn_blocking(move || store.append_blocks(conv_id, &batch))
             .await
             .map_err(|source| ManagerRunnerError::BlockingTask {
                 operation: "append blocks",
                 source,
             })?
-            .map_err(|source| ManagerRunnerError::AppendBlocks { source })
+            .map_err(|source| ManagerRunnerError::AppendBlocks { source })?;
+        if !ids.is_empty() {
+            self.clear_accepted_run_status(conv_id);
+        }
+        Ok(ids)
     }
 
     pub(super) async fn clear_streaming_tails(&self, conv_id: ConversationId) {
@@ -1235,6 +1289,146 @@ fn manager_harness_matches(
     harness_to_catalog(harness).is_ok_and(matches_harness)
 }
 
+fn preparing_session_status() -> ManagerRunStatusDto {
+    ManagerRunStatusDto {
+        stage: ManagerRunStage::Preparing,
+        harness: None,
+        nix: None,
+        progress_bps: None,
+    }
+}
+
+fn starting_harness_status(harness: ManagerHarnessId) -> ManagerRunStatusDto {
+    ManagerRunStatusDto {
+        stage: ManagerRunStage::StartingHarness,
+        harness: Some(harness),
+        nix: None,
+        progress_bps: None,
+    }
+}
+
+fn working_after_cold_boot_status() -> ManagerRunStatusDto {
+    ManagerRunStatusDto {
+        stage: ManagerRunStage::Working,
+        harness: None,
+        nix: None,
+        progress_bps: ManagerRunStage::Working.cold_boot_progress_bps(),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NixPushKey<'a> {
+    builds_done: u64,
+    builds_expected: u64,
+    copies_done: u64,
+    copies_expected: u64,
+    download_mib: u64,
+    download_expected_mib: u64,
+    download_complete: bool,
+    active_derivation: Option<&'a str>,
+    active_phase: Option<&'a str>,
+    querying: bool,
+    fetching: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RunStatusPushKey<'a> {
+    stage: ManagerRunStage,
+    harness: Option<ManagerHarnessId>,
+    progress_pct: Option<u16>,
+    nix: Option<NixPushKey<'a>>,
+}
+
+fn nix_push_key(nix: &ManagerNixProgressDto) -> NixPushKey<'_> {
+    NixPushKey {
+        builds_done: nix.builds_done,
+        builds_expected: nix.builds_expected,
+        copies_done: nix.copies_done,
+        copies_expected: nix.copies_expected,
+        download_mib: nix.download_done_bytes / NIX_DOWNLOAD_QUANTIZE_BYTES,
+        download_expected_mib: nix.download_expected_bytes / NIX_DOWNLOAD_QUANTIZE_BYTES,
+        download_complete: nix.download_expected_bytes > 0
+            && nix.download_done_bytes >= nix.download_expected_bytes,
+        active_derivation: nix.active_derivation.as_deref(),
+        active_phase: nix.active_phase.as_deref(),
+        querying: nix.querying,
+        fetching: nix.fetching,
+    }
+}
+
+fn status_push_key(status: &ManagerRunStatusDto) -> RunStatusPushKey<'_> {
+    RunStatusPushKey {
+        stage: status.stage,
+        harness: status.harness,
+        progress_pct: status.progress_bps.map(|bps| bps / 100),
+        nix: status.nix.as_ref().map(nix_push_key),
+    }
+}
+
+fn mark_turn_accepted(
+    active_turns: &StdMutex<HashMap<ConversationId, ActiveTurnHandle>>,
+    conv_id: ConversationId,
+    turn_id: &TurnId,
+) -> bool {
+    let mut guard = lock_unpoison(active_turns);
+    let Some(handle) = guard
+        .get_mut(&conv_id)
+        .filter(|handle| handle.turn_id == *turn_id)
+    else {
+        return false;
+    };
+    handle.turn_accepted = true;
+    let next_status = handle.did_cold_boot.then(working_after_cold_boot_status);
+    let changed = handle.run_status != next_status;
+    handle.run_status = next_status;
+    changed
+}
+
+fn apply_run_status_update(
+    active_turns: &StdMutex<HashMap<ConversationId, ActiveTurnHandle>>,
+    bus: &ChangeHub,
+    conv_id: ConversationId,
+    turn_id: &TurnId,
+    mut next: ManagerRunStatusDto,
+) {
+    let should_push = {
+        let mut guard = lock_unpoison(active_turns);
+        let Some(handle) = guard
+            .get_mut(&conv_id)
+            .filter(|handle| handle.turn_id == *turn_id && !handle.turn_accepted)
+        else {
+            return;
+        };
+        if next.progress_bps.is_some() {
+            handle.did_cold_boot = true;
+        } else if handle.did_cold_boot {
+            next.progress_bps = next.stage.cold_boot_progress_bps();
+        }
+        let should_push = match &handle.run_status {
+            Some(prev) => {
+                if next.stage.rank() < prev.stage.rank() {
+                    return;
+                }
+                if let (Some(prev_bps), Some(next_bps)) = (prev.progress_bps, next.progress_bps)
+                    && next_bps < prev_bps
+                {
+                    next.progress_bps = Some(prev_bps);
+                }
+                if *prev == next {
+                    return;
+                }
+                status_push_key(prev) != status_push_key(&next)
+            }
+            None => true,
+        };
+        handle.run_status = Some(next);
+        should_push
+    };
+    if should_push {
+        bus.push(ChangeTopic::Ledger);
+    }
+}
+
 fn remove_active_turn_if_matching(
     active_turns: &StdMutex<HashMap<ConversationId, ActiveTurnHandle>>,
     conv_id: ConversationId,
@@ -1274,5 +1468,251 @@ impl Drop for ActiveTurnGuard {
                 "removed active manager turn handle on drop"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+
+    use beamshift_contracts::{
+        ManagerHarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto,
+    };
+    use beamshift_core::ledger::ConversationId;
+    use beamshift_core::manager_session::TurnId;
+    use tokio::sync::watch;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::bus::ChangeHub;
+
+    use super::{
+        ActiveTurnHandle, NIX_DOWNLOAD_QUANTIZE_BYTES, apply_run_status_update, mark_turn_accepted,
+        preparing_session_status, starting_harness_status,
+    };
+
+    fn make_active_turn(turn_id: &TurnId) -> (ActiveTurnHandle, watch::Sender<bool>) {
+        let (done_tx, done_rx) = watch::channel(false);
+        (
+            ActiveTurnHandle {
+                turn_id: turn_id.clone(),
+                harness: None,
+                peer_id: None,
+                turn_accepted: false,
+                did_cold_boot: false,
+                run_status: Some(preparing_session_status()),
+                cancel: CancellationToken::new(),
+                cancel_sent: false,
+                done_rx,
+            },
+            done_tx,
+        )
+    }
+
+    #[test]
+    fn run_status_updates_quantize_on_data_without_timers() {
+        let conv_id = ConversationId::new(7);
+        let turn_id = TurnId::new(String::from("turn-1"));
+        let (handle, done_tx) = make_active_turn(&turn_id);
+        let turns = StdMutex::new(HashMap::from([(conv_id, handle)]));
+        let (bus, tabs_signal) = ChangeHub::new();
+        let (mut rx, attach) = bus.attach(None);
+        assert_eq!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { count: 0 }
+        );
+
+        apply_run_status_update(&turns, &bus, conv_id, &turn_id, preparing_session_status());
+        assert!(rx.try_recv().is_err());
+
+        apply_run_status_update(
+            &turns,
+            &bus,
+            conv_id,
+            &turn_id,
+            ManagerRunStatusDto {
+                stage: ManagerRunStage::BuildingVm,
+                harness: None,
+                nix: Some(ManagerNixProgressDto {
+                    download_done_bytes: 2 * NIX_DOWNLOAD_QUANTIZE_BYTES,
+                    download_expected_bytes: 10 * NIX_DOWNLOAD_QUANTIZE_BYTES,
+                    ..ManagerNixProgressDto::default()
+                }),
+                progress_bps: Some(2_010),
+            },
+        );
+        assert!(rx.try_recv().is_ok());
+
+        apply_run_status_update(
+            &turns,
+            &bus,
+            conv_id,
+            &turn_id,
+            ManagerRunStatusDto {
+                stage: ManagerRunStage::BuildingVm,
+                harness: None,
+                nix: Some(ManagerNixProgressDto {
+                    download_done_bytes: 2 * NIX_DOWNLOAD_QUANTIZE_BYTES + 4_096,
+                    download_expected_bytes: 10 * NIX_DOWNLOAD_QUANTIZE_BYTES,
+                    ..ManagerNixProgressDto::default()
+                }),
+                progress_bps: Some(2_040),
+            },
+        );
+        assert!(rx.try_recv().is_err());
+
+        apply_run_status_update(
+            &turns,
+            &bus,
+            conv_id,
+            &turn_id,
+            ManagerRunStatusDto {
+                stage: ManagerRunStage::BuildingVm,
+                harness: None,
+                nix: Some(ManagerNixProgressDto {
+                    builds_done: 1,
+                    builds_expected: 3,
+                    download_done_bytes: 3 * NIX_DOWNLOAD_QUANTIZE_BYTES,
+                    download_expected_bytes: 10 * NIX_DOWNLOAD_QUANTIZE_BYTES,
+                    active_derivation: Some(String::from("beamshift-vm")),
+                    active_phase: Some(String::from("buildPhase")),
+                    ..ManagerNixProgressDto::default()
+                }),
+                progress_bps: Some(3_000),
+            },
+        );
+        assert!(rx.try_recv().is_ok());
+        assert!(!done_tx.is_closed());
+        drop(tabs_signal);
+    }
+
+    #[test]
+    fn cold_boot_status_enforces_monotonic_stages_and_holds_full_progress_on_accept() {
+        let conv_id = ConversationId::new(9);
+        let turn_id = TurnId::new(String::from("turn-cold"));
+        let (handle, done_tx) = make_active_turn(&turn_id);
+        let turns = StdMutex::new(HashMap::from([(conv_id, handle)]));
+        let (bus, tabs_signal) = ChangeHub::new();
+        let (mut rx, attach) = bus.attach(None);
+        assert_eq!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { count: 0 }
+        );
+
+        apply_run_status_update(
+            &turns,
+            &bus,
+            conv_id,
+            &turn_id,
+            ManagerRunStatusDto {
+                stage: ManagerRunStage::LaunchingVm,
+                harness: None,
+                nix: None,
+                progress_bps: ManagerRunStage::LaunchingVm.cold_boot_progress_bps(),
+            },
+        );
+        assert!(rx.try_recv().is_ok());
+
+        apply_run_status_update(
+            &turns,
+            &bus,
+            conv_id,
+            &turn_id,
+            ManagerRunStatusDto {
+                stage: ManagerRunStage::BuildingVm,
+                harness: None,
+                nix: Some(ManagerNixProgressDto::default()),
+                progress_bps: Some(5_000),
+            },
+        );
+        assert!(rx.try_recv().is_err());
+
+        apply_run_status_update(
+            &turns,
+            &bus,
+            conv_id,
+            &turn_id,
+            starting_harness_status(ManagerHarnessId::Pi),
+        );
+        assert!(rx.try_recv().is_ok());
+        {
+            let guard = beamshift_actor::lock_unpoison(&turns);
+            let stored = guard
+                .get(&conv_id)
+                .and_then(|item| item.run_status.as_ref());
+            assert_eq!(
+                stored.map(|item| (item.stage, item.harness, item.progress_bps)),
+                Some((
+                    ManagerRunStage::StartingHarness,
+                    Some(ManagerHarnessId::Pi),
+                    ManagerRunStage::StartingHarness.cold_boot_progress_bps(),
+                ))
+            );
+        }
+
+        assert!(mark_turn_accepted(&turns, conv_id, &turn_id));
+        {
+            let guard = beamshift_actor::lock_unpoison(&turns);
+            let stored = guard
+                .get(&conv_id)
+                .and_then(|item| item.run_status.as_ref());
+            assert_eq!(
+                stored.map(|item| (item.stage, item.progress_bps)),
+                Some((
+                    ManagerRunStage::Working,
+                    Some(ManagerRunStatusDto::MAX_PROGRESS_BPS),
+                ))
+            );
+        }
+        assert!(!done_tx.is_closed());
+        drop(tabs_signal);
+    }
+
+    #[test]
+    fn warm_vm_turns_omit_progress_bps_and_clear_status_on_accept() {
+        let conv_id = ConversationId::new(8);
+        let turn_id = TurnId::new(String::from("turn-warm"));
+        let (handle, done_tx) = make_active_turn(&turn_id);
+        let turns = StdMutex::new(HashMap::from([(conv_id, handle)]));
+        let (bus, tabs_signal) = ChangeHub::new();
+        let (mut rx, attach) = bus.attach(None);
+        assert_eq!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { count: 0 }
+        );
+
+        apply_run_status_update(
+            &turns,
+            &bus,
+            conv_id,
+            &turn_id,
+            starting_harness_status(ManagerHarnessId::Cc),
+        );
+        assert!(rx.try_recv().is_ok());
+        {
+            let guard = beamshift_actor::lock_unpoison(&turns);
+            let stored = guard
+                .get(&conv_id)
+                .and_then(|item| item.run_status.as_ref());
+            assert_eq!(
+                stored.map(|item| (item.stage, item.harness, item.progress_bps)),
+                Some((
+                    ManagerRunStage::StartingHarness,
+                    Some(ManagerHarnessId::Cc),
+                    None,
+                ))
+            );
+        }
+
+        assert!(mark_turn_accepted(&turns, conv_id, &turn_id));
+        {
+            let guard = beamshift_actor::lock_unpoison(&turns);
+            let stored = guard
+                .get(&conv_id)
+                .and_then(|item| item.run_status.as_ref());
+            assert_eq!(stored, None);
+        }
+        assert!(!done_tx.is_closed());
+        drop(tabs_signal);
     }
 }

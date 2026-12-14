@@ -270,67 +270,73 @@ pub async fn get_conversation(
     let project_id = ProjectId::new(project_id);
     let requested_conversation_id = query.conversation_id;
     let manager_runner = Arc::clone(&context.manager_runner);
-    let response =
-        run_storage(&context.store, move |store| {
-            ensure_project_exists(store, &project_id)?;
-            let conversations = store
-                .list_conversations(&project_id)
-                .map_err(|err| ManagerApiError::from_store(&err))?;
-            let active = match requested_conversation_id {
-                Some(requested_id) => conversations
-                    .iter()
-                    .find(|conv| conv.id.as_i64() == requested_id)
-                    .cloned()
-                    .ok_or(ManagerApiError::ConversationNotFound { id: requested_id })
-                    .map(Some)?,
-                None => conversations.last().cloned(),
-            };
-            let (
-                blocks,
-                streaming_tails,
-                queued_messages,
-                queued_parked_by_stop,
-                settings,
-                is_running,
-            ) = match &active {
-                Some(conv) => {
-                    let raw_blocks = store
-                        .list_blocks(conv.id)
-                        .map_err(|err| ManagerApiError::from_store(&err))?;
-                    let raw_tails = store
-                        .list_streaming_tails(conv.id)
-                        .map_err(|err| ManagerApiError::from_store(&err))?;
-                    let running = !raw_tails.is_empty() || manager_runner.is_running(conv.id);
-                    let settings = active_conversation_config(&raw_blocks).map(config_to_dto);
-                    let queued = queued_state(conv, &raw_blocks);
-                    let queued_messages =
-                        queued.records().iter().map(queued_record_to_dto).collect();
-                    let queued_parked_by_stop = queued.is_parked_by_stop();
-                    let visible_blocks = blocks_to_dtos(raw_blocks);
-                    let tails = raw_tails.into_iter().map(streaming_tail_to_dto).collect();
-                    (
-                        visible_blocks,
-                        tails,
-                        queued_messages,
-                        queued_parked_by_stop,
-                        settings,
-                        running,
-                    )
-                }
-                None => (Vec::new(), Vec::new(), Vec::new(), false, None, false),
-            };
-            Ok(ManagerConversationResponse {
-                conversations: conversations.into_iter().map(conversation_to_dto).collect(),
-                active_conversation: active.map(conversation_to_dto),
-                blocks,
-                streaming_tails,
-                queued_messages,
-                queued_parked_by_stop,
-                settings,
-                is_running,
-            })
+    let response = run_storage(&context.store, move |store| {
+        ensure_project_exists(store, &project_id)?;
+        let conversations = store
+            .list_conversations(&project_id)
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let active = match requested_conversation_id {
+            Some(requested_id) => conversations
+                .iter()
+                .find(|conv| conv.id.as_i64() == requested_id)
+                .cloned()
+                .ok_or(ManagerApiError::ConversationNotFound { id: requested_id })
+                .map(Some)?,
+            None => conversations.last().cloned(),
+        };
+        let (
+            blocks,
+            streaming_tails,
+            queued_messages,
+            queued_parked_by_stop,
+            settings,
+            is_running,
+            run_status,
+        ) = match &active {
+            Some(conv) => {
+                let raw_blocks = store
+                    .list_blocks(conv.id)
+                    .map_err(|err| ManagerApiError::from_store(&err))?;
+                let raw_tails = store
+                    .list_streaming_tails(conv.id)
+                    .map_err(|err| ManagerApiError::from_store(&err))?;
+                let running = !raw_tails.is_empty() || manager_runner.is_running(conv.id);
+                let run_status = if running {
+                    manager_runner.run_status(conv.id)
+                } else {
+                    None
+                };
+                let settings = active_conversation_config(&raw_blocks).map(config_to_dto);
+                let queued = queued_state(conv, &raw_blocks);
+                let queued_messages = queued.records().iter().map(queued_record_to_dto).collect();
+                let queued_parked_by_stop = queued.is_parked_by_stop();
+                let visible_blocks = blocks_to_dtos(raw_blocks);
+                let tails = raw_tails.into_iter().map(streaming_tail_to_dto).collect();
+                (
+                    visible_blocks,
+                    tails,
+                    queued_messages,
+                    queued_parked_by_stop,
+                    settings,
+                    running,
+                    run_status,
+                )
+            }
+            None => (Vec::new(), Vec::new(), Vec::new(), false, None, false, None),
+        };
+        Ok(ManagerConversationResponse {
+            conversations: conversations.into_iter().map(conversation_to_dto).collect(),
+            active_conversation: active.map(conversation_to_dto),
+            blocks,
+            streaming_tails,
+            queued_messages,
+            queued_parked_by_stop,
+            settings,
+            is_running,
+            run_status,
         })
-        .await?;
+    })
+    .await?;
 
     Ok(Json(response))
 }

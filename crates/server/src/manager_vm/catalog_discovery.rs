@@ -488,6 +488,7 @@ impl ManagerVmPool {
                 &mut child,
                 &mut stderr_drain,
                 cancel,
+                None,
             )
             .await
         {

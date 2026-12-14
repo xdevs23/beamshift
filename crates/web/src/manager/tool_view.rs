@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use beamshift_contracts::ManagerToolCategory;
+use beamshift_contracts::{ManagerRunStatusDto, ManagerToolCategory};
 use leptos::prelude::*;
 use serde_json::Value;
 
@@ -10,7 +10,10 @@ use crate::icons::{
     IconAlertCircle, IconArrowUpRight, IconBraces, IconCheck, IconChevronRight, IconCircleCheck,
     IconColumns, IconFileText, IconPlay, IconQuote, IconTerminal,
 };
+use crate::manager::boot_status::progress_percent;
 use crate::markdown::{render_inline_markdown, safe_project_file_href};
+
+const SPINE_LIVE_RING_CLASS: &str = "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-live-bg shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--live)_34%,transparent)] flex-none";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExpandKey {
@@ -615,11 +618,39 @@ fn milestone_node_icon(is_error: bool) -> AnyView {
 
 pub fn running_spine_dot_node() -> impl IntoView {
     view! {
-        <span
-            class="mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-live-bg shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--live)_34%,transparent)] flex-none"
-            aria-hidden="true"
-        >
+        <span class=SPINE_LIVE_RING_CLASS aria-hidden="true">
             <span class="w-[7px] h-[7px] rounded-full bg-live motion-safe:animate-live-pulse"></span>
+        </span>
+    }
+}
+
+pub fn working_spine_dot_node(
+    progress_bps: Memo<Option<u16>>,
+    label: Memo<String>,
+) -> impl IntoView {
+    let dot_size = move || {
+        let bps = progress_bps
+            .get()
+            .unwrap_or(0)
+            .min(ManagerRunStatusDto::MAX_PROGRESS_BPS);
+        let px = 7.0 + (f64::from(bps) / f64::from(ManagerRunStatusDto::MAX_PROGRESS_BPS)) * 11.0;
+        format!("{px:.2}px")
+    };
+    view! {
+        <span
+            class=SPINE_LIVE_RING_CLASS
+            role=move || progress_bps.get().map(|_| "progressbar")
+            aria-valuemin=move || progress_bps.get().map(|_| "0")
+            aria-valuemax=move || progress_bps.get().map(|_| "100")
+            aria-valuenow=move || progress_bps.get().map(|bps| progress_percent(bps).to_string())
+            aria-label=move || progress_bps.get().map(|_| label.get())
+            aria-hidden=move || progress_bps.get().is_none().then_some("true")
+        >
+            <span
+                class="rounded-full bg-live transition-[width,height] duration-300 ease-out motion-reduce:transition-none motion-safe:animate-live-pulse"
+                style:width=dot_size
+                style:height=dot_size
+            ></span>
         </span>
     }
 }

@@ -13,6 +13,7 @@ pub struct VmLauncherCommand {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub allow_unfree: bool,
+    pub uses_nix: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -42,6 +43,22 @@ impl VmToolchain {
 
     #[must_use]
     pub fn launcher_command(&self, entrypoint: Option<&str>) -> Option<VmLauncherCommand> {
+        self.build_launcher_command(entrypoint, false)
+    }
+
+    #[must_use]
+    pub fn launcher_command_with_json_logs(
+        &self,
+        entrypoint: Option<&str>,
+    ) -> Option<VmLauncherCommand> {
+        self.build_launcher_command(entrypoint, true)
+    }
+
+    fn build_launcher_command(
+        &self,
+        entrypoint: Option<&str>,
+        json_logs: bool,
+    ) -> Option<VmLauncherCommand> {
         if let Some(launcher) = self.launcher_bin.as_ref() {
             let mut args = Vec::new();
             if let Some(ep) = entrypoint {
@@ -52,14 +69,17 @@ impl VmToolchain {
                 program: launcher.clone(),
                 args,
                 allow_unfree: false,
+                uses_nix: false,
             })
         } else if let Some(flake_ref) = self.agentic_vm_flake.as_deref() {
             let attr = self.vm_flake_attr.as_deref().unwrap_or("multi");
-            let mut args = vec![
-                String::from("run"),
-                String::from("--impure"),
-                format!("{flake_ref}#{attr}"),
-            ];
+            let mut args = vec![String::from("run")];
+            if json_logs {
+                args.push(String::from("--log-format"));
+                args.push(String::from("internal-json"));
+            }
+            args.push(String::from("--impure"));
+            args.push(format!("{flake_ref}#{attr}"));
             if let Some(ep) = entrypoint {
                 args.push(String::from("--"));
                 args.push(String::from("--entrypoint"));
@@ -69,6 +89,7 @@ impl VmToolchain {
                 program: self.nix_bin.clone(),
                 args,
                 allow_unfree: true,
+                uses_nix: true,
             })
         } else {
             None
@@ -95,6 +116,7 @@ mod tests {
             assert_eq!(cmd.program, PathBuf::from("/bin/launcher"));
             assert_eq!(cmd.args, vec!["--entrypoint", "cc"]);
             assert!(!cmd.allow_unfree);
+            assert!(!cmd.uses_nix);
         }
     }
 
@@ -120,6 +142,69 @@ mod tests {
                 ]
             );
             assert!(cmd.allow_unfree);
+            assert!(cmd.uses_nix);
+        }
+    }
+
+    #[test]
+    fn launcher_command_with_json_logs_inserts_flag_after_run_for_flake() {
+        let toolchain = VmToolchain {
+            agentic_vm_flake: Some(String::from("/flake")),
+            vm_flake_attr: Some(String::from("manager")),
+            ..VmToolchain::with_default_nix()
+        };
+        let command = toolchain.launcher_command_with_json_logs(None);
+        assert!(command.is_some());
+        if let Some(cmd) = command {
+            assert_eq!(cmd.program, PathBuf::from("nix"));
+            assert_eq!(
+                cmd.args,
+                vec![
+                    "run",
+                    "--log-format",
+                    "internal-json",
+                    "--impure",
+                    "/flake#manager"
+                ]
+            );
+            assert!(cmd.allow_unfree);
+            assert!(cmd.uses_nix);
+        }
+
+        let with_ep = toolchain.launcher_command_with_json_logs(Some("cc"));
+        assert!(with_ep.is_some());
+        if let Some(cmd) = with_ep {
+            assert_eq!(
+                cmd.args,
+                vec![
+                    "run",
+                    "--log-format",
+                    "internal-json",
+                    "--impure",
+                    "/flake#manager",
+                    "--",
+                    "--entrypoint",
+                    "cc"
+                ]
+            );
+            assert!(cmd.uses_nix);
+        }
+    }
+
+    #[test]
+    fn launcher_command_with_json_logs_skips_flag_for_explicit_binary() {
+        let toolchain = VmToolchain {
+            launcher_bin: Some(PathBuf::from("/bin/launcher")),
+            agentic_vm_flake: Some(String::from("/flake")),
+            ..VmToolchain::with_default_nix()
+        };
+        let command = toolchain.launcher_command_with_json_logs(None);
+        assert!(command.is_some());
+        if let Some(cmd) = command {
+            assert_eq!(cmd.program, PathBuf::from("/bin/launcher"));
+            assert!(cmd.args.is_empty());
+            assert!(!cmd.allow_unfree);
+            assert!(!cmd.uses_nix);
         }
     }
 
@@ -128,6 +213,11 @@ mod tests {
         assert!(
             VmToolchain::with_default_nix()
                 .launcher_command(None)
+                .is_none()
+        );
+        assert!(
+            VmToolchain::with_default_nix()
+                .launcher_command_with_json_logs(None)
                 .is_none()
         );
     }

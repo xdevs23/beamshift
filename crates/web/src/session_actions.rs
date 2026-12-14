@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, RunningVmSummary,
-    StopVmResponse, TabSummary, VmCatalogResponse,
+    ManagerHarnessId, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
+    RunningVmSummary, StopVmResponse, TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -12,6 +12,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api::{self, ClientApiError};
 use crate::client_state::{ActiveTabMemory, ProjectUiState};
 use crate::float_convert::float_to_u16;
+use crate::harness_consent::HarnessConsentCtx;
 use crate::sessions::{SessionEntry, SessionOwner, SessionRequest, SessionTarget};
 use crate::shell::PopoverKind;
 use crate::switcher::SwitcherDialog;
@@ -27,6 +28,7 @@ pub struct SessionActionDeps {
     pub recent_projects: Memo<Vec<ProjectRecord>>,
     pub set_tabs_rev: WriteSignal<u64>,
     pub set_worktrees_rev: WriteSignal<u64>,
+    pub harness_consent: HarnessConsentCtx,
     pub show_toast: Callback<(String, bool)>,
     pub closed_tab_ids: StoredValue<HashSet<String>>,
     pub reattaching_vm_ids: StoredValue<HashSet<String>>,
@@ -61,7 +63,20 @@ pub fn build_open_session_callback(deps: SessionActionDeps) -> Callback<SessionR
                 }
                 Err(err) => {
                     if !deps.set_url_state.is_disposed() {
-                        deps.show_toast.run((err.to_string(), true));
+                        let harness = match &request {
+                            SessionRequest::LaunchVm { entrypoint, .. } => entrypoint
+                                .as_deref()
+                                .and_then(ManagerHarnessId::from_entrypoint_id),
+                            SessionRequest::AttachVm { .. } | SessionRequest::HostShell { .. } => {
+                                None
+                            }
+                        };
+                        if !deps
+                            .harness_consent
+                            .handle_consent_required_error(&err, harness, None)
+                        {
+                            deps.show_toast.run((err.to_string(), true));
+                        }
                     }
                 }
             }

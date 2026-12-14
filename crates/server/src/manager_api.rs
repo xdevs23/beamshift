@@ -224,7 +224,8 @@ pub async fn get_catalog(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<ManagerCatalogResponse>, ManagerApiError> {
     let (_, models) = run_storage(&context.store, load_allowed_catalog_models).await?;
-    Ok(Json(catalog_response(&models)))
+    let discovering = context.manager_vms.in_flight_discovery_harnesses();
+    Ok(Json(catalog_response(&models, discovering)))
 }
 
 pub async fn refresh_catalog(
@@ -257,7 +258,8 @@ pub async fn refresh_catalog(
         return Err(ManagerApiError::CatalogRefreshFailed);
     }
     let (_, models) = run_storage(&context.store, load_allowed_catalog_models).await?;
-    Ok(Json(catalog_response(&models)))
+    let discovering = context.manager_vms.in_flight_discovery_harnesses();
+    Ok(Json(catalog_response(&models, discovering)))
 }
 
 pub async fn get_conversation(
@@ -736,12 +738,14 @@ fn build_fork_continuation(
         blocks.push(config_block(resolved).map_err(ManagerApiError::InvalidSelection)?);
     } else {
         let fires_turn = !matches!(plan, ParsedForkPlan::NewThread { content: None, .. });
-        if fires_turn
-            && let Some(inherited_harness) = existing_config
-                .as_ref()
-                .map(|cfg| cfg.harness)
-                .or_else(|| parent_session_harness.map(catalog_to_harness))
-        {
+        let inherited_harness = existing_config.as_ref().map(|cfg| cfg.harness).or_else(|| {
+            if matches!(plan, ParsedForkPlan::NewThread { .. }) {
+                None
+            } else {
+                parent_session_harness.map(catalog_to_harness)
+            }
+        });
+        if fires_turn && let Some(inherited_harness) = inherited_harness {
             ensure_manager_harness_allowed(catalog.allowed, inherited_harness)?;
         }
     }
@@ -988,4 +992,68 @@ where
             error!(error = &err as &dyn Error, "manager storage task failed");
             ManagerApiError::Storage
         })?
+}
+
+#[cfg(test)]
+mod harness_consent_tests {
+    use beamshift_contracts::ManagerHarnessId;
+    use beamshift_core::ledger::{ConversationId, ReasoningEffort};
+    use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel};
+
+    use super::{
+        AllowedCatalog, ManagerApiError, ParsedForkPlan, SelectionOverride, build_fork_continuation,
+    };
+
+    #[test]
+    fn harness_consent_new_thread_fork_ignores_revoked_parent_session_harness() {
+        let models = vec![CatalogModel {
+            harness: CatalogHarness::Pi,
+            id: String::from("pi-default"),
+            name: String::from("Pi Default"),
+            context: None,
+            default_effort: ReasoningEffort::Medium,
+            supported_efforts: vec![ReasoningEffort::Medium],
+        }];
+        let allowed = vec![CatalogHarness::Pi];
+        let catalog = AllowedCatalog {
+            allowed: &allowed,
+            models: &models,
+        };
+        let selection = SelectionOverride {
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        };
+
+        let new_thread = build_fork_continuation(
+            &catalog,
+            ConversationId::new(1),
+            &[],
+            Some(CatalogHarness::Cc),
+            ParsedForkPlan::NewThread {
+                up_to_block_id: None,
+                content: Some(String::from("hello")),
+            },
+            &selection,
+        );
+        assert!(new_thread.is_ok());
+
+        let edit_fork = build_fork_continuation(
+            &catalog,
+            ConversationId::new(1),
+            &[],
+            Some(CatalogHarness::Cc),
+            ParsedForkPlan::Edit {
+                up_to_block_id: None,
+                content: String::from("edited"),
+            },
+            &selection,
+        );
+        assert!(matches!(
+            edit_fork,
+            Err(ManagerApiError::HarnessConsentRequired {
+                harness: ManagerHarnessId::Cc
+            })
+        ));
+    }
 }

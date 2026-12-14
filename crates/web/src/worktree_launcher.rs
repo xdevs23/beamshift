@@ -338,14 +338,26 @@ fn NewWorktreePane(
                                                 if creating_wt.get_untracked() {
                                                     return;
                                                 }
+                                                let Some(pid) = ctx.project_id.get_untracked() else {
+                                                    return;
+                                                };
                                                 let branch = draft_branch_arg();
                                                 let ep_opt = ep_opt.clone();
                                                 let label = label.clone();
                                                 consent_ctx.request_unlock(
                                                     locked,
                                                     Some(Callback::new(move |()| {
-                                                        branch_draft.set(String::new());
+                                                        if ctx
+                                                            .project_id
+                                                            .try_get_untracked()
+                                                            .flatten()
+                                                            .as_deref()
+                                                            == Some(pid.as_str())
+                                                        {
+                                                            branch_draft.set(String::new());
+                                                        }
                                                         ctx.open_tab.run(OpenTabAction::Launch {
+                                                            project_id: pid.clone(),
                                                             entrypoint: ep_opt.clone(),
                                                             label: label.clone(),
                                                             worktree_id: None,
@@ -359,7 +371,7 @@ fn NewWorktreePane(
                                                 class="w-6 h-6 rounded-[6px] bg-warn-bg text-warn shadow-[inset_0_0_0_1px_var(--warn-ring)] grid place-items-center flex-none"
                                                 aria-hidden="true"
                                             >
-                                                <IconLock class="!w-3 h-3" />
+                                                <IconLock class="!w-3 !h-3" />
                                             </span>
                                             <span class="flex-1 min-w-0 flex flex-col">
                                                 <span class="inline-flex items-center gap-1.5 min-w-0">
@@ -385,9 +397,13 @@ fn NewWorktreePane(
                                                 if creating_wt.get_untracked() {
                                                     return;
                                                 }
+                                                let Some(pid) = ctx.project_id.get_untracked() else {
+                                                    return;
+                                                };
                                                 let branch = draft_branch_arg();
                                                 branch_draft.set(String::new());
                                                 ctx.open_tab.run(OpenTabAction::Launch {
+                                                    project_id: pid,
                                                     entrypoint: ep_opt.clone(),
                                                     label: label.clone(),
                                                     worktree_id: None,
@@ -431,9 +447,13 @@ fn NewWorktreePane(
                                     if creating_wt.get_untracked() {
                                         return;
                                     }
+                                    let Some(pid) = ctx.project_id.get_untracked() else {
+                                        return;
+                                    };
                                     let branch = draft_branch_arg();
                                     branch_draft.set(String::new());
                                     ctx.open_tab.run(OpenTabAction::Local {
+                                        project_id: pid,
                                         label: shell_label.clone(),
                                         worktree_id: None,
                                         branch,
@@ -807,7 +827,7 @@ fn SelectedWorktreeHarnessBar(
                                     if let (Some(consent_ctx), Some(locked)) =
                                         (consent, locked_harness)
                                     {
-                                        let title = format!("{} (Non-free · unlock)", ep.label);
+                                        let title = format!("Allow {}", locked.display_name());
                                         view! {
                                             <button
                                                 type="button"
@@ -815,6 +835,9 @@ fn SelectedWorktreeHarnessBar(
                                                 title=title
                                                 disabled=move || is_deleting_selected.get()
                                                 on:click=move |_| {
+                                                    let Some(pid) = ctx.project_id.get_untracked() else {
+                                                        return;
+                                                    };
                                                     let Some(wt_id) = selected_wt_id.get_untracked() else {
                                                         return;
                                                     };
@@ -824,6 +847,7 @@ fn SelectedWorktreeHarnessBar(
                                                         locked,
                                                         Some(Callback::new(move |()| {
                                                             ctx.open_tab.run(OpenTabAction::Launch {
+                                                                project_id: pid.clone(),
                                                                 entrypoint: ep_opt.clone(),
                                                                 label: launch_label.clone(),
                                                                 worktree_id: Some(wt_id.clone()),
@@ -851,10 +875,14 @@ fn SelectedWorktreeHarnessBar(
                                                 title=title
                                                 disabled=move || is_deleting_selected.get()
                                                 on:click=move |_| {
+                                                    let Some(pid) = ctx.project_id.get_untracked() else {
+                                                        return;
+                                                    };
                                                     let Some(wt_id) = selected_wt_id.get_untracked() else {
                                                         return;
                                                     };
                                                     ctx.open_tab.run(OpenTabAction::Launch {
+                                                        project_id: pid,
                                                         entrypoint: ep_opt.clone(),
                                                         label: launch_label.clone(),
                                                         worktree_id: Some(wt_id),
@@ -875,10 +903,14 @@ fn SelectedWorktreeHarnessBar(
                                 title=format!("Local shell ({shell_label})")
                                 disabled=move || is_deleting_selected.get()
                                 on:click=move |_| {
+                                    let Some(pid) = ctx.project_id.get_untracked() else {
+                                        return;
+                                    };
                                     let Some(wt_id) = selected_wt_id.get_untracked() else {
                                         return;
                                     };
                                     ctx.open_tab.run(OpenTabAction::Local {
+                                        project_id: pid,
                                         label: shell_label.clone(),
                                         worktree_id: Some(wt_id),
                                         branch: None,

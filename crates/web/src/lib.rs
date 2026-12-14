@@ -177,7 +177,7 @@ fn App() -> impl IntoView {
     ));
 
     let show_toast = build_toast_callback(toast, toast_seq, set_toast, set_toast_seq);
-    let harness_consent = HarnessConsentCtx::new(show_toast);
+    let harness_consent = HarnessConsentCtx::new(set_catalog_rev, show_toast);
     provide_context(harness_consent);
     setup_harness_consent_loader(catalog_rev, harness_consent);
     let host_commands = HostCommandsCtx::new(show_toast);
@@ -246,6 +246,7 @@ fn App() -> impl IntoView {
         recent_projects,
         set_tabs_rev,
         set_worktrees_rev,
+        harness_consent,
         show_toast,
         closed_tab_ids: StoredValue::new(HashSet::new()),
         reattaching_vm_ids: StoredValue::new(HashSet::new()),
@@ -429,7 +430,6 @@ fn App() -> impl IntoView {
 
     setup_title_sync(url_state, workspace, active_scratch);
     install_window_listeners(
-        harness_consent,
         open_popover,
         set_open_popover,
         switcher_dialog,
@@ -489,7 +489,7 @@ fn App() -> impl IntoView {
         }
     });
     let toggle_new_tab = build_toggle_new_tab(open_popover, set_open_popover, workspace, switcher);
-    let on_open_tab = build_open_tab_callback(active_project, set_open_popover, open_session);
+    let on_open_tab = build_open_tab_callback(open_session);
     let on_attach_vm = Callback::new(move |vm_id: String| {
         if let Some(owner) = workspace.with_untracked(Workspace::session_owner) {
             open_session.run(SessionRequest::AttachVm { owner, vm_id });
@@ -1200,35 +1200,29 @@ fn build_toggle_new_tab(
     })
 }
 
-fn build_open_tab_callback(
-    active_project: Memo<Option<ProjectRecord>>,
-    set_open_popover: WriteSignal<PopoverKind>,
-    open_session: Callback<SessionRequest>,
-) -> Callback<OpenTabAction> {
+fn build_open_tab_callback(open_session: Callback<SessionRequest>) -> Callback<OpenTabAction> {
     Callback::new(move |action: OpenTabAction| {
-        let Some(project) = active_project.get_untracked() else {
-            set_open_popover.set(PopoverKind::None);
-            return;
-        };
         let request = match action {
             OpenTabAction::Launch {
+                project_id,
                 entrypoint,
                 label,
                 worktree_id,
                 branch,
             } => SessionRequest::LaunchVm {
-                owner: sessions::SessionOwner::Project(project.id),
+                owner: sessions::SessionOwner::Project(project_id),
                 entrypoint,
                 label,
                 worktree_id,
                 branch,
             },
             OpenTabAction::Local {
+                project_id,
                 label,
                 worktree_id,
                 branch,
             } => SessionRequest::HostShell {
-                project_id: project.id,
+                project_id,
                 label,
                 worktree_id,
                 branch,
@@ -1239,7 +1233,6 @@ fn build_open_tab_callback(
 }
 
 fn install_window_listeners(
-    harness_consent: HarnessConsentCtx,
     open_popover: ReadSignal<PopoverKind>,
     set_open_popover: WriteSignal<PopoverKind>,
     switcher_dialog: RwSignal<Option<SwitcherDialog>>,
@@ -1255,11 +1248,7 @@ fn install_window_listeners(
         if event.key() != "Escape" {
             return;
         }
-        if harness_consent.is_unlock_open() {
-            event.prevent_default();
-            event.stop_propagation();
-            harness_consent.close_unlock();
-        } else if switcher_dialog.get_untracked().is_some() {
+        if switcher_dialog.get_untracked().is_some() {
             switcher_dialog.set(None);
         } else if open_popover.get_untracked() != PopoverKind::None {
             set_open_popover.set(PopoverKind::None);

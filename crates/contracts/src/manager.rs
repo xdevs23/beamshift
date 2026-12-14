@@ -374,4 +374,6 @@ pub struct ManagerModelDto {
 pub struct ManagerCatalogResponse {
     pub harnesses: Vec<ManagerHarnessDto>,
     pub models: Vec<ManagerModelDto>,
+    #[serde(default)]
+    pub discovering_harnesses: Vec<ManagerHarnessId>,
 }

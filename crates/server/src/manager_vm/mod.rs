@@ -37,6 +37,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
+use crate::bus::ChangeHub;
 use crate::dashboard::{HostMemorySample, read_host_memory_sample};
 use crate::fs_browse::path_has_control_chars;
 use crate::mcp_auth::{McpAuthError, McpTokenBroker};
@@ -290,6 +291,7 @@ pub struct ManagerVmPool {
     data_dir: PathBuf,
     toolchain: VmToolchain,
     store: Arc<SqliteStore>,
+    bus: Arc<ChangeHub>,
     agentd: Arc<AgentdBroker>,
     mcp_auth: Arc<McpTokenBroker>,
     deny_socket_path: PathBuf,
@@ -309,6 +311,7 @@ impl ManagerVmPool {
         data_dir: PathBuf,
         toolchain: VmToolchain,
         store: Arc<SqliteStore>,
+        bus: Arc<ChangeHub>,
         agentd: Arc<AgentdBroker>,
         mcp_auth: Arc<McpTokenBroker>,
         memory_samples: watch::Receiver<Option<HostMemorySample>>,
@@ -321,6 +324,7 @@ impl ManagerVmPool {
             data_dir,
             toolchain,
             store,
+            bus,
             agentd,
             mcp_auth,
             deny_socket_path,

@@ -53,7 +53,7 @@ impl HarnessConsentStore for SqliteStore {
         let now = unix_millis_now()?;
         self.transact(move |tx| {
             for harness in CatalogHarness::ALL {
-                if !harness.is_nonfree() {
+                if !harness.is_nonfree() || !is_harness_allowed_tx(tx, harness)? {
                     continue;
                 }
                 write_nonfree_consent_tx(tx, harness, false, now)?;
@@ -113,19 +113,17 @@ fn query_harness_consents(
             source,
         })?;
 
-    let mut stored: HashMap<CatalogHarness, (bool, i64)> = HashMap::new();
-    for row in rows {
-        let (raw_harness, allowed, updated_at) = row.map_err(|source| StoreError::Query {
-            operation: "read harness_consent row",
-            source,
-        })?;
-        let harness =
-            CatalogHarness::from_str(&raw_harness).map_err(StoredValueError::CatalogHarness)?;
-        let replaced = stored.insert(harness, (allowed == 1, updated_at));
-        if replaced.is_some() {
-            debug!(%harness, "replaced duplicate harness consent row in memory map");
-        }
-    }
+    let stored: HashMap<CatalogHarness, (bool, i64)> = rows
+        .map(|row| {
+            let (raw_harness, allowed, updated_at) = row.map_err(|source| StoreError::Query {
+                operation: "read harness_consent row",
+                source,
+            })?;
+            let harness =
+                CatalogHarness::from_str(&raw_harness).map_err(StoredValueError::CatalogHarness)?;
+            Ok::<_, StoreError>((harness, (allowed == 1, updated_at)))
+        })
+        .collect::<Result<HashMap<_, _>, _>>()?;
 
     let mut records = Vec::with_capacity(CatalogHarness::ALL.len());
     for harness in CatalogHarness::ALL {
@@ -157,8 +155,11 @@ fn set_nonfree_consent_tx(
     now: i64,
 ) -> Result<bool, StoreError> {
     let previously_allowed = is_harness_allowed_tx(tx, harness)?;
+    if previously_allowed == allowed {
+        return Ok(false);
+    }
     write_nonfree_consent_tx(tx, harness, allowed, now)?;
-    Ok(!previously_allowed && allowed)
+    Ok(allowed)
 }
 
 fn write_nonfree_consent_tx(
@@ -324,6 +325,21 @@ mod tests {
 
         assert!(!reopened.set_harness_consent(CatalogHarness::Cc, false)?);
         assert!(!reopened.is_harness_allowed(CatalogHarness::Cc)?);
+        let after_revoke_ts = reopened
+            .list_harness_consents()?
+            .into_iter()
+            .find(|r| r.harness == CatalogHarness::Cc)
+            .and_then(|r| r.updated_at);
+        assert!(after_revoke_ts.is_some());
+        assert!(!reopened.set_harness_consent(CatalogHarness::Cc, false)?);
+        assert!(!reopened.set_harness_consent(CatalogHarness::Agy, false)?);
+        let agy_ts = reopened
+            .list_harness_consents()?
+            .into_iter()
+            .find(|r| r.harness == CatalogHarness::Agy)
+            .and_then(|r| r.updated_at);
+        assert_eq!(agy_ts, None);
+        assert!(!reopened.set_harness_consent(CatalogHarness::Pi, true)?);
         let remaining = reopened.list_catalog_models()?;
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].harness, CatalogHarness::Pi);

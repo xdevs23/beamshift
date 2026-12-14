@@ -39,18 +39,44 @@ pub(super) struct TrailingUserPrompt {
 pub(super) fn resolve_turn_config(
     ctx: &TurnContext,
 ) -> Result<ResolvedTurnConfig, ManagerRunnerError> {
-    let pinned_harness = ctx
+    if let Some(cfg) = active_conversation_config(&ctx.blocks) {
+        let catalog_harness = harness_to_catalog(cfg.harness)
+            .map_err(|source| ManagerRunnerError::ConfigSelection { source })?;
+        if !ctx.allowed_harnesses.contains(&catalog_harness) {
+            return Err(ManagerRunnerError::HarnessConsentRequired {
+                harness: cfg.harness,
+            });
+        }
+        return Ok(ResolvedTurnConfig {
+            harness: cfg.harness,
+            catalog_harness,
+            model: cfg.model,
+            effort: effort_to_wire(cfg.reasoning_effort),
+        });
+    }
+    let pinned_harness = match ctx
         .existing_session
         .as_ref()
         .filter(|session| session.harness_session_id.is_some())
-        .map(|session| catalog_to_harness(session.harness));
-    let config = match active_conversation_config(&ctx.blocks) {
-        Some(cfg) => cfg,
-        None => resolve_config(&ctx.models, None, pinned_harness, None, None)
-            .map_err(|source| ManagerRunnerError::ConfigSelection { source })?,
+    {
+        Some(session) => {
+            let harness = catalog_to_harness(session.harness);
+            if !ctx.allowed_harnesses.contains(&session.harness) {
+                return Err(ManagerRunnerError::HarnessConsentRequired { harness });
+            }
+            Some(harness)
+        }
+        None => None,
     };
+    let config = resolve_config(&ctx.models, None, pinned_harness, None, None)
+        .map_err(|source| ManagerRunnerError::ConfigSelection { source })?;
     let catalog_harness = harness_to_catalog(config.harness)
         .map_err(|source| ManagerRunnerError::ConfigSelection { source })?;
+    if !ctx.allowed_harnesses.contains(&catalog_harness) {
+        return Err(ManagerRunnerError::HarnessConsentRequired {
+            harness: config.harness,
+        });
+    }
     Ok(ResolvedTurnConfig {
         harness: config.harness,
         catalog_harness,
@@ -381,5 +407,57 @@ mod tests {
         let validated = validate_project_directory(&sibling_project.to_string_lossy(), &data_dir)?;
         assert_eq!(PathBuf::from(validated), expected_sibling);
         Ok(())
+    }
+
+    #[test]
+    fn harness_consent_revoked_pinned_session_returns_consent_required() {
+        use beamshift_contracts::ManagerHarnessId;
+        use beamshift_core::ledger::{Conversation, ConversationId, ReasoningEffort};
+        use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel};
+        use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionRecord};
+
+        use super::super::TurnContext;
+        use super::super::error::ManagerRunnerError;
+        use super::resolve_turn_config;
+
+        let ctx = TurnContext {
+            conversation: Conversation {
+                id: ConversationId::new(1),
+                project_id: ProjectId::new("proj-test"),
+                parent_id: None,
+                inherited_block_count: 0,
+                last_processed_block_id: 0,
+                created_at: 0,
+            },
+            blocks: Vec::new(),
+            git_dir: None,
+            project_dir: None,
+            existing_session: Some(ManagerSessionRecord {
+                conversation_id: ConversationId::new(1),
+                harness: CatalogHarness::Cc,
+                harness_session_id: Some(HarnessSessionId::new("cc-sess-1")),
+                vm_id: None,
+                updated_at: 0,
+            }),
+            parent_session: None,
+            parent_last_block_id: None,
+            allowed_harnesses: vec![CatalogHarness::Pi],
+            models: vec![CatalogModel {
+                harness: CatalogHarness::Pi,
+                id: String::from("pi-default"),
+                name: String::from("Pi Default"),
+                context: None,
+                default_effort: ReasoningEffort::Medium,
+                supported_efforts: vec![ReasoningEffort::Medium],
+            }],
+        };
+
+        let result = resolve_turn_config(&ctx);
+        assert!(matches!(
+            result,
+            Err(ManagerRunnerError::HarnessConsentRequired {
+                harness: ManagerHarnessId::Cc
+            })
+        ));
     }
 }

@@ -18,16 +18,6 @@ impl ManagerCatalogStore for SqliteStore {
         self.transact(query_catalog_models)
     }
 
-    fn replace_harness_models(
-        &self,
-        harness: CatalogHarness,
-        models: &[CatalogModel],
-    ) -> Result<(), Self::Error> {
-        let models = models.to_vec();
-        let now = unix_millis_now()?;
-        self.transact(move |tx| replace_harness_models_tx(tx, harness, &models, now))
-    }
-
     fn replace_harness_models_if_allowed(
         &self,
         harness: CatalogHarness,

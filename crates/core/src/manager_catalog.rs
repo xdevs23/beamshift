@@ -80,12 +80,6 @@ pub trait ManagerCatalogStore: Send + Sync {
 
     fn list_catalog_models(&self) -> Result<Vec<CatalogModel>, Self::Error>;
 
-    fn replace_harness_models(
-        &self,
-        harness: CatalogHarness,
-        models: &[CatalogModel],
-    ) -> Result<(), Self::Error>;
-
     fn replace_harness_models_if_allowed(
         &self,
         harness: CatalogHarness,

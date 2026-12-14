@@ -349,23 +349,19 @@ pub enum StoreError {
     },
 }
 
-impl fmt::Display for StoreError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CreateDirectory { path, .. } => {
-                write!(
-                    formatter,
-                    "failed to create data directory {}",
-                    path.display()
-                )
-            }
-            Self::OpenDatabase { path, .. } => {
-                write!(
-                    formatter,
-                    "failed to open SQLite database {}",
-                    path.display()
-                )
-            }
+impl StoreError {
+    fn fmt_storage_error(&self, formatter: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        let result = match self {
+            Self::CreateDirectory { path, .. } => write!(
+                formatter,
+                "failed to create data directory {}",
+                path.display()
+            ),
+            Self::OpenDatabase { path, .. } => write!(
+                formatter,
+                "failed to open SQLite database {}",
+                path.display()
+            ),
             Self::ConfigurePragma { pragma, .. } => {
                 write!(formatter, "failed to configure SQLite pragma {pragma}")
             }
@@ -373,22 +369,18 @@ impl fmt::Display for StoreError {
                 pragma,
                 expected,
                 actual,
-            } => {
-                write!(
-                    formatter,
-                    "SQLite pragma {pragma} returned {actual}, expected {expected}"
-                )
-            }
+            } => write!(
+                formatter,
+                "SQLite pragma {pragma} returned {actual}, expected {expected}"
+            ),
             Self::UnexpectedRowCount {
                 operation,
                 expected,
                 actual,
-            } => {
-                write!(
-                    formatter,
-                    "SQLite {operation} affected {actual} rows, expected {expected}"
-                )
-            }
+            } => write!(
+                formatter,
+                "SQLite {operation} affected {actual} rows, expected {expected}"
+            ),
             Self::BeginTransaction { .. } => {
                 formatter.write_str("failed to start SQLite transaction")
             }
@@ -398,7 +390,7 @@ impl fmt::Display for StoreError {
             Self::Migration { version, name, .. } => {
                 write!(formatter, "failed to apply migration {version} ({name})")
             }
-            Self::ForeignKeyViolation(violation) => violation.fmt(formatter),
+            Self::ForeignKeyViolation(violation) => fmt::Display::fmt(violation, formatter),
             Self::Query { operation, .. } => {
                 write!(formatter, "failed to execute SQLite query for {operation}")
             }
@@ -412,6 +404,23 @@ impl fmt::Display for StoreError {
             Self::InvalidCount { operation, raw, .. } => {
                 write!(formatter, "SQLite {operation} returned invalid count {raw}")
             }
+            Self::RandomSource { code } => {
+                write!(formatter, "OS random number generator failed (code {code})")
+            }
+            Self::Writer(_) => formatter.write_str("SQLite writer failed"),
+            Self::Ledger(_) => formatter.write_str("ledger operation failed"),
+            _ => return None,
+        };
+        Some(result)
+    }
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(result) = self.fmt_storage_error(formatter) {
+            return result;
+        }
+        match self {
             Self::DuplicateRootPath { root_path } => {
                 write!(formatter, "a project already exists for {root_path}")
             }
@@ -443,15 +452,27 @@ impl fmt::Display for StoreError {
             Self::InvalidStoredValue(err) => err.fmt(formatter),
             Self::BoardLink(refusal) => refusal.fmt(formatter),
             Self::HostCommand(refusal) => refusal.fmt(formatter),
-            Self::RandomSource { code } => {
-                write!(formatter, "OS random number generator failed (code {code})")
-            }
-            Self::Writer(_) => formatter.write_str("SQLite writer failed"),
-            Self::Ledger(_) => formatter.write_str("ledger operation failed"),
             Self::Catalog(err) => err.fmt(formatter),
             Self::HarnessCannotBeDisabled { harness } => {
                 write!(formatter, "harness {harness} cannot be disabled")
             }
+            Self::CreateDirectory { .. }
+            | Self::OpenDatabase { .. }
+            | Self::ConfigurePragma { .. }
+            | Self::VerifyPragma { .. }
+            | Self::UnexpectedRowCount { .. }
+            | Self::BeginTransaction { .. }
+            | Self::CommitTransaction { .. }
+            | Self::Migration { .. }
+            | Self::ForeignKeyViolation(_)
+            | Self::Query { .. }
+            | Self::Clock { .. }
+            | Self::InvalidSchemaVersion { .. }
+            | Self::InvalidTimestamp { .. }
+            | Self::InvalidCount { .. }
+            | Self::RandomSource { .. }
+            | Self::Writer(_)
+            | Self::Ledger(_) => Ok(()),
         }
     }
 }

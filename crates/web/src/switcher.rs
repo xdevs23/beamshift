@@ -9,6 +9,7 @@ use leptos::prelude::*;
 use web_sys::KeyboardEvent;
 
 use crate::board_draft_modal::focus_element;
+use crate::harness_consent::HarnessConsentCtx;
 use crate::sessions::{SessionEntry, SessionOwner, SessionRequest};
 use crate::shell::PopoverKind;
 use crate::styles::POP_SHEET;
@@ -159,6 +160,7 @@ impl SwitcherCtx {
 #[component]
 pub fn Switcher(ctx: SwitcherCtx, placement: &'static str) -> impl IntoView {
     let root = NodeRef::<html::Section>::new();
+    let consent = use_context::<HarnessConsentCtx>();
 
     let fit_to_viewport = move || {
         if let Some(element) = root.try_get_untracked().flatten() {
@@ -203,6 +205,9 @@ pub fn Switcher(ctx: SwitcherCtx, placement: &'static str) -> impl IntoView {
             aria-label=aria_label
             class=format!("{POP_SHEET} {placement} flex flex-col p-1.5 overflow-hidden max-h-(--switcher-max-h) focus:outline-none")
             on:keydown=move |event: KeyboardEvent| {
+                if consent.is_some_and(|c| c.is_unlock_open()) {
+                    return;
+                }
                 if let Some(element) = root.get_untracked() {
                     keyboard::handle_switcher_key(&event, &element, ctx);
                 }

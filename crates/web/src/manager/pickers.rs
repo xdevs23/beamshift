@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    ManagerCatalogResponse, ManagerHarnessDto, ManagerHarnessId, ManagerModelDto,
-    ReasoningEffortLevel,
+    ManagerCatalogResponse, ManagerHarnessId, ManagerModelDto, ReasoningEffortLevel,
 };
 use leptos::html::{Div, Input};
 use leptos::prelude::*;
@@ -126,6 +125,7 @@ pub fn ModelPickerPopover(
     catalog_refreshing: ReadSignal<bool>,
     selected_harness: ReadSignal<ManagerHarnessId>,
     selected_model_id: ReadSignal<String>,
+    pending_select_harness: RwSignal<Option<ManagerHarnessId>>,
     prefs: RwSignal<ManagerModelPrefs>,
     on_select: Callback<ManagerModelDto>,
     on_refresh: Callback<()>,
@@ -154,21 +154,6 @@ pub fn ModelPickerPopover(
         }
     });
 
-    let clear_discovered = Effect::new(move |_| {
-        let Some(consent_ctx) = consent else {
-            return;
-        };
-        catalog.with(|cat| {
-            if let Some(cat) = cat {
-                for hid in ManagerHarnessId::ALL {
-                    if cat.models.iter().any(|model| model.harness == hid) {
-                        consent_ctx.mark_discovered(hid);
-                    }
-                }
-            }
-        });
-    });
-
     let reset_revoked_rail = Effect::new(move |_| {
         let Some(consent_ctx) = consent else {
             return;
@@ -183,13 +168,6 @@ pub fn ModelPickerPopover(
 
     let catalog_has_models = Memo::new(move |_| {
         catalog.with(|cat| cat.as_ref().is_some_and(|item| !item.models.is_empty()))
-    });
-
-    let harnesses = Memo::new(move |_| {
-        catalog.with(|cat| match cat {
-            Some(item) if !item.harnesses.is_empty() => item.harnesses.clone(),
-            _ => default_harness_dtos(),
-        })
     });
 
     let sections = Memo::new(move |_| {
@@ -213,7 +191,6 @@ pub fn ModelPickerPopover(
 
     on_cleanup(move || {
         focus_search.stop();
-        clear_discovered.stop();
         reset_revoked_rail.stop();
         clamp_highlight.stop();
     });
@@ -240,7 +217,12 @@ pub fn ModelPickerPopover(
             on:click=move |event| event.stop_propagation()
             on:keydown=on_keydown
         >
-            <ModelPickerRail rail=rail hi_index=hi_index harnesses=harnesses consent=consent />
+            <ModelPickerRail
+                rail=rail
+                hi_index=hi_index
+                pending_select_harness=pending_select_harness
+                consent=consent
+            />
             <div class="flex-1 min-w-0 flex flex-col min-h-0">
                 <ModelPickerSearch
                     search_ref=search_ref
@@ -250,14 +232,15 @@ pub fn ModelPickerPopover(
                     on_refresh=on_refresh
                 />
                 <ModelPickerList
+                    catalog=catalog
                     sections=sections
                     catalog_has_models=catalog_has_models
                     rail=rail
                     query=query
                     selected_harness=selected_harness
                     selected_model_id=selected_model_id
+                    pending_select_harness=pending_select_harness
                     prefs=prefs
-                    harnesses=harnesses
                     consent=consent
                     hi_index=hi_index
                     keyboard_scroll_tick=keyboard_scroll_tick
@@ -330,7 +313,7 @@ fn handle_model_picker_keydown(
 fn ModelPickerRail(
     rail: RwSignal<RailFilter>,
     hi_index: RwSignal<usize>,
-    harnesses: Memo<Vec<ManagerHarnessDto>>,
+    pending_select_harness: RwSignal<Option<ManagerHarnessId>>,
     consent: Option<HarnessConsentCtx>,
 ) -> impl IntoView {
     view! {
@@ -368,16 +351,17 @@ fn ModelPickerRail(
                 <IconStar class="!w-3.5 !h-3.5" />
             </button>
             <span class="w-6 h-px bg-divider my-1 flex-none" aria-hidden="true"></span>
-            <For each=move || harnesses.get() key=|h| h.id let:harness>
-                {
-                    let hid = harness.id;
+            {ManagerHarnessId::ALL
+                .into_iter()
+                .map(|hid| {
+                    let label = hid.display_name();
                     let title = if hid.is_nonfree() {
-                        format!("{} (Non-free)", harness.label)
+                        format!("{label} (Non-free)")
                     } else {
-                        harness.label.clone()
+                        label.to_owned()
                     };
-                    let aria_label = format!("{} models", harness.label);
-                    let short = harness.short;
+                    let aria_label = format!("{label} models");
+                    let short = hid.short_label();
                     let is_locked = move || {
                         hid.is_nonfree() && consent.is_some_and(|ctx| !ctx.is_allowed(hid))
                     };
@@ -399,6 +383,7 @@ fn ModelPickerRail(
                                         Some(Callback::new(move |()| {
                                             rail.set(RailFilter::Harness(hid));
                                             hi_index.set(0);
+                                            pending_select_harness.set(Some(hid));
                                         })),
                                     );
                                     return;
@@ -420,8 +405,8 @@ fn ModelPickerRail(
                             </Show>
                         </button>
                     }
-                }
-            </For>
+                })
+                .collect_view()}
         </div>
     }
 }
@@ -496,16 +481,24 @@ struct ModelRowSignals {
     toggle_star: Callback<(ManagerHarnessId, String)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum HarnessGroupState {
+    Locked,
+    Models,
+    Discovering,
+}
+
 #[component]
 fn ModelPickerList(
+    catalog: ReadSignal<Option<ManagerCatalogResponse>>,
     sections: Memo<ModelSections>,
     catalog_has_models: Memo<bool>,
     rail: RwSignal<RailFilter>,
     query: RwSignal<String>,
     selected_harness: ReadSignal<ManagerHarnessId>,
     selected_model_id: ReadSignal<String>,
+    pending_select_harness: RwSignal<Option<ManagerHarnessId>>,
     prefs: RwSignal<ManagerModelPrefs>,
-    harnesses: Memo<Vec<ManagerHarnessDto>>,
     consent: Option<HarnessConsentCtx>,
     hi_index: RwSignal<usize>,
     keyboard_scroll_tick: RwSignal<u64>,
@@ -534,46 +527,47 @@ fn ModelPickerList(
     };
 
     let recent_models = Memo::new(move |_| sections.with(|sec| sec.recent.clone()));
-    let all_models = Memo::new(move |_| sections.with(|sec| sec.all.clone()));
     let has_recent = Memo::new(move |_| !recent_models.with(Vec::is_empty));
 
-    let locked_or_discovering = Memo::new(move |_| {
-        let Some(consent_ctx) = consent else {
-            return Vec::new();
-        };
+    let visible_groups = Memo::new(move |_| {
         let active_rail = rail.get();
-        if active_rail == RailFilter::Starred {
-            return Vec::new();
-        }
         let search = query.get();
         let needle = search.trim().to_lowercase();
-        let current_models = all_models.get();
-        let mut items = Vec::new();
-        for harness in harnesses.get() {
-            let hid = harness.id;
-            if !hid.is_nonfree() {
-                continue;
-            }
-            if active_rail != RailFilter::All && active_rail != RailFilter::Harness(hid) {
-                continue;
-            }
-            if !harness_matches_query(hid, &needle) {
-                continue;
-            }
-            if !consent_ctx.is_allowed(hid) {
-                items.push((hid, false));
-            } else if consent_ctx.is_discovering(hid)
-                && !current_models.iter().any(|model| model.harness == hid)
+        let mut groups = Vec::new();
+        for hid in ManagerHarnessId::ALL {
+            if active_rail != RailFilter::All
+                && active_rail != RailFilter::Starred
+                && active_rail != RailFilter::Harness(hid)
             {
-                items.push((hid, true));
+                continue;
+            }
+            let is_locked = hid.is_nonfree() && consent.is_some_and(|ctx| !ctx.is_allowed(hid));
+            if is_locked {
+                if active_rail != RailFilter::Starred && harness_matches_query(hid, &needle) {
+                    groups.push((hid, HarnessGroupState::Locked));
+                }
+                continue;
+            }
+            let has_models = sections.with(|sec| sec.all.iter().any(|model| model.harness == hid));
+            if has_models {
+                groups.push((hid, HarnessGroupState::Models));
+                continue;
+            }
+            let is_discovering = hid.is_nonfree()
+                && active_rail != RailFilter::Starred
+                && harness_matches_query(hid, &needle)
+                && catalog.with(|cat| {
+                    cat.as_ref()
+                        .is_some_and(|item| item.discovering_harnesses.contains(&hid))
+                });
+            if is_discovering {
+                groups.push((hid, HarnessGroupState::Discovering));
             }
         }
-        items
+        groups
     });
 
-    let is_empty = Memo::new(move |_| {
-        all_models.with(Vec::is_empty) && locked_or_discovering.with(Vec::is_empty)
-    });
+    let is_empty = Memo::new(move |_| visible_groups.with(Vec::is_empty));
 
     view! {
         <div
@@ -614,153 +608,129 @@ fn ModelPickerList(
                         <ModelPickerRow
                             model=model
                             in_recent=true
-                            harnesses=harnesses
                             signals=row_signals
                         />
                     </For>
                 </Show>
 
-                {move || {
-                    let active_rail = rail.get();
-                    let search = query.get();
-                    let needle = search.trim().to_lowercase();
-                    let current_models = all_models.get();
-                    let mut rendered_first = has_recent.get();
-
-                    harnesses
-                        .get()
-                        .into_iter()
-                        .filter(|harness| {
-                            active_rail == RailFilter::All
-                                || active_rail == RailFilter::Starred
-                                || active_rail == RailFilter::Harness(harness.id)
-                        })
-                        .filter_map(|harness| {
-                            let hid = harness.id;
-                            let is_locked = hid.is_nonfree()
-                                && consent.is_some_and(|ctx| !ctx.is_allowed(hid));
-                            let header_pad = if rendered_first {
-                                "flex items-center gap-1.5 px-2.5 pt-2.5 pb-1 text-[12px] font-semibold text-text-muted"
-                            } else {
+                <For
+                    each=move || visible_groups.get()
+                    key=|&(hid, state)| (hid, state)
+                    let:group
+                >
+                    {
+                        let (hid, state) = group;
+                        let is_first = Memo::new(move |_| {
+                            !has_recent.get()
+                                && visible_groups
+                                    .with(|list| list.first().is_some_and(|&(first, _)| first == hid))
+                        });
+                        let header_class = move || {
+                            if is_first.get() {
                                 "flex items-center gap-1.5 px-2.5 pt-1 pb-1 text-[12px] font-semibold text-text-muted"
-                            };
+                            } else {
+                                "flex items-center gap-1.5 px-2.5 pt-2.5 pb-1 text-[12px] font-semibold text-text-muted"
+                            }
+                        };
+                        let name = hid.display_name();
+                        let nonfree = hid.is_nonfree();
 
-                            if is_locked {
-                                if active_rail == RailFilter::Starred
-                                    || !harness_matches_query(hid, &needle)
-                                {
-                                    return None;
-                                }
-                                let consent_ctx = consent?;
-                                rendered_first = true;
-                                let name = hid.display_name();
-                                let vendor = hid.vendor().unwrap_or("");
+                        match state {
+                            HarnessGroupState::Locked => {
+                                let vendor = hid.vendor();
                                 let allow_title = format!("Allow {name}");
-                                return Some(
-                                    view! {
-                                        <div class="flex flex-col gap-1">
-                                            <div class=header_pad>
-                                                <span>{name}</span>
-                                                <NonFreeChip />
-                                            </div>
-                                            <button
-                                                type="button"
-                                                class="w-full px-3 py-2.5 rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)] hover:bg-hover hover:shadow-[inset_0_0_0_1px_var(--warn-ring)] text-text-muted hover:text-text-strong flex items-center justify-between gap-3 text-left transition-colors cursor-pointer"
-                                                on:click=move |_| {
+                                view! {
+                                    <div class="flex flex-col gap-1">
+                                        <div class=header_class>
+                                            <span>{name}</span>
+                                            <NonFreeChip />
+                                        </div>
+                                        <button
+                                            type="button"
+                                            class="w-full px-3 py-2.5 rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)] hover:bg-hover hover:shadow-[inset_0_0_0_1px_var(--warn-ring)] text-text-muted hover:text-text-strong flex items-center justify-between gap-3 text-left transition-colors cursor-pointer"
+                                            on:click=move |_| {
+                                                if let Some(consent_ctx) = consent {
                                                     consent_ctx.request_unlock(
                                                         hid,
                                                         Some(Callback::new(move |()| {
                                                             rail.set(RailFilter::Harness(hid));
                                                             hi_index.set(0);
+                                                            pending_select_harness.set(Some(hid));
                                                         })),
                                                     );
                                                 }
-                                            >
-                                                <span class="flex items-center gap-2.5 min-w-0 flex-1">
-                                                    <span
-                                                        class="w-[30px] h-[30px] rounded-[8px] bg-warn-bg text-warn shadow-[inset_0_0_0_1px_var(--warn-ring)] grid place-items-center flex-none"
-                                                        aria-hidden="true"
-                                                    >
-                                                        <IconLock class="!w-3.5 !h-3.5" />
-                                                    </span>
-                                                    <span class="min-w-0 flex-1 flex flex-col gap-0.5">
-                                                        <span class="text-[13px] font-medium text-text truncate">{allow_title}</span>
-                                                        <span class="text-[11.5px] text-text-muted truncate">{vendor}</span>
-                                                    </span>
+                                            }
+                                        >
+                                            <span class="flex items-center gap-2.5 min-w-0 flex-1">
+                                                <span
+                                                    class="w-[30px] h-[30px] rounded-[8px] bg-warn-bg text-warn shadow-[inset_0_0_0_1px_var(--warn-ring)] grid place-items-center flex-none"
+                                                    aria-hidden="true"
+                                                >
+                                                    <IconLock class="!w-3.5 !h-3.5" />
                                                 </span>
-                                                <span class="text-[12px] font-medium text-warn inline-flex items-center gap-1 flex-none">
-                                                    <span>"Unlock"</span>
-                                                    <IconChevronRight class="!w-3 !h-3" />
+                                                <span class="min-w-0 flex-1 flex flex-col gap-0.5">
+                                                    <span class="text-[13px] font-medium text-text truncate">{allow_title}</span>
+                                                    {vendor.map(|v| view! {
+                                                        <span class="text-[11.5px] text-text-muted truncate">{v}</span>
+                                                    })}
                                                 </span>
-                                            </button>
-                                        </div>
-                                    }
-                                    .into_any(),
-                                );
+                                            </span>
+                                            <span class="text-[12px] font-medium text-warn inline-flex items-center gap-1 flex-none">
+                                                <span>"Unlock"</span>
+                                                <IconChevronRight class="!w-3 !h-3" />
+                                            </span>
+                                        </button>
+                                    </div>
+                                }
+                                .into_any()
                             }
-
-                            let group_models: Vec<ManagerModelDto> = current_models
-                                .iter()
-                                .filter(|model| model.harness == hid)
-                                .cloned()
-                                .collect();
-                            if !group_models.is_empty() {
-                                rendered_first = true;
-                                let name = hid.display_name();
-                                let nonfree = hid.is_nonfree();
-                                return Some(
-                                    view! {
-                                        <div class="flex flex-col gap-0.5">
-                                            <div class=header_pad>
-                                                <span>{name}</span>
-                                                {nonfree.then(|| view! { <NonFreeChip /> })}
-                                            </div>
-                                            {group_models
-                                                .into_iter()
-                                                .map(|model| {
-                                                    view! {
-                                                        <ModelPickerRow
-                                                            model=model
-                                                            in_recent=false
-                                                            harnesses=harnesses
-                                                            signals=row_signals
-                                                        />
-                                                    }
-                                                })
-                                                .collect_view()}
+                            HarnessGroupState::Models => {
+                                let group_models = Memo::new(move |_| {
+                                    sections.with(|sec| {
+                                        sec.all
+                                            .iter()
+                                            .filter(|model| model.harness == hid)
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                    })
+                                });
+                                view! {
+                                    <div class="flex flex-col gap-0.5">
+                                        <div class=header_class>
+                                            <span>{name}</span>
+                                            {nonfree.then(|| view! { <NonFreeChip /> })}
                                         </div>
-                                    }
-                                    .into_any(),
-                                );
+                                        <For
+                                            each=move || group_models.get()
+                                            key=|m| m.id.clone()
+                                            let:model
+                                        >
+                                            <ModelPickerRow
+                                                model=model
+                                                in_recent=false
+                                                signals=row_signals
+                                            />
+                                        </For>
+                                    </div>
+                                }
+                                .into_any()
                             }
-
-                            let is_discovering = hid.is_nonfree()
-                                && active_rail != RailFilter::Starred
-                                && harness_matches_query(hid, &needle)
-                                && consent.is_some_and(|ctx| ctx.is_discovering(hid));
-                            if is_discovering {
-                                rendered_first = true;
-                                let name = hid.display_name();
-                                return Some(
-                                    view! {
-                                        <div class="flex flex-col gap-1">
-                                            <div class=header_pad>
-                                                <span>{name}</span>
-                                                <NonFreeChip />
-                                            </div>
-                                            <div class="w-full px-3 py-2.5 rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)] flex items-center gap-2.5 text-[12.5px] text-text-muted">
-                                                <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin flex-none" />
-                                                <span>"Discovering models…"</span>
-                                            </div>
-                                        </div>
-                                    }
-                                    .into_any(),
-                                );
+                            HarnessGroupState::Discovering => view! {
+                                <div class="flex flex-col gap-1">
+                                    <div class=header_class>
+                                        <span>{name}</span>
+                                        <NonFreeChip />
+                                    </div>
+                                    <div class="w-full px-3 py-2.5 rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)] flex items-center gap-2.5 text-[12.5px] text-text-muted">
+                                        <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin flex-none" />
+                                        <span>"Discovering models…"</span>
+                                    </div>
+                                </div>
                             }
-                            None
-                        })
-                        .collect_view()
-                }}
+                            .into_any(),
+                        }
+                    }
+                </For>
             </Show>
         </div>
     }
@@ -770,14 +740,12 @@ fn ModelPickerList(
 fn ModelPickerRow(
     model: ManagerModelDto,
     in_recent: bool,
-    harnesses: Memo<Vec<ManagerHarnessDto>>,
     signals: ModelRowSignals,
 ) -> impl IntoView {
     let row_ref = NodeRef::<Div>::new();
     let model_id = StoredValue::new(model.id.clone());
     let pick_model = StoredValue::new(model.clone());
     let harness_id = model.harness;
-    let context_str = StoredValue::new(model.context.clone());
 
     let is_selected = Memo::new(move |_| {
         signals.selected_harness.get() == harness_id
@@ -807,18 +775,11 @@ fn ModelPickerRow(
     });
     on_cleanup(move || scroll_watch.stop());
 
-    let subtitle = Memo::new(move |_| {
-        let label = harnesses.with(|list| {
-            list.iter()
-                .find(|h| h.id == harness_id)
-                .map_or_else(String::new, |h| h.label.clone())
-        });
-        context_str.with_value(|ctx| match ctx.as_deref() {
-            Some(ctx) if label.is_empty() => format!("{ctx} context"),
-            Some(ctx) => format!("{label} · {ctx} context"),
-            None => label,
-        })
-    });
+    let label = harness_id.display_name();
+    let subtitle = match model.context.as_deref() {
+        Some(ctx) => format!("{label} · {ctx} context"),
+        None => label.to_owned(),
+    };
 
     view! {
         <div
@@ -850,7 +811,7 @@ fn ModelPickerRow(
                     {model.name}
                 </span>
                 <span class="text-[12px] text-text-muted leading-[1.3] truncate">
-                    {move || subtitle.get()}
+                    {subtitle}
                 </span>
             </div>
             <div class="flex items-center gap-1.5 flex-none">
@@ -1101,6 +1062,7 @@ fn filter_model_sections(
     let mut all: Vec<ManagerModelDto> = catalog
         .models
         .iter()
+        .filter(|model| model.harness != ManagerHarnessId::Unknown)
         .filter(|model| match rail {
             RailFilter::All => true,
             RailFilter::Starred => prefs.is_starred(model.harness, &model.id),
@@ -1110,13 +1072,10 @@ fn filter_model_sections(
             if q.is_empty() {
                 return true;
             }
-            let harness_meta = catalog.harnesses.iter().find(|h| h.id == model.harness);
-            let harness_label = harness_meta.map_or("", |h| h.label.as_str());
-            let harness_short = harness_meta.map_or("", |h| h.short.as_str());
             model.name.to_lowercase().contains(&q)
                 || model.id.to_lowercase().contains(&q)
-                || harness_label.to_lowercase().contains(&q)
-                || harness_short.to_lowercase().contains(&q)
+                || model.harness.display_name().to_lowercase().contains(&q)
+                || model.harness.short_label().to_lowercase().contains(&q)
                 || model
                     .context
                     .as_deref()
@@ -1124,7 +1083,12 @@ fn filter_model_sections(
         })
         .cloned()
         .collect();
-    all.sort_by_key(|model| harness_display_order(model.harness));
+    all.sort_by_key(|model| {
+        ManagerHarnessId::ALL
+            .iter()
+            .position(|&id| id == model.harness)
+            .unwrap_or(ManagerHarnessId::ALL.len())
+    });
 
     let recent = if q.is_empty() && rail != RailFilter::Starred {
         prefs
@@ -1141,26 +1105,6 @@ fn filter_model_sections(
     };
 
     ModelSections { recent, all }
-}
-
-const fn harness_display_order(harness: ManagerHarnessId) -> u8 {
-    match harness {
-        ManagerHarnessId::Pi => 0,
-        ManagerHarnessId::Cc => 1,
-        ManagerHarnessId::Agy => 2,
-        ManagerHarnessId::Unknown => 3,
-    }
-}
-
-fn default_harness_dtos() -> Vec<ManagerHarnessDto> {
-    ManagerHarnessId::ALL
-        .into_iter()
-        .map(|id| ManagerHarnessDto {
-            id,
-            label: id.display_name().to_owned(),
-            short: id.short_label().to_owned(),
-        })
-        .collect()
 }
 
 fn harness_matches_query(harness: ManagerHarnessId, query: &str) -> bool {

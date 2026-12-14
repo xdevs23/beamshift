@@ -58,12 +58,14 @@ impl PopoverKind {
 #[derive(Debug, Clone)]
 pub enum OpenTabAction {
     Launch {
+        project_id: String,
         entrypoint: Option<String>,
         label: String,
         worktree_id: Option<String>,
         branch: Option<String>,
     },
     Local {
+        project_id: String,
         label: String,
         worktree_id: Option<String>,
         branch: Option<String>,
@@ -715,6 +717,7 @@ fn NewTabLauncherPopover(
         } else {
             view! {
                 <VmPickerPopover
+                    project_id=worktree_launcher.project_id
                     vm_catalog=vm_catalog
                     vm_loading=vm_loading
                     on_open_tab=on_open_tab
@@ -1281,6 +1284,7 @@ fn StopVmPopover(
 
 #[component]
 fn VmPickerPopover(
+    project_id: Memo<Option<String>>,
     vm_catalog: ReadSignal<Option<VmCatalogResponse>>,
     vm_loading: ReadSignal<bool>,
     on_open_tab: Callback<OpenTabAction>,
@@ -1295,7 +1299,11 @@ fn VmPickerPopover(
                 type="button"
                 class="w-full px-2.5 py-2 rounded-[9px] flex items-center justify-between gap-2.5 text-left hover:bg-hover cursor-pointer"
                 on:click=move |_| {
+                    let Some(pid) = project_id.get_untracked() else {
+                        return;
+                    };
                     on_open_tab.run(OpenTabAction::Local {
+                        project_id: pid,
                         label: shell_label(),
                         worktree_id: None,
                         branch: None,
@@ -1309,6 +1317,7 @@ fn VmPickerPopover(
                 <span class="font-mono text-xs text-text-muted">{shell_label}</span>
             </button>
             <VmCatalogGroups
+                project_id=project_id
                 vm_catalog=vm_catalog
                 vm_loading=vm_loading
                 on_open_tab=on_open_tab
@@ -1319,6 +1328,7 @@ fn VmPickerPopover(
 
 #[component]
 fn VmCatalogGroups(
+    project_id: Memo<Option<String>>,
     vm_catalog: ReadSignal<Option<VmCatalogResponse>>,
     vm_loading: ReadSignal<bool>,
     on_open_tab: Callback<OpenTabAction>,
@@ -1353,12 +1363,6 @@ fn VmCatalogGroups(
                         let locked_harness = consent.and_then(|c| c.is_entrypoint_locked(&ep.id));
                         let label = ep.label.clone();
                         let ep_opt = is_non_shell_entrypoint(&ep.id).then_some(ep.id);
-                        let launch_action = OpenTabAction::Launch {
-                            entrypoint: ep_opt,
-                            label,
-                            worktree_id: None,
-                            branch: None,
-                        };
                         if let (Some(consent_ctx), Some(locked)) = (consent, locked_harness) {
                             let vendor = locked.vendor().unwrap_or("");
                             view! {
@@ -1366,7 +1370,16 @@ fn VmCatalogGroups(
                                     type="button"
                                     class="w-full px-2.5 py-2 rounded-[9px] bg-well shadow-[inset_0_0_0_1px_var(--border)] hover:bg-hover hover:shadow-[inset_0_0_0_1px_var(--warn-ring)] flex items-center justify-between gap-2.5 text-left transition-colors cursor-pointer"
                                     on:click=move |_| {
-                                        let action = launch_action.clone();
+                                        let Some(pid) = project_id.get_untracked() else {
+                                            return;
+                                        };
+                                        let action = OpenTabAction::Launch {
+                                            project_id: pid,
+                                            entrypoint: ep_opt.clone(),
+                                            label: label.clone(),
+                                            worktree_id: None,
+                                            branch: None,
+                                        };
                                         consent_ctx.request_unlock(
                                             locked,
                                             Some(Callback::new(move |()| on_open_tab.run(action.clone()))),
@@ -1400,7 +1413,18 @@ fn VmCatalogGroups(
                                 <button
                                     type="button"
                                     class="w-full px-2.5 py-2 rounded-[9px] flex items-center justify-between gap-2.5 text-left hover:bg-hover cursor-pointer"
-                                    on:click=move |_| on_open_tab.run(launch_action.clone())
+                                    on:click=move |_| {
+                                        let Some(pid) = project_id.get_untracked() else {
+                                            return;
+                                        };
+                                        on_open_tab.run(OpenTabAction::Launch {
+                                            project_id: pid,
+                                            entrypoint: ep_opt.clone(),
+                                            label: label.clone(),
+                                            worktree_id: None,
+                                            branch: None,
+                                        });
+                                    }
                                 >
                                     <span class="inline-flex items-center gap-1.5 min-w-0">
                                         <span class="text-[13.5px] font-medium text-text-strong truncate">{ep.label}</span>

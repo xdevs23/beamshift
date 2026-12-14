@@ -327,11 +327,14 @@ fn HarnessRow(ctx: SwitcherCtx, option: HarnessOption, position: usize) -> impl 
                         );
                     }
                 >
+                    <span class="w-5 h-5 flex-none rounded-md grid place-items-center font-mono text-[11px] font-semibold text-text-muted bg-hover shadow-[inset_0_0_0_1px_var(--border)]" aria-hidden="true">
+                        {shortcut.clone()}
+                    </span>
                     <span
                         class="w-6 h-6 flex-none rounded-[6px] bg-warn-bg text-warn shadow-[inset_0_0_0_1px_var(--warn-ring)] grid place-items-center"
                         aria-hidden="true"
                     >
-                        <IconLock class="!w-3 h-3" />
+                        <IconLock class="!w-3 !h-3" />
                     </span>
                     <span class="flex-1 min-w-0 flex flex-col">
                         <span class="inline-flex items-center gap-1.5 min-w-0">

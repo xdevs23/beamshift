@@ -378,7 +378,7 @@ mod tests {
             let id = self.id;
             Box::pin(async move {
                 let prior = calls.fetch_add(1, Ordering::SeqCst);
-                assert!(prior < usize::MAX);
+                assert_eq!(prior, 0);
                 Ok(vec![DiscoveredModel {
                     id: format!("{}-model", id.entrypoint_id()),
                     name: id.display_name().to_owned(),

@@ -466,6 +466,7 @@ async fn start_manager_runtime(
         data_dir,
         toolchain,
         Arc::clone(store),
+        Arc::clone(bus),
         Arc::clone(&brokers.agentd),
         Arc::clone(&brokers.mcp_auth),
         dashboard.subscribe_memory_samples(),
@@ -565,7 +566,9 @@ fn spawn_initial_catalog_refresh(
 ) -> Option<task::JoinHandle<()>> {
     match (store.allowed_harnesses(), store.list_catalog_models()) {
         (Ok(allowed), Ok(models))
-            if models.iter().any(|model| allowed.contains(&model.harness)) =>
+            if allowed
+                .iter()
+                .all(|harness| models.iter().any(|model| model.harness == *harness)) =>
         {
             return None;
         }

@@ -8,7 +8,6 @@ use axum::extract::{Path, State};
 use beamshift_contracts::{
     HarnessConsentEntryDto, HarnessConsentResponse, ManagerHarnessId, SetHarnessConsentRequest,
 };
-use beamshift_core::change::ChangeTopic;
 use beamshift_core::harness_consent::{HarnessConsentRecord, HarnessConsentStore};
 use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_store::{SqliteStore, StoreError};
@@ -49,9 +48,21 @@ pub async fn set_consent(
     .await
     .map_err(|_| ApiError::internal("storage task failed"))??;
 
-    context.bus.push(ChangeTopic::Catalog);
     if newly_allowed {
-        context.manager_vms.spawn_background_catalog_refresh();
+        let allowed_harnesses = records
+            .iter()
+            .filter(|record| record.allowed)
+            .map(|record| record.harness)
+            .collect();
+        context
+            .manager_vms
+            .spawn_background_catalog_refresh_for(allowed_harnesses);
+    } else if !payload.allowed {
+        context.manager_vms.cancel_discoveries_with_harness(harness);
+        context
+            .manager_runner
+            .cancel_turns_for_harness(harness)
+            .await;
     }
     Ok(Json(build_consent_response(records)))
 }
@@ -69,7 +80,8 @@ pub async fn revoke_nonfree(
     .await
     .map_err(|_| ApiError::internal("storage task failed"))??;
 
-    context.bus.push(ChangeTopic::Catalog);
+    context.manager_vms.cancel_nonfree_discoveries();
+    context.manager_runner.cancel_turns_for_nonfree().await;
     Ok(Json(build_consent_response(records)))
 }
 
@@ -77,15 +89,24 @@ pub(crate) async fn ensure_entrypoint_allowed_async(
     store: &Arc<SqliteStore>,
     entrypoint: Option<&str>,
 ) -> Result<(), ApiError> {
-    let Some(harness) = entrypoint.and_then(ManagerHarnessId::from_entrypoint_id) else {
+    let Some(raw) = entrypoint else {
         return Ok(());
+    };
+    if raw == "shell" {
+        return Ok(());
+    }
+    let Some(harness) = ManagerHarnessId::from_entrypoint_id(raw) else {
+        return Err(ApiError::bad_request(
+            "unknown_entrypoint",
+            format!("Unsupported entrypoint: {raw}."),
+        ));
     };
     if !harness.is_nonfree() {
         return Ok(());
     }
     let store = Arc::clone(store);
-    let owned_entrypoint = entrypoint.map(str::to_owned);
-    task::spawn_blocking(move || ensure_entrypoint_allowed(&store, owned_entrypoint.as_deref()))
+    let owned_entrypoint = raw.to_owned();
+    task::spawn_blocking(move || ensure_entrypoint_allowed(&store, Some(&owned_entrypoint)))
         .await
         .map_err(|_| ApiError::internal("storage task failed"))?
 }
@@ -94,8 +115,17 @@ pub(crate) fn ensure_entrypoint_allowed(
     store: &SqliteStore,
     entrypoint: Option<&str>,
 ) -> Result<(), ApiError> {
-    let Some(harness) = entrypoint.and_then(ManagerHarnessId::from_entrypoint_id) else {
+    let Some(raw) = entrypoint else {
         return Ok(());
+    };
+    if raw == "shell" {
+        return Ok(());
+    }
+    let Some(harness) = ManagerHarnessId::from_entrypoint_id(raw) else {
+        return Err(ApiError::bad_request(
+            "unknown_entrypoint",
+            format!("Unsupported entrypoint: {raw}."),
+        ));
     };
     if !harness.is_nonfree() {
         return Ok(());
@@ -222,6 +252,13 @@ mod tests {
             assert!(err.is_err());
             if let Err(api_err) = err {
                 assert_eq!(api_err.into_response().status(), StatusCode::FORBIDDEN);
+            }
+        }
+        for unknown_ep in ["", "bash", "bogus"] {
+            let err = ensure_entrypoint_allowed(&store, Some(unknown_ep));
+            assert!(err.is_err());
+            if let Err(api_err) = err {
+                assert_eq!(api_err.into_response().status(), StatusCode::BAD_REQUEST);
             }
         }
         Ok(())

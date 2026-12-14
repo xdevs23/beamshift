@@ -11,6 +11,7 @@ use web_sys::{HtmlElement, KeyboardEvent};
 
 use crate::api;
 use crate::client_state::ManagerModelPrefs;
+use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconChevronDown, IconClose, IconCornerUpLeft, IconFileText, IconFolder, IconLoaderCircle,
     IconMic, IconPaperclip, IconQuote, IconSendHorizontal, IconSlidersHorizontal, IconStop,
@@ -37,6 +38,7 @@ pub struct ComposerSignals {
     pub selected_harness: ReadSignal<ManagerHarnessId>,
     pub selected_model_id: ReadSignal<String>,
     pub selected_effort: ReadSignal<ReasoningEffortLevel>,
+    pub pending_select_harness: RwSignal<Option<ManagerHarnessId>>,
     pub model_prefs: RwSignal<ManagerModelPrefs>,
     pub draft_text: RwSignal<String>,
     pub quotes: RwSignal<Vec<String>>,
@@ -91,7 +93,12 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
     });
     let has_model = Memo::new(move |_| active_model.with(Option::is_some));
 
+    let consent = use_context::<HarnessConsentCtx>();
+
     let on_keydown = move |event: KeyboardEvent| {
+        if consent.is_some_and(|ctx| ctx.is_unlock_open()) {
+            return;
+        }
         if event.key() == "Enter"
             && !event.shift_key()
             && !event.is_composing()
@@ -509,6 +516,7 @@ fn ModelTriggerButton(
                     catalog_refreshing=signals.catalog_refreshing
                     selected_harness=signals.selected_harness
                     selected_model_id=signals.selected_model_id
+                    pending_select_harness=signals.pending_select_harness
                     prefs=signals.model_prefs
                     on_select=on_pick_model
                     on_refresh=on_refresh

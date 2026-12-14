@@ -40,7 +40,7 @@ use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
 use crate::bus::ChangeHub;
-use crate::manager_catalog::filter_allowed_models;
+use crate::manager_catalog::{catalog_to_harness, filter_allowed_models};
 use crate::manager_vm::{ManagerVmLease, ManagerVmLeaseError, ManagerVmPool};
 
 use error::ManagerRunnerError;
@@ -56,6 +56,7 @@ const PANICKED_TURN_ERROR: &str = "Manager turn terminated unexpectedly.";
 
 struct ActiveTurnHandle {
     turn_id: TurnId,
+    harness: Option<CatalogHarness>,
     peer_id: Option<Uuid>,
     turn_accepted: bool,
     cancel: CancellationToken,
@@ -360,6 +361,7 @@ impl ManagerRunner {
                     conv_id,
                     ActiveTurnHandle {
                         turn_id: turn_id.clone(),
+                        harness: None,
                         peer_id: None,
                         turn_accepted: false,
                         cancel: turn_cancel.clone(),
@@ -413,6 +415,63 @@ impl ManagerRunner {
                 error = &err as &dyn Error,
                 "agentd cancel_turn returned error"
             );
+        }
+    }
+
+    pub async fn cancel_turns_for_harness(&self, harness: CatalogHarness) {
+        self.cancel_turns_matching(|candidate| candidate == harness)
+            .await;
+    }
+
+    pub async fn cancel_turns_for_nonfree(&self) {
+        self.cancel_turns_matching(CatalogHarness::is_nonfree).await;
+    }
+
+    async fn cancel_turns_matching(&self, matches_harness: impl Fn(CatalogHarness) -> bool) {
+        let mut conv_ids: Vec<ConversationId> = {
+            let guard = lock_unpoison(&self.active_turns);
+            guard
+                .iter()
+                .filter_map(|(&conv_id, handle)| {
+                    handle
+                        .harness
+                        .filter(|&h| matches_harness(h))
+                        .map(|_| conv_id)
+                })
+                .collect()
+        };
+        let matching_peers: Vec<(Uuid, ConversationId)> = {
+            let guard = lock_unpoison(&self.peer_sessions);
+            guard
+                .iter()
+                .filter_map(|(&peer_id, session)| {
+                    CatalogHarness::ALL
+                        .into_iter()
+                        .find(|&h| catalog_to_harness(h) == session.harness && matches_harness(h))
+                        .map(|_| (peer_id, session.conv_id))
+                })
+                .collect()
+        };
+        for &(_, conv_id) in &matching_peers {
+            conv_ids.push(conv_id);
+        }
+        conv_ids.sort_unstable();
+        conv_ids.dedup();
+
+        for &conv_id in &conv_ids {
+            let stop_lock = self.conversation_stop_lock(conv_id);
+            let stop_guard = stop_lock.lock().await;
+            self.cancel_turn_locked(conv_id).await;
+            drop(stop_guard);
+            drop(stop_lock);
+            self.prune_stop_lock(conv_id);
+        }
+
+        for (peer_id, _) in matching_peers {
+            self.abort_cancelled_peer_session(peer_id);
+        }
+        for conv_id in conv_ids {
+            self.manager_vms.evict_conversation(conv_id).await;
         }
     }
 
@@ -677,10 +736,14 @@ impl ManagerRunner {
             return Ok(None);
         };
         let config = resolve_turn_config(&ctx)?;
-        if !ctx.allowed_harnesses.contains(&config.catalog_harness) {
-            return Err(ManagerRunnerError::HarnessConsentRequired {
-                harness: config.harness,
-            });
+        {
+            let mut guard = lock_unpoison(&self.active_turns);
+            if let Some(handle) = guard
+                .get_mut(&conv_id)
+                .filter(|handle| handle.turn_id == *turn_id)
+            {
+                handle.harness = Some(config.catalog_harness);
+            }
         }
         let Some(trailing_prompt) = extract_trailing_user_prompt(&ctx.blocks) else {
             return Ok(None);

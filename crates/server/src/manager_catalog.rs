@@ -118,7 +118,10 @@ pub const fn harness_to_stored(
 }
 
 #[must_use]
-pub fn catalog_response(models: &[CatalogModel]) -> ManagerCatalogResponse {
+pub fn catalog_response(
+    models: &[CatalogModel],
+    discovering_harnesses: Vec<ManagerHarnessId>,
+) -> ManagerCatalogResponse {
     ManagerCatalogResponse {
         harnesses: ManagerHarnessId::ALL
             .into_iter()
@@ -144,6 +147,7 @@ pub fn catalog_response(models: &[CatalogModel]) -> ManagerCatalogResponse {
                     .collect(),
             })
             .collect(),
+        discovering_harnesses,
     }
 }
 

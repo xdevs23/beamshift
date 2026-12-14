@@ -31,6 +31,7 @@ mod local_attachments;
 mod manager_api;
 mod manager_catalog;
 mod manager_records;
+mod manager_runner;
 mod manager_vm;
 mod mcp_auth;
 mod mcp_server;
@@ -88,6 +89,7 @@ use dashboard::DashboardHub;
 use error::ServerError;
 use file_share::FileShareBroker;
 use local_attachments::LocalAttachmentStore;
+use manager_runner::ManagerRunner;
 use manager_vm::ManagerVmPool;
 use mcp_auth::{McpTokenBroker, load_or_create_signing_key};
 use opening_tabs::OpeningTabs;
@@ -218,10 +220,11 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let host_command_tasks = TaskTracker::new();
     let dashboard = Arc::new(DashboardHub::new());
     dashboard.start_background_vitals(&shutdown);
-    let manager_runtime = start_manager_vm_pool(
+    let manager_runtime = start_manager_runtime(
         paths.data_dir.clone(),
         manager_toolchain,
         &store,
+        &bus,
         &brokers,
         &shutdown,
     )
@@ -240,6 +243,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
         mcp_auth: brokers.mcp_auth,
         agentd: Arc::clone(&brokers.agentd),
         manager_vms: manager_runtime.pool,
+        manager_runner: manager_runtime.runner,
         vm_files: Arc::new(VmFileBroker::new()),
         file_shares: Arc::new(FileShareBroker::new()),
         dashboard,
@@ -255,8 +259,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
         &context,
         daemon_event_relay,
         tabs_changed,
-        manager_runtime.hostdo_deny,
-        manager_runtime.pressure_evictor,
+        manager_runtime.tasks,
         brokers.listener,
         host_command_tasks,
     )?;
@@ -267,8 +270,7 @@ fn start_background_tasks(
     context: &Arc<ServerContext>,
     daemon_event_relay: task::JoinHandle<()>,
     tabs_changed: DeferSignal,
-    manager_hostdo_deny: task::JoinHandle<()>,
-    manager_pressure_evictor: task::JoinHandle<()>,
+    manager_tasks: ManagerBackgroundTasks,
     vm_bridge_listener: Option<VmBridgeListener>,
     host_command_tasks: TaskTracker,
 ) -> Result<BackgroundTasks, ServerError> {
@@ -286,8 +288,9 @@ fn start_background_tasks(
         daemon_event_relay,
         change_bridge,
         voice_reaper,
-        manager_hostdo_deny,
-        manager_pressure_evictor,
+        manager_hostdo_deny: manager_tasks.hostdo_deny,
+        manager_pressure_evictor: manager_tasks.pressure_evictor,
+        manager_runner_loop: manager_tasks.runner_loop,
         vm_bridge_server: vm_bridge_listener
             .map(|bridge| bridge.spawn(Arc::clone(context), shutdown.clone())),
         startup_catalog_refresh: spawn_initial_catalog_refresh(
@@ -300,19 +303,26 @@ fn start_background_tasks(
     })
 }
 
-struct ManagerVmRuntime {
-    pool: Arc<ManagerVmPool>,
+struct ManagerBackgroundTasks {
     hostdo_deny: task::JoinHandle<()>,
     pressure_evictor: task::JoinHandle<()>,
+    runner_loop: task::JoinHandle<()>,
 }
 
-async fn start_manager_vm_pool(
+struct ManagerRuntime {
+    pool: Arc<ManagerVmPool>,
+    runner: Arc<ManagerRunner>,
+    tasks: ManagerBackgroundTasks,
+}
+
+async fn start_manager_runtime(
     data_dir: PathBuf,
     toolchain: VmToolchain,
     store: &Arc<SqliteStore>,
+    bus: &Arc<ChangeHub>,
     brokers: &VmBrokers,
     shutdown: &CancellationToken,
-) -> Result<ManagerVmRuntime, ServerError> {
+) -> Result<ManagerRuntime, ServerError> {
     let pool = Arc::new(ManagerVmPool::new(
         data_dir,
         toolchain,
@@ -321,15 +331,28 @@ async fn start_manager_vm_pool(
         Arc::clone(&brokers.mcp_auth),
         shutdown.clone(),
     ));
+    let (runner, wake_rx) = ManagerRunner::new(
+        Arc::clone(store),
+        Arc::clone(bus),
+        Arc::clone(&brokers.agentd),
+        Arc::clone(&pool),
+        shutdown.clone(),
+    );
     pool.reconcile_startup().await;
+    runner.unlatch();
     let hostdo_deny = pool
         .spawn_hostdo_deny_socket()
         .map_err(ServerError::ManagerVm)?;
     let pressure_evictor = pool.spawn_pressure_evictor();
-    Ok(ManagerVmRuntime {
+    let runner_loop = runner.spawn_loop(wake_rx);
+    Ok(ManagerRuntime {
         pool,
-        hostdo_deny,
-        pressure_evictor,
+        runner,
+        tasks: ManagerBackgroundTasks {
+            hostdo_deny,
+            pressure_evictor,
+            runner_loop,
+        },
     })
 }
 
@@ -355,6 +378,7 @@ struct BackgroundTasks {
     voice_reaper: task::JoinHandle<()>,
     manager_hostdo_deny: task::JoinHandle<()>,
     manager_pressure_evictor: task::JoinHandle<()>,
+    manager_runner_loop: task::JoinHandle<()>,
     vm_bridge_server: Option<task::JoinHandle<()>>,
     startup_catalog_refresh: Option<task::JoinHandle<()>>,
     shutdown_watcher: task::JoinHandle<()>,
@@ -363,6 +387,7 @@ struct BackgroundTasks {
 
 async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTasks) {
     context.clipboard.clear_pending();
+    context.manager_runner.shutdown().await;
     context.manager_vms.shutdown_all().await;
     context.agentd.shutdown();
     context.dashboard.shutdown().await;
@@ -370,6 +395,7 @@ async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTas
     join_background_task(tasks.daemon_event_relay, "terminal daemon event").await;
     join_background_task(tasks.change_bridge, "change bridge").await;
     join_background_task(tasks.voice_reaper, "voice recognizer reaper").await;
+    join_background_task(tasks.manager_runner_loop, "manager runner loop").await;
     join_background_task(tasks.manager_hostdo_deny, "manager hostdo deny socket").await;
     join_background_task(
         tasks.manager_pressure_evictor,

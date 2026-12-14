@@ -323,6 +323,42 @@ impl SessionRegistry {
             .and_then(|mut session| session.host_file.take())
     }
 
+    fn register_manager_conversation(
+        &mut self,
+        conv_id: ConversationId,
+        jti: String,
+        subject: McpSubject,
+        role: McpRole,
+        project_id: ProjectId,
+        host_file: PathBuf,
+    ) -> Option<PathBuf> {
+        let mut stale_file = None;
+        if let Some(replaced_jti) = self.jti_by_manager.insert(conv_id, jti.clone())
+            && replaced_jti != jti
+            && let Some(old_session) = self.by_jti.remove(&replaced_jti)
+        {
+            stale_file = old_session.host_file;
+        }
+        let session = ActiveSession {
+            project_id,
+            subject,
+            role,
+            active_tab: None,
+            vm_id: None,
+            host_file: Some(host_file),
+        };
+        if let Some(previous) = self.by_jti.insert(jti, session) {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                "replaced an existing MCP manager session binding"
+            );
+            if stale_file.is_none() {
+                stale_file = previous.host_file;
+            }
+        }
+        stale_file
+    }
+
     fn revoke_manager_conversation(&mut self, conv_id: ConversationId) -> Option<PathBuf> {
         let jti = self.jti_by_manager.remove(&conv_id)?;
         self.by_jti
@@ -472,6 +508,52 @@ impl McpTokenBroker {
                 role,
                 project_id.clone(),
                 Some(file_path.clone()),
+            )
+        };
+        if let Some(old_path) = stale_file
+            && old_path != file_path
+        {
+            remove_host_file(&old_path);
+        }
+
+        Ok(file_path)
+    }
+
+    /// # Errors
+    pub fn provision_manager_conversation(
+        &self,
+        conv_id: ConversationId,
+        project_id: &ProjectId,
+    ) -> Result<PathBuf, McpAuthError> {
+        let jti = Uuid::new_v4().to_string();
+        let subject = McpSubject::ManagerConversation(conv_id);
+        let role = McpRole::ProjectManager;
+        let principal = McpPrincipal::for_role(
+            jti.clone(),
+            subject.clone(),
+            project_id.clone(),
+            role,
+            String::from("Project Manager"),
+        );
+        let token = mint_jwt(&self.signing_key, &principal)?;
+        let file_path = self.manager_host_file_path(conv_id);
+        let payload = encode_config_json(&self.mcp_url, &token)?;
+
+        let stale_file = {
+            let mut reg = lock_unpoison(&self.registry);
+            write_private_file_atomic(&file_path, payload.as_bytes()).map_err(|source| {
+                McpAuthError::WriteHostFile {
+                    path: file_path.clone(),
+                    source,
+                }
+            })?;
+            reg.register_manager_conversation(
+                conv_id,
+                jti,
+                subject,
+                role,
+                project_id.clone(),
+                file_path.clone(),
             )
         };
         if let Some(old_path) = stale_file

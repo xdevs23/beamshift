@@ -17,9 +17,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use beamshift_agent_protocol::{
     AGENT_PROTOCOL_VERSION, AgentErrorCode, AgentdClientConfig, AgentdToHost, AgentdToken,
-    DiscoveredHarness, HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd,
+    DiscoveredHarness, HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd, StartSessionSpec,
 };
-use beamshift_contracts::ManagerHarnessId;
+use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
 use beamshift_core::terminal::{TabId, TabMeta};
@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio::task;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -557,6 +558,36 @@ impl AgentdBroker {
         }
     }
 
+    /// # Errors
+    pub fn provision_conversation(
+        &self,
+        conv_id: ConversationId,
+    ) -> Result<PathBuf, AgentdBridgeError> {
+        let token = mint_agentd_token()?;
+        let encoded = self.encode_client_config(&token)?;
+        let target_path = self.config_path_for_conversation(conv_id)?;
+        write_private_file_atomic(&target_path, encoded.as_bytes()).map_err(|source| {
+            AgentdBridgeError::WriteConfig {
+                path: target_path.clone(),
+                source,
+            }
+        })?;
+        let replaced = lock_unpoison(&self.state).tokens_by_conversation.insert(
+            conv_id,
+            ProvisionedCredential {
+                token,
+                host_file: target_path.clone(),
+                launch_file: Some(target_path.clone()),
+            },
+        );
+        if let Some(previous) = replaced
+            && previous.host_file != target_path
+        {
+            remove_config_file(&previous.host_file);
+        }
+        Ok(target_path)
+    }
+
     pub fn revoke_conversation(&self, conv_id: ConversationId) {
         let files_to_remove = {
             let mut guard = lock_unpoison(&self.state);
@@ -601,6 +632,139 @@ impl AgentdBroker {
             .peers
             .iter()
             .find_map(|(&conn_id, peer)| (peer.conversation_id == Some(conv_id)).then_some(conn_id))
+    }
+
+    /// # Errors
+    pub async fn wait_for_conversation_peer(
+        &self,
+        conv_id: ConversationId,
+        cancel: &CancellationToken,
+    ) -> Result<Uuid, AgentdBridgeError> {
+        loop {
+            let notified = self.peer_connected.notified();
+            tokio::pin!(notified);
+            let already_notified = notified.as_mut().enable();
+            if let Some(peer_id) = self.connected_peer_for_conversation(conv_id) {
+                return Ok(peer_id);
+            }
+            if cancel.is_cancelled() {
+                return Err(AgentdBridgeError::ConnectionClosed);
+            }
+            if already_notified {
+                continue;
+            }
+            tokio::select! {
+                () = cancel.cancelled() => return Err(AgentdBridgeError::ConnectionClosed),
+                () = &mut notified => {}
+            }
+        }
+    }
+
+    /// # Errors
+    pub async fn start_session(
+        &self,
+        peer_id: Uuid,
+        spec: StartSessionSpec,
+    ) -> Result<String, AgentdBridgeError> {
+        let request_id = Uuid::new_v4().to_string();
+        let command = HostToAgentd::StartSession {
+            request_id: request_id.clone(),
+            spec,
+        };
+        match self.send_request(peer_id, request_id, command).await? {
+            AgentdToHost::SessionReady { session_id, .. } => Ok(session_id),
+            _ => Err(AgentdBridgeError::UnexpectedReply),
+        }
+    }
+
+    /// # Errors
+    pub async fn run_turn(
+        &self,
+        peer_id: Uuid,
+        turn_id: String,
+        prompt: String,
+        model: Option<String>,
+        reasoning_effort: Option<ReasoningEffortLevel>,
+    ) -> Result<mpsc::UnboundedReceiver<HarnessTurnEvent>, AgentdBridgeError> {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        {
+            let mut guard = lock_unpoison(&self.state);
+            let Some(peer) = guard.peers.get_mut(&peer_id) else {
+                return Err(AgentdBridgeError::ConnectionClosed);
+            };
+            if peer
+                .turn_subscribers
+                .insert(turn_id.clone(), event_tx)
+                .is_some()
+            {
+                warn!(%peer_id, %turn_id, "replaced existing turn event subscriber");
+            }
+        }
+        let cleanup = TurnSubscriberGuard {
+            broker: self,
+            peer_id,
+            turn_id: turn_id.clone(),
+            armed: true,
+        };
+        let request_id = Uuid::new_v4().to_string();
+        let command = HostToAgentd::RunTurn {
+            request_id: request_id.clone(),
+            turn_id,
+            prompt,
+            model,
+            reasoning_effort,
+        };
+        match self.send_request(peer_id, request_id, command).await? {
+            AgentdToHost::TurnAccepted { .. } => {
+                cleanup.disarm();
+                Ok(event_rx)
+            }
+            _ => Err(AgentdBridgeError::UnexpectedReply),
+        }
+    }
+
+    /// # Errors
+    pub fn cancel_turn(&self, peer_id: Uuid, turn_id: String) -> Result<(), AgentdBridgeError> {
+        let request_id = Uuid::new_v4().to_string();
+        let command = HostToAgentd::CancelTurn {
+            request_id,
+            turn_id,
+        };
+        let guard = lock_unpoison(&self.state);
+        let Some(peer) = guard.peers.get(&peer_id) else {
+            return Err(AgentdBridgeError::ConnectionClosed);
+        };
+        peer.outbound_tx
+            .send(command)
+            .map_err(|_| AgentdBridgeError::ConnectionClosed)
+    }
+
+    pub fn unsubscribe_turn(&self, peer_id: Uuid, turn_id: &str) {
+        let mut guard = lock_unpoison(&self.state);
+        if let Some(peer) = guard.peers.get_mut(&peer_id)
+            && peer.turn_subscribers.remove(turn_id).is_some()
+        {
+            debug!(%peer_id, %turn_id, "unsubscribed from agentd turn events");
+        }
+    }
+
+    /// # Errors
+    pub async fn fork_session(
+        &self,
+        peer_id: Uuid,
+        source_session_id: String,
+        target_entry_id: Option<String>,
+    ) -> Result<String, AgentdBridgeError> {
+        let request_id = Uuid::new_v4().to_string();
+        let command = HostToAgentd::ForkSession {
+            request_id: request_id.clone(),
+            source_session_id,
+            target_entry_id,
+        };
+        match self.send_request(peer_id, request_id, command).await? {
+            AgentdToHost::ForkResult { session_id, .. } => Ok(session_id),
+            _ => Err(AgentdBridgeError::UnexpectedReply),
+        }
     }
 
     /// # Errors
@@ -718,6 +882,16 @@ impl AgentdBroker {
         }
         self.ensure_runtime_dir()?;
         Ok(self.runtime_dir.join(hashed_config_filename("vm", vm_id)))
+    }
+
+    fn config_path_for_conversation(
+        &self,
+        conv_id: ConversationId,
+    ) -> Result<PathBuf, AgentdBridgeError> {
+        self.ensure_runtime_dir()?;
+        Ok(self
+            .runtime_dir
+            .join(format!("conv-{}.json", conv_id.as_i64())))
     }
 
     fn remove_stale_runtime_files(&self) {
@@ -880,12 +1054,16 @@ impl AgentdBroker {
                 debug!(peer = peer_label, "ignoring duplicate agentd hello message");
             }
             AgentdToHost::TurnEvent { turn_id, event } => {
+                let terminal = matches!(
+                    event,
+                    HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. }
+                );
                 let disconnected = peer
                     .turn_subscribers
                     .get(&turn_id)
                     .is_some_and(|tx| tx.send(event).is_err());
-                if disconnected && peer.turn_subscribers.remove(&turn_id).is_some() {
-                    debug!(peer = peer_label, %turn_id, "removed closed turn event subscriber");
+                if (disconnected || terminal) && peer.turn_subscribers.remove(&turn_id).is_some() {
+                    debug!(peer = peer_label, %turn_id, "removed turn event subscriber");
                 }
             }
             AgentdToHost::CommandError {
@@ -987,6 +1165,28 @@ impl Drop for PendingRequestGuard<'_> {
                 "cleaned up pending agentd waiter"
             );
         }
+    }
+}
+
+struct TurnSubscriberGuard<'a> {
+    broker: &'a AgentdBroker,
+    peer_id: Uuid,
+    turn_id: String,
+    armed: bool,
+}
+
+impl TurnSubscriberGuard<'_> {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnSubscriberGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.broker.unsubscribe_turn(self.peer_id, &self.turn_id);
     }
 }
 

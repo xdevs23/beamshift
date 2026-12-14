@@ -50,8 +50,8 @@ pub enum ToolInvocation {
     UnknownTool(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BoardTool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoardTool {
     GetOverview,
     GetTask,
     CreateTask,
@@ -160,7 +160,7 @@ impl BoardTool {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         self.spec().name
     }
 

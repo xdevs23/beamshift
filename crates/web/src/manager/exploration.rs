@@ -6,16 +6,15 @@ use beamshift_contracts::ManagerToolKind;
 use leptos::prelude::*;
 
 use crate::icons::{
-    IconAlertCircle, IconBraces, IconCheck, IconChevronRight, IconColumns, IconExternalLink,
-    IconFileSearch, IconFileText, IconPencil, IconSearch, IconTerminal,
+    IconAlertCircle, IconBraces, IconBrain, IconCheck, IconChevronRight, IconColumns,
+    IconExternalLink, IconFileSearch, IconFileText, IconPencil, IconSearch, IconTerminal,
 };
 use crate::manager::tool_view::{
-    ExpandKey, ToolExecution, ToolRunStatus, is_expanded, pretty_json, rotating_chevron_class,
-    running_spine_dot_node, spine_item_class, toggle_expand,
+    ExpandKey, SHIMMER_TEXT_CLASS, ToolExecution, ToolRunStatus, ToolStableId, is_expanded,
+    pretty_json, rotating_chevron_class, running_spine_dot_node, spine_item_class, toggle_expand,
 };
 
-const SHIMMER_INLINE_CLASS: &str = "text-[13px] font-medium whitespace-nowrap flex-none bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-thinking-shimmer";
-const MAX_PREVIEW_CHIPS: usize = 4;
+const MAX_PREVIEW_CHIPS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExplorationHeader {
@@ -27,18 +26,29 @@ struct ExplorationHeader {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ExplorationDisplayItem {
-    Single(ToolExecution),
-    SchemaBatch { id: i64, tools: Vec<ToolExecution> },
+    Single(Box<ToolExecution>),
+    SchemaBatch {
+        id: ToolStableId,
+        tools: Vec<ToolExecution>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaBatchState {
+    Running,
+    Loaded,
+    NotFound,
+    Failed,
 }
 
 #[component]
 pub fn ExplorationGroupRow(
-    id: i64,
+    id: ToolStableId,
     tools: Vec<ToolExecution>,
     has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
 ) -> impl IntoView {
-    let key = ExpandKey::Exploration(id);
+    let key = StoredValue::new(ExpandKey::Exploration(id));
     let any_running = tools.iter().any(|t| t.status == ToolRunStatus::Running);
     let any_real_error = has_real_exploration_error(&tools);
     let header = build_exploration_header(&tools);
@@ -53,11 +63,11 @@ pub fn ExplorationGroupRow(
     };
     let title_tooltip = header.title.clone();
     let title_cls = if any_running {
-        SHIMMER_INLINE_CLASS
+        format!("text-[13px] font-medium min-w-0 truncate flex-[0_1_auto] {SHIMMER_TEXT_CLASS}")
     } else if has_chips {
-        "text-[13px] font-medium text-text whitespace-nowrap flex-none"
+        String::from("text-[13px] font-medium text-text min-w-0 truncate flex-[0_1_auto]")
     } else {
-        "text-[13px] font-medium text-text min-w-0 flex-1 truncate"
+        String::from("text-[13px] font-medium text-text min-w-0 flex-1 truncate")
     };
 
     view! {
@@ -80,9 +90,15 @@ pub fn ExplorationGroupRow(
             <div class="min-w-0 flex flex-col">
                 <button
                     type="button"
-                    aria-expanded=move || if is_expanded(expanded, key) { "true" } else { "false" }
+                    aria-expanded=move || {
+                        if key.with_value(|k| is_expanded(expanded, k)) {
+                            "true"
+                        } else {
+                            "false"
+                        }
+                    }
                     class="w-full min-h-[34px] px-2 pl-1.5 rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
-                    on:click=move |_| toggle_expand(expanded, key)
+                    on:click=move |_| key.with_value(|k| toggle_expand(expanded, k))
                 >
                     <span class=title_cls title=title_tooltip>
                         {header.title}
@@ -100,21 +116,22 @@ pub fn ExplorationGroupRow(
                     })}
                     {has_chips.then(|| render_preview_chips(header.chips, header.overflow_count))}
                     <span class=move || {
-                        let base = rotating_chevron_class(is_expanded(expanded, key));
+                        let base =
+                            rotating_chevron_class(key.with_value(|k| is_expanded(expanded, k)));
                         format!("ml-auto {base}")
                     }>
                         <IconChevronRight class="!w-3 !h-3" />
                     </span>
                 </button>
 
-                <Show when=move || is_expanded(expanded, key)>
+                <Show when=move || key.with_value(|k| is_expanded(expanded, k))>
                     <div class="mt-1 mb-0.5 rounded-[11px] bg-surface/65 shadow-[inset_0_0_0_1px_var(--border)] divide-y divide-border/60 overflow-hidden min-w-0">
                         {display_items
                             .get_value()
                             .into_iter()
                             .map(|item| match item {
                                 ExplorationDisplayItem::Single(tool) => view! {
-                                    <ExplorationStepRow tool=tool expanded=expanded nested=false />
+                                    <ExplorationStepRow tool=*tool expanded=expanded nested=false />
                                 }
                                 .into_any(),
                                 ExplorationDisplayItem::SchemaBatch { id, tools } => view! {
@@ -160,23 +177,34 @@ fn render_preview_chips(chips: Vec<String>, overflow: usize) -> impl IntoView {
 
 #[component]
 fn SchemaBatchRow(
-    id: i64,
+    id: ToolStableId,
     tools: Vec<ToolExecution>,
     expanded: RwSignal<HashSet<ExpandKey>>,
 ) -> impl IntoView {
-    let key = ExpandKey::ExplorationSchemaGroup(id);
-    let any_running = tools.iter().any(|t| t.status == ToolRunStatus::Running);
+    let key = StoredValue::new(ExpandKey::ExplorationSchemaGroup(id));
+    let state = schema_batch_state(&tools);
     let summary = format_schema_batch_label(&tools);
     let summary_tooltip = summary.clone();
     let stored = StoredValue::new(tools);
+    let summary_cls = if state == SchemaBatchState::Failed {
+        "text-[12px] text-danger-text truncate flex-1 min-w-0"
+    } else {
+        "text-[12px] text-text-muted truncate flex-1 min-w-0"
+    };
 
     view! {
         <div class="min-w-0">
             <button
                 type="button"
-                aria-expanded=move || if is_expanded(expanded, key) { "true" } else { "false" }
+                aria-expanded=move || {
+                    if key.with_value(|k| is_expanded(expanded, k)) {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                }
                 class="w-full min-h-[34px] px-3 py-1.5 flex items-center gap-2 min-w-0 hover:bg-hover/70 cursor-pointer transition-colors text-left"
-                on:click=move |_| toggle_expand(expanded, key)
+                on:click=move |_| key.with_value(|k| toggle_expand(expanded, k))
             >
                 <span class="text-text-muted flex-none" aria-hidden="true">
                     <IconBraces class="!w-3.5 !h-3.5" />
@@ -184,25 +212,17 @@ fn SchemaBatchRow(
                 <span class="text-[12px] font-semibold text-text-muted whitespace-nowrap flex-none">
                     "Schemas"
                 </span>
-                <span class="text-[12px] text-text-muted truncate flex-1 min-w-0" title=summary_tooltip>
+                <span class=summary_cls title=summary_tooltip>
                     {summary}
                 </span>
-                {if any_running {
-                    view! {
-                        <span class="w-[7px] h-[7px] rounded-full bg-live flex-none motion-safe:animate-live-pulse"></span>
-                    }
-                    .into_any()
-                } else {
-                    view! {
-                        <IconCheck class="!w-3.5 !h-3.5 text-text-muted flex-none" />
-                    }
-                    .into_any()
-                }}
-                <span class=move || rotating_chevron_class(is_expanded(expanded, key))>
+                {render_schema_batch_status(state)}
+                <span class=move || {
+                    rotating_chevron_class(key.with_value(|k| is_expanded(expanded, k)))
+                }>
                     <IconChevronRight class="!w-3 !h-3" />
                 </span>
             </button>
-            <Show when=move || is_expanded(expanded, key)>
+            <Show when=move || key.with_value(|k| is_expanded(expanded, k))>
                 <div class="border-t border-border/50 bg-well/40 divide-y divide-border/50 pl-4 min-w-0">
                     {stored
                         .get_value()
@@ -215,13 +235,41 @@ fn SchemaBatchRow(
     }
 }
 
+fn render_schema_batch_status(state: SchemaBatchState) -> AnyView {
+    match state {
+        SchemaBatchState::Running => view! {
+            <span class="w-[7px] h-[7px] rounded-full bg-live flex-none motion-safe:animate-live-pulse"></span>
+        }
+        .into_any(),
+        SchemaBatchState::Loaded => view! {
+            <IconCheck class="!w-3.5 !h-3.5 text-text-muted flex-none" />
+        }
+        .into_any(),
+        SchemaBatchState::NotFound => view! {
+            <span class="h-5 px-1.5 rounded-[5px] bg-well text-[11px] font-medium text-text-muted inline-flex items-center whitespace-nowrap flex-none">
+                "Not found"
+            </span>
+        }
+        .into_any(),
+        SchemaBatchState::Failed => view! {
+            <span class="inline-flex items-center gap-1 flex-none">
+                <span class="h-5 px-1.5 rounded-[5px] bg-danger-bg text-[11px] font-medium text-danger-text inline-flex items-center whitespace-nowrap">
+                    "Failed"
+                </span>
+                <IconAlertCircle class="!w-3.5 !h-3.5 text-danger-text flex-none" />
+            </span>
+        }
+        .into_any(),
+    }
+}
+
 #[component]
 fn ExplorationStepRow(
     tool: ToolExecution,
     expanded: RwSignal<HashSet<ExpandKey>>,
     nested: bool,
 ) -> impl IntoView {
-    let item_key = ExpandKey::ExplorationItem(tool.block_id);
+    let item_key = StoredValue::new(ExpandKey::ExplorationItem(tool.stable_id()));
     let is_running = tool.status == ToolRunStatus::Running;
     let soft_error = is_soft_schema_error(&tool);
     let real_error = tool.status == ToolRunStatus::Error && !soft_error;
@@ -249,9 +297,15 @@ fn ExplorationStepRow(
         <div class="min-w-0">
             <button
                 type="button"
-                aria-expanded=move || if is_expanded(expanded, item_key) { "true" } else { "false" }
+                aria-expanded=move || {
+                    if item_key.with_value(|k| is_expanded(expanded, k)) {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                }
                 class=row_cls
-                on:click=move |_| toggle_expand(expanded, item_key)
+                on:click=move |_| item_key.with_value(|k| toggle_expand(expanded, k))
             >
                 <span class="text-text-muted flex-none" aria-hidden="true">
                     {render_tool_kind_icon(kind)}
@@ -263,11 +317,13 @@ fn ExplorationStepRow(
                     {target}
                 </span>
                 {render_step_status(tool.status, soft_error)}
-                <span class=move || rotating_chevron_class(is_expanded(expanded, item_key))>
+                <span class=move || {
+                    rotating_chevron_class(item_key.with_value(|k| is_expanded(expanded, k)))
+                }>
                     <IconChevronRight class="!w-3 !h-3" />
                 </span>
             </button>
-            <Show when=move || is_expanded(expanded, item_key)>
+            <Show when=move || item_key.with_value(|k| is_expanded(expanded, k))>
                 <div class="px-3 pb-2.5 pt-1 flex flex-col gap-2 min-w-0">
                     {formatted_input.get_value().map(|input_text| {
                         view! {
@@ -358,6 +414,7 @@ fn render_tool_kind_icon(kind: ManagerToolKind) -> AnyView {
         ManagerToolKind::Schema => view! { <IconBraces class="!w-3.5 !h-3.5" /> }.into_any(),
         ManagerToolKind::Web => view! { <IconExternalLink class="!w-3.5 !h-3.5" /> }.into_any(),
         ManagerToolKind::Edit => view! { <IconPencil class="!w-3.5 !h-3.5" /> }.into_any(),
+        ManagerToolKind::Think => view! { <IconBrain class="!w-3.5 !h-3.5" /> }.into_any(),
     }
 }
 
@@ -385,14 +442,55 @@ fn group_node_kind(tools: &[ToolExecution]) -> Option<ManagerToolKind> {
     }
 }
 
+fn is_not_found_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("does not exist")
+        || lower.contains("no such file")
+        || lower.contains("not found")
+        || lower.contains("enoent")
+}
+
 fn is_soft_schema_error(tool: &ToolExecution) -> bool {
-    tool.kind == ManagerToolKind::Schema && tool.status == ToolRunStatus::Error
+    tool.kind == ManagerToolKind::Schema
+        && tool.status == ToolRunStatus::Error
+        && tool
+            .output
+            .as_deref()
+            .is_some_and(is_not_found_error_message)
 }
 
 fn has_real_exploration_error(tools: &[ToolExecution]) -> bool {
     tools
         .iter()
         .any(|tool| tool.status == ToolRunStatus::Error && !is_soft_schema_error(tool))
+}
+
+fn is_beamshift_schema(tool: &ToolExecution) -> bool {
+    tool.summary.starts_with("beamshift/") || tool.summary.starts_with("beamshift_beamshift/")
+}
+
+fn schema_noun(tools: &[ToolExecution], plural_form: bool) -> &'static str {
+    let all_board = !tools.is_empty() && tools.iter().all(is_beamshift_schema);
+    match (all_board, plural_form) {
+        (true, false) => "board tool schema",
+        (true, true) => "board tool schemas",
+        (false, false) => "MCP tool schema",
+        (false, true) => "MCP tool schemas",
+    }
+}
+
+fn schema_batch_state(tools: &[ToolExecution]) -> SchemaBatchState {
+    if tools.iter().any(|t| t.status == ToolRunStatus::Running) {
+        return SchemaBatchState::Running;
+    }
+    if has_real_exploration_error(tools) {
+        return SchemaBatchState::Failed;
+    }
+    if tools.iter().any(|t| t.status == ToolRunStatus::Done) {
+        SchemaBatchState::Loaded
+    } else {
+        SchemaBatchState::NotFound
+    }
 }
 
 fn step_action_verb(kind: ManagerToolKind, is_running: bool) -> &'static str {
@@ -410,6 +508,7 @@ fn step_action_verb(kind: ManagerToolKind, is_running: bool) -> &'static str {
         ManagerToolKind::Schema => "Schema",
         ManagerToolKind::Web => "Web",
         ManagerToolKind::Edit => "Edit",
+        ManagerToolKind::Think => "Thought",
         ManagerToolKind::Other | ManagerToolKind::Unknown => "Tool",
     }
 }
@@ -442,13 +541,31 @@ fn format_step_input(raw: &str) -> Option<String> {
 fn format_schema_batch_label(tools: &[ToolExecution]) -> String {
     let loaded = tools
         .iter()
-        .filter(|tool| tool.status != ToolRunStatus::Error)
+        .filter(|tool| tool.status == ToolRunStatus::Done)
         .count();
-    let count = if loaded > 0 { loaded } else { tools.len() };
-    if count == 1 {
-        String::from("Loaded 1 board tool schema")
-    } else {
-        format!("Loaded {count} board tool schemas")
+    match schema_batch_state(tools) {
+        SchemaBatchState::Running => {
+            format!("Loading {}…", schema_noun(tools, tools.len() > 1))
+        }
+        SchemaBatchState::Loaded => {
+            format!("Loaded {loaded} {}", schema_noun(tools, loaded > 1))
+        }
+        SchemaBatchState::NotFound => {
+            format!(
+                "Checked {} (not found)",
+                schema_noun(tools, tools.len() > 1)
+            )
+        }
+        SchemaBatchState::Failed => {
+            if loaded > 0 {
+                format!(
+                    "Loaded {loaded} {} · failed",
+                    schema_noun(tools, loaded > 1)
+                )
+            } else {
+                format!("Failed to load {}", schema_noun(tools, tools.len() > 1))
+            }
+        }
     }
 }
 
@@ -458,7 +575,7 @@ fn collapse_schema_runs(tools: Vec<ToolExecution>) -> Vec<ExplorationDisplayItem
 
     let flush_schemas = |buf: &mut Vec<ToolExecution>, out: &mut Vec<ExplorationDisplayItem>| {
         if let Some(first) = buf.first() {
-            let id = first.block_id;
+            let id = first.stable_id();
             out.push(ExplorationDisplayItem::SchemaBatch {
                 id,
                 tools: std::mem::take(buf),
@@ -471,33 +588,30 @@ fn collapse_schema_runs(tools: Vec<ToolExecution>) -> Vec<ExplorationDisplayItem
             schema_buf.push(tool);
         } else {
             flush_schemas(&mut schema_buf, &mut items);
-            items.push(ExplorationDisplayItem::Single(tool));
+            items.push(ExplorationDisplayItem::Single(Box::new(tool)));
         }
     }
     flush_schemas(&mut schema_buf, &mut items);
     items
 }
 
-fn build_exploration_header(tools: &[ToolExecution]) -> ExplorationHeader {
-    if let Some(running) = tools
-        .iter()
-        .rev()
-        .find(|tool| tool.status == ToolRunStatus::Running)
-    {
-        let live_target = if running.kind == ManagerToolKind::Schema {
-            Some(String::from("board tool schemas"))
-        } else {
-            let chip = running.chip_label();
-            (!chip.is_empty()).then_some(chip)
-        };
-        return ExplorationHeader {
-            title: String::from("Exploring…"),
-            live_target,
-            chips: Vec::new(),
-            overflow_count: 0,
-        };
+fn build_schema_only_title(tools: &[ToolExecution]) -> String {
+    let total = tools.len();
+    match schema_batch_state(tools) {
+        SchemaBatchState::Running => format!("Loading {}…", schema_noun(tools, total > 1)),
+        SchemaBatchState::Loaded => {
+            let loaded = tools
+                .iter()
+                .filter(|tool| tool.status == ToolRunStatus::Done)
+                .count();
+            format!("Loaded {}", schema_noun(tools, loaded > 1))
+        }
+        SchemaBatchState::NotFound => format!("Checked {}", schema_noun(tools, total > 1)),
+        SchemaBatchState::Failed => format!("Failed to load {}", schema_noun(tools, total > 1)),
     }
+}
 
+fn format_exploration_parts(tools: &[ToolExecution]) -> Vec<String> {
     let mut file_reads = 0usize;
     let mut searches = 0usize;
     let mut commands = 0usize;
@@ -516,34 +630,10 @@ fn build_exploration_header(tools: &[ToolExecution]) -> ExplorationHeader {
             ManagerToolKind::Schema => schemas += 1,
             ManagerToolKind::BoardWrite
             | ManagerToolKind::Edit
+            | ManagerToolKind::Think
             | ManagerToolKind::Other
             | ManagerToolKind::Unknown => other += 1,
         }
-    }
-
-    let non_schema_count = tools.len().saturating_sub(schemas);
-
-    if non_schema_count == 0 {
-        let title = if schemas <= 1 {
-            String::from("Loaded board tool schema")
-        } else {
-            String::from("Loaded board tool schemas")
-        };
-        return ExplorationHeader {
-            title,
-            live_target: None,
-            chips: Vec::new(),
-            overflow_count: 0,
-        };
-    }
-
-    if tools.len() == 1 {
-        return ExplorationHeader {
-            title: single_tool_title(&tools[0]),
-            live_target: None,
-            chips: Vec::new(),
-            overflow_count: 0,
-        };
     }
 
     let mut parts = Vec::new();
@@ -567,12 +657,68 @@ fn build_exploration_header(tools: &[ToolExecution]) -> ExplorationHeader {
         parts.push(plural(web_lookups, "web lookup", "web lookups"));
     }
     if schemas > 0 {
-        parts.push(String::from("board tools"));
+        let all_board = tools
+            .iter()
+            .filter(|t| t.kind == ManagerToolKind::Schema)
+            .all(is_beamshift_schema);
+        parts.push(String::from(if all_board {
+            "board tools"
+        } else {
+            "MCP tools"
+        }));
     }
     if other > 0 {
         parts.push(plural(other, "item", "items"));
     }
+    parts
+}
 
+fn build_exploration_header(tools: &[ToolExecution]) -> ExplorationHeader {
+    if let Some(running) = tools
+        .iter()
+        .rev()
+        .find(|tool| tool.status == ToolRunStatus::Running)
+    {
+        let live_target = if running.kind == ManagerToolKind::Schema {
+            Some(String::from(if is_beamshift_schema(running) {
+                "board tool schemas"
+            } else {
+                "MCP tool schemas"
+            }))
+        } else {
+            let chip = running.chip_label();
+            (!chip.is_empty()).then_some(chip)
+        };
+        return ExplorationHeader {
+            title: String::from("Exploring…"),
+            live_target,
+            chips: Vec::new(),
+            overflow_count: 0,
+        };
+    }
+
+    if tools
+        .iter()
+        .all(|tool| tool.kind == ManagerToolKind::Schema)
+    {
+        return ExplorationHeader {
+            title: build_schema_only_title(tools),
+            live_target: None,
+            chips: Vec::new(),
+            overflow_count: 0,
+        };
+    }
+
+    if tools.len() == 1 {
+        return ExplorationHeader {
+            title: single_tool_title(&tools[0]),
+            live_target: None,
+            chips: Vec::new(),
+            overflow_count: 0,
+        };
+    }
+
+    let parts = format_exploration_parts(tools);
     let (chips, overflow_count) = collect_preview_chips(tools);
     ExplorationHeader {
         title: format!("Explored {}", parts.join(" · ")),
@@ -607,12 +753,12 @@ fn single_tool_title(tool: &ToolExecution) -> String {
             }
         }
         ManagerToolKind::BoardRead => {
-            if target.eq_ignore_ascii_case("board overview") {
-                String::from("Checked board overview")
-            } else if target.is_empty() {
-                String::from("Checked board")
+            if let Some(id) = tool.task_id {
+                format!("Checked task #{id}")
+            } else if tool.name == "board_get_task" {
+                String::from("Checked board task")
             } else {
-                format!("Checked {target}")
+                String::from("Checked board overview")
             }
         }
         ManagerToolKind::Web => {
@@ -622,7 +768,16 @@ fn single_tool_title(tool: &ToolExecution) -> String {
                 format!("Looked up {target}")
             }
         }
-        ManagerToolKind::Schema => String::from("Loaded board tool schema"),
+        ManagerToolKind::Schema => {
+            let noun = schema_noun(std::slice::from_ref(tool), false);
+            match schema_batch_state(std::slice::from_ref(tool)) {
+                SchemaBatchState::Running => format!("Loading {noun}…"),
+                SchemaBatchState::Loaded => format!("Loaded {noun}"),
+                SchemaBatchState::NotFound => format!("Checked {noun}"),
+                SchemaBatchState::Failed => format!("Failed to load {noun}"),
+            }
+        }
+        ManagerToolKind::Think => String::from("Thought"),
         ManagerToolKind::BoardWrite
         | ManagerToolKind::Edit
         | ManagerToolKind::Other
@@ -663,13 +818,13 @@ fn plural(count: usize, singular: &str, plural_word: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use beamshift_contracts::{ManagerToolCategory, ManagerToolKind};
+    use beamshift_contracts::ManagerToolKind;
 
     use super::{
-        ExplorationDisplayItem, build_exploration_header, collapse_schema_runs,
-        has_real_exploration_error,
+        ExplorationDisplayItem, SchemaBatchState, build_exploration_header, collapse_schema_runs,
+        format_schema_batch_label, has_real_exploration_error, schema_batch_state,
     };
-    use crate::manager::tool_view::{ToolExecution, ToolRunStatus};
+    use crate::manager::tool_view::{ToolExecution, ToolRunStatus, ToolStableId};
 
     fn sample_tool(
         block_id: i64,
@@ -677,16 +832,17 @@ mod tests {
         label: &str,
         summary: &str,
         status: ToolRunStatus,
+        output: Option<&str>,
     ) -> ToolExecution {
         ToolExecution {
             block_id,
-            category: ManagerToolCategory::Explore,
+            call_id: format!("call-{block_id}"),
             kind,
             name: String::from("tool"),
             label: label.to_owned(),
             summary: summary.to_owned(),
             input: String::new(),
-            output: (status != ToolRunStatus::Running).then(|| String::from("ok")),
+            output: output.map(str::to_owned),
             status,
             task_id: None,
             draft_path: None,
@@ -704,6 +860,7 @@ mod tests {
             "project-handoff.md",
             ".cache/project-handoff.md",
             ToolRunStatus::Done,
+            Some("ok"),
         )];
         let header = build_exploration_header(&tools);
         assert_eq!(header.title, "Read project-handoff.md");
@@ -720,6 +877,7 @@ mod tests {
                 "instructions.md",
                 "beamshift/instructions.md",
                 ToolRunStatus::Error,
+                Some("file does not exist"),
             ),
             sample_tool(
                 2,
@@ -727,6 +885,7 @@ mod tests {
                 "board_get_overview",
                 "beamshift/board_get_overview.json",
                 ToolRunStatus::Done,
+                Some("{}"),
             ),
             sample_tool(
                 3,
@@ -734,6 +893,7 @@ mod tests {
                 "project-handoff.md",
                 ".cache/project-handoff.md",
                 ToolRunStatus::Done,
+                Some("ok"),
             ),
             sample_tool(
                 4,
@@ -741,6 +901,7 @@ mod tests {
                 "TODO.md",
                 "TODO.md",
                 ToolRunStatus::Done,
+                Some("ok"),
             ),
             sample_tool(
                 5,
@@ -748,6 +909,7 @@ mod tests {
                 "AGENTS.md",
                 "AGENTS.md",
                 ToolRunStatus::Done,
+                Some("ok"),
             ),
             sample_tool(
                 6,
@@ -755,6 +917,7 @@ mod tests {
                 "git log -n 5",
                 "git log -n 5",
                 ToolRunStatus::Done,
+                Some("ok"),
             ),
             sample_tool(
                 7,
@@ -762,6 +925,7 @@ mod tests {
                 "Board overview",
                 "Board overview",
                 ToolRunStatus::Done,
+                Some("ok"),
             ),
         ];
 
@@ -774,17 +938,71 @@ mod tests {
         );
         assert_eq!(
             header.chips,
-            vec!["project-handoff.md", "TODO.md", "AGENTS.md", "git log -n 5"]
+            vec!["project-handoff.md", "TODO.md", "AGENTS.md"]
         );
-        assert_eq!(header.overflow_count, 1);
+        assert_eq!(header.overflow_count, 2);
 
         let collapsed = collapse_schema_runs(tools);
         assert_eq!(collapsed.len(), 6);
         assert!(matches!(
             &collapsed[0],
-            ExplorationDisplayItem::SchemaBatch { id: 1, tools } if tools.len() == 2
+            ExplorationDisplayItem::SchemaBatch { id, tools }
+                if *id == ToolStableId::Call(String::from("call-1")) && tools.len() == 2
         ));
         assert!(matches!(&collapsed[1], ExplorationDisplayItem::Single(_)));
+    }
+
+    #[test]
+    fn distinguishes_soft_not_found_from_real_schema_errors_and_non_beamshift_schemas() {
+        let permission_denied = vec![sample_tool(
+            1,
+            ManagerToolKind::Schema,
+            "board_create_task",
+            "beamshift/board_create_task.json",
+            ToolRunStatus::Error,
+            Some("permission denied (os error 13)"),
+        )];
+        assert!(has_real_exploration_error(&permission_denied));
+        assert_eq!(
+            schema_batch_state(&permission_denied),
+            SchemaBatchState::Failed
+        );
+        assert_eq!(
+            format_schema_batch_label(&permission_denied),
+            "Failed to load board tool schema"
+        );
+
+        let all_missing = vec![sample_tool(
+            2,
+            ManagerToolKind::Schema,
+            "instructions.md",
+            "beamshift/instructions.md",
+            ToolRunStatus::Error,
+            Some("ENOENT: no such file or directory"),
+        )];
+        assert!(!has_real_exploration_error(&all_missing));
+        assert_eq!(schema_batch_state(&all_missing), SchemaBatchState::NotFound);
+        assert_eq!(
+            format_schema_batch_label(&all_missing),
+            "Checked board tool schema (not found)"
+        );
+
+        let foreign_mcp = vec![sample_tool(
+            3,
+            ManagerToolKind::Schema,
+            "list_issues",
+            "github/list_issues.json",
+            ToolRunStatus::Done,
+            Some("{}"),
+        )];
+        assert_eq!(
+            format_schema_batch_label(&foreign_mcp),
+            "Loaded 1 MCP tool schema"
+        );
+        assert_eq!(
+            build_exploration_header(&foreign_mcp).title,
+            "Loaded MCP tool schema"
+        );
     }
 
     #[test]
@@ -795,6 +1013,7 @@ mod tests {
             "git status",
             "git status",
             ToolRunStatus::Error,
+            Some("fatal: not a git repository"),
         )];
         assert!(has_real_exploration_error(&errored));
 
@@ -805,6 +1024,7 @@ mod tests {
                 "TODO.md",
                 "TODO.md",
                 ToolRunStatus::Done,
+                Some("ok"),
             ),
             sample_tool(
                 12,
@@ -812,6 +1032,7 @@ mod tests {
                 "git log -n 5",
                 "git log -n 5",
                 ToolRunStatus::Running,
+                None,
             ),
         ];
         let header = build_exploration_header(&running);

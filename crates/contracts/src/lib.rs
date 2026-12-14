@@ -28,6 +28,7 @@ pub use manager::{
     ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory, ManagerToolKind,
     ManagerToolPresentationDto, ReasoningEffortLevel, SendManagerMessageRequest,
     SendManagerMessageResponse, StopManagerConversationResponse, UpdateManagerSettingsRequest,
+    first_non_empty_line,
 };
 
 // Product contract: bumped whenever wire messages change incompatibly between server and web client.

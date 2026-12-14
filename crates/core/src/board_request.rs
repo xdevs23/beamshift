@@ -46,6 +46,15 @@ impl TaskRequestStatus {
             Self::Dismissed => "dismissed",
         }
     }
+
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::Answered => "Answered",
+            Self::Dismissed => "Dismissed",
+        }
+    }
 }
 
 impl fmt::Display for TaskRequestStatus {

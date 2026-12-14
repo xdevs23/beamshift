@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use beamshift_contracts::{
     ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole,
     ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto,
-    ManagerToolCategory, ManagerToolKind,
+    ManagerToolCategory, ManagerToolKind, first_non_empty_line,
 };
 use leptos::html::Textarea;
 use leptos::prelude::*;
@@ -23,8 +23,8 @@ use crate::manager::COPY_FEEDBACK_MS;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
 use crate::manager::exploration::ExplorationGroupRow;
 use crate::manager::tool_view::{
-    ExpandKey, MilestoneToolRow, SHIMMER_LABEL_CLASS, ToolExecution, ToolRunStatus, is_expanded,
-    spine_item_class, toggle_expand, working_spine_dot_node,
+    ExpandKey, MilestoneToolRow, SHIMMER_TEXT_CLASS, ToolExecution, ToolRunStatus, ToolStableId,
+    is_expanded, spine_item_class, toggle_expand, working_spine_dot_node,
 };
 use crate::markdown::{render_markdown, render_markdown_prose};
 use crate::styles::{BTN, BTN_PRIMARY, POP_SHEET};
@@ -100,7 +100,7 @@ enum SpineNode {
         streaming: bool,
     },
     ExplorationGroup {
-        id: i64,
+        id: ToolStableId,
         tools: Vec<ToolExecution>,
     },
     Milestone(ToolExecution),
@@ -181,7 +181,7 @@ fn WorkingSpineRow(run_status: Memo<Option<ManagerRunStatusDto>>) -> impl IntoVi
         <div class=spine_item_class(false)>
             {working_spine_dot_node(progress_bps, label)}
             <div class="min-h-[34px] px-2 pl-1.5 py-1.5 flex flex-col justify-center gap-0.5 min-w-0">
-                <span class=SHIMMER_LABEL_CLASS>
+                <span class=format!("text-[13.5px] font-medium truncate {SHIMMER_TEXT_CLASS}")>
                     {move || label.get()}
                 </span>
                 <span class="sr-only" role="status" aria-live="polite">
@@ -745,28 +745,29 @@ fn ThinkingSpineRow(
     has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
 ) -> impl IntoView {
-    let key = ExpandKey::Thinking(id);
+    let key = StoredValue::new(ExpandKey::Thinking(id));
     let summary = if streaming {
         String::from("Thinking…")
     } else {
-        content
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .map_or_else(|| String::from("Thought"), |line| line.trim().to_owned())
+        first_non_empty_line(&content)
+            .unwrap_or("Thought")
+            .to_owned()
     };
     let summary_tooltip = summary.clone();
     let has_body = !content.trim().is_empty();
     let body_text = StoredValue::new(content);
-    let is_open = move || is_expanded(expanded, key) || (streaming && !has_body);
+    let is_open = move || key.with_value(|k| is_expanded(expanded, k)) || (streaming && !has_body);
     let node_cls = if streaming {
         "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-active text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] flex-none"
     } else {
         "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-well text-text-muted shadow-[inset_0_0_0_1px_var(--border)] flex-none"
     };
     let title_cls = if streaming {
-        SHIMMER_LABEL_CLASS
+        format!("min-w-0 flex-1 text-[13.5px] font-medium truncate {SHIMMER_TEXT_CLASS}")
     } else {
-        "min-w-0 flex-1 text-[13.5px] font-medium text-text-muted group-hover/thinking:text-text-strong truncate transition-colors"
+        String::from(
+            "min-w-0 flex-1 text-[13.5px] font-medium text-text-muted group-hover/thinking:text-text-strong truncate transition-colors",
+        )
     };
 
     view! {
@@ -779,7 +780,7 @@ fn ThinkingSpineRow(
                     type="button"
                     aria-expanded=move || if is_open() { "true" } else { "false" }
                     class="group/thinking w-full min-h-[34px] px-2 pl-1.5 rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
-                    on:click=move |_| toggle_expand(expanded, key)
+                    on:click=move |_| key.with_value(|k| toggle_expand(expanded, k))
                 >
                     <span class=title_cls title=summary_tooltip>{summary}</span>
                     {streaming.then(|| view! {
@@ -791,7 +792,7 @@ fn ThinkingSpineRow(
                         } else {
                             "ml-auto inline-flex flex-none text-text-muted transition-transform"
                         };
-                        if is_expanded(expanded, key) {
+                        if key.with_value(|k| is_expanded(expanded, k)) {
                             format!("{base} rotate-90")
                         } else {
                             String::from(base)
@@ -800,7 +801,7 @@ fn ThinkingSpineRow(
                         <IconChevronRight class="!w-3 !h-3" />
                     </span>
                 </button>
-                <Show when=move || is_expanded(expanded, key) && has_body>
+                <Show when=move || key.with_value(|k| is_expanded(expanded, k)) && has_body>
                     <div class="px-2.5 pt-1 pb-2 text-[13px] leading-[1.65] text-text-muted whitespace-pre-wrap [overflow-wrap:anywhere]">
                         {body_text.get_value()}
                     </div>
@@ -1108,6 +1109,7 @@ impl TurnBuilder {
                 self.seen_calls.extend(std::iter::once(call_id.clone()));
                 let tool = build_tool_execution(
                     block.id,
+                    call_id,
                     name,
                     input,
                     presentation,
@@ -1166,31 +1168,14 @@ impl TurnBuilder {
                 presentation,
             } => {
                 if !self.seen_calls.contains(call_id) {
-                    let tool = match presentation {
-                        Some(pres) => build_tool_execution(
-                            synthetic_id,
-                            name,
-                            &tail.content,
-                            pres.as_ref(),
-                            None,
-                        ),
-                        None => ToolExecution {
-                            block_id: synthetic_id,
-                            category: ManagerToolCategory::Other,
-                            kind: ManagerToolKind::Other,
-                            name: name.clone(),
-                            label: name.clone(),
-                            summary: String::new(),
-                            input: tail.content.clone(),
-                            output: None,
-                            status: ToolRunStatus::Running,
-                            task_id: None,
-                            draft_path: None,
-                            status_label: None,
-                            description: None,
-                            quotes: Vec::new(),
-                        },
-                    };
+                    let tool = build_tool_execution(
+                        synthetic_id,
+                        call_id,
+                        name,
+                        &tail.content,
+                        presentation.as_ref(),
+                        None,
+                    );
                     self.trace.push(RawTraceEntry::Tool(tool));
                 }
             }
@@ -1216,6 +1201,7 @@ impl TurnBuilder {
 
 fn build_tool_execution(
     block_id: i64,
+    call_id: &str,
     name: &str,
     input: &str,
     presentation: &beamshift_contracts::ManagerToolPresentationDto,
@@ -1224,7 +1210,7 @@ fn build_tool_execution(
     match outcome {
         Some(result) if result.status == ToolRunStatus::Error => ToolExecution {
             block_id,
-            category: presentation.category,
+            call_id: call_id.to_owned(),
             kind: presentation.kind,
             name: name.to_owned(),
             label: presentation.label.clone(),
@@ -1240,7 +1226,7 @@ fn build_tool_execution(
         },
         Some(result) => ToolExecution {
             block_id,
-            category: presentation.category,
+            call_id: call_id.to_owned(),
             kind: presentation.kind,
             name: name.to_owned(),
             label: presentation.label.clone(),
@@ -1269,7 +1255,7 @@ fn build_tool_execution(
         },
         None => ToolExecution {
             block_id,
-            category: presentation.category,
+            call_id: call_id.to_owned(),
             kind: presentation.kind,
             name: name.to_owned(),
             label: presentation.label.clone(),
@@ -1311,7 +1297,7 @@ fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode> {
 
     let flush_exploration = |buf: &mut Vec<ToolExecution>, out: &mut Vec<SpineNode>| {
         if let Some(first) = buf.first() {
-            let id = first.block_id;
+            let id = first.stable_id();
             out.push(SpineNode::ExplorationGroup {
                 id,
                 tools: std::mem::take(buf),
@@ -1321,8 +1307,23 @@ fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode> {
 
     for entry in entries {
         match entry {
-            RawTraceEntry::Tool(tool) if tool.category == ManagerToolCategory::Explore => {
+            RawTraceEntry::Tool(tool) if tool.kind.category() == ManagerToolCategory::Explore => {
                 exploration.push(tool);
+            }
+            RawTraceEntry::Tool(tool)
+                if tool.kind == ManagerToolKind::Think && tool.status != ToolRunStatus::Error =>
+            {
+                flush_exploration(&mut exploration, &mut nodes);
+                let content = tool
+                    .description
+                    .filter(|d| !d.trim().is_empty())
+                    .or_else(|| tool.output.filter(|o| !o.trim().is_empty()))
+                    .unwrap_or(tool.summary);
+                nodes.push(SpineNode::Thinking {
+                    id: tool.block_id,
+                    content,
+                    streaming: tool.status == ToolRunStatus::Running,
+                });
             }
             RawTraceEntry::Tool(tool) => {
                 flush_exploration(&mut exploration, &mut nodes);
@@ -1370,20 +1371,18 @@ fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode> {
 mod tests {
     use beamshift_contracts::{
         ManagerBlockDto, ManagerBlockPayloadDto, ManagerStreamKind, ManagerStreamingTailDto,
-        ManagerToolCategory, ManagerToolKind, ManagerToolPresentationDto,
+        ManagerToolKind, ManagerToolPresentationDto,
     };
 
     use super::{AssistantSegment, SpineNode, TurnItem, build_turns};
-    use crate::manager::tool_view::ToolRunStatus;
+    use crate::manager::tool_view::{ToolRunStatus, ToolStableId};
 
     fn presentation(
-        category: ManagerToolCategory,
         kind: ManagerToolKind,
         label: &str,
         summary: &str,
     ) -> ManagerToolPresentationDto {
         ManagerToolPresentationDto {
-            category,
             kind,
             label: label.to_owned(),
             summary: summary.to_owned(),
@@ -1396,7 +1395,8 @@ mod tests {
     }
 
     #[test]
-    fn groups_consecutive_explores_and_live_streaming_explore_tail_together() {
+    fn groups_consecutive_explores_and_live_streaming_explore_tail_together()
+    -> Result<(), &'static str> {
         let blocks = vec![
             ManagerBlockDto {
                 id: 1,
@@ -1406,12 +1406,7 @@ mod tests {
                     name: String::from("read_file"),
                     input: String::from(r#"{"Path":"/project/TODO.md"}"#),
                     interactive: false,
-                    presentation: presentation(
-                        ManagerToolCategory::Explore,
-                        ManagerToolKind::FileRead,
-                        "TODO.md",
-                        "TODO.md",
-                    ),
+                    presentation: presentation(ManagerToolKind::FileRead, "TODO.md", "TODO.md"),
                 },
             },
             ManagerBlockDto {
@@ -1435,40 +1430,116 @@ mod tests {
             kind: ManagerStreamKind::ToolCall {
                 call_id: String::from("c2"),
                 name: String::from("board_get_overview"),
-                presentation: Some(Box::new(presentation(
-                    ManagerToolCategory::Explore,
+                presentation: Box::new(presentation(
                     ManagerToolKind::BoardRead,
                     "Board overview",
                     "Board overview",
-                ))),
+                )),
             },
             content: String::from("{}"),
             updated_at: 3,
         }];
 
         let turns = build_turns(&blocks, &tails);
-        assert_eq!(turns.len(), 1);
-        let found_tools = match &turns[0] {
-            TurnItem::Assistant { segments, .. } => match segments.as_slice() {
-                [AssistantSegment::Spine(nodes)] => match nodes.as_slice() {
-                    [SpineNode::ExplorationGroup { tools, .. }] => Some(tools),
-                    _ => None,
-                },
-                _ => None,
-            },
-            TurnItem::User { .. } => None,
+        let [TurnItem::Assistant { segments, .. }] = turns.as_slice() else {
+            return Err("expected single assistant turn");
         };
-        assert!(found_tools.is_some());
-        if let Some(tools) = found_tools {
-            assert_eq!(tools.len(), 2);
-            assert_eq!(tools[0].status, ToolRunStatus::Done);
-            assert_eq!(tools[1].status, ToolRunStatus::Running);
-            assert_eq!(tools[1].kind, ManagerToolKind::BoardRead);
-        }
+        let [AssistantSegment::Spine(nodes)] = segments.as_slice() else {
+            return Err("expected single spine segment");
+        };
+        let [SpineNode::ExplorationGroup { id, tools }] = nodes.as_slice() else {
+            return Err("expected single exploration group");
+        };
+        assert_eq!(*id, ToolStableId::Call(String::from("c1")));
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].status, ToolRunStatus::Done);
+        assert_eq!(tools[1].status, ToolRunStatus::Running);
+        assert_eq!(tools[1].kind, ManagerToolKind::BoardRead);
+        Ok(())
     }
 
     #[test]
-    fn milestone_splits_consecutive_exploration_groups() {
+    fn exploration_group_collapse_key_stays_stable_when_streaming_tool_persists()
+    -> Result<(), &'static str> {
+        let streaming = build_turns(
+            &[],
+            &[ManagerStreamingTailDto {
+                stream_id: String::from("s1"),
+                kind: ManagerStreamKind::ToolCall {
+                    call_id: String::from("call-stable"),
+                    name: String::from("run_command"),
+                    presentation: Box::new(presentation(
+                        ManagerToolKind::Command,
+                        "git status",
+                        "git status",
+                    )),
+                },
+                content: String::from(r#"{"CommandLine":"git status"}"#),
+                updated_at: 1,
+            }],
+        );
+        let persisted = build_turns(
+            &[ManagerBlockDto {
+                id: 99,
+                created_at: 2,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("call-stable"),
+                    name: String::from("run_command"),
+                    input: String::from(r#"{"CommandLine":"git status"}"#),
+                    interactive: false,
+                    presentation: presentation(
+                        ManagerToolKind::Command,
+                        "git status",
+                        "git status",
+                    ),
+                },
+            }],
+            &[],
+        );
+
+        let [
+            TurnItem::Assistant {
+                segments: s_seg, ..
+            },
+        ] = streaming.as_slice()
+        else {
+            return Err("expected streaming assistant turn");
+        };
+        let [AssistantSegment::Spine(s_nodes)] = s_seg.as_slice() else {
+            return Err("expected streaming spine");
+        };
+        let [SpineNode::ExplorationGroup { id: stream_id, .. }] = s_nodes.as_slice() else {
+            return Err("expected streaming exploration group");
+        };
+
+        let [
+            TurnItem::Assistant {
+                segments: p_seg, ..
+            },
+        ] = persisted.as_slice()
+        else {
+            return Err("expected persisted assistant turn");
+        };
+        let [AssistantSegment::Spine(p_nodes)] = p_seg.as_slice() else {
+            return Err("expected persisted spine");
+        };
+        let [
+            SpineNode::ExplorationGroup {
+                id: persisted_id, ..
+            },
+        ] = p_nodes.as_slice()
+        else {
+            return Err("expected persisted exploration group");
+        };
+
+        assert_eq!(stream_id, persisted_id);
+        assert_eq!(*stream_id, ToolStableId::Call(String::from("call-stable")));
+        Ok(())
+    }
+
+    #[test]
+    fn milestone_splits_consecutive_exploration_groups_and_think_renders_as_thinking()
+    -> Result<(), &'static str> {
         let blocks = vec![
             ManagerBlockDto {
                 id: 10,
@@ -1478,12 +1549,7 @@ mod tests {
                     name: String::from("read_file"),
                     input: String::new(),
                     interactive: false,
-                    presentation: presentation(
-                        ManagerToolCategory::Explore,
-                        ManagerToolKind::FileRead,
-                        "TODO.md",
-                        "TODO.md",
-                    ),
+                    presentation: presentation(ManagerToolKind::FileRead, "TODO.md", "TODO.md"),
                 },
             },
             ManagerBlockDto {
@@ -1495,7 +1561,6 @@ mod tests {
                     input: String::new(),
                     interactive: false,
                     presentation: presentation(
-                        ManagerToolCategory::Milestone,
                         ManagerToolKind::BoardWrite,
                         "Created #396",
                         "Polish tool groups",
@@ -1507,11 +1572,25 @@ mod tests {
                 created_at: 3,
                 payload: ManagerBlockPayloadDto::ToolCall {
                     call_id: String::from("c3"),
+                    name: String::from("think"),
+                    input: String::new(),
+                    interactive: false,
+                    presentation: presentation(
+                        ManagerToolKind::Think,
+                        "Thought",
+                        "Check git log next",
+                    ),
+                },
+            },
+            ManagerBlockDto {
+                id: 13,
+                created_at: 4,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c4"),
                     name: String::from("run_command"),
                     input: String::new(),
                     interactive: false,
                     presentation: presentation(
-                        ManagerToolCategory::Explore,
                         ManagerToolKind::Command,
                         "git status",
                         "git status",
@@ -1521,21 +1600,21 @@ mod tests {
         ];
 
         let turns = build_turns(&blocks, &[]);
-        assert_eq!(turns.len(), 1);
-        let nodes = match &turns[0] {
-            TurnItem::Assistant { segments, .. } => match segments.as_slice() {
-                [AssistantSegment::Spine(nodes)] => Some(nodes.as_slice()),
-                _ => None,
-            },
-            TurnItem::User { .. } => None,
+        let [TurnItem::Assistant { segments, .. }] = turns.as_slice() else {
+            return Err("expected single assistant turn");
+        };
+        let [AssistantSegment::Spine(nodes)] = segments.as_slice() else {
+            return Err("expected single spine segment");
         };
         assert!(matches!(
-            nodes,
-            Some([
+            nodes.as_slice(),
+            [
                 SpineNode::ExplorationGroup { .. },
                 SpineNode::Milestone(_),
+                SpineNode::Thinking { content, .. },
                 SpineNode::ExplorationGroup { .. },
-            ])
+            ] if content == "Check git log next"
         ));
+        Ok(())
     }
 }

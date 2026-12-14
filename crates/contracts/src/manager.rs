@@ -116,8 +116,7 @@ pub enum ManagerStreamKind {
     ToolCall {
         call_id: String,
         name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        presentation: Option<Box<ManagerToolPresentationDto>>,
+        presentation: Box<ManagerToolPresentationDto>,
     },
     #[serde(other)]
     Unknown,
@@ -174,15 +173,32 @@ pub enum ManagerToolKind {
     Web,
     Edit,
     Schema,
+    Think,
     #[default]
     Other,
     #[serde(other)]
     Unknown,
 }
 
+impl ManagerToolKind {
+    #[must_use]
+    pub const fn category(self) -> ManagerToolCategory {
+        match self {
+            Self::FileRead
+            | Self::Search
+            | Self::Command
+            | Self::BoardRead
+            | Self::Web
+            | Self::Schema => ManagerToolCategory::Explore,
+            Self::BoardWrite => ManagerToolCategory::Milestone,
+            Self::Edit | Self::Think | Self::Other => ManagerToolCategory::Other,
+            Self::Unknown => ManagerToolCategory::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ManagerToolPresentationDto {
-    pub category: ManagerToolCategory,
     #[serde(default)]
     pub kind: ManagerToolKind,
     pub label: String,
@@ -192,6 +208,11 @@ pub struct ManagerToolPresentationDto {
     pub status_label: Option<String>,
     pub description: Option<String>,
     pub quotes: Vec<String>,
+}
+
+#[must_use]
+pub fn first_non_empty_line(raw: &str) -> Option<&str> {
+    raw.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

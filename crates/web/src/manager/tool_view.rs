@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use beamshift_contracts::{ManagerRunStatusDto, ManagerToolCategory, ManagerToolKind};
+use beamshift_contracts::{ManagerRunStatusDto, ManagerToolKind, first_non_empty_line};
 use leptos::prelude::*;
 use serde_json::Value;
 
@@ -13,31 +13,37 @@ use crate::icons::{
 use crate::manager::boot_status::progress_percent;
 use crate::markdown::{render_inline_markdown, safe_project_file_href};
 
-pub const SHIMMER_LABEL_CLASS: &str = "min-w-0 flex-1 text-[13.5px] font-medium truncate bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-thinking-shimmer";
+pub const SHIMMER_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-thinking-shimmer";
 const SPINE_LIVE_RING_CLASS: &str = "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-live-bg shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--live)_34%,transparent)] flex-none";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ExpandKey {
-    Thinking(i64),
-    Exploration(i64),
-    ExplorationItem(i64),
-    ExplorationSchemaGroup(i64),
-    Milestone(i64),
-    MilestoneRaw(i64),
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ToolStableId {
+    Call(String),
+    Block(i64),
 }
 
-pub fn toggle_expand(expanded: RwSignal<HashSet<ExpandKey>>, key: ExpandKey) {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ExpandKey {
+    Thinking(i64),
+    Exploration(ToolStableId),
+    ExplorationItem(ToolStableId),
+    ExplorationSchemaGroup(ToolStableId),
+    Milestone(ToolStableId),
+    MilestoneRaw(ToolStableId),
+}
+
+pub fn toggle_expand(expanded: RwSignal<HashSet<ExpandKey>>, key: &ExpandKey) {
     expanded.update(|set| {
-        if set.contains(&key) {
-            set.retain(|item| *item != key);
+        if set.contains(key) {
+            set.retain(|item| item != key);
         } else {
-            set.extend(std::iter::once(key));
+            set.extend(std::iter::once(key.clone()));
         }
     });
 }
 
-pub fn is_expanded(expanded: RwSignal<HashSet<ExpandKey>>, key: ExpandKey) -> bool {
-    expanded.with(|set| set.contains(&key))
+pub fn is_expanded(expanded: RwSignal<HashSet<ExpandKey>>, key: &ExpandKey) -> bool {
+    expanded.with(|set| set.contains(key))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +56,7 @@ pub enum ToolRunStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolExecution {
     pub block_id: i64,
-    pub category: ManagerToolCategory,
+    pub call_id: String,
     pub kind: ManagerToolKind,
     pub name: String,
     pub label: String,
@@ -66,6 +72,14 @@ pub struct ToolExecution {
 }
 
 impl ToolExecution {
+    pub fn stable_id(&self) -> ToolStableId {
+        if self.call_id.is_empty() {
+            ToolStableId::Block(self.block_id)
+        } else {
+            ToolStableId::Call(self.call_id.clone())
+        }
+    }
+
     pub fn chip_label(&self) -> String {
         let label = self.label.trim();
         if !label.is_empty() {
@@ -94,15 +108,12 @@ impl ToolExecution {
     pub fn display_summary(&self) -> String {
         if self.status == ToolRunStatus::Error
             && let Some(err_out) = self.output.as_deref()
+            && let Some(first) = first_non_empty_line(err_out)
         {
-            let first = first_non_empty_line(err_out);
-            if !first.is_empty() {
-                return first;
-            }
+            return first.to_owned();
         }
-        let trimmed = self.summary.trim();
-        if !trimmed.is_empty() {
-            return first_non_empty_line(trimmed);
+        if let Some(first) = first_non_empty_line(&self.summary) {
+            return first.to_owned();
         }
         self.output_preview()
     }
@@ -111,21 +122,8 @@ impl ToolExecution {
         let Some(raw) = self.output.as_deref() else {
             return String::from("Running…");
         };
-        let first = first_non_empty_line(raw);
-        if first.is_empty() {
-            String::from("Completed")
-        } else {
-            first
-        }
+        first_non_empty_line(raw).unwrap_or("Completed").to_owned()
     }
-}
-
-fn first_non_empty_line(raw: &str) -> String {
-    raw.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .to_owned()
 }
 
 #[component]
@@ -137,17 +135,18 @@ pub fn MilestoneToolRow(
     project_root: Memo<String>,
     on_open_task: Callback<i64>,
 ) -> impl IntoView {
-    let block_id = tool.block_id;
+    let stable_id = tool.stable_id();
     let is_error = tool.status == ToolRunStatus::Error;
     let is_running = tool.status == ToolRunStatus::Running;
     let label = tool.display_label();
+    let label_tooltip = label.clone();
     let summary = tool.display_summary();
     let summary_tooltip = summary.clone();
     let status_label = (!is_error).then(|| tool.status_label.clone()).flatten();
     let quote_count = if is_error { 0 } else { tool.quotes.len() };
     let body_data = StoredValue::new(MilestoneBodyData::from_tool(tool));
-    let expand_key = ExpandKey::Milestone(block_id);
-    let raw_key = ExpandKey::MilestoneRaw(block_id);
+    let expand_key = StoredValue::new(ExpandKey::Milestone(stable_id.clone()));
+    let raw_key = StoredValue::new(ExpandKey::MilestoneRaw(stable_id));
 
     let (node_cls, card_cls, head_cls, label_cls, summary_cls) = milestone_classes(is_error);
 
@@ -167,11 +166,17 @@ pub fn MilestoneToolRow(
                 <div class=card_cls>
                     <button
                         type="button"
-                        aria-expanded=move || if is_expanded(expanded, expand_key) { "true" } else { "false" }
+                        aria-expanded=move || {
+                            if expand_key.with_value(|key| is_expanded(expanded, key)) {
+                                "true"
+                            } else {
+                                "false"
+                            }
+                        }
                         class=head_cls
-                        on:click=move |_| toggle_expand(expanded, expand_key)
+                        on:click=move |_| expand_key.with_value(|key| toggle_expand(expanded, key))
                     >
-                        <span class=label_cls>{label}</span>
+                        <span class=label_cls title=label_tooltip>{label}</span>
                         <span class=summary_cls title=summary_tooltip>{summary}</span>
                         <span class="flex items-center gap-2 flex-none">
                             {status_label.map(|status| {
@@ -193,12 +198,16 @@ pub fn MilestoneToolRow(
                                     </span>
                                 }
                             })}
-                            <span class=move || rotating_chevron_class(is_expanded(expanded, expand_key))>
+                            <span class=move || {
+                                rotating_chevron_class(
+                                    expand_key.with_value(|key| is_expanded(expanded, key)),
+                                )
+                            }>
                                 <IconChevronRight class="!w-3 !h-3" />
                             </span>
                         </span>
                     </button>
-                    <Show when=move || is_expanded(expanded, expand_key)>
+                    <Show when=move || expand_key.with_value(|key| is_expanded(expanded, key))>
                         <MilestoneToolBody
                             data=body_data
                             raw_key=raw_key
@@ -250,7 +259,7 @@ impl MilestoneBodyData {
 #[component]
 fn MilestoneToolBody(
     data: StoredValue<MilestoneBodyData>,
-    raw_key: ExpandKey,
+    raw_key: StoredValue<ExpandKey>,
     expanded: RwSignal<HashSet<ExpandKey>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
@@ -297,15 +306,21 @@ fn MilestoneToolBody(
                 })}
                 <button
                     type="button"
-                    aria-expanded=move || if is_expanded(expanded, raw_key) { "true" } else { "false" }
+                    aria-expanded=move || {
+                        if raw_key.with_value(|key| is_expanded(expanded, key)) {
+                            "true"
+                        } else {
+                            "false"
+                        }
+                    }
                     class="ml-auto h-7 px-2.5 rounded-[8px] text-[12px] font-medium inline-flex items-center gap-1.5 text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
-                    on:click=move |_| toggle_expand(expanded, raw_key)
+                    on:click=move |_| raw_key.with_value(|key| toggle_expand(expanded, key))
                 >
                     <IconBraces class="!w-3.5 !h-3.5" />
                     <span>"Raw JSON"</span>
                 </button>
             </div>
-            <Show when=move || is_expanded(expanded, raw_key)>
+            <Show when=move || raw_key.with_value(|key| is_expanded(expanded, key))>
                 <MilestoneRawJson data=data />
             </Show>
         </div>
@@ -477,9 +492,9 @@ fn milestone_classes(
         "w-full min-h-[34px] px-[11px] py-1.5 flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
     };
     let label = if is_error {
-        "text-[13px] font-semibold text-danger-text whitespace-nowrap flex-none"
+        "text-[13px] font-semibold text-danger-text min-w-0 truncate flex-[0_1_auto]"
     } else {
-        "text-[13px] font-semibold text-text-strong whitespace-nowrap flex-none"
+        "text-[13px] font-semibold text-text-strong min-w-0 truncate flex-[0_1_auto]"
     };
     let summary = if is_error {
         "text-[13px] text-danger-text/90 truncate flex-1 min-w-0"

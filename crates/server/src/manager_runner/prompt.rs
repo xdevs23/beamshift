@@ -14,6 +14,7 @@ use crate::manager_catalog::{
     ConversationConfig, catalog_to_harness, effort_to_wire, harness_to_catalog, resolve_config,
 };
 use crate::manager_records::{active_conversation_config, latest_conversation_config_for_harness};
+use crate::manager_vm::MANAGER_PROJECT_MOUNT_PATH;
 
 use super::TurnContext;
 use super::error::ManagerRunnerError;
@@ -180,9 +181,9 @@ pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -
         "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. You may mark subtasks done after review; top-level tasks remain user-confirmed. Do not run host commands or launch subagents.",
     );
     if has_project_dir {
-        prompt.push_str(
-            " A read-only view of the project's local working tree is mounted at /project; inspect source files there read-only.",
-        );
+        prompt.push_str(" A read-only view of the project's local working tree is mounted at ");
+        prompt.push_str(MANAGER_PROJECT_MOUNT_PATH);
+        prompt.push_str("; inspect source files there read-only.");
     }
     if has_git_repo {
         prompt.push_str(

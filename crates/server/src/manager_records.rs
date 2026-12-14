@@ -17,9 +17,14 @@ use beamshift_ledger::agency::QueuedRecord;
 
 use crate::manager_catalog::{ConversationConfig, effort_to_wire, harness_from_stored};
 use tool_presentation::{
-    ToolResultEnrichment, build_tool_presentation, extract_result_fields,
+    ExtractedResultFields, ToolResultEnrichment, build_tool_presentation, extract_result_fields,
     resolve_effective_tool_name, unwrap_legacy_acp_text,
 };
+
+struct ParsedToolResult {
+    cleaned_content: String,
+    extracted: ExtractedResultFields,
+}
 
 fn config_from_block(block: &Block) -> Option<ConversationConfig> {
     match &block.payload {
@@ -93,35 +98,43 @@ pub fn blocks_to_dtos(blocks: Vec<Block>) -> Vec<ManagerBlockDto> {
             _ => None,
         })
         .collect();
-    let result_enrichments: HashMap<BlockId, ToolResultEnrichment> = blocks
-        .iter()
-        .filter_map(|block| match &block.payload {
-            BlockPayload::ToolResult {
-                source_block_id,
-                content,
-                ..
-            } => {
-                let tool_name = tool_names.get(source_block_id).map(String::as_str);
-                let cleaned = unwrap_legacy_acp_text(content);
-                let extracted = extract_result_fields(tool_name, &cleaned);
-                if extracted.task_id.is_some() || extracted.title.is_some() {
-                    Some((
-                        *source_block_id,
-                        ToolResultEnrichment {
-                            task_id: extracted.task_id,
-                            title: extracted.title,
-                        },
-                    ))
-                } else {
-                    None
-                }
+
+    let mut parsed_results: HashMap<BlockId, ParsedToolResult> = HashMap::new();
+    let mut result_enrichments: HashMap<BlockId, ToolResultEnrichment> = HashMap::new();
+    for block in &blocks {
+        if let BlockPayload::ToolResult {
+            source_block_id,
+            content,
+            ..
+        } = &block.payload
+        {
+            let tool_name = tool_names.get(source_block_id).map(String::as_str);
+            let cleaned_content = unwrap_legacy_acp_text(content).into_owned();
+            let extracted = extract_result_fields(tool_name, &cleaned_content);
+            if extracted.task_id.is_some() || extracted.title.is_some() {
+                drop(result_enrichments.insert(
+                    *source_block_id,
+                    ToolResultEnrichment {
+                        task_id: extracted.task_id,
+                        title: extracted.title.clone(),
+                    },
+                ));
             }
-            _ => None,
-        })
-        .collect();
+            drop(parsed_results.insert(
+                block.id,
+                ParsedToolResult {
+                    cleaned_content,
+                    extracted,
+                },
+            ));
+        }
+    }
+
     blocks
         .into_iter()
-        .filter_map(|block| block_to_dto(block, &tool_names, &result_enrichments))
+        .filter_map(|block| {
+            block_to_dto(block, &tool_names, &result_enrichments, &mut parsed_results)
+        })
         .collect()
 }
 
@@ -140,12 +153,19 @@ fn block_to_dto(
     block: Block,
     tool_names: &HashMap<BlockId, String>,
     result_enrichments: &HashMap<BlockId, ToolResultEnrichment>,
+    parsed_results: &mut HashMap<BlockId, ParsedToolResult>,
 ) -> Option<ManagerBlockDto> {
     if !block.frontend_visible {
         return None;
     }
     let id = block.id;
-    let payload = payload_to_dto(id, block.payload, tool_names, result_enrichments)?;
+    let payload = payload_to_dto(
+        id,
+        block.payload,
+        tool_names,
+        result_enrichments,
+        parsed_results,
+    )?;
     Some(ManagerBlockDto {
         id: id.as_i64(),
         created_at: block.created_at,
@@ -158,6 +178,7 @@ fn payload_to_dto(
     payload: BlockPayload,
     tool_names: &HashMap<BlockId, String>,
     result_enrichments: &HashMap<BlockId, ToolResultEnrichment>,
+    parsed_results: &mut HashMap<BlockId, ParsedToolResult>,
 ) -> Option<ManagerBlockPayloadDto> {
     Some(match payload {
         BlockPayload::Text {
@@ -193,19 +214,25 @@ fn payload_to_dto(
             content,
             render_version,
         } => {
-            let tool_name = tool_names.get(&source_block_id).map(String::as_str);
-            let cleaned_content = unwrap_legacy_acp_text(&content).into_owned();
-            let extracted = extract_result_fields(tool_name, &cleaned_content);
+            let parsed = parsed_results.remove(&block_id).unwrap_or_else(|| {
+                let tool_name = tool_names.get(&source_block_id).map(String::as_str);
+                let cleaned_content = unwrap_legacy_acp_text(&content).into_owned();
+                let extracted = extract_result_fields(tool_name, &cleaned_content);
+                ParsedToolResult {
+                    cleaned_content,
+                    extracted,
+                }
+            });
             ManagerBlockPayloadDto::ToolResult {
                 call_id,
                 source_block_id: source_block_id.as_i64(),
-                content: cleaned_content,
+                content: parsed.cleaned_content,
                 render_version: render_version.as_u32(),
-                task_id: extracted.task_id,
-                draft_path: extracted.draft_path,
-                status_label: extracted.status_label,
-                description: extracted.description,
-                quotes: extracted.quotes,
+                task_id: parsed.extracted.task_id,
+                draft_path: parsed.extracted.draft_path,
+                status_label: parsed.extracted.status_label,
+                description: parsed.extracted.description,
+                quotes: parsed.extracted.quotes,
             }
         }
         BlockPayload::ToolError {
@@ -286,8 +313,220 @@ fn stream_kind_to_dto(kind: StreamingKind, content: &str) -> ManagerStreamKind {
             ManagerStreamKind::ToolCall {
                 call_id,
                 name: canonical_name,
-                presentation: Some(Box::new(presentation)),
+                presentation: Box::new(presentation),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::{
+        ManagerBlockPayloadDto, ManagerStreamKind, ManagerToolCategory, ManagerToolKind,
+    };
+    use beamshift_core::ledger::{
+        Block, BlockId, BlockPayload, ConversationId, RenderVersion, StreamId, StreamingKind,
+        StreamingTail,
+    };
+    use serde_json::json;
+
+    use super::{blocks_to_dtos, streaming_tail_to_dto};
+
+    fn make_block(id: i64, payload: BlockPayload) -> Block {
+        Block {
+            id: BlockId::new(id),
+            payload,
+            frontend_visible: true,
+            created_at: id,
+        }
+    }
+
+    #[test]
+    fn blocks_to_dtos_normalizes_acp_shell_and_preserves_non_acp_json_arrays()
+    -> Result<(), &'static str> {
+        let shell_cmd = "ls -la /project && git --git-dir=/repo.git log -n 5 --oneline";
+        let non_acp_array = r#"[{"text":"a","id":1},{"id":2}]"#;
+
+        let blocks = vec![
+            make_block(
+                1,
+                BlockPayload::ToolCall {
+                    call_id: String::from("c-shell"),
+                    name: shell_cmd.to_owned(),
+                    input: json!({
+                        "CommandLine": shell_cmd,
+                        "WaitMsBeforeAsync": 5000,
+                        "toolSummary": "Check project"
+                    })
+                    .to_string(),
+                    interactive: false,
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::ToolResult {
+                    call_id: String::from("c-shell"),
+                    source_block_id: BlockId::new(1),
+                    content: non_acp_array.to_owned(),
+                    render_version: RenderVersion::new(1),
+                },
+            ),
+        ];
+
+        let dtos = blocks_to_dtos(blocks);
+        assert_eq!(dtos.len(), 2);
+
+        let ManagerBlockPayloadDto::ToolCall {
+            name: shell_name,
+            presentation: shell_pres,
+            ..
+        } = &dtos[0].payload
+        else {
+            return Err("expected shell ToolCall DTO");
+        };
+        assert_eq!(shell_name, "run_command");
+        assert_eq!(shell_pres.kind, ManagerToolKind::Command);
+        assert_eq!(shell_pres.kind.category(), ManagerToolCategory::Explore);
+        assert_eq!(shell_pres.label, shell_cmd);
+        assert_eq!(shell_pres.summary, shell_cmd);
+
+        let ManagerBlockPayloadDto::ToolResult {
+            content: shell_result,
+            ..
+        } = &dtos[1].payload
+        else {
+            return Err("expected shell ToolResult DTO");
+        };
+        assert_eq!(shell_result, non_acp_array);
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_to_dtos_enriches_board_task_and_isolates_foreign_mcp() -> Result<(), &'static str> {
+        let blocks = vec![
+            make_block(
+                3,
+                BlockPayload::ToolCall {
+                    call_id: String::from("c-board"),
+                    name: String::from("call_mcp_tool"),
+                    input: json!({
+                        "ServerName": "beamshift_beamshift",
+                        "ToolName": "board_create_task",
+                        "Arguments": {
+                            "title": "Fix shell command rendering",
+                            "status": "in_review"
+                        }
+                    })
+                    .to_string(),
+                    interactive: false,
+                },
+            ),
+            make_block(
+                4,
+                BlockPayload::ToolResult {
+                    call_id: String::from("c-board"),
+                    source_block_id: BlockId::new(3),
+                    content: json!([{
+                        "type": "content",
+                        "content": {
+                            "type": "text",
+                            "text": json!({
+                                "id": 396,
+                                "title": "Fix shell command rendering",
+                                "status": "in_review"
+                            }).to_string()
+                        }
+                    }])
+                    .to_string(),
+                    render_version: RenderVersion::new(1),
+                },
+            ),
+            make_block(
+                5,
+                BlockPayload::ToolCall {
+                    call_id: String::from("c-foreign"),
+                    name: String::from("call_mcp_tool"),
+                    input: json!({
+                        "ServerName": "github",
+                        "ToolName": "board_create_task",
+                        "Arguments": {"title": "Spoofed"}
+                    })
+                    .to_string(),
+                    interactive: false,
+                },
+            ),
+        ];
+
+        let dtos = blocks_to_dtos(blocks);
+        assert_eq!(dtos.len(), 3);
+
+        let ManagerBlockPayloadDto::ToolCall {
+            name: board_name,
+            presentation: board_pres,
+            ..
+        } = &dtos[0].payload
+        else {
+            return Err("expected board ToolCall DTO");
+        };
+        assert_eq!(board_name, "board_create_task");
+        assert_eq!(board_pres.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(board_pres.kind.category(), ManagerToolCategory::Milestone);
+        assert_eq!(board_pres.label, "Created #396");
+        assert_eq!(board_pres.summary, "Fix shell command rendering");
+        assert_eq!(board_pres.task_id, Some(396));
+        assert_eq!(board_pres.status_label.as_deref(), Some("In review"));
+
+        let ManagerBlockPayloadDto::ToolResult {
+            task_id,
+            status_label,
+            ..
+        } = &dtos[1].payload
+        else {
+            return Err("expected board ToolResult DTO");
+        };
+        assert_eq!(*task_id, Some(396));
+        assert_eq!(status_label.as_deref(), Some("In review"));
+
+        let ManagerBlockPayloadDto::ToolCall {
+            name: foreign_name,
+            presentation: foreign_pres,
+            ..
+        } = &dtos[2].payload
+        else {
+            return Err("expected foreign MCP ToolCall DTO");
+        };
+        assert_eq!(foreign_name, "call_mcp_tool");
+        assert_eq!(foreign_pres.kind, ManagerToolKind::Other);
+        assert_eq!(foreign_pres.kind.category(), ManagerToolCategory::Other);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_tail_to_dto_populates_canonical_presentation() -> Result<(), &'static str> {
+        let cmd = "ls -la /project && git status";
+        let tail = StreamingTail {
+            conversation_id: ConversationId::new(1),
+            stream_id: StreamId::new("stream-1"),
+            kind: StreamingKind::ToolCall {
+                call_id: String::from("c-live"),
+                name: cmd.to_owned(),
+            },
+            content: json!({"CommandLine": cmd}).to_string(),
+            updated_at: 42,
+        };
+        let dto = streaming_tail_to_dto(tail);
+        let ManagerStreamKind::ToolCall {
+            call_id,
+            name,
+            presentation,
+        } = dto.kind
+        else {
+            return Err("expected ToolCall stream kind");
+        };
+        assert_eq!(call_id, "c-live");
+        assert_eq!(name, "run_command");
+        assert_eq!(presentation.kind, ManagerToolKind::Command);
+        assert_eq!(presentation.label, cmd);
+        Ok(())
     }
 }

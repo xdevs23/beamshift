@@ -2,62 +2,134 @@
 
 use std::borrow::Cow;
 
-use beamshift_contracts::{ManagerToolCategory, ManagerToolKind, ManagerToolPresentationDto};
+use beamshift_contracts::{ManagerToolKind, ManagerToolPresentationDto, first_non_empty_line};
+use beamshift_core::board::TaskStatus;
+use beamshift_core::board_request::TaskRequestStatus;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::manager_vm::MANAGER_PROJECT_MOUNT_PATH;
+use crate::mcp_tools::BoardTool;
+
+fn deserialize_lossy_opt<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+fn deserialize_lossy_string_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    let Value::Array(items) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|item| match item {
+            Value::String(text) => Some(text),
+            _ => None,
+        })
+        .collect())
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ToolCallInputFields {
-    #[serde(default, alias = "Path", alias = "TargetFile", alias = "AbsolutePath")]
+    #[serde(
+        default,
+        alias = "Path",
+        alias = "TargetFile",
+        alias = "AbsolutePath",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
     path: Option<String>,
-    #[serde(default, alias = "FilePath")]
+    #[serde(
+        default,
+        alias = "FilePath",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
     file_path: Option<String>,
-    #[serde(default, alias = "File")]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    notebook_path: Option<String>,
+    #[serde(default, alias = "File", deserialize_with = "deserialize_lossy_opt")]
     file: Option<String>,
     #[serde(
         default,
         alias = "DirectoryPath",
         alias = "SearchDirectory",
-        alias = "Dir"
+        alias = "Dir",
+        deserialize_with = "deserialize_lossy_opt"
     )]
     dir: Option<String>,
-    #[serde(default, alias = "Query", alias = "SearchTerm")]
+    #[serde(
+        default,
+        alias = "Query",
+        alias = "SearchTerm",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
     query: Option<String>,
-    #[serde(default, alias = "Pattern")]
+    #[serde(default, alias = "Pattern", deserialize_with = "deserialize_lossy_opt")]
     pattern: Option<String>,
-    #[serde(default, alias = "Glob")]
+    #[serde(default, alias = "Glob", deserialize_with = "deserialize_lossy_opt")]
     glob: Option<String>,
-    #[serde(default, alias = "Url", alias = "URL")]
+    #[serde(
+        default,
+        alias = "Url",
+        alias = "URL",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
     url: Option<String>,
-    #[serde(default, alias = "Title")]
+    #[serde(default, alias = "Title", deserialize_with = "deserialize_lossy_opt")]
     title: Option<String>,
-    #[serde(default, alias = "Name")]
+    #[serde(default, alias = "Name", deserialize_with = "deserialize_lossy_opt")]
     name: Option<String>,
-    #[serde(default, alias = "Summary")]
+    #[serde(default, alias = "Summary", deserialize_with = "deserialize_lossy_opt")]
     summary: Option<String>,
-    #[serde(default, alias = "CommandLine", alias = "Command")]
+    #[serde(
+        default,
+        rename = "CommandLine",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
+    command_line: Option<String>,
+    #[serde(default, alias = "Command", deserialize_with = "deserialize_lossy_opt")]
     command: Option<String>,
-    #[serde(default, alias = "Cmd")]
+    #[serde(default, alias = "Cmd", deserialize_with = "deserialize_lossy_opt")]
     cmd: Option<String>,
-    #[serde(default, alias = "ToolName")]
+    #[serde(
+        default,
+        alias = "ServerName",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
+    server_name: Option<String>,
+    #[serde(
+        default,
+        alias = "ToolName",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
     tool_name: Option<String>,
     #[serde(default, alias = "Arguments")]
     arguments: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     task_id: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     id: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     draft_path: Option<String>,
-    #[serde(default, alias = "to_status", alias = "new_status")]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     status: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     body: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     question: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "Thought", deserialize_with = "deserialize_lossy_opt")]
+    thought: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_string_vec")]
     quotes: Vec<String>,
 }
 
@@ -73,42 +145,75 @@ pub(super) struct ExtractedResultFields {
 
 #[derive(Debug, Default, Deserialize)]
 struct ToolResultFields {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     task_id: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     id: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     draft_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     file_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     status: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     body: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     question: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     summary: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_string_vec")]
     quotes: Vec<String>,
 }
 
 #[derive(Deserialize)]
-struct LegacyAcpContentBlock {
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    content: Option<LegacyAcpInnerContent>,
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum LegacyAcpContentBlock {
+    Content {
+        content: LegacyAcpInnerTextBlock,
+    },
+    Text {
+        text: String,
+        #[serde(default)]
+        annotations: Option<Value>,
+    },
 }
 
 #[derive(Deserialize)]
-struct LegacyAcpInnerContent {
+#[serde(deny_unknown_fields)]
+struct LegacyAcpInnerTextBlock {
+    #[serde(rename = "type", default)]
+    kind: Option<LegacyAcpTextKind>,
+    text: String,
     #[serde(default)]
-    text: Option<String>,
+    annotations: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LegacyAcpTextKind {
+    Text,
+}
+
+impl LegacyAcpContentBlock {
+    fn into_text(self) -> Option<String> {
+        let text = match self {
+            Self::Content { content } => {
+                drop(content.annotations);
+                match content.kind {
+                    Some(LegacyAcpTextKind::Text) | None => content.text,
+                }
+            }
+            Self::Text { text, annotations } => {
+                drop(annotations);
+                text
+            }
+        };
+        (!text.is_empty()).then_some(text)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -118,9 +223,9 @@ pub(super) struct ToolResultEnrichment {
 }
 
 struct PresentationContext<'a> {
-    category: ManagerToolCategory,
     kind: ManagerToolKind,
     canonical: &'a str,
+    board_tool: Option<BoardTool>,
     input: &'a str,
     task_id: Option<i64>,
     path: Option<&'a str>,
@@ -132,6 +237,37 @@ struct PresentationContext<'a> {
     description: Option<&'a str>,
 }
 
+fn is_beamshift_mcp_server(server: &str) -> bool {
+    matches!(server.trim(), "beamshift" | "beamshift_beamshift")
+}
+
+fn parse_board_tool(name: &str) -> Option<BoardTool> {
+    name.parse::<BoardTool>().ok().or(match name {
+        "create_board_task" => Some(BoardTool::CreateTask),
+        "update_board_task" => Some(BoardTool::UpdateTask),
+        "attach_design_draft" | "attach_draft" => Some(BoardTool::AttachDraft),
+        _ => None,
+    })
+}
+
+fn strip_beamshift_mcp_prefix(name: &str) -> Option<BoardTool> {
+    let rest = name.strip_prefix("mcp__")?;
+    let (server, tool) = rest.split_once("__")?;
+    if !is_beamshift_mcp_server(server) {
+        return None;
+    }
+    parse_board_tool(tool.trim())
+}
+
+fn extract_legacy_web_search_query(raw_name: &str) -> Option<&str> {
+    let prefix = raw_name.trim().strip_suffix(" on Web")?.trim();
+    let unquoted = prefix
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(prefix);
+    non_empty_trimmed(unquoted)
+}
+
 pub(super) fn canonical_tool_name(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim();
     if trimmed.starts_with("File ") {
@@ -140,53 +276,76 @@ pub(super) fn canonical_tool_name(raw: &str) -> Cow<'_, str> {
     if trimmed.starts_with("Command ") {
         return Cow::Borrowed("run_command");
     }
+    if extract_legacy_web_search_query(trimmed).is_some() {
+        return Cow::Borrowed("web_search");
+    }
+    if let Some(board_tool) = strip_beamshift_mcp_prefix(trimmed) {
+        return Cow::Borrowed(board_tool.as_str());
+    }
 
-    let stripped = strip_tool_prefixes(trimmed);
-    match stripped {
+    match trimmed {
         "Read" => Cow::Borrowed("read"),
         "Glob" => Cow::Borrowed("glob"),
         "Grep" => Cow::Borrowed("grep"),
         "LS" => Cow::Borrowed("ls"),
         "Bash" => Cow::Borrowed("bash"),
-        "Edit" | "MultiEdit" | "NotebookEdit" => Cow::Borrowed("edit"),
+        "Edit" => Cow::Borrowed("edit"),
+        "MultiEdit" => Cow::Borrowed("multi_edit"),
+        "NotebookEdit" => Cow::Borrowed("notebook_edit"),
         "Write" => Cow::Borrowed("write"),
         "WebSearch" => Cow::Borrowed("web_search"),
         "WebFetch" => Cow::Borrowed("web_fetch"),
-        other if other.bytes().any(|byte| byte.is_ascii_uppercase()) => {
-            Cow::Owned(other.to_ascii_lowercase())
-        }
+        "KillShell" => Cow::Borrowed("kill_shell"),
+        "BashOutput" => Cow::Borrowed("bash_output"),
         other => Cow::Borrowed(other),
     }
 }
 
-fn strip_tool_prefixes(mut name: &str) -> &str {
-    loop {
-        if let Some(rest) = name.strip_prefix("MCP Tool ") {
-            name = rest.trim();
-        } else if let Some(rest) = name.strip_prefix("mcp__") {
-            if let Some((_, tool)) = rest.split_once("__") {
-                name = tool.trim();
-            } else {
-                break;
-            }
-        } else if let Some(rest) = name.strip_prefix("beamshift__") {
-            name = rest.trim();
-        } else if let Some(rest) = name.strip_prefix("beamshift:") {
-            name = rest.trim();
-        } else {
-            break;
+fn resolve_tool_call(raw_name: &str, input: &str) -> (String, ToolCallInputFields) {
+    let outer_fields = serde_json::from_str::<ToolCallInputFields>(input).unwrap_or_default();
+    let trimmed = raw_name.trim();
+    let mcp_title_tool = trimmed
+        .strip_prefix("MCP Tool ")
+        .and_then(non_empty_trimmed);
+    let is_mcp_wrapper = trimmed == "call_mcp_tool" || mcp_title_tool.is_some();
+
+    if is_mcp_wrapper {
+        if let Some(server) = outer_fields
+            .server_name
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            && is_beamshift_mcp_server(server)
+            && let Some(inner_name) = outer_fields
+                .tool_name
+                .as_deref()
+                .and_then(non_empty_trimmed)
+                .or(mcp_title_tool)
+            && let Some(board_tool) = parse_board_tool(inner_name)
+        {
+            let fields = outer_fields
+                .arguments
+                .as_ref()
+                .and_then(|val| serde_json::from_value::<ToolCallInputFields>(val.clone()).ok())
+                .unwrap_or(outer_fields);
+            return (board_tool.as_str().to_owned(), fields);
         }
+        return (trimmed.to_owned(), outer_fields);
     }
-    name
+
+    if outer_fields
+        .command_line
+        .as_deref()
+        .and_then(non_empty_trimmed)
+        .is_some()
+    {
+        return (String::from("run_command"), outer_fields);
+    }
+
+    (canonical_tool_name(trimmed).into_owned(), outer_fields)
 }
 
 pub(super) fn resolve_effective_tool_name(raw_name: &str, input: &str) -> String {
-    if let Ok(fields) = serde_json::from_str::<ToolCallInputFields>(input)
-        && let Some(inner_name) = fields.tool_name.as_deref().and_then(non_empty_trimmed)
-    {
-        return canonical_tool_name(inner_name).into_owned();
-    }
-    canonical_tool_name(raw_name).into_owned()
+    resolve_tool_call(raw_name, input).0
 }
 
 pub(super) fn unwrap_legacy_acp_text(raw: &str) -> Cow<'_, str> {
@@ -202,13 +361,7 @@ pub(super) fn unwrap_legacy_acp_text(raw: &str) -> Cow<'_, str> {
     }
     let texts: Vec<String> = blocks
         .into_iter()
-        .filter_map(|block| {
-            block
-                .content
-                .and_then(|inner| inner.text)
-                .or(block.text)
-                .filter(|text| !text.is_empty())
-        })
+        .filter_map(LegacyAcpContentBlock::into_text)
         .collect();
     if texts.is_empty() {
         Cow::Borrowed(raw)
@@ -217,29 +370,78 @@ pub(super) fn unwrap_legacy_acp_text(raw: &str) -> Cow<'_, str> {
     }
 }
 
+fn project_mount_dir_name() -> &'static str {
+    MANAGER_PROJECT_MOUNT_PATH.trim_start_matches('/')
+}
+
+fn strip_project_mount_prefix(path: &str) -> Option<&str> {
+    path.strip_prefix(MANAGER_PROJECT_MOUNT_PATH)
+        .and_then(|rest| rest.strip_prefix('/'))
+}
+
+fn strip_repeated_parent_segments(path: &str) -> Option<&str> {
+    let mut rest = path.strip_prefix("../")?;
+    while let Some(next) = rest.strip_prefix("../") {
+        rest = next;
+    }
+    Some(rest)
+}
+
+fn is_legacy_root_escape_target(after_parents: &str) -> bool {
+    matches!(
+        after_parents.split('/').next(),
+        Some("root" | "etc" | "home" | "tmp" | "var" | "usr" | "nix" | "run" | "opt" | "srv")
+    )
+}
+
+fn normalize_trailing_slash(path: &str) -> String {
+    let without_trailing = path.trim_end_matches('/');
+    if without_trailing.is_empty() {
+        if path.starts_with('/') {
+            String::from("/")
+        } else {
+            String::from(".")
+        }
+    } else {
+        without_trailing.to_owned()
+    }
+}
+
 pub(super) fn clean_display_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
+    if let Some(rest) = strip_project_mount_prefix(trimmed) {
+        return normalize_trailing_slash(rest);
+    }
+    if trimmed == MANAGER_PROJECT_MOUNT_PATH {
+        return String::from(".");
+    }
+    if let Some(after_parents) = strip_repeated_parent_segments(trimmed) {
+        if let Some(rest) = after_parents
+            .strip_prefix(project_mount_dir_name())
+            .and_then(|tail| tail.strip_prefix('/'))
+        {
+            return normalize_trailing_slash(rest);
+        }
+        if after_parents == project_mount_dir_name() {
+            return String::from(".");
+        }
+        if is_legacy_root_escape_target(after_parents) {
+            let restored = format!("/{after_parents}");
+            return normalize_trailing_slash(&restored);
+        }
+    }
+
     let mut path = trimmed;
-    while let Some(rest) = path.strip_prefix("../") {
-        path = rest;
-    }
     while let Some(rest) = path.strip_prefix("./") {
+        if rest.is_empty() {
+            return String::from(".");
+        }
         path = rest;
     }
-    if let Some(rest) = path.strip_prefix("/project/") {
-        path = rest;
-    } else if let Some(rest) = path.strip_prefix("project/") {
-        path = rest;
-    }
-    let without_trailing = path.trim_end_matches('/');
-    if without_trailing.is_empty() {
-        String::from("/")
-    } else {
-        without_trailing.to_owned()
-    }
+    normalize_trailing_slash(path)
 }
 
 fn is_internal_mcp_schema_path(raw: &str, cleaned: &str) -> bool {
@@ -251,103 +453,89 @@ fn is_internal_mcp_schema_path(raw: &str, cleaned: &str) -> bool {
 
 fn classify_tool(
     canonical: &str,
+    board_tool: Option<BoardTool>,
     raw_path: Option<&str>,
     cleaned_path: Option<&str>,
-) -> (ManagerToolCategory, ManagerToolKind) {
+) -> ManagerToolKind {
+    if let Some(tool) = board_tool {
+        return match tool {
+            BoardTool::GetOverview | BoardTool::GetTask => ManagerToolKind::BoardRead,
+            BoardTool::CreateTask
+            | BoardTool::UpdateTask
+            | BoardTool::MoveTaskStatus
+            | BoardTool::AddComment
+            | BoardTool::AddEvidence
+            | BoardTool::CreateRequest
+            | BoardTool::AttachDraft
+            | BoardTool::CreateMilestone
+            | BoardTool::UpdateMilestone => ManagerToolKind::BoardWrite,
+        };
+    }
+
     match canonical {
         "read" | "read_file" | "view_file" => {
             if let (Some(raw), Some(cleaned)) = (raw_path, cleaned_path)
                 && is_internal_mcp_schema_path(raw, cleaned)
             {
-                (ManagerToolCategory::Explore, ManagerToolKind::Schema)
+                ManagerToolKind::Schema
             } else {
-                (ManagerToolCategory::Explore, ManagerToolKind::FileRead)
+                ManagerToolKind::FileRead
             }
         }
         "glob" | "grep" | "grep_search" | "find" | "find_files" | "find_by_name" | "ls"
-        | "list_files" | "list_dir" | "search_files" => {
-            (ManagerToolCategory::Explore, ManagerToolKind::Search)
+        | "list_files" | "list_dir" | "search_files" => ManagerToolKind::Search,
+        "bash" | "run_command" | "execute" | "kill_shell" | "bash_output" => {
+            ManagerToolKind::Command
         }
-        "bash" | "run_command" | "execute" => {
-            (ManagerToolCategory::Explore, ManagerToolKind::Command)
-        }
-        "board_get_overview" | "board_get_task" => {
-            (ManagerToolCategory::Explore, ManagerToolKind::BoardRead)
-        }
-        "web_search" | "web_fetch" => (ManagerToolCategory::Explore, ManagerToolKind::Web),
-        "board_create_task"
-        | "board_update_task"
-        | "board_move_task_status"
-        | "board_add_comment"
-        | "board_add_evidence"
-        | "board_create_request"
-        | "board_attach_draft"
-        | "board_create_milestone"
-        | "board_update_milestone"
-        | "create_board_task"
-        | "update_board_task"
-        | "attach_design_draft"
-        | "attach_draft" => (ManagerToolCategory::Milestone, ManagerToolKind::BoardWrite),
+        "web_search" | "web_fetch" => ManagerToolKind::Web,
         "edit"
         | "edit_file"
         | "write"
         | "write_file"
         | "write_to_file"
         | "multi_edit"
+        | "notebook_edit"
         | "replace_file_content"
         | "multi_replace_file_content"
         | "delete_file"
-        | "move_file" => (ManagerToolCategory::Other, ManagerToolKind::Edit),
-        _ => (ManagerToolCategory::Other, ManagerToolKind::Other),
+        | "move_file" => ManagerToolKind::Edit,
+        "think" => ManagerToolKind::Think,
+        _ => ManagerToolKind::Other,
     }
 }
 
-fn unwrap_tool_call_fields(raw_name: &str, input: &str) -> (String, ToolCallInputFields) {
-    let outer_fields = serde_json::from_str::<ToolCallInputFields>(input).unwrap_or_default();
-    let canonical = outer_fields
-        .tool_name
-        .as_deref()
-        .and_then(non_empty_trimmed)
-        .map_or_else(
-            || canonical_tool_name(raw_name).into_owned(),
-            |inner| canonical_tool_name(inner).into_owned(),
-        );
-    let fields = outer_fields
-        .arguments
-        .as_ref()
-        .and_then(|val| serde_json::from_value::<ToolCallInputFields>(val.clone()).ok())
-        .unwrap_or(outer_fields);
-    (canonical, fields)
+fn first_non_empty<'a>(candidates: impl IntoIterator<Item = Option<&'a str>>) -> Option<&'a str> {
+    candidates.into_iter().flatten().find_map(non_empty_trimmed)
 }
 
 fn extract_raw_path<'a>(raw_name: &'a str, fields: &'a ToolCallInputFields) -> Option<&'a str> {
-    fields
-        .path
-        .as_deref()
-        .or(fields.file_path.as_deref())
-        .or(fields.file.as_deref())
-        .or(fields.dir.as_deref())
-        .and_then(non_empty_trimmed)
-        .or_else(|| {
-            raw_name
-                .trim()
-                .strip_prefix("File ")
-                .and_then(non_empty_trimmed)
-        })
+    first_non_empty([
+        fields.path.as_deref(),
+        fields.file_path.as_deref(),
+        fields.notebook_path.as_deref(),
+        fields.file.as_deref(),
+        fields.dir.as_deref(),
+    ])
+    .or_else(|| {
+        raw_name
+            .trim()
+            .strip_prefix("File ")
+            .and_then(non_empty_trimmed)
+    })
 }
 
 fn extract_command<'a>(raw_name: &'a str, fields: &'a ToolCallInputFields) -> Option<&'a str> {
-    fields
-        .command
-        .as_deref()
-        .or(fields.cmd.as_deref())
-        .and_then(non_empty_trimmed)
-        .or_else(|| {
-            raw_name
-                .trim()
-                .strip_prefix("Command ")
-                .and_then(non_empty_trimmed)
-        })
+    first_non_empty([
+        fields.command_line.as_deref(),
+        fields.command.as_deref(),
+        fields.cmd.as_deref(),
+    ])
+    .or_else(|| {
+        raw_name
+            .trim()
+            .strip_prefix("Command ")
+            .and_then(non_empty_trimmed)
+    })
 }
 
 pub(super) fn build_tool_presentation(
@@ -355,31 +543,29 @@ pub(super) fn build_tool_presentation(
     input: &str,
     enrichment: Option<&ToolResultEnrichment>,
 ) -> ManagerToolPresentationDto {
-    let (canonical, fields) = unwrap_tool_call_fields(raw_name, input);
+    let (canonical, fields) = resolve_tool_call(raw_name, input);
+    let board_tool = parse_board_tool(&canonical);
     let raw_path = extract_raw_path(raw_name, &fields);
     let cleaned_path = raw_path.map(clean_display_path).filter(|p| !p.is_empty());
-    let (category, kind) = classify_tool(&canonical, raw_path, cleaned_path.as_deref());
+    let kind = classify_tool(&canonical, board_tool, raw_path, cleaned_path.as_deref());
 
     let task_id = fields
         .task_id
-        .or(if is_primary_task_tool(&canonical) {
+        .or(if board_tool.is_some_and(is_primary_task_tool) {
             fields.id
         } else {
             None
         })
         .or(enrichment.and_then(|item| item.task_id));
 
-    let draft_path = fields
-        .draft_path
-        .as_deref()
-        .and_then(non_empty_trimmed)
-        .or_else(|| {
-            is_draft_tool(&canonical)
-                .then(|| fields.file_path.as_deref().and_then(non_empty_trimmed))
-                .flatten()
-        })
-        .map(clean_display_path)
-        .filter(|path| !path.is_empty());
+    let draft_path = first_non_empty([
+        fields.draft_path.as_deref(),
+        (board_tool == Some(BoardTool::AttachDraft))
+            .then_some(fields.file_path.as_deref())
+            .flatten(),
+    ])
+    .map(clean_display_path)
+    .filter(|path| !path.is_empty());
 
     let status_label = fields
         .status
@@ -387,34 +573,33 @@ pub(super) fn build_tool_presentation(
         .and_then(non_empty_trimmed)
         .map(format_status_label);
 
-    let description = fields
-        .description
-        .as_deref()
-        .or(fields.body.as_deref())
-        .or(fields.question.as_deref())
-        .or(fields.summary.as_deref())
-        .and_then(non_empty_trimmed)
-        .map(str::to_owned);
+    let description = first_non_empty([
+        fields.description.as_deref(),
+        fields.body.as_deref(),
+        fields.question.as_deref(),
+        fields.thought.as_deref(),
+        fields.summary.as_deref(),
+    ])
+    .map(str::to_owned);
 
-    let query = fields
-        .query
-        .as_deref()
-        .or(fields.pattern.as_deref())
-        .or(fields.glob.as_deref())
-        .and_then(non_empty_trimmed);
+    let query = first_non_empty([
+        fields.query.as_deref(),
+        fields.pattern.as_deref(),
+        fields.glob.as_deref(),
+        extract_legacy_web_search_query(raw_name),
+    ]);
     let url = fields.url.as_deref().and_then(non_empty_trimmed);
-    let title = fields
-        .title
-        .as_deref()
-        .or(fields.name.as_deref())
-        .and_then(non_empty_trimmed)
-        .or_else(|| enrichment.and_then(|item| item.title.as_deref()));
+    let title = first_non_empty([
+        fields.title.as_deref(),
+        fields.name.as_deref(),
+        enrichment.and_then(|item| item.title.as_deref()),
+    ]);
     let command = extract_command(raw_name, &fields);
 
     let ctx = PresentationContext {
-        category,
         kind,
         canonical: &canonical,
+        board_tool,
         input,
         task_id,
         path: cleaned_path.as_deref(),
@@ -430,7 +615,6 @@ pub(super) fn build_tool_presentation(
     let quotes = clean_quotes(fields.quotes);
 
     ManagerToolPresentationDto {
-        category,
         kind,
         label,
         summary,
@@ -449,40 +633,39 @@ pub(super) fn extract_result_fields(
     let Ok(fields) = serde_json::from_str::<ToolResultFields>(content) else {
         return ExtractedResultFields::default();
     };
-    let primary_task_tool = canonical_tool_name.is_some_and(is_primary_task_tool);
-    let draft_tool = canonical_tool_name.is_some_and(is_draft_tool);
+    let board_tool = canonical_tool_name.and_then(parse_board_tool);
     let task_id = fields
         .task_id
-        .or(if primary_task_tool { fields.id } else { None });
+        .or(if board_tool.is_some_and(is_primary_task_tool) {
+            fields.id
+        } else {
+            None
+        });
     let title = fields
         .title
         .as_deref()
         .and_then(non_empty_trimmed)
         .map(str::to_owned);
-    let draft_path = fields
-        .draft_path
-        .as_deref()
-        .and_then(non_empty_trimmed)
-        .or_else(|| {
-            draft_tool
-                .then(|| fields.file_path.as_deref().and_then(non_empty_trimmed))
-                .flatten()
-        })
-        .map(clean_display_path)
-        .filter(|path| !path.is_empty());
+    let draft_path = first_non_empty([
+        fields.draft_path.as_deref(),
+        (board_tool == Some(BoardTool::AttachDraft))
+            .then_some(fields.file_path.as_deref())
+            .flatten(),
+    ])
+    .map(clean_display_path)
+    .filter(|path| !path.is_empty());
     let status_label = fields
         .status
         .as_deref()
         .and_then(non_empty_trimmed)
         .map(format_status_label);
-    let description = fields
-        .description
-        .as_deref()
-        .or(fields.body.as_deref())
-        .or(fields.question.as_deref())
-        .or(fields.summary.as_deref())
-        .and_then(non_empty_trimmed)
-        .map(str::to_owned);
+    let description = first_non_empty([
+        fields.description.as_deref(),
+        fields.body.as_deref(),
+        fields.question.as_deref(),
+        fields.summary.as_deref(),
+    ])
+    .map(str::to_owned);
     let quotes = clean_quotes(fields.quotes);
 
     ExtractedResultFields {
@@ -495,22 +678,11 @@ pub(super) fn extract_result_fields(
     }
 }
 
-fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
-    match ctx.category {
-        ManagerToolCategory::Explore => build_explore_label(ctx),
-        ManagerToolCategory::Milestone => build_milestone_label(ctx.canonical, ctx.task_id),
-        ManagerToolCategory::Other | ManagerToolCategory::Unknown => {
-            if ctx.kind == ManagerToolKind::Edit
-                && let Some(path) = ctx.path
-            {
-                return format!("Edited {}", path_basename(path));
-            }
-            humanize_tool_name(ctx.canonical)
-        }
-    }
+fn first_line_owned(raw: &str) -> String {
+    first_non_empty_line(raw).unwrap_or_default().to_owned()
 }
 
-fn build_explore_label(ctx: &PresentationContext<'_>) -> String {
+fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
     match ctx.kind {
         ManagerToolKind::FileRead => ctx.path.map_or_else(
             || String::from("Read file"),
@@ -522,7 +694,7 @@ fn build_explore_label(ctx: &PresentationContext<'_>) -> String {
         ),
         ManagerToolKind::Search => {
             if let Some(query) = ctx.query {
-                first_non_empty_line(query)
+                first_line_owned(query)
             } else if let Some(path) = ctx.path {
                 path_basename(path).to_owned()
             } else {
@@ -531,49 +703,55 @@ fn build_explore_label(ctx: &PresentationContext<'_>) -> String {
         }
         ManagerToolKind::Command => ctx
             .command
-            .map_or_else(|| String::from("Command"), first_non_empty_line),
-        ManagerToolKind::BoardRead => match (ctx.canonical, ctx.task_id) {
-            ("board_get_task", Some(id)) => format!("Task #{id}"),
-            ("board_get_task", None) => String::from("Board task"),
+            .map_or_else(|| String::from("Command"), first_line_owned),
+        ManagerToolKind::BoardRead => match (ctx.board_tool, ctx.task_id) {
+            (Some(BoardTool::GetTask), Some(id)) => format!("Task #{id}"),
+            (Some(BoardTool::GetTask), None) => String::from("Board task"),
             _ => String::from("Board overview"),
         },
         ManagerToolKind::Web => {
             if let Some(query) = ctx.query {
-                first_non_empty_line(query)
+                first_line_owned(query)
             } else if let Some(url) = ctx.url {
                 url.to_owned()
             } else {
                 humanize_tool_name(ctx.canonical)
             }
         }
-        ManagerToolKind::BoardWrite
-        | ManagerToolKind::Edit
-        | ManagerToolKind::Other
-        | ManagerToolKind::Unknown => ctx.path.map_or_else(
+        ManagerToolKind::BoardWrite => {
+            build_milestone_label(ctx.board_tool, ctx.canonical, ctx.task_id)
+        }
+        ManagerToolKind::Edit => ctx.path.map_or_else(
             || humanize_tool_name(ctx.canonical),
-            |p| path_basename(p).to_owned(),
+            |p| format!("Edited {}", path_basename(p)),
         ),
+        ManagerToolKind::Think => String::from("Thought"),
+        ManagerToolKind::Other | ManagerToolKind::Unknown => humanize_tool_name(ctx.canonical),
     }
 }
 
-fn build_milestone_label(canonical: &str, task_id: Option<i64>) -> String {
-    match (canonical, task_id) {
-        ("create_board_task" | "board_create_task", Some(id)) => format!("Created #{id}"),
-        ("create_board_task" | "board_create_task", None) => String::from("Created task"),
-        ("update_board_task" | "board_update_task", Some(id)) => format!("Updated #{id}"),
-        ("update_board_task" | "board_update_task", None) => String::from("Updated task"),
-        ("board_move_task_status", Some(id)) => format!("Moved #{id}"),
-        ("board_move_task_status", None) => String::from("Moved task"),
-        ("board_add_comment", Some(id)) => format!("Commented on #{id}"),
-        ("board_add_comment", None) => String::from("Added comment"),
-        ("board_add_evidence", _) => String::from("Added evidence"),
-        ("board_create_request", _) => String::from("Opened request"),
-        ("attach_design_draft" | "attach_draft" | "board_attach_draft", _) => {
-            String::from("Attached draft")
+fn build_milestone_label(
+    board_tool: Option<BoardTool>,
+    canonical: &str,
+    task_id: Option<i64>,
+) -> String {
+    match (board_tool, task_id) {
+        (Some(BoardTool::CreateTask), Some(id)) => format!("Created #{id}"),
+        (Some(BoardTool::CreateTask), None) => String::from("Created task"),
+        (Some(BoardTool::UpdateTask), Some(id)) => format!("Updated #{id}"),
+        (Some(BoardTool::UpdateTask), None) => String::from("Updated task"),
+        (Some(BoardTool::MoveTaskStatus), Some(id)) => format!("Moved #{id}"),
+        (Some(BoardTool::MoveTaskStatus), None) => String::from("Moved task"),
+        (Some(BoardTool::AddComment), Some(id)) => format!("Commented on #{id}"),
+        (Some(BoardTool::AddComment), None) => String::from("Added comment"),
+        (Some(BoardTool::AddEvidence), _) => String::from("Added evidence"),
+        (Some(BoardTool::CreateRequest), _) => String::from("Opened request"),
+        (Some(BoardTool::AttachDraft), _) => String::from("Attached draft"),
+        (Some(BoardTool::CreateMilestone), _) => String::from("Created milestone"),
+        (Some(BoardTool::UpdateMilestone), _) => String::from("Updated milestone"),
+        (Some(BoardTool::GetOverview | BoardTool::GetTask) | None, _) => {
+            humanize_tool_name(canonical)
         }
-        ("board_create_milestone", _) => String::from("Created milestone"),
-        ("board_update_milestone", _) => String::from("Updated milestone"),
-        _ => humanize_tool_name(canonical),
     }
 }
 
@@ -586,15 +764,15 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
             .path
             .map_or_else(String::new, |p| schema_display_path(p).to_owned()),
         ManagerToolKind::Search => match (ctx.query, ctx.path) {
-            (Some(query), Some(path)) => format!("{} in {path}", first_non_empty_line(query)),
-            (Some(query), None) => first_non_empty_line(query),
+            (Some(query), Some(path)) => format!("{} in {path}", first_line_owned(query)),
+            (Some(query), None) => first_line_owned(query),
             (None, Some(path)) => path.to_owned(),
             (None, None) => String::new(),
         },
-        ManagerToolKind::Command => ctx.command.map(first_non_empty_line).unwrap_or_default(),
-        ManagerToolKind::BoardRead => match (ctx.canonical, ctx.task_id) {
-            ("board_get_task", Some(id)) => format!("Task #{id}"),
-            ("board_get_task", None) => String::from("Board task"),
+        ManagerToolKind::Command => ctx.command.map(first_line_owned).unwrap_or_default(),
+        ManagerToolKind::BoardRead => match (ctx.board_tool, ctx.task_id) {
+            (Some(BoardTool::GetTask), Some(id)) => format!("Task #{id}"),
+            (Some(BoardTool::GetTask), None) => String::from("Board task"),
             _ => match ctx.status_label {
                 Some(status) => format!("Board overview · {status}"),
                 None => String::from("Board overview"),
@@ -603,24 +781,29 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
         ManagerToolKind::Web => ctx
             .query
             .or(ctx.url)
-            .map(first_non_empty_line)
+            .map(first_line_owned)
             .unwrap_or_default(),
         ManagerToolKind::BoardWrite => build_milestone_summary(ctx),
+        ManagerToolKind::Think => ctx
+            .description
+            .or(ctx.title)
+            .map(first_line_owned)
+            .unwrap_or_default(),
         ManagerToolKind::Other | ManagerToolKind::Unknown => {
             if let Some(title) = ctx.title {
-                first_non_empty_line(title)
+                first_line_owned(title)
             } else if let Some(path) = ctx.path {
                 path.to_owned()
             } else if let Some(query) = ctx.query {
-                first_non_empty_line(query)
+                first_line_owned(query)
             } else if let Some(command) = ctx.command {
-                first_non_empty_line(command)
+                first_line_owned(command)
             } else {
                 let compact = ctx.input.trim();
                 if compact.is_empty() || compact == "{}" {
                     String::new()
                 } else {
-                    first_non_empty_line(compact)
+                    first_line_owned(compact)
                 }
             }
         }
@@ -629,10 +812,10 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
 
 fn build_milestone_summary(ctx: &PresentationContext<'_>) -> String {
     if let Some(title) = ctx.title {
-        return first_non_empty_line(title);
+        return first_line_owned(title);
     }
     if let Some(desc) = ctx.description {
-        return first_non_empty_line(desc);
+        return first_line_owned(desc);
     }
     if let Some(status) = ctx.status_label {
         return format!("Moved to {status}");
@@ -663,43 +846,25 @@ fn schema_display_path(path: &str) -> &str {
         )
 }
 
-fn is_primary_task_tool(canonical: &str) -> bool {
+const fn is_primary_task_tool(tool: BoardTool) -> bool {
     matches!(
-        canonical,
-        "create_board_task"
-            | "update_board_task"
-            | "board_create_task"
-            | "board_update_task"
-            | "board_move_task_status"
-            | "board_get_task"
-    )
-}
-
-fn is_draft_tool(canonical: &str) -> bool {
-    matches!(
-        canonical,
-        "attach_design_draft" | "attach_draft" | "board_attach_draft"
+        tool,
+        BoardTool::CreateTask
+            | BoardTool::UpdateTask
+            | BoardTool::MoveTaskStatus
+            | BoardTool::GetTask
     )
 }
 
 fn format_status_label(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "recorded" => String::from("Recorded"),
-        "ready" => String::from("Ready"),
-        "in_progress" => String::from("In Progress"),
-        "in_review" => String::from("In Review"),
-        "done" => String::from("Done"),
-        "open" => String::from("Open"),
-        "resolved" => String::from("Resolved"),
-        _ => raw.trim().to_owned(),
+    let normalized = raw.trim().to_ascii_lowercase();
+    if let Ok(status) = normalized.parse::<TaskStatus>() {
+        return status.display_label().to_owned();
     }
-}
-
-fn first_non_empty_line(raw: &str) -> String {
-    raw.lines()
-        .find_map(non_empty_trimmed)
-        .unwrap_or_else(|| raw.trim())
-        .to_owned()
+    if let Ok(status) = normalized.parse::<TaskRequestStatus>() {
+        return status.display_label().to_owned();
+    }
+    raw.trim().to_owned()
 }
 
 fn non_empty_trimmed(raw: &str) -> Option<&str> {
@@ -740,22 +905,26 @@ mod tests {
 
     use super::{
         ToolResultEnrichment, build_tool_presentation, canonical_tool_name, clean_display_path,
-        extract_result_fields, unwrap_legacy_acp_text,
+        extract_result_fields, resolve_effective_tool_name, unwrap_legacy_acp_text,
     };
 
     #[test]
-    fn canonicalizes_claude_agy_pi_and_mcp_prefixes() {
+    fn canonicalizes_known_tools_and_preserves_unknown_pascal_case() {
         assert_eq!(canonical_tool_name("Read"), "read");
         assert_eq!(canonical_tool_name("Glob"), "glob");
         assert_eq!(canonical_tool_name("Grep"), "grep");
         assert_eq!(canonical_tool_name("LS"), "ls");
         assert_eq!(canonical_tool_name("Bash"), "bash");
+        assert_eq!(canonical_tool_name("Edit"), "edit");
+        assert_eq!(canonical_tool_name("MultiEdit"), "multi_edit");
+        assert_eq!(canonical_tool_name("NotebookEdit"), "notebook_edit");
+        assert_eq!(canonical_tool_name("Write"), "write");
         assert_eq!(canonical_tool_name("WebSearch"), "web_search");
         assert_eq!(canonical_tool_name("WebFetch"), "web_fetch");
-        assert_eq!(canonical_tool_name("read_file"), "read_file");
-        assert_eq!(canonical_tool_name("run_command"), "run_command");
-        assert_eq!(canonical_tool_name("read"), "read");
-        assert_eq!(canonical_tool_name("bash"), "bash");
+        assert_eq!(canonical_tool_name("KillShell"), "kill_shell");
+        assert_eq!(canonical_tool_name("BashOutput"), "bash_output");
+        assert_eq!(canonical_tool_name("TodoWrite"), "TodoWrite");
+        assert_eq!(canonical_tool_name("ExitPlanMode"), "ExitPlanMode");
         assert_eq!(
             canonical_tool_name("mcp__beamshift__board_get_overview"),
             "board_get_overview"
@@ -765,16 +934,12 @@ mod tests {
             "board_create_task"
         );
         assert_eq!(
-            canonical_tool_name("beamshift__board_update_task"),
-            "board_update_task"
+            canonical_tool_name("mcp__github__board_create_task"),
+            "mcp__github__board_create_task"
         );
         assert_eq!(
-            canonical_tool_name("beamshift:board_move_task_status"),
-            "board_move_task_status"
-        );
-        assert_eq!(
-            canonical_tool_name("MCP Tool board_get_overview"),
-            "board_get_overview"
+            canonical_tool_name("mcp__github__read_file"),
+            "mcp__github__read_file"
         );
         assert_eq!(
             canonical_tool_name("File ../../../../../project/TODO.md"),
@@ -784,7 +949,44 @@ mod tests {
     }
 
     #[test]
-    fn cleans_display_paths_preserving_hyphens_and_underscores() {
+    fn classifies_persisted_acp_command_line_calls_without_humanizing_flags() {
+        let cmd = "ls -la /project && git --git-dir=/repo.git log -n 5 --oneline";
+        let input = json!({
+            "CommandLine": cmd,
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Inspect project"
+        })
+        .to_string();
+
+        assert_eq!(resolve_effective_tool_name(cmd, &input), "run_command");
+        let pres = build_tool_presentation(cmd, &input, None);
+        assert_eq!(pres.kind, ManagerToolKind::Command);
+        assert_eq!(pres.kind.category(), ManagerToolCategory::Explore);
+        assert_eq!(pres.label, cmd);
+        assert_eq!(pres.summary, cmd);
+    }
+
+    #[test]
+    fn classifies_persisted_acp_web_search_titles_as_web_explore() {
+        let raw_name = r#""Linux 7.3 kernel release features ..." on Web"#;
+        let query = "Linux 7.3 kernel release features ...";
+        let input = json!({"query": query}).to_string();
+
+        assert_eq!(resolve_effective_tool_name(raw_name, &input), "web_search");
+        let pres = build_tool_presentation(raw_name, &input, None);
+        assert_eq!(pres.kind, ManagerToolKind::Web);
+        assert_eq!(pres.kind.category(), ManagerToolCategory::Explore);
+        assert_eq!(pres.label, query);
+        assert_eq!(pres.summary, query);
+
+        let title_only = build_tool_presentation(raw_name, "{}", None);
+        assert_eq!(title_only.kind, ManagerToolKind::Web);
+        assert_eq!(title_only.label, query);
+        assert_eq!(title_only.summary, query);
+    }
+
+    #[test]
+    fn cleans_display_paths_without_corrupting_relative_or_repo_project_dirs() {
         assert_eq!(
             clean_display_path("../../../../../project/.cache/project-handoff.md"),
             ".cache/project-handoff.md"
@@ -795,6 +997,18 @@ mod tests {
         );
         assert_eq!(clean_display_path("/project/TODO.md"), "TODO.md");
         assert_eq!(clean_display_path("./AGENTS.md"), "AGENTS.md");
+        assert_eq!(clean_display_path("./../x"), "../x");
+        assert_eq!(clean_display_path("../../sibling/x"), "../../sibling/x");
+        assert_eq!(
+            clean_display_path("project/src/main.rs"),
+            "project/src/main.rs"
+        );
+        assert_eq!(
+            clean_display_path(
+                "../../../../../root/.gemini/antigravity-cli/mcp/beamshift/board_create_task.json"
+            ),
+            "/root/.gemini/antigravity-cli/mcp/beamshift/board_create_task.json"
+        );
     }
 
     #[test]
@@ -808,8 +1022,8 @@ mod tests {
             &schema_input,
             None,
         );
-        assert_eq!(schema.category, ManagerToolCategory::Explore);
         assert_eq!(schema.kind, ManagerToolKind::Schema);
+        assert_eq!(schema.kind.category(), ManagerToolCategory::Explore);
         assert_eq!(schema.label, "board_create_task");
         assert_eq!(schema.summary, "beamshift/board_create_task.json");
 
@@ -819,54 +1033,59 @@ mod tests {
             &project_input,
             None,
         );
-        assert_eq!(read.category, ManagerToolCategory::Explore);
         assert_eq!(read.kind, ManagerToolKind::FileRead);
+        assert_eq!(read.kind.category(), ManagerToolCategory::Explore);
         assert_eq!(read.label, "project-handoff.md");
         assert_eq!(read.summary, ".cache/project-handoff.md");
     }
 
     #[test]
-    fn classifies_claude_and_pi_tools_and_pascal_case_inputs() {
+    fn classifies_claude_pi_notebook_and_think_tools() {
         let claude_read = build_tool_presentation(
             "Read",
             &json!({"file_path": "/project/crates/web/src/manager/spine.rs"}).to_string(),
             None,
         );
-        assert_eq!(claude_read.category, ManagerToolCategory::Explore);
         assert_eq!(claude_read.kind, ManagerToolKind::FileRead);
         assert_eq!(claude_read.label, "spine.rs");
         assert_eq!(claude_read.summary, "crates/web/src/manager/spine.rs");
 
-        let agy_cmd = build_tool_presentation(
-            "run_command",
-            &json!({"CommandLine": "git log -n 5"}).to_string(),
+        let notebook = build_tool_presentation(
+            "NotebookEdit",
+            &json!({"notebook_path": "/project/notebooks/demo.ipynb"}).to_string(),
             None,
         );
-        assert_eq!(agy_cmd.category, ManagerToolCategory::Explore);
-        assert_eq!(agy_cmd.kind, ManagerToolKind::Command);
-        assert_eq!(agy_cmd.label, "git log -n 5");
-        assert_eq!(agy_cmd.summary, "git log -n 5");
+        assert_eq!(notebook.kind, ManagerToolKind::Edit);
+        assert_eq!(notebook.label, "Edited demo.ipynb");
+        assert_eq!(notebook.summary, "notebooks/demo.ipynb");
+
+        let think = build_tool_presentation(
+            "think",
+            &json!({"thought": "Check board status first"}).to_string(),
+            None,
+        );
+        assert_eq!(think.kind, ManagerToolKind::Think);
+        assert_eq!(think.label, "Thought");
+        assert_eq!(think.summary, "Check board status first");
 
         let pi_grep = build_tool_presentation(
             "grep",
             &json!({"pattern": "ManagerToolKind", "path": "/project/crates"}).to_string(),
             None,
         );
-        assert_eq!(pi_grep.category, ManagerToolCategory::Explore);
         assert_eq!(pi_grep.kind, ManagerToolKind::Search);
         assert_eq!(pi_grep.label, "ManagerToolKind");
         assert_eq!(pi_grep.summary, "ManagerToolKind in crates");
 
         let board_overview =
             build_tool_presentation("mcp__beamshift__board_get_overview", "{}", None);
-        assert_eq!(board_overview.category, ManagerToolCategory::Explore);
         assert_eq!(board_overview.kind, ManagerToolKind::BoardRead);
         assert_eq!(board_overview.label, "Board overview");
         assert_eq!(board_overview.summary, "Board overview");
     }
 
     #[test]
-    fn formats_milestone_cards_for_all_board_mutations_and_legacy_mcp_wrappers() {
+    fn formats_milestone_cards_and_rejects_foreign_mcp_spoofing() {
         let created = build_tool_presentation(
             "call_mcp_tool",
             &json!({
@@ -883,66 +1102,111 @@ mod tests {
                 title: None,
             }),
         );
-        assert_eq!(created.category, ManagerToolCategory::Milestone);
         assert_eq!(created.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(created.kind.category(), ManagerToolCategory::Milestone);
         assert_eq!(created.label, "Created #396");
         assert_eq!(created.summary, "Polish manager tool groups");
         assert_eq!(created.task_id, Some(396));
         assert_eq!(created.status_label.as_deref(), Some("Ready"));
+
+        let foreign = build_tool_presentation(
+            "call_mcp_tool",
+            &json!({
+                "ServerName": "github",
+                "ToolName": "board_create_task",
+                "Arguments": {"title": "Spoofed"}
+            })
+            .to_string(),
+            None,
+        );
+        assert_eq!(foreign.kind, ManagerToolKind::Other);
+
+        let arbitrary = build_tool_presentation(
+            "custom_tool",
+            &json!({
+                "tool_name": "board_create_task",
+                "arguments": {"title": "Not MCP"}
+            })
+            .to_string(),
+            None,
+        );
+        assert_eq!(arbitrary.kind, ManagerToolKind::Other);
 
         let moved = build_tool_presentation(
             "board_move_task_status",
             &json!({"task_id": 42, "status": "in_progress"}).to_string(),
             None,
         );
-        assert_eq!(moved.category, ManagerToolCategory::Milestone);
+        assert_eq!(moved.kind, ManagerToolKind::BoardWrite);
         assert_eq!(moved.label, "Moved #42");
-        assert_eq!(moved.summary, "Moved to In Progress");
-        assert_eq!(moved.status_label.as_deref(), Some("In Progress"));
+        assert_eq!(moved.summary, "Moved to In progress");
+        assert_eq!(moved.status_label.as_deref(), Some("In progress"));
         assert_eq!(moved.task_id, Some(42));
+
+        let in_review = build_tool_presentation(
+            "board_move_task_status",
+            &json!({"task_id": 42, "status": "in_review"}).to_string(),
+            None,
+        );
+        assert_eq!(in_review.status_label.as_deref(), Some("In review"));
 
         let commented = build_tool_presentation(
             "board_add_comment",
             &json!({"task_id": 42, "body": "All checks look good.\nSecond line"}).to_string(),
             None,
         );
-        assert_eq!(commented.category, ManagerToolCategory::Milestone);
+        assert_eq!(commented.kind, ManagerToolKind::BoardWrite);
         assert_eq!(commented.label, "Commented on #42");
         assert_eq!(commented.summary, "All checks look good.");
         assert_eq!(commented.task_id, Some(42));
-
-        let request = build_tool_presentation(
-            "board_create_request",
-            &json!({"task_id": 42, "question": "Should we keep schema rows collapsed?"})
-                .to_string(),
-            None,
-        );
-        assert_eq!(request.category, ManagerToolCategory::Milestone);
-        assert_eq!(request.label, "Opened request");
-        assert_eq!(request.summary, "Should we keep schema rows collapsed?");
-        assert_eq!(request.task_id, Some(42));
-
-        let evidence = build_tool_presentation(
-            "board_add_evidence",
-            &json!({"task_id": 42, "kind": "command", "title": "cargo test"}).to_string(),
-            None,
-        );
-        assert_eq!(evidence.category, ManagerToolCategory::Milestone);
-        assert_eq!(evidence.label, "Added evidence");
-        assert_eq!(evidence.summary, "cargo test");
-        assert_eq!(evidence.task_id, Some(42));
     }
 
     #[test]
-    fn unwraps_legacy_acp_error_and_result_arrays() {
-        let raw_err = r#"[{"content":{"text":"file does not exist"},"type":"content"}]"#;
+    fn tolerates_malformed_individual_fields_without_dropping_valid_fields() {
+        let pres = build_tool_presentation(
+            "board_create_task",
+            &json!({
+                "id": "not-an-int",
+                "name": {"nested": true},
+                "title": "Valid title",
+                "status": "in_review",
+                "quotes": ["real quote", 42, null]
+            })
+            .to_string(),
+            None,
+        );
+        assert_eq!(pres.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(pres.summary, "Valid title");
+        assert_eq!(pres.status_label.as_deref(), Some("In review"));
+        assert_eq!(pres.quotes, vec!["real quote"]);
+
+        let extracted = extract_result_fields(
+            Some("board_create_task"),
+            &json!({"id": "bad", "task_id": 99, "title": "Recovered", "status": "done"})
+                .to_string(),
+        );
+        assert_eq!(extracted.task_id, Some(99));
+        assert_eq!(extracted.title.as_deref(), Some("Recovered"));
+        assert_eq!(extracted.status_label.as_deref(), Some("Done"));
+    }
+
+    #[test]
+    fn unwraps_strict_acp_blocks_without_mangling_regular_json_arrays() {
+        let raw_err =
+            r#"[{"content":{"type":"text","text":"file does not exist"},"type":"content"}]"#;
         assert_eq!(unwrap_legacy_acp_text(raw_err), "file does not exist");
 
-        let raw_res = r#"[{"content":{"text":"{\"id\":42,\"status\":\"in_progress\",\"title\":\"Ship it\"}"},"type":"content"}]"#;
+        let raw_res = r#"[{"content":{"type":"text","text":"{\"id\":42,\"status\":\"in_progress\",\"title\":\"Ship it\"}"},"type":"content"}]"#;
         let unwrapped = unwrap_legacy_acp_text(raw_res);
         let extracted = extract_result_fields(Some("board_create_task"), &unwrapped);
         assert_eq!(extracted.task_id, Some(42));
-        assert_eq!(extracted.status_label.as_deref(), Some("In Progress"));
+        assert_eq!(extracted.status_label.as_deref(), Some("In progress"));
         assert_eq!(extracted.title.as_deref(), Some("Ship it"));
+
+        let regular_array = r#"[{"text":"a","id":1},{"id":2}]"#;
+        assert_eq!(unwrap_legacy_acp_text(regular_array), regular_array);
+
+        let typed_extra = r#"[{"type":"text","text":"a","id":1}]"#;
+        assert_eq!(unwrap_legacy_acp_text(typed_extra), typed_extra);
     }
 }

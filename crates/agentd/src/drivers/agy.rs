@@ -313,9 +313,28 @@ struct TextChunkContent {
     text: Option<String>,
 }
 
+fn deserialize_lossy_opt<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 #[derive(Default, Deserialize)]
 struct AcpRawInput {
-    #[serde(default, alias = "ToolName")]
+    #[serde(
+        default,
+        alias = "ServerName",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
+    server_name: Option<String>,
+    #[serde(
+        default,
+        alias = "ToolName",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
     tool_name: Option<String>,
     #[serde(default, alias = "Arguments")]
     arguments: Option<Value>,
@@ -324,28 +343,86 @@ struct AcpRawInput {
         alias = "Path",
         alias = "FilePath",
         alias = "TargetFile",
-        alias = "AbsolutePath"
+        alias = "AbsolutePath",
+        deserialize_with = "deserialize_lossy_opt"
     )]
     path: Option<String>,
+    #[serde(
+        default,
+        rename = "CommandLine",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
+    command_line: Option<String>,
+    #[serde(
+        default,
+        alias = "Command",
+        alias = "Cmd",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
+    command: Option<String>,
+    #[serde(default, alias = "Thought", deserialize_with = "deserialize_lossy_opt")]
+    thought: Option<String>,
+    #[serde(
+        default,
+        alias = "Query",
+        alias = "SearchTerm",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
+    query: Option<String>,
+    #[serde(
+        default,
+        alias = "Url",
+        alias = "URL",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
+    url: Option<String>,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AcpToolContentBlock {
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum AcpContentBlock {
+    Content {
+        content: AcpInnerTextBlock,
+    },
+    Text {
+        text: String,
+        #[serde(default)]
+        annotations: Option<Value>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcpInnerTextBlock {
     #[serde(rename = "type", default)]
-    kind: Option<String>,
+    kind: Option<AcpTextKind>,
+    text: String,
     #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    content: Option<AcpInnerContent>,
-    #[serde(default)]
-    path: Option<String>,
+    annotations: Option<Value>,
 }
 
 #[derive(Deserialize)]
-struct AcpInnerContent {
-    #[serde(default)]
-    text: Option<String>,
+#[serde(rename_all = "snake_case")]
+enum AcpTextKind {
+    Text,
+}
+
+impl AcpContentBlock {
+    fn into_text(self) -> Option<String> {
+        let text = match self {
+            Self::Content { content } => {
+                drop(content.annotations);
+                match content.kind {
+                    Some(AcpTextKind::Text) | None => content.text,
+                }
+            }
+            Self::Text { text, annotations } => {
+                drop(annotations);
+                text
+            }
+        };
+        (!text.is_empty()).then_some(text)
+    }
 }
 
 #[derive(Deserialize)]
@@ -1580,6 +1657,177 @@ fn serialize_json_input(value: Option<&Value>) -> String {
     }
 }
 
+fn non_empty_trimmed(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn is_beamshift_mcp_server(server: &str) -> bool {
+    matches!(server.trim(), "beamshift" | "beamshift_beamshift")
+}
+
+fn serialize_input_with_fallback(raw_input: Option<&Value>, key: &str, fallback: &str) -> String {
+    let mut map = match raw_input {
+        Some(Value::Object(existing)) => existing.clone(),
+        Some(other) => return serialize_json_input(Some(other)),
+        None => serde_json::Map::new(),
+    };
+    drop(map.insert(key.to_owned(), Value::String(fallback.to_owned())));
+    serde_json::to_string(&Value::Object(map)).unwrap_or_default()
+}
+
+fn normalize_mcp_wrapper_call(
+    trimmed_title: Option<&str>,
+    parsed_input: &AcpRawInput,
+    raw_input: Option<&Value>,
+) -> Option<(String, String)> {
+    let mcp_title_tool = trimmed_title
+        .and_then(|text| text.strip_prefix("MCP Tool "))
+        .and_then(non_empty_trimmed);
+    let is_mcp_wrapper = trimmed_title == Some("call_mcp_tool") || mcp_title_tool.is_some();
+    if !is_mcp_wrapper {
+        return None;
+    }
+
+    if let Some(server) = parsed_input
+        .server_name
+        .as_deref()
+        .and_then(non_empty_trimmed)
+        && is_beamshift_mcp_server(server)
+        && let Some(tool_name) = parsed_input
+            .tool_name
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .or(mcp_title_tool)
+    {
+        let inner_input = parsed_input.arguments.as_ref().or(raw_input);
+        let normalized_name = if tool_name.starts_with("board_") {
+            tool_name.to_owned()
+        } else {
+            format!("mcp__{server}__{tool_name}")
+        };
+        return Some((normalized_name, serialize_json_input(inner_input)));
+    }
+
+    Some((
+        trimmed_title.unwrap_or("call_mcp_tool").to_owned(),
+        serialize_json_input(raw_input),
+    ))
+}
+
+fn extract_web_search_title_query(title: &str) -> Option<&str> {
+    let prefix = title.trim().strip_suffix(" on Web")?.trim();
+    let unquoted = prefix
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(prefix);
+    non_empty_trimmed(unquoted)
+}
+
+fn normalize_web_search_input(
+    raw_input: Option<&Value>,
+    parsed_input: &AcpRawInput,
+    fallback_query: Option<&str>,
+) -> String {
+    let has_query = parsed_input
+        .query
+        .as_deref()
+        .and_then(non_empty_trimmed)
+        .is_some();
+    if has_query {
+        serialize_json_input(raw_input)
+    } else if let Some(query) = fallback_query {
+        serialize_input_with_fallback(raw_input, "query", query)
+    } else {
+        serialize_json_input(raw_input)
+    }
+}
+
+fn normalize_typed_acp_call(
+    trimmed_title: Option<&str>,
+    trimmed_kind: Option<&str>,
+    parsed_input: &AcpRawInput,
+    raw_input: Option<&Value>,
+    has_path: bool,
+    has_command: bool,
+) -> Option<(String, String)> {
+    let has_thought = parsed_input
+        .thought
+        .as_deref()
+        .and_then(non_empty_trimmed)
+        .is_some();
+    let web_search_query = trimmed_title.and_then(extract_web_search_title_query);
+
+    match trimmed_kind {
+        Some("read") => {
+            let input = if has_path {
+                serialize_json_input(raw_input)
+            } else if let Some(target) = trimmed_title
+                .map(|text| text.strip_prefix("File ").unwrap_or(text))
+                .and_then(non_empty_trimmed)
+            {
+                serialize_input_with_fallback(raw_input, "Path", target)
+            } else {
+                serialize_json_input(raw_input)
+            };
+            Some(("read_file".to_owned(), input))
+        }
+        Some("execute") => {
+            let input = if has_command {
+                serialize_json_input(raw_input)
+            } else if let Some(target) = trimmed_title
+                .map(|text| text.strip_prefix("Command ").unwrap_or(text))
+                .and_then(non_empty_trimmed)
+            {
+                serialize_input_with_fallback(raw_input, "CommandLine", target)
+            } else {
+                serialize_json_input(raw_input)
+            };
+            Some(("run_command".to_owned(), input))
+        }
+        Some("think") => {
+            let input = if has_thought || raw_input.is_some() {
+                serialize_json_input(raw_input)
+            } else if let Some(target) = trimmed_title {
+                serialize_input_with_fallback(None, "thought", target)
+            } else {
+                String::new()
+            };
+            Some(("think".to_owned(), input))
+        }
+        Some("search") => {
+            if let Some(query) = web_search_query {
+                let input = normalize_web_search_input(raw_input, parsed_input, Some(query));
+                Some(("web_search".to_owned(), input))
+            } else {
+                Some(("search_files".to_owned(), serialize_json_input(raw_input)))
+            }
+        }
+        Some("edit") => Some(("edit_file".to_owned(), serialize_json_input(raw_input))),
+        Some("delete") => Some(("delete_file".to_owned(), serialize_json_input(raw_input))),
+        Some("move") => Some(("move_file".to_owned(), serialize_json_input(raw_input))),
+        Some("fetch") => {
+            let has_query = parsed_input
+                .query
+                .as_deref()
+                .and_then(non_empty_trimmed)
+                .is_some();
+            let has_url = parsed_input
+                .url
+                .as_deref()
+                .and_then(non_empty_trimmed)
+                .is_some();
+            if web_search_query.is_some() || (has_query && !has_url) {
+                let input = normalize_web_search_input(raw_input, parsed_input, web_search_query);
+                Some(("web_search".to_owned(), input))
+            } else {
+                Some(("web_fetch".to_owned(), serialize_json_input(raw_input)))
+            }
+        }
+        _ => None,
+    }
+}
+
 fn normalize_acp_tool_call(
     title: Option<&str>,
     kind: Option<&str>,
@@ -1588,70 +1836,69 @@ fn normalize_acp_tool_call(
     let parsed_input = raw_input
         .and_then(|val| serde_json::from_value::<AcpRawInput>(val.clone()).ok())
         .unwrap_or_default();
-    let trimmed_title = title.map(str::trim).filter(|text| !text.is_empty());
-    let trimmed_kind = kind.map(str::trim).filter(|text| !text.is_empty());
+    let trimmed_title = title.and_then(non_empty_trimmed);
+    let trimmed_kind = kind.and_then(non_empty_trimmed);
 
-    let mcp_tool_name = parsed_input
-        .tool_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .or_else(|| {
-            trimmed_title
-                .and_then(|text| text.strip_prefix("MCP Tool "))
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-        });
-
-    if let Some(tool_name) = mcp_tool_name {
-        let inner_input = parsed_input.arguments.as_ref().or(raw_input);
-        return (tool_name.to_owned(), serialize_json_input(inner_input));
-    }
-
-    let input = serialize_json_input(raw_input);
-    let canonical_from_kind = match trimmed_kind {
-        Some("read") => Some("read_file"),
-        Some("search") => Some("search_files"),
-        Some("execute") => Some("run_command"),
-        Some("edit") => Some("edit_file"),
-        Some("delete") => Some("delete_file"),
-        Some("move") => Some("move_file"),
-        Some("fetch") => Some("web_fetch"),
-        Some("think") => Some("think"),
-        _ => None,
-    };
-
-    if let Some(canonical) = canonical_from_kind {
-        return (canonical.to_owned(), input);
+    if let Some(mcp_call) = normalize_mcp_wrapper_call(trimmed_title, &parsed_input, raw_input) {
+        return mcp_call;
     }
 
     let has_path = parsed_input
         .path
         .as_deref()
-        .is_some_and(|path| !path.trim().is_empty());
+        .and_then(non_empty_trimmed)
+        .is_some();
+    let has_command = parsed_input
+        .command_line
+        .as_deref()
+        .or(parsed_input.command.as_deref())
+        .and_then(non_empty_trimmed)
+        .is_some();
+
+    if let Some(typed_call) = normalize_typed_acp_call(
+        trimmed_title,
+        trimmed_kind,
+        &parsed_input,
+        raw_input,
+        has_path,
+        has_command,
+    ) {
+        return typed_call;
+    }
+
+    if parsed_input
+        .command_line
+        .as_deref()
+        .and_then(non_empty_trimmed)
+        .is_some()
+    {
+        return ("run_command".to_owned(), serialize_json_input(raw_input));
+    }
+
+    if let Some(cmd_target) = trimmed_title
+        .and_then(|text| text.strip_prefix("Command "))
+        .and_then(non_empty_trimmed)
+    {
+        let input = if has_command {
+            serialize_json_input(raw_input)
+        } else {
+            serialize_input_with_fallback(raw_input, "CommandLine", cmd_target)
+        };
+        return ("run_command".to_owned(), input);
+    }
+
+    if let Some(web_query) = trimmed_title.and_then(extract_web_search_title_query) {
+        let input = normalize_web_search_input(raw_input, &parsed_input, Some(web_query));
+        return ("web_search".to_owned(), input);
+    }
+
+    let input = serialize_json_input(raw_input);
     let name = match trimmed_title {
         Some(text) if text.starts_with("File ") && has_path => "read_file".to_owned(),
-        Some(text) if text.starts_with("Command ") => "run_command".to_owned(),
         Some(text) => text.to_owned(),
         None => trimmed_kind.unwrap_or("tool").to_owned(),
     };
     (name, input)
-}
-
-fn extract_content_block_text(block: AcpToolContentBlock) -> Option<String> {
-    if let Some(text) = block.content.and_then(|inner| inner.text) {
-        return (!text.is_empty()).then_some(text);
-    }
-    if let Some(text) = block.text {
-        return (!text.is_empty()).then_some(text);
-    }
-    if block.kind.as_deref() == Some("diff")
-        && let Some(path) = block.path.as_deref().map(str::trim)
-        && !path.is_empty()
-    {
-        return Some(format!("Updated {path}"));
-    }
-    None
 }
 
 fn extract_acp_output_value(val: &Value) -> Option<String> {
@@ -1661,34 +1908,37 @@ fn extract_acp_output_value(val: &Value) -> Option<String> {
     if val.is_null() {
         return None;
     }
-    if let Ok(blocks) = serde_json::from_value::<Vec<AcpToolContentBlock>>(val.clone()) {
+    if val.is_array()
+        && let Ok(blocks) = serde_json::from_value::<Vec<AcpContentBlock>>(val.clone())
+    {
         if blocks.is_empty() {
             return None;
         }
         let texts: Vec<String> = blocks
             .into_iter()
-            .filter_map(extract_content_block_text)
+            .filter_map(AcpContentBlock::into_text)
             .collect();
         if !texts.is_empty() {
             return Some(texts.join("\n"));
         }
     }
-    if let Ok(block) = serde_json::from_value::<AcpToolContentBlock>(val.clone())
-        && (block.kind.is_some() || block.content.is_some())
-        && let Some(text) = extract_content_block_text(block)
-    {
-        return Some(text);
-    }
-    if let Ok(wrapper) = serde_json::from_value::<AcpOutputWrapper>(val.clone()) {
-        return match wrapper {
-            AcpOutputWrapper::Output(field) => extract_acp_output_value(&field.output),
-            AcpOutputWrapper::Content(field) => extract_acp_output_value(&field.content),
-            AcpOutputWrapper::Text(field) => (!field.text.is_empty()).then_some(field.text),
-            AcpOutputWrapper::Error(field) => (!field.error.is_empty()).then_some(field.error),
-            AcpOutputWrapper::Message(field) => {
-                (!field.message.is_empty()).then_some(field.message)
-            }
-        };
+    if val.is_object() {
+        if let Ok(block) = serde_json::from_value::<AcpContentBlock>(val.clone())
+            && let Some(text) = block.into_text()
+        {
+            return Some(text);
+        }
+        if let Ok(wrapper) = serde_json::from_value::<AcpOutputWrapper>(val.clone()) {
+            return match wrapper {
+                AcpOutputWrapper::Output(field) => extract_acp_output_value(&field.output),
+                AcpOutputWrapper::Content(field) => extract_acp_output_value(&field.content),
+                AcpOutputWrapper::Text(field) => (!field.text.is_empty()).then_some(field.text),
+                AcpOutputWrapper::Error(field) => (!field.error.is_empty()).then_some(field.error),
+                AcpOutputWrapper::Message(field) => {
+                    (!field.message.is_empty()).then_some(field.message)
+                }
+            };
+        }
     }
     serde_json::to_string(val).ok()
 }
@@ -1833,5 +2083,113 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&extracted).ok(),
             Some(structured)
         );
+
+        let array_payload = json!([{"text": "a", "id": 1}, {"id": 2}]);
+        let extracted_array = extract_tool_output(Some(&array_payload), None);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&extracted_array).ok(),
+            Some(array_payload)
+        );
+
+        let typed_object = json!({"type": "x", "text": "y", "id": 5});
+        let extracted_obj = extract_tool_output(Some(&typed_object), None);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&extracted_obj).ok(),
+            Some(typed_object)
+        );
+
+        let diff_block = json!([{"type": "diff", "path": "/project/src/lib.rs"}]);
+        let extracted_diff = extract_tool_output(Some(&diff_block), None);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&extracted_diff).ok(),
+            Some(diff_block)
+        );
+    }
+
+    #[test]
+    fn protects_mcp_server_identity_and_preserves_title_targets() {
+        let foreign_mcp = json!({
+            "ServerName": "github",
+            "ToolName": "board_create_task",
+            "Arguments": {"title": "spoof"}
+        });
+        let (foreign_name, foreign_input) = normalize_acp_tool_call(
+            Some("MCP Tool board_create_task"),
+            Some("other"),
+            Some(&foreign_mcp),
+        );
+        assert_eq!(foreign_name, "MCP Tool board_create_task");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&foreign_input).ok(),
+            Some(foreign_mcp)
+        );
+
+        let foreign_read = json!({
+            "ServerName": "other",
+            "ToolName": "read_file",
+            "Arguments": {"Path": "/etc/passwd"}
+        });
+        let (foreign_read_name, _) =
+            normalize_acp_tool_call(Some("call_mcp_tool"), Some("other"), Some(&foreign_read));
+        assert_eq!(foreign_read_name, "call_mcp_tool");
+
+        let non_mcp = json!({
+            "tool_name": "board_create_task",
+            "arguments": {"title": "not an mcp wrapper"}
+        });
+        let (non_mcp_name, _) =
+            normalize_acp_tool_call(Some("custom_tool"), Some("other"), Some(&non_mcp));
+        assert_eq!(non_mcp_name, "custom_tool");
+
+        let (read_name, read_input) =
+            normalize_acp_tool_call(Some("File /project/TODO.md"), Some("read"), None);
+        assert_eq!(read_name, "read_file");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&read_input).ok(),
+            Some(json!({"Path": "/project/TODO.md"}))
+        );
+
+        let (exec_name, exec_input) = normalize_acp_tool_call(
+            Some("ls -la /project && git --git-dir=/repo.git log -n 5 --oneline"),
+            Some("execute"),
+            Some(&json!({"WaitMsBeforeAsync": 5000})),
+        );
+        assert_eq!(exec_name, "run_command");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&exec_input).ok(),
+            Some(json!({
+                "WaitMsBeforeAsync": 5000,
+                "CommandLine": "ls -la /project && git --git-dir=/repo.git log -n 5 --oneline"
+            }))
+        );
+
+        let (web_name, web_input) = normalize_acp_tool_call(
+            Some(r#""Linux 7.3 kernel release features" on Web"#),
+            Some("fetch"),
+            Some(&json!({"query": "Linux 7.3 kernel release features"})),
+        );
+        assert_eq!(web_name, "web_search");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&web_input).ok(),
+            Some(json!({"query": "Linux 7.3 kernel release features"}))
+        );
+
+        let (web_title_only_name, web_title_only_input) = normalize_acp_tool_call(
+            Some(r#""Linux 7.3 kernel release features" on Web"#),
+            Some("other"),
+            None,
+        );
+        assert_eq!(web_title_only_name, "web_search");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&web_title_only_input).ok(),
+            Some(json!({"query": "Linux 7.3 kernel release features"}))
+        );
+
+        let (fetch_name, _) = normalize_acp_tool_call(
+            Some("Fetch https://kernel.org"),
+            Some("fetch"),
+            Some(&json!({"url": "https://kernel.org"})),
+        );
+        assert_eq!(fetch_name, "web_fetch");
     }
 }

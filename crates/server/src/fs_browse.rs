@@ -24,6 +24,7 @@ pub enum FsBrowseError {
     NotDirectory { path: String },
     ManagedStorageOverlap,
     PermissionDenied { path: String },
+    InvalidPath,
     InvalidName,
     AlreadyExists,
     Io { path: String, source: io::Error },
@@ -45,6 +46,9 @@ impl fmt::Display for FsBrowseError {
             Self::PermissionDenied { path } => {
                 write!(formatter, "permission denied accessing folder: {path}")
             }
+            Self::InvalidPath => {
+                formatter.write_str("folder path contains invalid control characters")
+            }
             Self::InvalidName => write!(formatter, "Invalid folder name"),
             Self::AlreadyExists => write!(formatter, "An item with that name already exists"),
             Self::Io { path, .. } => write!(formatter, "failed to read folder: {path}"),
@@ -65,16 +69,28 @@ impl Error for FsBrowseError {
             | Self::NotDirectory { .. }
             | Self::ManagedStorageOverlap
             | Self::PermissionDenied { .. }
+            | Self::InvalidPath
             | Self::InvalidName
             | Self::AlreadyExists => None,
         }
     }
 }
 
+#[must_use]
+pub fn path_has_control_chars(path: &Path) -> bool {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(|byte| matches!(byte, b'\t' | b'\n' | b'\r' | b'\0'))
+}
+
 pub fn validate_project_directory(
     raw_path: &str,
     data_dir: &Path,
 ) -> Result<String, FsBrowseError> {
+    if path_has_control_chars(Path::new(raw_path)) {
+        return Err(FsBrowseError::InvalidPath);
+    }
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err(FsBrowseError::EmptyPath);
@@ -86,6 +102,9 @@ pub fn validate_project_directory(
         });
     }
     let canonical = canonicalize_dir(path)?;
+    if path_has_control_chars(&canonical) {
+        return Err(FsBrowseError::InvalidPath);
+    }
     for managed_dir in git_repos::managed_storage_dirs(data_dir) {
         if canonical == managed_dir
             || canonical.starts_with(&managed_dir)

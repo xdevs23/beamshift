@@ -39,6 +39,7 @@ struct SessionPaths<'a> {
     cwd: &'a str,
     session_dir: &'a str,
     has_git_repo: bool,
+    has_project_dir: bool,
 }
 
 impl ManagerRunner {
@@ -77,7 +78,8 @@ impl ManagerRunner {
         let paths = SessionPaths {
             cwd: &cwd,
             session_dir: &session_dir,
-            has_git_repo: ctx.git_dir.is_some(),
+            has_git_repo: lease.has_git_dir(),
+            has_project_dir: lease.has_project_dir(),
         };
 
         if let Some(prev_session) = &ctx.existing_session
@@ -500,7 +502,10 @@ fn build_start_session_spec(
         resume_session_id: resume_session_id.map(|id| id.as_str().to_owned()),
         model: config.model.clone(),
         reasoning_effort: config.effort,
-        system_prompt_append: Some(manager_system_prompt(paths.has_git_repo)),
+        system_prompt_append: Some(manager_system_prompt(
+            paths.has_git_repo,
+            paths.has_project_dir,
+        )),
         mcp_config_path: None,
         disable_subagents: true,
     }

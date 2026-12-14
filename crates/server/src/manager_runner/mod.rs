@@ -43,8 +43,8 @@ use crate::manager_vm::{ManagerVmLease, ManagerVmLeaseError, ManagerVmPool};
 use error::ManagerRunnerError;
 use events::CANCELLED_TOOL_ERROR;
 use prompt::{
-    ResolvedTurnConfig, build_turn_prompt, extract_trailing_user_prompt, resolve_project_git_dir,
-    resolve_turn_config,
+    ResolvedTurnConfig, build_turn_prompt, extract_trailing_user_prompt, resolve_project_dir,
+    resolve_project_git_dir, resolve_turn_config,
 };
 use session::native_pi_fork_source;
 
@@ -82,6 +82,7 @@ struct TurnContext {
     conversation: Conversation,
     blocks: Vec<Block>,
     git_dir: Option<PathBuf>,
+    project_dir: Option<PathBuf>,
     existing_session: Option<ManagerSessionRecord>,
     parent_session: Option<ManagerSessionRecord>,
     parent_last_block_id: Option<BlockId>,
@@ -669,6 +670,7 @@ impl ManagerRunner {
                 conv_id,
                 &ctx.conversation.project_id,
                 ctx.git_dir.as_deref(),
+                ctx.project_dir.as_deref(),
                 turn_cancel,
             )
             .await
@@ -818,6 +820,7 @@ impl ManagerRunner {
         conv_id: ConversationId,
     ) -> Result<Option<TurnContext>, ManagerRunnerError> {
         let store = Arc::clone(&self.store);
+        let data_dir = self.manager_vms.data_dir().to_path_buf();
         task::spawn_blocking(move || {
             let Some(conversation) = store
                 .get_conversation(conv_id)
@@ -854,10 +857,12 @@ impl ManagerRunner {
                 .list_catalog_models()
                 .map_err(|source| ManagerRunnerError::LoadCatalog { source })?;
             let git_dir = resolve_project_git_dir(&project);
+            let project_dir = resolve_project_dir(&project, &data_dir);
             Ok(Some(TurnContext {
                 conversation,
                 blocks,
                 git_dir,
+                project_dir,
                 existing_session,
                 parent_session,
                 parent_last_block_id,

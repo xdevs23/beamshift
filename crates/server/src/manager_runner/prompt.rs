@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
 use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role};
 use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel};
-use beamshift_core::project::Project;
+use beamshift_core::project::{Project, ProjectSourceKind};
 use beamshift_ledger::agency::Agency;
 use tracing::{debug, warn};
 
@@ -14,6 +14,7 @@ use crate::manager_catalog::{
     ConversationConfig, catalog_to_harness, effort_to_wire, harness_to_catalog, resolve_config,
 };
 use crate::manager_records::{active_conversation_config, latest_conversation_config_for_harness};
+use crate::manager_vm::validate_project_mount_dir;
 
 use super::TurnContext;
 use super::error::ManagerRunnerError;
@@ -142,15 +143,28 @@ pub(super) fn resolve_project_git_dir(project: &Project) -> Option<PathBuf> {
     dot_git.is_dir().then_some(dot_git)
 }
 
-pub(super) fn manager_system_prompt(has_git_repo: bool) -> String {
-    let base = "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. Do not run host commands or launch subagents.";
-    if has_git_repo {
-        format!(
-            "{base} A read-only Git mirror of the project repository is mounted at /repo.git; inspect code or history with read-only git commands against it."
-        )
-    } else {
-        base.to_owned()
+pub(super) fn resolve_project_dir(project: &Project, data_dir: &Path) -> Option<PathBuf> {
+    if project.source_kind != ProjectSourceKind::Local {
+        return None;
     }
+    validate_project_mount_dir(Path::new(&project.root_path), data_dir)
+}
+
+pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -> String {
+    let mut prompt = String::from(
+        "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. Do not run host commands or launch subagents.",
+    );
+    if has_project_dir {
+        prompt.push_str(
+            " A read-only view of the project's local working tree is mounted at /project; inspect source files there read-only.",
+        );
+    }
+    if has_git_repo {
+        prompt.push_str(
+            " A read-only Git mirror of the project repository is mounted at /repo.git; inspect code or history with read-only git commands against it.",
+        );
+    }
+    prompt
 }
 
 pub(super) fn first_trailing_user_block_id(blocks: &[Block]) -> Option<BlockId> {
@@ -241,4 +255,129 @@ fn format_prior_transcript(blocks: &[Block]) -> String {
         }
     }
     parts.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use beamshift_core::project::{Project, ProjectId, ProjectSourceKind};
+    use uuid::Uuid;
+
+    use super::{manager_system_prompt, resolve_project_dir};
+    use crate::fs_browse::{FsBrowseError, validate_project_directory};
+    use crate::manager_vm::validate_project_mount_dir;
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.path) {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    %err,
+                    "failed to clean up test temp directory"
+                );
+            }
+        }
+    }
+
+    fn local_project(root: &str) -> Project {
+        Project {
+            id: ProjectId::new("proj-test"),
+            name: String::from("Test"),
+            root_path: root.to_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn manager_system_prompt_matches_mount_flags_without_host_paths() {
+        let none = manager_system_prompt(false, false);
+        assert!(!none.contains("/project"));
+        assert!(!none.contains("/repo.git"));
+        assert!(!none.contains("/home/"));
+        assert!(!none.contains("/tmp/"));
+
+        let git_only = manager_system_prompt(true, false);
+        assert!(!git_only.contains("/project"));
+        assert!(git_only.contains("/repo.git"));
+
+        let project_only = manager_system_prompt(false, true);
+        assert!(project_only.contains("/project"));
+        assert!(!project_only.contains("/repo.git"));
+
+        let both = manager_system_prompt(true, true);
+        assert!(both.contains("/project"));
+        assert!(both.contains("/repo.git"));
+    }
+
+    #[test]
+    fn project_mount_validation_blocks_data_dir_overlap_and_control_chars()
+    -> Result<(), Box<dyn Error>> {
+        let base = TempDirGuard::new("beamshift-prompt-test")?;
+        let data_dir = base.path.join("data");
+        let sessions_dir = data_dir.join("sessions");
+        let sibling_project = base.path.join("repo");
+        fs::create_dir_all(&sessions_dir)?;
+        fs::create_dir_all(&sibling_project)?;
+
+        let expected_sibling = fs::canonicalize(&sibling_project)?;
+        assert_eq!(
+            resolve_project_dir(
+                &local_project(&sibling_project.to_string_lossy()),
+                &data_dir
+            ),
+            Some(expected_sibling.clone())
+        );
+
+        let mut managed = local_project(&sibling_project.to_string_lossy());
+        managed.source_kind = ProjectSourceKind::ManagedGit;
+        assert_eq!(resolve_project_dir(&managed, &data_dir), None);
+
+        assert_eq!(validate_project_mount_dir(&data_dir, &data_dir), None);
+        assert_eq!(validate_project_mount_dir(&sessions_dir, &data_dir), None);
+        assert_eq!(validate_project_mount_dir(&base.path, &data_dir), None);
+
+        let missing_data_dir = fs::canonicalize(&base.path)?.join("future-data");
+        assert_eq!(
+            validate_project_mount_dir(&base.path, &missing_data_dir),
+            None
+        );
+
+        assert_eq!(
+            validate_project_mount_dir(std::path::Path::new("relative/repo"), &data_dir),
+            None
+        );
+
+        for bad in ["/tmp/a\tb", "/tmp/a\nb", "/tmp/a\rb", "/tmp/a\0b"] {
+            assert_eq!(
+                validate_project_mount_dir(std::path::Path::new(bad), &data_dir),
+                None
+            );
+            assert!(matches!(
+                validate_project_directory(bad, &data_dir),
+                Err(FsBrowseError::InvalidPath)
+            ));
+        }
+
+        let validated = validate_project_directory(&sibling_project.to_string_lossy(), &data_dir)?;
+        assert_eq!(PathBuf::from(validated), expected_sibling);
+        Ok(())
+    }
 }

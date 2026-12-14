@@ -8,6 +8,7 @@ mod session_copy;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -36,6 +37,7 @@ use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
 use crate::dashboard::{HostMemorySample, read_host_memory_sample};
+use crate::fs_browse::path_has_control_chars;
 use crate::mcp_auth::{McpAuthError, McpTokenBroker};
 use crate::private_files::{PreviousAccess, create_private_dir};
 
@@ -224,6 +226,20 @@ pub struct ManagerVmLease {
     pub vm_id: Option<VmId>,
     pub workspace_dir: PathBuf,
     pub session_dir: PathBuf,
+    pub mounted_git_dir: Option<PathBuf>,
+    pub mounted_project_dir: Option<PathBuf>,
+}
+
+impl ManagerVmLease {
+    #[must_use]
+    pub const fn has_git_dir(&self) -> bool {
+        self.mounted_git_dir.is_some()
+    }
+
+    #[must_use]
+    pub const fn has_project_dir(&self) -> bool {
+        self.mounted_project_dir.is_some()
+    }
 }
 
 pub(super) struct StderrDrainHandle {
@@ -248,14 +264,23 @@ pub(super) struct VmLauncherEnv<'a> {
     pub(super) workspace_dir: &'a Path,
     pub(super) session_dir: Option<&'a Path>,
     pub(super) git_dir: Option<&'a Path>,
+    pub(super) project_dir: Option<&'a Path>,
     pub(super) mcp_host_file: Option<&'a Path>,
     pub(super) agentd_host_file: &'a Path,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedMounts {
+    git_dir: Option<PathBuf>,
+    project_dir: Option<PathBuf>,
 }
 
 struct ManagedVmEntry {
     vm_id: Option<VmId>,
     child: Option<Child>,
     stderr_drain: Option<StderrDrainHandle>,
+    mounted_git_dir: Option<PathBuf>,
+    mounted_project_dir: Option<PathBuf>,
     busy: bool,
     last_active_at: Instant,
 }
@@ -310,6 +335,11 @@ impl ManagerVmPool {
     }
 
     #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    #[must_use]
     pub fn workspaces_root(&self) -> PathBuf {
         self.data_dir.join("manager-workspaces")
     }
@@ -332,6 +362,7 @@ impl ManagerVmPool {
         conv_id: ConversationId,
         project_id: &ProjectId,
         git_dir: Option<&Path>,
+        project_dir: Option<&Path>,
         cancel: &CancellationToken,
     ) -> Result<ManagerVmLease, ManagerVmLeaseError> {
         let workspace_dir = self.workspace_dir(conv_id);
@@ -344,6 +375,11 @@ impl ManagerVmPool {
         self.evict_idle_under_pressure_excluding(Some(conv_id))
             .await;
 
+        let validated_mounts = self.validate_mounts(git_dir, project_dir).await?;
+        if cancel.is_cancelled() || self.shutdown.is_cancelled() {
+            return Err(ManagerVmLeaseError::Cancelled);
+        }
+
         let conv_lock = self.conversation_lock(conv_id);
         let conv_guard = tokio::select! {
             () = cancel.cancelled() => return Err(ManagerVmLeaseError::Cancelled),
@@ -352,7 +388,7 @@ impl ManagerVmPool {
         };
 
         if let Some(lease) = self
-            .try_acquire_warm_vm_locked(conv_id, &workspace_dir, &session_dir)
+            .try_acquire_warm_vm_locked(conv_id, &workspace_dir, &session_dir, &validated_mounts)
             .await
         {
             drop(conv_guard);
@@ -367,7 +403,7 @@ impl ManagerVmPool {
             .cold_boot_vm_locked(
                 conv_id,
                 project_id,
-                git_dir,
+                validated_mounts,
                 workspace_dir,
                 session_dir,
                 cancel,
@@ -381,11 +417,29 @@ impl ManagerVmPool {
         outcome
     }
 
+    async fn validate_mounts(
+        &self,
+        git_dir: Option<&Path>,
+        project_dir: Option<&Path>,
+    ) -> Result<ValidatedMounts, ManagerVmLeaseError> {
+        let git_dir = git_dir.map(Path::to_path_buf);
+        let project_dir = project_dir.map(Path::to_path_buf);
+        let data_dir = self.data_dir.clone();
+        task::spawn_blocking(move || ValidatedMounts {
+            git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
+            project_dir: project_dir
+                .as_deref()
+                .and_then(|dir| validate_project_mount_dir(dir, &data_dir)),
+        })
+        .await
+        .map_err(|source| ManagerVmLeaseError::BlockingTask { source })
+    }
+
     async fn cold_boot_vm_locked(
         &self,
         conv_id: ConversationId,
         project_id: &ProjectId,
-        git_dir: Option<&Path>,
+        mounts: ValidatedMounts,
         workspace_dir: PathBuf,
         session_dir: PathBuf,
         cancel: &CancellationToken,
@@ -406,7 +460,8 @@ impl ManagerVmPool {
         let mut spawned_child = match self.spawn_vm_launcher(VmLauncherEnv {
             workspace_dir: &workspace_dir,
             session_dir: Some(&session_dir),
-            git_dir,
+            git_dir: mounts.git_dir.as_deref(),
+            project_dir: mounts.project_dir.as_deref(),
             mcp_host_file: Some(&mcp_host_file),
             agentd_host_file: &agentd_host_file,
         }) {
@@ -470,7 +525,7 @@ impl ManagerVmPool {
         }
         let vm_id = vm_ids.into_iter().next().map(VmId::new);
 
-        self.record_booted_entry(conv_id, vm_id.clone(), child, stderr_drain)
+        self.record_booted_entry(conv_id, vm_id.clone(), child, stderr_drain, mounts.clone())
             .await;
         if let Some(ref discovered_vm_id) = vm_id {
             self.persist_vm_id(conv_id, discovered_vm_id).await;
@@ -481,6 +536,8 @@ impl ManagerVmPool {
             vm_id,
             workspace_dir,
             session_dir,
+            mounted_git_dir: mounts.git_dir,
+            mounted_project_dir: mounts.project_dir,
         })
     }
 
@@ -630,6 +687,8 @@ impl ManagerVmPool {
                             vm_id: session.vm_id,
                             child: None,
                             stderr_drain: None,
+                            mounted_git_dir: None,
+                            mounted_project_dir: None,
                             busy: false,
                             last_active_at: now,
                         },
@@ -853,12 +912,17 @@ impl ManagerVmPool {
         conv_id: ConversationId,
         workspace_dir: &Path,
         session_dir: &Path,
+        mounts: &ValidatedMounts,
     ) -> Option<ManagerVmLease> {
         let mut needs_cleanup = false;
         {
             let mut guard = self.vms.lock().await;
             if let Some(entry) = guard.get_mut(&conv_id) {
-                if let Some(peer_id) = self.agentd.connected_peer_for_conversation(conv_id) {
+                let mounts_match = entry.mounted_project_dir == mounts.project_dir
+                    && entry.mounted_git_dir == mounts.git_dir;
+                if mounts_match
+                    && let Some(peer_id) = self.agentd.connected_peer_for_conversation(conv_id)
+                {
                     entry.busy = true;
                     entry.last_active_at = Instant::now();
                     return Some(ManagerVmLease {
@@ -866,7 +930,15 @@ impl ManagerVmPool {
                         vm_id: entry.vm_id.clone(),
                         workspace_dir: workspace_dir.to_path_buf(),
                         session_dir: session_dir.to_path_buf(),
+                        mounted_git_dir: entry.mounted_git_dir.clone(),
+                        mounted_project_dir: entry.mounted_project_dir.clone(),
                     });
+                }
+                if !mounts_match {
+                    info!(
+                        conversation_id = conv_id.as_i64(),
+                        "manager VM mounts changed; evicting warm VM for fresh boot"
+                    );
                 }
                 needs_cleanup = true;
             } else if self
@@ -892,6 +964,8 @@ impl ManagerVmPool {
                     vm_id: None,
                     child: None,
                     stderr_drain: None,
+                    mounted_git_dir: None,
+                    mounted_project_dir: None,
                     busy: true,
                     last_active_at: Instant::now(),
                 },
@@ -924,6 +998,7 @@ impl ManagerVmPool {
         vm_id: Option<VmId>,
         child: Option<Child>,
         stderr_drain: Option<StderrDrainHandle>,
+        mounts: ValidatedMounts,
     ) {
         let mut guard = self.vms.lock().await;
         if guard
@@ -933,6 +1008,8 @@ impl ManagerVmPool {
                     vm_id,
                     child,
                     stderr_drain,
+                    mounted_git_dir: mounts.git_dir,
+                    mounted_project_dir: mounts.project_dir,
                     busy: true,
                     last_active_at: Instant::now(),
                 },
@@ -1140,8 +1217,26 @@ impl ManagerVmPool {
             None => configured.env_remove("BEAMSHIFT_MCP_HOST_FILE"),
         };
         let configured = match env.git_dir {
+            Some(path) if path_has_control_chars(path) => {
+                warn!(
+                    path = %path.display(),
+                    "refusing to pass BEAMSHIFT_MANAGER_GIT_DIR with control characters"
+                );
+                configured.env_remove("BEAMSHIFT_MANAGER_GIT_DIR")
+            }
             Some(path) => configured.env("BEAMSHIFT_MANAGER_GIT_DIR", path),
             None => configured.env_remove("BEAMSHIFT_MANAGER_GIT_DIR"),
+        };
+        let configured = match env.project_dir {
+            Some(path) if path_has_control_chars(path) => {
+                warn!(
+                    path = %path.display(),
+                    "refusing to pass BEAMSHIFT_MANAGER_PROJECT_DIR with control characters"
+                );
+                configured.env_remove("BEAMSHIFT_MANAGER_PROJECT_DIR")
+            }
+            Some(path) => configured.env("BEAMSHIFT_MANAGER_PROJECT_DIR", path),
+            None => configured.env_remove("BEAMSHIFT_MANAGER_PROJECT_DIR"),
         };
         configured
             .spawn()
@@ -1318,6 +1413,94 @@ impl ManagerVmPool {
             }
         }
     }
+}
+
+#[must_use]
+pub(crate) fn validate_project_mount_dir(project_dir: &Path, data_dir: &Path) -> Option<PathBuf> {
+    if !project_dir.is_absolute() {
+        warn!(
+            path = %project_dir.display(),
+            "refusing to mount non-absolute local project directory"
+        );
+        return None;
+    }
+    if path_has_control_chars(project_dir) {
+        warn!(
+            path = %project_dir.display(),
+            "refusing to mount local project directory with control characters"
+        );
+        return None;
+    }
+    let canon_project = match fs::canonicalize(project_dir) {
+        Ok(path) => path,
+        Err(err) => {
+            debug!(
+                path = %project_dir.display(),
+                %err,
+                "skipping local project mount because path could not be canonicalized"
+            );
+            return None;
+        }
+    };
+    if !canon_project.is_dir() {
+        return None;
+    }
+    if path_has_control_chars(&canon_project) {
+        warn!(
+            path = %canon_project.display(),
+            "refusing to mount canonical local project directory with control characters"
+        );
+        return None;
+    }
+    let canon_data = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if canon_project.starts_with(&canon_data) || canon_data.starts_with(&canon_project) {
+        warn!(
+            project_dir = %canon_project.display(),
+            data_dir = %canon_data.display(),
+            "refusing to mount local project directory overlapping Beamshift data directory"
+        );
+        return None;
+    }
+    Some(canon_project)
+}
+
+fn validate_git_mount_dir(git_dir: &Path) -> Option<PathBuf> {
+    if !git_dir.is_absolute() {
+        warn!(
+            path = %git_dir.display(),
+            "refusing to mount non-absolute project git directory"
+        );
+        return None;
+    }
+    if path_has_control_chars(git_dir) {
+        warn!(
+            path = %git_dir.display(),
+            "refusing to mount project git directory with control characters"
+        );
+        return None;
+    }
+    let canon_git = match fs::canonicalize(git_dir) {
+        Ok(path) => path,
+        Err(err) => {
+            debug!(
+                path = %git_dir.display(),
+                %err,
+                "skipping project git mount because path could not be canonicalized"
+            );
+            return None;
+        }
+    };
+    if !canon_git.is_dir() {
+        return None;
+    }
+    if path_has_control_chars(&canon_git) {
+        warn!(
+            path = %canon_git.display(),
+            "refusing to mount canonical project git directory with control characters"
+        );
+        return None;
+    }
+    Some(canon_git)
 }
 
 async fn has_running_vm_for_workdir(workspace_dir: &Path) -> bool {

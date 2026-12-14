@@ -149,6 +149,7 @@ impl ApiError {
             FsBrowseError::PermissionDenied { .. } => {
                 Self::forbidden("permission_denied", err.to_string())
             }
+            FsBrowseError::InvalidPath => Self::bad_request("invalid_path", err.to_string()),
             FsBrowseError::InvalidName => Self::bad_request("invalid_name", err.to_string()),
             FsBrowseError::AlreadyExists => Self::conflict("already_exists", err.to_string()),
             FsBrowseError::Io { .. } => {

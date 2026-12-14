@@ -296,6 +296,7 @@ impl ManagerVmPool {
             workspace_dir: &workspace_dir,
             session_dir: None,
             git_dir: None,
+            project_dir: None,
             mcp_host_file: None,
             agentd_host_file: &agentd_host_file,
         }) {

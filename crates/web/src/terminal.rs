@@ -18,7 +18,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
     AddEventListenerOptions, CanvasRenderingContext2d, ClipboardEvent, CloseEvent, Event,
     EventTarget, HtmlCanvasElement, HtmlElement, KeyboardEvent, MessageEvent, MouseEvent,
-    ResizeObserver, WebSocket, WheelEvent, Window,
+    PointerEvent, ResizeObserver, WebSocket, WheelEvent, Window,
 };
 
 use crate::attachment_drop::{FileDropOverlay, FileDropZone};
@@ -565,10 +565,15 @@ pub fn TerminalStage(
     view! {
         <main
             class="fixed top-0 left-0 right-0 bottom-[var(--kb-inset,0px)] z-[1] flex flex-col bg-term-bg overscroll-contain max-md:pb-[64px] [@media(pointer:coarse)]:pb-[64px] [[data-kb=open]_&]:pb-0"
-            on:click=move |_| {
-                on_backdrop_click.run(());
-                handle_stage_click(paste_ctx, grid);
+            on:pointerdown:capture=move |_| {
+                grid.with_value(|state| state.borrow_mut().touch.clear_compat_suppression());
             }
+            on:pointermove:capture=move |event| clear_compat_suppression_for_non_touch(&event, grid)
+            on:pointerup:capture=move |event| clear_compat_suppression_for_non_touch(&event, grid)
+            on:keydown:capture=move |_| {
+                grid.with_value(|state| state.borrow_mut().touch.clear_compat_suppression());
+            }
+            on:click=move |_| handle_stage_click(paste_ctx, grid, on_backdrop_click)
             on:mouseup=move |event| handle_mouse_up(&event, paste_ctx, grid, conn)
             on:dragenter=move |event| file_drop.handle_drag_enter(&event)
             on:dragover=move |event| FileDropZone::handle_drag_over(&event)
@@ -1005,23 +1010,14 @@ fn setup_terminal_effects(
         current_tab
     });
 
-    let grid_rc = grid.get_value();
-    let conn_rc = conn.get_value();
-    install_resize_listener(canvas_ref, Rc::clone(&grid_rc), Rc::clone(&conn_rc));
-    observe_canvas_size(canvas_ref, Rc::clone(&grid_rc), Rc::clone(&conn_rc));
-    touch_gesture::install_touch_gesture_listeners(
+    install_terminal_listeners(
         paste_ctx,
-        Rc::clone(&grid_rc),
-        Rc::clone(&conn_rc),
+        &grid.get_value(),
+        &conn.get_value(),
+        &reconnect.get_value(),
         path_scanner.get_value(),
+        ui.retry_rev,
     );
-    install_term_lifecycle_listeners(&reconnect.get_value(), &grid_rc, &conn_rc, ui.retry_rev);
-    reconnect.with_value(|state| {
-        state
-            .borrow_mut()
-            .listeners
-            .extend(attach_window_clipboard_listeners(paste_ctx));
-    });
 
     on_cleanup(move || {
         reconnect.with_value(|state| state.borrow_mut().teardown());
@@ -1034,6 +1030,35 @@ fn setup_terminal_effects(
     });
 
     (reconnect, path_scanner)
+}
+
+fn install_terminal_listeners(
+    paste_ctx: PasteCtx,
+    grid_rc: &Rc<RefCell<TermGridState>>,
+    conn_rc: &Rc<RefCell<Option<LiveTermConn>>>,
+    reconnect_rc: &Rc<RefCell<TermReconnectState>>,
+    path_scanner_rc: Rc<RefCell<PathScanScheduler>>,
+    retry_rev: WriteSignal<u64>,
+) {
+    install_resize_listener(paste_ctx.canvas_ref, Rc::clone(grid_rc), Rc::clone(conn_rc));
+    observe_canvas_size(paste_ctx.canvas_ref, Rc::clone(grid_rc), Rc::clone(conn_rc));
+    touch_gesture::install_touch_gesture_listeners(
+        paste_ctx,
+        Rc::clone(grid_rc),
+        Rc::clone(conn_rc),
+        path_scanner_rc,
+    );
+    install_term_lifecycle_listeners(
+        paste_ctx.paste_ref,
+        reconnect_rc,
+        grid_rc,
+        conn_rc,
+        retry_rev,
+    );
+    reconnect_rc
+        .borrow_mut()
+        .listeners
+        .extend(attach_window_clipboard_listeners(paste_ctx));
 }
 
 fn reset_terminal_for_tab_switch(
@@ -1058,8 +1083,10 @@ fn reset_terminal_for_tab_switch(
 }
 
 fn blur_terminal_input(paste_ref: NodeRef<html::Div>) {
-    if let Some(sink) = paste_ref.try_get_untracked().flatten() {
-        let _blurred = sink.blur();
+    if let Some(sink) = paste_ref.try_get_untracked().flatten()
+        && let Err(cause) = sink.blur()
+    {
+        warn_terminal_failure("blurring terminal input", &cause);
     }
 }
 
@@ -1462,10 +1489,24 @@ fn pasted_text_input(
     TermClientMessage::Input { data }
 }
 
+fn clear_compat_suppression_for_non_touch(
+    event: &PointerEvent,
+    grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+) {
+    if event.pointer_type() != "touch" {
+        grid.with_value(|state| state.borrow_mut().touch.clear_compat_suppression());
+    }
+}
+
 fn handle_stage_click(
     paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
+    on_backdrop_click: Callback<()>,
 ) {
+    if grid.with_value(|state| state.borrow_mut().touch.take_compat_suppression()) {
+        return;
+    }
+    on_backdrop_click.run(());
     let dismissed = paste_ctx.canvas_ref.get_untracked().is_some_and(|canvas| {
         grid.with_value(|state| touch_selection::dismiss_held(&canvas, state))
     });
@@ -1586,12 +1627,22 @@ fn inspect_interactive_link_at(
     (inspection.hit, inspection.uncached_candidates)
 }
 
+fn should_ignore_mouse_event(grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>) -> bool {
+    grid.with_value(|state| {
+        let guard = state.borrow();
+        guard.touch.is_tracking() || guard.touch.is_suppressing_compat_mouse()
+    })
+}
+
 fn handle_mouse_down(
     event: &MouseEvent,
     paste_ctx: PasteCtx,
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
+    if should_ignore_mouse_event(grid) {
+        return;
+    }
     let Some(canvas) = paste_ctx.canvas_ref.get_untracked() else {
         return;
     };
@@ -1683,6 +1734,9 @@ fn handle_mouse_up(
     grid: StoredValue<Rc<RefCell<TermGridState>>, LocalStorage>,
     conn: StoredValue<Rc<RefCell<Option<LiveTermConn>>>, LocalStorage>,
 ) {
+    if should_ignore_mouse_event(grid) {
+        return;
+    }
     let Some(canvas) = paste_ctx.canvas_ref.get_untracked() else {
         return;
     };
@@ -1738,6 +1792,9 @@ fn handle_mouse_move(
     path_scanner: StoredValue<Rc<RefCell<PathScanScheduler>>, LocalStorage>,
     set_hovered_url: WriteSignal<Option<String>>,
 ) {
+    if should_ignore_mouse_event(grid) {
+        return;
+    }
     let Some(canvas) = paste_ctx.canvas_ref.get_untracked() else {
         return;
     };
@@ -1870,6 +1927,13 @@ fn handle_mouse_leave(
     }
 }
 
+enum CanvasClickAction {
+    SuppressGhostClick,
+    OpenLink(LinkTarget),
+    ProbeTap(CellPos, Vec<String>),
+    ForwardToStage,
+}
+
 fn handle_canvas_click(
     event: &MouseEvent,
     canvas_ref: NodeRef<html::Canvas>,
@@ -1881,45 +1945,58 @@ fn handle_canvas_click(
     let Some(canvas) = canvas_ref.get_untracked() else {
         return;
     };
-    let (target_link, tap_probe) = grid.with_value(|state| {
+    let action = grid.with_value(|state| {
         let mut guard = state.borrow_mut();
+        if guard.touch.take_compat_suppression() {
+            guard.links.pending_click = None;
+            guard.links.suppress_click = false;
+            return CanvasClickAction::SuppressGhostClick;
+        }
         if guard.links.suppress_click {
             guard.links.suppress_click = false;
             guard.links.pending_click = None;
-            return (None, None);
+            return CanvasClickAction::ForwardToStage;
         }
         if event.shift_key() {
             guard.links.pending_click = None;
-            return (None, None);
+            return CanvasClickAction::ForwardToStage;
         }
         let pos = event_to_cell(&canvas, &guard, event.client_x(), event.client_y());
         let pending = guard.links.pending_click.take();
         if let Some((down_pos, target)) = pending
             && down_pos == pos
         {
-            return (Some(target), None);
+            return CanvasClickAction::OpenLink(target);
         }
         if guard.selection.is_some_and(|sel| sel.has_range) {
-            return (None, None);
+            return CanvasClickAction::ForwardToStage;
         }
         let (hit, candidates) = inspect_interactive_link_at(&guard, pos);
         if let Some(item) = hit {
-            (Some(item.target), None)
+            CanvasClickAction::OpenLink(item.target)
         } else if candidates.is_empty() {
-            (None, None)
+            CanvasClickAction::ForwardToStage
         } else {
-            (None, Some((pos, candidates)))
+            CanvasClickAction::ProbeTap(pos, candidates)
         }
     });
 
-    if let Some(target) = target_link {
-        event.prevent_default();
-        event.stop_propagation();
-        on_backdrop_click.run(());
-        let active_tab = tab_id.get_untracked();
-        open_link_target(&target, active_tab.as_deref());
-    } else if let Some((pos, candidates)) = tap_probe {
-        path_scanner.with_value(|scanner| probe_tap_at_cell(scanner, pos, candidates));
+    match action {
+        CanvasClickAction::SuppressGhostClick => {
+            event.prevent_default();
+            event.stop_propagation();
+        }
+        CanvasClickAction::OpenLink(target) => {
+            event.prevent_default();
+            event.stop_propagation();
+            on_backdrop_click.run(());
+            let active_tab = tab_id.get_untracked();
+            open_link_target(&target, active_tab.as_deref());
+        }
+        CanvasClickAction::ProbeTap(pos, candidates) => {
+            path_scanner.with_value(|scanner| probe_tap_at_cell(scanner, pos, candidates));
+        }
+        CanvasClickAction::ForwardToStage => {}
     }
 }
 
@@ -2403,6 +2480,7 @@ fn request_term_resync(
 }
 
 fn install_term_lifecycle_listeners(
+    paste_ref: NodeRef<html::Div>,
     reconnect_rc: &Rc<RefCell<TermReconnectState>>,
     grid_rc: &Rc<RefCell<TermGridState>>,
     conn_rc: &Rc<RefCell<Option<LiveTermConn>>>,
@@ -2420,6 +2498,9 @@ fn install_term_lifecycle_listeners(
         let vis_conn = Rc::clone(conn_rc);
         let on_vis = Rc::new(Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
             if vis_doc.hidden() {
+                if is_touch_primary() {
+                    blur_terminal_input(paste_ref);
+                }
                 let mut state = vis_reconnect.borrow_mut();
                 state.was_hidden = true;
                 state.clear_timers();
@@ -2431,6 +2512,9 @@ fn install_term_lifecycle_listeners(
                 state.was_hidden = false;
                 prev
             };
+            if was_hidden && is_touch_primary() {
+                blur_terminal_input(paste_ref);
+            }
             let socket_not_open = vis_conn
                 .borrow()
                 .as_ref()
@@ -2447,6 +2531,16 @@ fn install_term_lifecycle_listeners(
     }
 
     let win_target: EventTarget = window.into();
+    let on_window_blur = Rc::new(Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+        if is_touch_primary() {
+            blur_terminal_input(paste_ref);
+        }
+    }));
+    listeners.extend(AttachedEventListener::attach(
+        win_target.clone(),
+        "blur",
+        &on_window_blur,
+    ));
     let ps_reconnect = Rc::clone(reconnect_rc);
     let ps_grid = Rc::clone(grid_rc);
     let on_pageshow = Rc::new(Closure::<dyn FnMut(Event)>::new(move |event: Event| {

@@ -35,6 +35,7 @@ enum TouchPhase {
         start_x: f64,
         start_y: f64,
         last_y: f64,
+        moved: bool,
     },
     Scrolling {
         last_y: f64,
@@ -47,14 +48,39 @@ enum TouchPhase {
     MultiTouch,
 }
 
+impl TouchPhase {
+    const fn suppresses_compat_mouse(self) -> bool {
+        matches!(
+            self,
+            Self::Pressing { moved: true, .. }
+                | Self::Scrolling { .. }
+                | Self::Selecting { .. }
+                | Self::MultiTouch
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct TouchGestureState {
     phase: TouchPhase,
+    suppress_compat_mouse: bool,
 }
 
 impl TouchGestureState {
     pub(super) const fn is_tracking(&self) -> bool {
         !matches!(self.phase, TouchPhase::Idle)
+    }
+
+    pub(super) const fn clear_compat_suppression(&mut self) {
+        self.suppress_compat_mouse = false;
+    }
+
+    pub(super) const fn is_suppressing_compat_mouse(&self) -> bool {
+        self.suppress_compat_mouse
+    }
+
+    pub(super) fn take_compat_suppression(&mut self) -> bool {
+        mem::replace(&mut self.suppress_compat_mouse, false)
     }
 
     pub(super) const fn update_selecting_bounds(&mut self, word_start: CellPos, word_end: CellPos) {
@@ -177,16 +203,20 @@ impl TouchGesture {
 
     fn begin(&self, event: &TouchEvent) {
         self.cancel_long_press();
-        self.grid.borrow_mut().path_checks.clear_pending_tap_open();
+        let mut state = self.grid.borrow_mut();
+        state.path_checks.clear_pending_tap_open();
+        state.touch.clear_compat_suppression();
         let Some((x, y)) = single_touch_point(event) else {
-            self.grid.borrow_mut().touch.phase = TouchPhase::MultiTouch;
+            state.touch.phase = TouchPhase::MultiTouch;
             return;
         };
-        self.grid.borrow_mut().touch.phase = TouchPhase::Pressing {
+        state.touch.phase = TouchPhase::Pressing {
             start_x: x,
             start_y: y,
             last_y: y,
+            moved: false,
         };
+        drop(state);
         self.arm_long_press(x, y);
     }
 
@@ -203,18 +233,21 @@ impl TouchGesture {
                 start_x,
                 start_y,
                 last_y,
+                moved,
             } => {
                 if (y - start_y).abs() >= TOUCH_SCROLL_SLOP_PX {
                     self.start_scrolling(event, (x, y), last_y);
                     return;
                 }
-                if (x - start_x).hypot(y - start_y) >= TOUCH_SCROLL_SLOP_PX {
+                let next_moved = moved || (x - start_x).hypot(y - start_y) >= TOUCH_SCROLL_SLOP_PX;
+                if next_moved && !moved {
                     self.cancel_long_press();
                 }
                 self.grid.borrow_mut().touch.phase = TouchPhase::Pressing {
                     start_x,
                     start_y,
                     last_y: y,
+                    moved: next_moved,
                 };
             }
             TouchPhase::Scrolling { last_y, accum_y } => {
@@ -230,20 +263,13 @@ impl TouchGesture {
         }
     }
 
-    /// Cancelling `touchend` stops the browser from synthesizing mouse events and the click, so
-    /// a lifted finger that scrolled, selected or dismissed a selection never focuses the input.
     fn finish(&self, event: &TouchEvent) {
         self.cancel_long_press();
         let phase = self.take_phase_of_lifted_touch(event);
-        let consumed = match phase {
-            TouchPhase::Idle => false,
-            TouchPhase::Pressing { .. } => {
-                touch_selection::dismiss_highlight(&self.canvas, &self.grid)
-            }
-            TouchPhase::Scrolling { .. }
-            | TouchPhase::Selecting { .. }
-            | TouchPhase::MultiTouch => true,
-        };
+        let consumed = phase.suppresses_compat_mouse()
+            || (matches!(phase, TouchPhase::Pressing { moved: false, .. })
+                && touch_selection::dismiss_highlight(&self.canvas, &self.grid));
+        self.grid.borrow_mut().touch.suppress_compat_mouse = consumed;
         if consumed && event.cancelable() {
             event.prevent_default();
         }
@@ -251,7 +277,11 @@ impl TouchGesture {
 
     fn abort(&self, event: &TouchEvent) {
         self.cancel_long_press();
-        self.grid.borrow_mut().touch.phase = if event.touches().length() > 0 {
+        let mut state = self.grid.borrow_mut();
+        if state.touch.phase.suppresses_compat_mouse() {
+            state.touch.suppress_compat_mouse = true;
+        }
+        state.touch.phase = if event.touches().length() > 0 {
             TouchPhase::MultiTouch
         } else {
             TouchPhase::Idle
@@ -327,7 +357,7 @@ fn select_word_under_press(
 ) {
     let pending_probe = {
         let mut state = grid.borrow_mut();
-        if !matches!(state.touch.phase, TouchPhase::Pressing { .. }) {
+        if !matches!(state.touch.phase, TouchPhase::Pressing { moved: false, .. }) {
             return;
         }
         let cell = client_point_to_cell(canvas, &state, x, y);

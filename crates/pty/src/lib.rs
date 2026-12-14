@@ -79,6 +79,13 @@ pub struct VmHostFiles<'a> {
     pub agentd: Option<&'a Path>,
 }
 
+#[derive(Debug, Clone)]
+pub struct VmLauncherCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub allow_unfree: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct VmToolchain {
     pub agentic_vm_flake: Option<String>,
@@ -101,6 +108,41 @@ impl VmToolchain {
             manager_bin: None,
             nix_bin: PathBuf::from("nix"),
             approval_socket: None,
+        }
+    }
+
+    #[must_use]
+    pub fn launcher_command(&self, entrypoint: Option<&str>) -> Option<VmLauncherCommand> {
+        if let Some(launcher) = self.launcher_bin.as_ref() {
+            let mut args = Vec::new();
+            if let Some(ep) = entrypoint {
+                args.push(String::from("--entrypoint"));
+                args.push(ep.to_owned());
+            }
+            Some(VmLauncherCommand {
+                program: launcher.clone(),
+                args,
+                allow_unfree: false,
+            })
+        } else if let Some(flake_ref) = self.agentic_vm_flake.as_deref() {
+            let attr = self.vm_flake_attr.as_deref().unwrap_or("multi");
+            let mut args = vec![
+                String::from("run"),
+                String::from("--impure"),
+                format!("{flake_ref}#{attr}"),
+            ];
+            if let Some(ep) = entrypoint {
+                args.push(String::from("--"));
+                args.push(String::from("--entrypoint"));
+                args.push(ep.to_owned());
+            }
+            Some(VmLauncherCommand {
+                program: self.nix_bin.clone(),
+                args,
+                allow_unfree: true,
+            })
+        } else {
+            None
         }
     }
 }
@@ -422,27 +464,16 @@ impl PtyRuntime {
                 entrypoint,
                 ..
             } => {
-                let mut cmd = if let Some(launcher) = toolchain.launcher_bin.as_ref() {
-                    let mut builder = CommandBuilder::new(launcher);
-                    if let Some(ep) = entrypoint.as_deref() {
-                        builder.arg("--entrypoint");
-                        builder.arg(ep);
-                    }
-                    builder
-                } else if let Some(flake_ref) = toolchain.agentic_vm_flake.as_deref() {
-                    let attr = toolchain.vm_flake_attr.as_deref().unwrap_or("multi");
-                    let mut builder = CommandBuilder::new(&toolchain.nix_bin);
-                    builder.env("NIXPKGS_ALLOW_UNFREE", "1");
-                    builder.args(["run", "--impure", &format!("{flake_ref}#{attr}")]);
-                    if let Some(ep) = entrypoint.as_deref() {
-                        builder.args(["--", "--entrypoint", ep]);
-                    }
-                    builder
-                } else {
+                let Some(launcher) = toolchain.launcher_command(entrypoint.as_deref()) else {
                     return Err(PtyError::ToolchainNotConfigured {
                         tool: "agentic-vm flake input",
                     });
                 };
+                let mut cmd = CommandBuilder::new(&launcher.program);
+                if launcher.allow_unfree {
+                    cmd.env("NIXPKGS_ALLOW_UNFREE", "1");
+                }
+                cmd.args(launcher.args);
 
                 cmd.cwd(workdir);
                 cmd.env("TERM", "xterm-256color");

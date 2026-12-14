@@ -80,6 +80,7 @@ pub enum RequestLineRefusal {
 }
 
 impl RequestLineRefusal {
+    #[must_use]
     pub const fn peer_left(&self) -> bool {
         matches!(self, Self::Read(_) | Self::PeerClosedBeforeRequest)
     }
@@ -115,6 +116,7 @@ impl Error for RequestLineRefusal {
     }
 }
 
+/// # Errors
 pub async fn read_request<R>(reader: &mut R) -> Result<NewHostCommandRequest, RequestLineRefusal>
 where
     R: AsyncBufRead + Unpin,
@@ -162,6 +164,7 @@ fn parse_request(wire: SocketRequestWire) -> NewHostCommandRequest {
     }
 }
 
+/// # Errors
 pub fn encode_decision_line(decision: &HostCommandDecision) -> Result<Vec<u8>, serde_json::Error> {
     encode_line(&match decision {
         HostCommandDecision::Approve => SocketReplyWire::Approved { approved: true },
@@ -176,6 +179,7 @@ pub fn encode_decision_line(decision: &HostCommandDecision) -> Result<Vec<u8>, s
     })
 }
 
+/// # Errors
 pub fn encode_refusal_line(reason: &str) -> Result<Vec<u8>, serde_json::Error> {
     encode_line(&SocketReplyWire::Denied {
         approved: false,
@@ -183,6 +187,7 @@ pub fn encode_refusal_line(reason: &str) -> Result<Vec<u8>, serde_json::Error> {
     })
 }
 
+/// # Errors
 pub fn encode_status_line(
     status: HostdoStatusKind,
     message: &str,

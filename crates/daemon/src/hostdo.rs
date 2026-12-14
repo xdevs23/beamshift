@@ -13,8 +13,9 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+use beamshift_daemon::hostdo_wire::{self, HostdoStatusKind, RequestLineRefusal};
+
 use crate::events::ServerEventRelay;
-use crate::hostdo_wire::{self, HostdoStatusKind, RequestLineRefusal};
 
 const REQUEST_READ_LIMIT: Duration = Duration::from_secs(10);
 const REPLY_WRITE_LIMIT: Duration = Duration::from_secs(5);

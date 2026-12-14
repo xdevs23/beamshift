@@ -6,7 +6,6 @@ mod context;
 mod error;
 mod events;
 mod hostdo;
-mod hostdo_wire;
 mod rpc;
 mod server;
 mod socket;

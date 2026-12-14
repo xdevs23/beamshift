@@ -3,5 +3,6 @@
 
 pub mod client;
 pub mod frame;
+pub mod hostdo_wire;
 pub mod protocol;
 pub mod run_dir;

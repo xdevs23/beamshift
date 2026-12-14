@@ -38,7 +38,8 @@ use crate::file_share::generate_token;
 use crate::manager_catalog::{harness_to_catalog, wire_to_effort};
 use crate::private_files::{PreviousAccess, create_private_dir, write_private_file_atomic};
 use crate::routes::ServerContext;
-use crate::vm_files::{extract_bearer_token, lock_unpoison};
+use crate::unpoison::lock_unpoison;
+use crate::vm_files::extract_bearer_token;
 
 const AGENTD_BINARY_NAME: &str = "beamshift-agentd";
 const VM_AGENTD_CONFIG_FILE_NAME: &str = "beamshift-agentd.json";
@@ -60,6 +61,7 @@ pub enum AgentdBridgeError {
         source: io::Error,
     },
     NoAgentdAvailable,
+    Cancelled,
     ConnectionClosed,
     CommandFailed {
         code: AgentErrorCode,
@@ -107,6 +109,7 @@ impl fmt::Display for AgentdBridgeError {
             Self::NoAgentdAvailable => {
                 formatter.write_str("no connected VM agentd or local beamshift-agentd binary found")
             }
+            Self::Cancelled => formatter.write_str("agentd request cancelled"),
             Self::ConnectionClosed => formatter.write_str("agentd websocket connection closed"),
             Self::CommandFailed { code, message } => {
                 write!(formatter, "agentd command failed ({code:?}): {message}")
@@ -147,6 +150,7 @@ impl Error for AgentdBridgeError {
             Self::Store(source) => Some(source),
             Self::StorageTaskFailed { source } => Some(source),
             Self::NoAgentdAvailable
+            | Self::Cancelled
             | Self::ConnectionClosed
             | Self::CommandFailed { .. }
             | Self::UnexpectedReply
@@ -530,6 +534,10 @@ impl AgentdBroker {
         self.remove_stale_runtime_files();
     }
 
+    pub fn sweep_stale_runtime_files(&self) {
+        self.remove_stale_runtime_files();
+    }
+
     pub fn revoke_vm(&self, vm_id: &str) {
         let files_to_remove = {
             let mut guard = lock_unpoison(&self.state);
@@ -648,13 +656,13 @@ impl AgentdBroker {
                 return Ok(peer_id);
             }
             if cancel.is_cancelled() {
-                return Err(AgentdBridgeError::ConnectionClosed);
+                return Err(AgentdBridgeError::Cancelled);
             }
             if already_notified {
                 continue;
             }
             tokio::select! {
-                () = cancel.cancelled() => return Err(AgentdBridgeError::ConnectionClosed),
+                () = cancel.cancelled() => return Err(AgentdBridgeError::Cancelled),
                 () = &mut notified => {}
             }
         }
@@ -665,13 +673,17 @@ impl AgentdBroker {
         &self,
         peer_id: Uuid,
         spec: StartSessionSpec,
+        cancel: &CancellationToken,
     ) -> Result<String, AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::StartSession {
             request_id: request_id.clone(),
             spec,
         };
-        match self.send_request(peer_id, request_id, command).await? {
+        match self
+            .send_request(peer_id, request_id, command, cancel)
+            .await?
+        {
             AgentdToHost::SessionReady { session_id, .. } => Ok(session_id),
             _ => Err(AgentdBridgeError::UnexpectedReply),
         }
@@ -685,6 +697,7 @@ impl AgentdBroker {
         prompt: String,
         model: Option<String>,
         reasoning_effort: Option<ReasoningEffortLevel>,
+        cancel: &CancellationToken,
     ) -> Result<mpsc::UnboundedReceiver<HarnessTurnEvent>, AgentdBridgeError> {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         {
@@ -714,7 +727,10 @@ impl AgentdBroker {
             model,
             reasoning_effort,
         };
-        match self.send_request(peer_id, request_id, command).await? {
+        match self
+            .send_request(peer_id, request_id, command, cancel)
+            .await?
+        {
             AgentdToHost::TurnAccepted { .. } => {
                 cleanup.disarm();
                 Ok(event_rx)
@@ -754,6 +770,7 @@ impl AgentdBroker {
         peer_id: Uuid,
         source_session_id: String,
         target_entry_id: Option<String>,
+        cancel: &CancellationToken,
     ) -> Result<String, AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::ForkSession {
@@ -761,19 +778,29 @@ impl AgentdBroker {
             source_session_id,
             target_entry_id,
         };
-        match self.send_request(peer_id, request_id, command).await? {
+        match self
+            .send_request(peer_id, request_id, command, cancel)
+            .await?
+        {
             AgentdToHost::ForkResult { session_id, .. } => Ok(session_id),
             _ => Err(AgentdBridgeError::UnexpectedReply),
         }
     }
 
     /// # Errors
-    pub async fn close_session(&self, peer_id: Uuid) -> Result<(), AgentdBridgeError> {
+    pub async fn close_session(
+        &self,
+        peer_id: Uuid,
+        cancel: &CancellationToken,
+    ) -> Result<(), AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::CloseSession {
             request_id: request_id.clone(),
         };
-        match self.send_request(peer_id, request_id, command).await? {
+        match self
+            .send_request(peer_id, request_id, command, cancel)
+            .await?
+        {
             AgentdToHost::SessionClosed { .. } => Ok(()),
             _ => Err(AgentdBridgeError::UnexpectedReply),
         }
@@ -783,15 +810,21 @@ impl AgentdBroker {
     pub async fn discover_catalog(
         &self,
         harnesses: Vec<ManagerHarnessId>,
+        cancel: &CancellationToken,
     ) -> Result<(Vec<DiscoveredHarness>, Vec<HarnessDiscoveryError>), AgentdBridgeError> {
         if let Some(conn_id) = self.first_connected_peer() {
-            return self.discover_catalog_on_conn(conn_id, harnesses).await;
+            return self
+                .discover_catalog_on_conn(conn_id, harnesses, cancel)
+                .await;
         }
 
         let Some(agentd_bin) = self.agentd_bin.clone() else {
             return Err(AgentdBridgeError::NoAgentdAvailable);
         };
-        discover_catalog_local(&agentd_bin, &harnesses).await
+        tokio::select! {
+            () = cancel.cancelled() => Err(AgentdBridgeError::Cancelled),
+            outcome = discover_catalog_local(&agentd_bin, &harnesses) => outcome,
+        }
     }
 
     /// # Errors
@@ -799,9 +832,13 @@ impl AgentdBroker {
         &self,
         store: &Arc<SqliteStore>,
         harnesses: Vec<ManagerHarnessId>,
+        cancel: &CancellationToken,
     ) -> Result<CatalogRefreshReport, AgentdBridgeError> {
-        let refresh_guard = self.refresh_lock.lock().await;
-        let (discovered, errors) = self.discover_catalog(harnesses).await?;
+        let refresh_guard = tokio::select! {
+            () = cancel.cancelled() => return Err(AgentdBridgeError::Cancelled),
+            guard = self.refresh_lock.lock() => guard,
+        };
+        let (discovered, errors) = self.discover_catalog(harnesses, cancel).await?;
         let updated_harnesses = persist_catalog_updates(store, discovered).await?;
         drop(refresh_guard);
         Ok(CatalogRefreshReport {
@@ -815,9 +852,15 @@ impl AgentdBroker {
         conn_id: Uuid,
         store: &Arc<SqliteStore>,
         harnesses: Vec<ManagerHarnessId>,
+        cancel: &CancellationToken,
     ) -> Result<CatalogRefreshReport, AgentdBridgeError> {
-        let refresh_guard = self.refresh_lock.lock().await;
-        let (discovered, errors) = self.discover_catalog_on_conn(conn_id, harnesses).await?;
+        let refresh_guard = tokio::select! {
+            () = cancel.cancelled() => return Err(AgentdBridgeError::Cancelled),
+            guard = self.refresh_lock.lock() => guard,
+        };
+        let (discovered, errors) = self
+            .discover_catalog_on_conn(conn_id, harnesses, cancel)
+            .await?;
         let updated_harnesses = persist_catalog_updates(store, discovered).await?;
         drop(refresh_guard);
         Ok(CatalogRefreshReport {
@@ -830,13 +873,17 @@ impl AgentdBroker {
         &self,
         conn_id: Uuid,
         harnesses: Vec<ManagerHarnessId>,
+        cancel: &CancellationToken,
     ) -> Result<(Vec<DiscoveredHarness>, Vec<HarnessDiscoveryError>), AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::DiscoverCatalog {
             request_id: request_id.clone(),
             harnesses,
         };
-        match self.send_request(conn_id, request_id, command).await? {
+        match self
+            .send_request(conn_id, request_id, command, cancel)
+            .await?
+        {
             AgentdToHost::CatalogResult {
                 harnesses, errors, ..
             } => Ok((harnesses, errors)),
@@ -1099,7 +1146,11 @@ impl AgentdBroker {
         conn_id: Uuid,
         request_id: String,
         command: HostToAgentd,
+        cancel: &CancellationToken,
     ) -> Result<AgentdToHost, AgentdBridgeError> {
+        if cancel.is_cancelled() {
+            return Err(AgentdBridgeError::Cancelled);
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         {
             let mut guard = lock_unpoison(&self.state);
@@ -1125,9 +1176,10 @@ impl AgentdBroker {
             armed: true,
         };
 
-        let received = reply_rx
-            .await
-            .map_err(|_| AgentdBridgeError::ConnectionClosed)?;
+        let received = tokio::select! {
+            () = cancel.cancelled() => return Err(AgentdBridgeError::Cancelled),
+            reply = reply_rx => reply.map_err(|_| AgentdBridgeError::ConnectionClosed)?,
+        };
         cleanup.disarm();
 
         if let AgentdToHost::CommandError { code, message, .. } = received {
@@ -1228,10 +1280,12 @@ async fn serve_agentd_socket(
         .register_connection(&identity, conn_id, outbound_tx);
     info!(peer = %peer_label, %conn_id, "agentd connected");
 
+    let refresh_cancel = shutdown.child_token();
     let mut connect_refresh = Some(spawn_connect_catalog_refresh(
         &context,
         conn_id,
         &peer_label,
+        refresh_cancel.clone(),
     ));
 
     loop {
@@ -1272,14 +1326,13 @@ async fn serve_agentd_socket(
         }
     }
 
+    refresh_cancel.cancel();
     context.agentd.unregister_connection(&peer_label, conn_id);
-    if let Some(handle) = connect_refresh {
-        handle.abort();
-        if let Err(err) = handle.await
-            && !err.is_cancelled()
-        {
-            warn!(peer = %peer_label, %err, "on-connect catalog refresh task ended abnormally");
-        }
+    if let Some(handle) = connect_refresh
+        && let Err(err) = handle.await
+        && !err.is_cancelled()
+    {
+        warn!(peer = %peer_label, %err, "on-connect catalog refresh task ended abnormally");
     }
     info!(peer = %peer_label, %conn_id, "agentd disconnected");
 }
@@ -1288,13 +1341,14 @@ fn spawn_connect_catalog_refresh(
     context: &Arc<ServerContext>,
     conn_id: Uuid,
     peer_label: &str,
+    cancel: CancellationToken,
 ) -> task::JoinHandle<()> {
     let context = Arc::clone(context);
     let peer_label = peer_label.to_owned();
     tokio::spawn(async move {
         match context
             .agentd
-            .refresh_catalog_from_conn(conn_id, &context.store, Vec::new())
+            .refresh_catalog_from_conn(conn_id, &context.store, Vec::new(), &cancel)
             .await
         {
             Ok(report) => {
@@ -1307,6 +1361,7 @@ fn spawn_connect_catalog_refresh(
                     );
                 }
             }
+            Err(AgentdBridgeError::Cancelled) => {}
             Err(err) => {
                 warn!(
                     peer = %peer_label,

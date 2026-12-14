@@ -29,11 +29,13 @@ use tracing::{debug, error, warn};
 
 use crate::routes::ServerContext;
 use crate::scratch::ProjectRoots;
+use crate::unpoison::lock_unpoison;
 use crate::vm_files::TelemetryProbeOutcome;
 use crate::vms::{self, RunningVmRecord};
 use vitals::{
     BaseHostVitals, ModernUxdState, VitalsCollector, read_raw_host_vitals, run_modern_uxd_listener,
 };
+pub use vitals::{HostMemorySample, read_host_memory_sample};
 use vm_obs::{
     RawVmHostData, VmAssembleInputs, VmCpuTracker, assemble_vm_records, read_raw_vm_host_data,
     sample_vm_telemetry,
@@ -61,6 +63,7 @@ pub struct DashboardHub {
     state: Mutex<HubState>,
     vm_cpu: Arc<Mutex<VmCpuTracker>>,
     latest: watch::Sender<Option<Arc<DashboardSnapshot>>>,
+    memory_samples: watch::Sender<Option<HostMemorySample>>,
     tasks: TaskTracker,
 }
 
@@ -77,6 +80,7 @@ impl DashboardHub {
             state: Mutex::new(HubState::default()),
             vm_cpu: Arc::new(Mutex::new(VmCpuTracker::default())),
             latest: watch::Sender::new(None),
+            memory_samples: watch::Sender::new(None),
             tasks: TaskTracker::new(),
         }
     }
@@ -88,11 +92,17 @@ impl DashboardHub {
         }
         let child = shutdown.child_token();
         let (vitals_tx, vitals_rx) = watch::channel(None);
+        let memory_samples = self.memory_samples.clone();
         state.vitals_shutdown = Some(child.clone());
         state.latest_vitals = Some(vitals_rx);
         drop(self.tasks.spawn(async move {
-            run_background_vitals(vitals_tx, child).await;
+            run_background_vitals(vitals_tx, memory_samples, child).await;
         }));
+    }
+
+    #[must_use]
+    pub fn subscribe_memory_samples(&self) -> watch::Receiver<Option<HostMemorySample>> {
+        self.memory_samples.subscribe()
     }
 
     pub fn latest_snapshot(&self) -> Option<Arc<DashboardSnapshot>> {
@@ -238,6 +248,7 @@ struct RawDashboardInputs {
 
 async fn run_background_vitals(
     latest_vitals: watch::Sender<Option<BaseHostVitals>>,
+    memory_samples: watch::Sender<Option<HostMemorySample>>,
     shutdown: CancellationToken,
 ) {
     let modern_uxd = Arc::new(Mutex::new(ModernUxdState::default()));
@@ -260,12 +271,14 @@ async fn run_background_vitals(
                             }
                         }
                     };
+                    let memory_sample = raw.memory_sample;
                     let timestamp_ms = unix_millis_now();
                     let snapshot = {
                         let modern_uxd = lock_unpoison(&modern_uxd);
                         collector.build_snapshot(timestamp_ms, &raw, &modern_uxd)
                     };
                     latest_vitals.send_modify(|slot| *slot = Some(snapshot));
+                    memory_samples.send_modify(|slot| *slot = Some(memory_sample));
                 }
             }
         }
@@ -656,10 +669,4 @@ fn unix_millis_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis());
     i64::try_from(millis).unwrap_or(i64::MAX)
-}
-
-fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

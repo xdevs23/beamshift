@@ -33,6 +33,13 @@ pub trait ManagerSessionStore: Send + Sync {
     ) -> Result<ManagerSessionRecord, Self::Error>;
 
     /// # Errors
+    fn set_manager_session_vm(
+        &self,
+        conversation_id: ConversationId,
+        vm_id: &str,
+    ) -> Result<(), Self::Error>;
+
+    /// # Errors
     fn clear_manager_session_vm(&self, conversation_id: ConversationId) -> Result<(), Self::Error>;
 
     /// # Errors

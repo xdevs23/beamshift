@@ -706,18 +706,13 @@
           };
           managerLaunchExt = pkgs.writeShellApplication {
             name = "beamshift-manager-launch";
-            runtimeInputs = [ pkgs.coreutils ];
+            runtimeInputs = [ ];
             text = ''
-              DATA_DIR="$3"
               if [ -n "''${BEAMSHIFT_MANAGER_GIT_DIR-}" ] && [ -d "$BEAMSHIFT_MANAGER_GIT_DIR" ]; then
                 printf 'share\t%s\t/repo.git\tro\n' "$BEAMSHIFT_MANAGER_GIT_DIR"
               fi
               if [ -n "''${BEAMSHIFT_MANAGER_SESSION_DIR-}" ] && [ -d "$BEAMSHIFT_MANAGER_SESSION_DIR" ]; then
                 printf 'share\t%s\t%s\trw\n' "$BEAMSHIFT_MANAGER_SESSION_DIR" "$BEAMSHIFT_MANAGER_SESSION_DIR"
-              fi
-              if [ "''${BEAMSHIFT_MANAGER_MODE-}" = "1" ]; then
-                printf '1\n' > "$DATA_DIR/beamshift-manager-mode"
-                chmod 600 "$DATA_DIR/beamshift-manager-mode"
               fi
             '';
           };

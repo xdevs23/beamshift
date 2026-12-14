@@ -88,6 +88,35 @@ impl ManagerSessionStore for SqliteStore {
         })
     }
 
+    fn set_manager_session_vm(
+        &self,
+        conversation_id: ConversationId,
+        vm_id: &str,
+    ) -> Result<(), Self::Error> {
+        let Some(vm_id) = normalize_optional_field(Some(vm_id)) else {
+            return Ok(());
+        };
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let updated = tx
+                .execute(
+                    "UPDATE manager_sessions
+                     SET vm_id = ?2, updated_at = ?3
+                     WHERE conversation_id = ?1;",
+                    params![conversation_id.as_i64(), vm_id, now],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "set_manager_session_vm",
+                    source,
+                })?;
+            debug!(
+                conversation_id = conversation_id.as_i64(),
+                updated, "updated manager session VM binding"
+            );
+            Ok(())
+        })
+    }
+
     fn clear_manager_session_vm(&self, conversation_id: ConversationId) -> Result<(), Self::Error> {
         let now = unix_millis_now()?;
         self.transact(move |tx| {

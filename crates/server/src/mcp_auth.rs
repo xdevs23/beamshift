@@ -8,7 +8,7 @@ use std::fs;
 use std::hint::black_box;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -26,6 +26,7 @@ use uuid::Uuid;
 use crate::private_files::{
     PreviousAccess, create_private_dir, read_private_file, write_private_file_atomic,
 };
+use crate::unpoison::lock_unpoison;
 
 const SIGNING_KEY_FILE_NAME: &str = "mcp-signing-key";
 const VM_MCP_CONFIG_FILE_NAME: &str = "beamshift-mcp.json";
@@ -809,6 +810,46 @@ impl McpTokenBroker {
 
         lock_unpoison(&self.registry).forget_unreferenced();
         self.remove_host_files_of_other_tabs(keeps_tab);
+        self.sweep_stale_manager_files();
+    }
+
+    pub fn sweep_stale_manager_files(&self) {
+        let entries = match fs::read_dir(&self.runtime_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+            Err(err) => {
+                warn!(
+                    path = %self.runtime_dir.display(),
+                    %err,
+                    "failed to list MCP runtime directory for manager credential cleanup"
+                );
+                return;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    warn!(%err, "failed to read an MCP manager credential file entry");
+                    continue;
+                }
+            };
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with(MANAGER_HOST_FILE_PREFIX)
+                || !name_str.ends_with(HOST_FILE_SUFFIX)
+            {
+                continue;
+            }
+            let conv_id = host_file_manager_conversation_id(&file_name);
+            let reg = lock_unpoison(&self.registry);
+            let is_active = conv_id.is_some_and(|id| reg.jti_by_manager.contains_key(&id));
+            if !is_active {
+                remove_host_file(&entry.path());
+            }
+        }
     }
 
     pub fn has_vm_session(&self, vm_id: &str) -> bool {
@@ -1092,16 +1133,20 @@ fn host_file_tab_id(file_name: &OsStr) -> Option<TabId> {
         .map(TabId::new)
 }
 
+fn host_file_manager_conversation_id(file_name: &OsStr) -> Option<ConversationId> {
+    file_name
+        .to_str()?
+        .strip_prefix(MANAGER_HOST_FILE_PREFIX)?
+        .strip_suffix(HOST_FILE_SUFFIX)?
+        .parse::<i64>()
+        .ok()
+        .map(ConversationId::new)
+}
+
 fn remove_host_file(path: &Path) {
     if let Err(err) = fs::remove_file(path)
         && err.kind() != io::ErrorKind::NotFound
     {
         warn!(path = %path.display(), %err, "failed to remove MCP credential file");
     }
-}
-
-fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

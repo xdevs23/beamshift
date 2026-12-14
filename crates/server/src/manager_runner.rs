@@ -29,7 +29,7 @@ use crate::bus::ChangeHub;
 use crate::manager_catalog::{effort_to_wire, harness_to_catalog, resolve_config};
 use crate::manager_records::active_conversation_config;
 use crate::manager_vm::{ManagerVmLease, ManagerVmLeaseError, ManagerVmPool};
-use crate::vm_files::lock_unpoison;
+use crate::unpoison::lock_unpoison;
 
 const CANCELLED_TOOL_ERROR: &str = "Cancelled.";
 const UNRESOLVED_TOOL_ERROR: &str = "Tool call ended without a result.";
@@ -368,7 +368,10 @@ impl ManagerRunner {
             return;
         }
 
-        let include_prior_transcript = match self.ensure_peer_session(&ctx, &config, &lease).await {
+        let include_prior_transcript = match self
+            .ensure_peer_session(&ctx, &config, &lease, turn_cancel)
+            .await
+        {
             Ok(include_transcript) => include_transcript,
             Err(err) => {
                 self.forget_peer_session(lease.peer_id);
@@ -395,10 +398,12 @@ impl ManagerRunner {
                 prompt,
                 Some(config.model.clone()),
                 Some(config.effort),
+                turn_cancel,
             )
             .await
         {
             Ok(rx) => rx,
+            Err(AgentdBridgeError::Cancelled) => return,
             Err(err) => {
                 if matches!(err, AgentdBridgeError::ConnectionClosed) {
                     self.forget_peer_session(lease.peer_id);
@@ -469,6 +474,7 @@ impl ManagerRunner {
         ctx: &TurnContext,
         config: &ResolvedTurnConfig,
         lease: &ManagerVmLease,
+        turn_cancel: &CancellationToken,
     ) -> Result<bool, String> {
         let conv_id = ctx.conversation.id;
         {
@@ -501,7 +507,7 @@ impl ManagerRunner {
             && let Some(parent_id) = ctx.conversation.parent_id
         {
             return self
-                .start_forked_peer_session(ctx, config, lease, parent_id, &paths)
+                .start_forked_peer_session(ctx, config, lease, parent_id, &paths, turn_cancel)
                 .await;
         }
 
@@ -511,11 +517,18 @@ impl ManagerRunner {
             .and_then(|record| record.harness_session_id.as_deref())
         {
             let resume_spec = build_start_session_spec(config, &paths, Some(prev_sid.to_owned()));
-            match self.agentd.start_session(lease.peer_id, resume_spec).await {
+            match self
+                .agentd
+                .start_session(lease.peer_id, resume_spec, turn_cancel)
+                .await
+            {
                 Ok(session_id) => {
                     self.record_peer_session(conv_id, config, lease, session_id)
                         .await;
                     return Ok(false);
+                }
+                Err(AgentdBridgeError::Cancelled) => {
+                    return Err(AgentdBridgeError::Cancelled.to_string());
                 }
                 Err(err) => {
                     debug!(
@@ -526,7 +539,7 @@ impl ManagerRunner {
                     let fresh_spec = build_start_session_spec(config, &paths, None);
                     let session_id = self
                         .agentd
-                        .start_session(lease.peer_id, fresh_spec)
+                        .start_session(lease.peer_id, fresh_spec, turn_cancel)
                         .await
                         .map_err(|start_err| start_err.to_string())?;
                     self.record_peer_session(conv_id, config, lease, session_id)
@@ -539,7 +552,7 @@ impl ManagerRunner {
         let fresh_spec = build_start_session_spec(config, &paths, None);
         let session_id = self
             .agentd
-            .start_session(lease.peer_id, fresh_spec)
+            .start_session(lease.peer_id, fresh_spec, turn_cancel)
             .await
             .map_err(|err| err.to_string())?;
         self.record_peer_session(conv_id, config, lease, session_id)
@@ -554,28 +567,30 @@ impl ManagerRunner {
         lease: &ManagerVmLease,
         parent_id: ConversationId,
         paths: &SessionPaths<'_>,
+        turn_cancel: &CancellationToken,
     ) -> Result<bool, String> {
         let conv_id = ctx.conversation.id;
         if let Some(parent_session) = ctx.parent_session.as_ref()
             && parent_session.harness == config.catalog_harness
             && let Some(parent_sid) = parent_session.harness_session_id.as_deref()
         {
-            match self.manager_vms.copy_session_dir(parent_id, conv_id).await {
-                Ok(_) => {}
-                Err(err) => {
-                    warn!(
-                        parent_id = parent_id.as_i64(),
-                        conversation_id = conv_id.as_i64(),
-                        %err,
-                        "failed to copy parent manager session directory for fork"
-                    );
-                }
+            if let Err(err) = self.manager_vms.copy_session_dir(parent_id, conv_id).await {
+                warn!(
+                    parent_id = parent_id.as_i64(),
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "failed to copy parent manager session directory for fork"
+                );
             }
             let resume_spec = build_start_session_spec(config, paths, Some(parent_sid.to_owned()));
-            let native_fork = match self.agentd.start_session(lease.peer_id, resume_spec).await {
+            let native_fork = match self
+                .agentd
+                .start_session(lease.peer_id, resume_spec, turn_cancel)
+                .await
+            {
                 Ok(_) => {
                     self.agentd
-                        .fork_session(lease.peer_id, parent_sid.to_owned(), None)
+                        .fork_session(lease.peer_id, parent_sid.to_owned(), None, turn_cancel)
                         .await
                 }
                 Err(err) => Err(err),
@@ -585,6 +600,9 @@ impl ManagerRunner {
                     self.record_peer_session(conv_id, config, lease, forked_sid)
                         .await;
                     return Ok(false);
+                }
+                Err(AgentdBridgeError::Cancelled) => {
+                    return Err(AgentdBridgeError::Cancelled.to_string());
                 }
                 Err(err) => {
                     debug!(
@@ -600,7 +618,7 @@ impl ManagerRunner {
         let fresh_spec = build_start_session_spec(config, paths, None);
         let session_id = self
             .agentd
-            .start_session(lease.peer_id, fresh_spec)
+            .start_session(lease.peer_id, fresh_spec, turn_cancel)
             .await
             .map_err(|err| err.to_string())?;
         self.record_peer_session(conv_id, config, lease, session_id)

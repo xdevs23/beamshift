@@ -24,6 +24,7 @@ use crate::http_ranges::{
     ConditionalRange, FileRequestConditions, FileValidators, RangeResolution, ResolvedRange,
 };
 use crate::routes::ServerContext;
+use crate::unpoison::lock_unpoison;
 
 mod stat;
 mod telemetry;
@@ -762,10 +763,4 @@ const fn hex_value(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
-}
-
-pub(crate) fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

@@ -313,6 +313,27 @@ struct DiskCounters {
     total_ios: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct HostMemorySample {
+    pub available_bytes: Option<u64>,
+    pub full_stall_total_micros: Option<u64>,
+    pub full_stall_avg10_percent: Option<f64>,
+}
+
+pub fn read_host_memory_sample() -> HostMemorySample {
+    let available_bytes = beamshift_host_memory::read_meminfo()
+        .ok()
+        .map(beamshift_host_memory::HostMemory::available_bytes);
+    let full_stall = beamshift_host_memory::read_full_memory_stall().ok();
+    HostMemorySample {
+        available_bytes,
+        full_stall_total_micros: full_stall
+            .map(beamshift_host_memory::FullMemoryStall::total_micros),
+        full_stall_avg10_percent: full_stall
+            .map(beamshift_host_memory::FullMemoryStall::avg10_percent),
+    }
+}
+
 pub struct RawHostVitals {
     sampled_at: Instant,
     ksm_saved_bytes: u64,
@@ -325,6 +346,7 @@ pub struct RawHostVitals {
     mem_total_bytes: u64,
     mem_pressure_avg10: f64,
     mem_cache_bytes: u64,
+    pub(super) memory_sample: HostMemorySample,
     net_counters: Option<NetCounters>,
     net_connected: bool,
     disk_counters: Option<DiskCounters>,
@@ -340,16 +362,24 @@ pub struct RawHostVitals {
 pub fn read_raw_host_vitals() -> RawHostVitals {
     let sampled_at = Instant::now();
     let ksm_saved_bytes = read_ksm_saved_bytes();
-    let (mem_total_bytes, mem_available_bytes) = match beamshift_host_memory::read_meminfo() {
-        Ok(mem) => (
+    let meminfo = beamshift_host_memory::read_meminfo().ok();
+    let (mem_total_bytes, mem_available_bytes) = meminfo.map_or((0, 0), |mem| {
+        (
             mem.total_kib().saturating_mul(KIB_BYTES),
             mem.available_bytes(),
-        ),
-        Err(_) => (0, 0),
-    };
+        )
+    });
     let mem_used_bytes = mem_total_bytes.saturating_sub(mem_available_bytes);
-    let mem_pressure_avg10 = beamshift_host_memory::read_full_memory_stall()
-        .map_or(0.0, beamshift_host_memory::FullMemoryStall::avg10_percent);
+    let full_stall = beamshift_host_memory::read_full_memory_stall().ok();
+    let mem_pressure_avg10 =
+        full_stall.map_or(0.0, beamshift_host_memory::FullMemoryStall::avg10_percent);
+    let memory_sample = HostMemorySample {
+        available_bytes: meminfo.map(beamshift_host_memory::HostMemory::available_bytes),
+        full_stall_total_micros: full_stall
+            .map(beamshift_host_memory::FullMemoryStall::total_micros),
+        full_stall_avg10_percent: full_stall
+            .map(beamshift_host_memory::FullMemoryStall::avg10_percent),
+    };
     let (running_threads, total_threads, last_pid) = read_loadavg_tasks();
 
     RawHostVitals {
@@ -364,6 +394,7 @@ pub fn read_raw_host_vitals() -> RawHostVitals {
         mem_total_bytes,
         mem_pressure_avg10,
         mem_cache_bytes: read_meminfo_cache_bytes(),
+        memory_sample,
         net_counters: read_net_counters(),
         net_connected: detect_network_connected(),
         disk_counters: read_disk_counters(),

@@ -20,6 +20,7 @@ use serde_json::Value;
 use tokio::task;
 use tokio::time::timeout;
 
+use crate::confined_fs::{ConfinedOpenError, open_confined_regular_file};
 use crate::draft_storage::{
     self, AsyncDraftWriter, DraftCopyError, DraftFileGuard, DraftStreamWriteError,
     MAX_DRAFT_FILE_BYTES, ManagedDraftName, extract_allowed_extension,
@@ -140,6 +141,16 @@ pub(super) async fn handle_attach_draft(
             )
             .await?
         }
+        DraftSource::ManagerWorkspace { workspace_dir } => {
+            copy_draft_from_manager_workspace(
+                context,
+                &project.id,
+                workspace_dir,
+                &parsed_path,
+                managed_name,
+            )
+            .await?
+        }
     };
 
     let guard = principal.draft_write_guard();
@@ -165,6 +176,9 @@ enum DraftSource {
     Local {
         canonical_root: PathBuf,
     },
+    ManagerWorkspace {
+        workspace_dir: PathBuf,
+    },
 }
 
 impl DraftSource {
@@ -172,6 +186,7 @@ impl DraftSource {
         match self {
             Self::Vm { vm_workdir, .. } => vm_workdir.as_deref(),
             Self::Local { canonical_root } => Some(canonical_root.as_path()),
+            Self::ManagerWorkspace { workspace_dir } => Some(workspace_dir.as_path()),
         }
     }
 }
@@ -337,11 +352,7 @@ async fn resolve_draft_source(
         }
         McpSubject::ManagerConversation(conv_id) => {
             let workspace_dir = context.manager_vms.workspace_dir(*conv_id);
-            let canonical_root = task::spawn_blocking(move || fs::canonicalize(&workspace_dir))
-                .await
-                .map_err(ToolCallError::StorageJoin)?
-                .map_err(|_| ToolCallError::DraftFile(DraftFileError::LocalRootUnavailable))?;
-            Ok(DraftSource::Local { canonical_root })
+            Ok(DraftSource::ManagerWorkspace { workspace_dir })
         }
     }
 }
@@ -531,6 +542,80 @@ async fn copy_draft_from_local_project(
     })
     .await
     .map_err(ToolCallError::StorageJoin)?
+}
+
+async fn copy_draft_from_manager_workspace(
+    context: &ServerContext,
+    project_id: &ProjectId,
+    workspace_dir: PathBuf,
+    source: &ParsedSourcePath,
+    managed_name: ManagedDraftName,
+) -> Result<DraftFileGuard, ToolCallError> {
+    let data_dir = context.data_dir.clone();
+    let project_id = project_id.clone();
+    let raw = source.raw.clone();
+    let normalized_rel = source.normalized_relative.clone();
+
+    task::spawn_blocking(move || {
+        let relative = match normalized_rel {
+            Some(rel) => rel,
+            None => resolve_confined_absolute_relative(&workspace_dir, Path::new(&raw))?,
+        };
+        let mut file =
+            open_confined_regular_file(&workspace_dir, &relative).map_err(|err| match err {
+                ConfinedOpenError::InvalidPath => {
+                    ToolCallError::DraftFile(DraftFileError::OutsideProject)
+                }
+                ConfinedOpenError::NotFound => ToolCallError::DraftFile(DraftFileError::NotFound),
+                ConfinedOpenError::Symlink => ToolCallError::DraftFile(DraftFileError::Symlink),
+                ConfinedOpenError::NotRegular => {
+                    ToolCallError::DraftFile(DraftFileError::NotRegular)
+                }
+                ConfinedOpenError::Io(io_err) => {
+                    ToolCallError::DraftFile(DraftFileError::ReadIo(io_err))
+                }
+            })?;
+        let meta = file
+            .metadata()
+            .map_err(|io_err| ToolCallError::DraftFile(DraftFileError::ReadIo(io_err)))?;
+        if meta.len() > MAX_DRAFT_FILE_BYTES {
+            return Err(ToolCallError::DraftFile(DraftFileError::TooLarge));
+        }
+
+        stream_reader_to_managed_draft(&data_dir, &project_id, &managed_name, &mut file).map_err(
+            |err| match err {
+                DraftCopyError::TooLarge => ToolCallError::DraftFile(DraftFileError::TooLarge),
+                DraftCopyError::Read(io_err) => {
+                    ToolCallError::DraftFile(DraftFileError::ReadIo(io_err))
+                }
+                DraftCopyError::Write(io_err) => {
+                    ToolCallError::DraftFile(DraftFileError::WriteIo(io_err))
+                }
+            },
+        )
+    })
+    .await
+    .map_err(ToolCallError::StorageJoin)?
+}
+
+fn resolve_confined_absolute_relative(
+    workspace_dir: &Path,
+    candidate: &Path,
+) -> Result<PathBuf, ToolCallError> {
+    if let Ok(stripped) = candidate.strip_prefix(workspace_dir) {
+        return Ok(stripped.to_path_buf());
+    }
+    let canonical_root = fs::canonicalize(workspace_dir).map_err(|io_err| {
+        if io_err.kind() == io::ErrorKind::NotFound {
+            ToolCallError::DraftFile(DraftFileError::LocalRootUnavailable)
+        } else {
+            ToolCallError::DraftFile(DraftFileError::ReadIo(io_err))
+        }
+    })?;
+    candidate
+        .strip_prefix(&canonical_root)
+        .map(Path::to_path_buf)
+        .map_err(|_| ToolCallError::DraftFile(DraftFileError::OutsideProject))
 }
 
 fn build_display_path(

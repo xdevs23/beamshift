@@ -236,7 +236,7 @@ pub async fn refresh_catalog(
 ) -> Result<Json<ManagerCatalogResponse>, ManagerApiError> {
     let report = match context
         .agentd
-        .refresh_catalog_into_store(&context.store, Vec::new())
+        .refresh_catalog_into_store(&context.store, Vec::new(), &context.shutdown)
         .await
     {
         Ok(report) => report,

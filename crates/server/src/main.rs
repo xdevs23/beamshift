@@ -16,6 +16,7 @@ mod board_snippets_api;
 mod bus;
 mod change_bridge;
 mod clipboard;
+mod confined_fs;
 mod daemon_events;
 mod dashboard;
 mod draft_storage;
@@ -45,6 +46,7 @@ mod tab_launch;
 mod tcp_listener;
 mod term_ws;
 mod tls;
+mod unpoison;
 mod vm_bridge;
 mod vm_files;
 mod vms;
@@ -168,7 +170,7 @@ fn resolve_runtime_paths(args: &Args) -> RuntimePaths {
 }
 
 async fn run(args: Args) -> Result<(), ServerError> {
-    let paths = resolve_runtime_paths(&args);
+    let mut paths = resolve_runtime_paths(&args);
     let (listener, local_addr) = bind_tcp_listener(args.bind).await?;
     let tls_config = args
         .tls
@@ -186,9 +188,52 @@ async fn run(args: Args) -> Result<(), ServerError> {
         local_addr,
         tls_config.is_some(),
         &paths.data_dir,
-        paths.agentd_bin,
+        paths.agentd_bin.take(),
     )
     .await?;
+    let shutdown = CancellationToken::new();
+    let shutdown_watcher = tokio::spawn(watch_shutdown_signal(shutdown.clone())?);
+    let Some((context, tasks)) = initialize_runtime(StartupRuntimeInputs {
+        paths,
+        store,
+        bus,
+        tabs_changed,
+        brokers,
+        tls_enabled: tls_config.is_some(),
+        shutdown,
+        shutdown_watcher,
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    serve_and_shutdown(listener, local_addr, tls_config, &context, status, tasks).await
+}
+
+struct StartupRuntimeInputs {
+    paths: RuntimePaths,
+    store: Arc<SqliteStore>,
+    bus: Arc<ChangeHub>,
+    tabs_changed: DeferSignal,
+    brokers: VmBrokers,
+    tls_enabled: bool,
+    shutdown: CancellationToken,
+    shutdown_watcher: task::JoinHandle<()>,
+}
+
+async fn initialize_runtime(
+    inputs: StartupRuntimeInputs,
+) -> Result<Option<(Arc<ServerContext>, BackgroundTasks)>, ServerError> {
+    let StartupRuntimeInputs {
+        paths,
+        store,
+        bus,
+        tabs_changed,
+        brokers,
+        tls_enabled,
+        shutdown,
+        shutdown_watcher,
+    } = inputs;
     let scratch_cleanup = Arc::new(ScratchCleanup::new(Arc::clone(&store)));
     let local_attachments = Arc::new(
         LocalAttachmentStore::open(paths.data_dir.join("uploads"))
@@ -196,39 +241,48 @@ async fn run(args: Args) -> Result<(), ServerError> {
     );
     let opening_tabs = Arc::new(OpeningTabs::default());
     let boot_id = Uuid::new_v4().to_string();
-    let shutdown = CancellationToken::new();
     let manager_toolchain = paths.toolchain.clone();
     let host_command_conclusions = Arc::new(Mutex::new(()));
-    let (daemon, daemon_event_relay) = connect_daemon(
+    let daemon_handler = DaemonEventHandler {
+        server_id: boot_id.clone(),
+        store: Arc::clone(&store),
+        clipboard: Arc::clone(&brokers.clipboard),
+        mcp_auth: Arc::clone(&brokers.mcp_auth),
+        agentd: Arc::clone(&brokers.agentd),
+        scratch_cleanup: Arc::clone(&scratch_cleanup),
+        local_attachments: Arc::clone(&local_attachments),
+        opening_tabs: Arc::clone(&opening_tabs),
+        bus: Arc::clone(&bus),
+        host_command_conclusions: Arc::clone(&host_command_conclusions),
+    };
+    let (daemon, daemon_event_relay, shutdown_watcher) = connect_daemon_or_cancel(
         DaemonClient::connect_or_spawn(paths.data_dir.clone(), paths.daemon_bin, paths.toolchain),
-        DaemonEventHandler {
-            server_id: boot_id.clone(),
-            store: Arc::clone(&store),
-            clipboard: Arc::clone(&brokers.clipboard),
-            mcp_auth: Arc::clone(&brokers.mcp_auth),
-            agentd: Arc::clone(&brokers.agentd),
-            scratch_cleanup: Arc::clone(&scratch_cleanup),
-            local_attachments: Arc::clone(&local_attachments),
-            opening_tabs: Arc::clone(&opening_tabs),
-            bus: Arc::clone(&bus),
-            host_command_conclusions: Arc::clone(&host_command_conclusions),
-        },
-        shutdown.clone(),
+        daemon_handler,
+        &shutdown,
+        shutdown_watcher,
     )
     .await?;
     let voice = Arc::new(VoiceRuntime::new(&paths.data_dir));
     let host_command_tasks = TaskTracker::new();
     let dashboard = Arc::new(DashboardHub::new());
     dashboard.start_background_vitals(&shutdown);
-    let manager_runtime = start_manager_runtime(
-        paths.data_dir.clone(),
-        manager_toolchain,
-        &store,
-        &bus,
-        &brokers,
-        &shutdown,
+    let Some((manager_runtime, daemon_event_relay, shutdown_watcher)) = init_manager_or_cleanup(
+        ManagerStartupInputs {
+            data_dir: paths.data_dir.clone(),
+            toolchain: manager_toolchain,
+            store: &store,
+            bus: &bus,
+            brokers: &brokers,
+            dashboard: &dashboard,
+            shutdown: &shutdown,
+        },
+        daemon_event_relay,
+        shutdown_watcher,
     )
-    .await?;
+    .await?
+    else {
+        return Ok(None);
+    };
     let context = Arc::new(ServerContext {
         data_dir: paths.data_dir,
         store: Arc::clone(&store),
@@ -251,7 +305,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
         opening_tabs,
         voice: Arc::clone(&voice),
         fonts_dir: paths.fonts_dir,
-        tls_enabled: tls_config.is_some(),
+        tls_enabled,
         boot_id,
         shutdown: shutdown.clone(),
     });
@@ -261,9 +315,100 @@ async fn run(args: Args) -> Result<(), ServerError> {
         tabs_changed,
         manager_runtime.tasks,
         brokers.listener,
+        shutdown_watcher,
         host_command_tasks,
-    )?;
-    serve_and_shutdown(listener, local_addr, tls_config, &context, status, tasks).await
+    );
+    Ok(Some((context, tasks)))
+}
+
+type ConnectedDaemon = (
+    Arc<DaemonClient>,
+    task::JoinHandle<()>,
+    task::JoinHandle<()>,
+);
+
+async fn connect_daemon_or_cancel(
+    connecting: impl Future<Output = Result<DaemonClient, DaemonClientError>>,
+    handler: DaemonEventHandler,
+    shutdown: &CancellationToken,
+    shutdown_watcher: task::JoinHandle<()>,
+) -> Result<ConnectedDaemon, ServerError> {
+    match connect_daemon(connecting, handler, shutdown.clone()).await {
+        Ok((daemon, relay)) => Ok((daemon, relay, shutdown_watcher)),
+        Err(err) => {
+            shutdown.cancel();
+            join_background_task(shutdown_watcher, "shutdown signal watcher").await;
+            Err(err)
+        }
+    }
+}
+
+struct ManagerStartupInputs<'a> {
+    data_dir: PathBuf,
+    toolchain: VmToolchain,
+    store: &'a Arc<SqliteStore>,
+    bus: &'a Arc<ChangeHub>,
+    brokers: &'a VmBrokers,
+    dashboard: &'a Arc<DashboardHub>,
+    shutdown: &'a CancellationToken,
+}
+
+type StartedManager = (ManagerRuntime, task::JoinHandle<()>, task::JoinHandle<()>);
+
+async fn init_manager_or_cleanup(
+    inputs: ManagerStartupInputs<'_>,
+    daemon_event_relay: task::JoinHandle<()>,
+    shutdown_watcher: task::JoinHandle<()>,
+) -> Result<Option<StartedManager>, ServerError> {
+    let outcome = start_manager_runtime(
+        inputs.data_dir,
+        inputs.toolchain,
+        inputs.store,
+        inputs.bus,
+        inputs.brokers,
+        inputs.dashboard,
+        inputs.shutdown,
+    )
+    .await;
+    match outcome {
+        Ok(Some(runtime)) => Ok(Some((runtime, daemon_event_relay, shutdown_watcher))),
+        Ok(None) => {
+            cleanup_interrupted_startup(
+                inputs.shutdown,
+                &inputs.brokers.agentd,
+                inputs.dashboard,
+                daemon_event_relay,
+                shutdown_watcher,
+            )
+            .await;
+            Ok(None)
+        }
+        Err(err) => {
+            cleanup_interrupted_startup(
+                inputs.shutdown,
+                &inputs.brokers.agentd,
+                inputs.dashboard,
+                daemon_event_relay,
+                shutdown_watcher,
+            )
+            .await;
+            Err(err)
+        }
+    }
+}
+
+async fn cleanup_interrupted_startup(
+    shutdown: &CancellationToken,
+    agentd: &AgentdBroker,
+    dashboard: &DashboardHub,
+    daemon_event_relay: task::JoinHandle<()>,
+    shutdown_watcher: task::JoinHandle<()>,
+) {
+    shutdown.cancel();
+    agentd.shutdown();
+    dashboard.shutdown().await;
+    join_background_task(daemon_event_relay, "terminal daemon event").await;
+    join_background_task(shutdown_watcher, "shutdown signal watcher").await;
 }
 
 fn start_background_tasks(
@@ -272,10 +417,10 @@ fn start_background_tasks(
     tabs_changed: DeferSignal,
     manager_tasks: ManagerBackgroundTasks,
     vm_bridge_listener: Option<VmBridgeListener>,
+    shutdown_watcher: task::JoinHandle<()>,
     host_command_tasks: TaskTracker,
-) -> Result<BackgroundTasks, ServerError> {
+) -> BackgroundTasks {
     let shutdown = context.shutdown.clone();
-    let shutdown_watcher = tokio::spawn(watch_shutdown_signal(shutdown.clone())?);
     let change_bridge = spawn_change_bridge(
         &context.store,
         tabs_changed,
@@ -284,7 +429,7 @@ fn start_background_tasks(
         shutdown.clone(),
     );
     let voice_reaper = context.voice.spawn_idle_reaper(shutdown.clone());
-    Ok(BackgroundTasks {
+    BackgroundTasks {
         daemon_event_relay,
         change_bridge,
         voice_reaper,
@@ -300,7 +445,7 @@ fn start_background_tasks(
         ),
         shutdown_watcher,
         host_command_tasks,
-    })
+    }
 }
 
 struct ManagerBackgroundTasks {
@@ -321,14 +466,16 @@ async fn start_manager_runtime(
     store: &Arc<SqliteStore>,
     bus: &Arc<ChangeHub>,
     brokers: &VmBrokers,
+    dashboard: &Arc<DashboardHub>,
     shutdown: &CancellationToken,
-) -> Result<ManagerRuntime, ServerError> {
+) -> Result<Option<ManagerRuntime>, ServerError> {
     let pool = Arc::new(ManagerVmPool::new(
         data_dir,
         toolchain,
         Arc::clone(store),
         Arc::clone(&brokers.agentd),
         Arc::clone(&brokers.mcp_auth),
+        dashboard.subscribe_memory_samples(),
         shutdown.clone(),
     ));
     let (runner, wake_rx) = ManagerRunner::new(
@@ -339,13 +486,16 @@ async fn start_manager_runtime(
         shutdown.clone(),
     );
     pool.reconcile_startup().await;
+    if shutdown.is_cancelled() {
+        return Ok(None);
+    }
     runner.unlatch();
     let hostdo_deny = pool
         .spawn_hostdo_deny_socket()
         .map_err(ServerError::ManagerVm)?;
     let pressure_evictor = pool.spawn_pressure_evictor();
     let runner_loop = runner.spawn_loop(wake_rx);
-    Ok(ManagerRuntime {
+    Ok(Some(ManagerRuntime {
         pool,
         runner,
         tasks: ManagerBackgroundTasks {
@@ -353,7 +503,7 @@ async fn start_manager_runtime(
             pressure_evictor,
             runner_loop,
         },
-    })
+    }))
 }
 
 async fn serve_and_shutdown(
@@ -428,10 +578,9 @@ fn spawn_initial_catalog_refresh(
     let store = Arc::clone(store);
     let agentd = Arc::clone(agentd);
     Some(tokio::spawn(async move {
-        let outcome = tokio::select! {
-            () = shutdown.cancelled() => return,
-            outcome = agentd.refresh_catalog_into_store(&store, Vec::new()) => outcome,
-        };
+        let outcome = agentd
+            .refresh_catalog_into_store(&store, Vec::new(), &shutdown)
+            .await;
         match outcome {
             Ok(report) => {
                 for err in report.errors {
@@ -442,6 +591,7 @@ fn spawn_initial_catalog_refresh(
                     );
                 }
             }
+            Err(agentd_bridge::AgentdBridgeError::Cancelled) => {}
             Err(err) => {
                 warn!(%err, "startup manager catalog refresh did not populate models");
             }

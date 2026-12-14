@@ -126,91 +126,98 @@ pub fn find_running_vm(vm_id: &str, project_roots: &ProjectRoots) -> Option<Runn
 }
 
 pub fn is_vm_running(vm_id: &str) -> bool {
-    let Some(registry_dir) = isolated_vm_registry_dir() else {
-        return false;
-    };
-    let Ok(entries) = fs::read_dir(&registry_dir) else {
-        return false;
-    };
-    entries
-        .filter_map(Result::ok)
-        .any(|entry| is_matching_running_vm_record(&entry.path(), vm_id))
+    read_live_vm_registry_entries()
+        .into_iter()
+        .any(|(_, entry)| entry.id == vm_id)
 }
 
-pub fn find_running_vm_for_workdir(workdir: &Path) -> Option<String> {
-    let target = workdir.to_str()?;
-    let registry_dir = isolated_vm_registry_dir()?;
-    let entries = fs::read_dir(&registry_dir).ok()?;
-    let mut matches = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(raw_text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(record) = serde_json::from_str::<RawVmRecord>(&raw_text) else {
-            continue;
-        };
-        if record.is_auxiliary_build() {
-            continue;
-        }
-        if let Some(pid) = record.pid
-            && !is_process_alive(pid)
-        {
-            continue;
-        }
-        let Some(actual) = record
-            .project_path
-            .or(record.project)
-            .or(record.workdir)
-            .or(record.cwd)
-        else {
-            continue;
-        };
-        let canonical_actual = fs::canonicalize(&actual).ok();
-        if !fs_browse::paths_match(&actual, canonical_actual.as_deref(), target) {
-            continue;
-        }
-        let id = record
-            .id
-            .or_else(|| {
-                path.file_stem()
-                    .map(|stem| stem.to_string_lossy().into_owned())
-            })
-            .filter(|value| !value.is_empty());
-        if let Some(vm_id) = id {
-            matches.push(vm_id);
-        }
-    }
+pub fn find_running_vms_for_workdir(workdir: &Path) -> Vec<String> {
+    let Some(target) = workdir.to_str() else {
+        return Vec::new();
+    };
+    let mut matches: Vec<String> = read_live_vm_registry_entries()
+        .into_iter()
+        .filter_map(|(_, entry)| {
+            let actual = entry.project_path?;
+            let canonical_actual = fs::canonicalize(&actual).ok();
+            fs_browse::paths_match(&actual, canonical_actual.as_deref(), target).then_some(entry.id)
+        })
+        .collect();
     matches.sort();
-    matches.into_iter().next()
+    matches.dedup();
+    matches
 }
 
-fn is_matching_running_vm_record(path: &Path, vm_id: &str) -> bool {
+pub fn find_running_vms_under_dir(parent_dir: &Path) -> Vec<String> {
+    let canonical_parent = fs::canonicalize(parent_dir).ok();
+    let mut matches: Vec<String> = read_live_vm_registry_entries()
+        .into_iter()
+        .filter_map(|(_, entry)| {
+            let actual = entry.project_path?;
+            let actual_path = Path::new(&actual);
+            let direct_match = actual_path.starts_with(parent_dir);
+            let canonical_match = canonical_parent.as_deref().is_some_and(|parent| {
+                fs::canonicalize(actual_path).is_ok_and(|canonical| canonical.starts_with(parent))
+            });
+            (direct_match || canonical_match).then_some(entry.id)
+        })
+        .collect();
+    matches.sort();
+    matches.dedup();
+    matches
+}
+
+struct LiveVmRegistryEntry {
+    id: String,
+    record: RawVmRecord,
+    project_path: Option<String>,
+}
+
+fn read_live_vm_registry_entry(path: &Path) -> Option<LiveVmRegistryEntry> {
     if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-        return false;
+        return None;
     }
-    let Ok(raw_text) = fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(record) = serde_json::from_str::<RawVmRecord>(&raw_text) else {
-        return false;
-    };
+    let raw_text = fs::read_to_string(path).ok()?;
+    let mut record = serde_json::from_str::<RawVmRecord>(&raw_text).ok()?;
     if record.is_auxiliary_build() {
-        return false;
+        return None;
     }
     if let Some(pid) = record.pid
         && !is_process_alive(pid)
     {
-        return false;
+        return None;
     }
-    let id = record.id.or_else(|| {
-        path.file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-    });
-    id.as_deref() == Some(vm_id)
+    let id = record
+        .id
+        .take()
+        .or_else(|| {
+            path.file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        })
+        .filter(|value| !value.is_empty())?;
+    let project_path = record.take_project_path();
+    Some(LiveVmRegistryEntry {
+        id,
+        record,
+        project_path,
+    })
+}
+
+fn read_live_vm_registry_entries() -> Vec<(PathBuf, LiveVmRegistryEntry)> {
+    let Some(registry_dir) = isolated_vm_registry_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&registry_dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let parsed = read_live_vm_registry_entry(&path)?;
+            Some((path, parsed))
+        })
+        .collect()
 }
 
 pub fn discover_running_vms(
@@ -302,20 +309,13 @@ fn path_matches_any(actual: &str, allowed: &[String]) -> bool {
 }
 
 pub fn discover_running_vm_records(project_roots: &ProjectRoots) -> Vec<RunningVmRecord> {
-    let Some(registry_dir) = isolated_vm_registry_dir() else {
-        return Vec::new();
-    };
-    let Ok(entries) = fs::read_dir(&registry_dir) else {
-        return Vec::new();
-    };
-
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
 
-    let mut records: Vec<RunningVmRecord> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| parse_vm_record(&entry.path(), now_secs, project_roots))
+    let mut records: Vec<RunningVmRecord> = read_live_vm_registry_entries()
+        .into_iter()
+        .map(|(path, entry)| build_running_vm_record(&path, entry, now_secs, project_roots))
         .collect();
     records.sort_by(|left, right| left.id.cmp(&right.id));
     records
@@ -334,35 +334,17 @@ fn read_running_vms(project_roots: &ProjectRoots) -> Vec<RunningVmSummary> {
         .collect()
 }
 
-fn parse_vm_record(
+fn build_running_vm_record(
     path: &Path,
+    entry: LiveVmRegistryEntry,
     now_secs: u64,
     project_roots: &ProjectRoots,
-) -> Option<RunningVmRecord> {
-    if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-        return None;
-    }
-    let raw_text = fs::read_to_string(path).ok()?;
-    let mut record = serde_json::from_str::<RawVmRecord>(&raw_text).ok()?;
-    if record.is_auxiliary_build() {
-        return None;
-    }
-    if let Some(pid) = record.pid
-        && !is_process_alive(pid)
-    {
-        return None;
-    }
-
-    let id = record
-        .id
-        .take()
-        .or_else(|| {
-            path.file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-        })
-        .filter(|value| !value.is_empty())?;
-
-    let vm_project_path = record.take_project_path();
+) -> RunningVmRecord {
+    let LiveVmRegistryEntry {
+        id,
+        record,
+        project_path: vm_project_path,
+    } = entry;
 
     let scratch = vm_project_path
         .as_deref()
@@ -392,7 +374,7 @@ fn parse_vm_record(
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
 
-    Some(RunningVmRecord {
+    RunningVmRecord {
         id,
         pid: record.pid,
         launcher: record.launcher.filter(|value| !value.is_empty()),
@@ -404,7 +386,7 @@ fn parse_vm_record(
         voidport_control,
         uptime_secs,
         scratch,
-    })
+    }
 }
 
 fn isolated_vm_registry_path() -> Option<PathBuf> {

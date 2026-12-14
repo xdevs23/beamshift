@@ -824,7 +824,8 @@
               systemd.services.beamshift-vm-filesd = {
                 description = "Beamshift VM file streaming daemon";
                 wantedBy = [ "multi-user.target" ];
-                after = [ "isolated-vm-setup.service" "network.target" ];
+                after = [ "isolated-vm-setup.service" "isolated-vm-voidport.service" "network.target" ];
+                requires = [ "isolated-vm-voidport.service" ];
                 unitConfig.ConditionPathExists = clipboardConfigPath;
                 environment = {
                   HOME = "/root";
@@ -850,8 +851,9 @@
               systemd.services.beamshift-agentd = {
                 description = "Beamshift VM agent harness daemon";
                 wantedBy = [ "multi-user.target" ];
-                after = [ "isolated-vm-setup.service" "network.target" ]
+                after = [ "isolated-vm-setup.service" "isolated-vm-voidport.service" "network.target" ]
                   ++ lib.optional hasCc "agentic-vm-cc-setup.service";
+                requires = [ "isolated-vm-voidport.service" ];
                 unitConfig.ConditionPathExists = agentdConfigPath;
                 environment = {
                   HOME = "/root";

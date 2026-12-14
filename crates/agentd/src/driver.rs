@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::string::FromUtf8Error;
 use std::sync::Arc;
@@ -24,6 +25,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum DriverError {
     SpawnFailed {
         program: &'static str,
+        resolved_program: PathBuf,
+        cwd: Option<PathBuf>,
+        cwd_missing: bool,
         source: io::Error,
     },
     Io {
@@ -74,8 +78,27 @@ impl DriverError {
 impl fmt::Display for DriverError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::SpawnFailed { program, source } => {
-                write!(formatter, "failed to spawn {program}: {source}")
+            Self::SpawnFailed {
+                program,
+                resolved_program,
+                cwd,
+                cwd_missing,
+                source,
+            } => {
+                if *cwd_missing && let Some(dir) = cwd.as_ref() {
+                    write!(
+                        formatter,
+                        "failed to spawn {program} ({}): working directory {} does not exist ({source})",
+                        resolved_program.display(),
+                        dir.display()
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        "failed to spawn {program} ({}): {source}",
+                        resolved_program.display()
+                    )
+                }
             }
             Self::Io { context, source } => write!(formatter, "{context}: {source}"),
             Self::Serialize { source } => {

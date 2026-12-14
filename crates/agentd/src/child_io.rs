@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::io;
+use std::path::PathBuf;
 use std::process::Stdio;
 
 use nix::sys::signal::{Signal, kill};
@@ -29,13 +31,25 @@ impl ChildProcess {
         command: &mut Command,
         harness_name: &'static str,
     ) -> Result<Self, DriverError> {
+        let resolved_program = PathBuf::from(command.as_std().get_program());
+        let cwd = command.as_std().get_current_dir().map(PathBuf::from);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|source| DriverError::SpawnFailed { program, source })?;
+            .map_err(|source| {
+                let cwd_missing = source.kind() == io::ErrorKind::NotFound
+                    && cwd.as_deref().is_some_and(|dir| !dir.is_dir());
+                DriverError::SpawnFailed {
+                    program,
+                    resolved_program,
+                    cwd,
+                    cwd_missing,
+                    source,
+                }
+            })?;
         let pid = child.id();
 
         let stdin = child.stdin.take().ok_or_else(|| DriverError::Protocol {

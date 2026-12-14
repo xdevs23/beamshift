@@ -5,16 +5,13 @@ mod error;
 mod grid;
 mod host_memory;
 mod osc52;
-mod registry;
 mod runtime_tabs;
 mod scrollback;
 
 use std::collections::HashSet;
-use std::env;
 use std::error::Error;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, SendError, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
@@ -30,7 +27,12 @@ use beamshift_contracts::{ClipboardOp, TermRow, TermServerMessage};
 use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{
-    LaunchSpec, TabId, TabKind, TabMeta, TabOwner, TabState, TerminalBackend, TerminalSize,
+    ClipboardLifecycle, LaunchSpec, TabExitHook, TabId, TabKind, TabMeta, TabOwner, TabState,
+    TerminalBackend, TerminalSize,
+};
+use beamshift_isolated_vm::{
+    VmHostFiles, VmStopOutcome, VmToolchain, is_vm_handed_off, live_vm_ids_for_project,
+    resolve_host_shell, stop_vm_sync,
 };
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{Notify, broadcast, watch};
@@ -41,7 +43,6 @@ pub use error::PtyError;
 use grid::{GridDimensions, capture_frame};
 use host_memory::HostMemoryMonitor;
 pub use osc52::ClipboardStoreUpdate;
-pub use registry::vm_data_dir;
 use runtime_tabs::{OpeningReservation, RuntimeTabs};
 use scrollback::{
     PrimaryScrollback, reclaim_scrollback_under_pressure, scroll_within_history,
@@ -58,91 +59,6 @@ const BOOT_HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(500);
 // Brief grace window after `<vmDir>/handed-off` appears so launcher.sh sets HANDOFF=1 and
 // execs isolated-vm-attach before a detached tab terminates the attach client.
 const BOOT_HANDOFF_DETACH_GRACE: Duration = Duration::from_millis(250);
-
-pub trait ClipboardLifecycle: Send + Sync {
-    fn provision_tab(&self, tab_id: &TabId) -> Option<PathBuf>;
-    fn bind_vm(&self, tab_id: &TabId, vm_id: &str);
-    fn release_tab(&self, tab_id: &TabId);
-}
-
-pub trait TabExitHook: Send + Sync {
-    fn tab_exited(&self, meta: &TabMeta);
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VmHostFiles<'a> {
-    pub clipboard: Option<&'a Path>,
-    pub mcp: Option<&'a Path>,
-    pub agentd: Option<&'a Path>,
-}
-
-#[derive(Debug, Clone)]
-pub struct VmLauncherCommand {
-    pub program: PathBuf,
-    pub args: Vec<String>,
-    pub allow_unfree: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct VmToolchain {
-    pub agentic_vm_flake: Option<String>,
-    pub vm_flake_attr: Option<String>,
-    pub launcher_bin: Option<PathBuf>,
-    pub attach_bin: Option<PathBuf>,
-    pub manager_bin: Option<PathBuf>,
-    pub nix_bin: PathBuf,
-    pub approval_socket: Option<PathBuf>,
-}
-
-impl VmToolchain {
-    #[must_use]
-    pub fn with_default_nix() -> Self {
-        Self {
-            agentic_vm_flake: None,
-            vm_flake_attr: None,
-            launcher_bin: None,
-            attach_bin: None,
-            manager_bin: None,
-            nix_bin: PathBuf::from("nix"),
-            approval_socket: None,
-        }
-    }
-
-    #[must_use]
-    pub fn launcher_command(&self, entrypoint: Option<&str>) -> Option<VmLauncherCommand> {
-        if let Some(launcher) = self.launcher_bin.as_ref() {
-            let mut args = Vec::new();
-            if let Some(ep) = entrypoint {
-                args.push(String::from("--entrypoint"));
-                args.push(ep.to_owned());
-            }
-            Some(VmLauncherCommand {
-                program: launcher.clone(),
-                args,
-                allow_unfree: false,
-            })
-        } else if let Some(flake_ref) = self.agentic_vm_flake.as_deref() {
-            let attr = self.vm_flake_attr.as_deref().unwrap_or("multi");
-            let mut args = vec![
-                String::from("run"),
-                String::from("--impure"),
-                format!("{flake_ref}#{attr}"),
-            ];
-            if let Some(ep) = entrypoint {
-                args.push(String::from("--"));
-                args.push(String::from("--entrypoint"));
-                args.push(ep.to_owned());
-            }
-            Some(VmLauncherCommand {
-                program: self.nix_bin.clone(),
-                args,
-                allow_unfree: true,
-            })
-        } else {
-            None
-        }
-    }
-}
 
 pub struct PtyRuntime {
     toolchain: Mutex<VmToolchain>,
@@ -254,7 +170,7 @@ impl PtyRuntime {
 
         let prior_vm_ids = watch_workdir
             .as_deref()
-            .map(registry::live_vm_ids_for_project)
+            .map(live_vm_ids_for_project)
             .unwrap_or_default();
 
         let pty_system = native_pty_system();
@@ -363,25 +279,25 @@ impl PtyRuntime {
             });
         };
 
-        let output = Command::new(manager)
-            .args(["stop", vm_id])
-            .output()
-            .map_err(|err| PtyError::StopVm {
-                vm_id: vm_id.to_owned(),
-                detail: err.to_string(),
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            let detail = if stderr.is_empty() {
-                format!("exited with status {}", output.status)
-            } else {
-                stderr
-            };
-            return Err(PtyError::StopVm {
-                vm_id: vm_id.to_owned(),
-                detail,
-            });
+        match stop_vm_sync(manager, vm_id) {
+            Ok(VmStopOutcome::Stopped) => {}
+            Ok(VmStopOutcome::Failed { status, stderr }) => {
+                let detail = if stderr.is_empty() {
+                    format!("exited with status {status}")
+                } else {
+                    stderr
+                };
+                return Err(PtyError::StopVm {
+                    vm_id: vm_id.to_owned(),
+                    detail,
+                });
+            }
+            Err(err) => {
+                return Err(PtyError::StopVm {
+                    vm_id: vm_id.to_owned(),
+                    detail: err.to_string(),
+                });
+            }
         }
 
         let matching_ids: Vec<TabId> = {
@@ -871,7 +787,7 @@ fn refresh_vm_boot_state(
     let mut changed = false;
     if guard.meta.vm_id.is_none()
         && let Some(workdir) = guard.watch_workdir.as_deref()
-        && let Some(new_vm_id) = registry::live_vm_ids_for_project(workdir)
+        && let Some(new_vm_id) = live_vm_ids_for_project(workdir)
             .into_iter()
             .find(|candidate| !guard.prior_vm_ids.contains(candidate))
     {
@@ -886,7 +802,7 @@ fn refresh_vm_boot_state(
         guard.boot_phase,
         BootPhase::Booting | BootPhase::DetachedWhileBooting
     ) && let Some(vm_id) = guard.meta.vm_id.as_deref()
-        && registry::is_vm_handed_off(vm_id)
+        && is_vm_handed_off(vm_id)
     {
         guard.boot_phase = match guard.boot_phase {
             BootPhase::DetachedWhileBooting => BootPhase::DetachedHandedOff,
@@ -1146,38 +1062,6 @@ fn spawn_reader_thread(mut ctx: ReaderContext) {
     if let Err(err) = spawn_result {
         warn!(%err, "failed to spawn PTY reader thread");
     }
-}
-
-#[must_use]
-pub fn host_shell_name() -> String {
-    resolve_host_shell().1
-}
-
-fn resolve_host_shell() -> (PathBuf, String) {
-    let env_shell = env::var_os("SHELL")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_file());
-
-    let shell_path = env_shell.unwrap_or_else(|| {
-        [
-            "/run/current-system/sw/bin/bash",
-            "/bin/bash",
-            "/usr/bin/bash",
-            "/bin/sh",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|candidate| candidate.is_file())
-        .unwrap_or_else(|| PathBuf::from("sh"))
-    });
-
-    let shell_name = Path::new(&shell_path).file_name().map_or_else(
-        || String::from("sh"),
-        |name| name.to_string_lossy().into_owned(),
-    );
-
-    (shell_path, shell_name)
 }
 
 fn supports_login_flag(shell_name: &str) -> bool {

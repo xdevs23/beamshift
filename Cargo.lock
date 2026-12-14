@@ -387,14 +387,29 @@ dependencies = [
  "beamshift-actor",
  "beamshift-contracts",
  "beamshift-core",
+ "beamshift-daemon-protocol",
+ "beamshift-isolated-vm",
  "beamshift-pty",
  "clap",
- "serde",
  "serde_json",
  "tokio",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "beamshift-daemon-protocol"
+version = "0.1.0"
+dependencies = [
+ "beamshift-contracts",
+ "beamshift-core",
+ "beamshift-isolated-vm",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "uuid",
 ]
 
@@ -418,6 +433,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "beamshift-isolated-vm"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "beamshift-ledger"
 version = "0.1.0"
 dependencies = [
@@ -436,9 +461,8 @@ dependencies = [
  "beamshift-contracts",
  "beamshift-core",
  "beamshift-host-memory",
+ "beamshift-isolated-vm",
  "portable-pty",
- "serde",
- "serde_json",
  "tokio",
  "tracing",
  "uuid",
@@ -455,11 +479,11 @@ dependencies = [
  "beamshift-confined-fs",
  "beamshift-contracts",
  "beamshift-core",
- "beamshift-daemon",
+ "beamshift-daemon-protocol",
  "beamshift-host-memory",
  "beamshift-http-range",
+ "beamshift-isolated-vm",
  "beamshift-ledger",
- "beamshift-pty",
  "beamshift-store",
  "beamshift-voice",
  "clap",

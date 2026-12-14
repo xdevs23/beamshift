@@ -24,8 +24,8 @@ use beamshift_core::terminal::{
     LaunchSpec, ScratchSession, TabId, TabKind, TabMeta, TabOwner, TabState, TerminalSize,
 };
 use beamshift_core::worktree::WorktreeStore;
-use beamshift_daemon::client::{DaemonClient, DaemonClientError};
-use beamshift_daemon::protocol::DaemonErrorWire;
+use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError};
+use beamshift_daemon_protocol::protocol::DaemonErrorWire;
 use beamshift_store::{ManagedGitStoreError, StoreError};
 use serde::Deserialize;
 use tokio::task;
@@ -718,7 +718,7 @@ async fn launch_project_tab(
             ProjectTabLaunch::LocalShell => LaunchSpec::LocalShell {
                 project_id: pid,
                 project_path: resolved.workdir,
-                label: beamshift_pty::host_shell_name(),
+                label: beamshift_isolated_vm::host_shell_name(),
             },
         };
         let opened = open_reserved_project_tab(&context, spec, size).await;

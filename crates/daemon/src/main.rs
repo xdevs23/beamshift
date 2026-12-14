@@ -16,7 +16,7 @@ use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use beamshift_daemon::run_dir::default_data_dir;
+use beamshift_daemon_protocol::run_dir::default_data_dir;
 use clap::Parser;
 use tracing::error;
 use tracing_subscriber::EnvFilter;

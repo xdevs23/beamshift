@@ -163,3 +163,15 @@ pub trait TerminalBackend: Send + Sync {
 
     fn stop_vm(&self, vm_id: &str) -> Result<(), Self::Error>;
 }
+
+pub trait ClipboardLifecycle: Send + Sync {
+    fn provision_tab(&self, tab_id: &TabId) -> Option<PathBuf>;
+
+    fn bind_vm(&self, tab_id: &TabId, vm_id: &str);
+
+    fn release_tab(&self, tab_id: &TabId);
+}
+
+pub trait TabExitHook: Send + Sync {
+    fn tab_exited(&self, meta: &TabMeta);
+}

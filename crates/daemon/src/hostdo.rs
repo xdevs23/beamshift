@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use beamshift_daemon::hostdo_wire::{self, HostdoStatusKind, RequestLineRefusal};
+use beamshift_daemon_protocol::hostdo_wire::{self, HostdoStatusKind, RequestLineRefusal};
 
 use crate::events::ServerEventRelay;
 

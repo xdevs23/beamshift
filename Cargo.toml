@@ -9,7 +9,9 @@ members = [
     "crates/core",
     "crates/contracts",
     "crates/clipboard-shim",
+    "crates/daemon-protocol",
     "crates/http-range",
+    "crates/isolated-vm",
     "crates/ledger",
     "crates/store",
     "crates/host-memory",
@@ -33,12 +35,13 @@ beamshift-confined-fs = { path = "crates/confined-fs" }
 beamshift-core = { path = "crates/core" }
 beamshift-clipboard-shim = { path = "crates/clipboard-shim" }
 beamshift-contracts = { path = "crates/contracts" }
+beamshift-daemon-protocol = { path = "crates/daemon-protocol" }
 beamshift-http-range = { path = "crates/http-range" }
+beamshift-isolated-vm = { path = "crates/isolated-vm" }
 beamshift-ledger = { path = "crates/ledger" }
 beamshift-store = { path = "crates/store" }
 beamshift-host-memory = { path = "crates/host-memory" }
 beamshift-pty = { path = "crates/pty" }
-beamshift-daemon = { path = "crates/daemon" }
 beamshift-voice = { path = "crates/voice" }
 
 alacritty_terminal = "=0.26.0"

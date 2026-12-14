@@ -6,8 +6,8 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use beamshift_daemon::hostdo_wire::{MAX_REQUEST_LINE_BYTES, encode_refusal_line};
-use beamshift_daemon::run_dir::{RunDirectory, restrict_socket_to_owner};
+use beamshift_daemon_protocol::hostdo_wire::{MAX_REQUEST_LINE_BYTES, encode_refusal_line};
+use beamshift_daemon_protocol::run_dir::{RunDirectory, restrict_socket_to_owner};
 use nix::errno::Errno;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};

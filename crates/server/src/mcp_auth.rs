@@ -622,7 +622,7 @@ impl McpTokenBroker {
         role: McpRole,
         author_label: String,
     ) -> Result<(), McpAuthError> {
-        let Some(vm_dir) = beamshift_pty::vm_data_dir(vm_id) else {
+        let Some(vm_dir) = beamshift_isolated_vm::vm_data_dir(vm_id) else {
             return Err(McpAuthError::VmRuntimeDirMissing {
                 vm_id: vm_id.to_owned(),
             });
@@ -746,7 +746,7 @@ impl McpTokenBroker {
         if let Some(path) = file_to_remove {
             remove_host_file(&path);
         }
-        if let Some(vm_dir) = beamshift_pty::vm_data_dir(vm_id) {
+        if let Some(vm_dir) = beamshift_isolated_vm::vm_data_dir(vm_id) {
             remove_host_file(&vm_dir.join(VM_MCP_CONFIG_FILE_NAME));
         }
     }

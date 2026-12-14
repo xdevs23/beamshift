@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
-use beamshift_daemon::run_dir::{RunDirectory, restrict_socket_to_owner};
+use beamshift_daemon_protocol::run_dir::{RunDirectory, restrict_socket_to_owner};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::warn;
 

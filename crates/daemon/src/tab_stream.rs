@@ -4,16 +4,16 @@ use std::error::Error;
 
 use beamshift_contracts::TermServerMessage;
 use beamshift_core::terminal::{TabId, TerminalBackend, TerminalSize};
-use beamshift_daemon::frame::{FrameError, FrameReader, FrameWriter};
-use beamshift_daemon::protocol::{
-    DaemonErrorWire, SubscribeTabInit, TabStreamInbound, TabStreamOutbound,
-};
+use beamshift_daemon_protocol::frame::{FrameError, FrameReader, FrameWriter};
+use beamshift_daemon_protocol::protocol::{SubscribeTabInit, TabStreamInbound, TabStreamOutbound};
 use beamshift_pty::{ClipboardStoreUpdate, PtyError, PtyRuntime, TermSubscription};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+
+use crate::error::pty_error_to_wire;
 
 struct TabUpdates {
     term: broadcast::Receiver<TermServerMessage>,
@@ -34,7 +34,7 @@ pub async fn serve(
         Err(err) => {
             warn!(tab = %tab_id, error = &err as &dyn Error, "failed to subscribe to terminal tab");
             return writer
-                .write(&SubscribeTabInit::Error(DaemonErrorWire::from(&err)))
+                .write(&SubscribeTabInit::Error(pty_error_to_wire(&err)))
                 .await;
         }
     };

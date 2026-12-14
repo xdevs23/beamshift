@@ -19,8 +19,11 @@ use beamshift_actor::lock_unpoison;
 use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionStore, VmId};
 use beamshift_core::project::ProjectId;
-use beamshift_daemon::run_dir::RunDirectory;
-use beamshift_pty::VmToolchain;
+use beamshift_daemon_protocol::run_dir::RunDirectory;
+use beamshift_isolated_vm::{
+    VmStopOutcome, VmToolchain, find_running_vms_for_workdir, find_running_vms_under_dir,
+    stop_vm_async, try_is_vm_running,
+};
 use beamshift_store::SqliteStore;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, Command};
@@ -35,7 +38,6 @@ use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
 use crate::dashboard::{HostMemorySample, read_host_memory_sample};
 use crate::mcp_auth::{McpAuthError, McpTokenBroker};
 use crate::private_files::{PreviousAccess, create_private_dir};
-use crate::vms;
 
 pub use catalog_discovery::CatalogRefreshError;
 
@@ -439,29 +441,26 @@ impl ManagerVmPool {
         }
 
         let lookup_dir = workspace_dir.clone();
-        let vm_ids = match task::spawn_blocking(move || {
-            vms::find_running_vms_for_workdir(&lookup_dir)
-        })
-        .await
-        {
-            Ok(Ok(ids)) => ids,
-            Ok(Err(err)) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    %err,
-                    "failed to read VM registry while discovering booted manager VM id"
-                );
-                Vec::new()
-            }
-            Err(err) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    %err,
-                    "manager VM id discovery task ended abnormally"
-                );
-                Vec::new()
-            }
-        };
+        let vm_ids =
+            match task::spawn_blocking(move || find_running_vms_for_workdir(&lookup_dir)).await {
+                Ok(Ok(ids)) => ids,
+                Ok(Err(err)) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        %err,
+                        "failed to read VM registry while discovering booted manager VM id"
+                    );
+                    Vec::new()
+                }
+                Err(err) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        %err,
+                        "manager VM id discovery task ended abnormally"
+                    );
+                    Vec::new()
+                }
+            };
         if vm_ids.len() > 1 {
             warn!(
                 conversation_id = conv_id.as_i64(),
@@ -676,20 +675,21 @@ impl ManagerVmPool {
 
     async fn stop_orphan_manager_vms(&self) -> bool {
         let workspaces_root = self.workspaces_root();
-        let orphan_vm_ids =
-            match task::spawn_blocking(move || vms::find_running_vms_under_dir(&workspaces_root))
-                .await
-            {
-                Ok(Ok(ids)) => ids,
-                Ok(Err(err)) => {
-                    warn!(%err, "failed to read VM registry during startup orphan manager VM scan");
-                    return false;
-                }
-                Err(err) => {
-                    warn!(%err, "startup orphan manager VM scan task ended abnormally");
-                    return false;
-                }
-            };
+        let orphan_vm_ids = match task::spawn_blocking(move || {
+            find_running_vms_under_dir(&workspaces_root)
+        })
+        .await
+        {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(err)) => {
+                warn!(%err, "failed to read VM registry during startup orphan manager VM scan");
+                return false;
+            }
+            Err(err) => {
+                warn!(%err, "startup orphan manager VM scan task ended abnormally");
+                return false;
+            }
+        };
         let mut all_stopped = true;
         for vm_id in orphan_vm_ids {
             if self.shutdown.is_cancelled() {
@@ -1186,28 +1186,29 @@ impl ManagerVmPool {
         }
 
         let workspace_dir = self.workspace_dir(conv_id);
-        let discovered_vm_ids =
-            match task::spawn_blocking(move || vms::find_running_vms_for_workdir(&workspace_dir))
-                .await
-            {
-                Ok(Ok(ids)) => ids,
-                Ok(Err(err)) => {
-                    warn!(
-                        conversation_id = conv_id.as_i64(),
-                        %err,
-                        "failed to read VM registry during manager VM eviction lookup"
-                    );
-                    Vec::new()
-                }
-                Err(err) => {
-                    warn!(
-                        conversation_id = conv_id.as_i64(),
-                        %err,
-                        "manager VM lookup task ended abnormally"
-                    );
-                    Vec::new()
-                }
-            };
+        let discovered_vm_ids = match task::spawn_blocking(move || {
+            find_running_vms_for_workdir(&workspace_dir)
+        })
+        .await
+        {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "failed to read VM registry during manager VM eviction lookup"
+                );
+                Vec::new()
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "manager VM lookup task ended abnormally"
+                );
+                Vec::new()
+            }
+        };
 
         let vm_ids: BTreeSet<String> = tracked_vm_id
             .map(VmId::into_inner)
@@ -1255,9 +1256,7 @@ impl ManagerVmPool {
         vm_id: &str,
     ) -> bool {
         let vm_id_check = vm_id.to_owned();
-        let is_running = match task::spawn_blocking(move || vms::try_is_vm_running(&vm_id_check))
-            .await
-        {
+        let is_running = match task::spawn_blocking(move || try_is_vm_running(&vm_id_check)).await {
             Ok(Ok(running)) => running,
             Ok(Err(err)) => {
                 warn!(
@@ -1289,13 +1288,8 @@ impl ManagerVmPool {
             );
             return false;
         };
-        match Command::new(manager_bin)
-            .args(["stop", vm_id])
-            .kill_on_drop(true)
-            .output()
-            .await
-        {
-            Ok(output) if output.status.success() => {
+        match stop_vm_async(manager_bin, vm_id).await {
+            Ok(VmStopOutcome::Stopped) => {
                 info!(
                     conversation_id = conv_id.map(ConversationId::as_i64),
                     %vm_id,
@@ -1303,13 +1297,12 @@ impl ManagerVmPool {
                 );
                 true
             }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
+            Ok(VmStopOutcome::Failed { status, stderr }) => {
                 warn!(
                     conversation_id = conv_id.map(ConversationId::as_i64),
                     %vm_id,
-                    status = %output.status,
-                    stderr = stderr.trim(),
+                    %status,
+                    stderr,
                     "isolated-vm-manager stop failed for manager VM"
                 );
                 false
@@ -1318,7 +1311,7 @@ impl ManagerVmPool {
                 warn!(
                     conversation_id = conv_id.map(ConversationId::as_i64),
                     %vm_id,
-                    %err,
+                    error = &err as &dyn Error,
                     "failed to invoke isolated-vm-manager stop for manager VM"
                 );
                 false
@@ -1329,7 +1322,7 @@ impl ManagerVmPool {
 
 async fn has_running_vm_for_workdir(workspace_dir: &Path) -> bool {
     let lookup_dir = workspace_dir.to_path_buf();
-    match task::spawn_blocking(move || vms::find_running_vms_for_workdir(&lookup_dir)).await {
+    match task::spawn_blocking(move || find_running_vms_for_workdir(&lookup_dir)).await {
         Ok(Ok(vm_ids)) => !vm_ids.is_empty(),
         Ok(Err(err)) => {
             warn!(

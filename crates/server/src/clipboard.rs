@@ -20,8 +20,7 @@ use beamshift_contracts::{
     CLIPBOARD_STAGE_ID_HEADER, CLIPBOARD_STAGE_MODE_HEADER, ClipboardOp, ClipboardReplyStatus,
     ClipboardStageMode, UnknownClipboardStageMode,
 };
-use beamshift_core::terminal::{TabId, TabMeta};
-use beamshift_pty::ClipboardLifecycle;
+use beamshift_core::terminal::{ClipboardLifecycle, TabId, TabMeta};
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::json;
@@ -1262,7 +1261,7 @@ struct PersistedClipboardConfig {
 }
 
 fn load_vm_clipboard_token(vm_id: &str) -> Option<String> {
-    let config_path = beamshift_pty::vm_data_dir(vm_id)?.join("beamshift-clipboard.json");
+    let config_path = beamshift_isolated_vm::vm_data_dir(vm_id)?.join("beamshift-clipboard.json");
     read_clipboard_token(&config_path).ok().flatten()
 }
 

@@ -5,6 +5,9 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
+use beamshift_daemon_protocol::protocol::DaemonErrorWire;
+use beamshift_pty::PtyError;
+
 #[derive(Debug)]
 pub enum DaemonError {
     CreateRunDirectory { path: PathBuf, source: io::Error },
@@ -87,5 +90,30 @@ impl Error for DaemonError {
             Self::EncodeReadiness { source } => Some(source),
             Self::AlreadyRunning { .. } | Self::StaleSocketNotASocket { .. } => None,
         }
+    }
+}
+
+pub fn pty_error_to_wire(err: &PtyError) -> DaemonErrorWire {
+    match err {
+        PtyError::ToolchainNotConfigured { .. } => DaemonErrorWire::ToolchainNotConfigured {
+            message: err.to_string(),
+        },
+        PtyError::TabNotFound { id } => DaemonErrorWire::TabNotFound { tab_id: id.clone() },
+        PtyError::DuplicateTabId { id } => DaemonErrorWire::DuplicateTabId { tab_id: id.clone() },
+        PtyError::OpenCancelled { id } => DaemonErrorWire::OpenCancelled { tab_id: id.clone() },
+        PtyError::ShuttingDown => DaemonErrorWire::ShuttingDown,
+        PtyError::SpawnCommand { .. } | PtyError::StopVm { .. } => DaemonErrorWire::CommandFailed {
+            message: err.to_string(),
+        },
+        PtyError::OpenPty { .. }
+        | PtyError::CloneReader { .. }
+        | PtyError::TakeWriter { .. }
+        | PtyError::SpawnWriter { .. }
+        | PtyError::WriteInput { .. }
+        | PtyError::Resize { .. }
+        | PtyError::Clock { .. }
+        | PtyError::InvalidTimestamp { .. } => DaemonErrorWire::TerminalFailed {
+            message: err.to_string(),
+        },
     }
 }

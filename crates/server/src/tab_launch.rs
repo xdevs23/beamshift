@@ -6,11 +6,10 @@ use std::sync::Arc;
 use beamshift_core::mcp_auth::McpRole;
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{
-    LaunchSpec, ScratchSession, TabId, TabMeta, TabOwner, TerminalSize,
+    ClipboardLifecycle, LaunchSpec, ScratchSession, TabId, TabMeta, TabOwner, TerminalSize,
 };
-use beamshift_daemon::client::{DaemonClientError, TabHostFiles};
-use beamshift_daemon::protocol::DaemonErrorWire;
-use beamshift_pty::ClipboardLifecycle;
+use beamshift_daemon_protocol::client::{DaemonClientError, TabHostFiles};
+use beamshift_daemon_protocol::protocol::DaemonErrorWire;
 use tokio::task;
 use tracing::{error, info, warn};
 use uuid::Uuid;

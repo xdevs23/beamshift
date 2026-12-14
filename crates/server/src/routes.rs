@@ -10,7 +10,7 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use beamshift_contracts::{HealthStatus, PROTOCOL_VERSION};
 use beamshift_core::store::Database;
-use beamshift_daemon::client::DaemonClient;
+use beamshift_daemon_protocol::client::DaemonClient;
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
 use tokio::sync::Mutex;

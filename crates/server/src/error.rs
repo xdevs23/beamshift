@@ -5,7 +5,7 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 
-use beamshift_daemon::client::DaemonClientError;
+use beamshift_daemon_protocol::client::DaemonClientError;
 use beamshift_store::StoreError;
 
 use crate::local_attachments::LocalAttachmentError;

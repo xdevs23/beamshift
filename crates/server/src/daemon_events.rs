@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
-use beamshift_core::terminal::{TabId, TabMeta, TabState};
-use beamshift_daemon::client::{
+use beamshift_core::terminal::{ClipboardLifecycle, TabExitHook, TabId, TabMeta, TabState};
+use beamshift_daemon_protocol::client::{
     AttachmentUpdate, DaemonClient, DaemonClientError, DaemonEvent, ServerAttachment,
     ServerEventStream,
 };
-use beamshift_pty::{ClipboardLifecycle, TabExitHook};
+use beamshift_isolated_vm::is_vm_running;
 use beamshift_store::SqliteStore;
 use tokio::sync::Mutex;
 use tokio::task;
@@ -28,7 +28,6 @@ use crate::local_attachments::LocalAttachmentStore;
 use crate::mcp_auth::McpTokenBroker;
 use crate::opening_tabs::{OpeningObservation, OpeningTabs};
 use crate::scratch_cleanup::{self, ScratchCleanup};
-use crate::vms;
 
 const RECONNECT_FIRST_DELAY: Duration = Duration::from_millis(250);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(5);
@@ -245,8 +244,8 @@ impl DaemonEventHandler {
                 let agentd = Arc::clone(&self.agentd);
                 run_blocking(move || {
                     clipboard.release_tab(&tab_id);
-                    mcp_auth.release_closed_tab(&tab_id, vms::is_vm_running);
-                    agentd.release_closed_tab(&tab_id, vms::is_vm_running);
+                    mcp_auth.release_closed_tab(&tab_id, is_vm_running);
+                    agentd.release_closed_tab(&tab_id, is_vm_running);
                 })
                 .await;
             }
@@ -256,7 +255,7 @@ impl DaemonEventHandler {
                 let agentd = Arc::clone(&self.agentd);
                 run_blocking(move || {
                     if let Some(vm_id) = meta.vm_id.as_deref() {
-                        if !vms::is_vm_running(vm_id) {
+                        if !is_vm_running(vm_id) {
                             mcp_auth.revoke_vm(vm_id);
                             agentd.revoke_vm(vm_id);
                         }

@@ -9,10 +9,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{TermClientMessage, TermServerMessage};
 use beamshift_core::terminal::TabId;
-use beamshift_daemon::client::{
+use beamshift_daemon_protocol::client::{
     DaemonClientError, TabStreamReader, TabStreamWriter, TabSubscription,
 };
-use beamshift_daemon::protocol::{TabStreamInbound, TabStreamOutbound};
+use beamshift_daemon_protocol::protocol::{TabStreamInbound, TabStreamOutbound};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio_util::sync::CancellationToken;

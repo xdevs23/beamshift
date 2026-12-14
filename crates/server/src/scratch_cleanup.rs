@@ -7,9 +7,8 @@ use std::sync::{Arc, Mutex};
 use beamshift_actor::lock_unpoison;
 use beamshift_contracts::ScratchSummary;
 use beamshift_core::project::ProjectStore;
-use beamshift_core::terminal::{ScratchSession, TabMeta, TabOwner};
+use beamshift_core::terminal::{ScratchSession, TabExitHook, TabMeta, TabOwner};
 use beamshift_core::worktree::WorktreeStore;
-use beamshift_pty::TabExitHook;
 use beamshift_store::{SqliteStore, StoreError};
 use tracing::{debug, error, warn};
 

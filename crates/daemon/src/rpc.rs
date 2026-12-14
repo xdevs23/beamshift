@@ -7,14 +7,16 @@ use std::sync::Arc;
 use beamshift_core::host_command::HostCommandId;
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{TabId, TerminalBackend, TerminalSize};
-use beamshift_daemon::protocol::{
+use beamshift_daemon_protocol::protocol::{
     DAEMON_PROTOCOL_VERSION, DaemonErrorWire, RpcRequest, RpcResponse, TabMetaWire,
 };
-use beamshift_pty::{PtyError, VmHostFiles};
+use beamshift_isolated_vm::VmHostFiles;
+use beamshift_pty::PtyError;
 use tokio::task;
 use tracing::warn;
 
 use crate::context::DaemonContext;
+use crate::error::pty_error_to_wire;
 
 pub async fn answer(context: &DaemonContext, request: RpcRequest) -> RpcResponse {
     let pty = &context.pty;
@@ -106,7 +108,7 @@ fn respond<T>(outcome: Result<T, PtyError>, reply: impl FnOnce(T) -> RpcResponse
             if !matches!(err, PtyError::TabNotFound { .. }) {
                 warn!(error = &err as &dyn Error, "terminal request failed");
             }
-            RpcResponse::Failed(DaemonErrorWire::from(&err))
+            RpcResponse::Failed(pty_error_to_wire(&err))
         }
     }
 }

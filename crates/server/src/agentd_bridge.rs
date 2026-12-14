@@ -293,7 +293,7 @@ impl AgentdBroker {
             let mut guard = lock_unpoison(&self.state);
             if let Some(mut cred) = guard.tokens_by_tab.remove(tab_id) {
                 let mut stale = Vec::new();
-                let vm_file = beamshift_pty::vm_data_dir(vm_id)
+                let vm_file = beamshift_isolated_vm::vm_data_dir(vm_id)
                     .map(|dir| dir.join(VM_AGENTD_CONFIG_FILE_NAME));
                 if let Some(vm_path) = vm_file {
                     if cred.launch_file.is_none() && cred.host_file != vm_path {
@@ -347,7 +347,7 @@ impl AgentdBroker {
     }
 
     pub fn adopt_or_provision_vm(&self, vm_id: &str) {
-        if let Some(vm_dir) = beamshift_pty::vm_data_dir(vm_id) {
+        if let Some(vm_dir) = beamshift_isolated_vm::vm_data_dir(vm_id) {
             let config_path = vm_dir.join(VM_AGENTD_CONFIG_FILE_NAME);
             if let Some(token) = read_persisted_token(&config_path) {
                 let replaced = lock_unpoison(&self.state).tokens_by_vm.insert(
@@ -520,7 +520,7 @@ impl AgentdBroker {
             remove_config_file(&path);
         }
         for vm_id in &stale_vms {
-            if let Some(vm_dir) = beamshift_pty::vm_data_dir(vm_id) {
+            if let Some(vm_dir) = beamshift_isolated_vm::vm_data_dir(vm_id) {
                 remove_config_file(&vm_dir.join(VM_AGENTD_CONFIG_FILE_NAME));
             }
         }
@@ -559,7 +559,7 @@ impl AgentdBroker {
         for path in files_to_remove {
             remove_config_file(&path);
         }
-        if let Some(vm_dir) = beamshift_pty::vm_data_dir(vm_id) {
+        if let Some(vm_dir) = beamshift_isolated_vm::vm_data_dir(vm_id) {
             remove_config_file(&vm_dir.join(VM_AGENTD_CONFIG_FILE_NAME));
         }
     }
@@ -943,7 +943,7 @@ impl AgentdBroker {
     }
 
     fn config_path_for_vm(&self, vm_id: &str) -> Result<PathBuf, AgentdBridgeError> {
-        if let Some(vm_dir) = beamshift_pty::vm_data_dir(vm_id) {
+        if let Some(vm_dir) = beamshift_isolated_vm::vm_data_dir(vm_id) {
             return Ok(vm_dir.join(VM_AGENTD_CONFIG_FILE_NAME));
         }
         self.ensure_runtime_dir()?;

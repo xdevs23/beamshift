@@ -30,9 +30,11 @@
         "contracts"
         "core"
         "daemon"
+        "daemon-protocol"
         "host-memory"
         "http-range"
         "icon-tools"
+        "isolated-vm"
         "ledger"
         "pty"
         "server"
@@ -55,6 +57,8 @@
           beamshift_host_memory beamshift-host-memory \
           beamshift_pty beamshift-pty \
           beamshift_daemon beamshift-daemon \
+          beamshift_daemon_protocol beamshift-daemon-protocol \
+          beamshift_isolated_vm beamshift-isolated-vm \
           beamshift_voice beamshift-voice \
           beamshift_server beamshift-server \
           beamshift_web beamshift-web \
@@ -93,7 +97,6 @@
         '' else if name == "icon-tools" then ''
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
         '' else if name == "daemon" then ''
-          : > "$out/crates/${name}/src/lib.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
         '' else ''
           : > "$out/crates/${name}/src/lib.rs"

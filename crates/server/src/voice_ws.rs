@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{VoiceClientMessage, VoiceErrorCode, VoiceServerMessage};
 use beamshift_core::terminal::TabId;
-use beamshift_daemon::client::DaemonClientError;
+use beamshift_daemon_protocol::client::DaemonClientError;
 use beamshift_voice::{
     AudioRejected, RecognizerLease, SampleRate, VoiceError, VoicePrepProgress, VoiceSession,
 };

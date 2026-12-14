@@ -11,9 +11,8 @@ beamshift-actor.workspace = true
 beamshift-contracts.workspace = true
 beamshift-core.workspace = true
 beamshift-host-memory.workspace = true
+beamshift-isolated-vm.workspace = true
 portable-pty.workspace = true
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }

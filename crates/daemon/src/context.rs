@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use beamshift_core::change::ChangeBus;
-use beamshift_daemon::protocol::VmToolchainWire;
-use beamshift_pty::{ClipboardLifecycle, PtyRuntime, TabExitHook, VmToolchain};
+use beamshift_core::terminal::{ClipboardLifecycle, TabExitHook};
+use beamshift_daemon_protocol::protocol::VmToolchainWire;
+use beamshift_isolated_vm::VmToolchain;
+use beamshift_pty::PtyRuntime;
 
 use crate::events::ServerEventRelay;
 use crate::hostdo::HostdoQueue;

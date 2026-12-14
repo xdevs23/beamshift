@@ -3,8 +3,8 @@
 use std::process;
 use std::time::Duration;
 
-use beamshift_daemon::frame::{FrameError, FrameReader, FrameWriter};
-use beamshift_daemon::protocol::{
+use beamshift_daemon_protocol::frame::{FrameError, FrameReader, FrameWriter};
+use beamshift_daemon_protocol::protocol::{
     DAEMON_PROTOCOL_VERSION, HostCommandRequestWire, ServerEvent, TabMetaWire, VmToolchainWire,
 };
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};

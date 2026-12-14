@@ -6,7 +6,7 @@ use std::sync::Arc;
 use beamshift_core::host_command::{
     HostCommandDecision, HostCommandId, HostCommandStatus, HostCommandStore, NewHostCommandRequest,
 };
-use beamshift_daemon::client::DaemonClient;
+use beamshift_daemon_protocol::client::DaemonClient;
 use beamshift_store::SqliteStore;
 use tokio::sync::Mutex;
 use tokio::task;

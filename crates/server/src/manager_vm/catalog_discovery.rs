@@ -11,6 +11,7 @@ use std::sync::Arc;
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{DiscoveredHarness, HarnessDiscoveryError};
 use beamshift_core::manager_session::VmId;
+use beamshift_isolated_vm::find_running_vms_for_workdir;
 use tokio::process::Child;
 use tokio::sync::oneshot;
 use tokio::task;
@@ -19,7 +20,6 @@ use tracing::{debug, error, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, DISCOVERY_PREFIX, persist_catalog_updates};
-use crate::vms;
 
 use super::{
     BootPeerTarget, ManagerVmLeaseError, ManagerVmPool, StderrDrainHandle, VmLauncherEnv,
@@ -415,31 +415,28 @@ impl ManagerVmPool {
         abort_stderr_drain(None, stderr_drain).await;
 
         let lookup_dir = workspace_dir.to_path_buf();
-        let registry_lookup = match task::spawn_blocking(move || {
-            vms::find_running_vms_for_workdir(&lookup_dir)
-        })
-        .await
-        {
-            Ok(Ok(ids)) => Some(ids),
-            Ok(Err(err)) => {
-                warn!(
-                    %discovery_id,
-                    path = %workspace_dir.display(),
-                    %err,
-                    "failed to read VM registry during catalog discovery VM cleanup"
-                );
-                None
-            }
-            Err(err) => {
-                warn!(
-                    %discovery_id,
-                    path = %workspace_dir.display(),
-                    %err,
-                    "catalog discovery VM lookup task ended abnormally"
-                );
-                None
-            }
-        };
+        let registry_lookup =
+            match task::spawn_blocking(move || find_running_vms_for_workdir(&lookup_dir)).await {
+                Ok(Ok(ids)) => Some(ids),
+                Ok(Err(err)) => {
+                    warn!(
+                        %discovery_id,
+                        path = %workspace_dir.display(),
+                        %err,
+                        "failed to read VM registry during catalog discovery VM cleanup"
+                    );
+                    None
+                }
+                Err(err) => {
+                    warn!(
+                        %discovery_id,
+                        path = %workspace_dir.display(),
+                        %err,
+                        "catalog discovery VM lookup task ended abnormally"
+                    );
+                    None
+                }
+            };
 
         let registry_verified = registry_lookup.is_some();
         let vm_ids: BTreeSet<VmId> = booted_vm_ids
@@ -485,26 +482,26 @@ impl ManagerVmPool {
 
 async fn lookup_booted_discovery_vm_ids(discovery_id: Uuid, workspace_dir: &Path) -> Vec<VmId> {
     let lookup_dir = workspace_dir.to_path_buf();
-    let vm_ids =
-        match task::spawn_blocking(move || vms::find_running_vms_for_workdir(&lookup_dir)).await {
-            Ok(Ok(ids)) => ids,
-            Ok(Err(err)) => {
-                warn!(
-                    %discovery_id,
-                    %err,
-                    "failed to read VM registry while discovering booted catalog discovery VM ids"
-                );
-                Vec::new()
-            }
-            Err(err) => {
-                warn!(
-                    %discovery_id,
-                    %err,
-                    "catalog discovery VM id lookup task ended abnormally"
-                );
-                Vec::new()
-            }
-        };
+    let vm_ids = match task::spawn_blocking(move || find_running_vms_for_workdir(&lookup_dir)).await
+    {
+        Ok(Ok(ids)) => ids,
+        Ok(Err(err)) => {
+            warn!(
+                %discovery_id,
+                %err,
+                "failed to read VM registry while discovering booted catalog discovery VM ids"
+            );
+            Vec::new()
+        }
+        Err(err) => {
+            warn!(
+                %discovery_id,
+                %err,
+                "catalog discovery VM id lookup task ended abnormally"
+            );
+            Vec::new()
+        }
+    };
     if vm_ids.len() > 1 {
         warn!(
             %discovery_id,

@@ -21,7 +21,7 @@ use beamshift_core::board_evidence::{
 };
 use beamshift_core::board_request::{NewTaskRequest, TaskRequestRejection, TaskRequestStatus};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal};
-use beamshift_daemon::client::DaemonClientError;
+use beamshift_daemon_protocol::client::DaemonClientError;
 use beamshift_store::{StoreError, TaskWriteRefusal};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};

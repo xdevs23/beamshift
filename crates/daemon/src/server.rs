@@ -7,9 +7,9 @@ use std::process;
 use std::sync::Arc;
 
 use beamshift_core::terminal::TabId;
-use beamshift_daemon::frame::{FrameError, FrameReader, FrameWriter};
-use beamshift_daemon::protocol::{ClientHello, DAEMON_PROTOCOL_VERSION, DaemonReady};
-use beamshift_daemon::run_dir::RunDirectory;
+use beamshift_daemon_protocol::frame::{FrameError, FrameReader, FrameWriter};
+use beamshift_daemon_protocol::protocol::{ClientHello, DAEMON_PROTOCOL_VERSION, DaemonReady};
+use beamshift_daemon_protocol::run_dir::RunDirectory;
 use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;

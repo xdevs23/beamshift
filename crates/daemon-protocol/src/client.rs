@@ -13,7 +13,7 @@ use beamshift_contracts::ClipboardOp;
 use beamshift_core::host_command::{HostCommandDecision, HostCommandId};
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{LaunchSpec, TabId, TabMeta, TerminalSize};
-use beamshift_pty::VmToolchain;
+use beamshift_isolated_vm::VmToolchain;
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
@@ -28,7 +28,7 @@ use crate::protocol::{
 };
 use crate::run_dir::RunDirectory;
 
-const DAEMON_BINARY_NAME: &str = env!("CARGO_PKG_NAME");
+const DAEMON_BINARY_NAME: &str = "beamshift-daemon";
 const QUICK_EXCHANGE_LIMIT: Duration = Duration::from_secs(5);
 const EXTERNAL_TOOL_REPLY_LIMIT: Duration = Duration::from_secs(30);
 

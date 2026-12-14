@@ -4,11 +4,10 @@ use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{
     LaunchSpec, ScratchSession, TabId, TabKind, TabMeta, TabOwner, TabState,
 };
-use beamshift_pty::{PtyError, VmToolchain};
+use beamshift_isolated_vm::VmToolchain;
 
 use super::{
-    DaemonErrorWire, LaunchSpecWire, TabKindWire, TabMetaWire, TabOwnerWire, TabStateWire,
-    VmToolchainWire,
+    LaunchSpecWire, TabKindWire, TabMetaWire, TabOwnerWire, TabStateWire, VmToolchainWire,
 };
 
 impl From<TabMeta> for TabMetaWire {
@@ -205,33 +204,6 @@ impl From<VmToolchainWire> for VmToolchain {
             manager_bin: wire.manager_bin,
             nix_bin: wire.nix_bin,
             approval_socket: None,
-        }
-    }
-}
-
-impl From<&PtyError> for DaemonErrorWire {
-    fn from(err: &PtyError) -> Self {
-        match err {
-            PtyError::ToolchainNotConfigured { .. } => Self::ToolchainNotConfigured {
-                message: err.to_string(),
-            },
-            PtyError::TabNotFound { id } => Self::TabNotFound { tab_id: id.clone() },
-            PtyError::DuplicateTabId { id } => Self::DuplicateTabId { tab_id: id.clone() },
-            PtyError::OpenCancelled { id } => Self::OpenCancelled { tab_id: id.clone() },
-            PtyError::ShuttingDown => Self::ShuttingDown,
-            PtyError::SpawnCommand { .. } | PtyError::StopVm { .. } => Self::CommandFailed {
-                message: err.to_string(),
-            },
-            PtyError::OpenPty { .. }
-            | PtyError::CloneReader { .. }
-            | PtyError::TakeWriter { .. }
-            | PtyError::SpawnWriter { .. }
-            | PtyError::WriteInput { .. }
-            | PtyError::Resize { .. }
-            | PtyError::Clock { .. }
-            | PtyError::InvalidTimestamp { .. } => Self::TerminalFailed {
-                message: err.to_string(),
-            },
         }
     }
 }

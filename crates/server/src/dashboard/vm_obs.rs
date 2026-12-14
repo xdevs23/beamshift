@@ -15,6 +15,7 @@ use beamshift_contracts::{
 use beamshift_core::project::Project;
 use beamshift_core::terminal::{TabMeta, TabOwner};
 use beamshift_core::worktree::ProjectWorktree;
+use beamshift_isolated_vm::isolated_vm_registry_dir;
 use nix::fcntl::OFlag;
 use nix::unistd::{SysconfVar, sysconf};
 use tracing::warn;
@@ -24,7 +25,7 @@ use crate::fs_browse;
 use crate::mcp_auth::McpTokenBroker;
 use crate::routes::ServerContext;
 use crate::vm_files::{GuestTelemetryReport, TelemetryProbeOutcome, sanitize_untrusted_text};
-use crate::vms::{self, RunningVmRecord};
+use crate::vms::RunningVmRecord;
 
 const KIB_BYTES: u64 = 1024;
 const SERIAL_TAIL_MAX_BYTES: u64 = 16 * 1024;
@@ -224,7 +225,7 @@ struct TrustedVmRoots {
 }
 
 fn resolve_trusted_vm_roots() -> Option<TrustedVmRoots> {
-    let raw_registry = vms::isolated_vm_registry_dir()?;
+    let raw_registry = isolated_vm_registry_dir()?;
     let registry_root = fs::canonicalize(&raw_registry).ok()?;
     let runtime_root = registry_root
         .parent()

@@ -36,6 +36,7 @@ use crate::manager_records::{
     active_conversation_config, blocks_to_dtos, config_to_dto, conversation_to_dto,
     queued_record_to_dto, streaming_tail_to_dto,
 };
+use crate::manager_vm::ManagerVmLeaseError;
 use crate::routes::ServerContext;
 
 const MAX_CAS_ATTEMPTS: usize = 8;
@@ -235,15 +236,20 @@ pub async fn refresh_catalog(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<ManagerCatalogResponse>, ManagerApiError> {
     let report = match context
-        .agentd
-        .refresh_catalog_into_store(&context.store, Vec::new(), &context.shutdown)
+        .manager_vms
+        .refresh_catalog(Vec::new(), &context.shutdown)
         .await
     {
         Ok(report) => report,
         Err(err) => {
             warn!(error = &err as &dyn Error, "manager catalog refresh failed");
             return Err(match err {
-                AgentdBridgeError::NoAgentdAvailable => {
+                AgentdBridgeError::DiscoveryVm(lease_err)
+                    if matches!(
+                        lease_err.as_ref(),
+                        ManagerVmLeaseError::LauncherNotConfigured
+                    ) =>
+                {
                     ManagerApiError::InvalidSelection(CatalogSelectionError::CatalogUnavailable)
                 }
                 _ => ManagerApiError::CatalogRefreshFailed,

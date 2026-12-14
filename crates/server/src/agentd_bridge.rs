@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::env;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -27,8 +25,7 @@ use beamshift_core::terminal::{TabId, TabMeta};
 use beamshift_store::{SqliteStore, StoreError};
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
-use tokio::process::Command;
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify, mpsc, oneshot};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -37,12 +34,12 @@ use uuid::Uuid;
 use crate::clipboard::ClipboardBroker;
 use crate::file_share::generate_token;
 use crate::manager_catalog::{harness_to_catalog, wire_to_effort};
+use crate::manager_vm::ManagerVmLeaseError;
 use crate::private_files::{PreviousAccess, create_private_dir, write_private_file_atomic};
 use crate::routes::ServerContext;
 use crate::unpoison::lock_unpoison;
 use crate::vm_files::extract_bearer_token;
 
-const AGENTD_BINARY_NAME: &str = "beamshift-agentd";
 const VM_AGENTD_CONFIG_FILE_NAME: &str = "beamshift-agentd.json";
 const TURN_EVENT_CHANNEL_CAPACITY: usize = 64;
 
@@ -62,7 +59,7 @@ pub enum AgentdBridgeError {
         path: PathBuf,
         source: io::Error,
     },
-    NoAgentdAvailable,
+    DiscoveryVm(Box<ManagerVmLeaseError>),
     Cancelled,
     ConnectionClosed,
     CommandFailed {
@@ -70,17 +67,6 @@ pub enum AgentdBridgeError {
         message: String,
     },
     UnexpectedReply,
-    SpawnLocal {
-        path: PathBuf,
-        source: io::Error,
-    },
-    LocalFailed {
-        status: Option<i32>,
-        stderr: String,
-    },
-    DecodeLocalOutput {
-        source: serde_json::Error,
-    },
     Store(StoreError),
     StorageTaskFailed {
         source: task::JoinError,
@@ -108,31 +94,13 @@ impl fmt::Display for AgentdBridgeError {
                     path.display()
                 )
             }
-            Self::NoAgentdAvailable => {
-                formatter.write_str("no connected VM agentd or local beamshift-agentd binary found")
-            }
+            Self::DiscoveryVm(err) => write!(formatter, "catalog discovery VM failed: {err}"),
             Self::Cancelled => formatter.write_str("agentd request cancelled"),
             Self::ConnectionClosed => formatter.write_str("agentd websocket connection closed"),
             Self::CommandFailed { code, message } => {
                 write!(formatter, "agentd command failed ({code:?}): {message}")
             }
             Self::UnexpectedReply => formatter.write_str("agentd returned an unexpected reply"),
-            Self::SpawnLocal { path, .. } => {
-                write!(
-                    formatter,
-                    "failed to spawn local agentd binary {}",
-                    path.display()
-                )
-            }
-            Self::LocalFailed { status, stderr } => {
-                write!(
-                    formatter,
-                    "local agentd discover exited with status {status:?}: {stderr}"
-                )
-            }
-            Self::DecodeLocalOutput { .. } => {
-                formatter.write_str("failed to decode local agentd catalog output")
-            }
             Self::Store(err) => write!(formatter, "failed to persist manager catalog: {err}"),
             Self::StorageTaskFailed { .. } => {
                 formatter.write_str("catalog storage task terminated abnormally")
@@ -144,19 +112,18 @@ impl fmt::Display for AgentdBridgeError {
 impl Error for AgentdBridgeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::CreateRuntimeDir { source, .. }
-            | Self::WriteConfig { source, .. }
-            | Self::SpawnLocal { source, .. } => Some(source),
+            Self::CreateRuntimeDir { source, .. } | Self::WriteConfig { source, .. } => {
+                Some(source)
+            }
             Self::RandomToken { source } => Some(source),
-            Self::EncodeConfig { source } | Self::DecodeLocalOutput { source } => Some(source),
+            Self::EncodeConfig { source } => Some(source),
+            Self::DiscoveryVm(source) => Some(source.as_ref()),
             Self::Store(source) => Some(source),
             Self::StorageTaskFailed { source } => Some(source),
-            Self::NoAgentdAvailable
-            | Self::Cancelled
+            Self::Cancelled
             | Self::ConnectionClosed
             | Self::CommandFailed { .. }
-            | Self::UnexpectedReply
-            | Self::LocalFailed { .. } => None,
+            | Self::UnexpectedReply => None,
         }
     }
 }
@@ -172,6 +139,7 @@ enum PeerIdentity {
     Vm(String),
     Tab(TabId),
     Conversation(ConversationId),
+    Discovery(Uuid),
 }
 
 impl fmt::Display for PeerIdentity {
@@ -180,6 +148,7 @@ impl fmt::Display for PeerIdentity {
             Self::Vm(vm_id) => formatter.write_str(vm_id),
             Self::Tab(tab_id) => formatter.write_str(tab_id.as_str()),
             Self::Conversation(conv_id) => write!(formatter, "conv-{}", conv_id.as_i64()),
+            Self::Discovery(discovery_id) => write!(formatter, "discover-{discovery_id}"),
         }
     }
 }
@@ -188,6 +157,7 @@ struct PeerHandle {
     vm_id: Option<String>,
     tab_id: Option<TabId>,
     conversation_id: Option<ConversationId>,
+    discovery_id: Option<Uuid>,
     outbound_tx: mpsc::UnboundedSender<HostToAgentd>,
     pending_requests: HashMap<String, oneshot::Sender<AgentdToHost>>,
     turn_subscribers: HashMap<String, mpsc::Sender<HarnessTurnEvent>>,
@@ -198,6 +168,7 @@ struct BrokerState {
     tokens_by_vm: HashMap<String, ProvisionedCredential>,
     tokens_by_tab: HashMap<TabId, ProvisionedCredential>,
     tokens_by_conversation: HashMap<ConversationId, ProvisionedCredential>,
+    tokens_by_discovery: HashMap<Uuid, ProvisionedCredential>,
     tab_to_vm: HashMap<TabId, String>,
     peers: BTreeMap<Uuid, PeerHandle>,
 }
@@ -210,7 +181,6 @@ pub struct CatalogRefreshReport {
 pub struct AgentdBroker {
     ws_url: String,
     runtime_dir: PathBuf,
-    agentd_bin: Option<PathBuf>,
     state: StdMutex<BrokerState>,
     peer_connected: Notify,
     refresh_lock: AsyncMutex<()>,
@@ -218,7 +188,7 @@ pub struct AgentdBroker {
 
 impl AgentdBroker {
     #[must_use]
-    pub fn new(ws_url: String, runtime_dir: PathBuf, agentd_bin: Option<PathBuf>) -> Self {
+    pub fn new(ws_url: String, runtime_dir: PathBuf) -> Self {
         if let Err(err) = create_private_dir(&runtime_dir) {
             warn!(
                 path = %runtime_dir.display(),
@@ -229,7 +199,6 @@ impl AgentdBroker {
         Self {
             ws_url,
             runtime_dir,
-            agentd_bin,
             state: StdMutex::new(BrokerState::default()),
             peer_connected: Notify::new(),
             refresh_lock: AsyncMutex::new(()),
@@ -507,7 +476,7 @@ impl AgentdBroker {
             }
             let peers_before = guard.peers.len();
             guard.peers.retain(|_, peer| {
-                if peer.conversation_id.is_some() {
+                if peer.conversation_id.is_some() || peer.discovery_id.is_some() {
                     return true;
                 }
                 match peer.vm_id.as_deref() {
@@ -659,11 +628,105 @@ impl AgentdBroker {
         conv_id: ConversationId,
         cancel: &CancellationToken,
     ) -> Result<Uuid, AgentdBridgeError> {
+        self.wait_for_peer_matching(cancel, || self.connected_peer_for_conversation(conv_id))
+            .await
+    }
+
+    /// # Errors
+    pub fn provision_discovery(&self, discovery_id: Uuid) -> Result<PathBuf, AgentdBridgeError> {
+        let token = mint_agentd_token()?;
+        let encoded = self.encode_client_config(&token)?;
+        let target_path = self.config_path_for_discovery(discovery_id)?;
+        let replaced = {
+            let mut guard = lock_unpoison(&self.state);
+            write_private_file_atomic(&target_path, encoded.as_bytes()).map_err(|source| {
+                AgentdBridgeError::WriteConfig {
+                    path: target_path.clone(),
+                    source,
+                }
+            })?;
+            guard.tokens_by_discovery.insert(
+                discovery_id,
+                ProvisionedCredential {
+                    token,
+                    host_file: target_path.clone(),
+                    launch_file: Some(target_path.clone()),
+                },
+            )
+        };
+        if let Some(previous) = replaced
+            && previous.host_file != target_path
+        {
+            remove_config_file(&previous.host_file);
+        }
+        Ok(target_path)
+    }
+
+    pub fn revoke_discovery(&self, discovery_id: Uuid) {
+        let files_to_remove = {
+            let mut guard = lock_unpoison(&self.state);
+            let before = guard.peers.len();
+            guard
+                .peers
+                .retain(|_, peer| peer.discovery_id != Some(discovery_id));
+            if guard.peers.len() < before {
+                debug!(
+                    %discovery_id,
+                    "closed agentd peer on discovery revocation"
+                );
+            }
+            let mut files = Vec::new();
+            if let Some(cred) = guard.tokens_by_discovery.remove(&discovery_id) {
+                files.push(cred.host_file);
+                if let Some(launch) = cred.launch_file {
+                    files.push(launch);
+                }
+            }
+            files
+        };
+        let expected_path = self
+            .runtime_dir
+            .join(format!("discover-{discovery_id}.json"));
+        let mut removed_expected = false;
+        for path in files_to_remove {
+            if path == expected_path {
+                removed_expected = true;
+            }
+            remove_config_file(&path);
+        }
+        if !removed_expected {
+            remove_config_file(&expected_path);
+        }
+    }
+
+    #[must_use]
+    pub fn connected_peer_for_discovery(&self, discovery_id: Uuid) -> Option<Uuid> {
+        let guard = lock_unpoison(&self.state);
+        guard.peers.iter().find_map(|(&conn_id, peer)| {
+            (peer.discovery_id == Some(discovery_id)).then_some(conn_id)
+        })
+    }
+
+    /// # Errors
+    pub async fn wait_for_discovery_peer(
+        &self,
+        discovery_id: Uuid,
+        cancel: &CancellationToken,
+    ) -> Result<Uuid, AgentdBridgeError> {
+        self.wait_for_peer_matching(cancel, || self.connected_peer_for_discovery(discovery_id))
+            .await
+    }
+
+    async fn wait_for_peer_matching(
+        &self,
+        cancel: &CancellationToken,
+        mut find_peer: impl FnMut() -> Option<Uuid>,
+    ) -> Result<Uuid, AgentdBridgeError> {
         loop {
             let notified = self.peer_connected.notified();
             tokio::pin!(notified);
             let already_notified = notified.as_mut().enable();
-            if let Some(peer_id) = self.connected_peer_for_conversation(conv_id) {
+            if let Some(peer_id) = find_peer() {
                 return Ok(peer_id);
             }
             if cancel.is_cancelled() {
@@ -812,69 +875,18 @@ impl AgentdBroker {
     }
 
     /// # Errors
-    pub async fn discover_catalog(
+    pub async fn lock_refresh(
         &self,
-        harnesses: Vec<ManagerHarnessId>,
         cancel: &CancellationToken,
-    ) -> Result<(Vec<DiscoveredHarness>, Vec<HarnessDiscoveryError>), AgentdBridgeError> {
-        if let Some(conn_id) = self.first_connected_peer() {
-            return self
-                .discover_catalog_on_conn(conn_id, harnesses, cancel)
-                .await;
-        }
-
-        let Some(agentd_bin) = self.agentd_bin.clone() else {
-            return Err(AgentdBridgeError::NoAgentdAvailable);
-        };
+    ) -> Result<AsyncMutexGuard<'_, ()>, AgentdBridgeError> {
         tokio::select! {
             () = cancel.cancelled() => Err(AgentdBridgeError::Cancelled),
-            outcome = discover_catalog_local(&agentd_bin, &harnesses) => outcome,
+            guard = self.refresh_lock.lock() => Ok(guard),
         }
     }
 
     /// # Errors
-    pub async fn refresh_catalog_into_store(
-        &self,
-        store: &Arc<SqliteStore>,
-        harnesses: Vec<ManagerHarnessId>,
-        cancel: &CancellationToken,
-    ) -> Result<CatalogRefreshReport, AgentdBridgeError> {
-        let refresh_guard = tokio::select! {
-            () = cancel.cancelled() => return Err(AgentdBridgeError::Cancelled),
-            guard = self.refresh_lock.lock() => guard,
-        };
-        let (discovered, errors) = self.discover_catalog(harnesses, cancel).await?;
-        let updated_harnesses = persist_catalog_updates(store, discovered).await?;
-        drop(refresh_guard);
-        Ok(CatalogRefreshReport {
-            updated_harnesses,
-            errors,
-        })
-    }
-
-    async fn refresh_catalog_from_conn(
-        &self,
-        conn_id: Uuid,
-        store: &Arc<SqliteStore>,
-        harnesses: Vec<ManagerHarnessId>,
-        cancel: &CancellationToken,
-    ) -> Result<CatalogRefreshReport, AgentdBridgeError> {
-        let refresh_guard = tokio::select! {
-            () = cancel.cancelled() => return Err(AgentdBridgeError::Cancelled),
-            guard = self.refresh_lock.lock() => guard,
-        };
-        let (discovered, errors) = self
-            .discover_catalog_on_conn(conn_id, harnesses, cancel)
-            .await?;
-        let updated_harnesses = persist_catalog_updates(store, discovered).await?;
-        drop(refresh_guard);
-        Ok(CatalogRefreshReport {
-            updated_harnesses,
-            errors,
-        })
-    }
-
-    async fn discover_catalog_on_conn(
+    pub async fn discover_catalog_on_conn(
         &self,
         conn_id: Uuid,
         harnesses: Vec<ManagerHarnessId>,
@@ -946,6 +958,13 @@ impl AgentdBroker {
             .join(format!("conv-{}.json", conv_id.as_i64())))
     }
 
+    fn config_path_for_discovery(&self, discovery_id: Uuid) -> Result<PathBuf, AgentdBridgeError> {
+        self.ensure_runtime_dir()?;
+        Ok(self
+            .runtime_dir
+            .join(format!("discover-{discovery_id}.json")))
+    }
+
     fn remove_stale_runtime_files(&self) {
         let guard = lock_unpoison(&self.state);
         let active_filenames: HashSet<OsString> = guard
@@ -953,6 +972,7 @@ impl AgentdBroker {
             .values()
             .chain(guard.tokens_by_vm.values())
             .chain(guard.tokens_by_conversation.values())
+            .chain(guard.tokens_by_discovery.values())
             .flat_map(|cred| std::iter::once(&cred.host_file).chain(cred.launch_file.iter()))
             .filter(|path| path.parent() == Some(self.runtime_dir.as_path()))
             .filter_map(|path| path.file_name().map(OsStr::to_os_string))
@@ -1006,32 +1026,12 @@ impl AgentdBroker {
                 matched = Some(PeerIdentity::Conversation(conv_id));
             }
         }
+        for (&discovery_id, provisioned) in &guard.tokens_by_discovery {
+            if ClipboardBroker::tokens_equal(provisioned.token.as_str(), candidate) {
+                matched = Some(PeerIdentity::Discovery(discovery_id));
+            }
+        }
         matched
-    }
-
-    fn first_connected_peer(&self) -> Option<Uuid> {
-        let guard = lock_unpoison(&self.state);
-        guard
-            .peers
-            .iter()
-            .min_by(|(left_id, left_peer), (right_id, right_peer)| {
-                let left_key = (
-                    left_peer.vm_id.is_none(),
-                    left_peer.vm_id.as_deref(),
-                    left_peer.tab_id.as_ref().map(TabId::as_str),
-                    left_peer.conversation_id.map(ConversationId::as_i64),
-                    left_id,
-                );
-                let right_key = (
-                    right_peer.vm_id.is_none(),
-                    right_peer.vm_id.as_deref(),
-                    right_peer.tab_id.as_ref().map(TabId::as_str),
-                    right_peer.conversation_id.map(ConversationId::as_i64),
-                    right_id,
-                );
-                left_key.cmp(&right_key)
-            })
-            .map(|(conn_id, _)| *conn_id)
     }
 
     fn register_connection(
@@ -1042,14 +1042,18 @@ impl AgentdBroker {
     ) {
         {
             let mut guard = lock_unpoison(&self.state);
-            let (vm_id, tab_id, conversation_id) = match identity {
-                PeerIdentity::Vm(vm_id) => (Some(vm_id.clone()), None, None),
+            let (vm_id, tab_id, conversation_id, discovery_id) = match identity {
+                PeerIdentity::Vm(vm_id) => (Some(vm_id.clone()), None, None, None),
                 PeerIdentity::Tab(tab_id) => (
                     guard.tab_to_vm.get(tab_id).cloned(),
                     Some(tab_id.clone()),
                     None,
+                    None,
                 ),
-                PeerIdentity::Conversation(conversation_id) => (None, None, Some(*conversation_id)),
+                PeerIdentity::Conversation(conversation_id) => {
+                    (None, None, Some(*conversation_id), None)
+                }
+                PeerIdentity::Discovery(discovery_id) => (None, None, None, Some(*discovery_id)),
             };
             let before = guard.peers.len();
             guard.peers.retain(|_, peer| {
@@ -1057,7 +1061,8 @@ impl AgentdBroker {
                 let same_tab = tab_id.is_some() && peer.tab_id == tab_id;
                 let same_conv =
                     conversation_id.is_some() && peer.conversation_id == conversation_id;
-                !(same_vm || same_tab || same_conv)
+                let same_discovery = discovery_id.is_some() && peer.discovery_id == discovery_id;
+                !(same_vm || same_tab || same_conv || same_discovery)
             });
             if guard.peers.len() < before {
                 debug!(
@@ -1073,6 +1078,7 @@ impl AgentdBroker {
                         vm_id,
                         tab_id,
                         conversation_id,
+                        discovery_id,
                         outbound_tx,
                         pending_requests: HashMap::new(),
                         turn_subscribers: HashMap::new(),
@@ -1312,14 +1318,6 @@ async fn serve_agentd_socket(
         .register_connection(&identity, conn_id, outbound_tx);
     info!(peer = %peer_label, %conn_id, "agentd connected");
 
-    let refresh_cancel = shutdown.child_token();
-    let mut connect_refresh = Some(spawn_connect_catalog_refresh(
-        &context,
-        conn_id,
-        &peer_label,
-        refresh_cancel.clone(),
-    ));
-
     loop {
         tokio::select! {
             () = shutdown.cancelled() => {
@@ -1327,17 +1325,6 @@ async fn serve_agentd_socket(
                     debug!(peer = %peer_label, %err, "failed to send close frame on server shutdown");
                 }
                 break;
-            }
-            join_outcome = async {
-                match &mut connect_refresh {
-                    Some(handle) => handle.await,
-                    None => std::future::pending().await,
-                }
-            }, if connect_refresh.is_some() => {
-                connect_refresh = None;
-                if let Err(err) = join_outcome {
-                    warn!(peer = %peer_label, %err, "on-connect catalog refresh task failed");
-                }
             }
             outbound = outbound_rx.recv() => {
                 let Some(command) = outbound else {
@@ -1358,54 +1345,12 @@ async fn serve_agentd_socket(
         }
     }
 
-    refresh_cancel.cancel();
     context.agentd.unregister_connection(&peer_label, conn_id);
-    if let Some(handle) = connect_refresh
-        && let Err(err) = handle.await
-        && !err.is_cancelled()
-    {
-        warn!(peer = %peer_label, %err, "on-connect catalog refresh task ended abnormally");
-    }
     info!(peer = %peer_label, %conn_id, "agentd disconnected");
 }
 
-fn spawn_connect_catalog_refresh(
-    context: &Arc<ServerContext>,
-    conn_id: Uuid,
-    peer_label: &str,
-    cancel: CancellationToken,
-) -> task::JoinHandle<()> {
-    let context = Arc::clone(context);
-    let peer_label = peer_label.to_owned();
-    tokio::spawn(async move {
-        match context
-            .agentd
-            .refresh_catalog_from_conn(conn_id, &context.store, Vec::new(), &cancel)
-            .await
-        {
-            Ok(report) => {
-                for err in report.errors {
-                    warn!(
-                        peer = %peer_label,
-                        harness = ?err.harness,
-                        message = %err.message,
-                        "on-connect manager catalog discovery reported harness error"
-                    );
-                }
-            }
-            Err(AgentdBridgeError::Cancelled) => {}
-            Err(err) => {
-                warn!(
-                    peer = %peer_label,
-                    error = &err as &dyn Error,
-                    "on-connect manager catalog refresh failed"
-                );
-            }
-        }
-    })
-}
-
-async fn persist_catalog_updates(
+/// # Errors
+pub async fn persist_catalog_updates(
     store: &Arc<SqliteStore>,
     discovered: Vec<DiscoveredHarness>,
 ) -> Result<usize, AgentdBridgeError> {
@@ -1531,71 +1476,6 @@ async fn read_hello(
     }
 }
 
-async fn discover_catalog_local(
-    agentd_bin: &Path,
-    harnesses: &[ManagerHarnessId],
-) -> Result<(Vec<DiscoveredHarness>, Vec<HarnessDiscoveryError>), AgentdBridgeError> {
-    let harness_args: Vec<&str> = harnesses
-        .iter()
-        .copied()
-        .filter_map(harness_cli_arg)
-        .flat_map(|flag| ["--harness", flag])
-        .collect();
-    let mut cmd = Command::new(agentd_bin);
-    let output = cmd
-        .arg("discover")
-        .args(harness_args)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|source| AgentdBridgeError::SpawnLocal {
-            path: agentd_bin.to_path_buf(),
-            source,
-        })?;
-    if !output.status.success() {
-        return Err(AgentdBridgeError::LocalFailed {
-            status: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    let parsed: AgentdToHost = serde_json::from_slice(&output.stdout)
-        .map_err(|source| AgentdBridgeError::DecodeLocalOutput { source })?;
-    match parsed {
-        AgentdToHost::CatalogResult {
-            harnesses, errors, ..
-        } => Ok((harnesses, errors)),
-        _ => Err(AgentdBridgeError::UnexpectedReply),
-    }
-}
-
-#[must_use]
-pub fn resolve_agentd_bin(explicit: Option<PathBuf>) -> Option<PathBuf> {
-    explicit
-        .filter(|path| is_executable_file(path))
-        .or_else(sibling_agentd_bin)
-        .or_else(path_agentd_bin)
-}
-
-fn sibling_agentd_bin() -> Option<PathBuf> {
-    let current_exe = env::current_exe().ok()?;
-    let sibling = current_exe.parent()?.join(AGENTD_BINARY_NAME);
-    is_executable_file(&sibling).then_some(sibling)
-}
-
-fn path_agentd_bin() -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    env::split_paths(&path_var)
-        .map(|dir| dir.join(AGENTD_BINARY_NAME))
-        .find(|candidate| is_executable_file(candidate))
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return false;
-    };
-    metadata.is_file() && (metadata.permissions().mode() & 0o111) != 0
-}
-
 fn build_catalog_updates(
     discovered: Vec<DiscoveredHarness>,
 ) -> Vec<(CatalogHarness, Vec<CatalogModel>)> {
@@ -1686,13 +1566,6 @@ fn build_catalog_updates(
     updates
 }
 
-const fn harness_cli_arg(harness: ManagerHarnessId) -> Option<&'static str> {
-    match harness_to_catalog(harness) {
-        Ok(catalog_harness) => Some(catalog_harness.as_str()),
-        Err(_) => None,
-    }
-}
-
 fn reply_request_id(message: &AgentdToHost) -> Option<&str> {
     match message {
         AgentdToHost::CatalogResult { request_id, .. }
@@ -1726,6 +1599,7 @@ fn is_managed_runtime_config_filename(file_name: &OsStr) -> bool {
     stem.strip_prefix("tab-")
         .or_else(|| stem.strip_prefix("vm-"))
         .or_else(|| stem.strip_prefix("conv-"))
+        .or_else(|| stem.strip_prefix("discover-"))
         .is_some_and(|rest| !rest.is_empty())
 }
 

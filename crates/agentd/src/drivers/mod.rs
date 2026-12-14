@@ -4,6 +4,7 @@ pub mod agy;
 pub mod claude;
 pub mod pi;
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -61,6 +62,13 @@ pub fn pick_preferred_effort(
         .first()
         .copied()
         .unwrap_or(ReasoningEffortLevel::None)
+}
+
+#[must_use]
+pub fn resolve_harness_program(env_var: &str, default_program: &'static str) -> OsString {
+    std::env::var_os(env_var)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| OsString::from(default_program))
 }
 
 #[must_use]

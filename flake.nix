@@ -550,7 +550,6 @@
           nativeSrc = nativeSrcFor pkgs;
           beamshiftWeb = beamshiftWebFor pkgs;
           beamshiftFonts = beamshiftFontsFor pkgs;
-          beamshiftAgentd = beamshiftAgentdFor pkgs;
           sherpaLibDir = sherpaOnnxLibDirFor pkgs;
           hasVmLib = builtins.hasAttr system agentic-vm.lib.perSystem;
           hasVmPkgs = builtins.hasAttr system agentic-vm.packages;
@@ -590,7 +589,6 @@
               --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.git ]}" \
               --set-default BEAMSHIFT_FONTS_DIR "${beamshiftFonts}" \
               --set-default BEAMSHIFT_DAEMON_BIN "$out/bin/beamshift-daemon" \
-              --set-default BEAMSHIFT_AGENTD_BIN "${beamshiftAgentd}/bin/beamshift-agentd" \
               ${if hasVmLib then ''
               --set-default BEAMSHIFT_AGENTIC_VM_FLAKE "${self}" \
               --set-default BEAMSHIFT_VM_FLAKE_ATTR "beamshift-vm" \
@@ -735,28 +733,44 @@
               };
             };
           };
-          agentdGuestModule = { lib, ... }: {
-            environment.systemPackages = [ agentd ];
-            systemd.services.beamshift-agentd = {
-              description = "Beamshift VM agent harness daemon";
-              wantedBy = [ "multi-user.target" ];
-              after = [ "isolated-vm-setup.service" "network.target" ];
-              unitConfig.ConditionPathExists = "/run/isolated-vm-host/beamshift-agentd.json";
-              environment = {
-                HOME = "/root";
-                PATH = lib.mkForce "/run/wrappers/bin:/run/current-system/sw/bin";
-                IS_SANDBOX = "1";
-                CLAUDE_CODE_SANDBOXED = "1";
-                BEAMSHIFT_MCP_CONFIG = "/run/isolated-vm-host/beamshift-mcp.json";
-                BEAMSHIFT_CC_MCP_CONFIG = "/run/isolated-vm-host/beamshift-cc-mcp.json";
-              };
-              serviceConfig = {
-                ExecStart = "${agentd}/bin/beamshift-agentd serve";
-                Restart = "always";
-                RestartSec = "2s";
+          agentdGuestModule = { config, lib, pkgs, harnessPkgs ? pkgs, ... }:
+            let
+              hasCc = builtins.hasAttr "cc" vmLib.harnesses;
+              hasAgy = builtins.hasAttr "agy" vmLib.harnesses;
+              hasPi = builtins.hasAttr "pi" vmLib.harnesses;
+            in
+            {
+              environment.systemPackages = [ agentd ];
+              systemd.services.beamshift-agentd = {
+                description = "Beamshift VM agent harness daemon";
+                wantedBy = [ "multi-user.target" ];
+                after = [ "isolated-vm-setup.service" "network.target" ]
+                  ++ lib.optional hasCc "agentic-vm-cc-setup.service";
+                unitConfig.ConditionPathExists = "/run/isolated-vm-host/beamshift-agentd.json";
+                environment = {
+                  HOME = "/root";
+                  PATH = lib.mkForce "/run/wrappers/bin:/run/current-system/sw/bin";
+                  IS_SANDBOX = "1";
+                  CLAUDE_CODE_SANDBOXED = "1";
+                  BEAMSHIFT_MCP_CONFIG = "/run/isolated-vm-host/beamshift-mcp.json";
+                  BEAMSHIFT_CC_MCP_CONFIG = "/run/isolated-vm-host/beamshift-cc-mcp.json";
+                }
+                // lib.optionalAttrs hasCc {
+                  BEAMSHIFT_CC_BIN = lib.getExe config.agenticVm.cc.package;
+                }
+                // lib.optionalAttrs hasAgy {
+                  BEAMSHIFT_AGY_BIN = lib.getExe harnessPkgs.antigravity-cli;
+                }
+                // lib.optionalAttrs hasPi {
+                  BEAMSHIFT_PI_BIN = lib.getExe harnessPkgs.pi-coding-agent;
+                };
+                serviceConfig = {
+                  ExecStart = "${agentd}/bin/beamshift-agentd serve";
+                  Restart = "always";
+                  RestartSec = "2s";
+                };
               };
             };
-          };
           beamshiftPromptGuestModule = { lib, ... }:
             let
               basePromptLines = lib.splitString "\n" (builtins.readFile "${agentic-vm}/common/prompt.md");

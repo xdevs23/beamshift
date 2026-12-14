@@ -18,9 +18,11 @@ use crate::driver::{
     TurnRequest, emit_event, reply_oneshot,
 };
 use crate::drivers::{
-    parse_effort_token, pick_preferred_effort, resolve_mcp_config_path, sort_and_dedup_efforts,
+    parse_effort_token, pick_preferred_effort, resolve_harness_program, resolve_mcp_config_path,
+    sort_and_dedup_efforts,
 };
 
+const AGY_BIN_ENV: &str = "BEAMSHIFT_AGY_BIN";
 const AGY_PROGRAM: &str = "agy";
 const AGY_HARNESS_NAME: &str = "agy";
 
@@ -332,7 +334,7 @@ struct PermissionOutcome {
 }
 
 fn spawn_agy(cwd: Option<&str>, skip_permissions: bool) -> Result<ChildProcess, DriverError> {
-    let mut command = Command::new(AGY_PROGRAM);
+    let mut command = Command::new(resolve_harness_program(AGY_BIN_ENV, AGY_PROGRAM));
     let mut args = vec!["acp", "--stdio", "--disable-telemetry"];
     if skip_permissions {
         args.push("--dangerously-skip-permissions");

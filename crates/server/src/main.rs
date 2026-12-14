@@ -83,7 +83,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
-use agentd_bridge::{AgentdBroker, resolve_agentd_bin};
+use agentd_bridge::AgentdBroker;
 use bus::ChangeHub;
 use clipboard::ClipboardBroker;
 use daemon_events::DaemonEventHandler;
@@ -125,8 +125,6 @@ struct Args {
     #[arg(long)]
     daemon_bin: Option<PathBuf>,
     #[arg(long)]
-    agentd_bin: Option<PathBuf>,
-    #[arg(long)]
     tls: bool,
 }
 
@@ -146,7 +144,6 @@ async fn main() -> ExitCode {
 struct RuntimePaths {
     toolchain: VmToolchain,
     daemon_bin: PathBuf,
-    agentd_bin: Option<PathBuf>,
     data_dir: PathBuf,
     fonts_dir: Option<PathBuf>,
 }
@@ -159,18 +156,13 @@ fn resolve_runtime_paths(args: &Args) -> RuntimePaths {
                 .clone()
                 .or_else(|| env_path("BEAMSHIFT_DAEMON_BIN")),
         ),
-        agentd_bin: resolve_agentd_bin(
-            args.agentd_bin
-                .clone()
-                .or_else(|| env_path("BEAMSHIFT_AGENTD_BIN")),
-        ),
         data_dir: args.data_dir.clone().unwrap_or_else(default_data_dir),
         fonts_dir: args.fonts_dir.clone().or_else(default_fonts_dir),
     }
 }
 
 async fn run(args: Args) -> Result<(), ServerError> {
-    let mut paths = resolve_runtime_paths(&args);
+    let paths = resolve_runtime_paths(&args);
     let (listener, local_addr) = bind_tcp_listener(args.bind).await?;
     let tls_config = args
         .tls
@@ -184,13 +176,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let (bus, tabs_changed) = ChangeHub::new();
     let bus = Arc::new(bus);
 
-    let brokers = init_vm_brokers(
-        local_addr,
-        tls_config.is_some(),
-        &paths.data_dir,
-        paths.agentd_bin.take(),
-    )
-    .await?;
+    let brokers = init_vm_brokers(local_addr, tls_config.is_some(), &paths.data_dir).await?;
     let shutdown = CancellationToken::new();
     let shutdown_watcher = tokio::spawn(watch_shutdown_signal(shutdown.clone())?);
     let Some((context, tasks)) = initialize_runtime(StartupRuntimeInputs {
@@ -440,7 +426,7 @@ fn start_background_tasks(
             .map(|bridge| bridge.spawn(Arc::clone(context), shutdown.clone())),
         startup_catalog_refresh: spawn_initial_catalog_refresh(
             &context.store,
-            &context.agentd,
+            &context.manager_vms,
             shutdown,
         ),
         shutdown_watcher,
@@ -568,7 +554,7 @@ async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTas
 
 fn spawn_initial_catalog_refresh(
     store: &Arc<SqliteStore>,
-    agentd: &Arc<AgentdBroker>,
+    manager_vms: &Arc<ManagerVmPool>,
     shutdown: CancellationToken,
 ) -> Option<task::JoinHandle<()>> {
     match store.list_catalog_models() {
@@ -579,12 +565,9 @@ fn spawn_initial_catalog_refresh(
             return None;
         }
     }
-    let store = Arc::clone(store);
-    let agentd = Arc::clone(agentd);
+    let manager_vms = Arc::clone(manager_vms);
     Some(tokio::spawn(async move {
-        let outcome = agentd
-            .refresh_catalog_into_store(&store, Vec::new(), &shutdown)
-            .await;
+        let outcome = manager_vms.refresh_catalog(Vec::new(), &shutdown).await;
         match outcome {
             Ok(report) => {
                 for err in report.errors {
@@ -692,7 +675,6 @@ async fn init_vm_brokers(
     local_addr: SocketAddr,
     tls_enabled: bool,
     data_dir: &Path,
-    agentd_bin: Option<PathBuf>,
 ) -> Result<VmBrokers, ServerError> {
     let (bridge_urls, listener) = resolve_vm_bridge_urls(local_addr, tls_enabled, data_dir).await?;
     let clipboard = Arc::new(ClipboardBroker::new(
@@ -711,7 +693,6 @@ async fn init_vm_brokers(
     let agentd = Arc::new(AgentdBroker::new(
         bridge_urls.agentd_ws,
         data_dir.join("agentd-runtime"),
-        agentd_bin,
     ));
     Ok(VmBrokers {
         clipboard,

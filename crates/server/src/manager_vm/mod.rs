@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod catalog_discovery;
 mod hostdo_deny;
 mod pressure;
 mod session_copy;
@@ -25,6 +26,7 @@ use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -219,15 +221,30 @@ pub struct ManagerVmLease {
     pub session_dir: PathBuf,
 }
 
-struct StderrDrainHandle {
+pub(super) struct StderrDrainHandle {
     discard_only: Arc<AtomicBool>,
     task: task::JoinHandle<String>,
 }
 
 impl StderrDrainHandle {
-    fn switch_to_discard(&self) {
+    pub(super) fn switch_to_discard(&self) {
         self.discard_only.store(true, Ordering::Release);
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BootPeerTarget {
+    Conversation(ConversationId),
+    Discovery(Uuid),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct VmLauncherEnv<'a> {
+    pub(super) workspace_dir: &'a Path,
+    pub(super) session_dir: Option<&'a Path>,
+    pub(super) git_dir: Option<&'a Path>,
+    pub(super) mcp_host_file: Option<&'a Path>,
+    pub(super) agentd_host_file: &'a Path,
 }
 
 struct ManagedVmEntry {
@@ -249,6 +266,7 @@ pub struct ManagerVmPool {
     conv_locks: StdMutex<HashMap<ConversationId, Arc<AsyncMutex<()>>>>,
     pressure_monitor: StdMutex<MemoryPressureMonitor>,
     memory_samples: watch::Receiver<Option<HostMemorySample>>,
+    discovery_tasks: TaskTracker,
     shutdown: CancellationToken,
 }
 
@@ -277,6 +295,7 @@ impl ManagerVmPool {
             conv_locks: StdMutex::new(HashMap::new()),
             pressure_monitor: StdMutex::new(MemoryPressureMonitor::default()),
             memory_samples,
+            discovery_tasks: TaskTracker::new(),
             shutdown,
         }
     }
@@ -375,13 +394,13 @@ impl ManagerVmPool {
             }
         };
 
-        let mut spawned_child = match self.spawn_manager_launcher(
-            &workspace_dir,
-            &session_dir,
+        let mut spawned_child = match self.spawn_vm_launcher(VmLauncherEnv {
+            workspace_dir: &workspace_dir,
+            session_dir: Some(&session_dir),
             git_dir,
-            &mcp_host_file,
-            &agentd_host_file,
-        ) {
+            mcp_host_file: Some(&mcp_host_file),
+            agentd_host_file: &agentd_host_file,
+        }) {
             Ok(child) => child,
             Err(err) => {
                 self.evict_conversation_locked(conv_id).await;
@@ -393,7 +412,7 @@ impl ManagerVmPool {
         let mut child = Some(spawned_child);
         let peer_id = match self
             .wait_for_booted_peer(
-                conv_id,
+                BootPeerTarget::Conversation(conv_id),
                 &workspace_dir,
                 &mut child,
                 &mut stderr_drain,
@@ -635,6 +654,11 @@ impl ManagerVmPool {
             return;
         }
 
+        self.cleanup_stale_discovery_workspaces().await;
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+
         self.sweep_stale_credentials().await;
     }
 
@@ -729,6 +753,10 @@ impl ManagerVmPool {
         for conv_id in conv_ids {
             self.evict_conversation(conv_id).await;
         }
+        if !self.discovery_tasks.close() {
+            debug!("catalog discovery task tracker was already closed");
+        }
+        self.discovery_tasks.wait().await;
         hostdo_deny::remove_socket_file(&self.deny_socket_path);
     }
 
@@ -931,15 +959,45 @@ impl ManagerVmPool {
         }
     }
 
-    async fn wait_for_booted_peer(
+    fn connected_peer_for(&self, target: BootPeerTarget) -> Option<Uuid> {
+        match target {
+            BootPeerTarget::Conversation(conv_id) => {
+                self.agentd.connected_peer_for_conversation(conv_id)
+            }
+            BootPeerTarget::Discovery(discovery_id) => {
+                self.agentd.connected_peer_for_discovery(discovery_id)
+            }
+        }
+    }
+
+    async fn wait_for_target_peer(
         &self,
-        conv_id: ConversationId,
+        target: BootPeerTarget,
+        cancel: &CancellationToken,
+    ) -> Result<Uuid, AgentdBridgeError> {
+        match target {
+            BootPeerTarget::Conversation(conv_id) => {
+                self.agentd
+                    .wait_for_conversation_peer(conv_id, cancel)
+                    .await
+            }
+            BootPeerTarget::Discovery(discovery_id) => {
+                self.agentd
+                    .wait_for_discovery_peer(discovery_id, cancel)
+                    .await
+            }
+        }
+    }
+
+    pub(super) async fn wait_for_booted_peer(
+        &self,
+        target: BootPeerTarget,
         workspace_dir: &Path,
         child: &mut Option<Child>,
         stderr_drain: &mut Option<StderrDrainHandle>,
         cancel: &CancellationToken,
     ) -> Result<Uuid, ManagerVmLeaseError> {
-        let peer_wait = self.agentd.wait_for_conversation_peer(conv_id, cancel);
+        let peer_wait = self.wait_for_target_peer(target, cancel);
         tokio::pin!(peer_wait);
         let mut liveness_ticks = self.memory_samples.clone();
         let mut handed_off = false;
@@ -967,7 +1025,7 @@ impl ManagerVmPool {
                             *child = None;
                             handed_off = true;
                             if !has_running_vm_for_workdir(workspace_dir).await {
-                                if let Some(peer_id) = self.agentd.connected_peer_for_conversation(conv_id) {
+                                if let Some(peer_id) = self.connected_peer_for(target) {
                                     return Ok(peer_id);
                                 }
                                 let stderr = join_stderr_drain(stderr_drain.take(), cancel, &self.shutdown).await;
@@ -992,7 +1050,7 @@ impl ManagerVmPool {
                         return Err(ManagerVmLeaseError::Cancelled);
                     }
                     if !has_running_vm_for_workdir(workspace_dir).await {
-                        if let Some(peer_id) = self.agentd.connected_peer_for_conversation(conv_id) {
+                        if let Some(peer_id) = self.connected_peer_for(target) {
                             return Ok(peer_id);
                         }
                         let stderr = join_stderr_drain(stderr_drain.take(), cancel, &self.shutdown).await;
@@ -1034,13 +1092,9 @@ impl ManagerVmPool {
         .map_err(|source| ManagerVmLeaseError::BlockingTask { source })?
     }
 
-    fn spawn_manager_launcher(
+    pub(super) fn spawn_vm_launcher(
         &self,
-        workspace_dir: &Path,
-        session_dir: &Path,
-        git_dir: Option<&Path>,
-        mcp_host_file: &Path,
-        agentd_host_file: &Path,
+        env: VmLauncherEnv<'_>,
     ) -> Result<Child, ManagerVmLeaseError> {
         let launcher = self
             .toolchain
@@ -1050,21 +1104,29 @@ impl ManagerVmPool {
         let mut command = Command::new(&launcher.program);
         let configured = command
             .args(&launcher.args)
-            .current_dir(workspace_dir)
+            .current_dir(env.workspace_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .env("BEAMSHIFT_MANAGER_SESSION_DIR", session_dir)
-            .env("BEAMSHIFT_MCP_HOST_FILE", mcp_host_file)
-            .env("BEAMSHIFT_AGENTD_HOST_FILE", agentd_host_file)
+            .env("BEAMSHIFT_AGENTD_HOST_FILE", env.agentd_host_file)
             .env("ULTRA_VM_APPROVAL_SOCKET", &self.deny_socket_path)
+            .env_remove("BEAMSHIFT_CLIPBOARD_HOST_FILE")
+            .env_remove("BEAMSHIFT_GIT_REPO_DIR")
             .kill_on_drop(false);
         let configured = if launcher.allow_unfree {
             configured.env("NIXPKGS_ALLOW_UNFREE", "1")
         } else {
             configured
         };
-        let configured = match git_dir {
+        let configured = match env.session_dir {
+            Some(path) => configured.env("BEAMSHIFT_MANAGER_SESSION_DIR", path),
+            None => configured.env_remove("BEAMSHIFT_MANAGER_SESSION_DIR"),
+        };
+        let configured = match env.mcp_host_file {
+            Some(path) => configured.env("BEAMSHIFT_MCP_HOST_FILE", path),
+            None => configured.env_remove("BEAMSHIFT_MCP_HOST_FILE"),
+        };
+        let configured = match env.git_dir {
             Some(path) => configured.env("BEAMSHIFT_MANAGER_GIT_DIR", path),
             None => configured.env_remove("BEAMSHIFT_MANAGER_GIT_DIR"),
         };
@@ -1144,9 +1206,9 @@ impl ManagerVmPool {
             self.stop_running_vm(Some(conv_id), &vm_id).await;
         }
         if let Some(child) = child {
-            terminate_launcher_child(conv_id, child).await;
+            terminate_launcher_child(Some(conv_id), child).await;
         }
-        abort_stderr_drain(conv_id, stderr_drain).await;
+        abort_stderr_drain(Some(conv_id), stderr_drain).await;
 
         let store = Arc::clone(&self.store);
         match task::spawn_blocking(move || store.clear_manager_session_vm(conv_id)).await {
@@ -1168,7 +1230,7 @@ impl ManagerVmPool {
         }
     }
 
-    async fn stop_running_vm(&self, conv_id: Option<ConversationId>, vm_id: &str) {
+    pub(super) async fn stop_running_vm(&self, conv_id: Option<ConversationId>, vm_id: &str) {
         let vm_id_check = vm_id.to_owned();
         let is_running = match task::spawn_blocking(move || vms::try_is_vm_running(&vm_id_check))
             .await
@@ -1260,7 +1322,7 @@ async fn has_running_vm_for_workdir(workspace_dir: &Path) -> bool {
     }
 }
 
-fn prepare_private_directory(path: &Path) -> Result<(), ManagerVmLeaseError> {
+pub(super) fn prepare_private_directory(path: &Path) -> Result<(), ManagerVmLeaseError> {
     let previous =
         create_private_dir(path).map_err(|source| ManagerVmLeaseError::PrepareDirectory {
             path: path.to_path_buf(),
@@ -1276,7 +1338,7 @@ fn prepare_private_directory(path: &Path) -> Result<(), ManagerVmLeaseError> {
     Ok(())
 }
 
-fn spawn_stderr_drain(mut stderr: ChildStderr) -> StderrDrainHandle {
+pub(super) fn spawn_stderr_drain(mut stderr: ChildStderr) -> StderrDrainHandle {
     let discard_only = Arc::new(AtomicBool::new(false));
     let discard_flag = Arc::clone(&discard_only);
     let task = tokio::spawn(async move {
@@ -1346,7 +1408,10 @@ async fn join_stderr_drain(
     }
 }
 
-async fn abort_stderr_drain(conv_id: ConversationId, drain: Option<StderrDrainHandle>) {
+pub(super) async fn abort_stderr_drain(
+    conv_id: Option<ConversationId>,
+    drain: Option<StderrDrainHandle>,
+) {
     let Some(drain) = drain else {
         return;
     };
@@ -1355,7 +1420,7 @@ async fn abort_stderr_drain(conv_id: ConversationId, drain: Option<StderrDrainHa
         && !err.is_cancelled()
     {
         debug!(
-            conversation_id = conv_id.as_i64(),
+            conversation_id = conv_id.map(ConversationId::as_i64),
             %err,
             "manager VM stderr drain task ended abnormally"
         );
@@ -1369,13 +1434,13 @@ async fn wait_optional_child(child: &mut Option<Child>) -> io::Result<std::proce
     }
 }
 
-async fn terminate_launcher_child(conv_id: ConversationId, mut child: Child) {
+pub(super) async fn terminate_launcher_child(conv_id: Option<ConversationId>, mut child: Child) {
     match child.try_wait() {
         Ok(Some(_)) => return,
         Ok(None) => {}
         Err(err) => {
             warn!(
-                conversation_id = conv_id.as_i64(),
+                conversation_id = conv_id.map(ConversationId::as_i64),
                 %err,
                 "failed to poll manager VM launcher process"
             );
@@ -1383,14 +1448,14 @@ async fn terminate_launcher_child(conv_id: ConversationId, mut child: Child) {
     }
     if let Err(err) = child.start_kill() {
         debug!(
-            conversation_id = conv_id.as_i64(),
+            conversation_id = conv_id.map(ConversationId::as_i64),
             %err,
             "manager VM launcher process already exited before kill"
         );
     }
     if let Err(err) = child.wait().await {
         warn!(
-            conversation_id = conv_id.as_i64(),
+            conversation_id = conv_id.map(ConversationId::as_i64),
             %err,
             "failed to reap manager VM launcher process"
         );

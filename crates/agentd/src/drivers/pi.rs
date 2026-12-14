@@ -15,8 +15,9 @@ use crate::driver::{
     BoxFuture, DriverError, HarnessDriver, LiveSessionHandle, SessionCommand, StartedSession,
     TurnRequest, emit_event, reply_oneshot,
 };
-use crate::drivers::pick_preferred_effort;
+use crate::drivers::{pick_preferred_effort, resolve_harness_program};
 
+const PI_BIN_ENV: &str = "BEAMSHIFT_PI_BIN";
 const PI_PROGRAM: &str = "pi";
 const PI_HARNESS_NAME: &str = "pi";
 
@@ -303,7 +304,7 @@ async fn wait_pi_response(
 }
 
 async fn discover_pi_models() -> Result<Vec<DiscoveredModel>, DriverError> {
-    let mut command = Command::new(PI_PROGRAM);
+    let mut command = Command::new(resolve_harness_program(PI_BIN_ENV, PI_PROGRAM));
     let configured = command.args([
         "--mode",
         "rpc",
@@ -371,7 +372,7 @@ async fn start_pi_session(
     spec: StartSessionSpec,
     events: mpsc::UnboundedSender<AgentdToHost>,
 ) -> Result<StartedSession, DriverError> {
-    let mut command = Command::new(PI_PROGRAM);
+    let mut command = Command::new(resolve_harness_program(PI_BIN_ENV, PI_PROGRAM));
     let mut args = vec![
         "--mode".to_owned(),
         "rpc".to_owned(),

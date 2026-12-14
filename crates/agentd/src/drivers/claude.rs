@@ -17,9 +17,11 @@ use crate::driver::{
     TurnRequest, emit_event, reply_oneshot,
 };
 use crate::drivers::{
-    parse_effort_token, pick_preferred_effort, resolve_mcp_config_path, sort_and_dedup_efforts,
+    parse_effort_token, pick_preferred_effort, resolve_harness_program, resolve_mcp_config_path,
+    sort_and_dedup_efforts,
 };
 
+const CLAUDE_BIN_ENV: &str = "BEAMSHIFT_CC_BIN";
 const CLAUDE_PROGRAM: &str = "claude";
 const CLAUDE_HARNESS_NAME: &str = "cc";
 
@@ -214,7 +216,7 @@ const fn claude_effort_arg(level: ReasoningEffortLevel) -> Option<&'static str> 
 }
 
 async fn discover_claude_models() -> Result<Vec<DiscoveredModel>, DriverError> {
-    let mut command = Command::new(CLAUDE_PROGRAM);
+    let mut command = Command::new(resolve_harness_program(CLAUDE_BIN_ENV, CLAUDE_PROGRAM));
     let configured = command.args([
         "-p",
         "--input-format",
@@ -327,7 +329,7 @@ fn spawn_claude_live(
     initial_session_id: Option<&str>,
     fork_session: bool,
 ) -> Result<ChildProcess, DriverError> {
-    let mut command = Command::new(CLAUDE_PROGRAM);
+    let mut command = Command::new(resolve_harness_program(CLAUDE_BIN_ENV, CLAUDE_PROGRAM));
     let mut args = vec![
         "-p".to_owned(),
         "--input-format".to_owned(),

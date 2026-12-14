@@ -744,7 +744,7 @@ fn ThinkingSpineRow(
     let title_cls = if streaming {
         SHIMMER_LABEL_CLASS
     } else {
-        "text-[13.5px] font-medium text-text-muted group-hover:text-text-strong truncate transition-colors"
+        "text-[13.5px] font-medium text-text-muted group-hover/thinking:text-text-strong truncate transition-colors"
     };
 
     view! {
@@ -756,7 +756,7 @@ fn ThinkingSpineRow(
                 <button
                     type="button"
                     aria-expanded=move || if is_open() { "true" } else { "false" }
-                    class="w-full min-h-[34px] px-2 pl-1.5 rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
+                    class="group/thinking w-full min-h-[34px] px-2 pl-1.5 rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
                     on:click=move |_| toggle_expand(expanded, key)
                 >
                     <span class=title_cls>{summary}</span>

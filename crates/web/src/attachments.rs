@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
+use std::rc::Rc;
 
 use beamshift_contracts::{ATTACHMENT_FILENAME_HEADER, AttachmentUploadResponse};
 use leptos::prelude::*;
@@ -198,11 +200,10 @@ impl AttachmentController {
                     &url,
                     &file,
                     &file_name,
-                    move |loaded, _| controller_progress(self, id, loaded),
+                    move |loaded, _| self.handle_progress(id, loaded),
                     move |outcome| {
                         self.handle_file_finished(id, outcome.map(|resp| resp.path));
                     },
-                    move || self.handle_file_aborted(id),
                 ) {
                     Ok(request) => self.batch.update_value(|slot| {
                         if let Some(batch) = slot.as_mut().filter(|batch| batch.id == id) {
@@ -213,7 +214,7 @@ impl AttachmentController {
                         }
                     }),
                     Err(cause) => {
-                        self.end_batch(Some(AttachmentNotice::UploadFailed { file_name, cause }))
+                        self.end_batch(Some(AttachmentNotice::UploadFailed { file_name, cause }));
                     }
                 }
             }
@@ -263,16 +264,6 @@ impl AttachmentController {
             }
             Some(Err(failure)) => self.end_batch(Some(failure)),
             None => {}
-        }
-    }
-
-    fn handle_file_aborted(self, id: u64) {
-        let is_active = self
-            .batch
-            .try_with_value(|slot| slot.as_ref().is_some_and(|batch| batch.id == id))
-            .unwrap_or(false);
-        if is_active {
-            self.end_batch(Some(AttachmentNotice::UploadCancelled));
         }
     }
 
@@ -336,10 +327,6 @@ impl UploadBatch {
     }
 }
 
-fn controller_progress(controller: AttachmentController, id: u64, loaded: f64) {
-    controller.handle_progress(id, loaded);
-}
-
 struct InFlightFile {
     file: File,
     _request: StreamingFileUpload,
@@ -350,7 +337,6 @@ pub(crate) struct StreamingFileUpload {
     _on_progress: Closure<dyn FnMut(ProgressEvent)>,
     _on_load: Closure<dyn FnMut()>,
     _on_error: Closure<dyn FnMut()>,
-    _on_abort: Closure<dyn FnMut()>,
 }
 
 impl StreamingFileUpload {
@@ -359,8 +345,7 @@ impl StreamingFileUpload {
         file: &File,
         file_name: &str,
         mut on_progress: impl FnMut(f64, f64) + 'static,
-        on_finish: impl FnMut(Result<T, ClientApiError>) + 'static,
-        mut on_abort: impl FnMut() + 'static,
+        on_finish: impl FnOnce(Result<T, ClientApiError>) + 'static,
     ) -> Result<Self, ClientApiError> {
         let xhr = XmlHttpRequest::new().map_err(|_| ClientApiError::RequestBuild)?;
         xhr.open("POST", url)
@@ -388,36 +373,33 @@ impl StreamingFileUpload {
                 on_progress(event.loaded(), total);
             });
         let finished_xhr = xhr.clone();
-        let on_finish_cell = std::rc::Rc::new(std::cell::RefCell::new(on_finish));
-        let on_load_finish = std::rc::Rc::clone(&on_finish_cell);
+        let on_finish_cell = Rc::new(RefCell::new(Some(on_finish)));
+        let on_load_finish = Rc::clone(&on_finish_cell);
         let on_load_cb = Closure::<dyn FnMut()>::new(move || {
             let outcome = read_upload_response::<T>(&finished_xhr);
-            if let Ok(mut callback) = on_load_finish.try_borrow_mut() {
+            let callback = on_load_finish.borrow_mut().take();
+            if let Some(callback) = callback {
                 callback(outcome);
             }
         });
         let on_error_finish = on_finish_cell;
         let on_error_cb = Closure::<dyn FnMut()>::new(move || {
-            if let Ok(mut callback) = on_error_finish.try_borrow_mut() {
+            let callback = on_error_finish.borrow_mut().take();
+            if let Some(callback) = callback {
                 callback(Err(ClientApiError::Network));
             }
-        });
-        let on_abort_cb = Closure::<dyn FnMut()>::new(move || {
-            on_abort();
         });
         xhr.upload()
             .map_err(|_| ClientApiError::RequestBuild)?
             .set_onprogress(Some(on_progress_cb.as_ref().unchecked_ref()));
         xhr.set_onload(Some(on_load_cb.as_ref().unchecked_ref()));
         xhr.set_onerror(Some(on_error_cb.as_ref().unchecked_ref()));
-        xhr.set_onabort(Some(on_abort_cb.as_ref().unchecked_ref()));
 
         let request = Self {
             xhr,
             _on_progress: on_progress_cb,
             _on_load: on_load_cb,
             _on_error: on_error_cb,
-            _on_abort: on_abort_cb,
         };
         request
             .xhr
@@ -431,7 +413,6 @@ impl Drop for StreamingFileUpload {
     fn drop(&mut self) {
         self.xhr.set_onload(None);
         self.xhr.set_onerror(None);
-        self.xhr.set_onabort(None);
         match self.xhr.upload() {
             Ok(upload) => upload.set_onprogress(None),
             Err(cause) => warn_attachment_failure("upload progress detach", &cause),

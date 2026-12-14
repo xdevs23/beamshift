@@ -15,11 +15,34 @@ const COPY_DROP_EFFECT: &str = "copy";
 // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransferitem-kind (checked 2026-12-07)
 const FILE_ITEM_KIND: &str = "file";
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DragDepthCounter {
+    depth: u32,
+}
+
+impl DragDepthCounter {
+    pub const fn enter(&mut self) -> bool {
+        self.depth = self.depth.saturating_add(1);
+        self.depth > 0
+    }
+
+    pub const fn leave(&mut self) -> bool {
+        self.depth = self.depth.saturating_sub(1);
+        self.depth > 0
+    }
+
+    pub const fn reset(&mut self) -> bool {
+        let was_active = self.depth > 0;
+        self.depth = 0;
+        was_active
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct DragDropState {
     pub active: ReadSignal<bool>,
     set_active: WriteSignal<bool>,
-    entered_depth: StoredValue<u32>,
+    counter: StoredValue<DragDepthCounter>,
 }
 
 impl DragDropState {
@@ -28,7 +51,7 @@ impl DragDropState {
         Self {
             active,
             set_active,
-            entered_depth: StoredValue::new(0),
+            counter: StoredValue::new(DragDepthCounter::default()),
         }
     }
 
@@ -37,9 +60,11 @@ impl DragDropState {
             return;
         }
         event.prevent_default();
-        self.entered_depth
-            .update_value(|depth| *depth = depth.saturating_add(1));
-        if !self.active.get_untracked() {
+        let active = self
+            .counter
+            .try_update_value(DragDepthCounter::enter)
+            .unwrap_or(false);
+        if active && !self.active.get_untracked() {
             self.set_active.set(true);
         }
     }
@@ -58,9 +83,11 @@ impl DragDropState {
         if !carries_files(event) {
             return;
         }
-        self.entered_depth
-            .update_value(|depth| *depth = depth.saturating_sub(1));
-        if self.entered_depth.get_value() == 0 {
+        let active = self
+            .counter
+            .try_update_value(DragDepthCounter::leave)
+            .unwrap_or(false);
+        if !active && self.active.get_untracked() {
             self.set_active.set(false);
         }
     }
@@ -80,8 +107,11 @@ impl DragDropState {
     }
 
     pub fn reset(self) {
-        self.entered_depth.set_value(0);
-        if self.active.get_untracked() {
+        let was_active = self
+            .counter
+            .try_update_value(DragDepthCounter::reset)
+            .unwrap_or(false);
+        if was_active || self.active.get_untracked() {
             self.set_active.set(false);
         }
     }
@@ -203,5 +233,26 @@ pub fn FileDropOverlay(active: ReadSignal<bool>) -> impl IntoView {
                 </div>
             </div>
         </Show>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DragDepthCounter;
+
+    #[test]
+    fn drag_depth_counter_tracks_nested_enter_leave_and_reset() {
+        let mut counter = DragDepthCounter::default();
+        assert!(!counter.leave());
+        assert!(counter.enter());
+        assert!(counter.enter());
+        assert!(counter.leave());
+        assert!(!counter.leave());
+        assert!(!counter.leave());
+
+        assert!(counter.enter());
+        assert!(counter.enter());
+        assert!(counter.reset());
+        assert!(!counter.reset());
     }
 }

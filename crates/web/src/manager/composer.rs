@@ -20,7 +20,7 @@ use crate::icons::{
 };
 use crate::manager::attachments::{
     ComposerDropOverlay, ManagerAttachmentStrip, ManagerAttachments, read_clipboard_files,
-    send_block_reason,
+    send_block_reason, should_intercept_paste,
 };
 use crate::manager::dictate::{DictatePhase, ManagerDictation, format_elapsed};
 use crate::manager::pickers::{
@@ -204,8 +204,9 @@ fn handle_composer_paste(attachments: ManagerAttachments, event: &ClipboardEvent
     let Some(transfer) = event.clipboard_data() else {
         return;
     };
+    let plain_text = transfer.get_data("text/plain").ok();
     let files = read_clipboard_files(&transfer);
-    if !files.is_empty() {
+    if should_intercept_paste(!files.is_empty(), plain_text.as_deref()) {
         event.prevent_default();
         attachments.attach_files(files);
     }

@@ -11,6 +11,7 @@ use crate::api::{self, ClientApiError, encode_path_segment};
 use crate::attachment_drop::DroppedItems;
 use crate::attachments::{StreamingFileUpload, whole_percent};
 use crate::attachments_ui::file_list_items;
+use crate::float_convert::float_to_u64;
 use crate::icons::{
     IconAlertCircle, IconBraces, IconClose, IconFile, IconFileText, IconLoaderCircle, IconUpload,
 };
@@ -26,6 +27,7 @@ pub enum ManagerAttachmentStatus {
         bytes_total: f64,
     },
     Ready {
+        project_id: String,
         server_id: String,
         server_name: String,
     },
@@ -69,6 +71,18 @@ impl ManagerAttachmentStatus {
             Self::Uploading { .. } | Self::Failed { .. } => None,
         }
     }
+
+    #[must_use]
+    pub fn server_target(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Ready {
+                project_id,
+                server_id,
+                ..
+            } => Some((project_id.as_str(), server_id.as_str())),
+            Self::Uploading { .. } | Self::Failed { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,9 +118,13 @@ impl StagedSendAttachments {
         std::mem::take(&mut self.items)
     }
 
-    pub fn discard_on_server(self, project_id: &str) {
-        for server_id in self.attachment_ids() {
-            delete_server_attachment_bg(project_id.to_owned(), server_id);
+    pub fn discard_on_server(self) {
+        for item in &self.items {
+            if let Some((project_id, server_id)) = item.status.server_target()
+                && !project_id.is_empty()
+            {
+                delete_server_attachment_bg(project_id.to_owned(), server_id.to_owned());
+            }
         }
     }
 }
@@ -122,6 +140,7 @@ impl Drop for StagedSendAttachments {
 #[derive(Clone, Copy)]
 pub struct ManagerAttachments {
     pub items: RwSignal<Vec<PendingManagerAttachment>>,
+    pub last_announcement: RwSignal<String>,
     project_id: Memo<String>,
     in_flight: StoredValue<HashMap<u64, StreamingFileUpload>, LocalStorage>,
     next_id: StoredValue<u64>,
@@ -131,14 +150,16 @@ pub struct ManagerAttachments {
 impl ManagerAttachments {
     pub fn new(project_id: Memo<String>, show_toast: Callback<(String, bool)>) -> Self {
         let items = RwSignal::new(Vec::<PendingManagerAttachment>::new());
+        let last_announcement = RwSignal::new(String::new());
         let controller = Self {
             items,
+            last_announcement,
             project_id,
             in_flight: StoredValue::new_local(HashMap::new()),
             next_id: StoredValue::new(0),
             show_toast,
         };
-        on_cleanup(move || controller.clear_local_only());
+        on_cleanup(move || controller.clear_and_delete_unclaimed());
         controller
     }
 
@@ -163,11 +184,6 @@ impl ManagerAttachments {
     pub fn has_failed(self) -> bool {
         self.items
             .with(|list| list.iter().any(|item| item.status.is_failed()))
-    }
-
-    #[must_use]
-    pub fn has_any_untracked(self) -> Option<bool> {
-        self.items.try_with_untracked(|list| !list.is_empty())
     }
 
     #[must_use]
@@ -207,7 +223,7 @@ impl ManagerAttachments {
             encode_path_segment(&pid)
         );
         for file in files {
-            self.start_file_upload(&url, &file);
+            self.start_file_upload(&pid, &url, &file);
         }
     }
 
@@ -222,13 +238,10 @@ impl ManagerAttachments {
             .flatten();
         if let Some(item) = removed {
             revoke_item_preview(&item);
-            if let Some(server_id) = item.status.server_id()
-                && let Some(pid) = self
-                    .project_id
-                    .try_get_untracked()
-                    .filter(|pid| !pid.is_empty())
+            if let Some((pid, server_id)) = item.status.server_target()
+                && !pid.is_empty()
             {
-                delete_server_attachment_bg(pid, server_id.to_owned());
+                delete_server_attachment_bg(pid.to_owned(), server_id.to_owned());
             }
         }
     }
@@ -258,37 +271,37 @@ impl ManagerAttachments {
     }
 
     pub fn restore_after_failed_send(self, staged: StagedSendAttachments) {
-        if staged.is_empty() || self.items.is_disposed() {
+        if staged.is_empty() {
+            return;
+        }
+        if self.items.is_disposed() {
+            staged.discard_on_server();
             return;
         }
         let restored = staged.into_items();
         self.items.update(|list| {
-            list.extend(restored);
+            prepend_restored_attachments(list, restored);
         });
     }
 
-    pub fn reset_for_project_switch(self, previous_project_id: &str) {
+    pub fn reset_for_project_switch(self) {
+        self.clear_and_delete_unclaimed();
+    }
+
+    fn clear_and_delete_unclaimed(self) {
         self.abort_all_in_flight();
         let removed = self.items.try_update(std::mem::take).unwrap_or_default();
         for item in removed {
             revoke_item_preview(&item);
-            if !previous_project_id.is_empty()
-                && let Some(server_id) = item.status.server_id()
+            if let Some((pid, server_id)) = item.status.server_target()
+                && !pid.is_empty()
             {
-                delete_server_attachment_bg(previous_project_id.to_owned(), server_id.to_owned());
+                delete_server_attachment_bg(pid.to_owned(), server_id.to_owned());
             }
         }
     }
 
-    fn clear_local_only(self) {
-        self.abort_all_in_flight();
-        let removed = self.items.try_update(std::mem::take).unwrap_or_default();
-        for item in removed {
-            revoke_item_preview(&item);
-        }
-    }
-
-    fn start_file_upload(self, url: &str, file: &File) {
+    fn start_file_upload(self, project_id: &str, url: &str, file: &File) {
         let local_id = self
             .next_id
             .try_update_value(|seq| {
@@ -302,7 +315,7 @@ impl ManagerAttachments {
         let mime = file.type_();
         let file_name = resolve_display_name(&file.name(), &mime);
         let raw_size = file.size().max(0.0);
-        let size_bytes = file_size_to_u64(raw_size);
+        let size_bytes = float_to_u64(raw_size);
         let is_image = is_image_file(&mime, &file_name);
         let preview_url = is_image.then(|| create_object_url(file)).flatten();
 
@@ -320,14 +333,14 @@ impl ManagerAttachments {
             });
         });
 
+        let upload_project_id = project_id.to_owned();
         let toast_name = file_name.clone();
         match StreamingFileUpload::send::<ManagerAttachmentUploadResponse>(
             url,
             file,
             &file_name,
             move |loaded, total| self.handle_progress(local_id, loaded, total),
-            move |outcome| self.handle_finished(local_id, &toast_name, outcome),
-            move || self.handle_aborted(local_id),
+            move |outcome| self.handle_finished(local_id, &upload_project_id, &toast_name, outcome),
         ) {
             Ok(upload) => {
                 if self
@@ -365,6 +378,7 @@ impl ManagerAttachments {
     fn handle_finished(
         self,
         local_id: u64,
+        upload_project_id: &str,
         file_name: &str,
         outcome: Result<ManagerAttachmentUploadResponse, ClientApiError>,
     ) {
@@ -375,12 +389,9 @@ impl ManagerAttachments {
         );
         if self.items.is_disposed() {
             if let Ok(resp) = outcome
-                && let Some(pid) = self
-                    .project_id
-                    .try_get_untracked()
-                    .filter(|pid| !pid.is_empty())
+                && !upload_project_id.is_empty()
             {
-                delete_server_attachment_bg(pid, resp.id);
+                delete_server_attachment_bg(upload_project_id.to_owned(), resp.id);
             }
             return;
         }
@@ -391,45 +402,25 @@ impl ManagerAttachments {
                     if let Some(item) = list.iter_mut().find(|entry| entry.local_id == local_id) {
                         item.size_bytes = resp.size_bytes;
                         item.status = ManagerAttachmentStatus::Ready {
+                            project_id: upload_project_id.to_owned(),
                             server_id: resp.id.clone(),
                             server_name: resp.name.clone(),
                         };
                         attached = true;
                     }
                 });
-                if !attached
-                    && let Some(pid) = self
-                        .project_id
-                        .try_get_untracked()
-                        .filter(|pid| !pid.is_empty())
-                {
-                    delete_server_attachment_bg(pid, resp.id);
+                if attached {
+                    if !self.last_announcement.is_disposed() {
+                        self.last_announcement.set(format!("{file_name} attached"));
+                    }
+                } else if !upload_project_id.is_empty() {
+                    delete_server_attachment_bg(upload_project_id.to_owned(), resp.id);
                 }
             }
             Err(err) => {
                 self.mark_failed(local_id, file_name, &err);
             }
         }
-    }
-
-    fn handle_aborted(self, local_id: u64) {
-        drop(
-            self.in_flight
-                .try_update_value(|map| map.remove(&local_id))
-                .flatten(),
-        );
-        if self.items.is_disposed() {
-            return;
-        }
-        self.items.update(|list| {
-            if let Some(item) = list.iter_mut().find(|entry| entry.local_id == local_id)
-                && item.status.is_uploading()
-            {
-                item.status = ManagerAttachmentStatus::Failed {
-                    message: String::from("Upload cancelled"),
-                };
-            }
-        });
     }
 
     fn mark_failed(self, local_id: u64, file_name: &str, err: &ClientApiError) {
@@ -442,6 +433,10 @@ impl ManagerAttachments {
                     };
                 }
             });
+            if !self.last_announcement.is_disposed() {
+                self.last_announcement
+                    .set(format!("{file_name} failed to upload: {message}"));
+            }
             self.show_toast
                 .run((format!("{file_name}: {message}"), true));
         }
@@ -458,6 +453,22 @@ impl ManagerAttachments {
     fn abort_all_in_flight(self) {
         drop(self.in_flight.try_update_value(std::mem::take));
     }
+}
+
+pub fn prepend_restored_attachments(
+    existing: &mut Vec<PendingManagerAttachment>,
+    mut restored: Vec<PendingManagerAttachment>,
+) {
+    if restored.is_empty() {
+        return;
+    }
+    restored.append(existing);
+    *existing = restored;
+}
+
+#[must_use]
+pub fn should_intercept_paste(has_files: bool, plain_text: Option<&str>) -> bool {
+    has_files && plain_text.is_none_or(str::is_empty)
 }
 
 pub fn read_clipboard_files(transfer: &DataTransfer) -> Vec<File> {
@@ -581,14 +592,6 @@ fn file_extension_lower(file_name: &str) -> Option<String> {
     Some(file_name[dot + 1..].to_ascii_lowercase())
 }
 
-fn file_size_to_u64(value: f64) -> u64 {
-    if !value.is_finite() || value <= 0.0 {
-        return 0;
-    }
-    let clamped = value.trunc();
-    format!("{clamped:.0}").parse::<u64>().unwrap_or(u64::MAX)
-}
-
 fn create_object_url(file: &File) -> Option<String> {
     match Url::create_object_url_with_blob(file) {
         Ok(url) => Some(url),
@@ -637,6 +640,9 @@ pub fn ComposerDropOverlay(active: ReadSignal<bool>) -> impl IntoView {
 #[component]
 pub fn ManagerAttachmentStrip(attachments: ManagerAttachments) -> impl IntoView {
     view! {
+        <span class="sr-only" role="status" aria-live="polite">
+            {move || attachments.last_announcement.get()}
+        </span>
         <Show when=move || attachments.has_any()>
             <div class="flex flex-wrap items-end gap-2">
                 <For
@@ -656,6 +662,16 @@ pub fn ManagerAttachmentStrip(attachments: ManagerAttachments) -> impl IntoView 
             </div>
         </Show>
     }
+}
+
+type LiveAttachmentState = Memo<Option<(u64, ManagerAttachmentStatus)>>;
+
+fn live_is_uploading(live_state: LiveAttachmentState) -> bool {
+    live_state.with(|state| state.as_ref().is_some_and(|(_, st)| st.is_uploading()))
+}
+
+fn live_is_failed(live_state: LiveAttachmentState) -> bool {
+    live_state.with(|state| state.as_ref().is_some_and(|(_, st)| st.is_failed()))
 }
 
 #[component]
@@ -699,6 +715,66 @@ fn AttachmentCard(
     }
 }
 
+#[component]
+fn AttachmentRemoveButton(
+    local_id: u64,
+    file_name: String,
+    live_state: LiveAttachmentState,
+    attachments: ManagerAttachments,
+    class: &'static str,
+    icon_class: &'static str,
+) -> impl IntoView {
+    view! {
+        <button
+            type="button"
+            aria-label=move || {
+                if live_is_uploading(live_state) {
+                    format!("Cancel upload of {file_name}")
+                } else {
+                    format!("Remove {file_name}")
+                }
+            }
+            title=move || {
+                if live_is_uploading(live_state) {
+                    "Cancel upload"
+                } else {
+                    "Remove attachment"
+                }
+            }
+            class=class
+            on:click=move |event| {
+                event.stop_propagation();
+                attachments.remove(local_id);
+            }
+        >
+            <IconClose class=icon_class />
+        </button>
+    }
+}
+
+#[component]
+fn AttachmentProgressBar(
+    file_name: String,
+    percent: u8,
+    track_class: &'static str,
+) -> impl IntoView {
+    view! {
+        <div
+            role="progressbar"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow=percent.to_string()
+            aria-label=format!("Uploading {file_name}")
+            class=track_class
+        >
+            <div
+                class="h-full bg-brand transition-[width] duration-100"
+                style=format!("width: {percent}%;")
+            ></div>
+        </div>
+    }
+}
+
 fn card_tooltip(file_name: &str, status: Option<&ManagerAttachmentStatus>) -> String {
     match status {
         Some(ManagerAttachmentStatus::Failed { message }) => format!("{file_name} — {message}"),
@@ -715,19 +791,17 @@ fn ImageAttachmentCard(
     file_name: String,
     initial_size: u64,
     preview_url: String,
-    live_state: Memo<Option<(u64, ManagerAttachmentStatus)>>,
+    live_state: LiveAttachmentState,
     attachments: ManagerAttachments,
 ) -> impl IntoView {
     let title_name = file_name.clone();
     let label_name = file_name.clone();
+    let progress_name = file_name.clone();
     let remove_name = file_name.clone();
 
     view! {
         <div
-            class=move || {
-                let status = live_state.with(|s| s.as_ref().map(|(_, st)| st.clone()));
-                image_card_class(status.as_ref())
-            }
+            class=move || live_state.with(|s| image_card_class(s.as_ref().map(|(_, st)| st)))
             title=move || {
                 live_state.with(|s| card_tooltip(&title_name, s.as_ref().map(|(_, st)| st)))
             }
@@ -759,55 +833,43 @@ fn ImageAttachmentCard(
                                 <span class="text-[11px] font-semibold tabular-nums text-text-strong">
                                     {format!("{pct}%")}
                                 </span>
-                                <div class="w-full h-[3px] rounded-full bg-bar-track overflow-hidden">
-                                    <div
-                                        class="h-full bg-brand transition-[width] duration-100"
-                                        style=format!("width: {pct}%;")
-                                    ></div>
-                                </div>
+                                <AttachmentProgressBar
+                                    file_name=progress_name.clone()
+                                    percent=pct
+                                    track_class="w-full h-[3px] rounded-full bg-bar-track overflow-hidden"
+                                />
                             </div>
                         }
                         .into_any()
                     }
-                    Some(ManagerAttachmentStatus::Failed { .. }) => view! {
-                        <div class="absolute inset-0 bg-danger-bg/85 backdrop-blur-[2px] flex flex-col items-center justify-center gap-1 px-1.5 text-danger-text pointer-events-none">
-                            <IconAlertCircle class="!w-4 !h-4" />
-                            <span class="text-[10.5px] font-semibold">"Failed"</span>
-                        </div>
+                    Some(ManagerAttachmentStatus::Failed { message }) => {
+                        let reason = message.clone();
+                        view! {
+                            <div
+                                class="absolute inset-0 bg-danger-bg/90 backdrop-blur-[2px] flex flex-col items-center justify-center gap-0.5 px-1.5 text-danger-text text-center pointer-events-none"
+                                role="alert"
+                            >
+                                <IconAlertCircle class="!w-3.5 !h-3.5 flex-none" />
+                                <span class="text-[10px] font-semibold leading-tight">"Failed"</span>
+                                <span class="text-[9px] leading-tight line-clamp-2 [overflow-wrap:anywhere] opacity-90">
+                                    {reason}
+                                </span>
+                            </div>
+                        }
+                        .into_any()
                     }
-                    .into_any(),
                     _ => ().into_any(),
                 })
             }}
 
-            <button
-                type="button"
-                aria-label=move || {
-                    let uploading = live_state
-                        .with(|s| s.as_ref().is_some_and(|(_, st)| st.is_uploading()));
-                    if uploading {
-                        format!("Cancel upload of {remove_name}")
-                    } else {
-                        format!("Remove {remove_name}")
-                    }
-                }
-                title=move || {
-                    let uploading = live_state
-                        .with(|s| s.as_ref().is_some_and(|(_, st)| st.is_uploading()));
-                    if uploading {
-                        "Cancel upload"
-                    } else {
-                        "Remove attachment"
-                    }
-                }
+            <AttachmentRemoveButton
+                local_id=local_id
+                file_name=remove_name
+                live_state=live_state
+                attachments=attachments
                 class="absolute top-1 right-1 z-10 w-5 h-5 rounded-full bg-glass-sheet/90 backdrop-blur-md shadow-[inset_0_0_0_1px_var(--border-strong),0_2px_6px_var(--shade)] grid place-items-center text-text-muted hover:bg-danger-bg hover:text-danger-text opacity-90 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 max-md:opacity-100 cursor-pointer transition-all"
-                on:click=move |event| {
-                    event.stop_propagation();
-                    attachments.remove(local_id);
-                }
-            >
-                <IconClose class="!w-3 !h-3 [stroke-width:2.2]" />
-            </button>
+                icon_class="!w-3 !h-3 [stroke-width:2.2]"
+            />
         </div>
     }
 }
@@ -817,27 +879,23 @@ fn FileAttachmentCard(
     local_id: u64,
     file_name: String,
     initial_size: u64,
-    live_state: Memo<Option<(u64, ManagerAttachmentStatus)>>,
+    live_state: LiveAttachmentState,
     attachments: ManagerAttachments,
 ) -> impl IntoView {
     let visual_kind = classify_file_kind(&file_name);
     let title_name = file_name.clone();
+    let progress_name = file_name.clone();
     let remove_name = file_name.clone();
 
     view! {
         <div
-            class=move || {
-                let status = live_state.with(|s| s.as_ref().map(|(_, st)| st.clone()));
-                file_card_class(status.as_ref())
-            }
+            class=move || live_state.with(|s| file_card_class(s.as_ref().map(|(_, st)| st)))
             title=move || {
                 live_state.with(|s| card_tooltip(&title_name, s.as_ref().map(|(_, st)| st)))
             }
         >
             <span class=move || {
-                let failed = live_state
-                    .with(|s| s.as_ref().is_some_and(|(_, st)| st.is_failed()));
-                if failed {
+                if live_is_failed(live_state) {
                     "w-8 h-8 rounded-[8px] flex-none grid place-items-center bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)]"
                 } else {
                     "w-8 h-8 rounded-[8px] flex-none grid place-items-center bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)]"
@@ -861,9 +919,7 @@ fn FileAttachmentCard(
                     {file_name}
                 </span>
                 <span class=move || {
-                    let failed = live_state
-                        .with(|s| s.as_ref().is_some_and(|(_, st)| st.is_failed()));
-                    if failed {
+                    if live_is_failed(live_state) {
                         "text-[11px] text-danger-text truncate leading-tight"
                     } else {
                         "text-[11px] text-text-muted truncate leading-tight tabular-nums"
@@ -886,46 +942,25 @@ fn FileAttachmentCard(
                 </span>
             </div>
 
-            <button
-                type="button"
-                aria-label=move || {
-                    let uploading = live_state
-                        .with(|s| s.as_ref().is_some_and(|(_, st)| st.is_uploading()));
-                    if uploading {
-                        format!("Cancel upload of {remove_name}")
-                    } else {
-                        format!("Remove {remove_name}")
-                    }
-                }
-                title=move || {
-                    let uploading = live_state
-                        .with(|s| s.as_ref().is_some_and(|(_, st)| st.is_uploading()));
-                    if uploading {
-                        "Cancel upload"
-                    } else {
-                        "Remove attachment"
-                    }
-                }
+            <AttachmentRemoveButton
+                local_id=local_id
+                file_name=remove_name
+                live_state=live_state
+                attachments=attachments
                 class="w-6 h-6 rounded-[7px] grid place-items-center text-text-muted hover:bg-danger-bg hover:text-danger-text flex-none cursor-pointer transition-colors"
-                on:click=move |event| {
-                    event.stop_propagation();
-                    attachments.remove(local_id);
-                }
-            >
-                <IconClose class="!w-3 !h-3 [stroke-width:2]" />
-            </button>
+                icon_class="!w-3 !h-3 [stroke-width:2]"
+            />
 
             {move || {
                 live_state.with(|s| match s.as_ref().map(|(_, st)| st) {
                     Some(status @ ManagerAttachmentStatus::Uploading { .. }) => {
                         let pct = status.uploaded_percent();
                         view! {
-                            <div class="absolute inset-x-0 bottom-0 h-[2px] bg-bar-track pointer-events-none">
-                                <div
-                                    class="h-full bg-brand transition-[width] duration-100"
-                                    style=format!("width: {pct}%;")
-                                ></div>
-                            </div>
+                            <AttachmentProgressBar
+                                file_name=progress_name.clone()
+                                percent=pct
+                                track_class="absolute inset-x-0 bottom-0 h-[2px] bg-bar-track pointer-events-none"
+                            />
                         }
                         .into_any()
                     }
@@ -972,9 +1007,59 @@ const fn file_card_class(status: Option<&ManagerAttachmentStatus>) -> &'static s
 #[cfg(test)]
 mod tests {
     use super::{
-        FileVisualKind, ManagerAttachmentStatus, classify_file_kind, format_file_size,
-        is_image_file, resolve_display_name, send_block_reason,
+        FileVisualKind, ManagerAttachmentStatus, PendingManagerAttachment, classify_file_kind,
+        format_file_size, is_image_file, prepend_restored_attachments, resolve_display_name,
+        send_block_reason, should_intercept_paste,
     };
+
+    fn sample_ready_item(local_id: u64, name: &str) -> PendingManagerAttachment {
+        PendingManagerAttachment {
+            local_id,
+            file_name: String::from(name),
+            size_bytes: 128,
+            is_image: true,
+            preview_url: Some(format!("blob:preview-{local_id}")),
+            status: ManagerAttachmentStatus::Ready {
+                project_id: String::from("proj-1"),
+                server_id: format!("srv-{local_id}"),
+                server_name: String::from(name),
+            },
+        }
+    }
+
+    #[test]
+    fn prepends_restored_attachments_in_original_order_ahead_of_newer_items() {
+        let mut current = vec![
+            sample_ready_item(3, "newer-a.png"),
+            sample_ready_item(4, "newer-b.png"),
+        ];
+        let restored = vec![
+            sample_ready_item(1, "failed-a.png"),
+            sample_ready_item(2, "failed-b.png"),
+        ];
+
+        prepend_restored_attachments(&mut current, restored);
+
+        let ids: Vec<u64> = current.iter().map(|item| item.local_id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+        assert_eq!(current[0].preview_url.as_deref(), Some("blob:preview-1"));
+        assert_eq!(current[1].preview_url.as_deref(), Some("blob:preview-2"));
+
+        prepend_restored_attachments(&mut current, Vec::new());
+        let ids_after_noop: Vec<u64> = current.iter().map(|item| item.local_id).collect();
+        assert_eq!(ids_after_noop, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn paste_gating_intercepts_files_only_without_plain_text() {
+        assert!(should_intercept_paste(true, None));
+        assert!(should_intercept_paste(true, Some("")));
+        assert!(!should_intercept_paste(true, Some("A1\tB1")));
+        assert!(!should_intercept_paste(true, Some(" ")));
+        assert!(!should_intercept_paste(false, None));
+        assert!(!should_intercept_paste(false, Some("")));
+        assert!(!should_intercept_paste(false, Some("hello")));
+    }
 
     #[test]
     fn formats_file_sizes_cleanly() {
@@ -1028,12 +1113,14 @@ mod tests {
         assert_eq!(uploading.uploaded_percent(), 64);
 
         let ready = ManagerAttachmentStatus::Ready {
+            project_id: String::from("proj-1"),
             server_id: String::from("id-1"),
             server_name: String::from("a.png"),
         };
         assert!(ready.is_ready());
         assert_eq!(ready.uploaded_percent(), 100);
         assert_eq!(ready.server_id(), Some("id-1"));
+        assert_eq!(ready.server_target(), Some(("proj-1", "id-1")));
 
         let failed = ManagerAttachmentStatus::Failed {
             message: String::from("network error"),

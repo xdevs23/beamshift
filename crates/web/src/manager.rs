@@ -608,7 +608,7 @@ fn setup_project_reset(
                 had_entries
             });
             targets.quotes.set(Vec::new());
-            targets.attachments.reset_for_project_switch(&prev);
+            targets.attachments.reset_for_project_switch();
             targets.open_popover.set(ComposerPopover::None);
             targets.thread_menu_open.set(false);
             targets.quote_popover.set(None);
@@ -1533,7 +1533,6 @@ fn dispatch_send_message(
                 restore_failed_send_draft(
                     ctx.composer,
                     ctx.draft_key,
-                    &pid,
                     same_project,
                     origin_draft_key.as_ref(),
                     saved,
@@ -1554,13 +1553,12 @@ fn dispatch_send_message(
 fn restore_failed_send_draft(
     composer: ComposerSignals,
     draft_key: Memo<Option<DraftKey>>,
-    project_id: &str,
     same_project: bool,
     origin_draft_key: Option<&DraftKey>,
     saved: SavedComposerInput,
 ) {
     if same_project && draft_key.try_get_untracked().flatten().as_ref() == origin_draft_key {
-        restore_composer_if_empty(composer, project_id, saved);
+        restore_composer_after_failed_send(composer, saved);
     } else {
         if let Some(key) = origin_draft_key
             && !saved.draft.is_empty()
@@ -1568,37 +1566,22 @@ fn restore_failed_send_draft(
         {
             save_manager_draft(&key.project_id, key.conversation_id, &saved.draft);
         }
-        saved.attachments.discard_on_server(project_id);
+        saved.attachments.discard_on_server();
     }
 }
 
-fn restore_composer_if_empty(
-    composer: ComposerSignals,
-    project_id: &str,
-    saved: SavedComposerInput,
-) {
-    let Some(cur_draft) = composer.draft_text.try_get_untracked() else {
-        saved.attachments.discard_on_server(project_id);
-        return;
-    };
-    let Some(cur_quotes) = composer.quotes.try_get_untracked() else {
-        saved.attachments.discard_on_server(project_id);
-        return;
-    };
-    let Some(has_current_attachments) = composer.attachments.has_any_untracked() else {
-        saved.attachments.discard_on_server(project_id);
-        return;
-    };
-    if !cur_draft.trim().is_empty() || !cur_quotes.is_empty() || has_current_attachments {
-        saved.attachments.discard_on_server(project_id);
-        return;
-    }
-    if composer.draft_text.try_set(saved.draft).is_some()
-        || composer.quotes.try_set(saved.quotes).is_some()
-        || composer.attachments.items.is_disposed()
+fn restore_composer_after_failed_send(composer: ComposerSignals, saved: SavedComposerInput) {
+    if let Some(cur_draft) = composer.draft_text.try_get_untracked()
+        && cur_draft.trim().is_empty()
+        && !saved.draft.is_empty()
     {
-        saved.attachments.discard_on_server(project_id);
-        return;
+        drop(composer.draft_text.try_set(saved.draft));
+    }
+    if let Some(cur_quotes) = composer.quotes.try_get_untracked()
+        && cur_quotes.is_empty()
+        && !saved.quotes.is_empty()
+    {
+        drop(composer.quotes.try_set(saved.quotes));
     }
     composer
         .attachments

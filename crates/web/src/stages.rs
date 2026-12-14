@@ -35,6 +35,7 @@ pub fn ManagerStage(
     voice_model: VoiceModelStatus,
     on_backdrop_click: Callback<()>,
     on_select_project: Callback<String>,
+    on_register_project: Callback<ProjectRecord>,
     on_open_switcher: Callback<()>,
     on_add_project: Callback<()>,
     on_edit_project: Callback<ProjectRecord>,
@@ -81,12 +82,15 @@ pub fn ManagerStage(
                 }
             >
                 <ManagerChatView
+                    projects=projects
                     active_project=active_project
                     ledger_rev=ledger_rev
                     catalog_rev=catalog_rev
                     set_url_state=set_url_state
                     show_toast=show_toast
                     voice_model=voice_model
+                    on_select_project=on_select_project
+                    on_register_project=on_register_project
                     on_edit_project=on_edit_project
                 />
             </Show>

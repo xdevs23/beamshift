@@ -1778,6 +1778,9 @@ mod tests {
         Credentials(crate::guest_credentials::GuestCredentialsError),
         McpAuth(crate::mcp_auth::McpAuthError),
         Session(beamshift_ledger::agency::SessionError<beamshift_store::StoreError>),
+        Runner(Box<super::error::ManagerRunnerError>),
+        MissingTurnContext,
+        MissingTrailingPrompt,
         Join(tokio::task::JoinError),
     }
 
@@ -1789,6 +1792,9 @@ mod tests {
                 Self::Credentials(err) => write!(formatter, "credentials error: {err}"),
                 Self::McpAuth(err) => write!(formatter, "mcp auth error: {err}"),
                 Self::Session(err) => write!(formatter, "session error: {err}"),
+                Self::Runner(err) => write!(formatter, "runner error: {err}"),
+                Self::MissingTurnContext => formatter.write_str("missing turn context"),
+                Self::MissingTrailingPrompt => formatter.write_str("missing trailing user prompt"),
                 Self::Join(err) => write!(formatter, "join error: {err}"),
             }
         }
@@ -1827,6 +1833,12 @@ mod tests {
     impl From<tokio::task::JoinError> for RunnerTestError {
         fn from(err: tokio::task::JoinError) -> Self {
             Self::Join(err)
+        }
+    }
+
+    impl From<super::error::ManagerRunnerError> for RunnerTestError {
+        fn from(err: super::error::ManagerRunnerError) -> Self {
+            Self::Runner(Box::new(err))
         }
     }
 
@@ -2098,6 +2110,140 @@ mod tests {
             missing_tick,
             Err(SessionError::ConversationNotFound { conversation_id }) if conversation_id == conv.id
         ));
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    async fn assert_prior_transcript_seeded(
+        fixture: &RunnerDeleteFixture,
+        target_conv_id: ConversationId,
+        expected_followup: &str,
+    ) -> Result<(), RunnerTestError> {
+        use super::prompt::{
+            SessionSeed, build_turn_prompt, extract_trailing_user_prompt, resolve_turn_config,
+        };
+        use super::session::{PeerSessionPlan, plan_peer_session_start};
+
+        let ctx = fixture
+            .runner
+            .load_turn_context(target_conv_id)
+            .await?
+            .ok_or(RunnerTestError::MissingTurnContext)?;
+        assert!(ctx.existing_session.is_none());
+        assert_eq!(ctx.conversation.parent_id, None);
+        assert!(ctx.conversation.inherited_block_count > 0);
+
+        let config = resolve_turn_config(&ctx)?;
+        assert_eq!(
+            plan_peer_session_start(&ctx, &config, false),
+            PeerSessionPlan::Fresh {
+                seed: SessionSeed::PriorTranscript,
+            }
+        );
+        let trailing = extract_trailing_user_prompt(&ctx.blocks)
+            .ok_or(RunnerTestError::MissingTrailingPrompt)?;
+        let prompt = build_turn_prompt(&ctx.blocks, &trailing, &SessionSeed::PriorTranscript);
+        assert!(prompt.contains("Earlier architecture decision"));
+        assert!(prompt.contains("We chose SQLite WAL mode"));
+        assert!(prompt.contains(expected_followup));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn moved_and_cross_project_forked_conversations_seed_prior_transcript()
+    -> Result<(), RunnerTestError> {
+        use beamshift_core::ledger::{
+            BlockPayload, CursorAdvance, LedgerStore, NewBlock, ReasoningEffort, Role,
+        };
+        use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+        use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+
+        let fixture = RunnerDeleteFixture::new("beamshift-runner-transfer-seed").await?;
+        let source_id = ProjectId::new("proj-src");
+        let target_id = ProjectId::new("proj-dst");
+        for project_id in [&source_id, &target_id] {
+            let root = fixture.temp_dir.path.join(project_id.as_str());
+            std::fs::create_dir_all(&root)?;
+            let created = fixture.store.create_project(&NewProject {
+                id: project_id.clone(),
+                name: format!("Project {}", project_id.as_str()),
+                root_path: root.to_string_lossy().into_owned(),
+                source_kind: ProjectSourceKind::Local,
+                remote_url: None,
+            })?;
+            assert_eq!(created.id, *project_id);
+        }
+        let seeded = fixture.store.replace_harness_models_if_allowed(
+            CatalogHarness::Pi,
+            &[CatalogModel {
+                harness: CatalogHarness::Pi,
+                id: String::from("pi-default"),
+                name: String::from("Pi Default"),
+                context: None,
+                default_effort: ReasoningEffort::Medium,
+                supported_efforts: vec![ReasoningEffort::Medium],
+            }],
+        )?;
+        assert!(seeded);
+
+        let (conv, ids) = fixture.store.create_conversation_with_blocks(
+            &source_id,
+            &[
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("Earlier architecture decision"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("We chose SQLite WAL mode"),
+                    queued_from: None,
+                }),
+            ],
+        )?;
+        assert_eq!(
+            fixture.store.advance_cursor(conv.id, ids[1])?,
+            CursorAdvance::Advanced
+        );
+        let session = fixture.store.upsert_manager_session(
+            conv.id,
+            CatalogHarness::Pi,
+            Some(&HarnessSessionId::new("orig-sess")),
+            Some(&VmId::new("orig-vm")),
+        )?;
+        assert_eq!(session.conversation_id, conv.id);
+
+        let forked = fixture
+            .store
+            .fork_conversation_to_project(&source_id, conv.id, &target_id)?;
+        let fork_followup = fixture.store.append_blocks(
+            forked.id,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Continue after fork"),
+                queued_from: None,
+            })],
+        )?;
+        assert_eq!(fork_followup.len(), 1);
+
+        let moved = fixture
+            .store
+            .move_conversation(&source_id, conv.id, &target_id)?;
+        let move_followup = fixture.store.append_blocks(
+            moved.conversation.id,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Continue after move"),
+                queued_from: None,
+            })],
+        )?;
+        assert_eq!(move_followup.len(), 1);
+
+        assert_prior_transcript_seeded(&fixture, forked.id, "Continue after fork").await?;
+        assert_prior_transcript_seeded(&fixture, moved.conversation.id, "Continue after move")
+            .await?;
 
         fixture.finish().await;
         Ok(())

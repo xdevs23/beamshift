@@ -6,8 +6,8 @@ use leptos::prelude::*;
 use web_sys::HtmlElement;
 
 use crate::icons::{
-    IconCheck, IconChevronDown, IconClose, IconGitFork, IconLoaderCircle, IconMessageSquare,
-    IconPlus, IconTrash,
+    IconArrowUpRight, IconCheck, IconChevronDown, IconClose, IconGitFork, IconLoaderCircle,
+    IconMessageSquare, IconPlus, IconTrash,
 };
 use crate::manager::pickers::attach_window_escape;
 use crate::styles::{BTN_DANGER, POP_SHEET};
@@ -27,8 +27,10 @@ pub(super) fn ThreadSwitcherBar(
     active_conversation: Memo<Option<ManagerConversationDto>>,
     menu_open: RwSignal<bool>,
     deleting_conversation_id: Memo<Option<i64>>,
+    transferring_conversation_id: Memo<Option<i64>>,
     on_select: Callback<i64>,
     on_new_chat: Callback<()>,
+    on_transfer: Callback<i64>,
     on_delete: Callback<i64>,
 ) -> impl IntoView {
     let trigger_ref = NodeRef::<Button>::new();
@@ -43,12 +45,18 @@ pub(super) fn ThreadSwitcherBar(
                     deleting_conversation_id
                         .get()
                         .map(|cid| format!("Deleting Chat #{cid}…"))
+                        .or_else(|| {
+                            transferring_conversation_id
+                                .get()
+                                .map(|cid| format!("Transferring Chat #{cid}…"))
+                        })
                         .unwrap_or_default()
                 }}
             </span>
             <div class="relative inline-flex items-center min-w-0">
                 <button
                     node_ref=trigger_ref
+                    data-thread-switcher-trigger="true"
                     type="button"
                     aria-haspopup="dialog"
                     aria-expanded=move || if menu_open.get() { "true" } else { "false" }
@@ -85,7 +93,9 @@ pub(super) fn ThreadSwitcherBar(
                         menu_open=menu_open
                         trigger_ref=trigger_ref
                         deleting_conversation_id=deleting_conversation_id
+                        transferring_conversation_id=transferring_conversation_id
                         on_select=on_select
+                        on_transfer=on_transfer
                         on_delete=on_delete
                     />
                 </Show>
@@ -110,7 +120,9 @@ fn ThreadSwitcherMenu(
     menu_open: RwSignal<bool>,
     trigger_ref: NodeRef<Button>,
     deleting_conversation_id: Memo<Option<i64>>,
+    transferring_conversation_id: Memo<Option<i64>>,
     on_select: Callback<i64>,
+    on_transfer: Callback<i64>,
     on_delete: Callback<i64>,
 ) -> impl IntoView {
     let confirm_delete_id = RwSignal::new(Option::<i64>::None);
@@ -169,7 +181,9 @@ fn ThreadSwitcherMenu(
                     confirm_delete_id=confirm_delete_id
                     restore_trash_focus_id=restore_trash_focus_id
                     deleting_conversation_id=deleting_conversation_id
+                    transferring_conversation_id=transferring_conversation_id
                     on_select=on_select
+                    on_transfer=on_transfer
                     on_delete=on_delete
                 />
             </For>
@@ -185,7 +199,9 @@ fn ConversationRow(
     confirm_delete_id: RwSignal<Option<i64>>,
     restore_trash_focus_id: RwSignal<Option<i64>>,
     deleting_conversation_id: Memo<Option<i64>>,
+    transferring_conversation_id: Memo<Option<i64>>,
     on_select: Callback<i64>,
+    on_transfer: Callback<i64>,
     on_delete: Callback<i64>,
 ) -> impl IntoView {
     let trash_btn_ref = NodeRef::<Button>::new();
@@ -202,7 +218,11 @@ fn ConversationRow(
         Memo::new(move |_| active_conversation.with(|cur| cur.as_ref().map(|c| c.id) == Some(cid)));
     let is_confirming = Memo::new(move |_| confirm_delete_id.get() == Some(cid));
     let is_deleting = Memo::new(move |_| deleting_conversation_id.get() == Some(cid));
-    let any_deleting = Memo::new(move |_| deleting_conversation_id.with(Option::is_some));
+    let is_transferring = Memo::new(move |_| transferring_conversation_id.get() == Some(cid));
+    let any_busy = Memo::new(move |_| {
+        deleting_conversation_id.with(Option::is_some)
+            || transferring_conversation_id.with(Option::is_some)
+    });
 
     let focus_confirm = Effect::new(move |_| {
         if is_confirming.get() && !is_deleting.get() && confirm_btn_ref.get().is_some() {
@@ -246,7 +266,7 @@ fn ConversationRow(
                 type="button"
                 aria-current=move || is_active.get().then_some("true")
                 class=select_cls
-                disabled=move || is_deleting.get()
+                disabled=move || is_deleting.get() || is_transferring.get()
                 on:click=move |_| {
                     confirm_delete_id.set(None);
                     on_select.run(cid);
@@ -274,20 +294,41 @@ fn ConversationRow(
                 when=move || is_confirming.get() || is_deleting.get()
                 fallback=move || {
                     view! {
-                        <button
-                            node_ref=trash_btn_ref
-                            type="button"
-                            class="w-7 h-7 max-md:w-11 max-md:h-11 mr-0.5 flex-none rounded-[6px] grid place-items-center text-text-faint hover:bg-danger-bg hover:text-danger-text transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
-                            aria-label=format!("Delete Chat #{cid}")
-                            title="Delete chat"
-                            disabled=move || any_deleting.get()
-                            on:click=move |_| {
-                                restore_trash_focus_id.set(None);
-                                confirm_delete_id.set(Some(cid));
-                            }
-                        >
-                            <IconTrash class="!w-3.5 !h-3.5" />
-                        </button>
+                        <span class="flex items-center gap-0.5 mr-0.5 flex-none">
+                            <button
+                                type="button"
+                                aria-haspopup="dialog"
+                                class="w-7 h-7 max-md:w-11 max-md:h-11 flex-none rounded-[6px] grid place-items-center text-text-faint hover:bg-hover hover:text-text-strong transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                aria-label=format!("Move or fork Chat #{cid}")
+                                title="Move or fork chat"
+                                disabled=move || any_busy.get()
+                                on:click=move |_| {
+                                    confirm_delete_id.set(None);
+                                    on_transfer.run(cid);
+                                }
+                            >
+                                <Show
+                                    when=move || is_transferring.get()
+                                    fallback=|| view! { <IconArrowUpRight class="!w-3.5 !h-3.5" /> }
+                                >
+                                    <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" />
+                                </Show>
+                            </button>
+                            <button
+                                node_ref=trash_btn_ref
+                                type="button"
+                                class="w-7 h-7 max-md:w-11 max-md:h-11 flex-none rounded-[6px] grid place-items-center text-text-faint hover:bg-danger-bg hover:text-danger-text transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                aria-label=format!("Delete Chat #{cid}")
+                                title="Delete chat"
+                                disabled=move || any_busy.get()
+                                on:click=move |_| {
+                                    restore_trash_focus_id.set(None);
+                                    confirm_delete_id.set(Some(cid));
+                                }
+                            >
+                                <IconTrash class="!w-3.5 !h-3.5" />
+                            </button>
+                        </span>
                     }
                 }
             >

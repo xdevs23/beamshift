@@ -36,6 +36,12 @@ pub struct Conversation {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedConversation {
+    pub conversation: Conversation,
+    pub demoted_messages: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ObservedState {
     pub tail_block_id: i64,

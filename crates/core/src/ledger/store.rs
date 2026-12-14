@@ -4,8 +4,8 @@ use std::error::Error;
 
 use crate::ledger::block::{Block, BlockId, NewBlock, StreamableBlockKind};
 use crate::ledger::conversation::{
-    CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation, ObservedState,
-    StandingGrant, StandingMode,
+    CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation, MovedConversation,
+    ObservedState, StandingGrant, StandingMode,
 };
 use crate::ledger::streaming::{StreamId, StreamingDelta, StreamingTail};
 use crate::project::ProjectId;
@@ -34,6 +34,20 @@ pub trait LedgerStore: Send + Sync {
         project_id: &ProjectId,
         id: ConversationId,
     ) -> Result<bool, Self::Error>;
+
+    fn move_conversation(
+        &self,
+        source_project_id: &ProjectId,
+        id: ConversationId,
+        target_project_id: &ProjectId,
+    ) -> Result<MovedConversation, Self::Error>;
+
+    fn fork_conversation_to_project(
+        &self,
+        source_project_id: &ProjectId,
+        id: ConversationId,
+        target_project_id: &ProjectId,
+    ) -> Result<Conversation, Self::Error>;
 
     fn fork_continuation(
         &self,

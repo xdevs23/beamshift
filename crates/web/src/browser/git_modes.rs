@@ -1,46 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::{CreateProjectRequest, ProjectRecord, UpdateProjectRequest};
+use beamshift_contracts::{ProjectRecord, UpdateProjectRequest};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use super::{BrowserState, DeleteConfirmState, DialogBodyKind, ProjectDeleteControls};
 use crate::api;
 use crate::icons::{IconDownload, IconFolder, IconGitBranch, IconLoaderCircle};
-use crate::project_display::{derive_repo_name, looks_like_git_url, remote_repo_slug};
-use crate::styles::{BTN, BTN_PRIMARY, FIELD, SEGMENT_GROUP, SEGMENT_OPTION};
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum CreateSourceMode {
-    #[default]
-    NewGit,
-    CloneGit,
-    Local,
-}
-
-impl CreateSourceMode {
-    const ALL: [Self; 3] = [Self::NewGit, Self::CloneGit, Self::Local];
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::NewGit => "New Git repo",
-            Self::CloneGit => "Clone URL",
-            Self::Local => "Local folder",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub(super) struct GitFormDraft {
-    pub source_mode: CreateSourceMode,
-    pub git_name: String,
-    pub default_branch: String,
-    pub clone_url: String,
-    pub clone_name: String,
-    pub clone_name_touched: bool,
-}
-
-const INPUT_CLS: &str = "w-full h-[38px] max-sm:h-11 px-3 rounded-[7px] border-0 font-medium disabled:text-text-muted aria-[invalid=true]:shadow-[inset_0_0_0_1px_var(--danger-text)]";
+use crate::project_create_fields::{
+    CreateSourceMode, ProjectCreateDraft, project_field_class, project_mono_field_class,
+};
+use crate::project_display::remote_repo_slug;
+use crate::styles::{BTN, BTN_PRIMARY, SEGMENT_GROUP, SEGMENT_OPTION};
 
 #[component]
 pub(super) fn SourceModeTabs(st: BrowserState) -> impl IntoView {
@@ -97,8 +68,8 @@ pub(super) fn NewGitProjectForm(
     on_project_created: Callback<ProjectRecord>,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
-    let field_cls = format!("{FIELD} {INPUT_CLS}");
-    let mono_field_cls = format!("{FIELD} {INPUT_CLS} font-mono [font-variant-ligatures:none]");
+    let field_cls = project_field_class();
+    let mono_field_cls = project_mono_field_class();
 
     view! {
         <form
@@ -185,7 +156,7 @@ pub(super) fn NewGitProjectForm(
                     type="submit"
                     class=format!("{BTN_PRIMARY} max-sm:min-h-11 max-sm:flex-1")
                     disabled=move || {
-                        st.submitting.get() || st.git.with(|draft| draft.git_name.trim().is_empty())
+                        st.submitting.get() || st.git.with(|draft| !draft.is_new_git_valid())
                     }
                 >
                     {move || if st.submitting.get() { "Creating…" } else { "Create project" }}
@@ -202,8 +173,8 @@ pub(super) fn CloneGitProjectForm(
     on_project_created: Callback<ProjectRecord>,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
-    let field_cls = format!("{FIELD} {INPUT_CLS}");
-    let mono_field_cls = format!("{FIELD} {INPUT_CLS} font-mono [font-variant-ligatures:none]");
+    let field_cls = project_field_class();
+    let mono_field_cls = project_mono_field_class();
 
     let name_hint = move || {
         st.git.with(|draft| {
@@ -243,12 +214,7 @@ pub(super) fn CloneGitProjectForm(
                         on:input=move |event| {
                             let url = event_target_value(&event);
                             st.form_error.set(None);
-                            st.git.update(|draft| {
-                                if !draft.clone_name_touched {
-                                    draft.clone_name = derive_repo_name(&url);
-                                }
-                                draft.clone_url = url;
-                            });
+                            st.git.update(|draft| draft.set_clone_url(url));
                         }
                     />
                 </div>
@@ -272,15 +238,7 @@ pub(super) fn CloneGitProjectForm(
                         on:input=move |event| {
                             let value = event_target_value(&event);
                             st.form_error.set(None);
-                            st.git.update(|draft| {
-                                let touched = !value.trim().is_empty();
-                                draft.clone_name_touched = touched;
-                                draft.clone_name = if touched {
-                                    value
-                                } else {
-                                    derive_repo_name(&draft.clone_url)
-                                };
-                            });
+                            st.git.update(|draft| draft.set_clone_name(value));
                         }
                     />
                 </div>
@@ -313,11 +271,7 @@ fn CloneGitFooter(st: BrowserState, on_close: Callback<()>) -> impl IntoView {
                 type="submit"
                 class=format!("{BTN_PRIMARY} max-sm:min-h-11 max-sm:flex-1")
                 disabled=move || {
-                    st.submitting.get()
-                        || st.git.with(|draft| {
-                            !looks_like_git_url(&draft.clone_url)
-                                || draft.clone_name.trim().is_empty()
-                        })
+                    st.submitting.get() || st.git.with(|draft| !draft.is_clone_git_valid())
                 }
             >
                 <Show when=move || st.submitting.get()>
@@ -363,7 +317,7 @@ pub(super) fn EditManagedGitForm(
     on_delete: Callback<bool>,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
-    let field_cls = format!("{FIELD} {INPUT_CLS}");
+    let field_cls = project_field_class();
     let remote_label = move || {
         st.editing_project.with(|project| {
             project
@@ -489,24 +443,19 @@ fn submit_new_git(
     if st.submitting.get_untracked() {
         return;
     }
-    let (name, default_branch) = st.git.with_untracked(|draft| {
-        let name = draft.git_name.trim().to_owned();
-        let branch = draft.default_branch.trim();
-        let default_branch = (!branch.is_empty()).then(|| branch.to_owned());
-        (name, default_branch)
-    });
-    if name.is_empty() {
-        st.form_error
-            .set(Some(String::from("Enter a project name.")));
-        return;
-    }
+    let request = match st
+        .git
+        .with_untracked(ProjectCreateDraft::build_new_git_request)
+    {
+        Ok(req) => req,
+        Err(message) => {
+            st.form_error.set(Some(String::from(message)));
+            return;
+        }
+    };
     let attempt_id = st.begin_submit();
     spawn_local(async move {
-        let result = api::create_project(&CreateProjectRequest::InitGit {
-            name,
-            default_branch,
-        })
-        .await;
+        let result = api::create_project(&request).await;
         if !st.is_current_submit(attempt_id) {
             return;
         }
@@ -532,27 +481,19 @@ fn submit_clone_git(
     if st.submitting.get_untracked() {
         return;
     }
-    let (remote_url, name) = st.git.with_untracked(|draft| {
-        (
-            draft.clone_url.trim().to_owned(),
-            draft.clone_name.trim().to_owned(),
-        )
-    });
-    if !looks_like_git_url(&remote_url) {
-        st.form_error.set(Some(String::from(
-            "Enter a valid HTTPS, SSH, or git@ remote URL.",
-        )));
-        return;
-    }
-    if name.is_empty() {
-        st.form_error
-            .set(Some(String::from("Enter a project name.")));
-        return;
-    }
+    let request = match st
+        .git
+        .with_untracked(ProjectCreateDraft::build_clone_git_request)
+    {
+        Ok(req) => req,
+        Err(message) => {
+            st.form_error.set(Some(String::from(message)));
+            return;
+        }
+    };
     let attempt_id = st.begin_submit();
     spawn_local(async move {
-        let result =
-            api::create_project(&CreateProjectRequest::CloneGit { name, remote_url }).await;
+        let result = api::create_project(&request).await;
         if !st.is_current_submit(attempt_id) {
             return;
         }

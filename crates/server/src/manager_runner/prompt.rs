@@ -26,6 +26,7 @@ pub(super) struct ResolvedTurnConfig {
     pub(super) effort: ReasoningEffortLevel,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum SessionSeed {
     ContinueNative,
     PriorTranscript,

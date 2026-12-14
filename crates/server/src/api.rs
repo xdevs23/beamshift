@@ -37,6 +37,7 @@ use crate::git_repos;
 use crate::harness_consent_api::{
     InvalidEntrypoint, classify_terminal_entrypoint, ensure_entrypoint_allowed_async,
 };
+use crate::manager_vm::ConversationDirScope;
 use crate::routes::ServerContext;
 use crate::scratch::{self, ProjectRoots, ScratchError};
 use crate::scratch_cleanup::load_project_roots;
@@ -462,7 +463,10 @@ pub async fn delete_project(
             if deleted {
                 for conv_id in conv_ids_to_evict {
                     runner_for_cleanup.forget_conversation(conv_id);
-                    if let Err(err) = manager_vms.remove_conversation_dirs(conv_id).await {
+                    if let Err(err) = manager_vms
+                        .remove_conversation_dirs(conv_id, ConversationDirScope::All)
+                        .await
+                    {
                         warn!(
                             conversation_id = conv_id.as_i64(),
                             %err,

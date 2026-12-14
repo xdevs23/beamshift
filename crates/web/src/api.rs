@@ -17,9 +17,9 @@ use beamshift_contracts::{
     OpenTabResponse, ProjectRecord, ProjectWorktreeRecord, ResolveTaskRequestRequest,
     SendManagerMessageRequest, SendManagerMessageResponse, SetHarnessConsentRequest,
     StopManagerConversationResponse, StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord,
-    TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord, UpdateManagerSettingsRequest,
-    UpdateMilestoneRequest, UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse,
-    VoiceStatusResponse,
+    TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord, TransferManagerConversationRequest,
+    TransferManagerConversationResponse, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
+    UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
 };
 use http::StatusCode;
 use serde::Serialize;
@@ -511,6 +511,16 @@ pub async fn delete_manager_conversation(
     let encoded_id = encode_path_segment(project_id);
     let url = format!("/api/projects/{encoded_id}/manager/conversations/{conv_id}");
     send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn transfer_manager_conversation(
+    project_id: &str,
+    conv_id: i64,
+    payload: &TransferManagerConversationRequest,
+) -> Result<TransferManagerConversationResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/manager/conversations/{conv_id}/transfer");
+    receive_json("POST", &url, payload).await
 }
 
 pub fn project_file_url(project_id: &str, relative_path: &str) -> String {

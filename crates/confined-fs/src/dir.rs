@@ -4,7 +4,7 @@ use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -87,6 +87,99 @@ impl ConfinedDir {
         let dir = Self::open_nofollow(trimmed)?;
         tighten_dir_mode(&dir.fd, &dir.path)?;
         Ok(dir)
+    }
+
+    pub fn open_subdir_nofollow(&self, name: &OsStr) -> Result<Self, ConfinedPathError> {
+        if !is_single_normal_name(name) {
+            return Err(ConfinedPathError::OutsideRoot);
+        }
+        let child_path_fd = openat_guarded(
+            self.fd.raw(),
+            name,
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(map_errno_to_path_error)?;
+        Self::from_verified_path_fd(&child_path_fd)
+    }
+
+    pub fn open_regular_file_nofollow(&self, name: &OsStr) -> Result<Option<File>, io::Error> {
+        if !is_single_normal_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file name is not a single path segment",
+            ));
+        }
+        let path_fd = match openat_guarded(
+            self.fd.raw(),
+            name,
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::ENOENT | Errno::ELOOP) => return Ok(None),
+            Err(errno) => return Err(io::Error::from(errno)),
+        };
+        let stat = fstat(path_fd.raw()).map_err(io::Error::from)?;
+        let file_type = stat.st_mode & SFlag::S_IFMT.bits();
+        if file_type != SFlag::S_IFREG.bits() {
+            return Ok(None);
+        }
+        let file = File::open(proc_fd_path(path_fd.raw()))?;
+        if !file.metadata()?.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(file))
+    }
+
+    pub fn write_new_private_file(
+        &self,
+        name: &OsStr,
+        reader: &mut impl Read,
+    ) -> Result<u64, io::Error> {
+        if !is_single_normal_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file name is not a single path segment",
+            ));
+        }
+        let dst_fd = openat_guarded(
+            self.fd.raw(),
+            name,
+            OFlag::O_WRONLY
+                | OFlag::O_CREAT
+                | OFlag::O_EXCL
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_CLOEXEC
+                | OFlag::O_NONBLOCK,
+            PRIVATE_FILE_MODE,
+        )
+        .map_err(io::Error::from)?;
+        if let Err(errno) = fchmod(dst_fd.raw(), PRIVATE_FILE_MODE) {
+            drop(dst_fd);
+            unlink_logged(self.fd.raw(), name, "file after mode restriction error");
+            return Err(io::Error::from(errno));
+        }
+        let mut output = match OpenOptions::new()
+            .write(true)
+            .open(proc_fd_path(dst_fd.raw()))
+        {
+            Ok(file) => file,
+            Err(err) => {
+                drop(dst_fd);
+                unlink_logged(self.fd.raw(), name, "file after open error");
+                return Err(err);
+            }
+        };
+        match io::copy(reader, &mut output).and_then(|copied| output.flush().map(|()| copied)) {
+            Ok(copied) => Ok(copied),
+            Err(err) => {
+                drop(output);
+                drop(dst_fd);
+                unlink_logged(self.fd.raw(), name, "partially written file");
+                Err(err)
+            }
+        }
     }
 
     pub fn ensure_private_subdir(&self, name: &OsStr) -> Result<Self, ConfinedPathError> {

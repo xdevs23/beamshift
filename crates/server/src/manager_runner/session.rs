@@ -33,9 +33,61 @@ pub(super) struct PreparedPeerSession {
     pub(super) commit_session_id: Option<HarnessSessionId>,
 }
 
-struct HandoffSource<'a> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct HandoffSource<'a> {
     harness: ManagerHarnessId,
     session_id: &'a HarnessSessionId,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PeerSessionPlan<'a> {
+    SwitchHarness(HandoffSource<'a>),
+    Forked {
+        fork_source: Option<&'a HarnessSessionId>,
+    },
+    Fresh {
+        seed: SessionSeed,
+    },
+    Resume(&'a HarnessSessionId),
+}
+
+pub(super) fn plan_peer_session_start<'a>(
+    ctx: &'a TurnContext,
+    config: &ResolvedTurnConfig,
+    copied_fork_session: bool,
+) -> PeerSessionPlan<'a> {
+    if let Some(prev_session) = &ctx.existing_session
+        && let Some(prev_sid) = &prev_session.harness_session_id
+    {
+        let old_harness = catalog_to_harness(prev_session.harness);
+        if old_harness != config.harness {
+            return PeerSessionPlan::SwitchHarness(HandoffSource {
+                harness: old_harness,
+                session_id: prev_sid,
+            });
+        }
+    }
+
+    if ctx.existing_harness_session_id().is_none() && ctx.conversation.parent_id.is_some() {
+        let fork_source = copied_fork_session
+            .then(|| native_pi_fork_source(ctx, config))
+            .flatten();
+        return PeerSessionPlan::Forked { fork_source };
+    }
+
+    if ctx.existing_harness_session_id().is_none() && ctx.conversation.inherited_block_count > 0 {
+        return PeerSessionPlan::Fresh {
+            seed: SessionSeed::PriorTranscript,
+        };
+    }
+
+    if let Some(prev_sid) = ctx.existing_harness_session_id() {
+        return PeerSessionPlan::Resume(prev_sid);
+    }
+
+    PeerSessionPlan::Fresh {
+        seed: SessionSeed::ContinueNative,
+    }
 }
 
 struct SessionPaths<'a> {
@@ -101,47 +153,26 @@ impl ManagerRunner {
             cancel: turn_cancel,
         };
 
-        if let Some(prev_session) = &ctx.existing_session
-            && let Some(prev_sid) = &prev_session.harness_session_id
-        {
-            let old_harness = catalog_to_harness(prev_session.harness);
-            if old_harness != config.harness {
-                let source = HandoffSource {
-                    harness: old_harness,
-                    session_id: prev_sid,
-                };
+        match plan_peer_session_start(ctx, config, copied_fork_session) {
+            PeerSessionPlan::SwitchHarness(source) => {
                 let seed = self
                     .compact_prior_harness_session(ctx, &launch, source)
                     .await?;
                 self.forget_peer_session(launch.peer_id);
-                return self.start_fresh_peer_session(&launch, config, seed).await;
+                self.start_fresh_peer_session(&launch, config, seed).await
+            }
+            PeerSessionPlan::Forked { fork_source } => {
+                self.start_forked_peer_session(&launch, config, fork_source)
+                    .await
+            }
+            PeerSessionPlan::Fresh { seed } => {
+                self.start_fresh_peer_session(&launch, config, seed).await
+            }
+            PeerSessionPlan::Resume(prev_sid) => {
+                self.resume_or_restart_peer_session(&launch, config, prev_sid)
+                    .await
             }
         }
-
-        if ctx.existing_harness_session_id().is_none() && ctx.conversation.parent_id.is_some() {
-            let fork_source = copied_fork_session
-                .then(|| native_pi_fork_source(ctx, config))
-                .flatten();
-            return self
-                .start_forked_peer_session(&launch, config, fork_source)
-                .await;
-        }
-
-        if ctx.existing_harness_session_id().is_none() && ctx.conversation.inherited_block_count > 0
-        {
-            return self
-                .start_fresh_peer_session(&launch, config, SessionSeed::PriorTranscript)
-                .await;
-        }
-
-        if let Some(prev_sid) = ctx.existing_harness_session_id() {
-            return self
-                .resume_or_restart_peer_session(&launch, config, prev_sid)
-                .await;
-        }
-
-        self.start_fresh_peer_session(&launch, config, SessionSeed::ContinueNative)
-            .await
     }
 
     async fn resume_or_restart_peer_session(

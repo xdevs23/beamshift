@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod transfer;
+
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,6 +32,8 @@ use serde::Deserialize;
 use tokio::task;
 use tracing::{error, warn};
 
+pub use transfer::transfer_conversation;
+
 use crate::bus::ChangeHub;
 use crate::manager_attachments::{
     ClaimedBatch, ManagerAttachmentMaterializeError, ManagerAttachmentResolveError,
@@ -44,7 +48,7 @@ use crate::manager_records::{
     queued_record_to_dto, streaming_tail_to_dto,
 };
 use crate::manager_runner::ManagerRunner;
-use crate::manager_vm::{CatalogRefreshError, ManagerVmPool};
+use crate::manager_vm::{CatalogRefreshError, ConversationDirScope, ManagerVmPool};
 use crate::routes::ServerContext;
 
 const MAX_CAS_ATTEMPTS: usize = 8;
@@ -65,14 +69,17 @@ pub enum ManagerApiError {
     DuplicateAttachmentId { id: String },
     AttachmentNotFound { id: String },
     AttachmentMaterialize,
+    AttachmentCopyFailed,
     InvalidForkTarget { block_id: i64 },
     HarnessConsentRequired { harness: ManagerHarnessId },
     InvalidSelection(CatalogSelectionError),
     CatalogRefreshFailed,
     UnsettledForkPrefix { conversation_id: i64, block_id: i64 },
+    ConversationBusy { id: i64 },
     QueueFull,
     QueuedNotWaiting { block_id: i64 },
     Conflict,
+    SameProjectTransfer,
     VmEvictionFailed { id: i64 },
     Storage,
 }
@@ -98,7 +105,15 @@ impl ManagerApiError {
                 conversation_id: *conversation_id,
                 block_id: *block_id,
             },
+            StoreError::Ledger(LedgerError::ConversationBusy { conversation_id }) => {
+                Self::ConversationBusy {
+                    id: *conversation_id,
+                }
+            }
             StoreError::Ledger(LedgerError::QueueFull { .. }) => Self::QueueFull,
+            StoreError::Ledger(LedgerError::SameProjectTransfer { .. }) => {
+                Self::SameProjectTransfer
+            }
             other => {
                 error!(
                     error = other as &dyn Error,
@@ -142,97 +157,8 @@ impl ManagerApiError {
 
 impl IntoResponse for ManagerApiError {
     fn into_response(self) -> Response {
-        let (status, code, message) = match self {
-            Self::ProjectNotFound => (
-                StatusCode::NOT_FOUND,
-                "project_not_found",
-                String::from("Project not found."),
-            ),
-            Self::ConversationNotFound { id } => (
-                StatusCode::NOT_FOUND,
-                "conversation_not_found",
-                format!("Conversation {id} not found."),
-            ),
-            Self::BlockNotFound {
-                conversation_id,
-                block_id,
-            } => (
-                StatusCode::NOT_FOUND,
-                "block_not_found",
-                format!("Block {block_id} not found in conversation {conversation_id}."),
-            ),
-            Self::EmptyMessage => (
-                StatusCode::BAD_REQUEST,
-                "empty_message",
-                String::from("Message content cannot be empty."),
-            ),
-            Self::InvalidAttachmentId { id } => {
-                attachment_error_details(AttachmentErrorKind::Invalid, &id)
-            }
-            Self::DuplicateAttachmentId { id } => {
-                attachment_error_details(AttachmentErrorKind::Duplicate, &id)
-            }
-            Self::AttachmentNotFound { id } => {
-                attachment_error_details(AttachmentErrorKind::NotFound, &id)
-            }
-            Self::AttachmentMaterialize => {
-                attachment_error_details(AttachmentErrorKind::Materialize, "")
-            }
-            Self::InvalidForkTarget { block_id } => (
-                StatusCode::BAD_REQUEST,
-                "invalid_fork_target",
-                format!("Block {block_id} is not a valid fork target."),
-            ),
-            Self::HarnessConsentRequired { harness } => (
-                StatusCode::FORBIDDEN,
-                "harness_consent_required",
-                format!("{} requires consent before use.", harness.display_name()),
-            ),
-            Self::InvalidSelection(err) => {
-                let (status, code, message) = selection_error_details(err);
-                (status, code, String::from(message))
-            }
-            Self::CatalogRefreshFailed => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "catalog_refresh_failed",
-                String::from("Failed to refresh manager models. Start a VM or retry."),
-            ),
-            Self::UnsettledForkPrefix {
-                conversation_id,
-                block_id,
-            } => (
-                StatusCode::CONFLICT,
-                "unsettled_fork_prefix",
-                format!(
-                    "Block {block_id} in conversation {conversation_id} has unsettled work and cannot be forked."
-                ),
-            ),
-            Self::QueueFull => (
-                StatusCode::CONFLICT,
-                "queue_full",
-                format!("At most {MAX_QUEUED_MESSAGES} messages can wait in the queue."),
-            ),
-            Self::QueuedNotWaiting { block_id } => (
-                StatusCode::CONFLICT,
-                "queued_not_waiting",
-                format!("Queued message {block_id} is no longer waiting."),
-            ),
-            Self::Conflict => (
-                StatusCode::CONFLICT,
-                "conversation_conflict",
-                String::from("Conversation changed concurrently. Please retry."),
-            ),
-            Self::VmEvictionFailed { id } => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "vm_eviction_failed",
-                format!("Failed to stop the running VM for conversation {id}. Please retry."),
-            ),
-            Self::Storage => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                String::from("Failed to access manager conversation storage."),
-            ),
-        };
+        let (status, code) = self.status_and_code();
+        let message = self.message();
         (
             status,
             Json(ApiErrorResponse {
@@ -244,39 +170,105 @@ impl IntoResponse for ManagerApiError {
     }
 }
 
-#[derive(Clone, Copy)]
-enum AttachmentErrorKind {
-    Invalid,
-    Duplicate,
-    NotFound,
-    Materialize,
-}
+impl ManagerApiError {
+    fn status_and_code(&self) -> (StatusCode, &'static str) {
+        match self {
+            Self::ProjectNotFound => (StatusCode::NOT_FOUND, "project_not_found"),
+            Self::ConversationNotFound { .. } => (StatusCode::NOT_FOUND, "conversation_not_found"),
+            Self::BlockNotFound { .. } => (StatusCode::NOT_FOUND, "block_not_found"),
+            Self::EmptyMessage => (StatusCode::BAD_REQUEST, "empty_message"),
+            Self::InvalidAttachmentId { .. } => (StatusCode::BAD_REQUEST, "invalid_attachment_id"),
+            Self::DuplicateAttachmentId { .. } => {
+                (StatusCode::BAD_REQUEST, "duplicate_attachment_id")
+            }
+            Self::AttachmentNotFound { .. } => (StatusCode::NOT_FOUND, "attachment_not_found"),
+            Self::AttachmentMaterialize => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "attachment_materialize_failed",
+            ),
+            Self::AttachmentCopyFailed => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "attachment_copy_failed")
+            }
+            Self::InvalidForkTarget { .. } => (StatusCode::BAD_REQUEST, "invalid_fork_target"),
+            Self::HarnessConsentRequired { .. } => {
+                (StatusCode::FORBIDDEN, "harness_consent_required")
+            }
+            Self::InvalidSelection(err) => {
+                let (status, code, _) = selection_error_details(*err);
+                (status, code)
+            }
+            Self::CatalogRefreshFailed => {
+                (StatusCode::SERVICE_UNAVAILABLE, "catalog_refresh_failed")
+            }
+            Self::UnsettledForkPrefix { .. } => (StatusCode::CONFLICT, "unsettled_fork_prefix"),
+            Self::ConversationBusy { .. } => (StatusCode::CONFLICT, "conversation_busy"),
+            Self::QueueFull => (StatusCode::CONFLICT, "queue_full"),
+            Self::QueuedNotWaiting { .. } => (StatusCode::CONFLICT, "queued_not_waiting"),
+            Self::Conflict => (StatusCode::CONFLICT, "conversation_conflict"),
+            Self::SameProjectTransfer => (StatusCode::BAD_REQUEST, "same_project_transfer"),
+            Self::VmEvictionFailed { .. } => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "vm_eviction_failed")
+            }
+            Self::Storage => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        }
+    }
 
-fn attachment_error_details(
-    kind: AttachmentErrorKind,
-    id: &str,
-) -> (StatusCode, &'static str, String) {
-    match kind {
-        AttachmentErrorKind::Invalid => (
-            StatusCode::BAD_REQUEST,
-            "invalid_attachment_id",
-            format!("Invalid attachment identifier {id}."),
-        ),
-        AttachmentErrorKind::Duplicate => (
-            StatusCode::BAD_REQUEST,
-            "duplicate_attachment_id",
-            format!("Duplicate attachment identifier {id}."),
-        ),
-        AttachmentErrorKind::NotFound => (
-            StatusCode::NOT_FOUND,
-            "attachment_not_found",
-            format!("Attachment {id} was not found or already used."),
-        ),
-        AttachmentErrorKind::Materialize => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "attachment_materialize_failed",
-            String::from("Failed to prepare attached files for the conversation."),
-        ),
+    fn message(&self) -> String {
+        match self {
+            Self::ProjectNotFound => String::from("Project not found."),
+            Self::ConversationNotFound { id } => format!("Conversation {id} not found."),
+            Self::BlockNotFound {
+                conversation_id,
+                block_id,
+            } => format!("Block {block_id} not found in conversation {conversation_id}."),
+            Self::EmptyMessage => String::from("Message content cannot be empty."),
+            Self::InvalidAttachmentId { id } => format!("Invalid attachment identifier {id}."),
+            Self::DuplicateAttachmentId { id } => {
+                format!("Duplicate attachment identifier {id}.")
+            }
+            Self::AttachmentNotFound { id } => {
+                format!("Attachment {id} was not found or already used.")
+            }
+            Self::AttachmentMaterialize => {
+                String::from("Failed to prepare attached files for the conversation.")
+            }
+            Self::AttachmentCopyFailed => {
+                String::from("Failed to copy attached files to the forked conversation.")
+            }
+            Self::InvalidForkTarget { block_id } => {
+                format!("Block {block_id} is not a valid fork target.")
+            }
+            Self::HarnessConsentRequired { harness } => {
+                format!("{} requires consent before use.", harness.display_name())
+            }
+            Self::InvalidSelection(err) => String::from(selection_error_details(*err).2),
+            Self::CatalogRefreshFailed => {
+                String::from("Failed to refresh manager models. Start a VM or retry.")
+            }
+            Self::UnsettledForkPrefix {
+                conversation_id,
+                block_id,
+            } => format!(
+                "Block {block_id} in conversation {conversation_id} has unsettled work and cannot be forked."
+            ),
+            Self::ConversationBusy { id } => format!(
+                "Conversation {id} has an active turn or queued messages. Stop or wait for it to finish before forking."
+            ),
+            Self::QueueFull => {
+                format!("At most {MAX_QUEUED_MESSAGES} messages can wait in the queue.")
+            }
+            Self::QueuedNotWaiting { block_id } => {
+                format!("Queued message {block_id} is no longer waiting.")
+            }
+            Self::Conflict => String::from("Conversation changed concurrently. Please retry."),
+            Self::SameProjectTransfer => {
+                String::from("Conversation already belongs to that project.")
+            }
+            Self::VmEvictionFailed { id } => {
+                format!("Failed to stop the running VM for conversation {id}. Please retry.")
+            }
+            Self::Storage => String::from("Failed to access manager conversation storage."),
+        }
     }
 }
 
@@ -879,7 +871,7 @@ async fn delete_project_conversation(
             if deleted {
                 runner_for_cleanup.forget_conversation(validated_conv_id);
                 if let Err(err) = manager_vms
-                    .remove_conversation_dirs(validated_conv_id)
+                    .remove_conversation_dirs(validated_conv_id, ConversationDirScope::All)
                     .await
                 {
                     warn!(
@@ -1917,7 +1909,7 @@ mod send_message_attachment_tests {
 }
 
 #[cfg(test)]
-mod delete_conversation_tests {
+pub(super) mod delete_conversation_tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -1945,10 +1937,10 @@ mod delete_conversation_tests {
     use crate::dashboard::HostMemorySample;
     use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
     use crate::manager_runner::ManagerRunner;
-    use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
+    use crate::manager_vm::{ConversationDirScope, ManagerVmPool, ManagerVmPoolConfig};
     use crate::mcp_auth::{McpAuthError, McpTokenBroker, load_or_create_signing_key};
 
-    enum DeleteTestError {
+    pub(in crate::manager_api) enum DeleteTestError {
         Io(std::io::Error),
         Store(StoreError),
         Credentials(GuestCredentialsError),
@@ -2016,12 +2008,12 @@ mod delete_conversation_tests {
         }
     }
 
-    struct TempDirGuard {
-        path: PathBuf,
+    pub(in crate::manager_api) struct TempDirGuard {
+        pub(in crate::manager_api) path: PathBuf,
     }
 
     impl TempDirGuard {
-        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+        pub(in crate::manager_api) fn new(prefix: &str) -> Result<Self, std::io::Error> {
             let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
             fs::create_dir_all(&path)?;
             Ok(Self { path })
@@ -2042,27 +2034,27 @@ mod delete_conversation_tests {
         }
     }
 
-    struct TestManagerFixture {
-        dir: TempDirGuard,
-        store: Arc<SqliteStore>,
-        bus: Arc<ChangeHub>,
-        agentd: Arc<AgentdBroker>,
-        mcp_auth: Arc<McpTokenBroker>,
-        pool: Arc<ManagerVmPool>,
-        runner: Arc<ManagerRunner>,
+    pub(in crate::manager_api) struct TestManagerFixture {
+        pub(in crate::manager_api) dir: TempDirGuard,
+        pub(in crate::manager_api) store: Arc<SqliteStore>,
+        pub(in crate::manager_api) bus: Arc<ChangeHub>,
+        pub(in crate::manager_api) agentd: Arc<AgentdBroker>,
+        pub(in crate::manager_api) mcp_auth: Arc<McpTokenBroker>,
+        pub(in crate::manager_api) pool: Arc<ManagerVmPool>,
+        pub(in crate::manager_api) runner: Arc<ManagerRunner>,
         credentials: GuestCredentials,
         shutdown: CancellationToken,
         mem_tx: watch::Sender<Option<HostMemorySample>>,
         defer_signal: DeferSignal,
-        wake_rx: Option<mpsc::UnboundedReceiver<ConversationId>>,
+        pub(in crate::manager_api) wake_rx: Option<mpsc::UnboundedReceiver<ConversationId>>,
     }
 
     impl TestManagerFixture {
-        async fn new(prefix: &str) -> Result<Self, DeleteTestError> {
+        pub(in crate::manager_api) async fn new(prefix: &str) -> Result<Self, DeleteTestError> {
             Self::with_toolchain(prefix, VmToolchain::with_default_nix()).await
         }
 
-        async fn with_toolchain(
+        pub(in crate::manager_api) async fn with_toolchain(
             prefix: &str,
             toolchain: VmToolchain,
         ) -> Result<Self, DeleteTestError> {
@@ -2117,7 +2109,7 @@ mod delete_conversation_tests {
             })
         }
 
-        async fn finish(self) {
+        pub(in crate::manager_api) async fn finish(self) {
             self.shutdown.cancel();
             self.runner.shutdown().await;
             self.pool.shutdown_all().await;
@@ -2129,7 +2121,7 @@ mod delete_conversation_tests {
         }
     }
 
-    fn create_test_project(
+    pub(in crate::manager_api) fn create_test_project(
         store: &SqliteStore,
         id: &str,
         root_dir: &std::path::Path,
@@ -2349,7 +2341,7 @@ mod delete_conversation_tests {
 
         fixture
             .pool
-            .remove_conversation_dirs(symlinked_conv)
+            .remove_conversation_dirs(symlinked_conv, ConversationDirScope::All)
             .await?;
 
         assert!(fs::symlink_metadata(&workspace_link).is_err());
@@ -2368,7 +2360,10 @@ mod delete_conversation_tests {
             nested_session.join("escape-file"),
         )?;
 
-        fixture.pool.remove_conversation_dirs(nested_conv).await?;
+        fixture
+            .pool
+            .remove_conversation_dirs(nested_conv, ConversationDirScope::All)
+            .await?;
 
         assert!(!nested_workspace.exists());
         assert!(!nested_session.exists());

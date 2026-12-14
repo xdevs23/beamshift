@@ -9,6 +9,7 @@ mod pickers;
 mod spine;
 mod thread_switcher;
 mod tool_view;
+mod transfer_modal;
 
 use std::collections::HashSet;
 
@@ -39,6 +40,10 @@ use crate::manager::composer::{
 use crate::manager::dictate::ManagerDictation;
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
 use crate::manager::thread_switcher::ThreadSwitcherBar;
+use crate::manager::transfer_modal::{
+    ConversationTransferModal, TransferCompleted, TransferModalCtx, TransferMode,
+    focus_manager_post_transfer,
+};
 use crate::styles::{BTN, POP_SHEET};
 use crate::url_state::{BoardItem, Stage, UrlState};
 use crate::voice_model_status::VoiceModelStatus;
@@ -120,6 +125,7 @@ struct ResetTargets {
     attachments: ManagerAttachments,
     open_popover: RwSignal<ComposerPopover>,
     thread_menu_open: RwSignal<bool>,
+    transfer_modal_conv_id: RwSignal<Option<i64>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
     thread_target: RwSignal<ThreadTarget>,
@@ -137,11 +143,13 @@ struct ActionCtx {
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
     thread_target: RwSignal<ThreadTarget>,
     thread_menu_open: RwSignal<bool>,
+    transfer_modal_conv_id: RwSignal<Option<i64>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
     sending_targets: RwSignal<HashSet<(String, ThreadTarget)>>,
     awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     deleting_targets: RwSignal<HashSet<(String, i64)>>,
+    transferring_targets: RwSignal<HashSet<(String, i64)>>,
     deleted_conversations: RwSignal<HashSet<(String, i64)>>,
     loader_state: StoredValue<LoaderState>,
     set_stopping: WriteSignal<bool>,
@@ -154,6 +162,21 @@ struct ActionCtx {
     show_toast: Callback<(String, bool)>,
 }
 
+fn derive_project_memos(
+    active_project: Memo<Option<ProjectRecord>>,
+) -> (Memo<String>, Memo<String>) {
+    let project_id = Memo::new(move |_| {
+        active_project.with(|item| item.as_ref().map_or_else(String::new, |p| p.id.clone()))
+    });
+    let project_root = Memo::new(move |_| {
+        active_project.with(|item| {
+            item.as_ref()
+                .map_or_else(String::new, |p| p.root_path.clone())
+        })
+    });
+    (project_id, project_root)
+}
+
 impl ActionCtx {
     fn init(
         active_project: Memo<Option<ProjectRecord>>,
@@ -162,15 +185,7 @@ impl ActionCtx {
         voice_model: VoiceModelStatus,
         show_toast: Callback<(String, bool)>,
     ) -> (Self, ManagerDictation) {
-        let project_id = Memo::new(move |_| {
-            active_project.with(|item| item.as_ref().map_or_else(String::new, |p| p.id.clone()))
-        });
-        let project_root = Memo::new(move |_| {
-            active_project.with(|item| {
-                item.as_ref()
-                    .map_or_else(String::new, |p| p.root_path.clone())
-            })
-        });
+        let (project_id, project_root) = derive_project_memos(active_project);
 
         let (catalog, set_catalog) = signal(Option::<ManagerCatalogResponse>::None);
         let (catalog_load_seq, set_catalog_load_seq) = signal(0_u64);
@@ -180,6 +195,7 @@ impl ActionCtx {
         let sending_targets = RwSignal::new(HashSet::<(String, ThreadTarget)>::new());
         let awaiting_run_snapshot = RwSignal::new(HashSet::<(String, i64)>::new());
         let deleting_targets = RwSignal::new(HashSet::<(String, i64)>::new());
+        let transferring_targets = RwSignal::new(HashSet::<(String, i64)>::new());
         let deleted_conversations = RwSignal::new(HashSet::<(String, i64)>::new());
         let loader_state = StoredValue::new(LoaderState::new());
         let (stopping, set_stopping) = signal(false);
@@ -193,8 +209,13 @@ impl ActionCtx {
             let current_target = thread_target.get();
             sending_targets.with(|pending| pending.contains(&(current_project, current_target)))
         });
-        let deleting_active =
-            derive_deleting_active(project_id, thread_target, snapshot, deleting_targets);
+        let conversation_busy = derive_conversation_busy(
+            project_id,
+            thread_target,
+            snapshot,
+            deleting_targets,
+            transferring_targets,
+        );
         let model = ManagerModelState::new();
         let draft_text = RwSignal::new(String::new());
         let dictation = ManagerDictation::new(voice_model, draft_text, show_toast);
@@ -222,7 +243,7 @@ impl ActionCtx {
             is_running: thread.is_running,
             sending,
             stopping,
-            deleting_active,
+            deleting_active: conversation_busy,
         };
         let consent = use_context::<HarnessConsentCtx>();
         let ctx = Self {
@@ -235,11 +256,13 @@ impl ActionCtx {
             set_snapshot,
             thread_target,
             thread_menu_open: RwSignal::new(false),
+            transfer_modal_conv_id: RwSignal::new(None),
             quote_popover: RwSignal::new(None),
             pinned_to_bottom: RwSignal::new(true),
             sending_targets,
             awaiting_run_snapshot,
             deleting_targets,
+            transferring_targets,
             deleted_conversations,
             loader_state,
             set_stopping,
@@ -277,6 +300,7 @@ impl ActionCtx {
             attachments: self.composer.attachments,
             open_popover: self.composer.open_popover,
             thread_menu_open: self.thread_menu_open,
+            transfer_modal_conv_id: self.transfer_modal_conv_id,
             quote_popover: self.quote_popover,
             pinned_to_bottom: self.pinned_to_bottom,
             thread_target: self.thread_target,
@@ -313,7 +337,7 @@ impl ActionCtx {
         setup_consent_model_fallback(self.composer.catalog, self.model, self.consent);
         setup_project_reset(self.thread.project_id, dictation, reset_targets);
         setup_thread_dictation_cancel(self.thread_target, dictation);
-        setup_deleting_active_composer_reset(
+        setup_conversation_busy_composer_reset(
             self.composer.deleting_active,
             self.composer.open_popover,
             dictation,
@@ -331,12 +355,15 @@ impl ActionCtx {
 
 #[component]
 pub fn ManagerChatView(
+    projects: Memo<Vec<ProjectRecord>>,
     active_project: Memo<Option<ProjectRecord>>,
     ledger_rev: ReadSignal<u64>,
     catalog_rev: ReadSignal<u64>,
     set_url_state: WriteSignal<UrlState>,
     show_toast: Callback<(String, bool)>,
     voice_model: VoiceModelStatus,
+    on_select_project: Callback<String>,
+    on_register_project: Callback<ProjectRecord>,
     on_edit_project: Callback<ProjectRecord>,
 ) -> impl IntoView {
     let (ctx, dictation) = ActionCtx::init(
@@ -353,6 +380,11 @@ pub fn ManagerChatView(
     let on_select_conversation = ctx.build_select_conversation_callback();
     let on_new_chat = ctx.build_new_chat_callback();
     let on_delete_conversation = ctx.build_delete_conversation_callback(dictation);
+    let on_open_transfer = Callback::new(move |cid: i64| {
+        ctx.thread_menu_open.set(false);
+        ctx.transfer_modal_conv_id.set(Some(cid));
+    });
+    let on_transferred = ctx.build_transferred_callback(dictation, on_select_project);
     let deleting_conversation_id = Memo::new(move |_| {
         let current_project = ctx.thread.project_id.get();
         ctx.deleting_targets.with(|pending| {
@@ -362,6 +394,23 @@ pub fn ManagerChatView(
                 .map(|(_, cid)| *cid)
         })
     });
+    let transferring_conversation_id = Memo::new(move |_| {
+        let current_project = ctx.thread.project_id.get();
+        ctx.transferring_targets.with(|pending| {
+            pending
+                .iter()
+                .find(|(pid, _)| pid == &current_project)
+                .map(|(_, cid)| *cid)
+        })
+    });
+    let transfer_modal_ctx = TransferModalCtx {
+        modal_conv_id: ctx.transfer_modal_conv_id,
+        source_project_id: ctx.thread.project_id,
+        projects,
+        transferring_targets: ctx.transferring_targets,
+        on_register_project,
+        on_transferred,
+    };
 
     view! {
         <div
@@ -381,8 +430,10 @@ pub fn ManagerChatView(
                     active_conversation=ctx.thread.active_conversation
                     menu_open=ctx.thread_menu_open
                     deleting_conversation_id=deleting_conversation_id
+                    transferring_conversation_id=transferring_conversation_id
                     on_select=on_select_conversation
                     on_new_chat=on_new_chat
+                    on_transfer=on_open_transfer
                     on_delete=on_delete_conversation
                 />
             </Show>
@@ -409,6 +460,7 @@ pub fn ManagerChatView(
                     <ManagerComposer signals=ctx.composer actions=composer_actions />
                 </div>
             </div>
+            <ConversationTransferModal ctx=transfer_modal_ctx />
         </div>
     }
 }
@@ -647,6 +699,7 @@ fn setup_project_reset(
             targets.attachments.reset_for_project_switch();
             targets.open_popover.set(ComposerPopover::None);
             targets.thread_menu_open.set(false);
+            targets.transfer_modal_conv_id.set(None);
             targets.quote_popover.set(None);
             targets.pinned_to_bottom.set(true);
             targets.spine_ui.reset();
@@ -674,20 +727,20 @@ fn setup_thread_dictation_cancel(
     on_cleanup(move || cancel_on_switch.stop());
 }
 
-fn setup_deleting_active_composer_reset(
-    deleting_active: Memo<bool>,
+fn setup_conversation_busy_composer_reset(
+    conversation_busy: Memo<bool>,
     open_popover: RwSignal<ComposerPopover>,
     dictation: ManagerDictation,
 ) {
-    let reset_on_delete = Effect::new(move |_| {
-        if deleting_active.get() {
+    let reset_on_busy = Effect::new(move |_| {
+        if conversation_busy.get() {
             dictation.cancel();
             if open_popover.get_untracked() != ComposerPopover::None {
                 open_popover.set(ComposerPopover::None);
             }
         }
     });
-    on_cleanup(move || reset_on_delete.stop());
+    on_cleanup(move || reset_on_busy.stop());
 }
 
 fn setup_empty_conversations_menu_close(
@@ -702,11 +755,12 @@ fn setup_empty_conversations_menu_close(
     on_cleanup(move || close_when_empty.stop());
 }
 
-fn derive_deleting_active(
+fn derive_conversation_busy(
     project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
     deleting_targets: RwSignal<HashSet<(String, i64)>>,
+    transferring_targets: RwSignal<HashSet<(String, i64)>>,
 ) -> Memo<bool> {
     Memo::new(move |_| {
         let current_project = project_id.get();
@@ -719,7 +773,9 @@ fn derive_deleting_active(
             ThreadTarget::NewChat => None,
         };
         active_cid.is_some_and(|cid| {
-            deleting_targets.with(|pending| pending.contains(&(current_project, cid)))
+            let key = (current_project, cid);
+            deleting_targets.with(|pending| pending.contains(&key))
+                || transferring_targets.with(|pending| pending.contains(&key))
         })
     })
 }
@@ -1683,10 +1739,12 @@ impl ActionCtx {
             if pid.is_empty() {
                 return;
             }
-            let already_deleting_in_project = ctx.deleting_targets.with_untracked(|pending| {
+            let already_busy_in_project = ctx.deleting_targets.with_untracked(|pending| {
                 pending.iter().any(|(pending_pid, _)| pending_pid == &pid)
-            });
-            if already_deleting_in_project {
+            }) || ctx.transferring_targets.with_untracked(
+                |pending| pending.iter().any(|(pending_pid, _)| pending_pid == &pid),
+            );
+            if already_busy_in_project {
                 return;
             }
             ctx.deleting_targets
@@ -1712,6 +1770,103 @@ impl ActionCtx {
             });
         })
     }
+
+    fn build_transferred_callback(
+        &self,
+        dictation: ManagerDictation,
+        on_select_project: Callback<String>,
+    ) -> Callback<TransferCompleted> {
+        let ctx = *self;
+        Callback::new(move |completed: TransferCompleted| {
+            apply_transferred_conversation(&ctx, dictation, on_select_project, completed);
+        })
+    }
+}
+
+fn apply_transferred_conversation(
+    ctx: &ActionCtx,
+    dictation: ManagerDictation,
+    on_select_project: Callback<String>,
+    completed: TransferCompleted,
+) {
+    let source_pid = completed.source_project_id;
+    let current_pid = ctx
+        .thread
+        .project_id
+        .try_get_untracked()
+        .unwrap_or_default();
+    let target_conv_id = completed.conversation.id;
+    let target_pid = completed.target_project_id;
+    let target_name = completed.target_project_name;
+
+    if !ctx.deleted_conversations.is_disposed() {
+        ctx.deleted_conversations
+            .maybe_update(|deleted| deleted.remove(&(target_pid.clone(), target_conv_id)));
+    }
+
+    if completed.mode == TransferMode::Move {
+        let source_key = DraftKey {
+            project_id: source_pid.clone(),
+            conversation_id: Some(completed.source_conv_id),
+        };
+        let existing_draft = if ctx.draft_key.try_get_untracked().flatten().as_ref()
+            == Some(&source_key)
+        {
+            ctx.composer
+                .draft_text
+                .try_get_untracked()
+                .unwrap_or_else(|| load_manager_draft(&source_pid, Some(completed.source_conv_id)))
+        } else {
+            load_manager_draft(&source_pid, Some(completed.source_conv_id))
+        };
+        let merged_draft = merge_moved_draft(&existing_draft, &completed.demoted_messages);
+        if !merged_draft.is_empty() {
+            save_manager_draft(&target_pid, Some(target_conv_id), &merged_draft);
+        }
+        apply_deleted_conversation(
+            ctx,
+            dictation,
+            &source_pid,
+            completed.source_conv_id,
+            current_pid == source_pid,
+        );
+    }
+
+    if completed.should_navigate {
+        ProjectUiState::update(&target_pid, |state| {
+            state.set_stage(Stage::Manager);
+            state.set_manager_conversation_id(Some(target_conv_id));
+        });
+        if !ctx.transfer_modal_conv_id.is_disposed()
+            && ctx.transfer_modal_conv_id.get_untracked() == Some(completed.source_conv_id)
+        {
+            ctx.transfer_modal_conv_id.set(None);
+        }
+        if target_pid == current_pid {
+            if !ctx.thread_target.is_disposed() {
+                ctx.spine_ui.reset();
+                ctx.thread_target
+                    .set(ThreadTarget::Selected(target_conv_id));
+                ctx.pinned_to_bottom.set(true);
+            }
+            if !ctx.set_local_refresh.is_disposed() {
+                ctx.set_local_refresh
+                    .update(|rev| *rev = rev.wrapping_add(1));
+            }
+        } else {
+            on_select_project.run(target_pid);
+        }
+        request_animation_frame(focus_manager_post_transfer);
+    } else if target_pid == current_pid && !ctx.set_local_refresh.is_disposed() {
+        ctx.set_local_refresh
+            .update(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    let toast = match completed.mode {
+        TransferMode::Move => format!("Moved Chat #{target_conv_id} to {target_name}"),
+        TransferMode::Fork => format!("Forked Chat #{target_conv_id} to {target_name}"),
+    };
+    ctx.show_toast.run((toast, false));
 }
 
 fn clear_snapshot_active_fields(resp: &mut ManagerConversationResponse) {
@@ -2374,6 +2529,10 @@ fn prepend_demoted_messages(existing_draft: &str, demoted: &[String]) -> (String
     }
 }
 
+fn merge_moved_draft(existing_draft: &str, demoted: &[String]) -> String {
+    prepend_demoted_messages(existing_draft, demoted).0
+}
+
 fn compose_message_content(quotes: &[String], text: &str) -> String {
     let mut parts = Vec::new();
     for quote in quotes {
@@ -2459,4 +2618,26 @@ fn read_quote_selection(container: &Node) -> Option<QuoteSelection> {
         top_px,
         place_below,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_moved_draft;
+
+    #[test]
+    fn merge_moved_draft_prepends_demoted_messages_before_existing_draft() {
+        assert_eq!(merge_moved_draft("", &[]), "");
+        assert_eq!(merge_moved_draft("unsent note", &[]), "unsent note");
+        assert_eq!(
+            merge_moved_draft("", &[String::from("first"), String::from("second")]),
+            "first\n\nsecond"
+        );
+        assert_eq!(
+            merge_moved_draft(
+                "unsent note",
+                &[String::from("first"), String::from("second")]
+            ),
+            "first\n\nsecond\n\nunsent note"
+        );
+    }
 }

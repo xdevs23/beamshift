@@ -496,6 +496,26 @@ pub struct StopManagerConversationResponse {
     pub demoted_messages: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerTransferModeWire {
+    Move,
+    Fork,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferManagerConversationRequest {
+    pub target_project_id: String,
+    pub mode: ManagerTransferModeWire,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferManagerConversationResponse {
+    pub conversation: ManagerConversationDto,
+    #[serde(default)]
+    pub demoted_messages: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerHarnessDto {
     pub id: ManagerHarnessId,

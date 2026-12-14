@@ -14,7 +14,9 @@ pub enum LedgerError {
     BlockAlreadyAnswered { conversation_id: i64 },
     BlockNotStreamable { block_type: &'static str },
     UnsettledForkPrefix { conversation_id: i64, block_id: i64 },
+    ConversationBusy { conversation_id: i64 },
     QueueFull { conversation_id: i64, limit: usize },
+    SameProjectTransfer { project_id: String },
 }
 
 impl fmt::Display for LedgerError {
@@ -55,12 +57,20 @@ impl fmt::Display for LedgerError {
                 formatter,
                 "block {block_id} in conversation {conversation_id} is unsettled and cannot be forked"
             ),
+            Self::ConversationBusy { conversation_id } => write!(
+                formatter,
+                "conversation {conversation_id} has active or queued work and cannot be forked"
+            ),
             Self::QueueFull {
                 conversation_id,
                 limit,
             } => write!(
                 formatter,
                 "conversation {conversation_id} already has {limit} waiting queued messages"
+            ),
+            Self::SameProjectTransfer { project_id } => write!(
+                formatter,
+                "conversation already belongs to project {project_id}"
             ),
         }
     }

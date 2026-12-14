@@ -44,6 +44,7 @@ mod links;
 mod manager;
 mod markdown;
 mod mobile_keys;
+mod project_create_fields;
 mod project_display;
 mod server_identity;
 mod session_actions;
@@ -202,8 +203,8 @@ fn App() -> impl IntoView {
         set_projects_loaded,
         show_toast,
     );
-    let on_project_created =
-        build_project_created_callback(set_projects, set_projects_rev, set_url_state);
+    let on_register_project = build_register_project_callback(set_projects, set_projects_rev);
+    let on_project_created = build_project_created_callback(on_register_project, set_url_state);
 
     let active_project = Memo::new(move |_| {
         let (wanted, in_scratch) = url_state.with(|state| {
@@ -609,6 +610,7 @@ fn App() -> impl IntoView {
         attachments,
         close_popovers,
         select_project,
+        register_project: on_register_project,
         open_switcher,
         on_open_sessions,
         open_add_project,
@@ -679,6 +681,7 @@ struct WorkspaceStageDeps {
     attachments: AttachmentController,
     close_popovers: Callback<()>,
     select_project: Callback<String>,
+    register_project: Callback<ProjectRecord>,
     open_switcher: Callback<()>,
     on_open_sessions: Callback<()>,
     open_add_project: Callback<()>,
@@ -723,6 +726,7 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
                         voice_model=deps.voice.model
                         on_backdrop_click=deps.close_popovers
                         on_select_project=deps.select_project
+                        on_register_project=deps.register_project
                         on_open_switcher=deps.open_switcher
                         on_add_project=deps.open_add_project
                         on_edit_project=deps.open_edit_project
@@ -811,13 +815,11 @@ fn ToastBanner(
     }
 }
 
-fn build_project_created_callback(
+fn build_register_project_callback(
     set_projects: WriteSignal<Vec<ProjectRecord>>,
     set_projects_rev: WriteSignal<u64>,
-    set_url_state: WriteSignal<UrlState>,
 ) -> Callback<ProjectRecord> {
     Callback::new(move |created: ProjectRecord| {
-        let id = created.id.clone();
         set_projects.update(|list| {
             match list.iter_mut().find(|project| project.id == created.id) {
                 Some(existing) => *existing = created,
@@ -825,6 +827,16 @@ fn build_project_created_callback(
             }
         });
         set_projects_rev.update(|rev| *rev = rev.wrapping_add(1));
+    })
+}
+
+fn build_project_created_callback(
+    register_project: Callback<ProjectRecord>,
+    set_url_state: WriteSignal<UrlState>,
+) -> Callback<ProjectRecord> {
+    Callback::new(move |created: ProjectRecord| {
+        let id = created.id.clone();
+        register_project.run(created);
         set_url_state.update(|state| state.switch_project(Some(id)));
     })
 }

@@ -206,6 +206,7 @@ fn ComposerTextarea(
         <div class="flex flex-col min-w-0">
             <textarea
                 node_ref=textarea_ref
+                data-manager-composer-input="true"
                 rows="1"
                 aria-label="Message to Project Manager"
                 placeholder=move || {

@@ -10,8 +10,8 @@ pub use block::{
     NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind, StreamableBlockKind,
 };
 pub use conversation::{
-    CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation, ObservedState,
-    ParkingReason, StandingGrant, StandingMode,
+    CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation, MovedConversation,
+    ObservedState, ParkingReason, StandingGrant, StandingMode,
 };
 pub use store::LedgerStore;
 pub use streaming::{StreamId, StreamingDelta, StreamingKind, StreamingTail};

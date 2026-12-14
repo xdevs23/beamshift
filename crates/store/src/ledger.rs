@@ -11,11 +11,13 @@ mod tests;
 
 use beamshift_core::ledger::{
     Block, BlockId, CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation,
-    LedgerStore, NewBlock, ObservedState, StandingGrant, StandingMode, StreamId,
+    LedgerStore, MovedConversation, NewBlock, ObservedState, StandingGrant, StandingMode, StreamId,
     StreamableBlockKind, StreamingDelta, StreamingTail,
 };
 use beamshift_core::project::ProjectId;
-use beamshift_ledger::agency::{active_queued_count, is_prefix_settled};
+use beamshift_ledger::agency::{
+    active_queued_count, is_prefix_settled, queued_state, send_admissible, unresumed_interrupt,
+};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use tracing::debug;
 
@@ -109,6 +111,34 @@ impl LedgerStore for SqliteStore {
     ) -> Result<bool, Self::Error> {
         let project_id = project_id.clone();
         self.transact(move |tx| delete_project_conversation(tx, &project_id, id))
+    }
+
+    fn move_conversation(
+        &self,
+        source_project_id: &ProjectId,
+        id: ConversationId,
+        target_project_id: &ProjectId,
+    ) -> Result<MovedConversation, Self::Error> {
+        let source_project_id = source_project_id.clone();
+        let target_project_id = target_project_id.clone();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            move_project_conversation(tx, &source_project_id, id, &target_project_id, now)
+        })
+    }
+
+    fn fork_conversation_to_project(
+        &self,
+        source_project_id: &ProjectId,
+        id: ConversationId,
+        target_project_id: &ProjectId,
+    ) -> Result<Conversation, Self::Error> {
+        let source_project_id = source_project_id.clone();
+        let target_project_id = target_project_id.clone();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            fork_project_conversation(tx, &source_project_id, id, &target_project_id, now)
+        })
     }
 
     fn fork_conversation(&self, parent_id: ConversationId) -> Result<Conversation, Self::Error> {
@@ -583,6 +613,179 @@ fn delete_project_conversation(
         detached_blocks, "deleted manager conversation"
     );
     Ok(true)
+}
+
+fn move_project_conversation(
+    tx: &Transaction<'_>,
+    source_project_id: &ProjectId,
+    id: ConversationId,
+    target_project_id: &ProjectId,
+    now: i64,
+) -> Result<MovedConversation, StoreError> {
+    if source_project_id == target_project_id {
+        return Err(LedgerError::SameProjectTransfer {
+            project_id: source_project_id.as_str().to_owned(),
+        }
+        .into());
+    }
+    ensure_project_exists(tx, source_project_id)?;
+    ensure_project_exists(tx, target_project_id)?;
+    let conversation = query_conversation(tx, id)?
+        .filter(|conv| conv.project_id == *source_project_id)
+        .ok_or(LedgerError::ConversationNotFound { id: id.as_i64() })?;
+
+    let blocks = block_read::read_blocks(tx, id)?;
+    let queued = queued_state(&conversation, &blocks);
+    let has_streaming_tails = !streaming::list_tails(tx, id)?.is_empty();
+    let needs_stop = !queued.records().is_empty()
+        || has_streaming_tails
+        || (!send_admissible(&conversation, &blocks)
+            && unresumed_interrupt(&conversation, &blocks).is_none());
+    let demoted_messages = if needs_stop {
+        let (batch, demoted) = queued.stop_batch();
+        let inserted = block_insert::insert_blocks(tx, id, &batch, now)?;
+        if inserted.len() != batch.len() {
+            return Err(StoreError::UnexpectedRowCount {
+                operation: "insert stop blocks during conversation move",
+                expected: batch.len(),
+                actual: inserted.len(),
+            });
+        }
+        demoted
+    } else {
+        Vec::new()
+    };
+
+    let tail = conversation_tail(tx, id)?;
+    let inherited_block_count = conversation.inherited_block_count.max(tail);
+
+    let detached_children = execute(
+        tx,
+        "detach direct children before moving conversation",
+        "UPDATE conversations
+         SET parent_id = NULL
+         WHERE parent_id = ?1;",
+        params![id.as_i64()],
+    )?;
+    let updated = execute(
+        tx,
+        "move conversation to target project",
+        "UPDATE conversations
+         SET project_id = ?1, parent_id = NULL, inherited_block_count = ?2
+         WHERE id = ?3 AND project_id = ?4;",
+        params![
+            target_project_id.as_str(),
+            inherited_block_count,
+            id.as_i64(),
+            source_project_id.as_str()
+        ],
+    )?;
+    verify_single_row("move conversation to target project", updated)?;
+    let removed_sessions = execute(
+        tx,
+        "delete manager session on conversation move",
+        "DELETE FROM manager_sessions WHERE conversation_id = ?1;",
+        params![id.as_i64()],
+    )?;
+    streaming::clear_tails(tx, id)?;
+    debug!(
+        conversation_id = id.as_i64(),
+        source_project_id = source_project_id.as_str(),
+        target_project_id = target_project_id.as_str(),
+        detached_children,
+        removed_sessions,
+        demoted_count = demoted_messages.len(),
+        "moved manager conversation between projects"
+    );
+    Ok(MovedConversation {
+        conversation: Conversation {
+            id: conversation.id,
+            project_id: target_project_id.clone(),
+            parent_id: None,
+            inherited_block_count,
+            last_processed_block_id: conversation.last_processed_block_id,
+            created_at: conversation.created_at,
+        },
+        demoted_messages,
+    })
+}
+
+fn fork_project_conversation(
+    tx: &Transaction<'_>,
+    source_project_id: &ProjectId,
+    id: ConversationId,
+    target_project_id: &ProjectId,
+    now: i64,
+) -> Result<Conversation, StoreError> {
+    if source_project_id == target_project_id {
+        return Err(LedgerError::SameProjectTransfer {
+            project_id: source_project_id.as_str().to_owned(),
+        }
+        .into());
+    }
+    ensure_project_exists(tx, source_project_id)?;
+    ensure_project_exists(tx, target_project_id)?;
+    let source = query_conversation(tx, id)?
+        .filter(|conv| conv.project_id == *source_project_id)
+        .ok_or(LedgerError::ConversationNotFound { id: id.as_i64() })?;
+    let blocks = block_read::read_blocks(tx, id)?;
+    if let Some(unsettled_id) = is_prefix_settled(&blocks) {
+        return Err(LedgerError::UnsettledForkPrefix {
+            conversation_id: id.as_i64(),
+            block_id: unsettled_id.as_i64(),
+        }
+        .into());
+    }
+    let has_streaming_tails = !streaming::list_tails(tx, id)?.is_empty();
+    let has_queued = !queued_state(&source, &blocks).records().is_empty();
+    if has_streaming_tails || has_queued || !send_admissible(&source, &blocks) {
+        return Err(LedgerError::ConversationBusy {
+            conversation_id: id.as_i64(),
+        }
+        .into());
+    }
+    let tail = blocks.last().map_or(0, |block| block.id.as_i64());
+    let inserted = execute(
+        tx,
+        "insert forked project conversation",
+        "INSERT INTO conversations
+            (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at)
+         VALUES (?1, NULL, ?2, ?3, ?4);",
+        params![
+            target_project_id.as_str(),
+            tail,
+            source.last_processed_block_id,
+            now
+        ],
+    )?;
+    verify_single_row("insert forked project conversation", inserted)?;
+    let new_id = ConversationId::new(tx.last_insert_rowid());
+    if tail > 0 {
+        let shared = execute(
+            tx,
+            "share source blocks with cross-project fork",
+            "INSERT INTO conversation_blocks (conversation_id, block_id)
+             SELECT ?1, block_id FROM conversation_blocks
+             WHERE conversation_id = ?2
+             ORDER BY block_id ASC;",
+            params![new_id.as_i64(), id.as_i64()],
+        )?;
+        if shared == 0 {
+            return Err(StoreError::UnexpectedRowCount {
+                operation: "share source blocks with cross-project fork",
+                expected: 1,
+                actual: shared,
+            });
+        }
+    }
+    Ok(Conversation {
+        id: new_id,
+        project_id: target_project_id.clone(),
+        parent_id: None,
+        inherited_block_count: tail,
+        last_processed_block_id: source.last_processed_block_id,
+        created_at: now,
+    })
 }
 
 fn ensure_block_in_conversation(

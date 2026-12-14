@@ -6,15 +6,16 @@ use std::io;
 use std::path::PathBuf;
 
 use beamshift_core::ledger::{
-    BlockPayload, BlockRef, ConversationId, ForkContinuation, LedgerStore, NewBlock,
-    ReasoningEffort, RenderVersion, Role, StreamId, StreamingDelta, StreamingKind,
+    BlockPayload, BlockRef, ConversationId, CursorAdvance, ForkContinuation, LedgerStore, NewBlock,
+    ReasoningEffort, RenderVersion, Role, StatusKind, StreamId, StreamingDelta, StreamingKind,
 };
 use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_ledger::agency::queued_state;
 use rusqlite::Connection;
 
-use crate::{SqliteStore, StoreError};
+use crate::{LedgerError, SqliteStore, StoreError};
 
 enum LedgerTestError {
     Io(io::Error),
@@ -363,5 +364,422 @@ fn delete_forked_child_conversation_preserves_parent_shared_blocks() -> Result<(
     assert!(store.delete_conversation(&project_id, parent.id)?);
     assert_eq!(count_rows(&db, "blocks")?, 0);
     assert_eq!(count_rows(&db, "conversation_blocks")?, 0);
+    Ok(())
+}
+
+fn text_block(role: Role, content: &str) -> NewBlock {
+    NewBlock::visible(BlockPayload::Text {
+        role,
+        content: content.to_owned(),
+        queued_from: None,
+    })
+}
+
+fn queued_block(content: &str) -> NewBlock {
+    NewBlock::hidden(BlockPayload::QueuedUserMessage {
+        content: content.to_owned(),
+    })
+}
+
+fn assert_detached_child_preserved(
+    store: &SqliteStore,
+    child_id: ConversationId,
+    source_project: &ProjectId,
+    expected_inherited: i64,
+    expected_queued: &[&str],
+) -> Result<(), LedgerTestError> {
+    let detached_child = store
+        .get_conversation(child_id)?
+        .ok_or(LedgerTestError::MissingConversation(child_id))?;
+    assert_eq!(detached_child.project_id, *source_project);
+    assert_eq!(detached_child.parent_id, None);
+    assert_eq!(detached_child.inherited_block_count, expected_inherited);
+    let child_blocks = store.list_blocks(child_id)?;
+    let child_queued_state = queued_state(&detached_child, &child_blocks);
+    let child_queued: Vec<_> = child_queued_state
+        .records()
+        .iter()
+        .map(|record| record.content.as_str())
+        .collect();
+    assert_eq!(child_queued, expected_queued);
+    Ok(())
+}
+
+#[test]
+fn move_conversation_updates_project_detaches_lineage_and_clears_runtime_state()
+-> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-ledger-move-ok")?;
+    let store = SqliteStore::open(&temp.path)?;
+    let source = create_project(&store, "proj-src")?;
+    let target = create_project(&store, "proj-dst")?;
+
+    let (root_parent, root_ids) = store.create_conversation_with_blocks(
+        &source,
+        &[
+            text_block(Role::User, "root prompt"),
+            text_block(Role::Assistant, "root reply"),
+        ],
+    )?;
+
+    let (middle, middle_appended) = store.fork_continuation(
+        root_parent.id,
+        ForkContinuation::Edit {
+            up_to_block_id: Some(root_ids[1]),
+            blocks: vec![text_block(Role::User, "middle branch")],
+        },
+    )?;
+    assert_eq!(middle.parent_id, Some(root_parent.id));
+    assert_eq!(middle_appended.len(), 1);
+
+    let (child, child_appended) = store.fork_continuation(
+        middle.id,
+        ForkContinuation::Edit {
+            up_to_block_id: Some(middle_appended[0]),
+            blocks: vec![
+                text_block(Role::User, "child branch"),
+                queued_block("child queued followup"),
+            ],
+        },
+    )?;
+    assert_eq!(child.parent_id, Some(middle.id));
+    assert_eq!(child.inherited_block_count, middle_appended[0].as_i64());
+    assert_eq!(child_appended.len(), 2);
+
+    let tail = store.upsert_streaming_tail(
+        middle.id,
+        &StreamingDelta {
+            stream_id: StreamId::new("stream-move"),
+            kind: StreamingKind::Text,
+            delta: String::from("in-flight text"),
+        },
+    )?;
+    assert_eq!(tail.stream_id, StreamId::new("stream-move"));
+    let session = store.upsert_manager_session(
+        middle.id,
+        CatalogHarness::Pi,
+        Some(&HarnessSessionId::new("sess-move")),
+        Some(&VmId::new("vm-move")),
+    )?;
+    assert_eq!(session.conversation_id, middle.id);
+
+    let before_blocks = store.list_blocks(middle.id)?;
+    let moved_outcome = store.move_conversation(&source, middle.id, &target)?;
+    let moved = moved_outcome.conversation;
+    assert!(moved_outcome.demoted_messages.is_empty());
+
+    let after_blocks = store.list_blocks(middle.id)?;
+    assert_eq!(after_blocks.len(), before_blocks.len() + 1);
+    assert_eq!(
+        &after_blocks[..before_blocks.len()],
+        before_blocks.as_slice()
+    );
+    let interrupt_block = after_blocks
+        .last()
+        .ok_or(LedgerTestError::MissingConversation(middle.id))?;
+    assert!(matches!(
+        interrupt_block.payload,
+        BlockPayload::Status {
+            kind: StatusKind::Interrupted,
+            ..
+        }
+    ));
+
+    assert_eq!(moved.id, middle.id);
+    assert_eq!(moved.project_id, target);
+    assert_eq!(moved.parent_id, None);
+    assert_eq!(moved.inherited_block_count, interrupt_block.id.as_i64());
+    assert_eq!(
+        moved.last_processed_block_id,
+        middle.last_processed_block_id
+    );
+    assert_eq!(moved.created_at, middle.created_at);
+    assert!(store.list_streaming_tails(middle.id)?.is_empty());
+    assert!(store.get_manager_session(middle.id)?.is_none());
+
+    assert_detached_child_preserved(
+        &store,
+        child.id,
+        &source,
+        middle_appended[0].as_i64(),
+        &["child queued followup"],
+    )?;
+
+    let source_ids: Vec<_> = store
+        .list_conversations(&source)?
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(source_ids, vec![root_parent.id, child.id]);
+    let target_ids: Vec<_> = store
+        .list_conversations(&target)?
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(target_ids, vec![middle.id]);
+    Ok(())
+}
+
+#[test]
+fn move_conversation_demotes_queued_messages_atomically_and_preserves_source_on_error()
+-> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-ledger-move-queue")?;
+    let store = SqliteStore::open(&temp.path)?;
+    let project_a = create_project(&store, "proj-a")?;
+    let project_b = create_project(&store, "proj-b")?;
+
+    let (conv, ids) = store.create_conversation_with_blocks(
+        &project_a,
+        &[
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("in progress"),
+                queued_from: None,
+            }),
+            NewBlock::hidden(BlockPayload::QueuedUserMessage {
+                content: String::from("queued one"),
+            }),
+            NewBlock::hidden(BlockPayload::QueuedUserMessage {
+                content: String::from("queued two"),
+            }),
+        ],
+    )?;
+    assert_eq!(ids.len(), 3);
+
+    assert!(matches!(
+        store.move_conversation(&project_a, conv.id, &project_a),
+        Err(StoreError::Ledger(LedgerError::SameProjectTransfer { .. }))
+    ));
+    assert!(matches!(
+        store.move_conversation(&ProjectId::new("missing-src"), conv.id, &project_b),
+        Err(StoreError::ProjectNotFound { .. })
+    ));
+    assert!(matches!(
+        store.move_conversation(&project_a, conv.id, &ProjectId::new("missing-dst")),
+        Err(StoreError::ProjectNotFound { .. })
+    ));
+    assert!(matches!(
+        store.move_conversation(&project_b, conv.id, &project_a),
+        Err(StoreError::Ledger(LedgerError::ConversationNotFound { id }))
+            if id == conv.id.as_i64()
+    ));
+
+    let unchanged = store
+        .get_conversation(conv.id)?
+        .ok_or(LedgerTestError::MissingConversation(conv.id))?;
+    assert_eq!(unchanged.project_id, project_a);
+    let unchanged_blocks = store.list_blocks(conv.id)?;
+    assert_eq!(unchanged_blocks.len(), 3);
+    assert!(unchanged_blocks.iter().all(|block| !matches!(
+        block.payload,
+        BlockPayload::Status {
+            kind: StatusKind::Interrupted,
+            ..
+        } | BlockPayload::QueuedRemoved { .. }
+    )));
+    let remaining_queued_state = queued_state(&unchanged, &unchanged_blocks);
+    let remaining_queued: Vec<_> = remaining_queued_state
+        .records()
+        .iter()
+        .map(|record| record.content.as_str())
+        .collect();
+    assert_eq!(remaining_queued, vec!["queued one", "queued two"]);
+
+    let moved = store.move_conversation(&project_a, conv.id, &project_b)?;
+    assert_eq!(moved.conversation.project_id, project_b);
+    assert_eq!(
+        moved.demoted_messages,
+        vec![String::from("queued one"), String::from("queued two")]
+    );
+    let moved_blocks = store.list_blocks(conv.id)?;
+    let last_block = moved_blocks
+        .last()
+        .ok_or(LedgerTestError::MissingConversation(conv.id))?;
+    assert!(matches!(
+        last_block.payload,
+        BlockPayload::Status {
+            kind: StatusKind::Interrupted,
+            ..
+        }
+    ));
+    assert_eq!(
+        moved.conversation.inherited_block_count,
+        last_block.id.as_i64()
+    );
+    assert!(
+        queued_state(&moved.conversation, &moved_blocks)
+            .records()
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn fork_conversation_to_project_shares_blocks_and_preserves_source() -> Result<(), LedgerTestError>
+{
+    let temp = TempDirGuard::new("beamshift-ledger-fork-project-ok")?;
+    let store = SqliteStore::open(&temp.path)?;
+    let source = create_project(&store, "proj-src")?;
+    let target = create_project(&store, "proj-dst")?;
+
+    let (conv, ids) = store.create_conversation_with_blocks(
+        &source,
+        &[
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("design question"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("design answer"),
+                queued_from: None,
+            }),
+        ],
+    )?;
+    let advance = store.advance_cursor(conv.id, ids[1])?;
+    assert_eq!(advance, CursorAdvance::Advanced);
+    let session = store.upsert_manager_session(
+        conv.id,
+        CatalogHarness::Pi,
+        Some(&HarnessSessionId::new("sess-keep")),
+        Some(&VmId::new("vm-keep")),
+    )?;
+    assert_eq!(session.conversation_id, conv.id);
+
+    let forked = store.fork_conversation_to_project(&source, conv.id, &target)?;
+
+    assert_ne!(forked.id, conv.id);
+    assert_eq!(forked.project_id, target);
+    assert_eq!(forked.parent_id, None);
+    assert_eq!(forked.inherited_block_count, ids[1].as_i64());
+    assert_eq!(forked.last_processed_block_id, ids[1].as_i64());
+
+    let source_blocks = store.list_blocks(conv.id)?;
+    let forked_blocks = store.list_blocks(forked.id)?;
+    assert_eq!(forked_blocks, source_blocks);
+
+    let source_session = store.get_manager_session(conv.id)?;
+    assert!(source_session.is_some());
+    assert!(store.get_manager_session(forked.id)?.is_none());
+
+    let db = Connection::open(store.path())?;
+    assert_eq!(count_rows(&db, "blocks")?, 2);
+    assert_eq!(count_rows(&db, "conversation_blocks")?, 4);
+
+    let empty = store.create_conversation(&source)?;
+    let empty_fork = store.fork_conversation_to_project(&source, empty.id, &target)?;
+    assert_eq!(empty_fork.project_id, target);
+    assert_eq!(empty_fork.inherited_block_count, 0);
+    assert!(store.list_blocks(empty_fork.id)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn fork_conversation_to_project_rejects_same_project_unsettled_and_missing_targets()
+-> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-ledger-fork-project-err")?;
+    let store = SqliteStore::open(&temp.path)?;
+    let source = create_project(&store, "proj-src")?;
+    let target = create_project(&store, "proj-dst")?;
+
+    let (unsettled_conv, unsettled_ids) = store.create_conversation_with_blocks(
+        &source,
+        &[
+            text_block(Role::User, "run tool"),
+            NewBlock::visible(BlockPayload::ToolCall {
+                call_id: String::from("call-pending"),
+                name: String::from("board_get_overview"),
+                input: String::from("{}"),
+                interactive: false,
+            }),
+        ],
+    )?;
+    assert_eq!(unsettled_ids.len(), 2);
+
+    assert!(matches!(
+        store.fork_conversation_to_project(&source, unsettled_conv.id, &source),
+        Err(StoreError::Ledger(LedgerError::SameProjectTransfer { .. }))
+    ));
+    assert!(matches!(
+        store.fork_conversation_to_project(&source, unsettled_conv.id, &target),
+        Err(StoreError::Ledger(LedgerError::UnsettledForkPrefix { conversation_id, block_id }))
+            if conversation_id == unsettled_conv.id.as_i64()
+                && block_id == unsettled_ids[1].as_i64()
+    ));
+    assert!(matches!(
+        store.fork_conversation_to_project(&source, unsettled_conv.id, &ProjectId::new("missing")),
+        Err(StoreError::ProjectNotFound { .. })
+    ));
+    assert!(matches!(
+        store.fork_conversation_to_project(&target, unsettled_conv.id, &source),
+        Err(StoreError::Ledger(LedgerError::ConversationNotFound { id }))
+            if id == unsettled_conv.id.as_i64()
+    ));
+    assert!(store.list_conversations(&target)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn fork_conversation_to_project_rejects_busy_queued_and_streaming_conversations()
+-> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-ledger-fork-project-busy")?;
+    let store = SqliteStore::open(&temp.path)?;
+    let source = create_project(&store, "proj-src")?;
+    let target = create_project(&store, "proj-dst")?;
+
+    let (running_conv, running_ids) =
+        store.create_conversation_with_blocks(&source, &[text_block(Role::User, "waiting")])?;
+    assert_eq!(running_ids.len(), 1);
+    assert!(matches!(
+        store.fork_conversation_to_project(&source, running_conv.id, &target),
+        Err(StoreError::Ledger(LedgerError::ConversationBusy { conversation_id }))
+            if conversation_id == running_conv.id.as_i64()
+    ));
+
+    let (queued_conv, queued_ids) = store.create_conversation_with_blocks(
+        &source,
+        &[
+            text_block(Role::User, "done prompt"),
+            text_block(Role::Assistant, "done reply"),
+            queued_block("queued next"),
+        ],
+    )?;
+    assert_eq!(
+        store.advance_cursor(queued_conv.id, queued_ids[2])?,
+        CursorAdvance::Advanced
+    );
+    assert!(matches!(
+        store.fork_conversation_to_project(&source, queued_conv.id, &target),
+        Err(StoreError::Ledger(LedgerError::ConversationBusy { conversation_id }))
+            if conversation_id == queued_conv.id.as_i64()
+    ));
+
+    let (streaming_conv, streaming_ids) = store.create_conversation_with_blocks(
+        &source,
+        &[
+            text_block(Role::User, "stream prompt"),
+            text_block(Role::Assistant, "stream reply"),
+        ],
+    )?;
+    assert_eq!(
+        store.advance_cursor(streaming_conv.id, streaming_ids[1])?,
+        CursorAdvance::Advanced
+    );
+    let tail = store.upsert_streaming_tail(
+        streaming_conv.id,
+        &StreamingDelta {
+            stream_id: StreamId::new("stream-busy"),
+            kind: StreamingKind::Text,
+            delta: String::from("partial"),
+        },
+    )?;
+    assert_eq!(tail.stream_id, StreamId::new("stream-busy"));
+    assert!(matches!(
+        store.fork_conversation_to_project(&source, streaming_conv.id, &target),
+        Err(StoreError::Ledger(LedgerError::ConversationBusy { conversation_id }))
+            if conversation_id == streaming_conv.id.as_i64()
+    ));
+
+    assert!(store.list_conversations(&target)?.is_empty());
     Ok(())
 }

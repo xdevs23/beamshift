@@ -12,6 +12,7 @@ use crate::icons::{
     IconArrowLeft, IconArrowUp, IconChevronRight, IconClose, IconFile, IconFolder, IconFolderPlus,
     IconGitBranch, IconHome, IconPencil, IconSearch, IconServer,
 };
+use crate::project_create_fields::{CreateSourceMode, ProjectCreateDraft};
 use crate::project_display::is_managed_git;
 use crate::styles::{BTN, BTN_DANGER, BTN_DANGER_GHOST, BTN_PRIMARY, GLASS_SHEET, ICON_BTN, RISE};
 use crate::url_state::{SheetView, UrlState};
@@ -19,10 +20,7 @@ use crate::url_state::{SheetView, UrlState};
 mod git_modes;
 mod new_folder;
 
-use git_modes::{
-    CloneGitProjectForm, CreateSourceMode, EditManagedGitForm, GitFormDraft, NewGitProjectForm,
-    SourceModeTabs,
-};
+use git_modes::{CloneGitProjectForm, EditManagedGitForm, NewGitProjectForm, SourceModeTabs};
 use new_folder::{NewFolderForm, NewFolderRow};
 
 const NAV_BTN: &str = "w-[34px] h-[34px] flex-none grid place-items-center rounded-md text-text-muted hover:enabled:bg-glass-hover hover:enabled:text-text disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default";
@@ -51,7 +49,7 @@ struct BrowserState {
     url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
     editing_project: Memo<Option<ProjectRecord>>,
-    git: RwSignal<GitFormDraft>,
+    git: RwSignal<ProjectCreateDraft>,
     body_kind: Memo<DialogBodyKind>,
     dir: RwSignal<Option<String>>,
     show_hidden: RwSignal<bool>,
@@ -89,7 +87,7 @@ impl BrowserState {
                 .into_iter()
                 .find(|project| project.id == target_id)
         });
-        let git = RwSignal::new(GitFormDraft::default());
+        let git = RwSignal::new(ProjectCreateDraft::default());
         let source_mode = Memo::new(move |_| git.with(|draft| draft.source_mode));
         let body_kind = Memo::new(move |_| match url_state.with(|state| state.view) {
             SheetView::None => DialogBodyKind::None,
@@ -870,7 +868,7 @@ fn setup_reset_effects(st: BrowserState) {
 
         match state.view {
             SheetView::AddProject => {
-                st.git.set(GitFormDraft::default());
+                st.git.set(ProjectCreateDraft::default());
                 st.name_input.set(String::new());
                 st.name_touched.set(false);
                 st.dir.set(None);

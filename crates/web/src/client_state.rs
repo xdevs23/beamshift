@@ -155,6 +155,10 @@ impl ProjectUiState {
         self.stage
     }
 
+    pub const fn set_stage(&mut self, stage: Stage) {
+        self.stage = stage;
+    }
+
     pub fn last_vm_id(&self) -> Option<&str> {
         self.last_vm_id.as_deref()
     }

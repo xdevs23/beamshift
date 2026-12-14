@@ -8,6 +8,7 @@ mod session_copy;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use beamshift_actor::lock_unpoison;
-use beamshift_confined_fs::{ConfinedPathError, ConfinedRoot};
+use beamshift_confined_fs::{ConfinedDir, ConfinedPathError, ConfinedRoot};
 use beamshift_contracts::{ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto};
 use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::manager_catalog::CatalogHarness;
@@ -326,6 +327,12 @@ pub(super) struct IdleVmCandidate {
     pub(super) vm_id: Option<VmId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversationDirScope {
+    All,
+    SessionOnly,
+}
+
 pub struct ManagerVmPoolConfig {
     pub data_dir: PathBuf,
     pub toolchain: VmToolchain,
@@ -400,19 +407,23 @@ impl ManagerVmPool {
         self.sessions_root().join(conversation_dir_name(conv_id))
     }
 
-    pub async fn remove_conversation_dirs(&self, conv_id: ConversationId) -> Result<(), io::Error> {
+    pub async fn remove_conversation_dirs(
+        &self,
+        conv_id: ConversationId,
+        scope: ConversationDirScope,
+    ) -> Result<(), io::Error> {
         let conv_lock = self.conversation_lock(conv_id);
         let conv_guard = conv_lock.lock().await;
-        let workspaces_root = self.workspaces_root();
+        let workspaces_root = (scope == ConversationDirScope::All).then(|| self.workspaces_root());
         let sessions_root = self.sessions_root();
         let dir_name = conversation_dir_name(conv_id);
         let outcome = match task::spawn_blocking(move || {
-            let workspace_result = remove_confined_conversation_entry(
-                &workspaces_root,
-                &dir_name,
-                conv_id,
-                "workspace",
-            );
+            let workspace_result = match workspaces_root {
+                Some(root) => {
+                    remove_confined_conversation_entry(&root, &dir_name, conv_id, "workspace")
+                }
+                None => Ok(()),
+            };
             let session_result =
                 remove_confined_conversation_entry(&sessions_root, &dir_name, conv_id, "session");
             workspace_result.and(session_result)
@@ -432,6 +443,49 @@ impl ManagerVmPool {
         drop(conv_guard);
         drop(conv_lock);
         self.prune_conversation_lock(conv_id);
+        outcome
+    }
+
+    pub async fn copy_conversation_attachments(
+        &self,
+        source_id: ConversationId,
+        target_id: ConversationId,
+    ) -> Result<(), io::Error> {
+        if source_id == target_id {
+            return Ok(());
+        }
+        let target_lock = self.conversation_lock(target_id);
+        let target_guard = target_lock.lock().await;
+
+        let workspaces_root = self.workspaces_root();
+        let src_dir_name = conversation_dir_name(source_id);
+        let dst_dir_name = conversation_dir_name(target_id);
+        let outcome = match task::spawn_blocking(move || {
+            copy_confined_attachments(
+                &workspaces_root,
+                &src_dir_name,
+                &dst_dir_name,
+                source_id,
+                target_id,
+            )
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                warn!(
+                    source_conversation_id = source_id.as_i64(),
+                    target_conversation_id = target_id.as_i64(),
+                    %err,
+                    "manager conversation attachment copy task ended abnormally"
+                );
+                Err(io::Error::other(err))
+            }
+        };
+
+        drop(target_guard);
+        drop(target_lock);
+        self.prune_conversation_lock(target_id);
         outcome
     }
 
@@ -889,7 +943,10 @@ impl ManagerVmPool {
             if !still_missing {
                 continue;
             }
-            if let Err(err) = self.remove_conversation_dirs(conv_id).await {
+            if let Err(err) = self
+                .remove_conversation_dirs(conv_id, ConversationDirScope::All)
+                .await
+            {
                 warn!(
                     conversation_id = conv_id.as_i64(),
                     %err,
@@ -2269,4 +2326,79 @@ fn remove_confined_conversation_entry(
             Err(io::Error::other(err))
         }
     }
+}
+
+fn copy_confined_attachments(
+    workspaces_root: &Path,
+    src_dir_name: &str,
+    dst_dir_name: &str,
+    source_id: ConversationId,
+    target_id: ConversationId,
+) -> Result<(), io::Error> {
+    let root_dir = match ConfinedDir::open_nofollow(workspaces_root) {
+        Ok(dir) => dir,
+        Err(ConfinedPathError::NotFound) => return Ok(()),
+        Err(err) => return Err(io::Error::other(err)),
+    };
+    let src_conv = match root_dir.open_subdir_nofollow(OsStr::new(src_dir_name)) {
+        Ok(dir) => dir,
+        Err(ConfinedPathError::NotFound) => return Ok(()),
+        Err(ConfinedPathError::Symlink | ConfinedPathError::NotDirectory(_)) => {
+            warn!(
+                source_conversation_id = source_id.as_i64(),
+                target_conversation_id = target_id.as_i64(),
+                "skipping non-directory or symlinked workspace during conversation fork"
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(io::Error::other(err)),
+    };
+    let src_attachments = match src_conv.open_subdir_nofollow(OsStr::new("attachments")) {
+        Ok(dir) => dir,
+        Err(ConfinedPathError::NotFound) => return Ok(()),
+        Err(ConfinedPathError::Symlink | ConfinedPathError::NotDirectory(_)) => {
+            warn!(
+                source_conversation_id = source_id.as_i64(),
+                target_conversation_id = target_id.as_i64(),
+                "skipping non-directory or symlinked attachments directory during conversation fork"
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(io::Error::other(err)),
+    };
+
+    let mut entries = src_attachments.list_entry_names()?;
+    entries.sort();
+    let mut dst_attachments: Option<ConfinedDir> = None;
+    let mut copied_files = 0_usize;
+    let mut copied_bytes = 0_u64;
+    for name in entries {
+        let Some(mut src_file) = src_attachments.open_regular_file_nofollow(&name)? else {
+            continue;
+        };
+        let dst = if let Some(dir) = dst_attachments.as_ref() {
+            dir
+        } else {
+            let dst_conv = root_dir
+                .ensure_private_subdir(OsStr::new(dst_dir_name))
+                .map_err(io::Error::other)?;
+            let dir = dst_conv
+                .ensure_private_subdir(OsStr::new("attachments"))
+                .map_err(io::Error::other)?;
+            dst_attachments.insert(dir)
+        };
+        let bytes = dst.write_new_private_file(&name, &mut src_file)?;
+        copied_files = copied_files.saturating_add(1);
+        copied_bytes = copied_bytes.saturating_add(bytes);
+    }
+    if copied_files > 0 {
+        debug!(
+            source_conversation_id = source_id.as_i64(),
+            target_conversation_id = target_id.as_i64(),
+            copied_files,
+            copied_bytes,
+            "copied top-level conversation attachments during fork"
+        );
+    }
+    Ok(())
 }

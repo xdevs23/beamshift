@@ -35,6 +35,7 @@ getrandom.workspace = true
 httpdate.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 nix = { workspace = true, features = ["feature", "fs", "hostname", "net"] }
 rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12", "logging"] }

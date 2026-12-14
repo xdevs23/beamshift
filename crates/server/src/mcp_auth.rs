@@ -5,13 +5,10 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
-use std::hint::black_box;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use beamshift_actor::lock_unpoison;
 use beamshift_core::board::{TaskStatus, TaskTrack};
 use beamshift_core::ledger::ConversationId;
@@ -19,8 +16,11 @@ use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject}
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner, TabState};
 use beamshift_guest_wire::{MCP_CONFIG_FILE_NAME, McpBridgeConfig};
+use jsonwebtoken::errors::ErrorKind as JwtErrorKind;
+use jsonwebtoken::{
+    Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
+};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -34,9 +34,7 @@ const HOST_FILE_PREFIX: &str = "tab-";
 const MANAGER_HOST_FILE_PREFIX: &str = "manager-";
 const HOST_FILE_SUFFIX: &str = ".json";
 const JWT_ISSUER: &str = "beamshift";
-const JWT_ALG_HS256: &str = "HS256";
 const JWT_TYP_JWT: &str = "JWT";
-const SHA256_BLOCK_SIZE: usize = 64;
 const SIGNING_KEY_LEN: usize = 32;
 
 pub struct McpSigningKey([u8; SIGNING_KEY_LEN]);
@@ -68,7 +66,8 @@ pub enum McpAuthError {
     WriteSigningKey { path: PathBuf, source: io::Error },
     InvalidSigningKey { path: PathBuf },
     RandomKey { source: getrandom::Error },
-    EncodeToken { source: serde_json::Error },
+    EncodeToken { source: jsonwebtoken::errors::Error },
+    EncodeConfig { source: serde_json::Error },
     WriteHostFile { path: PathBuf, source: io::Error },
     VmRuntimeDirMissing { vm_id: String },
     InvalidTokenFormat,
@@ -107,6 +106,7 @@ impl fmt::Display for McpAuthError {
             }
             Self::RandomKey { .. } => formatter.write_str("failed to generate MCP signing key"),
             Self::EncodeToken { .. } => formatter.write_str("failed to encode MCP JWT"),
+            Self::EncodeConfig { .. } => formatter.write_str("failed to encode MCP config"),
             Self::WriteHostFile { path, .. } => {
                 write!(
                     formatter,
@@ -135,6 +135,7 @@ impl Error for McpAuthError {
             | Self::WriteHostFile { source, .. } => Some(source),
             Self::RandomKey { source } => Some(source),
             Self::EncodeToken { source } => Some(source),
+            Self::EncodeConfig { source } => Some(source),
             Self::InvalidSigningKey { .. }
             | Self::VmRuntimeDirMissing { .. }
             | Self::InvalidTokenFormat
@@ -181,12 +182,6 @@ fn warn_if_access_was_shared(path: &Path, previous_access: &PreviousAccess) {
             "other accounts had access to this MCP storage path, which is now restricted to its owner"
         );
     }
-}
-
-#[derive(Serialize, Deserialize)]
-struct JwtHeader {
-    alg: String,
-    typ: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -924,10 +919,7 @@ fn mint_jwt(
     signing_key: &McpSigningKey,
     principal: &McpPrincipal,
 ) -> Result<SignedMcpToken, McpAuthError> {
-    let header = JwtHeader {
-        alg: String::from(JWT_ALG_HS256),
-        typ: String::from(JWT_TYP_JWT),
-    };
+    let header = Header::new(Algorithm::HS256);
     let claims = JwtClaims {
         iss: String::from(JWT_ISSUER),
         jti: principal.jti.clone(),
@@ -959,60 +951,31 @@ fn mint_jwt(
         ),
         iat: OffsetDateTime::now_utc().unix_timestamp(),
     };
-    let header_json =
-        serde_json::to_vec(&header).map_err(|source| McpAuthError::EncodeToken { source })?;
-    let claims_json =
-        serde_json::to_vec(&claims).map_err(|source| McpAuthError::EncodeToken { source })?;
-    let header_b64 = URL_SAFE_NO_PAD.encode(header_json);
-    let claims_b64 = URL_SAFE_NO_PAD.encode(claims_json);
-    let signing_input = format!("{header_b64}.{claims_b64}");
-    let mac = hmac_sha256(&signing_key.0, signing_input.as_bytes());
-    let sig_b64 = URL_SAFE_NO_PAD.encode(mac);
-    Ok(SignedMcpToken(format!("{signing_input}.{sig_b64}")))
+    let encoding_key = EncodingKey::from_secret(&signing_key.0);
+    let encoded = encode(&header, &claims, &encoding_key)
+        .map_err(|source| McpAuthError::EncodeToken { source })?;
+    Ok(SignedMcpToken(encoded))
 }
 
 fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, McpAuthError> {
-    let mut parts = token.split('.');
-    let Some(header_b64) = parts.next().filter(|part| !part.is_empty()) else {
-        return Err(McpAuthError::InvalidTokenFormat);
-    };
-    let Some(claims_b64) = parts.next().filter(|part| !part.is_empty()) else {
-        return Err(McpAuthError::InvalidTokenFormat);
-    };
-    let Some(sig_b64) = parts.next().filter(|part| !part.is_empty()) else {
-        return Err(McpAuthError::InvalidTokenFormat);
-    };
-    if parts.next().is_some() {
-        return Err(McpAuthError::InvalidTokenFormat);
-    }
-
-    let provided_sig_bytes = URL_SAFE_NO_PAD
-        .decode(sig_b64)
-        .map_err(|_| McpAuthError::InvalidTokenFormat)?;
-    let provided_sig: [u8; SIGNING_KEY_LEN] = provided_sig_bytes
-        .try_into()
-        .map_err(|_| McpAuthError::InvalidSignature)?;
-
-    let signing_input = format!("{header_b64}.{claims_b64}");
-    let expected_sig = hmac_sha256(&signing_key.0, signing_input.as_bytes());
-    if !constant_time_eq_32(&expected_sig, &provided_sig) {
-        return Err(McpAuthError::InvalidSignature);
-    }
-
-    let header_bytes = URL_SAFE_NO_PAD
-        .decode(header_b64)
-        .map_err(|_| McpAuthError::InvalidHeader)?;
-    let header: JwtHeader =
-        serde_json::from_slice(&header_bytes).map_err(|_| McpAuthError::InvalidHeader)?;
-    if header.alg != JWT_ALG_HS256 || header.typ != JWT_TYP_JWT {
+    let parsed_header = decode_header(token).map_err(|err| map_jwt_header_error(&err))?;
+    if parsed_header.alg != Algorithm::HS256 || parsed_header.typ.as_deref() != Some(JWT_TYP_JWT) {
         return Err(McpAuthError::InvalidHeader);
     }
 
-    let claims_bytes = URL_SAFE_NO_PAD
-        .decode(claims_b64)
-        .map_err(|_| McpAuthError::InvalidClaims)?;
-    let claims: JwtClaims =
-        serde_json::from_slice(&claims_bytes).map_err(|_| McpAuthError::InvalidClaims)?;
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.validate_exp = false;
+    validation.set_issuer(&[JWT_ISSUER]);
+    validation.set_required_spec_claims(&["iss", "sub"]);
+    let decoding_key = DecodingKey::from_secret(&signing_key.0);
+    let token_data = decode::<JwtClaims>(token, &decoding_key, &validation)
+        .map_err(|err| map_jwt_decode_error(&err))?;
+    if token_data.header.alg != Algorithm::HS256
+        || token_data.header.typ.as_deref() != Some(JWT_TYP_JWT)
+    {
+        return Err(McpAuthError::InvalidHeader);
+    }
+    let claims = token_data.claims;
     if claims.iss != JWT_ISSUER
         || claims.jti.trim().is_empty()
         || claims.project_id.trim().is_empty()
@@ -1073,30 +1036,32 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
     })
 }
 
-fn hmac_sha256(key: &[u8; SIGNING_KEY_LEN], message: &[u8]) -> [u8; SIGNING_KEY_LEN] {
-    let mut ipad = [0x36_u8; SHA256_BLOCK_SIZE];
-    let mut opad = [0x5c_u8; SHA256_BLOCK_SIZE];
-    for (idx, &byte) in key.iter().enumerate() {
-        ipad[idx] ^= byte;
-        opad[idx] ^= byte;
+fn map_jwt_header_error(err: &jsonwebtoken::errors::Error) -> McpAuthError {
+    match err.kind() {
+        JwtErrorKind::InvalidAlgorithm
+        | JwtErrorKind::InvalidAlgorithmName
+        | JwtErrorKind::MissingAlgorithm
+        | JwtErrorKind::Json(_) => McpAuthError::InvalidHeader,
+        _ => McpAuthError::InvalidTokenFormat,
     }
-    let inner = Sha256::new()
-        .chain_update(ipad)
-        .chain_update(message)
-        .finalize();
-    let outer = Sha256::new()
-        .chain_update(opad)
-        .chain_update(inner)
-        .finalize();
-    outer.into()
 }
 
-fn constant_time_eq_32(left: &[u8; SIGNING_KEY_LEN], right: &[u8; SIGNING_KEY_LEN]) -> bool {
-    let mut diff = 0_u8;
-    for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= black_box(a ^ b);
+fn map_jwt_decode_error(err: &jsonwebtoken::errors::Error) -> McpAuthError {
+    match err.kind() {
+        JwtErrorKind::InvalidSignature => McpAuthError::InvalidSignature,
+        JwtErrorKind::InvalidAlgorithm
+        | JwtErrorKind::InvalidAlgorithmName
+        | JwtErrorKind::MissingAlgorithm => McpAuthError::InvalidHeader,
+        JwtErrorKind::InvalidIssuer
+        | JwtErrorKind::InvalidSubject
+        | JwtErrorKind::InvalidAudience
+        | JwtErrorKind::MissingRequiredClaim(_)
+        | JwtErrorKind::InvalidClaimFormat(_)
+        | JwtErrorKind::ExpiredSignature
+        | JwtErrorKind::ImmatureSignature
+        | JwtErrorKind::Json(_) => McpAuthError::InvalidClaims,
+        _ => McpAuthError::InvalidTokenFormat,
     }
-    black_box(diff) == 0
 }
 
 fn encode_lower_hex(bytes: &[u8; SIGNING_KEY_LEN]) -> String {
@@ -1137,7 +1102,7 @@ fn encode_config_json(url: &str, token: &SignedMcpToken) -> Result<String, McpAu
         url: url.to_owned(),
         token: token.as_str().to_owned(),
     })
-    .map_err(|source| McpAuthError::EncodeToken { source })
+    .map_err(|source| McpAuthError::EncodeConfig { source })
 }
 
 fn host_file_tab_id(file_name: &OsStr) -> Option<TabId> {
@@ -1168,42 +1133,4 @@ fn remove_host_file(path: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::error::Error;
-
-    use beamshift_core::board::TaskStatus;
-    use beamshift_core::ledger::ConversationId;
-    use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
-    use beamshift_core::project::ProjectId;
-
-    use super::{McpSigningKey, mint_jwt, verify_jwt};
-
-    #[test]
-    fn jwt_round_trip_preserves_subtask_target_statuses() -> Result<(), Box<dyn Error>> {
-        let key = McpSigningKey([7_u8; 32]);
-        let pm = McpPrincipal::for_role(
-            String::from("jti-pm"),
-            McpSubject::ManagerConversation(ConversationId::new(1)),
-            ProjectId::new("proj-1"),
-            McpRole::ProjectManager,
-            String::from("Project Manager"),
-        );
-        let token = mint_jwt(&key, &pm)?;
-        let decoded = verify_jwt(&key, token.as_str())?;
-        assert!(!decoded.allows_target_status(TaskStatus::Done));
-        assert!(decoded.allows_subtask_target_status(TaskStatus::Done));
-
-        let manual = McpPrincipal::for_role(
-            String::from("jti-manual"),
-            McpSubject::ManagerConversation(ConversationId::new(2)),
-            ProjectId::new("proj-1"),
-            McpRole::ManualSession,
-            String::from("Manual"),
-        );
-        let manual_token = mint_jwt(&key, &manual)?;
-        let decoded_manual = verify_jwt(&key, manual_token.as_str())?;
-        assert!(!decoded_manual.allows_target_status(TaskStatus::Done));
-        assert!(!decoded_manual.allows_subtask_target_status(TaskStatus::Done));
-        Ok(())
-    }
-}
+mod tests;

@@ -58,6 +58,7 @@ httpdate = "=1.0.3"
 hyper = "=1.13.0"
 hyper-util = "=0.1.21"
 js-sys = "=0.3.106"
+jsonwebtoken = { version = "=10.3.0", default-features = false }
 leptos = "=0.8.23"
 nix = "=0.28.0"
 percent-encoding = "=2.3.2"

@@ -41,6 +41,7 @@ pub enum MobileExtraKey {
     ArrowUp,
     End,
     PageUp,
+    Delete,
     Ctrl,
     Alt,
     ArrowLeft,
@@ -58,6 +59,7 @@ impl MobileExtraKey {
             Self::ArrowUp => Some("ArrowUp"),
             Self::End => Some("End"),
             Self::PageUp => Some("PageUp"),
+            Self::Delete => Some("Delete"),
             Self::ArrowLeft => Some("ArrowLeft"),
             Self::ArrowDown => Some("ArrowDown"),
             Self::ArrowRight => Some("ArrowRight"),
@@ -78,6 +80,7 @@ impl MobileExtraKey {
             Self::ArrowUp => "Arrow Up",
             Self::End => "End",
             Self::PageUp => "Page Up",
+            Self::Delete => "Delete",
             Self::Ctrl => "Control modifier",
             Self::Alt => "Alt modifier",
             Self::ArrowLeft => "Arrow Left",
@@ -201,19 +204,21 @@ const KEY_BASE_CLS: &str = "relative h-[44px] bg-surface hover:bg-surface-hi act
 const MOD_IDLE_CLS: &str = "relative h-[44px] bg-surface hover:bg-surface-hi active:bg-active text-text-strong text-xs font-semibold grid place-items-center cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:-outline-offset-2";
 const MOD_ACTIVE_CLS: &str = "relative h-[44px] bg-brand text-on-brand text-xs font-semibold grid place-items-center cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:-outline-offset-2";
 
-const ROW_KEYS: [MobileExtraKey; 12] = [
-    MobileExtraKey::Escape,
-    MobileExtraKey::Tab,
-    MobileExtraKey::Home,
-    MobileExtraKey::ArrowUp,
-    MobileExtraKey::End,
-    MobileExtraKey::PageUp,
-    MobileExtraKey::Ctrl,
-    MobileExtraKey::Alt,
-    MobileExtraKey::ArrowLeft,
-    MobileExtraKey::ArrowDown,
-    MobileExtraKey::ArrowRight,
-    MobileExtraKey::PageDown,
+const GRID_SLOTS: [Option<MobileExtraKey>; 14] = [
+    Some(MobileExtraKey::Escape),
+    Some(MobileExtraKey::Tab),
+    Some(MobileExtraKey::Home),
+    Some(MobileExtraKey::ArrowUp),
+    Some(MobileExtraKey::End),
+    Some(MobileExtraKey::PageUp),
+    Some(MobileExtraKey::Delete),
+    Some(MobileExtraKey::Ctrl),
+    Some(MobileExtraKey::Alt),
+    Some(MobileExtraKey::ArrowLeft),
+    Some(MobileExtraKey::ArrowDown),
+    Some(MobileExtraKey::ArrowRight),
+    Some(MobileExtraKey::PageDown),
+    None,
 ];
 
 #[component]
@@ -394,16 +399,16 @@ fn ExtraKeysGrid(
                     "pointer-events-auto"
                 };
                 format!(
-                    "absolute left-0 bottom-0 w-screen h-[90px] pt-px bg-border-strong grid grid-cols-6 gap-px origin-left [-webkit-touch-callout:none] opacity-[clamp(0,calc(1_-_var(--morph,0)_*_1.65),1)] scale-[calc(1_-_0.1_*_var(--morph,0))] {interact} {motion}"
+                    "absolute left-0 bottom-0 w-screen h-[90px] pt-px bg-border-strong grid grid-cols-7 gap-px origin-left [-webkit-touch-callout:none] opacity-[clamp(0,calc(1_-_var(--morph,0)_*_1.65),1)] scale-[calc(1_-_0.1_*_var(--morph,0))] {interact} {motion}"
                 )
             }
             on:pointerdown:capture=move |_| key_repeat.stop_for_new_press()
             on:contextmenu=|event| event.prevent_default()
         >
-            {ROW_KEYS
+            {GRID_SLOTS
                 .into_iter()
-                .map(|key| {
-                    view! {
+                .map(|slot| match slot {
+                    Some(key) => view! {
                         <ExtraKeyButton
                             key=key
                             modifiers=modifiers
@@ -411,6 +416,10 @@ fn ExtraKeysGrid(
                             key_repeat=key_repeat
                             on_press=Callback::new(move |click| on_press.run((key, click)))
                         />
+                    }
+                    .into_any(),
+                    None => {
+                        view! { <div class="h-[44px] bg-surface" aria-hidden="true" /> }.into_any()
                     }
                 })
                 .collect_view()}
@@ -681,6 +690,7 @@ fn KeyFace(key: MobileExtraKey) -> impl IntoView {
         MobileExtraKey::ArrowUp => view! { <IconArrowUp /> }.into_any(),
         MobileExtraKey::End => view! { <span>"End"</span> }.into_any(),
         MobileExtraKey::PageUp => view! { <span>"PgUp"</span> }.into_any(),
+        MobileExtraKey::Delete => view! { <span>"Del"</span> }.into_any(),
         MobileExtraKey::Ctrl => view! { <span>"Ctrl"</span> }.into_any(),
         MobileExtraKey::Alt => view! { <span>"Alt"</span> }.into_any(),
         MobileExtraKey::ArrowLeft => view! { <IconArrowLeft /> }.into_any(),

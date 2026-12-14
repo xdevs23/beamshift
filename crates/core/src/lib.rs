@@ -11,6 +11,7 @@ pub mod change;
 pub mod host_command;
 pub mod ledger;
 pub mod manager_catalog;
+pub mod manager_session;
 pub mod mcp_auth;
 pub mod project;
 pub mod store;

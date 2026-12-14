@@ -17,6 +17,7 @@ mod host_command_error;
 mod host_commands;
 mod ledger;
 mod manager_catalog;
+mod manager_sessions;
 mod migrations;
 mod worktrees;
 mod writer;

@@ -141,6 +141,12 @@ pub trait LedgerStore: Send + Sync {
         block: &NewBlock,
     ) -> Result<BlockId, Self::Error>;
 
+    /// # Errors
+    fn clear_streaming_tails(&self, id: ConversationId) -> Result<(), Self::Error>;
+
+    /// # Errors
+    fn clear_all_streaming_tails(&self) -> Result<(), Self::Error>;
+
     /// Sets how calls of `scope_key` are approved in a project.
     ///
     /// # Errors

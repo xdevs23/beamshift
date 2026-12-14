@@ -550,4 +550,16 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX idx_manager_catalog_models_order ON manager_catalog_models(harness, sort_order, model_id);",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(18),
+        name: "create_manager_sessions_table",
+        sql: "CREATE TABLE manager_sessions (
+            conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+            harness TEXT NOT NULL CHECK (harness IN ('cc', 'agy', 'pi')),
+            harness_session_id TEXT CHECK (harness_session_id IS NULL OR length(trim(harness_session_id)) > 0),
+            vm_id TEXT CHECK (vm_id IS NULL OR length(trim(vm_id)) > 0),
+            updated_at INTEGER NOT NULL
+        ) STRICT;",
+        disables_foreign_keys: false,
+    },
 ];

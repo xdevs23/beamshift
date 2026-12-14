@@ -4,6 +4,7 @@ use beamshift_core::ledger::{
     BlockKind, ConversationId, StreamId, StreamingDelta, StreamingKind, StreamingTail,
 };
 use rusqlite::{Connection, params};
+use tracing::debug;
 
 use crate::StoreError;
 use crate::ledger::LedgerError;
@@ -113,12 +114,73 @@ pub fn delete_tail(
             .into());
         }
     };
-    let _deleted = execute(
+    let deleted = execute(
         connection,
         "delete streaming tail",
         sql,
         params![conversation_id.as_i64(), stream_id.as_str()],
     )?;
+    debug!(
+        conversation_id = conversation_id.as_i64(),
+        deleted, "deleted streaming tail"
+    );
+    Ok(())
+}
+
+pub fn clear_tails(
+    connection: &Connection,
+    conversation_id: ConversationId,
+) -> Result<(), StoreError> {
+    let id = conversation_id.as_i64();
+    let text_deleted = execute(
+        connection,
+        "clear streaming text tails",
+        "DELETE FROM block_streaming_text WHERE conversation_id = ?1;",
+        params![id],
+    )?;
+    let thinking_deleted = execute(
+        connection,
+        "clear streaming thinking tails",
+        "DELETE FROM block_streaming_thinking WHERE conversation_id = ?1;",
+        params![id],
+    )?;
+    let tool_deleted = execute(
+        connection,
+        "clear streaming tool call tails",
+        "DELETE FROM block_streaming_tool_call WHERE conversation_id = ?1;",
+        params![id],
+    )?;
+    debug!(
+        conversation_id = id,
+        deleted = text_deleted + thinking_deleted + tool_deleted,
+        "cleared conversation streaming tails"
+    );
+    Ok(())
+}
+
+pub fn clear_all_tails(connection: &Connection) -> Result<(), StoreError> {
+    let text_deleted = execute(
+        connection,
+        "clear all streaming text tails",
+        "DELETE FROM block_streaming_text;",
+        [],
+    )?;
+    let thinking_deleted = execute(
+        connection,
+        "clear all streaming thinking tails",
+        "DELETE FROM block_streaming_thinking;",
+        [],
+    )?;
+    let tool_deleted = execute(
+        connection,
+        "clear all streaming tool call tails",
+        "DELETE FROM block_streaming_tool_call;",
+        [],
+    )?;
+    debug!(
+        deleted = text_deleted + thinking_deleted + tool_deleted,
+        "cleared all streaming tails"
+    );
     Ok(())
 }
 

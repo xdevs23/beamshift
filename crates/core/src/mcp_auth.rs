@@ -7,6 +7,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::board::{TaskStatus, TaskTrack, TaskWriteGuard};
+use crate::ledger::ConversationId;
 use crate::project::ProjectId;
 use crate::terminal::TabId;
 
@@ -14,6 +15,7 @@ use crate::terminal::TabId;
 pub enum McpSubject {
     Tab(TabId),
     Vm(String),
+    ManagerConversation(ConversationId),
 }
 
 impl fmt::Display for McpSubject {
@@ -21,6 +23,7 @@ impl fmt::Display for McpSubject {
         match self {
             Self::Tab(tab_id) => write!(formatter, "tab:{}", tab_id.as_str()),
             Self::Vm(vm_id) => write!(formatter, "vm:{vm_id}"),
+            Self::ManagerConversation(conv_id) => write!(formatter, "manager:{}", conv_id.as_i64()),
         }
     }
 }
@@ -47,6 +50,11 @@ impl FromStr for McpSubject {
         }
         if let Some(vm_id) = raw.strip_prefix("vm:").filter(|id| !id.trim().is_empty()) {
             return Ok(Self::Vm(vm_id.to_owned()));
+        }
+        if let Some(raw_id) = raw.strip_prefix("manager:")
+            && let Ok(id) = raw_id.parse::<i64>()
+        {
+            return Ok(Self::ManagerConversation(ConversationId::new(id)));
         }
         Err(McpSubjectParseError {
             raw: raw.to_owned(),

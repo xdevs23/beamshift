@@ -276,6 +276,17 @@ impl LedgerStore for SqliteStore {
         })
     }
 
+    fn clear_streaming_tails(&self, id: ConversationId) -> Result<(), Self::Error> {
+        self.transact(move |tx| {
+            ensure_conversation_exists(tx, id)?;
+            streaming::clear_tails(tx, id)
+        })
+    }
+
+    fn clear_all_streaming_tails(&self) -> Result<(), Self::Error> {
+        self.transact(|tx| streaming::clear_all_tails(tx))
+    }
+
     fn set_standing_grant(
         &self,
         project_id: &ProjectId,
@@ -532,7 +543,7 @@ fn query_conversation(
         })
 }
 
-fn ensure_conversation_exists(
+pub(crate) fn ensure_conversation_exists(
     connection: &Connection,
     id: ConversationId,
 ) -> Result<(), StoreError> {

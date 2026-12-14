@@ -826,8 +826,13 @@ impl ClaudeSessionActor {
             if line.trim().is_empty() {
                 continue;
             }
-            let incoming: ClaudeIncoming = serde_json::from_str(&line)
-                .map_err(|source| DriverError::Deserialize { source })?;
+            let incoming: ClaudeIncoming = match serde_json::from_str(&line) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    warn!(error = %err, "ignoring non-json claude stdout line during compact");
+                    continue;
+                }
+            };
             if let Some(sid) = incoming.session_id {
                 self.update_session_id(sid, None);
             }
@@ -844,7 +849,8 @@ impl ClaudeSessionActor {
                 if !text.trim().is_empty() && !text.contains("<local-command-stdout>") {
                     compact_summary = text;
                 }
-            } else if incoming.kind == "stream_event"
+            } else if saw_compact_boundary
+                && incoming.kind == "stream_event"
                 && let Some(event) = incoming.event
                 && event.kind == "content_block_delta"
                 && let Some(delta) = event.delta

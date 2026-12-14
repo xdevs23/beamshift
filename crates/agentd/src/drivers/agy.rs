@@ -379,6 +379,12 @@ async fn rpc_call<P: Serialize>(
         }
         let incoming: JsonRpcIncoming =
             serde_json::from_str(&line).map_err(|source| DriverError::Deserialize { source })?;
+        if incoming.method.is_some() {
+            if incoming.id.is_some() {
+                reply_server_request(child, incoming)?;
+            }
+            continue;
+        }
         if incoming.id.as_ref().and_then(Value::as_u64) == Some(id) {
             if let Some(error) = incoming.error {
                 return Err(DriverError::Protocol {
@@ -386,9 +392,6 @@ async fn rpc_call<P: Serialize>(
                 });
             }
             return Ok(incoming.result.unwrap_or(Value::Null));
-        }
-        if incoming.method.is_some() && incoming.id.is_some() {
-            reply_server_request(child, incoming)?;
         }
     }
 }
@@ -1253,6 +1256,31 @@ impl AgySessionActor {
                     continue;
                 }
             };
+            if let Some(method) = incoming.method.as_deref() {
+                if incoming.id.is_some() {
+                    reply_compact_server_request(&self.child, incoming)?;
+                } else if method == "session/update"
+                    && let Some(params) = incoming.params
+                {
+                    match serde_json::from_value::<SessionUpdateParams>(params) {
+                        Ok(parsed) => match parsed.update.session_update.as_str() {
+                            "agent_message_chunk" => {
+                                if let Some(text) = extract_chunk_text(parsed.update.content) {
+                                    summary.push_str(&text);
+                                }
+                            }
+                            "tool_call" => {
+                                summary.clear();
+                            }
+                            _ => {}
+                        },
+                        Err(err) => {
+                            debug!(error = %err, "ignoring unrecognized agy session/update during compact");
+                        }
+                    }
+                }
+                continue;
+            }
             if incoming.id.as_ref().and_then(Value::as_u64) == Some(rpc_id) {
                 if let Some(error) = incoming.error {
                     return Err(DriverError::Protocol {
@@ -1279,28 +1307,6 @@ impl AgySessionActor {
                     });
                 }
                 return Ok(summary);
-            }
-            if incoming.method.is_some() && incoming.id.is_some() {
-                reply_compact_server_request(&self.child, incoming)?;
-            } else if incoming.method.as_deref() == Some("session/update")
-                && let Some(params) = incoming.params
-            {
-                match serde_json::from_value::<SessionUpdateParams>(params) {
-                    Ok(parsed) => match parsed.update.session_update.as_str() {
-                        "agent_message_chunk" => {
-                            if let Some(text) = extract_chunk_text(parsed.update.content) {
-                                summary.push_str(&text);
-                            }
-                        }
-                        "tool_call" => {
-                            summary.clear();
-                        }
-                        _ => {}
-                    },
-                    Err(err) => {
-                        debug!(error = %err, "ignoring unrecognized agy session/update during compact");
-                    }
-                }
             }
         }
     }

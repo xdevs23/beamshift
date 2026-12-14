@@ -286,6 +286,11 @@ enum WorkerStep {
     Command(SessionWorkerCommand),
 }
 
+enum WorkerFlow {
+    Continue,
+    Disconnect,
+}
+
 enum CommandOutcome {
     Completed,
     Disconnected,
@@ -731,111 +736,170 @@ fn enqueue_session_command(
     }
 }
 
-async fn run_session_worker(
-    mut rx: mpsc::UnboundedReceiver<SessionWorkerCommand>,
-    mut close_rx: mpsc::UnboundedReceiver<CloseCommand>,
+struct SessionWorker {
+    rx: mpsc::UnboundedReceiver<SessionWorkerCommand>,
+    close_rx: mpsc::UnboundedReceiver<CloseCommand>,
     registry: Arc<DriverRegistry>,
     outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
     active_sender: ActiveSessionSender,
-    mut cancel_rx: watch::Receiver<bool>,
-) {
-    let mut active_session: Option<LiveSessionHandle> = None;
-    let mut pending_cmd: Option<SessionWorkerCommand> = None;
-    let mut interrupted_in_flight = false;
+    cancel_rx: watch::Receiver<bool>,
+    active_session: Option<LiveSessionHandle>,
+    pending_cmd: Option<SessionWorkerCommand>,
+    interrupted_in_flight: bool,
+}
 
-    loop {
-        let step = if *cancel_rx.borrow() {
+impl SessionWorker {
+    async fn run(mut self) {
+        loop {
+            let flow = match self.next_step().await {
+                WorkerStep::Disconnect => WorkerFlow::Disconnect,
+                WorkerStep::Close(close_cmd) => self.run_idle_close(close_cmd).await,
+                WorkerStep::Command(cmd) => self.run_command(cmd).await,
+            };
+            if matches!(flow, WorkerFlow::Disconnect) {
+                break;
+            }
+        }
+
+        *lock_unpoison(&self.active_sender) = None;
+        if let Some(session) = self.active_session.take() {
+            if self.interrupted_in_flight {
+                session.abort_and_join().await;
+            } else if let Err(err) = session.close().await {
+                warn!(error = %err, "failed to close active session on disconnect");
+            }
+        }
+    }
+
+    async fn next_step(&mut self) -> WorkerStep {
+        if *self.cancel_rx.borrow() {
             WorkerStep::Disconnect
-        } else if let Ok(close_cmd) = close_rx.try_recv() {
+        } else if let Ok(close_cmd) = self.close_rx.try_recv() {
             WorkerStep::Close(close_cmd)
-        } else if let Some(cmd) = pending_cmd.take() {
+        } else if let Some(cmd) = self.pending_cmd.take() {
             WorkerStep::Command(cmd)
         } else {
             tokio::select! {
                 biased;
-                () = wait_cancelled(&mut cancel_rx) => WorkerStep::Disconnect,
-                Some(close_cmd) = close_rx.recv() => WorkerStep::Close(close_cmd),
-                cmd = rx.recv() => match cmd {
+                () = wait_cancelled(&mut self.cancel_rx) => WorkerStep::Disconnect,
+                Some(close_cmd) = self.close_rx.recv() => WorkerStep::Close(close_cmd),
+                cmd = self.rx.recv() => match cmd {
                     Some(cmd) => WorkerStep::Command(cmd),
                     None => WorkerStep::Disconnect,
                 },
             }
-        };
-        match step {
-            WorkerStep::Disconnect => break,
-            WorkerStep::Close(close_cmd) => {
-                drain_stale_commands(close_cmd.seq, &mut pending_cmd, &mut rx, &outbound_tx);
-                let disconnected = tokio::select! {
-                    biased;
-                    () = wait_cancelled(&mut cancel_rx) => true,
-                    () = handle_close_session(
-                        close_cmd.request_id,
-                        &outbound_tx,
-                        &active_sender,
-                        &mut active_session,
-                    ) => false,
-                };
-                if disconnected {
-                    break;
-                }
-            }
-            WorkerStep::Command(cmd) => {
-                let interrupted_req_id = cmd.request_id().to_owned();
-                let outcome = tokio::select! {
-                    biased;
-                    () = wait_cancelled(&mut cancel_rx) => CommandOutcome::Disconnected,
-                    Some(close_cmd) = close_rx.recv() => CommandOutcome::CloseRequested(close_cmd),
-                    () = process_session_command(
-                        cmd,
-                        &registry,
-                        &outbound_tx,
-                        &active_sender,
-                        &mut active_session,
-                    ) => CommandOutcome::Completed,
-                };
-                match outcome {
-                    CommandOutcome::Completed => {}
-                    CommandOutcome::Disconnected => {
-                        interrupted_in_flight = true;
-                        break;
-                    }
-                    CommandOutcome::CloseRequested(close_cmd) => {
-                        emit_command_error(
-                            &outbound_tx,
-                            interrupted_req_id,
-                            AgentErrorCode::SessionNotActive,
-                            "session closed before command completed".to_owned(),
-                        );
-                        *lock_unpoison(&active_sender) = None;
-                        if let Some(session) = active_session.take() {
-                            session.abort_and_join().await;
-                        }
-                        drain_stale_commands(
-                            close_cmd.seq,
-                            &mut pending_cmd,
-                            &mut rx,
-                            &outbound_tx,
-                        );
-                        emit_event(
-                            &outbound_tx,
-                            AgentdToHost::SessionClosed {
-                                request_id: close_cmd.request_id,
-                            },
-                        );
-                    }
-                }
-            }
         }
     }
 
-    *lock_unpoison(&active_sender) = None;
-    if let Some(session) = active_session.take() {
-        if interrupted_in_flight {
-            session.abort_and_join().await;
-        } else if let Err(err) = session.close().await {
-            warn!(error = %err, "failed to close active session on disconnect");
+    async fn run_idle_close(&mut self, close_cmd: CloseCommand) -> WorkerFlow {
+        drain_stale_commands(
+            close_cmd.seq,
+            &mut self.pending_cmd,
+            &mut self.rx,
+            &self.outbound_tx,
+        );
+        tokio::select! {
+            biased;
+            () = wait_cancelled(&mut self.cancel_rx) => WorkerFlow::Disconnect,
+            () = handle_close_session(
+                close_cmd.request_id,
+                &self.outbound_tx,
+                &self.active_sender,
+                &mut self.active_session,
+            ) => WorkerFlow::Continue,
         }
     }
+
+    async fn run_command(&mut self, cmd: SessionWorkerCommand) -> WorkerFlow {
+        if let Ok(close_cmd) = self.close_rx.try_recv() {
+            if close_cmd.seq < cmd.seq() {
+                self.pending_cmd = Some(cmd);
+            } else {
+                emit_command_error(
+                    &self.outbound_tx,
+                    cmd.request_id().to_owned(),
+                    AgentErrorCode::SessionNotActive,
+                    "session closed before command completed".to_owned(),
+                );
+            }
+            return self.run_idle_close(close_cmd).await;
+        }
+        let cmd_seq = cmd.seq();
+        let interrupted_req_id = cmd.request_id().to_owned();
+        let outcome = tokio::select! {
+            biased;
+            () = wait_cancelled(&mut self.cancel_rx) => CommandOutcome::Disconnected,
+            Some(close_cmd) = self.close_rx.recv() => CommandOutcome::CloseRequested(close_cmd),
+            () = process_session_command(
+                cmd,
+                &self.registry,
+                &self.outbound_tx,
+                &self.active_sender,
+                &mut self.active_session,
+            ) => CommandOutcome::Completed,
+        };
+        match outcome {
+            CommandOutcome::Completed => WorkerFlow::Continue,
+            CommandOutcome::Disconnected => {
+                self.interrupted_in_flight = true;
+                WorkerFlow::Disconnect
+            }
+            CommandOutcome::CloseRequested(close_cmd) => {
+                if close_cmd.seq <= cmd_seq {
+                    warn!(
+                        close_seq = close_cmd.seq,
+                        cmd_seq, "close command sequence did not follow in-flight command"
+                    );
+                }
+                emit_command_error(
+                    &self.outbound_tx,
+                    interrupted_req_id,
+                    AgentErrorCode::SessionNotActive,
+                    "session closed before command completed".to_owned(),
+                );
+                *lock_unpoison(&self.active_sender) = None;
+                if let Some(session) = self.active_session.take() {
+                    session.abort_and_join().await;
+                }
+                drain_stale_commands(
+                    close_cmd.seq,
+                    &mut self.pending_cmd,
+                    &mut self.rx,
+                    &self.outbound_tx,
+                );
+                emit_event(
+                    &self.outbound_tx,
+                    AgentdToHost::SessionClosed {
+                        request_id: close_cmd.request_id,
+                    },
+                );
+                WorkerFlow::Continue
+            }
+        }
+    }
+}
+
+async fn run_session_worker(
+    rx: mpsc::UnboundedReceiver<SessionWorkerCommand>,
+    close_rx: mpsc::UnboundedReceiver<CloseCommand>,
+    registry: Arc<DriverRegistry>,
+    outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
+    active_sender: ActiveSessionSender,
+    cancel_rx: watch::Receiver<bool>,
+) {
+    SessionWorker {
+        rx,
+        close_rx,
+        registry,
+        outbound_tx,
+        active_sender,
+        cancel_rx,
+        active_session: None,
+        pending_cmd: None,
+        interrupted_in_flight: false,
+    }
+    .run()
+    .await;
 }
 
 fn drain_stale_commands(

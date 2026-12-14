@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use beamshift_actor::lock_unpoison;
 use beamshift_contracts::{
     HostCpuVitals, HostDiskVitals, HostMemoryVitals, HostNetworkVitals, HostSystemPill,
     HostVitalsSnapshot, VitalsHistoryPoint, VitalsSourceWire,
@@ -1161,10 +1162,4 @@ fn rate_per_second(delta: u64, elapsed: Duration) -> u64 {
     }
     let scaled = u128::from(delta).saturating_mul(1000) / elapsed_ms;
     u64::try_from(scaled).unwrap_or(u64::MAX)
-}
-
-fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

@@ -6,9 +6,8 @@ use std::fmt;
 use std::hash::Hash;
 use std::sync::Mutex;
 
+use beamshift_actor::with_locked;
 use tokio::sync::mpsc;
-
-use crate::locked::with_locked;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SendMode {

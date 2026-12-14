@@ -8,12 +8,13 @@ use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::{Config as TermConfig, TermMode};
+use beamshift_actor::lock_unpoison;
 use beamshift_core::terminal::TabId;
 use tracing::warn;
 
+use crate::SessionHandle;
 use crate::host_memory::HostMemoryMonitor;
 use crate::runtime_tabs::RuntimeTabs;
-use crate::{SessionHandle, lock_unpoison};
 
 const MAX_SCREEN_ROWS: usize = u16::MAX as usize;
 pub(crate) const UNBOUNDED_SCROLLBACK: usize = (i32::MAX as usize) - MAX_SCREEN_ROWS;

@@ -11,11 +11,9 @@ use std::path::{Component, Path, PathBuf};
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::{Mode, SFlag, fchmod, fstat, mkdirat};
-use nix::unistd::{SysconfVar, close, sysconf};
+use nix::unistd::{SysconfVar, close, mkdir, sysconf};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
-
-use crate::private_files::{PreviousAccess, create_private_dir};
 
 #[derive(Debug)]
 pub enum ConfinedOpenError {
@@ -137,20 +135,7 @@ pub fn copy_dir_confined(
         Err(errno) => return Err(io::Error::from(errno)),
     };
 
-    let previous = create_private_dir(dst_root)?;
-    if let PreviousAccess::Shared { mode } = previous {
-        debug!(
-            path = %dst_root.display(),
-            mode = format_args!("{mode:#o}"),
-            "tightened permissions on copied manager session directory"
-        );
-    }
-
-    let dst_root_fd = open_guarded(
-        dst_root,
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-    )
-    .map_err(io::Error::from)?;
+    let dst_root_fd = prepare_private_dst_root(dst_root)?;
 
     let mut pending_dirs = vec![PathBuf::new()];
     let mut copy_buf = vec![0_u8; copy_chunk_size()];
@@ -200,6 +185,36 @@ pub fn copy_dir_confined(
         "copied confined directory"
     );
     Ok(())
+}
+
+fn prepare_private_dst_root(dst_root: &Path) -> Result<GuardedFd, io::Error> {
+    if let Some(parent) = dst_root.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    match mkdir(dst_root, Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(errno) => return Err(io::Error::from(errno)),
+    }
+    let dst_root_fd = open_guarded(
+        dst_root,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+    )
+    .map_err(io::Error::from)?;
+    let stat = fstat(dst_root_fd.raw()).map_err(io::Error::from)?;
+    let mode_bits = Mode::from_bits_truncate(stat.st_mode);
+    if mode_bits != Mode::S_IRWXU {
+        fchmod(dst_root_fd.raw(), Mode::S_IRWXU).map_err(io::Error::from)?;
+        if mode_bits.intersects(Mode::S_IRWXG | Mode::S_IRWXO) {
+            debug!(
+                path = %dst_root.display(),
+                mode = format_args!("{:#o}", mode_bits.bits()),
+                "tightened permissions on confined destination directory"
+            );
+        }
+    }
+    Ok(dst_root_fd)
 }
 
 enum DirFdRef<'a> {
@@ -329,7 +344,10 @@ fn copy_chunk_size() -> usize {
 }
 
 fn cancelled_io_error() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "session copy cancelled")
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "confined directory copy cancelled",
+    )
 }
 
 fn open_guarded(path: &Path, flags: OFlag) -> nix::Result<GuardedFd> {

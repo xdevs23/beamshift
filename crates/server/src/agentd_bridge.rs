@@ -13,6 +13,7 @@ use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{
     AGENT_PROTOCOL_VERSION, AgentErrorCode, AgentdClientConfig, AgentdToHost, AgentdToken,
     DiscoveredHarness, HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd, StartSessionSpec,
@@ -36,7 +37,6 @@ use crate::file_share::generate_token;
 use crate::manager_catalog::{harness_to_catalog, wire_to_effort};
 use crate::private_files::{PreviousAccess, create_private_dir, write_private_file_atomic};
 use crate::routes::ServerContext;
-use crate::unpoison::lock_unpoison;
 use crate::vm_files::extract_bearer_token;
 
 const VM_AGENTD_CONFIG_FILE_NAME: &str = "beamshift-agentd.json";

@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use beamshift_actor::with_locked;
 use beamshift_core::ledger::{
     Block, BlockId, CasOutcome, Conversation, ConversationId, CursorAdvance, LedgerStore,
     ObservedState,
@@ -15,7 +16,6 @@ use tokio::task::{self, JoinError};
 use crate::agency::WorkRequest;
 use crate::agency::queue::queued_state;
 use crate::agency::ratchet::{self, CursorPosition, RatchetPlan};
-use crate::locked::with_locked;
 use crate::reactivity::{ReadSignal, WriteSignal, create_signal};
 
 pub struct SessionActor<S> {

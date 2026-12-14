@@ -2,11 +2,14 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/actor",
     "crates/agent-protocol",
     "crates/agentd",
+    "crates/confined-fs",
     "crates/core",
     "crates/contracts",
     "crates/clipboard-shim",
+    "crates/http-range",
     "crates/ledger",
     "crates/store",
     "crates/host-memory",
@@ -24,10 +27,13 @@ edition = "2024"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
+beamshift-actor = { path = "crates/actor" }
 beamshift-agent-protocol = { path = "crates/agent-protocol" }
+beamshift-confined-fs = { path = "crates/confined-fs" }
 beamshift-core = { path = "crates/core" }
 beamshift-clipboard-shim = { path = "crates/clipboard-shim" }
 beamshift-contracts = { path = "crates/contracts" }
+beamshift-http-range = { path = "crates/http-range" }
 beamshift-ledger = { path = "crates/ledger" }
 beamshift-store = { path = "crates/store" }
 beamshift-host-memory = { path = "crates/host-memory" }

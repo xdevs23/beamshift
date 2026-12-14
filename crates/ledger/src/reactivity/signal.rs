@@ -2,7 +2,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::locked::with_locked;
+use beamshift_actor::with_locked;
+
 use crate::reactivity::scope::{Subscribers, in_reactive_scope, wake_all};
 
 struct SignalState<T> {

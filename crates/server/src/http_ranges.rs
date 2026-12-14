@@ -6,11 +6,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::header::{ETAG, HeaderName, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, RANGE};
 use axum::http::{HeaderMap, HeaderValue, Method};
-use beamshift_clipboard_shim::http_range::{
+use beamshift_http_range::{
     ByteRangeSpec, etag_matches_if_none_match, format_etag, is_valid_strong_etag, parse_range_value,
 };
 
-pub(crate) use beamshift_clipboard_shim::http_range::{
+pub(crate) use beamshift_http_range::{
     ConditionalRange, RangeResolution, ResolvedRange, unsatisfiable_content_range,
 };
 

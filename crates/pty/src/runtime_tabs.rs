@@ -3,10 +3,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use beamshift_actor::lock_unpoison;
 use beamshift_core::terminal::TabId;
 use tracing::{debug, warn};
 
-use crate::{PtyError, SessionHandle, lock_unpoison};
+use crate::{PtyError, SessionHandle};
 
 const CANCELLED_UNOPENED_IDS_KEPT: usize = 256;
 

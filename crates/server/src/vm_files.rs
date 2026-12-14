@@ -11,6 +11,7 @@ use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use beamshift_actor::lock_unpoison;
 use futures_util::StreamExt;
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -24,7 +25,6 @@ use crate::http_ranges::{
     ConditionalRange, FileRequestConditions, FileValidators, RangeResolution, ResolvedRange,
 };
 use crate::routes::ServerContext;
-use crate::unpoison::lock_unpoison;
 
 mod stat;
 mod telemetry;

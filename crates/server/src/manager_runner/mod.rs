@@ -12,6 +12,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
+use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::HarnessTurnEvent;
 use beamshift_contracts::ManagerHarnessId;
 use beamshift_core::change::ChangeTopic;
@@ -38,7 +39,6 @@ use uuid::Uuid;
 use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
 use crate::bus::ChangeHub;
 use crate::manager_vm::{ManagerVmLease, ManagerVmLeaseError, ManagerVmPool};
-use crate::unpoison::lock_unpoison;
 
 use error::ManagerRunnerError;
 use events::CANCELLED_TOOL_ERROR;

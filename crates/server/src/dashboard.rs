@@ -14,6 +14,7 @@ use axum::http::header::{HOST, ORIGIN};
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use beamshift_actor::lock_unpoison;
 use beamshift_contracts::{
     DashboardSnapshot, VmHealthStatusWire, VmObservabilityRecord, WorkspaceAttentionSummary,
 };
@@ -29,7 +30,6 @@ use tracing::{debug, error, warn};
 
 use crate::routes::ServerContext;
 use crate::scratch::ProjectRoots;
-use crate::unpoison::lock_unpoison;
 use crate::vm_files::TelemetryProbeOutcome;
 use crate::vms::{self, RunningVmRecord};
 use vitals::{

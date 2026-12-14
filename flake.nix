@@ -22,13 +22,16 @@
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
 
       workspaceCrates = [
+        "actor"
         "agent-protocol"
         "agentd"
         "clipboard-shim"
+        "confined-fs"
         "contracts"
         "core"
         "daemon"
         "host-memory"
+        "http-range"
         "icon-tools"
         "ledger"
         "pty"
@@ -40,10 +43,13 @@
 
       cleanWorkspaceArtifacts = ''
         for pkg in \
+          beamshift_actor beamshift-actor \
           beamshift_agent_protocol beamshift-agent-protocol \
           beamshift_agentd beamshift-agentd \
+          beamshift_confined_fs beamshift-confined-fs \
           beamshift_core beamshift-core \
           beamshift_contracts beamshift-contracts \
+          beamshift_http_range beamshift-http-range \
           beamshift_ledger beamshift-ledger \
           beamshift_store beamshift-store \
           beamshift_host_memory beamshift-host-memory \
@@ -199,7 +205,7 @@
       agentdSrcFor = pkgs:
         let
           fs = pkgs.lib.fileset;
-          realCrates = [ "contracts" "agent-protocol" "agentd" ];
+          realCrates = [ "actor" "contracts" "agent-protocol" "agentd" ];
           realAgentdCrates = fs.toSource {
             root = ./.;
             fileset = fs.unions ([

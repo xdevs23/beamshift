@@ -4,11 +4,10 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+use beamshift_confined_fs::copy_dir_confined;
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
-
-use crate::confined_fs::copy_dir_confined;
 
 pub(super) async fn copy_session_dir(
     src: PathBuf,

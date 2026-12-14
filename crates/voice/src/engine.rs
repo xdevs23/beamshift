@@ -5,10 +5,11 @@ use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use beamshift_actor::lock_unpoison;
 use sherpa_onnx::{
     OnlineModelConfig, OnlineRecognizer, OnlineRecognizerConfig, OnlineStream,
     OnlineTransducerModelConfig,
@@ -199,13 +200,9 @@ struct RecognizerCache {
     last_used: Instant,
 }
 
-fn lock_cache(cache: &Mutex<RecognizerCache>) -> MutexGuard<'_, RecognizerCache> {
-    cache.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn release_idle_recognizer(cache: &Mutex<RecognizerCache>) {
     let released = {
-        let mut state = lock_cache(cache);
+        let mut state = lock_unpoison(cache);
         let idle = state.recognizer.is_some()
             && state.active_sessions == 0
             && state.last_used.elapsed() >= IDLE_BEFORE_RELEASE;
@@ -227,7 +224,7 @@ pub struct RecognizerLease {
 
 impl RecognizerLease {
     fn from_cache(cache: &Arc<Mutex<RecognizerCache>>) -> Option<Self> {
-        let mut state = lock_cache(cache);
+        let mut state = lock_unpoison(cache);
         let recognizer = Arc::clone(state.recognizer.as_ref()?);
         state.active_sessions += 1;
         Some(Self {
@@ -238,7 +235,7 @@ impl RecognizerLease {
 
     fn cache_new(cache: &Arc<Mutex<RecognizerCache>>, recognizer: OnlineRecognizer) -> Self {
         let recognizer = Arc::new(recognizer);
-        let mut state = lock_cache(cache);
+        let mut state = lock_unpoison(cache);
         state.recognizer = Some(Arc::clone(&recognizer));
         state.active_sessions += 1;
         state.last_used = Instant::now();
@@ -269,7 +266,7 @@ impl RecognizerLease {
 
 impl Drop for RecognizerLease {
     fn drop(&mut self) {
-        let mut state = lock_cache(&self.cache);
+        let mut state = lock_unpoison(&self.cache);
         state.active_sessions = state.active_sessions.saturating_sub(1);
         state.last_used = Instant::now();
     }

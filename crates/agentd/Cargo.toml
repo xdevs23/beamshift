@@ -10,6 +10,7 @@ name = "beamshift-agentd"
 path = "src/main.rs"
 
 [dependencies]
+beamshift-actor.workspace = true
 beamshift-agent-protocol.workspace = true
 beamshift-contracts.workspace = true
 clap = { workspace = true, features = ["derive"] }

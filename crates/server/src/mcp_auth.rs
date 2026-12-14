@@ -12,6 +12,7 @@ use std::sync::Mutex;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use beamshift_actor::lock_unpoison;
 use beamshift_core::board::{TaskStatus, TaskTrack};
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
@@ -26,7 +27,6 @@ use uuid::Uuid;
 use crate::private_files::{
     PreviousAccess, create_private_dir, read_private_file, write_private_file_atomic,
 };
-use crate::unpoison::lock_unpoison;
 
 const SIGNING_KEY_FILE_NAME: &str = "mcp-signing-key";
 const VM_MCP_CONFIG_FILE_NAME: &str = "beamshift-mcp.json";

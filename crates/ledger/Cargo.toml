@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+beamshift-actor.workspace = true
 beamshift-core.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
 tracing.workspace = true

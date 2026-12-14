@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
+use beamshift_actor::lock_unpoison;
 use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionStore, VmId};
 use beamshift_core::project::ProjectId;
@@ -34,7 +35,6 @@ use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
 use crate::dashboard::{HostMemorySample, read_host_memory_sample};
 use crate::mcp_auth::{McpAuthError, McpTokenBroker};
 use crate::private_files::{PreviousAccess, create_private_dir};
-use crate::unpoison::lock_unpoison;
 use crate::vms;
 
 pub use catalog_discovery::CatalogRefreshError;

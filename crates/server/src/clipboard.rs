@@ -15,6 +15,7 @@ use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use beamshift_actor::lock_unpoison;
 use beamshift_contracts::{
     CLIPBOARD_STAGE_ID_HEADER, CLIPBOARD_STAGE_MODE_HEADER, ClipboardOp, ClipboardReplyStatus,
     ClipboardStageMode, UnknownClipboardStageMode,
@@ -1322,10 +1323,4 @@ fn ensure_private_dir(dir: &Path) {
     if let Err(err) = create_private_dir(dir) {
         warn!(path = %dir.display(), %err, "failed to create clipboard runtime dir");
     }
-}
-
-fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

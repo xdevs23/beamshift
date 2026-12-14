@@ -3,9 +3,10 @@
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use beamshift_actor::lock_unpoison;
 use bzip2::read::MultiBzDecoder;
 use sha2::{Digest, Sha256};
 use tar::EntryType;
@@ -158,7 +159,7 @@ impl ModelStore {
         &self,
         server_shutdown: &CancellationToken,
     ) -> watch::Receiver<DownloadState> {
-        let mut active = lock_download(&self.active_download);
+        let mut active = lock_unpoison(&self.active_download);
         if let Some(download) = active.as_ref().filter(|download| {
             !download.task.is_finished()
                 || matches!(*download.state.borrow(), DownloadState::Finished(Ok(_)))
@@ -235,7 +236,7 @@ impl ModelStore {
     }
 
     pub(crate) fn invalidate_model_dir(&self) -> Result<(), ModelStoreError> {
-        let mut active = lock_download(&self.active_download);
+        let mut active = lock_unpoison(&self.active_download);
         if active
             .as_ref()
             .is_some_and(|download| download.task.is_finished())
@@ -251,12 +252,6 @@ impl ModelStore {
         self.install_changes.send_replace(());
         Ok(())
     }
-}
-
-fn lock_download(
-    slot: &Mutex<Option<ActiveDownload>>,
-) -> std::sync::MutexGuard<'_, Option<ActiveDownload>> {
-    slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 struct DownloadJob {

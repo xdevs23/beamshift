@@ -17,12 +17,14 @@ path = "src/bin/beamshift_authorize.rs"
 axum = { workspace = true, features = ["ws"] }
 base64.workspace = true
 clap = { workspace = true, features = ["derive"] }
+beamshift-actor.workspace = true
 beamshift-agent-protocol.workspace = true
-beamshift-clipboard-shim.workspace = true
+beamshift-confined-fs.workspace = true
 beamshift-contracts.workspace = true
 beamshift-core.workspace = true
 beamshift-daemon.workspace = true
 beamshift-host-memory.workspace = true
+beamshift-http-range.workspace = true
 beamshift-ledger.workspace = true
 beamshift-pty.workspace = true
 beamshift-store.workspace = true

@@ -2,8 +2,9 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
+use beamshift_actor::lock_unpoison;
 use beamshift_contracts::ScratchSummary;
 use beamshift_core::project::ProjectStore;
 use beamshift_core::terminal::{ScratchSession, TabMeta, TabOwner};
@@ -137,8 +138,4 @@ fn active_vm_paths(project_roots: &ProjectRoots) -> HashSet<PathBuf> {
         .into_iter()
         .filter_map(|vm| vm.project_path.map(PathBuf::from))
         .collect()
-}
-
-fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

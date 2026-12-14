@@ -5,7 +5,7 @@ use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -17,6 +17,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use beamshift_actor::lock_unpoison;
 use beamshift_contracts::{ApiErrorResponse, CreateFileShareLinkRequest, FileShareLinkResponse};
 use beamshift_core::project::{ProjectSourceKind, ProjectStore};
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner};
@@ -615,10 +616,6 @@ pub(crate) fn generate_token() -> Result<String, getrandom::Error> {
 
 fn prune_expired(grants: &mut HashMap<String, SharedFileGrant>, now: Instant) {
     grants.retain(|_, grant| now <= grant.expires_at);
-}
-
-fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn sanitize_share_filename(raw: &str) -> String {

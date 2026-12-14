@@ -7,10 +7,9 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Mutex;
 use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
 
+use beamshift_actor::with_locked;
 use tokio::sync::mpsc;
 use tracing::warn;
-
-use crate::locked::with_locked;
 
 // Product decision: a sink that falls up to this many events behind replays them on attach; one
 // further behind gets `AttachOutcome::Gapped` and refreshes in full.

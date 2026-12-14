@@ -2,8 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
+use beamshift_actor::lock_unpoison;
 use beamshift_core::terminal::{ScratchSession, TabId};
 use tracing::warn;
 
@@ -31,7 +32,7 @@ pub struct OpeningObservation {
 
 impl OpeningTabs {
     pub fn begin(self: &Arc<Self>, tab_id: TabId) -> OpeningTab {
-        let mut state = self.lock_state();
+        let mut state = lock_unpoison(&self.state);
         if state.observers > 0 && !state.observed_tabs.insert(tab_id.clone()) {
             warn!(tab = %tab_id, "opening a terminal tab whose ID was already seen");
         }
@@ -50,7 +51,7 @@ impl OpeningTabs {
     }
 
     pub fn observe(self: &Arc<Self>) -> OpeningObservation {
-        let mut state = self.lock_state();
+        let mut state = lock_unpoison(&self.state);
         let OpeningState {
             scratch_dir_by_tab,
             observers,
@@ -71,7 +72,7 @@ impl OpeningTabs {
         tab_id: &TabId,
         create: impl FnOnce() -> Result<ScratchSession, E>,
     ) -> Result<ScratchSession, E> {
-        let mut state = self.lock_state();
+        let mut state = lock_unpoison(&self.state);
         let session = create()?;
         if state.observers > 0 && !state.observed_scratch_dirs.insert(session.dir.clone()) {
             warn!(path = %session.dir.display(), "created a scratch folder that was already seen");
@@ -81,10 +82,6 @@ impl OpeningTabs {
         }
         drop(state);
         Ok(session)
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, OpeningState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -100,9 +97,7 @@ impl OpeningTab {
 
 impl Drop for OpeningTab {
     fn drop(&mut self) {
-        if self
-            .tabs
-            .lock_state()
+        if lock_unpoison(&self.tabs.state)
             .scratch_dir_by_tab
             .remove(&self.tab_id)
             .is_none()
@@ -114,17 +109,21 @@ impl Drop for OpeningTab {
 
 impl OpeningObservation {
     pub fn covers_tab(&self, tab_id: &TabId) -> bool {
-        self.tabs.lock_state().observed_tabs.contains(tab_id)
+        lock_unpoison(&self.tabs.state)
+            .observed_tabs
+            .contains(tab_id)
     }
 
     pub fn covers_scratch_dir(&self, dir: &Path) -> bool {
-        self.tabs.lock_state().observed_scratch_dirs.contains(dir)
+        lock_unpoison(&self.tabs.state)
+            .observed_scratch_dirs
+            .contains(dir)
     }
 }
 
 impl Drop for OpeningObservation {
     fn drop(&mut self) {
-        let mut state = self.tabs.lock_state();
+        let mut state = lock_unpoison(&self.tabs.state);
         state.observers = state.observers.saturating_sub(1);
         if state.observers == 0 {
             state.observed_tabs.clear();

@@ -7,7 +7,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use beamshift_clipboard_shim::{OpenRegularFileError, open_regular_file};
+use beamshift_confined_fs::{
+    ConfinedOpenError, OpenRegularFileError, open_confined_regular_file, open_regular_file,
+};
 use beamshift_core::board::{BoardStore, TaskId};
 use beamshift_core::board_draft::{
     BoardDraftRejection, DraftKind, MAX_DRAFT_FILE_PATH_CHARS, NewBoardDraft,
@@ -20,7 +22,6 @@ use serde_json::Value;
 use tokio::task;
 use tokio::time::timeout;
 
-use crate::confined_fs::{ConfinedOpenError, open_confined_regular_file};
 use crate::draft_storage::{
     self, AsyncDraftWriter, DraftCopyError, DraftFileGuard, DraftStreamWriteError,
     MAX_DRAFT_FILE_BYTES, ManagedDraftName, extract_allowed_extension,

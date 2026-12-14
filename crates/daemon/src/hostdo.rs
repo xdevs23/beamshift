@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use beamshift_actor::lock_unpoison;
 use beamshift_core::host_command::{HostCommandDecision, HostCommandId, NewHostCommandRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -124,7 +125,7 @@ impl HostdoQueue {
     }
 
     pub fn attach_snapshot(&self, attach_seq: u64) -> Vec<NewHostCommandRequest> {
-        let state = self.lock_state();
+        let state = lock_unpoison(&self.state);
         if !self.relay.is_server_attached(attach_seq) {
             return Vec::new();
         }
@@ -140,7 +141,7 @@ impl HostdoQueue {
     }
 
     pub fn on_server_detached(&self) {
-        let state = self.lock_state();
+        let state = lock_unpoison(&self.state);
         if self.relay.has_attached_server() {
             return;
         }
@@ -150,14 +151,14 @@ impl HostdoQueue {
     }
 
     pub fn resolve(&self, id: &HostCommandId, decision: HostCommandDecision) -> bool {
-        let Some(entry) = self.lock_state().entries.remove(id) else {
+        let Some(entry) = lock_unpoison(&self.state).entries.remove(id) else {
             return false;
         };
         entry.decision.send(decision).is_ok()
     }
 
     fn enqueue(&self, request: NewHostCommandRequest) -> WaitingRequest {
-        let mut state = self.lock_state();
+        let mut state = lock_unpoison(&self.state);
         state.last_seq += 1;
         let seq = state.last_seq;
         let initial_status = if self
@@ -189,15 +190,11 @@ impl HostdoQueue {
     }
 
     fn cancel(&self, id: &HostCommandId) {
-        let mut state = self.lock_state();
+        let mut state = lock_unpoison(&self.state);
         if state.entries.remove(id).is_some() {
             self.relay.relay_host_command_cancelled(id);
             info!(%id, "host command request cancelled");
         }
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, HostdoQueueState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

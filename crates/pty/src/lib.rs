@@ -25,6 +25,7 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::{ClipboardType, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+use beamshift_actor::lock_unpoison;
 use beamshift_contracts::{ClipboardOp, TermRow, TermServerMessage};
 use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
 use beamshift_core::project::ProjectId;
@@ -1261,12 +1262,6 @@ fn sorted_tab_metas(handles: &[Arc<SessionHandle>]) -> Vec<TabMeta> {
             .then_with(|| left.id.cmp(&right.id))
     });
     metas
-}
-
-fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn unix_millis_now() -> Result<i64, PtyError> {

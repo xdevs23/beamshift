@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
+use beamshift_actor::with_locked;
 use beamshift_core::change::ChangeTopic;
 use beamshift_ledger::reactivity::ChangeLog;
 use rusqlite::Connection;
@@ -65,7 +66,7 @@ pub fn install_change_hooks(
                     warn!(table, rowid, "SQLite reported a row change of unknown kind");
                     return;
                 };
-                with_changes(&staged, |changes| {
+                with_locked(&staged, |changes| {
                     changes.push(TableChange {
                         action,
                         table: table.to_owned(),
@@ -82,7 +83,7 @@ pub fn install_change_hooks(
     let committed = Arc::clone(&uncommitted);
     connection
         .commit_hook(Some(move || {
-            let changes = with_changes(&committed, std::mem::take);
+            let changes = with_locked(&committed, std::mem::take);
             log.extend(&changes);
             false
         }))
@@ -92,18 +93,11 @@ pub fn install_change_hooks(
         })?;
 
     connection
-        .rollback_hook(Some(move || with_changes(&uncommitted, Vec::clear)))
+        .rollback_hook(Some(move || with_locked(&uncommitted, Vec::clear)))
         .map_err(|source| WriterError::InstallHook {
             hook: "rollback_hook",
             source,
         })
-}
-
-fn with_changes<R>(
-    changes: &Mutex<Vec<TableChange>>,
-    work: impl FnOnce(&mut Vec<TableChange>) -> R,
-) -> R {
-    work(&mut changes.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 const fn row_action(action: Action) -> Option<RowAction> {

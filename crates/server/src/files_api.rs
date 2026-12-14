@@ -16,7 +16,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use beamshift_clipboard_shim::OpenRegularFileError;
+use beamshift_confined_fs::OpenRegularFileError;
 use beamshift_contracts::{
     CheckPathsRequest, CheckPathsResponse, MAX_CHECK_PATH_BYTES, MAX_CHECK_PATHS_BATCH,
     MAX_CHECK_PATHS_TOTAL_BYTES, ResolvedPathEntry,
@@ -115,7 +115,7 @@ pub async fn open_project_file(
 
 async fn open_regular_file(path: PathBuf) -> Result<(File, fs::Metadata), OpenRegularFileError> {
     let (file, meta) =
-        task::spawn_blocking(move || beamshift_clipboard_shim::open_regular_file(&path, false))
+        task::spawn_blocking(move || beamshift_confined_fs::open_regular_file(&path, false))
             .await
             .map_err(|err| OpenRegularFileError::Io(io::Error::other(err)))??;
     Ok((File::from_std(file), meta))

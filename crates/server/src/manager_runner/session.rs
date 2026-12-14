@@ -2,6 +2,7 @@
 
 use std::error::Error;
 
+use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::StartSessionSpec;
 use beamshift_contracts::ManagerHarnessId;
 use beamshift_core::ledger::ConversationId;
@@ -14,7 +15,6 @@ use uuid::Uuid;
 use crate::agentd_bridge::AgentdBridgeError;
 use crate::manager_catalog::catalog_to_harness;
 use crate::manager_vm::ManagerVmLease;
-use crate::unpoison::lock_unpoison;
 
 use super::error::ManagerRunnerError;
 use super::prompt::{

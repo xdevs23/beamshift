@@ -2,8 +2,9 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
+use beamshift_actor::lock_unpoison;
 use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
 use beamshift_core::host_command::HostCommandId;
 use beamshift_core::terminal::{TabId, TabMeta};
@@ -60,7 +61,7 @@ pub struct ServerEventRelay {
 
 impl ServerEventRelay {
     pub fn attach_server(&self, server_id: String) -> ServerAttach {
-        let mut state = self.lock_state();
+        let mut state = lock_unpoison(&self.state);
         if state.replaced_server_ids.contains(&server_id) {
             return ServerAttach::AlreadyReplaced;
         }
@@ -91,7 +92,7 @@ impl ServerEventRelay {
     }
 
     pub fn detach_server(&self, attach_seq: u64) -> bool {
-        let mut state = self.lock_state();
+        let mut state = lock_unpoison(&self.state);
         if state
             .attached
             .as_ref()
@@ -103,14 +104,14 @@ impl ServerEventRelay {
     }
 
     pub fn is_server_attached(&self, attach_seq: u64) -> bool {
-        self.lock_state()
+        lock_unpoison(&self.state)
             .attached
             .as_ref()
             .is_some_and(|server| server.attach_seq == attach_seq)
     }
 
     pub fn has_attached_server(&self) -> bool {
-        self.lock_state().attached.is_some()
+        lock_unpoison(&self.state).attached.is_some()
     }
 
     pub fn relay_host_command_pending(&self, request: HostCommandRequestWire) -> bool {
@@ -130,7 +131,7 @@ impl ServerEventRelay {
     }
 
     fn relay(&self, event: ServerEvent) -> bool {
-        let mut state = self.lock_state();
+        let mut state = lock_unpoison(&self.state);
         let delivery = match state.attached.as_ref() {
             Some(server) => server.events.try_send(event),
             None => return false,
@@ -154,10 +155,6 @@ impl ServerEventRelay {
                 false
             }
         }
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, RelayState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

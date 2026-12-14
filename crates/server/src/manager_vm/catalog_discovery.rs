@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{DiscoveredHarness, HarnessDiscoveryError};
 use beamshift_core::manager_session::VmId;
 use tokio::process::Child;
@@ -18,7 +19,6 @@ use tracing::{debug, error, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, DISCOVERY_PREFIX, persist_catalog_updates};
-use crate::unpoison::lock_unpoison;
 use crate::vms;
 
 use super::{

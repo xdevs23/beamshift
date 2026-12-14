@@ -3,7 +3,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::locked::with_locked;
+use beamshift_actor::with_locked;
+
 use crate::reactivity::scope::{Subscribers, wake_all};
 
 struct ConsumerSlot<T> {

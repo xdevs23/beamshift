@@ -10,6 +10,7 @@ name = "beamshift-daemon"
 path = "src/main.rs"
 
 [dependencies]
+beamshift-actor.workspace = true
 beamshift-contracts.workspace = true
 beamshift-core.workspace = true
 beamshift-pty.workspace = true

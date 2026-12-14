@@ -781,16 +781,8 @@ impl ManagerVmPool {
     }
 
     async fn sweep_stale_credentials(&self) {
-        let mcp_auth = Arc::clone(&self.mcp_auth);
-        let agentd = Arc::clone(&self.agentd);
-        if let Err(err) = task::spawn_blocking(move || {
-            mcp_auth.sweep_stale_manager_files();
-            agentd.sweep_stale_runtime_files();
-        })
-        .await
-        {
-            warn!(%err, "startup manager credential sweep task ended abnormally");
-        }
+        self.mcp_auth.sweep_stale_manager_files().await;
+        self.agentd.sweep_stale_runtime_files().await;
     }
 
     pub fn spawn_hostdo_deny_socket(&self) -> Result<task::JoinHandle<()>, ManagerVmError> {
@@ -1196,26 +1188,27 @@ impl ManagerVmPool {
     ) -> Result<(PathBuf, PathBuf), ManagerVmLeaseError> {
         let workspace_dir = workspace_dir.to_path_buf();
         let session_dir = session_dir.to_path_buf();
-        let project_id = project_id.clone();
-        let mcp_auth = Arc::clone(&self.mcp_auth);
-        let agentd = Arc::clone(&self.agentd);
         task::spawn_blocking(move || {
             prepare_private_directory(&workspace_dir)?;
             prepare_private_directory(&session_dir)?;
-            let mcp_host_file = mcp_auth
-                .provision_manager_conversation(conv_id, &project_id)
-                .map_err(|source| ManagerVmLeaseError::ProvisionMcp { source })?;
-            let agentd_host_file = match agentd.provision_conversation(conv_id) {
-                Ok(path) => path,
-                Err(source) => {
-                    mcp_auth.revoke_manager_conversation(conv_id);
-                    return Err(ManagerVmLeaseError::ProvisionAgentd { source });
-                }
-            };
-            Ok((mcp_host_file, agentd_host_file))
+            Ok::<_, ManagerVmLeaseError>(())
         })
         .await
-        .map_err(|source| ManagerVmLeaseError::BlockingTask { source })?
+        .map_err(|source| ManagerVmLeaseError::BlockingTask { source })??;
+
+        let mcp_host_file = self
+            .mcp_auth
+            .provision_manager_conversation(conv_id, project_id)
+            .await
+            .map_err(|source| ManagerVmLeaseError::ProvisionMcp { source })?;
+        let agentd_host_file = match self.agentd.provision_conversation(conv_id).await {
+            Ok(path) => path,
+            Err(source) => {
+                self.mcp_auth.revoke_manager_conversation(conv_id).await;
+                return Err(ManagerVmLeaseError::ProvisionAgentd { source });
+            }
+        };
+        Ok((mcp_host_file, agentd_host_file))
     }
 
     pub(super) fn spawn_vm_launcher(
@@ -1314,20 +1307,8 @@ impl ManagerVmPool {
             );
         }
 
-        let agentd = Arc::clone(&self.agentd);
-        let mcp_auth = Arc::clone(&self.mcp_auth);
-        if let Err(err) = task::spawn_blocking(move || {
-            agentd.revoke_conversation(conv_id);
-            mcp_auth.revoke_manager_conversation(conv_id);
-        })
-        .await
-        {
-            error!(
-                conversation_id = conv_id.as_i64(),
-                %err,
-                "manager conversation credential revocation task ended abnormally"
-            );
-        }
+        self.agentd.revoke_conversation(conv_id).await;
+        self.mcp_auth.revoke_manager_conversation(conv_id).await;
 
         let workspace_dir = self.workspace_dir(conv_id);
         let discovered_vm_ids = match task::spawn_blocking(move || {

@@ -40,6 +40,7 @@ use crate::clipboard::{self, ClipboardBroker};
 use crate::dashboard::{self, DashboardHub};
 use crate::file_share::{self, FileShareBroker};
 use crate::files_api;
+use crate::guest_credentials::GuestCredentials;
 use crate::harness_consent_api;
 use crate::hostdo_api;
 use crate::local_attachments::LocalAttachmentStore;
@@ -67,6 +68,7 @@ pub struct ServerContext {
     pub host_command_tasks: TaskTracker,
     pub scratch_cleanup: Arc<ScratchCleanup>,
     pub bus: Arc<ChangeHub>,
+    pub guest_credentials: Arc<GuestCredentials>,
     pub clipboard: Arc<ClipboardBroker>,
     pub mcp_auth: Arc<McpTokenBroker>,
     pub agentd: Arc<AgentdBroker>,

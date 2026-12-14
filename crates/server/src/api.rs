@@ -917,15 +917,8 @@ pub async fn stop_vm(
         .stop_vm(&valid_id)
         .await
         .map_err(|err| ApiError::from_daemon(&err))?;
-    let mcp_auth = Arc::clone(&context.mcp_auth);
-    let agentd = Arc::clone(&context.agentd);
-    let revoked_vm = valid_id;
-    task::spawn_blocking(move || {
-        mcp_auth.revoke_vm(&revoked_vm);
-        agentd.revoke_vm(&revoked_vm);
-    })
-    .await
-    .map_err(|_| ApiError::internal("VM stop task failed"))?;
+    context.mcp_auth.revoke_vm(&valid_id).await;
+    context.agentd.revoke_vm(&valid_id).await;
     let deleted_scratch = match scratch_dir {
         Some(dir) => {
             let scratch_cleanup = Arc::clone(&context.scratch_cleanup);

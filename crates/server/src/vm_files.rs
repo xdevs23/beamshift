@@ -25,6 +25,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::clipboard::ClipboardBroker;
+use crate::guest_credentials::tokens_equal;
 use crate::http_ranges::{
     ConditionalRange, FileRequestConditions, FileValidators, RangeResolution, ResolvedRange,
 };
@@ -680,7 +681,7 @@ fn authorize_pending_entry<T>(
     expected_token: impl FnOnce(&T) -> &str,
 ) -> Result<(), StatusCode> {
     let entry = map.get(request_id).ok_or(StatusCode::FORBIDDEN)?;
-    if ClipboardBroker::tokens_equal(expected_token(entry), presented_token) {
+    if tokens_equal(expected_token(entry), presented_token) {
         Ok(())
     } else {
         Err(StatusCode::FORBIDDEN)

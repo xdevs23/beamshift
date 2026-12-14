@@ -6,7 +6,7 @@ use std::sync::Arc;
 use beamshift_core::mcp_auth::McpRole;
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{
-    ClipboardLifecycle, LaunchSpec, ScratchSession, TabId, TabMeta, TabOwner, TerminalSize,
+    LaunchSpec, ScratchSession, TabId, TabMeta, TabOwner, TerminalSize,
 };
 use beamshift_daemon_protocol::client::DaemonClientError;
 use beamshift_daemon_protocol::protocol::{DaemonErrorWire, HostFileWire};
@@ -14,11 +14,8 @@ use tokio::task;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::agentd_bridge::AgentdBroker;
 use crate::api::ApiError;
-use crate::clipboard::ClipboardBroker;
 use crate::harness_consent_api::ensure_entrypoint_allowed_async;
-use crate::mcp_auth::McpTokenBroker;
 use crate::opening_tabs::OpeningTab;
 use crate::routes::ServerContext;
 use crate::scratch;
@@ -125,17 +122,17 @@ async fn open_reserved_tab(
     {
         Ok(opened) => {
             if let Some(credentials) = attached {
-                bind_attached_vm_credentials(context, &opened.id, credentials).await?;
+                bind_attached_vm_credentials(context, &opened.id, credentials).await;
             }
             Ok(opened)
         }
         Err(err) => {
             match &err {
                 DaemonClientError::Daemon(DaemonErrorWire::DuplicateTabId { .. }) => {}
-                DaemonClientError::Daemon(_) => release_tab_credentials(context, tab_id).await?,
+                DaemonClientError::Daemon(_) => release_tab_credentials(context, &tab_id).await,
                 _ => {
                     close_ambiguously_opened_tab(context, &tab_id).await;
-                    release_tab_credentials(context, tab_id).await?;
+                    release_tab_credentials(context, &tab_id).await;
                 }
             }
             Err(ApiError::from_daemon(&err))
@@ -177,60 +174,36 @@ async fn provision_tab_host_files(
     else {
         return Ok(Vec::new());
     };
-    let provisioned_tab = tab_id.clone();
-    let clipboard = with_clipboard(&context.clipboard, move |clipboard| {
-        clipboard.provision_tab(&provisioned_tab)
-    })
-    .await?;
-    let provisioned_tab = tab_id.clone();
-    let agentd = match with_agentd(&context.agentd, move |agentd| {
-        agentd.provision_tab(&provisioned_tab)
-    })
-    .await
-    {
-        Ok(Ok(path)) => Some(path),
-        Ok(Err(err)) => {
+    let clipboard = context.clipboard.provision_tab(tab_id).await;
+    let agentd = match context.agentd.provision_tab(tab_id).await {
+        Ok(path) => Some(path),
+        Err(err) => {
             error!(
                 tab = %tab_id,
                 error = &err as &dyn Error,
                 "failed to provision agentd credentials for VM"
             );
-            release_tab_credentials(context, tab_id.clone()).await?;
+            release_tab_credentials(context, tab_id).await;
             return Err(ApiError::internal("failed to provision agentd credentials"));
-        }
-        Err(err) => {
-            release_tab_credentials(context, tab_id.clone()).await?;
-            return Err(err);
         }
     };
     let mcp = match owner {
         TabOwner::Project(project_id) => {
-            let provisioned_tab = tab_id.clone();
-            let provisioned_project = project_id.clone();
             let author_label = entrypoint.clone().unwrap_or_else(|| label.clone());
-            match with_mcp_auth(&context.mcp_auth, move |mcp_auth| {
-                mcp_auth.provision_tab(
-                    &provisioned_tab,
-                    &provisioned_project,
-                    McpRole::ManualSession,
-                    author_label,
-                )
-            })
-            .await
+            match context
+                .mcp_auth
+                .provision_tab(tab_id, project_id, McpRole::ManualSession, author_label)
+                .await
             {
-                Ok(Ok(path)) => Some(path),
-                Ok(Err(err)) => {
+                Ok(path) => Some(path),
+                Err(err) => {
                     error!(
                         tab = %tab_id,
                         error = &err as &dyn Error,
                         "failed to provision MCP credentials for project VM"
                     );
-                    release_tab_credentials(context, tab_id.clone()).await?;
+                    release_tab_credentials(context, tab_id).await;
                     return Err(ApiError::internal("failed to provision MCP credentials"));
-                }
-                Err(err) => {
-                    release_tab_credentials(context, tab_id.clone()).await?;
-                    return Err(err);
                 }
             }
         }
@@ -243,41 +216,27 @@ async fn bind_attached_vm_credentials(
     context: &ServerContext,
     tab_id: &TabId,
     credentials: AttachedVmCredentials,
-) -> Result<(), ApiError> {
-    let bound_tab = tab_id.clone();
-    let vm_id = credentials.vm_id.clone();
-    with_clipboard(&context.clipboard, move |clipboard| {
-        clipboard.bind_vm(&bound_tab, &vm_id);
-    })
-    .await?;
-    let bound_tab = tab_id.clone();
-    let agentd_vm_id = credentials.vm_id.clone();
-    with_agentd(&context.agentd, move |agentd| {
-        agentd.bind_vm(&bound_tab, &agentd_vm_id);
-    })
-    .await?;
-    if let Some((project_id, author_label)) = credentials.project_mcp {
-        let bound_tab = tab_id.clone();
-        let vm_id = credentials.vm_id;
-        let outcome = with_mcp_auth(&context.mcp_auth, move |mcp_auth| {
-            mcp_auth.attach_vm(
-                &bound_tab,
-                &vm_id,
+) {
+    context.clipboard.bind_vm(tab_id, &credentials.vm_id).await;
+    context.agentd.bind_vm(tab_id, &credentials.vm_id).await;
+    if let Some((project_id, author_label)) = credentials.project_mcp
+        && let Err(err) = context
+            .mcp_auth
+            .attach_vm(
+                tab_id,
+                &credentials.vm_id,
                 &project_id,
                 McpRole::ManualSession,
                 author_label,
             )
-        })
-        .await?;
-        if let Err(err) = outcome {
-            warn!(
-                tab = %tab_id,
-                error = &err as &dyn Error,
-                "failed to attach MCP credentials to reattached project VM"
-            );
-        }
+            .await
+    {
+        warn!(
+            tab = %tab_id,
+            error = &err as &dyn Error,
+            "failed to attach MCP credentials to reattached project VM"
+        );
     }
-    Ok(())
 }
 
 async fn close_ambiguously_opened_tab(context: &ServerContext, tab_id: &TabId) {
@@ -294,49 +253,12 @@ async fn close_ambiguously_opened_tab(context: &ServerContext, tab_id: &TabId) {
     }
 }
 
-async fn release_tab_credentials(context: &ServerContext, tab_id: TabId) -> Result<(), ApiError> {
-    let clipboard = Arc::clone(&context.clipboard);
-    let mcp_auth = Arc::clone(&context.mcp_auth);
-    let agentd = Arc::clone(&context.agentd);
-    task::spawn_blocking(move || {
-        clipboard.release_tab(&tab_id);
-        mcp_auth.release_tab(&tab_id);
-        agentd.release_tab(&tab_id);
-    })
-    .await
-    .map_err(|_| ApiError::internal("tab credential cleanup task failed"))
+async fn release_tab_credentials(context: &ServerContext, tab_id: &TabId) {
+    context.clipboard.release_tab(tab_id).await;
+    context.mcp_auth.release_tab(tab_id).await;
+    context.agentd.release_tab(tab_id).await;
 }
 
 fn new_tab_id() -> TabId {
     TabId::new(Uuid::new_v4().to_string())
-}
-
-async fn with_clipboard<T: Send + 'static>(
-    clipboard: &Arc<ClipboardBroker>,
-    work: impl FnOnce(&ClipboardBroker) -> T + Send + 'static,
-) -> Result<T, ApiError> {
-    let clipboard = Arc::clone(clipboard);
-    task::spawn_blocking(move || work(&clipboard))
-        .await
-        .map_err(|_| ApiError::internal("clipboard credential task failed"))
-}
-
-async fn with_mcp_auth<T: Send + 'static>(
-    mcp_auth: &Arc<McpTokenBroker>,
-    work: impl FnOnce(&McpTokenBroker) -> T + Send + 'static,
-) -> Result<T, ApiError> {
-    let mcp_auth = Arc::clone(mcp_auth);
-    task::spawn_blocking(move || work(&mcp_auth))
-        .await
-        .map_err(|_| ApiError::internal("MCP credential task failed"))
-}
-
-async fn with_agentd<T: Send + 'static>(
-    agentd: &Arc<AgentdBroker>,
-    work: impl FnOnce(&AgentdBroker) -> T + Send + 'static,
-) -> Result<T, ApiError> {
-    let agentd = Arc::clone(agentd);
-    task::spawn_blocking(move || work(&agentd))
-        .await
-        .map_err(|_| ApiError::internal("agentd credential task failed"))
 }

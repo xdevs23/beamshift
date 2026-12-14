@@ -2,9 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
-use std::ffi::OsStr;
 use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -15,24 +13,25 @@ use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner, TabState};
-use beamshift_guest_wire::{MCP_CONFIG_FILE_NAME, McpBridgeConfig};
+use beamshift_guest_wire::McpBridgeConfig;
 use jsonwebtoken::errors::ErrorKind as JwtErrorKind;
 use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use tokio::task;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::guest_credentials::{
+    CredentialOwner, GuestCredentialsError, GuestCredentialsHandle, GuestService,
+};
 use crate::private_files::{
     PreviousAccess, create_private_dir, read_private_file, write_private_file_atomic,
 };
 
 const SIGNING_KEY_FILE_NAME: &str = "mcp-signing-key";
-const HOST_FILE_PREFIX: &str = "tab-";
-const MANAGER_HOST_FILE_PREFIX: &str = "manager-";
-const HOST_FILE_SUFFIX: &str = ".json";
 const JWT_ISSUER: &str = "beamshift";
 const JWT_TYP_JWT: &str = "JWT";
 const SIGNING_KEY_LEN: usize = 32;
@@ -61,15 +60,13 @@ impl fmt::Debug for SignedMcpToken {
 
 #[derive(Debug)]
 pub enum McpAuthError {
-    CreateRuntimeDir { path: PathBuf, source: io::Error },
     ReadSigningKey { path: PathBuf, source: io::Error },
     WriteSigningKey { path: PathBuf, source: io::Error },
     InvalidSigningKey { path: PathBuf },
     RandomKey { source: getrandom::Error },
     EncodeToken { source: jsonwebtoken::errors::Error },
     EncodeConfig { source: serde_json::Error },
-    WriteHostFile { path: PathBuf, source: io::Error },
-    VmRuntimeDirMissing { vm_id: String },
+    Credentials(GuestCredentialsError),
     InvalidTokenFormat,
     InvalidSignature,
     InvalidHeader,
@@ -80,13 +77,6 @@ pub enum McpAuthError {
 impl fmt::Display for McpAuthError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::CreateRuntimeDir { path, .. } => {
-                write!(
-                    formatter,
-                    "failed to create MCP runtime directory {}",
-                    path.display()
-                )
-            }
             Self::ReadSigningKey { path, .. } => {
                 write!(
                     formatter,
@@ -107,16 +97,7 @@ impl fmt::Display for McpAuthError {
             Self::RandomKey { .. } => formatter.write_str("failed to generate MCP signing key"),
             Self::EncodeToken { .. } => formatter.write_str("failed to encode MCP JWT"),
             Self::EncodeConfig { .. } => formatter.write_str("failed to encode MCP config"),
-            Self::WriteHostFile { path, .. } => {
-                write!(
-                    formatter,
-                    "failed to write MCP credential file {}",
-                    path.display()
-                )
-            }
-            Self::VmRuntimeDirMissing { vm_id } => {
-                write!(formatter, "VM runtime directory unavailable for {vm_id}")
-            }
+            Self::Credentials(err) => write!(formatter, "MCP credential storage failed: {err}"),
             Self::InvalidTokenFormat => formatter.write_str("invalid MCP token format"),
             Self::InvalidSignature => formatter.write_str("invalid MCP token signature"),
             Self::InvalidHeader => formatter.write_str("invalid MCP token header"),
@@ -129,15 +110,14 @@ impl fmt::Display for McpAuthError {
 impl Error for McpAuthError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::CreateRuntimeDir { source, .. }
-            | Self::ReadSigningKey { source, .. }
-            | Self::WriteSigningKey { source, .. }
-            | Self::WriteHostFile { source, .. } => Some(source),
+            Self::ReadSigningKey { source, .. } | Self::WriteSigningKey { source, .. } => {
+                Some(source)
+            }
             Self::RandomKey { source } => Some(source),
             Self::EncodeToken { source } => Some(source),
             Self::EncodeConfig { source } => Some(source),
+            Self::Credentials(source) => Some(source),
             Self::InvalidSigningKey { .. }
-            | Self::VmRuntimeDirMissing { .. }
             | Self::InvalidTokenFormat
             | Self::InvalidSignature
             | Self::InvalidHeader
@@ -206,7 +186,6 @@ struct ActiveSession {
     role: McpRole,
     active_tab: Option<TabId>,
     vm_id: Option<String>,
-    host_file: Option<PathBuf>,
 }
 
 struct PendingProjectTab {
@@ -231,15 +210,12 @@ impl SessionRegistry {
         subject: McpSubject,
         role: McpRole,
         project_id: ProjectId,
-        host_file: Option<PathBuf>,
-    ) -> Option<PathBuf> {
+    ) {
         self.forget_pending_project_tab(tab_id);
-        let mut stale_file = None;
         if let Some(replaced_jti) = self.jti_by_tab.insert(tab_id.clone(), jti.clone())
             && replaced_jti != jti
-            && let Some(old_session) = self.by_jti.remove(&replaced_jti)
+            && self.by_jti.remove(&replaced_jti).is_some()
         {
-            stale_file = old_session.host_file;
             self.jti_by_vm
                 .retain(|_, bound_jti| bound_jti != &replaced_jti);
         }
@@ -249,15 +225,10 @@ impl SessionRegistry {
             role,
             active_tab: Some(tab_id.clone()),
             vm_id: None,
-            host_file,
         };
-        if let Some(previous) = self.by_jti.insert(jti, session) {
+        if self.by_jti.insert(jti, session).is_some() {
             warn!(tab = %tab_id, "replaced an existing MCP session binding");
-            if stale_file.is_none() {
-                stale_file = previous.host_file;
-            }
         }
-        stale_file
     }
 
     fn register_vm_session(
@@ -268,26 +239,19 @@ impl SessionRegistry {
         subject: McpSubject,
         role: McpRole,
         project_id: ProjectId,
-    ) -> Vec<PathBuf> {
+    ) {
         self.forget_pending_project_tab(tab_id);
-        let mut stale_files = Vec::new();
         if let Some(prev_vm_jti) = self.jti_by_vm.insert(vm_id.to_owned(), jti.clone())
             && prev_vm_jti != jti
-            && let Some(old) = self.by_jti.remove(&prev_vm_jti)
+            && self.by_jti.remove(&prev_vm_jti).is_some()
         {
-            if let Some(path) = old.host_file {
-                stale_files.push(path);
-            }
             self.jti_by_tab
                 .retain(|_, bound_jti| bound_jti != &prev_vm_jti);
         }
         if let Some(prev_tab_jti) = self.jti_by_tab.insert(tab_id.clone(), jti.clone())
             && prev_tab_jti != jti
-            && let Some(old) = self.by_jti.remove(&prev_tab_jti)
+            && self.by_jti.remove(&prev_tab_jti).is_some()
         {
-            if let Some(path) = old.host_file {
-                stale_files.push(path);
-            }
             self.jti_by_vm
                 .retain(|_, bound_jti| bound_jti != &prev_tab_jti);
         }
@@ -297,22 +261,20 @@ impl SessionRegistry {
             role,
             active_tab: Some(tab_id.clone()),
             vm_id: Some(vm_id.to_owned()),
-            host_file: None,
         };
-        if let Some(previous) = self.by_jti.insert(jti, session)
-            && let Some(path) = previous.host_file
-        {
-            stale_files.push(path);
+        if self.by_jti.insert(jti, session).is_some() {
+            warn!(tab = %tab_id, %vm_id, "replaced an existing MCP VM session binding");
         }
-        stale_files
     }
 
-    fn revoke_vm(&mut self, vm_id: &str) -> Option<PathBuf> {
-        let jti = self.jti_by_vm.remove(vm_id)?;
+    fn revoke_vm(&mut self, vm_id: &str) {
+        let Some(jti) = self.jti_by_vm.remove(vm_id) else {
+            return;
+        };
         self.jti_by_tab.retain(|_, bound_jti| bound_jti != &jti);
-        self.by_jti
-            .remove(&jti)
-            .and_then(|mut session| session.host_file.take())
+        if self.by_jti.remove(&jti).is_none() {
+            debug!(%vm_id, "MCP VM session already removed");
+        }
     }
 
     fn register_manager_conversation(
@@ -322,14 +284,15 @@ impl SessionRegistry {
         subject: McpSubject,
         role: McpRole,
         project_id: ProjectId,
-        host_file: PathBuf,
-    ) -> Option<PathBuf> {
-        let mut stale_file = None;
+    ) {
         if let Some(replaced_jti) = self.jti_by_manager.insert(conv_id, jti.clone())
             && replaced_jti != jti
-            && let Some(old_session) = self.by_jti.remove(&replaced_jti)
+            && self.by_jti.remove(&replaced_jti).is_some()
         {
-            stale_file = old_session.host_file;
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "replaced previous MCP manager session"
+            );
         }
         let session = ActiveSession {
             project_id,
@@ -337,25 +300,25 @@ impl SessionRegistry {
             role,
             active_tab: None,
             vm_id: None,
-            host_file: Some(host_file),
         };
-        if let Some(previous) = self.by_jti.insert(jti, session) {
+        if self.by_jti.insert(jti, session).is_some() {
             warn!(
                 conversation_id = conv_id.as_i64(),
                 "replaced an existing MCP manager session binding"
             );
-            if stale_file.is_none() {
-                stale_file = previous.host_file;
-            }
         }
-        stale_file
     }
 
-    fn revoke_manager_conversation(&mut self, conv_id: ConversationId) -> Option<PathBuf> {
-        let jti = self.jti_by_manager.remove(&conv_id)?;
-        self.by_jti
-            .remove(&jti)
-            .and_then(|mut session| session.host_file.take())
+    fn revoke_manager_conversation(&mut self, conv_id: ConversationId) {
+        let Some(jti) = self.jti_by_manager.remove(&conv_id) else {
+            return;
+        };
+        if self.by_jti.remove(&jti).is_none() {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "MCP manager session already removed"
+            );
+        }
     }
 
     fn remember_pending_project_tab(
@@ -414,15 +377,6 @@ impl SessionRegistry {
                     .as_deref()
                     .is_some_and(|vm_id| live_vm_ids.contains(vm_id))
         });
-        for session in self.by_jti.values_mut() {
-            if session
-                .active_tab
-                .as_ref()
-                .is_some_and(|tab_id| stale_tabs.contains(tab_id))
-            {
-                session.host_file = None;
-            }
-        }
         let by_jti = &self.by_jti;
         self.jti_by_vm.retain(|_, jti| by_jti.contains_key(jti));
     }
@@ -440,32 +394,27 @@ impl SessionRegistry {
 
 pub struct McpTokenBroker {
     mcp_url: String,
-    runtime_dir: PathBuf,
     signing_key: McpSigningKey,
+    credentials: GuestCredentialsHandle,
     registry: Mutex<SessionRegistry>,
 }
 
 impl McpTokenBroker {
+    #[must_use]
     pub fn new(
         mcp_url: String,
-        runtime_dir: PathBuf,
         signing_key: McpSigningKey,
-    ) -> Result<Self, McpAuthError> {
-        let previous_access =
-            create_private_dir(&runtime_dir).map_err(|source| McpAuthError::CreateRuntimeDir {
-                path: runtime_dir.clone(),
-                source,
-            })?;
-        warn_if_access_was_shared(&runtime_dir, &previous_access);
-        Ok(Self {
+        credentials: GuestCredentialsHandle,
+    ) -> Self {
+        Self {
             mcp_url,
-            runtime_dir,
             signing_key,
+            credentials,
             registry: Mutex::new(SessionRegistry::default()),
-        })
+        }
     }
 
-    pub fn provision_tab(
+    pub async fn provision_tab(
         &self,
         tab_id: &TabId,
         project_id: &ProjectId,
@@ -482,36 +431,21 @@ impl McpTokenBroker {
             author_label,
         );
         let token = mint_jwt(&self.signing_key, &principal)?;
-        let file_path = self.host_file_path(tab_id);
         let payload = encode_config_json(&self.mcp_url, &token)?;
-
-        let stale_file = {
-            let mut reg = lock_unpoison(&self.registry);
-            write_private_file_atomic(&file_path, payload.as_bytes()).map_err(|source| {
-                McpAuthError::WriteHostFile {
-                    path: file_path.clone(),
-                    source,
-                }
-            })?;
-            reg.register_tab(
-                tab_id,
-                jti,
-                subject,
-                role,
-                project_id.clone(),
-                Some(file_path.clone()),
+        let file_path = self
+            .credentials
+            .provision_host_file(
+                GuestService::Mcp,
+                CredentialOwner::Tab(tab_id.clone()),
+                payload,
             )
-        };
-        if let Some(old_path) = stale_file
-            && old_path != file_path
-        {
-            remove_host_file(&old_path);
-        }
-
+            .await
+            .map_err(McpAuthError::Credentials)?;
+        lock_unpoison(&self.registry).register_tab(tab_id, jti, subject, role, project_id.clone());
         Ok(file_path)
     }
 
-    pub fn provision_manager_conversation(
+    pub async fn provision_manager_conversation(
         &self,
         conv_id: ConversationId,
         project_id: &ProjectId,
@@ -527,37 +461,28 @@ impl McpTokenBroker {
             String::from("Project Manager"),
         );
         let token = mint_jwt(&self.signing_key, &principal)?;
-        let file_path = self.manager_host_file_path(conv_id);
         let payload = encode_config_json(&self.mcp_url, &token)?;
-
-        let stale_file = {
-            let mut reg = lock_unpoison(&self.registry);
-            write_private_file_atomic(&file_path, payload.as_bytes()).map_err(|source| {
-                McpAuthError::WriteHostFile {
-                    path: file_path.clone(),
-                    source,
-                }
-            })?;
-            reg.register_manager_conversation(
-                conv_id,
-                jti,
-                subject,
-                role,
-                project_id.clone(),
-                file_path.clone(),
+        let file_path = self
+            .credentials
+            .provision_host_file(
+                GuestService::Mcp,
+                CredentialOwner::ManagerConversation(conv_id),
+                payload,
             )
-        };
-        if let Some(old_path) = stale_file
-            && old_path != file_path
-        {
-            remove_host_file(&old_path);
-        }
-
+            .await
+            .map_err(McpAuthError::Credentials)?;
+        lock_unpoison(&self.registry).register_manager_conversation(
+            conv_id,
+            jti,
+            subject,
+            role,
+            project_id.clone(),
+        );
         Ok(file_path)
     }
 
-    pub fn bind_vm(&self, tab_id: &TabId, vm_id: &str) {
-        let pending = {
+    pub async fn bind_vm(&self, tab_id: &TabId, vm_id: &str) {
+        let (bound_existing, pending) = {
             let mut reg = lock_unpoison(&self.registry);
             if let Some(jti) = reg.jti_by_tab.get(tab_id).cloned() {
                 reg.forget_pending_project_tab(tab_id);
@@ -569,9 +494,8 @@ impl McpTokenBroker {
                 {
                     reg.forget_unreferenced();
                 }
-                return;
-            }
-            if let Some(jti) = reg.jti_by_vm.get(vm_id).cloned() {
+                (true, None)
+            } else if let Some(jti) = reg.jti_by_vm.get(vm_id).cloned() {
                 reg.forget_pending_project_tab(tab_id);
                 if let Some(session) = reg.by_jti.get_mut(&jti) {
                     session.active_tab = Some(tab_id.clone());
@@ -581,18 +505,28 @@ impl McpTokenBroker {
                 {
                     reg.forget_unreferenced();
                 }
-                return;
+                (true, None)
+            } else {
+                (false, reg.pending_project_tabs.remove(tab_id))
             }
-            reg.pending_project_tabs.remove(tab_id)
         };
+        if bound_existing {
+            self.credentials
+                .bind_vm(GuestService::Mcp, tab_id.clone(), vm_id.to_owned())
+                .await;
+            return;
+        }
         if let Some(pending) = pending {
-            if let Err(err) = self.attach_vm(
-                tab_id,
-                vm_id,
-                &pending.project_id,
-                McpRole::ManualSession,
-                pending.author_label,
-            ) {
+            if let Err(err) = self
+                .attach_vm(
+                    tab_id,
+                    vm_id,
+                    &pending.project_id,
+                    McpRole::ManualSession,
+                    pending.author_label,
+                )
+                .await
+            {
                 warn!(
                     tab = %tab_id,
                     %vm_id,
@@ -605,7 +539,7 @@ impl McpTokenBroker {
         debug!(tab = %tab_id, %vm_id, "no active MCP session found to bind VM");
     }
 
-    pub fn attach_vm(
+    pub async fn attach_vm(
         &self,
         tab_id: &TabId,
         vm_id: &str,
@@ -613,12 +547,6 @@ impl McpTokenBroker {
         role: McpRole,
         author_label: String,
     ) -> Result<(), McpAuthError> {
-        let Some(vm_dir) = beamshift_isolated_vm::vm_data_dir(vm_id) else {
-            return Err(McpAuthError::VmRuntimeDirMissing {
-                vm_id: vm_id.to_owned(),
-            });
-        };
-        let config_path = vm_dir.join(MCP_CONFIG_FILE_NAME);
         let jti = Uuid::new_v4().to_string();
         let subject = McpSubject::Vm(vm_id.to_owned());
         let principal = McpPrincipal::for_role(
@@ -631,50 +559,54 @@ impl McpTokenBroker {
         let token = mint_jwt(&self.signing_key, &principal)?;
         let payload = encode_config_json(&self.mcp_url, &token)?;
 
-        let stale = {
-            let mut reg = lock_unpoison(&self.registry);
-            write_private_file_atomic(&config_path, payload.as_bytes()).map_err(|source| {
-                McpAuthError::WriteHostFile {
-                    path: config_path,
-                    source,
-                }
-            })?;
-            reg.register_vm_session(tab_id, vm_id, jti, subject, role, project_id.clone())
-        };
-        for path in stale {
-            remove_host_file(&path);
-        }
+        let written_path = self
+            .credentials
+            .provision_vm_file(GuestService::Mcp, vm_id.to_owned(), payload, false)
+            .await
+            .map_err(McpAuthError::Credentials)?;
+        debug!(tab = %tab_id, %vm_id, path = %written_path.display(), "attached MCP credentials to VM");
+        self.credentials
+            .release_tab_host_file(GuestService::Mcp, tab_id.clone())
+            .await;
+        self.credentials
+            .bind_vm(GuestService::Mcp, tab_id.clone(), vm_id.to_owned())
+            .await;
+        lock_unpoison(&self.registry).register_vm_session(
+            tab_id,
+            vm_id,
+            jti,
+            subject,
+            role,
+            project_id.clone(),
+        );
         Ok(())
     }
 
-    pub fn release_tab(&self, tab_id: &TabId) {
-        let file_to_remove = {
+    pub async fn release_tab(&self, tab_id: &TabId) {
+        {
             let mut reg = lock_unpoison(&self.registry);
             reg.forget_pending_project_tab(tab_id);
-            let Some(jti) = reg.jti_by_tab.remove(tab_id) else {
-                return;
-            };
-            let keep_for_vm = reg
-                .by_jti
-                .get(&jti)
-                .is_some_and(|session| session.vm_id.is_some());
-            if keep_for_vm {
-                reg.by_jti
-                    .get_mut(&jti)
-                    .and_then(|session| session.host_file.take())
-            } else {
-                reg.by_jti
-                    .remove(&jti)
-                    .and_then(|mut session| session.host_file.take())
+            if let Some(jti) = reg.jti_by_tab.remove(tab_id) {
+                let keep_for_vm = reg
+                    .by_jti
+                    .get(&jti)
+                    .is_some_and(|session| session.vm_id.is_some());
+                if !keep_for_vm && reg.by_jti.remove(&jti).is_none() {
+                    debug!(tab = %tab_id, "MCP session already removed on tab release");
+                }
             }
-        };
-        if let Some(path) = file_to_remove {
-            remove_host_file(&path);
         }
+        self.credentials
+            .release_tab_host_file(GuestService::Mcp, tab_id.clone())
+            .await;
     }
 
-    pub fn release_closed_tab(&self, tab_id: &TabId, is_vm_running: impl FnOnce(&str) -> bool) {
-        let (file_to_remove, vm_id) = {
+    pub async fn release_closed_tab(
+        &self,
+        tab_id: &TabId,
+        is_vm_running: impl FnOnce(&str) -> bool + Send + 'static,
+    ) {
+        let vm_id = {
             let mut reg = lock_unpoison(&self.registry);
             reg.forget_pending_project_tab(tab_id);
             let Some(jti) = reg.jti_by_tab.remove(tab_id) else {
@@ -684,29 +616,31 @@ impl McpTokenBroker {
                 .by_jti
                 .get(&jti)
                 .and_then(|session| session.vm_id.clone());
-            let file = if vm_id.is_some() {
-                reg.by_jti
-                    .get_mut(&jti)
-                    .and_then(|session| session.host_file.take())
-            } else {
-                reg.by_jti
-                    .remove(&jti)
-                    .and_then(|mut session| session.host_file.take())
-            };
-            (file, vm_id)
+            if vm_id.is_none() && reg.by_jti.remove(&jti).is_none() {
+                debug!(tab = %tab_id, "MCP session already removed on closed tab");
+            }
+            vm_id
         };
-        if let Some(path) = file_to_remove {
-            remove_host_file(&path);
-        }
-        if let Some(vm_id) = vm_id
-            && !is_vm_running(&vm_id)
-        {
-            self.revoke_vm(&vm_id);
+        self.credentials
+            .release_tab_host_file(GuestService::Mcp, tab_id.clone())
+            .await;
+        if let Some(vm_id) = vm_id {
+            let check_id = vm_id.clone();
+            let running = match task::spawn_blocking(move || is_vm_running(&check_id)).await {
+                Ok(running) => running,
+                Err(err) => {
+                    warn!(%vm_id, %err, "VM running check failed while closing MCP tab");
+                    true
+                }
+            };
+            if !running {
+                self.revoke_vm(&vm_id).await;
+            }
         }
     }
 
-    pub fn release_unbound_tab(&self, tab_id: &TabId) {
-        let file_to_remove = {
+    pub async fn release_unbound_tab(&self, tab_id: &TabId) {
+        let should_remove_file = {
             let mut reg = lock_unpoison(&self.registry);
             reg.forget_pending_project_tab(tab_id);
             let Some(jti) = reg.jti_by_tab.get(tab_id).cloned() else {
@@ -717,49 +651,49 @@ impl McpTokenBroker {
                 .get(&jti)
                 .is_some_and(|session| session.vm_id.is_some());
             if is_bound_to_vm {
-                return;
+                false
+            } else {
+                let removed = reg.jti_by_tab.remove(tab_id).is_some();
+                if removed && reg.by_jti.remove(&jti).is_none() {
+                    debug!(tab = %tab_id, "MCP unbound session already removed");
+                }
+                removed
             }
-            let removed_tab = reg.jti_by_tab.remove(tab_id);
-            if removed_tab.is_none() {
-                return;
-            }
-            reg.by_jti
-                .remove(&jti)
-                .and_then(|mut session| session.host_file.take())
         };
-        if let Some(path) = file_to_remove {
-            remove_host_file(&path);
+        if should_remove_file {
+            self.credentials
+                .release_tab_host_file(GuestService::Mcp, tab_id.clone())
+                .await;
         }
     }
 
-    pub fn revoke_vm(&self, vm_id: &str) {
-        let file_to_remove = lock_unpoison(&self.registry).revoke_vm(vm_id);
-        if let Some(path) = file_to_remove {
-            remove_host_file(&path);
-        }
-        if let Some(vm_dir) = beamshift_isolated_vm::vm_data_dir(vm_id) {
-            remove_host_file(&vm_dir.join(MCP_CONFIG_FILE_NAME));
-        }
+    pub async fn revoke_vm(&self, vm_id: &str) {
+        lock_unpoison(&self.registry).revoke_vm(vm_id);
+        self.credentials
+            .revoke_owner(GuestService::Mcp, CredentialOwner::Vm(vm_id.to_owned()))
+            .await;
     }
 
-    pub fn revoke_manager_conversation(&self, conv_id: ConversationId) {
-        let file_to_remove = lock_unpoison(&self.registry).revoke_manager_conversation(conv_id);
-        let expected_path = self.manager_host_file_path(conv_id);
-        if let Some(path) = file_to_remove {
-            remove_host_file(&path);
-            if path != expected_path {
-                remove_host_file(&expected_path);
-            }
-        } else {
-            remove_host_file(&expected_path);
-        }
+    pub async fn revoke_manager_conversation(&self, conv_id: ConversationId) {
+        lock_unpoison(&self.registry).revoke_manager_conversation(conv_id);
+        self.credentials
+            .revoke_owner(
+                GuestService::Mcp,
+                CredentialOwner::ManagerConversation(conv_id),
+            )
+            .await;
     }
 
-    pub fn reconcile_live_tabs(&self, live_tabs: &[TabMeta], keeps_tab: impl Fn(&TabId) -> bool) {
+    pub async fn reconcile_live_tabs(
+        &self,
+        live_tabs: &[TabMeta],
+        kept_tabs: impl Fn() -> HashSet<TabId> + Send + 'static,
+    ) {
+        let kept = kept_tabs();
         let bound_tabs = lock_unpoison(&self.registry).bound_tabs();
         let stale_tabs: HashSet<TabId> = bound_tabs
             .into_iter()
-            .filter(|tab_id| !keeps_tab(tab_id))
+            .filter(|tab_id| !kept.contains(tab_id))
             .collect();
         let live_vm_ids: HashSet<&str> = live_tabs
             .iter()
@@ -773,13 +707,16 @@ impl McpTokenBroker {
             };
             let author_label = tab.entrypoint.clone().unwrap_or_else(|| tab.label.clone());
             if let Some(vm_id) = tab.vm_id.as_deref() {
-                if let Err(err) = self.attach_vm(
-                    &tab.id,
-                    vm_id,
-                    project_id,
-                    McpRole::ManualSession,
-                    author_label,
-                ) {
+                if let Err(err) = self
+                    .attach_vm(
+                        &tab.id,
+                        vm_id,
+                        project_id,
+                        McpRole::ManualSession,
+                        author_label,
+                    )
+                    .await
+                {
                     warn!(
                         tab = %tab.id,
                         %vm_id,
@@ -799,47 +736,15 @@ impl McpTokenBroker {
         }
 
         lock_unpoison(&self.registry).forget_unreferenced();
-        self.remove_host_files_of_other_tabs(keeps_tab);
-        self.sweep_stale_manager_files();
+        let live_vm_ids_owned: HashSet<String> =
+            live_vm_ids.into_iter().map(str::to_owned).collect();
+        self.credentials
+            .reconcile_tabs(GuestService::Mcp, kept_tabs, live_vm_ids_owned, false)
+            .await;
     }
 
-    pub fn sweep_stale_manager_files(&self) {
-        let entries = match fs::read_dir(&self.runtime_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
-            Err(err) => {
-                warn!(
-                    path = %self.runtime_dir.display(),
-                    %err,
-                    "failed to list MCP runtime directory for manager credential cleanup"
-                );
-                return;
-            }
-        };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    warn!(%err, "failed to read an MCP manager credential file entry");
-                    continue;
-                }
-            };
-            let file_name = entry.file_name();
-            let Some(name_str) = file_name.to_str() else {
-                continue;
-            };
-            if !name_str.starts_with(MANAGER_HOST_FILE_PREFIX)
-                || !name_str.ends_with(HOST_FILE_SUFFIX)
-            {
-                continue;
-            }
-            let conv_id = host_file_manager_conversation_id(&file_name);
-            let reg = lock_unpoison(&self.registry);
-            let is_active = conv_id.is_some_and(|id| reg.jti_by_manager.contains_key(&id));
-            if !is_active {
-                remove_host_file(&entry.path());
-            }
-        }
+    pub async fn sweep_stale_manager_files(&self) {
+        self.credentials.sweep_stale(GuestService::Mcp).await;
     }
 
     pub fn has_vm_session(&self, vm_id: &str) -> bool {
@@ -868,50 +773,6 @@ impl McpTokenBroker {
             return Err(McpAuthError::Revoked);
         }
         Ok(principal)
-    }
-
-    fn host_file_path(&self, tab_id: &TabId) -> PathBuf {
-        self.runtime_dir.join(format!(
-            "{HOST_FILE_PREFIX}{}{HOST_FILE_SUFFIX}",
-            tab_id.as_str()
-        ))
-    }
-
-    fn manager_host_file_path(&self, conv_id: ConversationId) -> PathBuf {
-        self.runtime_dir.join(format!(
-            "{MANAGER_HOST_FILE_PREFIX}{}{HOST_FILE_SUFFIX}",
-            conv_id.as_i64()
-        ))
-    }
-
-    fn remove_host_files_of_other_tabs(&self, keeps_tab: impl Fn(&TabId) -> bool) {
-        let entries = match fs::read_dir(&self.runtime_dir) {
-            Ok(entries) => entries,
-            Err(err) => {
-                warn!(
-                    path = %self.runtime_dir.display(),
-                    %err,
-                    "failed to list MCP credential files"
-                );
-                return;
-            }
-        };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    warn!(%err, "failed to read an MCP credential file entry");
-                    continue;
-                }
-            };
-            let Some(tab_id) = host_file_tab_id(&entry.file_name()) else {
-                continue;
-            };
-            if keeps_tab(&tab_id) {
-                continue;
-            }
-            remove_host_file(&entry.path());
-        }
     }
 }
 
@@ -1097,39 +958,12 @@ const fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn encode_config_json(url: &str, token: &SignedMcpToken) -> Result<String, McpAuthError> {
-    serde_json::to_string(&McpBridgeConfig {
+fn encode_config_json(url: &str, token: &SignedMcpToken) -> Result<Vec<u8>, McpAuthError> {
+    serde_json::to_vec(&McpBridgeConfig {
         url: url.to_owned(),
         token: token.as_str().to_owned(),
     })
     .map_err(|source| McpAuthError::EncodeConfig { source })
-}
-
-fn host_file_tab_id(file_name: &OsStr) -> Option<TabId> {
-    file_name
-        .to_str()?
-        .strip_prefix(HOST_FILE_PREFIX)?
-        .strip_suffix(HOST_FILE_SUFFIX)
-        .filter(|tab_id| !tab_id.is_empty())
-        .map(TabId::new)
-}
-
-fn host_file_manager_conversation_id(file_name: &OsStr) -> Option<ConversationId> {
-    file_name
-        .to_str()?
-        .strip_prefix(MANAGER_HOST_FILE_PREFIX)?
-        .strip_suffix(HOST_FILE_SUFFIX)?
-        .parse::<i64>()
-        .ok()
-        .map(ConversationId::new)
-}
-
-fn remove_host_file(path: &Path) {
-    if let Err(err) = fs::remove_file(path)
-        && err.kind() != io::ErrorKind::NotFound
-    {
-        warn!(path = %path.display(), %err, "failed to remove MCP credential file");
-    }
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ pub const CLIPBOARD_HOST_FILE_ENV_VAR: &str = "BEAMSHIFT_CLIPBOARD_HOST_FILE";
 pub const MCP_CONFIG_FILE_NAME: &str = "beamshift-mcp.json";
 pub const MCP_CONFIG_ENV_VAR: &str = "BEAMSHIFT_MCP_CONFIG";
 pub const MCP_HOST_FILE_ENV_VAR: &str = "BEAMSHIFT_MCP_HOST_FILE";
+pub const AGENTD_CONFIG_FILE_NAME: &str = "beamshift-agentd.json";
 pub const AGENTD_HOST_FILE_ENV_VAR: &str = "BEAMSHIFT_AGENTD_HOST_FILE";
 
 pub const CLIPBOARD_API_PREFIX: &str = "/api/clipboard";

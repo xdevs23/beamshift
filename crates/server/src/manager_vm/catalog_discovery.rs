@@ -21,7 +21,7 @@ use tokio::process::Child;
 use tokio::sync::oneshot;
 use tokio::task;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, warn};
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, DISCOVERY_PREFIX, persist_catalog_updates};
@@ -624,15 +624,13 @@ impl ManagerVmPool {
         workspace_dir: &Path,
     ) -> Result<PathBuf, ManagerVmLeaseError> {
         let workspace_dir = workspace_dir.to_path_buf();
-        let agentd = Arc::clone(&self.agentd);
-        task::spawn_blocking(move || {
-            prepare_private_directory(&workspace_dir)?;
-            agentd
-                .provision_discovery(discovery_id)
-                .map_err(|source| ManagerVmLeaseError::ProvisionAgentd { source })
-        })
-        .await
-        .map_err(|source| ManagerVmLeaseError::BlockingTask { source })?
+        task::spawn_blocking(move || prepare_private_directory(&workspace_dir))
+            .await
+            .map_err(|source| ManagerVmLeaseError::BlockingTask { source })??;
+        self.agentd
+            .provision_discovery(discovery_id)
+            .await
+            .map_err(|source| ManagerVmLeaseError::ProvisionAgentd { source })
     }
 
     async fn cleanup_discovery_vm(
@@ -643,15 +641,7 @@ impl ManagerVmPool {
         child: Option<Child>,
         stderr_drain: Option<StderrDrainHandle>,
     ) {
-        let agentd = Arc::clone(&self.agentd);
-        if let Err(err) = task::spawn_blocking(move || agentd.revoke_discovery(discovery_id)).await
-        {
-            error!(
-                %discovery_id,
-                %err,
-                "catalog discovery credential revocation task ended abnormally"
-            );
-        }
+        self.agentd.revoke_discovery(discovery_id).await;
 
         if let Some(child) = child {
             terminate_launcher_child(None, child).await;
@@ -855,8 +845,63 @@ mod tests {
     use super::{InFlightCatalogDiscovery, ManagerVmPool};
     use crate::agentd_bridge::AgentdBroker;
     use crate::bus::ChangeHub;
-    use crate::manager_vm::ManagerVmPoolConfig;
+    use crate::guest_credentials::GuestCredentials;
+    use crate::manager_vm::{HostMemorySample, ManagerVmPoolConfig};
     use crate::mcp_auth::{McpTokenBroker, load_or_create_signing_key};
+
+    struct TestPoolFixture {
+        _dir: TempDirGuard,
+        pool: Arc<ManagerVmPool>,
+        credentials: GuestCredentials,
+        shutdown: CancellationToken,
+        mem_tx: watch::Sender<Option<HostMemorySample>>,
+        defer_signal: beamshift_ledger::reactivity::DeferSignal,
+    }
+
+    async fn build_test_pool(
+        prefix: &str,
+        allow_agy: bool,
+    ) -> Result<TestPoolFixture, Box<dyn Error>> {
+        let dir = TempDirGuard::new(prefix)?;
+        let store = Arc::new(SqliteStore::open(&dir.path)?);
+        if allow_agy {
+            assert!(store.set_harness_consent(CatalogHarness::Agy, true)?);
+        }
+        let (bus, defer_signal) = ChangeHub::new();
+        let bus = Arc::new(bus);
+        let credentials = GuestCredentials::start(dir.path.join("guest-credentials")).await?;
+        let cred_handle = credentials.handle();
+        let agentd = Arc::new(AgentdBroker::new(
+            String::from("ws://127.0.0.1:0/agentd"),
+            cred_handle.clone(),
+        ));
+        let signing_key = load_or_create_signing_key(&dir.path)?;
+        let mcp_auth = Arc::new(McpTokenBroker::new(
+            String::from("http://127.0.0.1:0/mcp"),
+            signing_key,
+            cred_handle,
+        ));
+        let (mem_tx, mem_rx) = watch::channel(None);
+        let shutdown = CancellationToken::new();
+        let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
+            data_dir: dir.path.clone(),
+            toolchain: VmToolchain::with_default_nix(),
+            store,
+            bus,
+            agentd,
+            mcp_auth,
+            memory_samples: mem_rx,
+            shutdown: shutdown.clone(),
+        }));
+        Ok(TestPoolFixture {
+            _dir: dir,
+            pool,
+            credentials,
+            shutdown,
+            mem_tx,
+            defer_signal,
+        })
+    }
 
     struct TempDirGuard {
         path: PathBuf,
@@ -885,36 +930,12 @@ mod tests {
     #[tokio::test]
     async fn harness_consent_revoke_cancels_matching_in_flight_discoveries_only()
     -> Result<(), Box<dyn Error>> {
-        let dir = TempDirGuard::new("beamshift-discovery-cancel")?;
-        let store = Arc::new(SqliteStore::open(&dir.path)?);
-        let (bus, defer_signal) = ChangeHub::new();
-        let bus = Arc::new(bus);
-        let agentd = Arc::new(AgentdBroker::new(
-            String::from("ws://127.0.0.1:0/agentd"),
-            dir.path.join("agentd-runtime"),
-        ));
-        let signing_key = load_or_create_signing_key(&dir.path)?;
-        let mcp_auth = Arc::new(McpTokenBroker::new(
-            String::from("http://127.0.0.1:0/mcp"),
-            dir.path.join("mcp-runtime"),
-            signing_key,
-        )?);
-        let (mem_tx, mem_rx) = watch::channel(None);
-        let shutdown = CancellationToken::new();
-        let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
-            data_dir: dir.path.clone(),
-            toolchain: VmToolchain::with_default_nix(),
-            store,
-            bus,
-            agentd,
-            mcp_auth,
-            memory_samples: mem_rx,
-            shutdown: shutdown.clone(),
-        }));
+        let fixture = build_test_pool("beamshift-discovery-cancel", false).await?;
+        let pool = &fixture.pool;
 
-        let pi_cancel = shutdown.child_token();
-        let cc_cancel = shutdown.child_token();
-        let agy_cancel = shutdown.child_token();
+        let pi_cancel = fixture.shutdown.child_token();
+        let cc_cancel = fixture.shutdown.child_token();
+        let agy_cancel = fixture.shutdown.child_token();
         {
             let mut guard = lock_unpoison(&pool.in_flight_discovery);
             assert!(
@@ -984,43 +1005,19 @@ mod tests {
             pool.in_flight_discovery_harnesses(),
             vec![ManagerHarnessId::Pi]
         );
-        assert!(!mem_tx.is_closed());
-        drop(defer_signal);
+        assert!(!fixture.mem_tx.is_closed());
+        drop(fixture.defer_signal);
+        fixture.credentials.shutdown().await;
         Ok(())
     }
 
     #[tokio::test]
     async fn harness_consent_revoke_respawns_still_allowed_harnesses_from_cancelled_batch()
     -> Result<(), Box<dyn Error>> {
-        let dir = TempDirGuard::new("beamshift-discovery-rescue")?;
-        let store = Arc::new(SqliteStore::open(&dir.path)?);
-        assert!(store.set_harness_consent(CatalogHarness::Agy, true)?);
-        let (bus, defer_signal) = ChangeHub::new();
-        let bus = Arc::new(bus);
-        let agentd = Arc::new(AgentdBroker::new(
-            String::from("ws://127.0.0.1:0/agentd"),
-            dir.path.join("agentd-runtime"),
-        ));
-        let signing_key = load_or_create_signing_key(&dir.path)?;
-        let mcp_auth = Arc::new(McpTokenBroker::new(
-            String::from("http://127.0.0.1:0/mcp"),
-            dir.path.join("mcp-runtime"),
-            signing_key,
-        )?);
-        let (mem_tx, mem_rx) = watch::channel(None);
-        let shutdown = CancellationToken::new();
-        let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
-            data_dir: dir.path.clone(),
-            toolchain: VmToolchain::with_default_nix(),
-            store,
-            bus,
-            agentd,
-            mcp_auth,
-            memory_samples: mem_rx,
-            shutdown: shutdown.clone(),
-        }));
+        let fixture = build_test_pool("beamshift-discovery-rescue", true).await?;
+        let pool = &fixture.pool;
 
-        let combined_cancel = shutdown.child_token();
+        let combined_cancel = fixture.shutdown.child_token();
         {
             let mut guard = lock_unpoison(&pool.in_flight_discovery);
             assert!(
@@ -1046,11 +1043,12 @@ mod tests {
             vec![ManagerHarnessId::Pi, ManagerHarnessId::Agy]
         );
 
-        shutdown.cancel();
+        fixture.shutdown.cancel();
         assert!(pool.discovery_tasks.close());
         pool.discovery_tasks.wait().await;
-        assert!(!mem_tx.is_closed());
-        drop(defer_signal);
+        assert!(!fixture.mem_tx.is_closed());
+        drop(fixture.defer_signal);
+        fixture.credentials.shutdown().await;
         Ok(())
     }
 }

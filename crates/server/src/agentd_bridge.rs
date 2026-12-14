@@ -2,11 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
-use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::extract::State;
@@ -25,40 +22,32 @@ use beamshift_core::manager_session::{HarnessSessionId, TurnId};
 use beamshift_core::terminal::{TabId, TabMeta};
 use beamshift_store::{SqliteStore, StoreError};
 use futures_util::{SinkExt, StreamExt};
-use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::clipboard::ClipboardBroker;
 use crate::file_share::generate_token;
+use crate::guest_credentials::{
+    CredentialOwner, GuestCredentialsError, GuestCredentialsHandle, GuestService, tokens_equal,
+};
 use crate::manager_catalog::{harness_to_catalog, wire_to_effort};
-use crate::private_files::{PreviousAccess, create_private_dir, write_private_file_atomic};
 use crate::routes::ServerContext;
 use crate::vm_files::extract_bearer_token;
 
-const VM_AGENTD_CONFIG_FILE_NAME: &str = "beamshift-agentd.json";
 const TURN_EVENT_CHANNEL_CAPACITY: usize = 64;
 pub(crate) const DISCOVERY_PREFIX: &str = "discover-";
 
 #[derive(Debug)]
 pub enum AgentdBridgeError {
-    CreateRuntimeDir {
-        path: PathBuf,
-        source: io::Error,
-    },
     RandomToken {
         source: getrandom::Error,
     },
     EncodeConfig {
         source: serde_json::Error,
     },
-    WriteConfig {
-        path: PathBuf,
-        source: io::Error,
-    },
+    Credentials(GuestCredentialsError),
     Cancelled,
     ConnectionClosed,
     CommandFailed {
@@ -75,23 +64,12 @@ pub enum AgentdBridgeError {
 impl fmt::Display for AgentdBridgeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::CreateRuntimeDir { path, .. } => {
-                write!(
-                    formatter,
-                    "failed to create agentd runtime directory {}",
-                    path.display()
-                )
-            }
             Self::RandomToken { .. } => formatter.write_str("failed to generate agentd token"),
             Self::EncodeConfig { .. } => {
                 formatter.write_str("failed to encode agentd client config")
             }
-            Self::WriteConfig { path, .. } => {
-                write!(
-                    formatter,
-                    "failed to write agentd client config {}",
-                    path.display()
-                )
+            Self::Credentials(err) => {
+                write!(formatter, "agentd credential storage failed: {err}")
             }
             Self::Cancelled => formatter.write_str("agentd request cancelled"),
             Self::ConnectionClosed => formatter.write_str("agentd websocket connection closed"),
@@ -110,11 +88,9 @@ impl fmt::Display for AgentdBridgeError {
 impl Error for AgentdBridgeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::CreateRuntimeDir { source, .. } | Self::WriteConfig { source, .. } => {
-                Some(source)
-            }
             Self::RandomToken { source } => Some(source),
             Self::EncodeConfig { source } => Some(source),
+            Self::Credentials(source) => Some(source),
             Self::Store(source) => Some(source),
             Self::StorageTaskFailed { source } => Some(source),
             Self::Cancelled
@@ -123,12 +99,6 @@ impl Error for AgentdBridgeError {
             | Self::UnexpectedReply => None,
         }
     }
-}
-
-struct ProvisionedCredential {
-    token: AgentdToken,
-    host_file: PathBuf,
-    launch_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,34 +173,27 @@ struct PeerHandle {
 
 #[derive(Default)]
 struct BrokerState {
-    tokens_by_vm: HashMap<String, ProvisionedCredential>,
-    tokens_by_tab: HashMap<TabId, ProvisionedCredential>,
-    tokens_by_conversation: HashMap<ConversationId, ProvisionedCredential>,
-    tokens_by_discovery: HashMap<Uuid, ProvisionedCredential>,
+    tokens_by_vm: HashMap<String, AgentdToken>,
+    tokens_by_tab: HashMap<TabId, AgentdToken>,
+    tokens_by_conversation: HashMap<ConversationId, AgentdToken>,
+    tokens_by_discovery: HashMap<Uuid, AgentdToken>,
     tab_to_vm: HashMap<TabId, String>,
     peers: BTreeMap<Uuid, PeerHandle>,
 }
 
 pub struct AgentdBroker {
     ws_url: String,
-    runtime_dir: PathBuf,
+    credentials: GuestCredentialsHandle,
     state: StdMutex<BrokerState>,
     peer_connected: Notify,
 }
 
 impl AgentdBroker {
     #[must_use]
-    pub fn new(ws_url: String, runtime_dir: PathBuf) -> Self {
-        if let Err(err) = create_private_dir(&runtime_dir) {
-            warn!(
-                path = %runtime_dir.display(),
-                %err,
-                "failed to create agentd runtime directory"
-            );
-        }
+    pub fn new(ws_url: String, credentials: GuestCredentialsHandle) -> Self {
         Self {
             ws_url,
-            runtime_dir,
+            credentials,
             state: StdMutex::new(BrokerState::default()),
             peer_connected: Notify::new(),
         }
@@ -240,74 +203,45 @@ impl AgentdBroker {
         lock_unpoison(&self.state).peers.clear();
     }
 
-    pub fn provision_tab(&self, tab_id: &TabId) -> Result<PathBuf, AgentdBridgeError> {
-        let target_path = self.config_path_for_tab(tab_id)?;
-        let (target_path, replaced) = self
-            .provision_runtime_credential(target_path, |state, cred| {
-                state.tokens_by_tab.insert(tab_id.clone(), cred)
-            })?;
-        if let Some(previous) = replaced
-            && previous.host_file != target_path
-        {
-            remove_config_file(&previous.host_file);
+    pub async fn provision_tab(&self, tab_id: &TabId) -> Result<PathBuf, AgentdBridgeError> {
+        let (path, replaced) = self
+            .provision_runtime_credential(CredentialOwner::Tab(tab_id.clone()), |state, token| {
+                state.tokens_by_tab.insert(tab_id.clone(), token)
+            })
+            .await?;
+        if replaced.is_some() {
+            debug!(tab = %tab_id, "replaced existing tab agentd credential");
         }
-        Ok(target_path)
+        Ok(path)
     }
 
-    pub fn provision_vm(&self, vm_id: &str) -> Result<PathBuf, AgentdBridgeError> {
+    pub async fn provision_vm(&self, vm_id: &str) -> Result<PathBuf, AgentdBridgeError> {
         let token = mint_agentd_token()?;
         let encoded = self.encode_client_config(&token)?;
-        let target_path = self.config_path_for_vm(vm_id)?;
-        let replaced = {
-            let mut guard = lock_unpoison(&self.state);
-            write_private_file_atomic(&target_path, encoded.as_bytes()).map_err(|source| {
-                AgentdBridgeError::WriteConfig {
-                    path: target_path.clone(),
-                    source,
-                }
-            })?;
-            guard.tokens_by_vm.insert(
-                vm_id.to_owned(),
-                ProvisionedCredential {
-                    token,
-                    host_file: target_path.clone(),
-                    launch_file: None,
-                },
-            )
-        };
-        if let Some(previous) = replaced {
-            if previous.host_file != target_path {
-                remove_config_file(&previous.host_file);
-            }
-            if let Some(launch_file) = previous.launch_file
-                && launch_file != target_path
-            {
-                remove_config_file(&launch_file);
-            }
+        let target_path = self
+            .credentials
+            .provision_vm_file(GuestService::Agentd, vm_id.to_owned(), encoded, true)
+            .await
+            .map_err(AgentdBridgeError::Credentials)?;
+        if lock_unpoison(&self.state)
+            .tokens_by_vm
+            .insert(vm_id.to_owned(), token)
+            .is_some()
+        {
+            debug!(%vm_id, "replaced existing VM agentd credential");
         }
         Ok(target_path)
     }
 
-    pub fn bind_vm(&self, tab_id: &TabId, vm_id: &str) {
-        let (promoted, stale_files) = {
+    pub async fn bind_vm(&self, tab_id: &TabId, vm_id: &str) {
+        self.credentials
+            .bind_vm(GuestService::Agentd, tab_id.clone(), vm_id.to_owned())
+            .await;
+        let promoted = {
             let mut guard = lock_unpoison(&self.state);
-            if let Some(mut cred) = guard.tokens_by_tab.remove(tab_id) {
-                let mut stale = Vec::new();
-                let vm_file = beamshift_isolated_vm::vm_data_dir(vm_id)
-                    .map(|dir| dir.join(VM_AGENTD_CONFIG_FILE_NAME));
-                if let Some(vm_path) = vm_file {
-                    if cred.launch_file.is_none() && cred.host_file != vm_path {
-                        cred.launch_file = Some(cred.host_file.clone());
-                    }
-                    cred.host_file = vm_path;
-                }
-                if let Some(prev) = guard.tokens_by_vm.insert(vm_id.to_owned(), cred) {
-                    if let Some(launch) = prev.launch_file {
-                        stale.push(launch);
-                    }
-                    if prev.host_file.parent() == Some(self.runtime_dir.as_path()) {
-                        stale.push(prev.host_file);
-                    }
+            if let Some(token) = guard.tokens_by_tab.remove(tab_id) {
+                if guard.tokens_by_vm.insert(vm_id.to_owned(), token).is_some() {
+                    debug!(tab = %tab_id, %vm_id, "replaced VM agentd token on promotion");
                 }
                 if guard
                     .tab_to_vm
@@ -326,7 +260,7 @@ impl AgentdBroker {
                         *peer_vm_id = Some(vm_id.to_owned());
                     }
                 }
-                (true, stale)
+                true
             } else {
                 if guard
                     .tab_to_vm
@@ -335,39 +269,34 @@ impl AgentdBroker {
                 {
                     debug!(tab = %tab_id, %vm_id, "updated agentd tab-to-vm binding");
                 }
-                (false, Vec::new())
+                false
             }
         };
-        for path in stale_files {
-            remove_config_file(&path);
-        }
         if !promoted {
-            self.adopt_or_provision_vm(vm_id);
+            self.adopt_or_provision_vm(vm_id).await;
         }
     }
 
-    pub fn adopt_or_provision_vm(&self, vm_id: &str) {
-        if let Some(vm_dir) = beamshift_isolated_vm::vm_data_dir(vm_id) {
-            let config_path = vm_dir.join(VM_AGENTD_CONFIG_FILE_NAME);
-            if let Some(token) = read_persisted_token(&config_path) {
-                let replaced = lock_unpoison(&self.state).tokens_by_vm.insert(
-                    vm_id.to_owned(),
-                    ProvisionedCredential {
-                        token,
-                        host_file: config_path,
-                        launch_file: None,
-                    },
-                );
-                if let Some(previous) = replaced {
-                    debug!(%vm_id, "refreshed adopted agentd token registration");
-                    if let Some(launch) = previous.launch_file {
-                        remove_config_file(&launch);
-                    }
-                }
-                return;
+    pub async fn adopt_or_provision_vm(&self, vm_id: &str) {
+        let adopted = match self
+            .credentials
+            .read_vm_file(GuestService::Agentd, vm_id.to_owned(), true)
+            .await
+        {
+            Ok(Some(bytes)) => decode_persisted_token(&bytes),
+            Ok(None) | Err(_) => None,
+        };
+        if let Some(token) = adopted {
+            if lock_unpoison(&self.state)
+                .tokens_by_vm
+                .insert(vm_id.to_owned(), token)
+                .is_some()
+            {
+                debug!(%vm_id, "refreshed adopted agentd token registration");
             }
+            return;
         }
-        if let Err(err) = self.provision_vm(vm_id) {
+        if let Err(err) = self.provision_vm(vm_id).await {
             warn!(
                 %vm_id,
                 error = &err as &dyn Error,
@@ -376,123 +305,94 @@ impl AgentdBroker {
         }
     }
 
-    pub fn release_tab(&self, tab_id: &TabId) {
-        let files_to_remove = {
-            let mut guard = lock_unpoison(&self.state);
-            let mut files = Vec::new();
-            if let Some(cred) = guard.tokens_by_tab.remove(tab_id) {
-                files.push(cred.host_file);
-                if let Some(launch) = cred.launch_file {
-                    files.push(launch);
-                }
-                guard
-                    .peers
-                    .retain(|_, peer| !peer.owner.is_unbound_tab(tab_id));
-            }
-            if let Some(vm_id) = guard.tab_to_vm.remove(tab_id)
-                && let Some(cred) = guard.tokens_by_vm.get_mut(&vm_id)
-                && let Some(launch) = cred.launch_file.take()
-            {
-                files.push(launch);
-            }
-            files
-        };
-        for path in files_to_remove {
-            remove_config_file(&path);
-        }
-    }
-
-    pub fn release_closed_tab(&self, tab_id: &TabId, is_vm_running: impl FnOnce(&str) -> bool) {
-        let (files_to_remove, vm_id) = {
-            let mut guard = lock_unpoison(&self.state);
-            let mut files = Vec::new();
-            if let Some(cred) = guard.tokens_by_tab.remove(tab_id) {
-                files.push(cred.host_file);
-                if let Some(launch) = cred.launch_file {
-                    files.push(launch);
-                }
-                guard
-                    .peers
-                    .retain(|_, peer| !peer.owner.is_unbound_tab(tab_id));
-            }
-            let vm_id = guard.tab_to_vm.remove(tab_id);
-            if let Some(bound_vm) = vm_id.as_deref()
-                && let Some(cred) = guard.tokens_by_vm.get_mut(bound_vm)
-                && let Some(launch) = cred.launch_file.take()
-            {
-                files.push(launch);
-            }
-            (files, vm_id)
-        };
-        for path in files_to_remove {
-            remove_config_file(&path);
-        }
-        if let Some(vm_id) = vm_id
-            && !is_vm_running(&vm_id)
+    pub async fn release_tab(&self, tab_id: &TabId) {
         {
-            self.revoke_vm(&vm_id);
+            let mut guard = lock_unpoison(&self.state);
+            if guard.tokens_by_tab.remove(tab_id).is_some() {
+                guard
+                    .peers
+                    .retain(|_, peer| !peer.owner.is_unbound_tab(tab_id));
+            }
+            if guard.tab_to_vm.remove(tab_id).is_some() {
+                debug!(tab = %tab_id, "cleared agentd tab-to-vm binding on tab release");
+            }
+        }
+        self.credentials
+            .release_tab_host_file(GuestService::Agentd, tab_id.clone())
+            .await;
+    }
+
+    pub async fn release_closed_tab(
+        &self,
+        tab_id: &TabId,
+        is_vm_running: impl FnOnce(&str) -> bool + Send + 'static,
+    ) {
+        let vm_id = {
+            let mut guard = lock_unpoison(&self.state);
+            if guard.tokens_by_tab.remove(tab_id).is_some() {
+                guard
+                    .peers
+                    .retain(|_, peer| !peer.owner.is_unbound_tab(tab_id));
+            }
+            guard.tab_to_vm.remove(tab_id)
+        };
+        self.credentials
+            .release_tab_host_file(GuestService::Agentd, tab_id.clone())
+            .await;
+        if let Some(vm_id) = vm_id {
+            let check_id = vm_id.clone();
+            let running = match task::spawn_blocking(move || is_vm_running(&check_id)).await {
+                Ok(running) => running,
+                Err(err) => {
+                    warn!(%vm_id, %err, "VM running check failed while closing agentd tab");
+                    true
+                }
+            };
+            if !running {
+                self.revoke_vm(&vm_id).await;
+            }
         }
     }
 
-    pub fn release_unbound_tab(&self, tab_id: &TabId) {
-        let files_to_remove = {
+    pub async fn release_unbound_tab(&self, tab_id: &TabId) {
+        let removed = {
             let mut guard = lock_unpoison(&self.state);
             if guard.tab_to_vm.contains_key(tab_id) {
-                return;
+                false
+            } else if guard.tokens_by_tab.remove(tab_id).is_some() {
+                guard
+                    .peers
+                    .retain(|_, peer| !peer.owner.is_unbound_tab(tab_id));
+                true
+            } else {
+                false
             }
-            let Some(cred) = guard.tokens_by_tab.remove(tab_id) else {
-                return;
-            };
-            guard
-                .peers
-                .retain(|_, peer| !peer.owner.is_unbound_tab(tab_id));
-            let mut files = vec![cred.host_file];
-            if let Some(launch) = cred.launch_file {
-                files.push(launch);
-            }
-            files
         };
-        for path in files_to_remove {
-            remove_config_file(&path);
+        if removed {
+            self.credentials
+                .release_tab_host_file(GuestService::Agentd, tab_id.clone())
+                .await;
         }
     }
 
-    pub fn reconcile_live_tabs(&self, live_tabs: &[TabMeta], keeps_tab: impl Fn(&TabId) -> bool) {
+    pub async fn reconcile_live_tabs(
+        &self,
+        live_tabs: &[TabMeta],
+        kept_tabs: impl Fn() -> HashSet<TabId> + Send + 'static,
+    ) {
+        let kept = kept_tabs();
         let live_vm_ids: HashSet<&str> = live_tabs
             .iter()
             .filter_map(|tab| tab.vm_id.as_deref())
             .collect();
-        let (stale_files, stale_vms) = {
+        {
             let mut guard = lock_unpoison(&self.state);
-            let mut files = Vec::new();
-            let stale_tabs: Vec<TabId> = guard
+            guard
                 .tokens_by_tab
-                .keys()
-                .filter(|tab_id| !keeps_tab(tab_id))
-                .cloned()
-                .collect();
-            for tab_id in &stale_tabs {
-                if let Some(cred) = guard.tokens_by_tab.remove(tab_id) {
-                    files.push(cred.host_file);
-                    if let Some(launch) = cred.launch_file {
-                        files.push(launch);
-                    }
-                }
-            }
-            let stale_vms: Vec<String> = guard
+                .retain(|tab_id, _| kept.contains(tab_id));
+            guard
                 .tokens_by_vm
-                .keys()
-                .filter(|vm_id| !live_vm_ids.contains(vm_id.as_str()))
-                .cloned()
-                .collect();
-            for vm_id in &stale_vms {
-                if let Some(cred) = guard.tokens_by_vm.remove(vm_id) {
-                    files.push(cred.host_file);
-                    if let Some(launch) = cred.launch_file {
-                        files.push(launch);
-                    }
-                }
-            }
+                .retain(|vm_id, _| live_vm_ids.contains(vm_id.as_str()));
             let peers_before = guard.peers.len();
             guard.peers.retain(|_, peer| match &peer.owner {
                 PeerOwner::Conversation(_) | PeerOwner::Discovery(_) => true,
@@ -503,7 +403,7 @@ impl AgentdBroker {
                 PeerOwner::Tab {
                     tab_id,
                     vm_id: None,
-                } => keeps_tab(tab_id),
+                } => kept.contains(tab_id),
             });
             if guard.peers.len() < peers_before {
                 debug!(
@@ -511,33 +411,28 @@ impl AgentdBroker {
                     "disconnected stale agentd peers during tab reconciliation"
                 );
             }
-            guard
-                .tab_to_vm
-                .retain(|tab_id, vm_id| keeps_tab(tab_id) && live_vm_ids.contains(vm_id.as_str()));
-            (files, stale_vms)
-        };
-        for path in stale_files {
-            remove_config_file(&path);
-        }
-        for vm_id in &stale_vms {
-            if let Some(vm_dir) = beamshift_isolated_vm::vm_data_dir(vm_id) {
-                remove_config_file(&vm_dir.join(VM_AGENTD_CONFIG_FILE_NAME));
-            }
+            guard.tab_to_vm.retain(|tab_id, vm_id| {
+                kept.contains(tab_id) && live_vm_ids.contains(vm_id.as_str())
+            });
         }
         for tab in live_tabs {
             if let Some(vm_id) = tab.vm_id.as_deref() {
-                self.bind_vm(&tab.id, vm_id);
+                self.bind_vm(&tab.id, vm_id).await;
             }
         }
-        self.remove_stale_runtime_files();
+        let live_vm_ids_owned: HashSet<String> =
+            live_vm_ids.into_iter().map(str::to_owned).collect();
+        self.credentials
+            .reconcile_tabs(GuestService::Agentd, kept_tabs, live_vm_ids_owned, true)
+            .await;
     }
 
-    pub fn sweep_stale_runtime_files(&self) {
-        self.remove_stale_runtime_files();
+    pub async fn sweep_stale_runtime_files(&self) {
+        self.credentials.sweep_stale(GuestService::Agentd).await;
     }
 
-    pub fn revoke_vm(&self, vm_id: &str) {
-        let files_to_remove = {
+    pub async fn revoke_vm(&self, vm_id: &str) {
+        {
             let mut guard = lock_unpoison(&self.state);
             let before = guard.peers.len();
             guard
@@ -547,53 +442,50 @@ impl AgentdBroker {
                 debug!(%vm_id, "closed agentd peer on VM revocation");
             }
             guard.tab_to_vm.retain(|_, bound_vm| bound_vm != vm_id);
-            let mut files = Vec::new();
-            if let Some(cred) = guard.tokens_by_vm.remove(vm_id) {
-                files.push(cred.host_file);
-                if let Some(launch) = cred.launch_file {
-                    files.push(launch);
-                }
+            if guard.tokens_by_vm.remove(vm_id).is_some() {
+                debug!(%vm_id, "removed agentd VM token");
             }
-            files
-        };
-        for path in files_to_remove {
-            remove_config_file(&path);
         }
-        if let Some(vm_dir) = beamshift_isolated_vm::vm_data_dir(vm_id) {
-            remove_config_file(&vm_dir.join(VM_AGENTD_CONFIG_FILE_NAME));
-        }
+        self.credentials
+            .revoke_owner(GuestService::Agentd, CredentialOwner::Vm(vm_id.to_owned()))
+            .await;
     }
 
-    pub fn provision_conversation(
+    pub async fn provision_conversation(
         &self,
         conv_id: ConversationId,
     ) -> Result<PathBuf, AgentdBridgeError> {
-        let target_path = self.config_path_for_conversation(conv_id)?;
-        let (target_path, replaced) = self
-            .provision_runtime_credential(target_path, |state, cred| {
-                state.tokens_by_conversation.insert(conv_id, cred)
-            })?;
-        if let Some(previous) = replaced
-            && previous.host_file != target_path
-        {
-            remove_config_file(&previous.host_file);
+        let (path, replaced) = self
+            .provision_runtime_credential(
+                CredentialOwner::ManagerConversation(conv_id),
+                |state, token| state.tokens_by_conversation.insert(conv_id, token),
+            )
+            .await?;
+        if replaced.is_some() {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "replaced existing conversation agentd credential"
+            );
         }
-        Ok(target_path)
+        Ok(path)
     }
 
-    pub fn revoke_conversation(&self, conv_id: ConversationId) {
-        let expected_path = self.conversation_config_path(conv_id);
-        let closed = self.revoke_scoped_credential(
-            &PeerOwner::Conversation(conv_id),
-            &expected_path,
-            |state| state.tokens_by_conversation.remove(&conv_id),
-        );
+    pub async fn revoke_conversation(&self, conv_id: ConversationId) {
+        let closed = self.revoke_scoped_credential(&PeerOwner::Conversation(conv_id), |state| {
+            state.tokens_by_conversation.remove(&conv_id)
+        });
         if closed > 0 {
             debug!(
                 conversation_id = conv_id.as_i64(),
                 "closed agentd peer on conversation revocation"
             );
         }
+        self.credentials
+            .revoke_owner(
+                GuestService::Agentd,
+                CredentialOwner::ManagerConversation(conv_id),
+            )
+            .await;
     }
 
     #[must_use]
@@ -613,28 +505,35 @@ impl AgentdBroker {
             .await
     }
 
-    pub fn provision_discovery(&self, discovery_id: Uuid) -> Result<PathBuf, AgentdBridgeError> {
-        let target_path = self.config_path_for_discovery(discovery_id)?;
-        let (target_path, replaced) = self
-            .provision_runtime_credential(target_path, |state, cred| {
-                state.tokens_by_discovery.insert(discovery_id, cred)
-            })?;
+    pub async fn provision_discovery(
+        &self,
+        discovery_id: Uuid,
+    ) -> Result<PathBuf, AgentdBridgeError> {
+        let (path, replaced) = self
+            .provision_runtime_credential(
+                CredentialOwner::Discovery(discovery_id),
+                |state, token| state.tokens_by_discovery.insert(discovery_id, token),
+            )
+            .await?;
         if replaced.is_some() {
             debug!(%discovery_id, "replaced existing discovery agentd credential");
         }
-        Ok(target_path)
+        Ok(path)
     }
 
-    pub fn revoke_discovery(&self, discovery_id: Uuid) {
-        let expected_path = self.discovery_config_path(discovery_id);
-        let closed = self.revoke_scoped_credential(
-            &PeerOwner::Discovery(discovery_id),
-            &expected_path,
-            |state| state.tokens_by_discovery.remove(&discovery_id),
-        );
+    pub async fn revoke_discovery(&self, discovery_id: Uuid) {
+        let closed = self.revoke_scoped_credential(&PeerOwner::Discovery(discovery_id), |state| {
+            state.tokens_by_discovery.remove(&discovery_id)
+        });
         if closed > 0 {
             debug!(%discovery_id, "closed agentd peer on discovery revocation");
         }
+        self.credentials
+            .revoke_owner(
+                GuestService::Agentd,
+                CredentialOwner::Discovery(discovery_id),
+            )
+            .await;
     }
 
     #[must_use]
@@ -645,64 +544,35 @@ impl AgentdBroker {
         })
     }
 
-    fn provision_runtime_credential(
+    async fn provision_runtime_credential(
         &self,
-        target_path: PathBuf,
-        insert: impl FnOnce(&mut BrokerState, ProvisionedCredential) -> Option<ProvisionedCredential>,
-    ) -> Result<(PathBuf, Option<ProvisionedCredential>), AgentdBridgeError> {
+        owner: CredentialOwner,
+        insert: impl FnOnce(&mut BrokerState, AgentdToken) -> Option<AgentdToken>,
+    ) -> Result<(PathBuf, Option<AgentdToken>), AgentdBridgeError> {
         let token = mint_agentd_token()?;
         let encoded = self.encode_client_config(&token)?;
-        let replaced = {
-            let mut guard = lock_unpoison(&self.state);
-            write_private_file_atomic(&target_path, encoded.as_bytes()).map_err(|source| {
-                AgentdBridgeError::WriteConfig {
-                    path: target_path.clone(),
-                    source,
-                }
-            })?;
-            insert(
-                &mut guard,
-                ProvisionedCredential {
-                    token,
-                    host_file: target_path.clone(),
-                    launch_file: Some(target_path.clone()),
-                },
-            )
-        };
+        let target_path = self
+            .credentials
+            .provision_host_file(GuestService::Agentd, owner, encoded)
+            .await
+            .map_err(AgentdBridgeError::Credentials)?;
+        let replaced = insert(&mut lock_unpoison(&self.state), token);
         Ok((target_path, replaced))
     }
 
     fn revoke_scoped_credential(
         &self,
         owner: &PeerOwner,
-        expected_path: &Path,
-        remove_token: impl FnOnce(&mut BrokerState) -> Option<ProvisionedCredential>,
+        remove_token: impl FnOnce(&mut BrokerState) -> Option<AgentdToken>,
     ) -> usize {
-        let (closed_peers, files_to_remove) = {
-            let mut guard = lock_unpoison(&self.state);
-            let before = guard.peers.len();
-            guard.peers.retain(|_, peer| &peer.owner != owner);
-            let closed = before - guard.peers.len();
-            let mut files = Vec::new();
-            if let Some(cred) = remove_token(&mut guard) {
-                files.push(cred.host_file);
-                if let Some(launch) = cred.launch_file {
-                    files.push(launch);
-                }
-            }
-            (closed, files)
-        };
-        let mut removed_expected = false;
-        for path in files_to_remove {
-            if path == expected_path {
-                removed_expected = true;
-            }
-            remove_config_file(&path);
+        let mut guard = lock_unpoison(&self.state);
+        let before = guard.peers.len();
+        guard.peers.retain(|_, peer| &peer.owner != owner);
+        let closed = before - guard.peers.len();
+        if remove_token(&mut guard).is_none() {
+            debug!(?owner, "agentd scoped token already removed");
         }
-        if !removed_expected {
-            remove_config_file(expected_path);
-        }
-        closed_peers
+        closed
     }
 
     pub async fn wait_for_discovery_peer(
@@ -911,132 +781,35 @@ impl AgentdBroker {
         }
     }
 
-    fn encode_client_config(&self, token: &AgentdToken) -> Result<String, AgentdBridgeError> {
+    fn encode_client_config(&self, token: &AgentdToken) -> Result<Vec<u8>, AgentdBridgeError> {
         let config = AgentdClientConfig {
             url: self.ws_url.clone(),
             token: token.clone(),
         };
-        serde_json::to_string(&config).map_err(|source| AgentdBridgeError::EncodeConfig { source })
-    }
-
-    fn ensure_runtime_dir(&self) -> Result<(), AgentdBridgeError> {
-        let previous = create_private_dir(&self.runtime_dir).map_err(|source| {
-            AgentdBridgeError::CreateRuntimeDir {
-                path: self.runtime_dir.clone(),
-                source,
-            }
-        })?;
-        if let PreviousAccess::Shared { mode } = previous {
-            warn!(
-                path = %self.runtime_dir.display(),
-                mode = format_args!("{mode:#o}"),
-                "tightened permissions on agentd runtime directory"
-            );
-        }
-        Ok(())
-    }
-
-    fn config_path_for_tab(&self, tab_id: &TabId) -> Result<PathBuf, AgentdBridgeError> {
-        self.ensure_runtime_dir()?;
-        Ok(self
-            .runtime_dir
-            .join(hashed_config_filename("tab", tab_id.as_str())))
-    }
-
-    fn config_path_for_vm(&self, vm_id: &str) -> Result<PathBuf, AgentdBridgeError> {
-        if let Some(vm_dir) = beamshift_isolated_vm::vm_data_dir(vm_id) {
-            return Ok(vm_dir.join(VM_AGENTD_CONFIG_FILE_NAME));
-        }
-        self.ensure_runtime_dir()?;
-        Ok(self.runtime_dir.join(hashed_config_filename("vm", vm_id)))
-    }
-
-    fn conversation_config_path(&self, conv_id: ConversationId) -> PathBuf {
-        self.runtime_dir
-            .join(format!("conv-{}.json", conv_id.as_i64()))
-    }
-
-    fn discovery_config_path(&self, discovery_id: Uuid) -> PathBuf {
-        self.runtime_dir
-            .join(format!("{DISCOVERY_PREFIX}{discovery_id}.json"))
-    }
-
-    fn config_path_for_conversation(
-        &self,
-        conv_id: ConversationId,
-    ) -> Result<PathBuf, AgentdBridgeError> {
-        self.ensure_runtime_dir()?;
-        Ok(self.conversation_config_path(conv_id))
-    }
-
-    fn config_path_for_discovery(&self, discovery_id: Uuid) -> Result<PathBuf, AgentdBridgeError> {
-        self.ensure_runtime_dir()?;
-        Ok(self.discovery_config_path(discovery_id))
-    }
-
-    fn remove_stale_runtime_files(&self) {
-        let guard = lock_unpoison(&self.state);
-        let active_filenames: HashSet<OsString> = guard
-            .tokens_by_tab
-            .values()
-            .chain(guard.tokens_by_vm.values())
-            .chain(guard.tokens_by_conversation.values())
-            .chain(guard.tokens_by_discovery.values())
-            .flat_map(|cred| std::iter::once(&cred.host_file).chain(cred.launch_file.iter()))
-            .filter(|path| path.parent() == Some(self.runtime_dir.as_path()))
-            .filter_map(|path| path.file_name().map(OsStr::to_os_string))
-            .collect();
-        let entries = match fs::read_dir(&self.runtime_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
-            Err(err) => {
-                warn!(
-                    path = %self.runtime_dir.display(),
-                    %err,
-                    "failed to list agentd runtime credential files"
-                );
-                return;
-            }
-        };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    warn!(%err, "failed to read an agentd credential file entry");
-                    continue;
-                }
-            };
-            let file_name = entry.file_name();
-            if !is_managed_runtime_config_filename(&file_name)
-                || active_filenames.contains(&file_name)
-            {
-                continue;
-            }
-            remove_config_file(&entry.path());
-        }
+        serde_json::to_vec(&config).map_err(|source| AgentdBridgeError::EncodeConfig { source })
     }
 
     fn verify_bearer(&self, headers: &HeaderMap) -> Option<VerifiedPeer> {
         let candidate = extract_bearer_token(headers)?;
         let guard = lock_unpoison(&self.state);
         let mut matched: Option<PeerIdentity> = None;
-        for (vm_id, provisioned) in &guard.tokens_by_vm {
-            if ClipboardBroker::tokens_equal(provisioned.token.as_str(), candidate) {
+        for (vm_id, token) in &guard.tokens_by_vm {
+            if tokens_equal(token.as_str(), candidate) {
                 matched = Some(PeerIdentity::Vm(vm_id.clone()));
             }
         }
-        for (tab_id, provisioned) in &guard.tokens_by_tab {
-            if ClipboardBroker::tokens_equal(provisioned.token.as_str(), candidate) {
+        for (tab_id, token) in &guard.tokens_by_tab {
+            if tokens_equal(token.as_str(), candidate) {
                 matched = Some(PeerIdentity::Tab(tab_id.clone()));
             }
         }
-        for (&conv_id, provisioned) in &guard.tokens_by_conversation {
-            if ClipboardBroker::tokens_equal(provisioned.token.as_str(), candidate) {
+        for (&conv_id, token) in &guard.tokens_by_conversation {
+            if tokens_equal(token.as_str(), candidate) {
                 matched = Some(PeerIdentity::Conversation(conv_id));
             }
         }
-        for (&discovery_id, provisioned) in &guard.tokens_by_discovery {
-            if ClipboardBroker::tokens_equal(provisioned.token.as_str(), candidate) {
+        for (&discovery_id, token) in &guard.tokens_by_discovery {
+            if tokens_equal(token.as_str(), candidate) {
                 matched = Some(PeerIdentity::Discovery(discovery_id));
             }
         }
@@ -1306,7 +1079,7 @@ impl Drop for TurnSubscriberGuard<'_> {
 }
 
 fn has_active_token(guard: &BrokerState, identity: &PeerIdentity, token: &str) -> bool {
-    let cred = match identity {
+    let stored = match identity {
         PeerIdentity::Vm(vm_id) => guard.tokens_by_vm.get(vm_id),
         PeerIdentity::Tab(tab_id) => guard.tokens_by_tab.get(tab_id).or_else(|| {
             guard
@@ -1317,7 +1090,7 @@ fn has_active_token(guard: &BrokerState, identity: &PeerIdentity, token: &str) -
         PeerIdentity::Conversation(conv_id) => guard.tokens_by_conversation.get(conv_id),
         PeerIdentity::Discovery(discovery_id) => guard.tokens_by_discovery.get(discovery_id),
     };
-    cred.is_some_and(|provisioned| ClipboardBroker::tokens_equal(provisioned.token.as_str(), token))
+    stored.is_some_and(|active| tokens_equal(active.as_str(), token))
 }
 
 pub async fn connect_ws(
@@ -1640,35 +1413,7 @@ fn mint_agentd_token() -> Result<AgentdToken, AgentdBridgeError> {
     Ok(AgentdToken::new(token))
 }
 
-fn hashed_config_filename(prefix: &str, raw_id: &str) -> String {
-    let digest = Sha256::digest(raw_id.as_bytes());
-    format!("{prefix}-{digest:x}.json")
-}
-
-fn is_managed_runtime_config_filename(file_name: &OsStr) -> bool {
-    let Some(name) = file_name.to_str() else {
-        return false;
-    };
-    let Some(stem) = name.strip_suffix(".json") else {
-        return false;
-    };
-    stem.strip_prefix("tab-")
-        .or_else(|| stem.strip_prefix("vm-"))
-        .or_else(|| stem.strip_prefix("conv-"))
-        .or_else(|| stem.strip_prefix(DISCOVERY_PREFIX))
-        .is_some_and(|rest| !rest.is_empty())
-}
-
-fn read_persisted_token(path: &Path) -> Option<AgentdToken> {
-    let raw = fs::read_to_string(path).ok()?;
-    let config: AgentdClientConfig = serde_json::from_str(&raw).ok()?;
+fn decode_persisted_token(bytes: &[u8]) -> Option<AgentdToken> {
+    let config: AgentdClientConfig = serde_json::from_slice(bytes).ok()?;
     (!config.token.as_str().trim().is_empty()).then_some(config.token)
-}
-
-fn remove_config_file(path: &Path) {
-    if let Err(err) = fs::remove_file(path)
-        && err.kind() != io::ErrorKind::NotFound
-    {
-        warn!(path = %path.display(), %err, "failed to remove agentd credential file");
-    }
 }

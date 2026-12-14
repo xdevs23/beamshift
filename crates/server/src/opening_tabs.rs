@@ -114,6 +114,10 @@ impl OpeningObservation {
             .contains(tab_id)
     }
 
+    pub fn snapshot_tabs(&self) -> HashSet<TabId> {
+        lock_unpoison(&self.tabs.state).observed_tabs.clone()
+    }
+
     pub fn covers_scratch_dir(&self, dir: &Path) -> bool {
         lock_unpoison(&self.tabs.state)
             .observed_scratch_dirs

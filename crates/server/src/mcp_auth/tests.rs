@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::error::Error;
+use std::fs;
+use std::path::PathBuf;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -9,12 +11,16 @@ use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::TabId;
+use beamshift_guest_wire::McpBridgeConfig;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
+use uuid::Uuid;
+
+use crate::guest_credentials::GuestCredentials;
 
 use super::{
-    JWT_ISSUER, JwtClaims, McpAuthError, McpSigningKey, SIGNING_KEY_LEN, SignedMcpToken, mint_jwt,
-    verify_jwt,
+    JWT_ISSUER, JwtClaims, McpAuthError, McpSigningKey, McpTokenBroker, SIGNING_KEY_LEN,
+    SignedMcpToken, mint_jwt, verify_jwt,
 };
 
 fn test_signing_key(seed: u8) -> McpSigningKey {
@@ -242,5 +248,82 @@ fn rejects_unexpected_typ_header() -> Result<(), Box<dyn Error>> {
     )?;
     let outcome = verify_jwt(&key, &token);
     assert!(matches!(outcome, Err(McpAuthError::InvalidHeader)));
+    Ok(())
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, std::io::Error> {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.path) {
+            tracing::warn!(
+                path = %self.path.display(),
+                %err,
+                "failed to clean up MCP auth test temp dir"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn broker_provisions_authenticates_and_revokes_tab_and_manager_sessions()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("beamshift-mcp-broker")?;
+    let credentials = GuestCredentials::start(temp.path.join("guest-credentials")).await?;
+    let broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        test_signing_key(0x55),
+        credentials.handle(),
+    );
+
+    let tab_id = TabId::new("tab-mcp-1");
+    let project_id = ProjectId::new("proj-mcp-1");
+    let tab_file = broker
+        .provision_tab(
+            &tab_id,
+            &project_id,
+            McpRole::ManualSession,
+            String::from("claude"),
+        )
+        .await?;
+    let tab_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&tab_file)?)?;
+    let tab_principal = broker.authenticate(&tab_cfg.token)?;
+    assert_eq!(tab_principal.project_id, project_id);
+    assert_eq!(tab_principal.sub, McpSubject::Tab(tab_id.clone()));
+
+    broker.release_tab(&tab_id).await;
+    assert!(!tab_file.exists());
+    assert!(matches!(
+        broker.authenticate(&tab_cfg.token),
+        Err(McpAuthError::Revoked)
+    ));
+
+    let conv_id = ConversationId::new(17);
+    let mgr_file = broker
+        .provision_manager_conversation(conv_id, &project_id)
+        .await?;
+    let mgr_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&mgr_file)?)?;
+    let mgr_principal = broker.authenticate(&mgr_cfg.token)?;
+    assert_eq!(mgr_principal.role, McpRole::ProjectManager);
+    assert_eq!(mgr_principal.sub, McpSubject::ManagerConversation(conv_id));
+
+    broker.revoke_manager_conversation(conv_id).await;
+    assert!(!mgr_file.exists());
+    assert!(matches!(
+        broker.authenticate(&mgr_cfg.token),
+        Err(McpAuthError::Revoked)
+    ));
+
+    credentials.shutdown().await;
     Ok(())
 }

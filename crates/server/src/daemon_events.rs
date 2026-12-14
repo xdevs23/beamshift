@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
-use beamshift_core::terminal::{ClipboardLifecycle, TabExitHook, TabId, TabMeta, TabState};
+use beamshift_core::terminal::{TabExitHook, TabId, TabMeta, TabState};
 use beamshift_daemon_protocol::client::{
     AttachmentUpdate, DaemonClient, DaemonClientError, DaemonEvent, ServerAttachment,
     ServerEventStream,
@@ -76,6 +76,12 @@ impl AdoptedTabs {
 
     fn keeps_tab(&self, tab_id: &TabId) -> bool {
         self.tab_ids.contains(tab_id) || self.opening.covers_tab(tab_id)
+    }
+
+    fn kept_tab_ids(&self) -> HashSet<TabId> {
+        let mut kept = self.tab_ids.clone();
+        kept.extend(self.opening.snapshot_tabs());
+        kept
     }
 
     fn keeps_scratch_dir(&self, dir: &Path) -> bool {
@@ -200,28 +206,34 @@ impl DaemonEventHandler {
         background_boots: Vec<TabMeta>,
         opening: OpeningObservation,
     ) {
-        let kept = AdoptedTabs::new(&live_tabs, &background_boots, opening);
+        let kept = Arc::new(AdoptedTabs::new(&live_tabs, &background_boots, opening));
         let adopted_tabs: Vec<TabMeta> = live_tabs.into_iter().chain(background_boots).collect();
-        let clipboard = Arc::clone(&self.clipboard);
-        let mcp_auth = Arc::clone(&self.mcp_auth);
-        let agentd = Arc::clone(&self.agentd);
+        let kept_for_clipboard = Arc::clone(&kept);
+        self.clipboard
+            .reconcile_live_tabs(&adopted_tabs, move || kept_for_clipboard.kept_tab_ids())
+            .await;
+        let kept_for_mcp = Arc::clone(&kept);
+        self.mcp_auth
+            .reconcile_live_tabs(&adopted_tabs, move || kept_for_mcp.kept_tab_ids())
+            .await;
+        let kept_for_agentd = Arc::clone(&kept);
+        self.agentd
+            .reconcile_live_tabs(&adopted_tabs, move || kept_for_agentd.kept_tab_ids())
+            .await;
         let store = Arc::clone(&self.store);
-        let reconciled = task::spawn_blocking(move || {
-            clipboard.reconcile_live_tabs(&adopted_tabs, |tab_id| kept.keeps_tab(tab_id));
-            mcp_auth.reconcile_live_tabs(&adopted_tabs, |tab_id| kept.keeps_tab(tab_id));
-            agentd.reconcile_live_tabs(&adopted_tabs, |tab_id| kept.keeps_tab(tab_id));
-            scratch_cleanup::sweep_inactive_scratch_dirs(&store, |dir| kept.keeps_scratch_dir(dir));
-            kept
+        let kept_for_scratch = Arc::clone(&kept);
+        if let Err(err) = task::spawn_blocking(move || {
+            scratch_cleanup::sweep_inactive_scratch_dirs(&store, |dir| {
+                kept_for_scratch.keeps_scratch_dir(dir)
+            });
         })
-        .await;
-        match reconciled {
-            Ok(kept) => {
-                self.local_attachments
-                    .retain_tabs(|tab_id| kept.keeps_tab(tab_id))
-                    .await;
-            }
-            Err(err) => error!(%err, "adopting live terminal tabs ended abnormally"),
+        .await
+        {
+            error!(%err, "sweeping inactive scratch directories ended abnormally");
         }
+        self.local_attachments
+            .retain_tabs(|tab_id| kept.keeps_tab(tab_id))
+            .await;
         self.bus.publish(ChangeSignal::new(ChangeTopic::Tabs));
     }
 
@@ -229,42 +241,39 @@ impl DaemonEventHandler {
         match event {
             DaemonEvent::TabsChanged => self.bus.publish(ChangeSignal::new(ChangeTopic::Tabs)),
             DaemonEvent::TabVmBound { tab_id, vm_id } => {
-                let clipboard = Arc::clone(&self.clipboard);
-                let mcp_auth = Arc::clone(&self.mcp_auth);
-                let agentd = Arc::clone(&self.agentd);
-                run_blocking(move || {
-                    clipboard.bind_vm(&tab_id, &vm_id);
-                    mcp_auth.bind_vm(&tab_id, &vm_id);
-                    agentd.bind_vm(&tab_id, &vm_id);
-                })
-                .await;
+                self.clipboard.bind_vm(&tab_id, &vm_id).await;
+                self.mcp_auth.bind_vm(&tab_id, &vm_id).await;
+                self.agentd.bind_vm(&tab_id, &vm_id).await;
             }
             DaemonEvent::TabReleased { tab_id } => {
                 self.local_attachments.release_tab(&tab_id).await;
-                let clipboard = Arc::clone(&self.clipboard);
-                let mcp_auth = Arc::clone(&self.mcp_auth);
-                let agentd = Arc::clone(&self.agentd);
-                run_blocking(move || {
-                    clipboard.release_tab(&tab_id);
-                    mcp_auth.release_closed_tab(&tab_id, is_vm_running);
-                    agentd.release_closed_tab(&tab_id, is_vm_running);
-                })
-                .await;
+                self.clipboard.release_tab(&tab_id).await;
+                self.mcp_auth
+                    .release_closed_tab(&tab_id, is_vm_running)
+                    .await;
+                self.agentd.release_closed_tab(&tab_id, is_vm_running).await;
             }
             DaemonEvent::TabExited { meta } => {
-                let scratch_cleanup = Arc::clone(&self.scratch_cleanup);
-                let mcp_auth = Arc::clone(&self.mcp_auth);
-                let agentd = Arc::clone(&self.agentd);
-                run_blocking(move || {
-                    if let Some(vm_id) = meta.vm_id.as_deref() {
-                        if !is_vm_running(vm_id) {
-                            mcp_auth.revoke_vm(vm_id);
-                            agentd.revoke_vm(vm_id);
+                if let Some(vm_id) = meta.vm_id.as_deref() {
+                    let check_vm = vm_id.to_owned();
+                    let running = match task::spawn_blocking(move || is_vm_running(&check_vm)).await
+                    {
+                        Ok(running) => running,
+                        Err(err) => {
+                            error!(%err, "checking VM status on tab exit ended abnormally");
+                            true
                         }
-                    } else {
-                        mcp_auth.release_unbound_tab(&meta.id);
-                        agentd.release_unbound_tab(&meta.id);
+                    };
+                    if !running {
+                        self.mcp_auth.revoke_vm(vm_id).await;
+                        self.agentd.revoke_vm(vm_id).await;
                     }
+                } else {
+                    self.mcp_auth.release_unbound_tab(&meta.id).await;
+                    self.agentd.release_unbound_tab(&meta.id).await;
+                }
+                let scratch_cleanup = Arc::clone(&self.scratch_cleanup);
+                run_blocking(move || {
                     scratch_cleanup.tab_exited(&meta);
                 })
                 .await;

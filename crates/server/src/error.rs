@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use beamshift_daemon_protocol::client::DaemonClientError;
 use beamshift_store::StoreError;
 
+use crate::guest_credentials::GuestCredentialsError;
 use crate::local_attachments::LocalAttachmentError;
 use crate::manager_vm::ManagerVmError;
 use crate::mcp_auth::McpAuthError;
@@ -17,6 +18,7 @@ use crate::tls::TlsSetupError;
 pub enum ServerError {
     Store(StoreError),
     Tls(TlsSetupError),
+    GuestCredentials(GuestCredentialsError),
     McpAuth(McpAuthError),
     ManagerVm(ManagerVmError),
     Attachments(LocalAttachmentError),
@@ -38,6 +40,9 @@ impl fmt::Display for ServerError {
         match self {
             Self::Store(error) => write!(formatter, "store initialization failed: {error}"),
             Self::Tls(error) => write!(formatter, "TLS setup failed: {error}"),
+            Self::GuestCredentials(error) => {
+                write!(formatter, "guest credential storage setup failed: {error}")
+            }
             Self::McpAuth(error) => write!(formatter, "MCP auth setup failed: {error}"),
             Self::ManagerVm(error) => write!(formatter, "manager VM pool setup failed: {error}"),
             Self::Attachments(error) => {
@@ -63,6 +68,7 @@ impl Error for ServerError {
         match self {
             Self::Store(source) => Some(source),
             Self::Tls(source) => Some(source),
+            Self::GuestCredentials(source) => Some(source),
             Self::McpAuth(source) => Some(source),
             Self::ManagerVm(source) => Some(source),
             Self::Attachments(source) => Some(source),

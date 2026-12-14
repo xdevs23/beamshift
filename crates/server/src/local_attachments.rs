@@ -17,11 +17,18 @@ use tracing::warn;
 use crate::attachment_name::AttachmentFileName;
 
 pub(crate) const PRIVATE_DIR_MODE: u32 = 0o700;
-pub(crate) const PRIVATE_FILE_MODE: u32 = 0o600;
+const PRIVATE_FILE_MODE: u32 = 0o600;
 
-pub(crate) struct StoredStreamFile {
-    pub path: PathBuf,
+pub(crate) struct StreamedTempFile {
+    pub guard: PartialFileGuard,
     pub size_bytes: u64,
+}
+
+pub(crate) enum StreamFileError {
+    CreateFile { path: PathBuf, source: io::Error },
+    ReceiveBody { source: axum::Error },
+    WriteFile { path: PathBuf, source: io::Error },
+    MoveIntoPlace { path: PathBuf, source: io::Error },
 }
 
 pub struct LocalAttachmentStore {
@@ -80,6 +87,17 @@ impl Error for LocalAttachmentError {
     }
 }
 
+impl LocalAttachmentError {
+    fn from_stream(err: StreamFileError) -> Self {
+        match err {
+            StreamFileError::CreateFile { path, source } => Self::CreateFile { path, source },
+            StreamFileError::ReceiveBody { source } => Self::ReceiveBody { source },
+            StreamFileError::WriteFile { path, source } => Self::WriteFile { path, source },
+            StreamFileError::MoveIntoPlace { path, source } => Self::MoveIntoPlace { path, source },
+        }
+    }
+}
+
 impl LocalAttachmentStore {
     pub fn open(root: PathBuf) -> Result<Self, LocalAttachmentError> {
         std::fs::DirBuilder::new()
@@ -103,8 +121,17 @@ impl LocalAttachmentStore {
     ) -> Result<PathBuf, LocalAttachmentError> {
         let tab_dir = self.tab_dir(tab_id);
         ensure_private_dir_async(&tab_dir).await?;
-        let stored = stream_body_to_private_file(&tab_dir, name, body).await?;
-        Ok(stored.path)
+        let temp_path = tab_dir.join(format!(".{name}.part"));
+        let streamed = stream_body_to_temp_file(temp_path, body)
+            .await
+            .map_err(LocalAttachmentError::from_stream)?;
+        let final_path = tab_dir.join(name.as_str());
+        streamed
+            .guard
+            .move_into_place(&final_path)
+            .await
+            .map_err(LocalAttachmentError::from_stream)?;
+        Ok(final_path)
     }
 
     pub async fn discard(&self, tab_id: &TabId, name: &AttachmentFileName) {
@@ -159,14 +186,14 @@ struct PartialUpload {
 }
 
 impl PartialUpload {
-    async fn create(path: PathBuf) -> Result<Self, LocalAttachmentError> {
+    async fn create(path: PathBuf) -> Result<Self, StreamFileError> {
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(PRIVATE_FILE_MODE)
             .open(&path)
             .await
-            .map_err(|source| LocalAttachmentError::CreateFile {
+            .map_err(|source| StreamFileError::CreateFile {
                 path: path.clone(),
                 source,
             })?;
@@ -177,15 +204,18 @@ impl PartialUpload {
     }
 }
 
-struct PartialFileGuard {
+pub(crate) struct PartialFileGuard {
     path: PathBuf,
     moved: bool,
 }
 
 impl PartialFileGuard {
-    async fn move_into_place(mut self, final_path: &Path) -> Result<(), LocalAttachmentError> {
+    pub(crate) async fn move_into_place(
+        mut self,
+        final_path: &Path,
+    ) -> Result<(), StreamFileError> {
         fs::rename(&self.path, final_path).await.map_err(|source| {
-            LocalAttachmentError::MoveIntoPlace {
+            StreamFileError::MoveIntoPlace {
                 path: final_path.to_path_buf(),
                 source,
             }
@@ -208,7 +238,7 @@ impl Drop for PartialFileGuard {
     }
 }
 
-pub(crate) async fn ensure_private_dir_async(dir: &Path) -> Result<(), LocalAttachmentError> {
+async fn ensure_private_dir_async(dir: &Path) -> Result<(), LocalAttachmentError> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(PRIVATE_DIR_MODE)
@@ -220,20 +250,18 @@ pub(crate) async fn ensure_private_dir_async(dir: &Path) -> Result<(), LocalAtta
         })
 }
 
-pub(crate) async fn stream_body_to_private_file(
-    dir: &Path,
-    name: &AttachmentFileName,
+pub(crate) async fn stream_body_to_temp_file(
+    temp_path: PathBuf,
     body: Body,
-) -> Result<StoredStreamFile, LocalAttachmentError> {
-    let PartialUpload { mut file, guard } =
-        PartialUpload::create(dir.join(format!(".{name}.part"))).await?;
+) -> Result<StreamedTempFile, StreamFileError> {
+    let PartialUpload { mut file, guard } = PartialUpload::create(temp_path).await?;
     let mut size_bytes = 0_u64;
     let mut chunks = body.into_data_stream();
     while let Some(chunk) = chunks.next().await {
-        let bytes = chunk.map_err(|source| LocalAttachmentError::ReceiveBody { source })?;
+        let bytes = chunk.map_err(|source| StreamFileError::ReceiveBody { source })?;
         file.write_all(&bytes)
             .await
-            .map_err(|source| LocalAttachmentError::WriteFile {
+            .map_err(|source| StreamFileError::WriteFile {
                 path: guard.path.clone(),
                 source,
             })?;
@@ -242,18 +270,12 @@ pub(crate) async fn stream_body_to_private_file(
     }
     file.flush()
         .await
-        .map_err(|source| LocalAttachmentError::WriteFile {
+        .map_err(|source| StreamFileError::WriteFile {
             path: guard.path.clone(),
             source,
         })?;
     drop(file);
-
-    let final_path = dir.join(name.as_str());
-    guard.move_into_place(&final_path).await?;
-    Ok(StoredStreamFile {
-        path: final_path,
-        size_bytes,
-    })
+    Ok(StreamedTempFile { guard, size_bytes })
 }
 
 pub(crate) async fn remove_tree_logged(path: &Path) {

@@ -10,6 +10,7 @@ use beamshift_store::StoreError;
 
 use crate::guest_credentials::GuestCredentialsError;
 use crate::local_attachments::LocalAttachmentError;
+use crate::manager_attachments::ManagerAttachmentOpenError;
 use crate::manager_vm::ManagerVmError;
 use crate::mcp_auth::McpAuthError;
 use crate::tls::TlsSetupError;
@@ -22,6 +23,7 @@ pub enum ServerError {
     McpAuth(McpAuthError),
     ManagerVm(ManagerVmError),
     Attachments(LocalAttachmentError),
+    ManagerAttachments(ManagerAttachmentOpenError),
     Daemon(DaemonClientError),
     Bind {
         address: SocketAddr,
@@ -51,6 +53,12 @@ impl fmt::Display for ServerError {
                     "attachment upload directory setup failed: {error}"
                 )
             }
+            Self::ManagerAttachments(error) => {
+                write!(
+                    formatter,
+                    "manager attachment directory setup failed: {error}"
+                )
+            }
             Self::Daemon(error) => write!(formatter, "terminal daemon unavailable: {error}"),
             Self::Bind { address, .. } => {
                 write!(formatter, "failed to bind HTTP listener on {address}")
@@ -72,6 +80,7 @@ impl Error for ServerError {
             Self::McpAuth(source) => Some(source),
             Self::ManagerVm(source) => Some(source),
             Self::Attachments(source) => Some(source),
+            Self::ManagerAttachments(source) => Some(source),
             Self::Daemon(source) => Some(source),
             Self::Bind { source, .. } | Self::Serve { source } | Self::SignalHandler { source } => {
                 Some(source)

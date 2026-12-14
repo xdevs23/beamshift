@@ -30,8 +30,8 @@ use tokio::task;
 use tracing::{error, warn};
 
 use crate::manager_attachments::{
-    ManagerAttachmentMaterializeError, ManagerAttachmentResolveError, ManagerAttachmentStore,
-    format_message_with_attachments, plan_batch_names,
+    ClaimedBatch, ManagerAttachmentMaterializeError, ManagerAttachmentResolveError,
+    ManagerAttachmentStore, format_message_with_attachments,
 };
 use crate::manager_catalog::{
     CatalogSelectionError, catalog_response, catalog_to_harness, config_block,
@@ -429,12 +429,7 @@ pub async fn send_message(
     Path(project_id): Path<String>,
     Json(payload): Json<SendManagerMessageRequest>,
 ) -> Result<(StatusCode, Json<SendManagerMessageResponse>), ManagerApiError> {
-    let trimmed = payload.content.trim();
-    if trimmed.is_empty() && payload.attachment_ids.is_empty() {
-        return Err(ManagerApiError::EmptyMessage);
-    }
-
-    let message_text = trimmed.to_owned();
+    let message_text = payload.content;
     let attachment_ids = payload.attachment_ids;
     let project_id = ProjectId::new(project_id);
     let conversation_id = payload.conversation_id;
@@ -501,88 +496,167 @@ fn commit_send_message(
     .map_err(ManagerApiError::InvalidSelection)?;
     ensure_project_exists(store, input.project_id)?;
 
-    let validated = attachments
-        .validate_batch(input.project_id, input.attachment_ids)
+    let catalog = AllowedCatalog {
+        allowed: &allowed,
+        models: &models,
+    };
+    let claimed = attachments
+        .claim_batch(input.project_id, input.attachment_ids)
         .map_err(ManagerApiError::from_attachment_resolve)?;
 
     match input.conversation_id {
-        None => {
-            let initial_config = resolve_config(
-                &models,
-                None,
-                input.selection.harness,
-                input.selection.model.as_deref(),
-                input.selection.reasoning_effort,
-            )
-            .map_err(ManagerApiError::InvalidSelection)?;
-            ensure_manager_harness_allowed(&allowed, initial_config.harness)?;
-            let planned_names = plan_batch_names(&validated);
-            let final_content = format_message_with_attachments(&planned_names, trimmed);
-            let batch = [
-                config_block(initial_config).map_err(ManagerApiError::InvalidSelection)?,
-                NewBlock::visible(BlockPayload::Text {
-                    role: Role::User,
-                    content: final_content,
-                    queued_from: None,
-                }),
-            ];
-            let (conversation, ids) = store
-                .create_conversation_with_blocks(input.project_id, &batch)
-                .map_err(|err| ManagerApiError::from_store(&err))?;
-            let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
-            if !validated.is_empty() {
-                let workspace_dir = workspace_dir_for(conversation.id);
-                let materialized =
-                    ManagerAttachmentStore::materialize_into_workspace(&validated, &workspace_dir)
-                        .map_err(|err| ManagerApiError::from_attachment_materialize(&err))?;
+        None => commit_new_conversation_send(
+            store,
+            &catalog,
+            workspace_dir_for,
+            input,
+            trimmed,
+            claimed,
+        ),
+        Some(raw_cid) => commit_existing_conversation_send(
+            store,
+            &catalog,
+            workspace_dir_for,
+            ConversationId::new(raw_cid),
+            input,
+            trimmed,
+            claimed,
+        ),
+    }
+}
+
+fn commit_new_conversation_send(
+    store: &SqliteStore,
+    catalog: &AllowedCatalog<'_>,
+    workspace_dir_for: impl Fn(ConversationId) -> PathBuf,
+    input: &SendMessageInput<'_>,
+    trimmed: &str,
+    claimed: ClaimedBatch,
+) -> Result<SendManagerMessageResponse, ManagerApiError> {
+    let initial_config = resolve_config(
+        catalog.models,
+        None,
+        input.selection.harness,
+        input.selection.model.as_deref(),
+        input.selection.reasoning_effort,
+    )
+    .map_err(ManagerApiError::InvalidSelection)?;
+    ensure_manager_harness_allowed(catalog.allowed, initial_config.harness)?;
+    let cfg_block = config_block(initial_config).map_err(ManagerApiError::InvalidSelection)?;
+    if claimed.is_empty() {
+        let batch = [
+            cfg_block,
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: trimmed.to_owned(),
+                queued_from: None,
+            }),
+        ];
+        let (conversation, ids) = store
+            .create_conversation_with_blocks(input.project_id, &batch)
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
+        return Ok(SendManagerMessageResponse {
+            conversation_id: conversation.id.as_i64(),
+            block_id: block_id.as_i64(),
+            queued: false,
+        });
+    }
+
+    let conversation = store
+        .create_conversation(input.project_id)
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    let workspace_dir = workspace_dir_for(conversation.id);
+    let materialized = match claimed.materialize_into_workspace(&workspace_dir) {
+        Ok(materialized) => materialized,
+        Err(err) => {
+            cleanup_empty_conversation(store, conversation.id);
+            return Err(ManagerApiError::from_attachment_materialize(&err));
+        }
+    };
+    let final_content = format_message_with_attachments(&materialized.names(), trimmed);
+    let batch = [
+        cfg_block,
+        NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: final_content,
+            queued_from: None,
+        }),
+    ];
+    match store.append_blocks(conversation.id, &batch) {
+        Ok(ids) => {
+            if let Some(block_id) = ids.last().copied() {
                 materialized.commit();
-            }
-            Ok(SendManagerMessageResponse {
-                conversation_id: conversation.id.as_i64(),
-                block_id: block_id.as_i64(),
-                queued: false,
-            })
-        }
-        Some(raw_cid) => {
-            let conv_id = ConversationId::new(raw_cid);
-            drop(load_project_conversation(store, input.project_id, conv_id)?);
-            let catalog = AllowedCatalog {
-                allowed: &allowed,
-                models: &models,
-            };
-            if validated.is_empty() {
-                return append_or_queue_user_message(
-                    store,
-                    &catalog,
-                    input.project_id,
-                    conv_id,
-                    trimmed,
-                    input.selection,
-                );
-            }
-            let workspace_dir = workspace_dir_for(conv_id);
-            let materialized =
-                ManagerAttachmentStore::materialize_into_workspace(&validated, &workspace_dir)
-                    .map_err(|err| ManagerApiError::from_attachment_materialize(&err))?;
-            let final_content = format_message_with_attachments(&materialized.names(), trimmed);
-            match append_or_queue_user_message(
-                store,
-                &catalog,
-                input.project_id,
-                conv_id,
-                &final_content,
-                input.selection,
-            ) {
-                Ok(resp) => {
-                    materialized.commit();
-                    Ok(resp)
-                }
-                Err(err) => {
-                    materialized.rollback();
-                    Err(err)
-                }
+                Ok(SendManagerMessageResponse {
+                    conversation_id: conversation.id.as_i64(),
+                    block_id: block_id.as_i64(),
+                    queued: false,
+                })
+            } else {
+                materialized.rollback();
+                cleanup_empty_conversation(store, conversation.id);
+                Err(ManagerApiError::Storage)
             }
         }
+        Err(err) => {
+            materialized.rollback();
+            cleanup_empty_conversation(store, conversation.id);
+            Err(ManagerApiError::from_store(&err))
+        }
+    }
+}
+
+fn commit_existing_conversation_send(
+    store: &SqliteStore,
+    catalog: &AllowedCatalog<'_>,
+    workspace_dir_for: impl Fn(ConversationId) -> PathBuf,
+    conv_id: ConversationId,
+    input: &SendMessageInput<'_>,
+    trimmed: &str,
+    claimed: ClaimedBatch,
+) -> Result<SendManagerMessageResponse, ManagerApiError> {
+    drop(load_project_conversation(store, input.project_id, conv_id)?);
+    if claimed.is_empty() {
+        return append_or_queue_user_message(
+            store,
+            catalog,
+            input.project_id,
+            conv_id,
+            trimmed,
+            input.selection,
+        );
+    }
+    let workspace_dir = workspace_dir_for(conv_id);
+    let materialized = claimed
+        .materialize_into_workspace(&workspace_dir)
+        .map_err(|err| ManagerApiError::from_attachment_materialize(&err))?;
+    let final_content = format_message_with_attachments(&materialized.names(), trimmed);
+    match append_or_queue_user_message(
+        store,
+        catalog,
+        input.project_id,
+        conv_id,
+        &final_content,
+        input.selection,
+    ) {
+        Ok(resp) => {
+            materialized.commit();
+            Ok(resp)
+        }
+        Err(err) => {
+            materialized.rollback();
+            Err(err)
+        }
+    }
+}
+
+fn cleanup_empty_conversation(store: &SqliteStore, conv_id: ConversationId) {
+    if let Err(err) = store.delete_empty_conversation(conv_id) {
+        warn!(
+            conversation_id = conv_id.as_i64(),
+            error = &err as &dyn Error,
+            "failed to delete empty conversation after send failure"
+        );
     }
 }
 
@@ -1235,7 +1309,10 @@ mod harness_consent_tests {
 #[cfg(test)]
 mod send_message_attachment_tests {
     use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::thread;
 
     use axum::body::Body;
     use beamshift_core::ledger::{
@@ -1249,12 +1326,15 @@ mod send_message_attachment_tests {
     use crate::attachment_name::AttachmentFileName;
     use crate::manager_attachments::ManagerAttachmentStore;
 
-    use super::{ManagerApiError, SelectionOverride, SendMessageInput, commit_send_message};
+    use super::{
+        MAX_QUEUED_MESSAGES, ManagerApiError, SelectionOverride, SendMessageInput,
+        commit_send_message,
+    };
 
     struct TestEnv {
         root: PathBuf,
         store: SqliteStore,
-        attachments: ManagerAttachmentStore,
+        attachments: Arc<ManagerAttachmentStore>,
         project_id: ProjectId,
     }
 
@@ -1290,8 +1370,10 @@ mod send_message_attachment_tests {
                 )
                 .map_err(|err| err.to_string())?;
             assert!(replaced);
-            let attachments = ManagerAttachmentStore::open_under_data_dir(&root)
-                .map_err(|err| err.to_string())?;
+            let attachments = Arc::new(
+                ManagerAttachmentStore::open_under_data_dir(&root)
+                    .map_err(|err| err.to_string())?,
+            );
             Ok(Self {
                 root,
                 store,
@@ -1304,6 +1386,31 @@ mod send_message_attachment_tests {
             self.root
                 .join("manager-workspaces")
                 .join(format!("conv-{}", conv_id.as_i64()))
+        }
+
+        fn send(
+            &self,
+            conversation_id: Option<i64>,
+            content: &str,
+            attachment_ids: &[String],
+        ) -> Result<super::SendManagerMessageResponse, ManagerApiError> {
+            let selection = SelectionOverride {
+                harness: None,
+                model: None,
+                reasoning_effort: None,
+            };
+            commit_send_message(
+                &self.store,
+                &self.attachments,
+                |cid| self.workspace_dir(cid),
+                &SendMessageInput {
+                    project_id: &self.project_id,
+                    conversation_id,
+                    content,
+                    attachment_ids,
+                    selection: &selection,
+                },
+            )
         }
     }
 
@@ -1320,71 +1427,64 @@ mod send_message_attachment_tests {
     #[tokio::test]
     async fn send_message_validates_attachments_before_inserting_blocks() -> Result<(), String> {
         let env = TestEnv::open("validate")?;
-        let selection = SelectionOverride {
-            harness: None,
-            model: None,
-            reasoning_effort: None,
-        };
-
-        let empty = commit_send_message(
-            &env.store,
-            &env.attachments,
-            |cid| env.workspace_dir(cid),
-            &SendMessageInput {
-                project_id: &env.project_id,
-                conversation_id: None,
-                content: "   ",
-                attachment_ids: &[],
-                selection: &selection,
-            },
-        );
-        assert!(matches!(empty, Err(ManagerApiError::EmptyMessage)));
-
         let missing_id = Uuid::new_v4().to_string();
-        let missing = commit_send_message(
-            &env.store,
-            &env.attachments,
-            |cid| env.workspace_dir(cid),
-            &SendMessageInput {
-                project_id: &env.project_id,
-                conversation_id: None,
-                content: "hello",
-                attachment_ids: &[missing_id],
-                selection: &selection,
-            },
-        );
+
         assert!(matches!(
-            missing,
+            env.send(None, "   ", &[]),
+            Err(ManagerApiError::EmptyMessage)
+        ));
+        assert!(matches!(
+            env.send(None, "hello", std::slice::from_ref(&missing_id)),
             Err(ManagerApiError::AttachmentNotFound { .. })
         ));
-
-        let invalid = commit_send_message(
-            &env.store,
-            &env.attachments,
-            |cid| env.workspace_dir(cid),
-            &SendMessageInput {
-                project_id: &env.project_id,
-                conversation_id: None,
-                content: "hello",
-                attachment_ids: &[String::from("../etc/passwd")],
-                selection: &selection,
-            },
-        );
         assert!(matches!(
-            invalid,
+            env.send(None, "hello", &[String::from("../etc/passwd")]),
             Err(ManagerApiError::InvalidAttachmentId { .. })
         ));
+        assert!(
+            env.store
+                .list_conversations(&env.project_id)
+                .map_err(|err| err.to_string())?
+                .is_empty()
+        );
 
-        let conversations = env
+        let existing = env
+            .send(None, "initial message", &[])
+            .map_err(|_| String::from("expected initial conversation creation to succeed"))?;
+        let conv_id = ConversationId::new(existing.conversation_id);
+        let before_count = env
             .store
-            .list_conversations(&env.project_id)
-            .map_err(|err| err.to_string())?;
-        assert!(conversations.is_empty());
+            .list_blocks(conv_id)
+            .map_err(|err| err.to_string())?
+            .len();
+
+        assert!(matches!(
+            env.send(
+                Some(existing.conversation_id),
+                "should not insert",
+                &[missing_id],
+            ),
+            Err(ManagerApiError::AttachmentNotFound { .. })
+        ));
+        assert!(matches!(
+            env.send(
+                Some(existing.conversation_id),
+                "should not insert",
+                &[String::from("not-a-uuid")],
+            ),
+            Err(ManagerApiError::InvalidAttachmentId { .. })
+        ));
+        let after_count = env
+            .store
+            .list_blocks(conv_id)
+            .map_err(|err| err.to_string())?
+            .len();
+        assert_eq!(after_count, before_count);
         Ok(())
     }
 
     #[tokio::test]
-    async fn send_message_accepts_attachment_only_and_materializes_into_workspace()
+    async fn send_message_accepts_attachment_only_and_matches_collision_filenames()
     -> Result<(), String> {
         let env = TestEnv::open("materialize")?;
         let selection = SelectionOverride {
@@ -1392,12 +1492,21 @@ mod send_message_attachment_tests {
             model: None,
             reasoning_effort: None,
         };
+        let pre_existing_dir = env
+            .workspace_dir(ConversationId::new(1))
+            .join("attachments");
+        fs::create_dir_all(&pre_existing_dir).map_err(|err| err.to_string())?;
+        fs::write(pre_existing_dir.join("mockup.png"), b"preexisting")
+            .map_err(|err| err.to_string())?;
+
         let file_name = AttachmentFileName::sanitized_from_client_name("mockup.png");
         let first = env
             .attachments
             .store(&env.project_id, &file_name, Body::from("png-one"))
             .await
             .map_err(|err| err.to_string())?;
+        let first_uuid = Uuid::parse_str(&first.id).map_err(|err| err.to_string())?;
+        let expected_first_name = format!("mockup-{}.png", &first_uuid.simple().to_string()[..8]);
 
         let created = commit_send_message(
             &env.store,
@@ -1426,11 +1535,12 @@ mod send_message_attachment_tests {
             } => Some(content.as_str()),
             _ => None,
         });
-        assert_eq!(user_text, Some("Attached files: `attachments/mockup.png`"));
+        let expected_first_msg = format!("Attached files: `attachments/{expected_first_name}`");
+        assert_eq!(user_text, Some(expected_first_msg.as_str()));
         let ws_first = fs::read_to_string(
             env.workspace_dir(conv_id)
                 .join("attachments")
-                .join("mockup.png"),
+                .join(&expected_first_name),
         )
         .map_err(|err| err.to_string())?;
         assert_eq!(ws_first, "png-one");
@@ -1440,6 +1550,8 @@ mod send_message_attachment_tests {
             .store(&env.project_id, &file_name, Body::from("png-two"))
             .await
             .map_err(|err| err.to_string())?;
+        let second_uuid = Uuid::parse_str(&second.id).map_err(|err| err.to_string())?;
+        let expected_second_name = format!("mockup-{}.png", &second_uuid.simple().to_string()[..8]);
 
         let followup = commit_send_message(
             &env.store,
@@ -1459,7 +1571,7 @@ mod send_message_attachment_tests {
         let ws_second = fs::read_to_string(
             env.workspace_dir(conv_id)
                 .join("attachments")
-                .join("mockup-2.png"),
+                .join(&expected_second_name),
         )
         .map_err(|err| err.to_string())?;
         assert_eq!(ws_second, "png-two");
@@ -1473,10 +1585,244 @@ mod send_message_attachment_tests {
             }
             _ => None,
         });
-        assert_eq!(
-            last_block_content,
-            Some("Attached files: `attachments/mockup-2.png`\n\nUpdated version")
+        let expected_second_msg =
+            format!("Attached files: `attachments/{expected_second_name}`\n\nUpdated version");
+        assert_eq!(last_block_content, Some(expected_second_msg.as_str()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_message_materialization_failure_on_new_conversation_leaves_no_orphan()
+    -> Result<(), String> {
+        let env = TestEnv::open("orphan-cleanup")?;
+        let selection = SelectionOverride {
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        };
+        let outside = env.root.join("outside");
+        fs::create_dir_all(&outside).map_err(|err| err.to_string())?;
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755))
+            .map_err(|err| err.to_string())?;
+        let ws_dir = env.workspace_dir(ConversationId::new(1));
+        fs::create_dir_all(&ws_dir).map_err(|err| err.to_string())?;
+        symlink(&outside, ws_dir.join("attachments")).map_err(|err| err.to_string())?;
+
+        let name = AttachmentFileName::sanitized_from_client_name("spec.pdf");
+        let staged = env
+            .attachments
+            .store(&env.project_id, &name, Body::from("pdf-bytes"))
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let failed = commit_send_message(
+            &env.store,
+            &env.attachments,
+            |cid| env.workspace_dir(cid),
+            &SendMessageInput {
+                project_id: &env.project_id,
+                conversation_id: None,
+                content: "Check this spec",
+                attachment_ids: std::slice::from_ref(&staged.id),
+                selection: &selection,
+            },
+        );
+        assert!(matches!(
+            failed,
+            Err(ManagerApiError::AttachmentMaterialize)
+        ));
+        assert!(
+            env.store
+                .list_conversations(&env.project_id)
+                .map_err(|err| err.to_string())?
+                .is_empty()
+        );
+        let outside_mode = fs::metadata(&outside)
+            .map_err(|err| err.to_string())?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(outside_mode, 0o755);
+        assert!(!outside.join("spec.pdf").exists());
+        assert!(
+            env.attachments
+                .claim_batch(&env.project_id, &[staged.id])
+                .is_ok()
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_message_rolls_back_materialized_files_when_append_fails() -> Result<(), String> {
+        let env = TestEnv::open("rollback-append")?;
+        let selection = SelectionOverride {
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        };
+        let created = commit_send_message(
+            &env.store,
+            &env.attachments,
+            |cid| env.workspace_dir(cid),
+            &SendMessageInput {
+                project_id: &env.project_id,
+                conversation_id: None,
+                content: "first turn",
+                attachment_ids: &[],
+                selection: &selection,
+            },
+        )
+        .map_err(|_| String::from("expected initial send to succeed"))?;
+
+        for idx in 0..MAX_QUEUED_MESSAGES {
+            let queued = commit_send_message(
+                &env.store,
+                &env.attachments,
+                |cid| env.workspace_dir(cid),
+                &SendMessageInput {
+                    project_id: &env.project_id,
+                    conversation_id: Some(created.conversation_id),
+                    content: &format!("queued {idx}"),
+                    attachment_ids: &[],
+                    selection: &selection,
+                },
+            )
+            .map_err(|_| format!("expected queued message {idx} to succeed"))?;
+            assert!(queued.queued);
+        }
+
+        let name = AttachmentFileName::sanitized_from_client_name("diagram.png");
+        let staged = env
+            .attachments
+            .store(&env.project_id, &name, Body::from("png-bytes"))
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let overflow = commit_send_message(
+            &env.store,
+            &env.attachments,
+            |cid| env.workspace_dir(cid),
+            &SendMessageInput {
+                project_id: &env.project_id,
+                conversation_id: Some(created.conversation_id),
+                content: "one too many",
+                attachment_ids: std::slice::from_ref(&staged.id),
+                selection: &selection,
+            },
+        );
+        assert!(matches!(overflow, Err(ManagerApiError::QueueFull)));
+        let conv_id = ConversationId::new(created.conversation_id);
+        assert!(
+            !env.workspace_dir(conv_id)
+                .join("attachments")
+                .join("diagram.png")
+                .exists()
+        );
+
+        let retried = commit_send_message(
+            &env.store,
+            &env.attachments,
+            |cid| env.workspace_dir(cid),
+            &SendMessageInput {
+                project_id: &env.project_id,
+                conversation_id: None,
+                content: "retry on fresh conversation",
+                attachment_ids: &[staged.id],
+                selection: &selection,
+            },
+        )
+        .map_err(|_| String::from("expected retry after rollback to succeed"))?;
+        let retry_disk = fs::read_to_string(
+            env.workspace_dir(ConversationId::new(retried.conversation_id))
+                .join("attachments")
+                .join("diagram.png"),
+        )
+        .map_err(|err| err.to_string())?;
+        assert_eq!(retry_disk, "png-bytes");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_message_supports_dot_part_filename() -> Result<(), String> {
+        let env = TestEnv::open("dot-part")?;
+        let part_name = AttachmentFileName::sanitized_from_client_name(".notes.part");
+        let staged_part = env
+            .attachments
+            .store(&env.project_id, &part_name, Body::from("part-body"))
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let sent = env
+            .send(None, "", &[staged_part.id])
+            .map_err(|_| String::from("expected .notes.part send to succeed"))?;
+        let part_conv = ConversationId::new(sent.conversation_id);
+        let disk = fs::read_to_string(
+            env.workspace_dir(part_conv)
+                .join("attachments")
+                .join(".notes.part"),
+        )
+        .map_err(|err| err.to_string())?;
+        assert_eq!(disk, "part-body");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_message_serializes_concurrent_sends_with_not_found_for_loser()
+    -> Result<(), String> {
+        let env = TestEnv::open("concurrent-send")?;
+        let race_name = AttachmentFileName::sanitized_from_client_name("shared.txt");
+        let staged_race = env
+            .attachments
+            .store(&env.project_id, &race_name, Body::from("only-once"))
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let store = Arc::new(SqliteStore::open(&env.root).map_err(|err| err.to_string())?);
+        let spawn_sender = |label: &'static str, id: String| {
+            let root = env.root.clone();
+            let store = Arc::clone(&store);
+            let attachments = Arc::clone(&env.attachments);
+            let project_id = env.project_id.clone();
+            thread::spawn(move || {
+                let sel = SelectionOverride {
+                    harness: None,
+                    model: None,
+                    reasoning_effort: None,
+                };
+                commit_send_message(
+                    &store,
+                    &attachments,
+                    |cid| {
+                        root.join("manager-workspaces")
+                            .join(format!("conv-{}", cid.as_i64()))
+                    },
+                    &SendMessageInput {
+                        project_id: &project_id,
+                        conversation_id: None,
+                        content: label,
+                        attachment_ids: &[id],
+                        selection: &sel,
+                    },
+                )
+            })
+        };
+
+        let handle_a = spawn_sender("sender a", staged_race.id.clone());
+        let handle_b = spawn_sender("sender b", staged_race.id);
+
+        let res_a = handle_a
+            .join()
+            .map_err(|_| String::from("sender a thread panicked"))?;
+        let res_b = handle_b
+            .join()
+            .map_err(|_| String::from("sender b thread panicked"))?;
+
+        match (res_a, res_b) {
+            (Ok(_), Err(ManagerApiError::AttachmentNotFound { .. }))
+            | (Err(ManagerApiError::AttachmentNotFound { .. }), Ok(_)) => Ok(()),
+            (Ok(_), Ok(_)) => Err(String::from("both concurrent sends succeeded")),
+            (Err(_), Err(_)) => Err(String::from("both concurrent sends failed")),
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) => Err(String::from("loser returned non-404 error")),
+        }
     }
 }

@@ -493,6 +493,10 @@ pub async fn delete_project(
         .await?;
 
     if removed {
+        context
+            .manager_attachments
+            .delete_project(&project.id)
+            .await;
         remove_deleted_project_dirs(context.data_dir.clone(), project, manager_dirs).await;
     }
     drop(lifecycle_guard);

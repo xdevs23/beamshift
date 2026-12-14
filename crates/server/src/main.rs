@@ -32,6 +32,7 @@ mod http_ranges;
 mod local_attachments;
 mod manager_api;
 mod manager_attachments;
+mod manager_attachments_api;
 mod manager_catalog;
 mod manager_records;
 mod manager_runner;
@@ -391,17 +392,20 @@ async fn open_attachments_or_cancel(
     ),
     ServerError,
 > {
-    let opened = LocalAttachmentStore::open(data_dir.join("uploads")).and_then(|local| {
-        ManagerAttachmentStore::open_under_data_dir(data_dir)
-            .map(|manager| (Arc::new(local), Arc::new(manager)))
-    });
+    let opened = LocalAttachmentStore::open(data_dir.join("uploads"))
+        .map_err(ServerError::Attachments)
+        .and_then(|local| {
+            ManagerAttachmentStore::open_under_data_dir(data_dir)
+                .map_err(ServerError::ManagerAttachments)
+                .map(|manager| (Arc::new(local), Arc::new(manager)))
+        });
     match opened {
         Ok((local, manager)) => Ok((local, manager, shutdown_watcher)),
         Err(err) => {
             shutdown.cancel();
             guest_credentials.shutdown().await;
             join_background_task(shutdown_watcher, "shutdown signal watcher").await;
-            Err(ServerError::Attachments(err))
+            Err(err)
         }
     }
 }

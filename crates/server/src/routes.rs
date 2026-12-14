@@ -45,7 +45,8 @@ use crate::harness_consent_api;
 use crate::hostdo_api;
 use crate::local_attachments::LocalAttachmentStore;
 use crate::manager_api;
-use crate::manager_attachments::{self, ManagerAttachmentStore};
+use crate::manager_attachments::ManagerAttachmentStore;
+use crate::manager_attachments_api;
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::ManagerVmPool;
 use crate::mcp_auth::McpTokenBroker;
@@ -362,11 +363,11 @@ fn manager_routes() -> Router<Arc<ServerContext>> {
         )
         .route(
             "/api/projects/{id}/manager/attachments",
-            post(manager_attachments::upload_attachment),
+            post(manager_attachments_api::upload_attachment),
         )
         .route(
             "/api/projects/{id}/manager/attachments/{attachment_id}",
-            delete(manager_attachments::delete_attachment),
+            delete(manager_attachments_api::delete_attachment),
         )
         .route(
             "/api/projects/{id}/manager/messages",

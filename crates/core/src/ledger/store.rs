@@ -21,6 +21,8 @@ pub trait LedgerStore: Send + Sync {
         blocks: &[NewBlock],
     ) -> Result<(Conversation, Vec<BlockId>), Self::Error>;
 
+    fn delete_empty_conversation(&self, id: ConversationId) -> Result<bool, Self::Error>;
+
     fn get_conversation(&self, id: ConversationId) -> Result<Option<Conversation>, Self::Error>;
 
     fn list_conversations(&self, project_id: &ProjectId) -> Result<Vec<Conversation>, Self::Error>;

@@ -1,39 +1,39 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use beamshift_confined_fs::{ConfinedPathError, ConfinedRoot};
-use beamshift_contracts::{ApiErrorResponse, ManagerAttachmentUploadResponse};
-use beamshift_core::project::{ProjectId, ProjectStore};
-use tokio::task;
-use tracing::{error, warn};
+use beamshift_confined_fs::{ConfinedDir, ConfinedFileMoveError, ConfinedPathError, ConfinedRoot};
+use beamshift_core::project::ProjectId;
+use tracing::warn;
 use uuid::Uuid;
 
-use crate::attachment_name::{AttachmentFileName, AttachmentNameHeaderError};
-use crate::local_attachments::{
-    LocalAttachmentError, PRIVATE_FILE_MODE, ensure_private_dir_async, remove_tree_logged,
-    stream_body_to_private_file,
-};
-use crate::private_files::{PreviousAccess, create_private_dir};
-use crate::routes::ServerContext;
+use crate::attachment_name::AttachmentFileName;
+use crate::local_attachments::{StreamFileError, remove_tree_logged, stream_body_to_temp_file};
 
 const PENDING_UPLOADS_SUBDIR: &str = "manager/pending-uploads";
+const TEMP_UPLOADS_DIR: &str = ".tmp";
 const WORKSPACE_ATTACHMENTS_DIR: &str = "attachments";
+const SHORT_UPLOAD_ID_HEX_CHARS: usize = 8;
+
+#[derive(Debug, Clone, Copy)]
+enum InFlightOp {
+    Claimed { delete_requested: bool },
+    Deleting,
+}
+
+type InFlightMap = Arc<Mutex<HashMap<(Uuid, Uuid), InFlightOp>>>;
 
 pub struct ManagerAttachmentStore {
     root: ConfinedRoot,
+    in_flight: InFlightMap,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,25 +43,188 @@ pub struct StagedManagerAttachment {
     pub size_bytes: u64,
 }
 
-#[derive(Debug, Clone)]
-pub struct ValidatedAttachment {
-    pub file_name: String,
-    pub source_path: PathBuf,
-    pub upload_dir: PathBuf,
+pub struct ClaimedBatch {
+    attachments: Vec<ClaimedAttachment>,
+    guard: Option<ClaimGuard>,
+}
+
+struct ClaimedAttachment {
+    upload_id: Uuid,
+    file_name: String,
+    upload_dir: ConfinedDir,
 }
 
 pub struct MaterializedBatch {
+    dest_dir: Option<ConfinedDir>,
     moved: Vec<MovedAttachment>,
+    guard: Option<ClaimGuard>,
+    committed: bool,
 }
 
 struct MovedAttachment {
-    source_path: PathBuf,
-    dest_path: PathBuf,
+    upload_dir: ConfinedDir,
+    source_name: String,
     final_name: String,
-    upload_dir: PathBuf,
+}
+
+struct ClaimGuard {
+    in_flight: InFlightMap,
+    entries: Vec<((Uuid, Uuid), PathBuf)>,
+}
+
+impl ClaimGuard {
+    fn release_on_commit(mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(&mut self.entries);
+        let mut guard = lock_in_flight(&self.in_flight);
+        for (key, _) in entries {
+            if guard.remove(&key).is_none() {
+                warn!(
+                    project_id = %key.0,
+                    attachment_id = %key.1,
+                    "committed attachment claim was already absent from in-flight map"
+                );
+            }
+        }
+    }
+
+    fn release_on_rollback(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(&mut self.entries);
+        let mut dirs_to_delete = Vec::new();
+        {
+            let mut guard = lock_in_flight(&self.in_flight);
+            for (key, upload_dir) in entries {
+                if let Some(InFlightOp::Claimed {
+                    delete_requested: true,
+                }) = guard.remove(&key)
+                {
+                    dirs_to_delete.push(upload_dir);
+                }
+            }
+        }
+        for dir in dirs_to_delete {
+            remove_tree_sync_logged(&dir);
+        }
+    }
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        self.release_on_rollback();
+    }
+}
+
+struct DeleteGuard {
+    in_flight: InFlightMap,
+    key: (Uuid, Uuid),
+}
+
+impl Drop for DeleteGuard {
+    fn drop(&mut self) {
+        let mut guard = lock_in_flight(&self.in_flight);
+        if guard.remove(&self.key).is_none() {
+            warn!(
+                project_id = %self.key.0,
+                attachment_id = %self.key.1,
+                "delete guard entry was already absent from in-flight map"
+            );
+        }
+    }
+}
+
+impl ClaimedBatch {
+    fn empty() -> Self {
+        Self {
+            attachments: Vec::new(),
+            guard: None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.attachments.is_empty()
+    }
+
+    pub fn materialize_into_workspace(
+        mut self,
+        workspace_dir: &Path,
+    ) -> Result<MaterializedBatch, ManagerAttachmentMaterializeError> {
+        if self.attachments.is_empty() {
+            return Ok(MaterializedBatch::empty());
+        }
+        let workspace_handle = ConfinedDir::ensure_private(workspace_dir).map_err(|source| {
+            ManagerAttachmentMaterializeError::Confined {
+                path: workspace_dir.to_path_buf(),
+                source,
+            }
+        })?;
+        let attachments_dir = workspace_handle
+            .ensure_private_subdir(OsStr::new(WORKSPACE_ATTACHMENTS_DIR))
+            .map_err(|source| ManagerAttachmentMaterializeError::Confined {
+                path: workspace_dir.join(WORKSPACE_ATTACHMENTS_DIR),
+                source,
+            })?;
+        let guard = self.guard.take();
+        let attachments = std::mem::take(&mut self.attachments);
+
+        let mut moved = Vec::with_capacity(attachments.len());
+        for attachment in attachments {
+            match move_file_non_overwriting(
+                &attachment.upload_dir,
+                &attachments_dir,
+                &attachment.file_name,
+                attachment.upload_id,
+            ) {
+                Ok(final_name) => {
+                    moved.push(MovedAttachment {
+                        upload_dir: attachment.upload_dir,
+                        source_name: attachment.file_name,
+                        final_name,
+                    });
+                }
+                Err((dest_name, source)) => {
+                    let source_path = attachment.upload_dir.as_path().join(&attachment.file_name);
+                    let dest_path = attachments_dir.as_path().join(&dest_name);
+                    MaterializedBatch {
+                        dest_dir: Some(attachments_dir),
+                        moved,
+                        guard,
+                        committed: false,
+                    }
+                    .rollback();
+                    return Err(ManagerAttachmentMaterializeError::MoveFile {
+                        source_path,
+                        dest_path,
+                        source,
+                    });
+                }
+            }
+        }
+
+        Ok(MaterializedBatch {
+            dest_dir: Some(attachments_dir),
+            moved,
+            guard,
+            committed: false,
+        })
+    }
 }
 
 impl MaterializedBatch {
+    fn empty() -> Self {
+        Self {
+            dest_dir: None,
+            moved: Vec::new(),
+            guard: None,
+            committed: true,
+        }
+    }
+
     #[must_use]
     pub fn names(&self) -> Vec<String> {
         self.moved
@@ -70,30 +233,89 @@ impl MaterializedBatch {
             .collect()
     }
 
-    pub fn commit(self) {
-        let parent_dirs: HashSet<PathBuf> = self
-            .moved
-            .iter()
-            .filter_map(|entry| entry.upload_dir.parent().map(Path::to_path_buf))
-            .collect();
-        for entry in self.moved {
-            remove_tree_sync_logged(&entry.upload_dir);
+    pub fn commit(mut self) {
+        self.committed = true;
+        drop(self.dest_dir.take());
+        for entry in self.moved.drain(..) {
+            let upload_dir = entry.upload_dir.as_path().to_path_buf();
+            drop(entry.upload_dir);
+            remove_tree_sync_logged(&upload_dir);
         }
-        for project_dir in parent_dirs {
-            remove_empty_dir_if_possible(&project_dir);
+        if let Some(guard) = self.guard.take() {
+            guard.release_on_commit();
         }
     }
 
-    pub fn rollback(self) {
-        for entry in self.moved.into_iter().rev() {
-            if let Err(err) = move_file_replacing(&entry.dest_path, &entry.source_path) {
-                warn!(
-                    source = %entry.dest_path.display(),
-                    target = %entry.source_path.display(),
-                    %err,
-                    "failed to roll back materialized manager attachment"
-                );
+    pub fn rollback(mut self) {
+        self.rollback_inner();
+    }
+
+    fn rollback_inner(&mut self) {
+        if self.committed {
+            return;
+        }
+        self.committed = true;
+        if let Some(dest_dir) = self.dest_dir.take() {
+            for entry in self.moved.drain(..).rev() {
+                if let Err(err) = dest_dir.move_regular_file_replacing(
+                    OsStr::new(&entry.final_name),
+                    &entry.upload_dir,
+                    OsStr::new(&entry.source_name),
+                ) {
+                    warn!(
+                        source = %dest_dir.as_path().join(&entry.final_name).display(),
+                        target = %entry.upload_dir.as_path().join(&entry.source_name).display(),
+                        %err,
+                        "failed to roll back materialized manager attachment"
+                    );
+                }
             }
+        }
+        if let Some(mut guard) = self.guard.take() {
+            guard.release_on_rollback();
+        }
+    }
+}
+
+impl Drop for MaterializedBatch {
+    fn drop(&mut self) {
+        self.rollback_inner();
+    }
+}
+
+#[derive(Debug)]
+pub enum ManagerAttachmentOpenError {
+    PrepareDirectory {
+        path: PathBuf,
+        source: ConfinedPathError,
+    },
+    OpenRoot {
+        path: PathBuf,
+        source: ConfinedPathError,
+    },
+}
+
+impl fmt::Display for ManagerAttachmentOpenError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PrepareDirectory { path, .. } => write!(
+                formatter,
+                "failed to prepare manager attachment directory {}",
+                path.display()
+            ),
+            Self::OpenRoot { path, .. } => write!(
+                formatter,
+                "failed to open confined manager attachment root {}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl Error for ManagerAttachmentOpenError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::PrepareDirectory { source, .. } | Self::OpenRoot { source, .. } => Some(source),
         }
     }
 }
@@ -102,7 +324,21 @@ impl MaterializedBatch {
 pub enum ManagerAttachmentStoreError {
     InvalidProjectId,
     Confined(ConfinedPathError),
-    Storage(LocalAttachmentError),
+    CreateFile { path: PathBuf, source: io::Error },
+    ReceiveBody { source: axum::Error },
+    WriteFile { path: PathBuf, source: io::Error },
+    MoveIntoPlace { path: PathBuf, source: io::Error },
+}
+
+impl ManagerAttachmentStoreError {
+    fn from_stream(err: StreamFileError) -> Self {
+        match err {
+            StreamFileError::CreateFile { path, source } => Self::CreateFile { path, source },
+            StreamFileError::ReceiveBody { source } => Self::ReceiveBody { source },
+            StreamFileError::WriteFile { path, source } => Self::WriteFile { path, source },
+            StreamFileError::MoveIntoPlace { path, source } => Self::MoveIntoPlace { path, source },
+        }
+    }
 }
 
 impl fmt::Display for ManagerAttachmentStoreError {
@@ -110,7 +346,18 @@ impl fmt::Display for ManagerAttachmentStoreError {
         match self {
             Self::InvalidProjectId => formatter.write_str("invalid project identifier"),
             Self::Confined(err) => write!(formatter, "confined attachment path error: {err}"),
-            Self::Storage(err) => err.fmt(formatter),
+            Self::CreateFile { path, .. } => {
+                write!(formatter, "failed to create upload file {}", path.display())
+            }
+            Self::ReceiveBody { .. } => formatter.write_str("upload body ended with an error"),
+            Self::WriteFile { path, .. } => {
+                write!(formatter, "failed to write upload file {}", path.display())
+            }
+            Self::MoveIntoPlace { path, .. } => write!(
+                formatter,
+                "failed to move finished upload to {}",
+                path.display()
+            ),
         }
     }
 }
@@ -120,7 +367,10 @@ impl Error for ManagerAttachmentStoreError {
         match self {
             Self::InvalidProjectId => None,
             Self::Confined(err) => Some(err),
-            Self::Storage(err) => Some(err),
+            Self::CreateFile { source, .. }
+            | Self::WriteFile { source, .. }
+            | Self::MoveIntoPlace { source, .. } => Some(source),
+            Self::ReceiveBody { source } => Some(source),
         }
     }
 }
@@ -163,6 +413,10 @@ pub enum ManagerAttachmentResolveError {
     AttachmentNotFound {
         id: String,
     },
+    UnexpectedDirectoryState {
+        id: String,
+        path: PathBuf,
+    },
     Io {
         path: PathBuf,
         source: io::Error,
@@ -184,6 +438,11 @@ impl fmt::Display for ManagerAttachmentResolveError {
                 write!(formatter, "duplicate attachment identifier {id}")
             }
             Self::AttachmentNotFound { id } => write!(formatter, "attachment {id} not found"),
+            Self::UnexpectedDirectoryState { id, path } => write!(
+                formatter,
+                "unexpected staging directory state for attachment {id} at {}",
+                path.display()
+            ),
             Self::Io { path, .. } => {
                 write!(
                     formatter,
@@ -192,7 +451,7 @@ impl fmt::Display for ManagerAttachmentResolveError {
                 )
             }
             Self::Confined { id, .. } => {
-                write!(formatter, "attachment {id} resolved outside staging root")
+                write!(formatter, "attachment {id} failed confinement check")
             }
         }
     }
@@ -206,17 +465,14 @@ impl Error for ManagerAttachmentResolveError {
             Self::InvalidProjectId
             | Self::InvalidAttachmentId { .. }
             | Self::DuplicateAttachmentId { .. }
-            | Self::AttachmentNotFound { .. } => None,
+            | Self::AttachmentNotFound { .. }
+            | Self::UnexpectedDirectoryState { .. } => None,
         }
     }
 }
 
 #[derive(Debug)]
 pub enum ManagerAttachmentMaterializeError {
-    CreateDirectory {
-        path: PathBuf,
-        source: io::Error,
-    },
     Confined {
         path: PathBuf,
         source: ConfinedPathError,
@@ -224,18 +480,13 @@ pub enum ManagerAttachmentMaterializeError {
     MoveFile {
         source_path: PathBuf,
         dest_path: PathBuf,
-        source: io::Error,
+        source: ConfinedFileMoveError,
     },
 }
 
 impl fmt::Display for ManagerAttachmentMaterializeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::CreateDirectory { path, .. } => write!(
-                formatter,
-                "failed to prepare manager attachment directory {}",
-                path.display()
-            ),
             Self::Confined { path, .. } => write!(
                 formatter,
                 "manager attachment directory {} failed confinement check",
@@ -258,30 +509,37 @@ impl fmt::Display for ManagerAttachmentMaterializeError {
 impl Error for ManagerAttachmentMaterializeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::CreateDirectory { source, .. } | Self::MoveFile { source, .. } => Some(source),
             Self::Confined { source, .. } => Some(source),
+            Self::MoveFile { source, .. } => Some(source),
         }
     }
 }
 
 impl ManagerAttachmentStore {
-    pub fn open_under_data_dir(data_dir: &Path) -> Result<Self, LocalAttachmentError> {
+    pub fn open_under_data_dir(data_dir: &Path) -> Result<Self, ManagerAttachmentOpenError> {
         Self::open(data_dir.join(PENDING_UPLOADS_SUBDIR))
     }
 
-    pub fn open(root: PathBuf) -> Result<Self, LocalAttachmentError> {
-        ensure_private_directory_sync(&root).map_err(|source| {
-            LocalAttachmentError::CreateDirectory {
+    pub fn open(root: PathBuf) -> Result<Self, ManagerAttachmentOpenError> {
+        let dir = ConfinedDir::ensure_private(&root).map_err(|source| {
+            ManagerAttachmentOpenError::PrepareDirectory {
                 path: root.clone(),
                 source,
             }
         })?;
-        let confined =
-            ConfinedRoot::open(&root).map_err(|err| LocalAttachmentError::ResolveDirectory {
-                path: root,
-                source: io::Error::other(err.to_string()),
-            })?;
-        Ok(Self { root: confined })
+        drop(
+            dir.ensure_private_subdir(OsStr::new(TEMP_UPLOADS_DIR))
+                .map_err(|source| ManagerAttachmentOpenError::PrepareDirectory {
+                    path: root.join(TEMP_UPLOADS_DIR),
+                    source,
+                })?,
+        );
+        let confined = ConfinedRoot::open_nofollow(dir.as_path())
+            .map_err(|source| ManagerAttachmentOpenError::OpenRoot { path: root, source })?;
+        Ok(Self {
+            root: confined,
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     pub async fn clear_all(&self) {
@@ -344,31 +602,39 @@ impl ManagerAttachmentStore {
         let project_uuid = Uuid::parse_str(project_id.as_str())
             .map_err(|_| ManagerAttachmentStoreError::InvalidProjectId)?;
         let upload_uuid = Uuid::new_v4();
-        let rel_dir = PathBuf::from(project_uuid.to_string()).join(upload_uuid.to_string());
-        let target_dir = self.root.as_path().join(&rel_dir);
-        ensure_private_dir_async(&target_dir)
-            .await
-            .map_err(ManagerAttachmentStoreError::Storage)?;
-        let confined_dir = self
+        let temp_dir = self
             .root
-            .resolve_dir_nofollow(&rel_dir)
+            .open_dir_handle()
+            .and_then(|root_dir| root_dir.ensure_private_subdir(OsStr::new(TEMP_UPLOADS_DIR)))
             .map_err(ManagerAttachmentStoreError::Confined)?;
+        let temp_path = temp_dir.as_path().join(format!("{upload_uuid}.part"));
+        drop(temp_dir);
 
-        let stored = match stream_body_to_private_file(&confined_dir, name, body).await {
-            Ok(stored) => stored,
-            Err(err) => {
-                remove_tree_logged(&confined_dir).await;
-                if let Some(project_dir) = confined_dir.parent() {
-                    remove_empty_dir_if_possible(project_dir);
-                }
-                return Err(ManagerAttachmentStoreError::Storage(err));
-            }
-        };
+        let streamed = stream_body_to_temp_file(temp_path, body)
+            .await
+            .map_err(ManagerAttachmentStoreError::from_stream)?;
+
+        let upload_dir = self
+            .root
+            .open_dir_handle()
+            .and_then(|root_dir| {
+                let project_dir =
+                    root_dir.ensure_private_subdir(OsStr::new(&project_uuid.to_string()))?;
+                project_dir.ensure_private_subdir(OsStr::new(&upload_uuid.to_string()))
+            })
+            .map_err(ManagerAttachmentStoreError::Confined)?;
+        let final_path = upload_dir.as_path().join(name.as_str());
+        if let Err(err) = streamed.guard.move_into_place(&final_path).await {
+            let upload_dir_path = upload_dir.as_path().to_path_buf();
+            drop(upload_dir);
+            remove_tree_logged(&upload_dir_path).await;
+            return Err(ManagerAttachmentStoreError::from_stream(err));
+        }
 
         Ok(StagedManagerAttachment {
             id: upload_uuid.to_string(),
             name: name.as_str().to_owned(),
-            size_bytes: stored.size_bytes,
+            size_bytes: streamed.size_bytes,
         })
     }
 
@@ -381,6 +647,9 @@ impl ManagerAttachmentStore {
             .map_err(|_| ManagerAttachmentDeleteError::InvalidProjectId)?;
         let upload_uuid = Uuid::parse_str(attachment_id)
             .map_err(|_| ManagerAttachmentDeleteError::InvalidAttachmentId)?;
+        let Some(delete_guard) = self.acquire_delete_guard((project_uuid, upload_uuid)) else {
+            return Ok(());
+        };
         let rel_dir = PathBuf::from(project_uuid.to_string()).join(upload_uuid.to_string());
         let upload_dir = match self.root.resolve_dir_nofollow(&rel_dir) {
             Ok(dir) => dir,
@@ -388,25 +657,93 @@ impl ManagerAttachmentStore {
             Err(err) => return Err(ManagerAttachmentDeleteError::Confined(err)),
         };
         remove_tree_logged(&upload_dir).await;
-        if let Some(project_dir) = upload_dir.parent() {
-            remove_empty_dir_if_possible(project_dir);
-        }
+        drop(delete_guard);
         Ok(())
     }
 
-    pub fn validate_batch(
+    pub async fn delete_project(&self, project_id: &ProjectId) {
+        let Ok(project_uuid) = Uuid::parse_str(project_id.as_str()) else {
+            return;
+        };
+        let active_uploads: HashSet<Uuid> = {
+            let mut guard = lock_in_flight(&self.in_flight);
+            let mut active = Vec::new();
+            for (&(pid, uid), op) in guard.iter_mut() {
+                if pid == project_uuid {
+                    active.push(uid);
+                    if let InFlightOp::Claimed { delete_requested } = op {
+                        *delete_requested = true;
+                    }
+                }
+            }
+            active.into_iter().collect()
+        };
+        let rel_dir = PathBuf::from(project_uuid.to_string());
+        let project_dir = match self.root.resolve_dir_nofollow(&rel_dir) {
+            Ok(dir) => dir,
+            Err(ConfinedPathError::NotFound) => return,
+            Err(err) => {
+                warn!(
+                    project_id = %project_id.as_str(),
+                    %err,
+                    "failed to resolve pending manager uploads directory for deleted project"
+                );
+                return;
+            }
+        };
+        if active_uploads.is_empty() {
+            remove_tree_logged(&project_dir).await;
+            return;
+        }
+        let mut entries = match tokio::fs::read_dir(&project_dir).await {
+            Ok(entries) => entries,
+            Err(err) => {
+                warn!(
+                    path = %project_dir.display(),
+                    %err,
+                    "failed to list pending manager uploads for deleted project"
+                );
+                return;
+            }
+        };
+        loop {
+            match entries.next_entry().await {
+                Ok(Some(entry)) => {
+                    let is_active = entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|name| Uuid::parse_str(name).ok())
+                        .is_some_and(|uid| active_uploads.contains(&uid));
+                    if !is_active {
+                        remove_tree_logged(&entry.path()).await;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    warn!(
+                        path = %project_dir.display(),
+                        %err,
+                        "failed to read pending manager uploads for deleted project"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn claim_batch(
         &self,
         project_id: &ProjectId,
         attachment_ids: &[String],
-    ) -> Result<Vec<ValidatedAttachment>, ManagerAttachmentResolveError> {
+    ) -> Result<ClaimedBatch, ManagerAttachmentResolveError> {
         if attachment_ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ClaimedBatch::empty());
         }
         let project_uuid = Uuid::parse_str(project_id.as_str())
             .map_err(|_| ManagerAttachmentResolveError::InvalidProjectId)?;
         let project_segment = project_uuid.to_string();
         let mut seen = HashSet::with_capacity(attachment_ids.len());
-        let mut validated = Vec::with_capacity(attachment_ids.len());
+        let mut parsed = Vec::with_capacity(attachment_ids.len());
 
         for raw_id in attachment_ids {
             let upload_uuid = Uuid::parse_str(raw_id).map_err(|_| {
@@ -417,8 +754,15 @@ impl ManagerAttachmentStore {
                     id: raw_id.clone(),
                 });
             }
+            parsed.push((raw_id, upload_uuid));
+        }
+
+        let guard = self.acquire_claim_guard(project_uuid, &project_segment, &parsed)?;
+        let mut claimed = Vec::with_capacity(parsed.len());
+
+        for (raw_id, upload_uuid) in parsed {
             let rel_dir = PathBuf::from(&project_segment).join(upload_uuid.to_string());
-            let upload_dir = match self.root.resolve_dir_nofollow(&rel_dir) {
+            let upload_dir = match self.root.open_dir_handle_nofollow(&rel_dir) {
                 Ok(dir) => dir,
                 Err(ConfinedPathError::NotFound) => {
                     return Err(ManagerAttachmentResolveError::AttachmentNotFound {
@@ -433,9 +777,8 @@ impl ManagerAttachmentStore {
                 }
             };
             let file_name = find_staged_file_name(&upload_dir, raw_id)?;
-            let rel_file = rel_dir.join(&file_name);
-            let source_path = match self.root.resolve_regular_file_nofollow(&rel_file) {
-                Ok(path) => path,
+            match upload_dir.verify_regular_file_nofollow(OsStr::new(&file_name)) {
+                Ok(()) => {}
                 Err(ConfinedPathError::NotFound) => {
                     return Err(ManagerAttachmentResolveError::AttachmentNotFound {
                         id: raw_id.clone(),
@@ -447,90 +790,88 @@ impl ManagerAttachmentStore {
                         source,
                     });
                 }
-            };
-            validated.push(ValidatedAttachment {
+            }
+            claimed.push(ClaimedAttachment {
+                upload_id: upload_uuid,
                 file_name,
-                source_path,
                 upload_dir,
             });
         }
 
-        Ok(validated)
+        Ok(ClaimedBatch {
+            attachments: claimed,
+            guard: Some(guard),
+        })
     }
 
-    pub fn materialize_into_workspace(
-        attachments: &[ValidatedAttachment],
-        workspace_dir: &Path,
-    ) -> Result<MaterializedBatch, ManagerAttachmentMaterializeError> {
-        if attachments.is_empty() {
-            return Ok(MaterializedBatch { moved: Vec::new() });
+    fn acquire_claim_guard(
+        &self,
+        project_uuid: Uuid,
+        project_segment: &str,
+        parsed: &[(&String, Uuid)],
+    ) -> Result<ClaimGuard, ManagerAttachmentResolveError> {
+        let mut guard = lock_in_flight(&self.in_flight);
+        for &(raw_id, upload_uuid) in parsed {
+            if guard.contains_key(&(project_uuid, upload_uuid)) {
+                return Err(ManagerAttachmentResolveError::AttachmentNotFound {
+                    id: raw_id.clone(),
+                });
+            }
         }
-        ensure_private_directory_sync(workspace_dir).map_err(|source| {
-            ManagerAttachmentMaterializeError::CreateDirectory {
-                path: workspace_dir.to_path_buf(),
-                source,
+        let mut entries = Vec::with_capacity(parsed.len());
+        for &(_, upload_uuid) in parsed {
+            let key = (project_uuid, upload_uuid);
+            if guard
+                .insert(
+                    key,
+                    InFlightOp::Claimed {
+                        delete_requested: false,
+                    },
+                )
+                .is_some()
+            {
+                warn!(
+                    project_id = %key.0,
+                    attachment_id = %key.1,
+                    "replaced unexpected existing in-flight attachment entry"
+                );
             }
-        })?;
-        let attachments_dir = workspace_dir.join(WORKSPACE_ATTACHMENTS_DIR);
-        ensure_private_directory_sync(&attachments_dir).map_err(|source| {
-            ManagerAttachmentMaterializeError::CreateDirectory {
-                path: attachments_dir.clone(),
-                source,
-            }
-        })?;
-        let confined_dest = ConfinedRoot::open_nofollow(&attachments_dir).map_err(|source| {
-            ManagerAttachmentMaterializeError::Confined {
-                path: attachments_dir.clone(),
-                source,
-            }
-        })?;
+            let upload_dir = self
+                .root
+                .as_path()
+                .join(project_segment)
+                .join(upload_uuid.to_string());
+            entries.push((key, upload_dir));
+        }
+        Ok(ClaimGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            entries,
+        })
+    }
 
-        let mut moved = Vec::with_capacity(attachments.len());
-        for attachment in attachments {
-            match move_file_non_overwriting(
-                &attachment.source_path,
-                confined_dest.as_path(),
-                &attachment.file_name,
-            ) {
-                Ok((final_name, dest_path)) => {
-                    moved.push(MovedAttachment {
-                        source_path: attachment.source_path.clone(),
-                        dest_path,
-                        final_name,
-                        upload_dir: attachment.upload_dir.clone(),
-                    });
+    fn acquire_delete_guard(&self, key: (Uuid, Uuid)) -> Option<DeleteGuard> {
+        let mut guard = lock_in_flight(&self.in_flight);
+        match guard.get_mut(&key) {
+            Some(InFlightOp::Claimed { delete_requested }) => {
+                *delete_requested = true;
+                None
+            }
+            Some(InFlightOp::Deleting) => None,
+            None => {
+                if guard.insert(key, InFlightOp::Deleting).is_some() {
+                    warn!(
+                        project_id = %key.0,
+                        attachment_id = %key.1,
+                        "replaced unexpected existing in-flight attachment delete entry"
+                    );
                 }
-                Err((dest_path, source)) => {
-                    MaterializedBatch { moved }.rollback();
-                    return Err(ManagerAttachmentMaterializeError::MoveFile {
-                        source_path: attachment.source_path.clone(),
-                        dest_path,
-                        source,
-                    });
-                }
+                Some(DeleteGuard {
+                    in_flight: Arc::clone(&self.in_flight),
+                    key,
+                })
             }
         }
-
-        Ok(MaterializedBatch { moved })
     }
-}
-
-#[must_use]
-pub fn plan_batch_names(attachments: &[ValidatedAttachment]) -> Vec<String> {
-    let mut used = HashSet::with_capacity(attachments.len());
-    let mut planned = Vec::with_capacity(attachments.len());
-    for attachment in attachments {
-        let mut suffix = 1_u32;
-        loop {
-            let candidate = disambiguated_name(&attachment.file_name, suffix);
-            if used.insert(candidate.clone()) {
-                planned.push(candidate);
-                break;
-            }
-            suffix = suffix.saturating_add(1);
-        }
-    }
-    planned
 }
 
 #[must_use]
@@ -552,182 +893,33 @@ pub fn format_message_with_attachments(attachment_names: &[String], content: &st
     }
 }
 
-pub enum ManagerAttachmentApiError {
-    MissingFileName,
-    UnreadableFileName,
-    InvalidProjectId,
-    InvalidAttachmentId,
-    ProjectNotFound,
-    UploadInterrupted,
-    HostWriteFailed,
-    Storage,
-}
-
-impl ManagerAttachmentApiError {
-    const fn status(&self) -> StatusCode {
-        match self {
-            Self::MissingFileName
-            | Self::UnreadableFileName
-            | Self::InvalidProjectId
-            | Self::InvalidAttachmentId
-            | Self::UploadInterrupted => StatusCode::BAD_REQUEST,
-            Self::ProjectNotFound => StatusCode::NOT_FOUND,
-            Self::HostWriteFailed | Self::Storage => StatusCode::INTERNAL_SERVER_ERROR,
-        }
-    }
-
-    const fn code(&self) -> &'static str {
-        match self {
-            Self::MissingFileName => "missing_file_name",
-            Self::UnreadableFileName => "unreadable_file_name",
-            Self::InvalidProjectId => "invalid_project_id",
-            Self::InvalidAttachmentId => "invalid_attachment_id",
-            Self::ProjectNotFound => "project_not_found",
-            Self::UploadInterrupted => "upload_interrupted",
-            Self::HostWriteFailed => "host_write_failed",
-            Self::Storage => "internal_error",
-        }
-    }
-
-    const fn message(&self) -> &'static str {
-        match self {
-            Self::MissingFileName => "Missing file name header",
-            Self::UnreadableFileName => "Invalid file name",
-            Self::InvalidProjectId => "Invalid project identifier",
-            Self::InvalidAttachmentId => "Invalid attachment identifier",
-            Self::ProjectNotFound => "Project not found.",
-            Self::UploadInterrupted => "Upload interrupted before finishing",
-            Self::HostWriteFailed => "Server couldn't save the uploaded file",
-            Self::Storage => "Failed to access project storage.",
-        }
-    }
-}
-
-impl IntoResponse for ManagerAttachmentApiError {
-    fn into_response(self) -> Response {
-        (
-            self.status(),
-            Json(ApiErrorResponse {
-                code: self.code().to_owned(),
-                message: self.message().to_owned(),
-            }),
-        )
-            .into_response()
-    }
-}
-
-pub async fn upload_attachment(
-    State(context): State<Arc<ServerContext>>,
-    AxumPath(project_id): AxumPath<String>,
-    request: Request,
-) -> Result<Json<ManagerAttachmentUploadResponse>, ManagerAttachmentApiError> {
-    let filename =
-        AttachmentFileName::sanitized_from_headers(request.headers()).map_err(|err| match err {
-            AttachmentNameHeaderError::Missing => ManagerAttachmentApiError::MissingFileName,
-            AttachmentNameHeaderError::Unreadable => ManagerAttachmentApiError::UnreadableFileName,
-        })?;
-    let project_id = ProjectId::new(project_id);
-    ensure_project_exists_async(&context, &project_id).await?;
-
-    let staged = context
-        .manager_attachments
-        .store(&project_id, &filename, request.into_body())
-        .await
-        .map_err(|err| match err {
-            ManagerAttachmentStoreError::InvalidProjectId => {
-                ManagerAttachmentApiError::InvalidProjectId
-            }
-            ManagerAttachmentStoreError::Storage(LocalAttachmentError::ReceiveBody { .. }) => {
-                warn!(%err, "manager attachment upload ended early");
-                ManagerAttachmentApiError::UploadInterrupted
-            }
-            other => {
-                error!(%other, "server could not save an uploaded manager attachment");
-                ManagerAttachmentApiError::HostWriteFailed
-            }
-        })?;
-
-    Ok(Json(ManagerAttachmentUploadResponse {
-        id: staged.id,
-        name: staged.name,
-        size_bytes: staged.size_bytes,
-    }))
-}
-
-pub async fn delete_attachment(
-    State(context): State<Arc<ServerContext>>,
-    AxumPath((project_id, attachment_id)): AxumPath<(String, String)>,
-) -> Result<StatusCode, ManagerAttachmentApiError> {
-    let project_id = ProjectId::new(project_id);
-    context
-        .manager_attachments
-        .delete(&project_id, &attachment_id)
-        .await
-        .map_err(|err| match err {
-            ManagerAttachmentDeleteError::InvalidProjectId => {
-                ManagerAttachmentApiError::InvalidProjectId
-            }
-            ManagerAttachmentDeleteError::InvalidAttachmentId => {
-                ManagerAttachmentApiError::InvalidAttachmentId
-            }
-            ManagerAttachmentDeleteError::Confined(cause) => {
-                error!(%cause, "failed to delete manager attachment due to confinement error");
-                ManagerAttachmentApiError::HostWriteFailed
-            }
-        })?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn ensure_project_exists_async(
-    context: &ServerContext,
-    project_id: &ProjectId,
-) -> Result<(), ManagerAttachmentApiError> {
-    let store = Arc::clone(&context.store);
-    let pid = project_id.clone();
-    let project = task::spawn_blocking(move || store.get_project(&pid))
-        .await
-        .map_err(|err| {
-            error!(%err, "manager attachment project lookup task failed");
-            ManagerAttachmentApiError::Storage
-        })?
-        .map_err(|err| {
-            error!(%err, "failed to look up project for manager attachment");
-            ManagerAttachmentApiError::Storage
-        })?;
-    if project.is_some() {
-        Ok(())
-    } else {
-        Err(ManagerAttachmentApiError::ProjectNotFound)
-    }
+fn lock_in_flight(map: &InFlightMap) -> MutexGuard<'_, HashMap<(Uuid, Uuid), InFlightOp>> {
+    map.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn find_staged_file_name(
-    upload_dir: &Path,
+    upload_dir: &ConfinedDir,
     raw_id: &str,
 ) -> Result<String, ManagerAttachmentResolveError> {
-    let entries = fs::read_dir(upload_dir).map_err(|source| ManagerAttachmentResolveError::Io {
-        path: upload_dir.to_path_buf(),
-        source,
-    })?;
+    let entries =
+        upload_dir
+            .list_entry_names()
+            .map_err(|source| ManagerAttachmentResolveError::Io {
+                path: upload_dir.as_path().to_path_buf(),
+                source,
+            })?;
     let mut found: Option<String> = None;
-    for entry in entries {
-        let entry = entry.map_err(|source| ManagerAttachmentResolveError::Io {
-            path: upload_dir.to_path_buf(),
-            source,
-        })?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if name.starts_with('.')
-            && Path::new(&name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
-        {
-            continue;
-        }
-        if found.replace(name).is_some() {
-            return Err(ManagerAttachmentResolveError::AttachmentNotFound {
+    for raw_name in entries {
+        let Some(name) = raw_name.to_str().map(str::to_owned) else {
+            return Err(ManagerAttachmentResolveError::UnexpectedDirectoryState {
                 id: raw_id.to_owned(),
+                path: upload_dir.as_path().to_path_buf(),
+            });
+        };
+        if found.replace(name).is_some() {
+            return Err(ManagerAttachmentResolveError::UnexpectedDirectoryState {
+                id: raw_id.to_owned(),
+                path: upload_dir.as_path().to_path_buf(),
             });
         }
     }
@@ -736,10 +928,17 @@ fn find_staged_file_name(
     })
 }
 
-fn disambiguated_name(original: &str, suffix: u32) -> String {
-    if suffix <= 1 {
-        return original.to_owned();
-    }
+fn collision_candidates(original: &str, upload_id: Uuid) -> [String; 3] {
+    let full_hex = upload_id.simple().to_string();
+    let short_hex = &full_hex[..SHORT_UPLOAD_ID_HEX_CHARS];
+    [
+        original.to_owned(),
+        format_with_suffix(original, short_hex),
+        format_with_suffix(original, &full_hex),
+    ]
+}
+
+fn format_with_suffix(original: &str, suffix: &str) -> String {
     match split_stem_and_extension(original) {
         Some((stem, ext)) => format!("{stem}-{suffix}{ext}"),
         None => format!("{original}-{suffix}"),
@@ -751,110 +950,36 @@ fn split_stem_and_extension(name: &str) -> Option<(&str, &str)> {
     if dot == 0 || dot + 1 >= name.len() {
         return None;
     }
-    Some((&name[..dot], &name[dot..]))
+    let stem = &name[..dot];
+    if stem.len() > 4 && stem[stem.len() - 4..].eq_ignore_ascii_case(".tar") {
+        let tar_dot = stem.len() - 4;
+        return Some((&name[..tar_dot], &name[tar_dot..]));
+    }
+    Some((stem, &name[dot..]))
 }
 
 fn move_file_non_overwriting(
-    source_path: &Path,
-    dest_dir: &Path,
+    src_dir: &ConfinedDir,
+    dst_dir: &ConfinedDir,
     original_name: &str,
-) -> Result<(String, PathBuf), (PathBuf, io::Error)> {
-    let mut suffix = 1_u32;
-    loop {
-        let candidate_name = disambiguated_name(original_name, suffix);
-        let candidate_path = dest_dir.join(&candidate_name);
-        match fs::hard_link(source_path, &candidate_path) {
-            Ok(()) => {
-                if let Err(err) = fs::remove_file(source_path) {
-                    if let Err(cleanup_err) = fs::remove_file(&candidate_path)
-                        && cleanup_err.kind() != io::ErrorKind::NotFound
-                    {
-                        warn!(
-                            path = %candidate_path.display(),
-                            %cleanup_err,
-                            "failed to remove linked attachment after unlink failure"
-                        );
-                    }
-                    return Err((candidate_path, err));
-                }
-                return Ok((candidate_name, candidate_path));
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                suffix = suffix.saturating_add(1);
-            }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::CrossesDevices | io::ErrorKind::Unsupported
-                ) =>
-            {
-                match copy_new_private_file_and_remove(source_path, &candidate_path) {
-                    Ok(()) => return Ok((candidate_name, candidate_path)),
-                    Err(copy_err) if copy_err.kind() == io::ErrorKind::AlreadyExists => {
-                        suffix = suffix.saturating_add(1);
-                    }
-                    Err(copy_err) => return Err((candidate_path, copy_err)),
-                }
-            }
-            Err(err) => return Err((candidate_path, err)),
+    upload_id: Uuid,
+) -> Result<String, (String, ConfinedFileMoveError)> {
+    let candidates = collision_candidates(original_name, upload_id);
+    for candidate in candidates {
+        match src_dir.move_regular_file_non_overwriting(
+            OsStr::new(original_name),
+            dst_dir,
+            OsStr::new(&candidate),
+        ) {
+            Ok(()) => return Ok(candidate),
+            Err(ConfinedFileMoveError::AlreadyExists) => {}
+            Err(err) => return Err((candidate, err)),
         }
     }
-}
-
-fn ensure_private_directory_sync(path: &Path) -> io::Result<()> {
-    if let PreviousAccess::Shared { mode } = create_private_dir(path)? {
-        warn!(
-            path = %path.display(),
-            previous_mode = format_args!("{mode:04o}"),
-            "tightened manager attachment directory permissions to owner-only"
-        );
-    }
-    Ok(())
-}
-
-fn copy_new_private_file_and_remove(source_path: &Path, dest_path: &Path) -> io::Result<()> {
-    let mut input = File::open(source_path)?;
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(PRIVATE_FILE_MODE)
-        .open(dest_path)?;
-    if let Err(err) = io::copy(&mut input, &mut output).and_then(|_| output.flush()) {
-        drop(output);
-        if let Err(cleanup_err) = fs::remove_file(dest_path)
-            && cleanup_err.kind() != io::ErrorKind::NotFound
-        {
-            warn!(
-                path = %dest_path.display(),
-                %cleanup_err,
-                "failed to remove partially copied manager attachment"
-            );
-        }
-        return Err(err);
-    }
-    drop(output);
-    drop(input);
-    fs::remove_file(source_path)
-}
-
-fn move_file_replacing(source_path: &Path, dest_path: &Path) -> io::Result<()> {
-    match fs::rename(source_path, dest_path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-            let mut input = File::open(source_path)?;
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(PRIVATE_FILE_MODE)
-                .open(dest_path)?;
-            io::copy(&mut input, &mut output).and_then(|_| output.flush())?;
-            drop(output);
-            drop(input);
-            fs::remove_file(source_path)
-        }
-        Err(err) => Err(err),
-    }
+    Err((
+        format_with_suffix(original_name, &upload_id.simple().to_string()),
+        ConfinedFileMoveError::AlreadyExists,
+    ))
 }
 
 fn remove_tree_sync_logged(path: &Path) {
@@ -869,36 +994,23 @@ fn remove_tree_sync_logged(path: &Path) {
     }
 }
 
-fn remove_empty_dir_if_possible(path: &Path) {
-    if let Err(err) = fs::remove_dir(path)
-        && !matches!(
-            err.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-        )
-    {
-        warn!(
-            path = %path.display(),
-            %err,
-            "failed to remove empty manager attachment project directory"
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
 
     use axum::body::Body;
+    use beamshift_confined_fs::ConfinedPathError;
     use beamshift_core::project::ProjectId;
     use uuid::Uuid;
 
     use crate::attachment_name::AttachmentFileName;
 
     use super::{
-        ManagerAttachmentDeleteError, ManagerAttachmentResolveError, ManagerAttachmentStore,
-        ManagerAttachmentStoreError, format_message_with_attachments, plan_batch_names,
+        ManagerAttachmentDeleteError, ManagerAttachmentMaterializeError,
+        ManagerAttachmentResolveError, ManagerAttachmentStore, ManagerAttachmentStoreError,
+        format_message_with_attachments, format_with_suffix,
     };
 
     struct TempDirGuard {
@@ -927,7 +1039,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn store_validate_materialize_and_disambiguate_collisions() -> Result<(), String> {
+    async fn store_claim_materialize_and_disambiguate_collisions_deterministically()
+    -> Result<(), String> {
         let root = TempDirGuard::new("roundtrip").map_err(|err| err.to_string())?;
         let pending_root = root.path.join("pending");
         let workspace_dir = root.path.join("workspace");
@@ -948,34 +1061,21 @@ mod tests {
             .store(&project_id, &name_a, Body::from("second-image-bytes"))
             .await
             .map_err(|err| err.to_string())?;
+        let second_uuid = Uuid::parse_str(&second.id).map_err(|err| err.to_string())?;
+        let second_short = &second_uuid.simple().to_string()[..8];
+        let expected_second_name = format!("design_spec_final_-{second_short}.png");
 
-        let validated = store
-            .validate_batch(&project_id, &[first.id.clone(), second.id.clone()])
+        let claimed = store
+            .claim_batch(&project_id, &[first.id.clone(), second.id.clone()])
             .map_err(|err| err.to_string())?;
-        assert_eq!(validated.len(), 2);
+        let batch = claimed
+            .materialize_into_workspace(&workspace_dir)
+            .map_err(|err| err.to_string())?;
         assert_eq!(
-            plan_batch_names(&validated),
+            batch.names(),
             vec![
                 String::from("design_spec_final_.png"),
-                String::from("design_spec_final_-2.png"),
-            ]
-        );
-
-        let staged_mode = fs::metadata(&validated[0].source_path)
-            .map_err(|err| err.to_string())?
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(staged_mode, 0o600);
-
-        let batch = ManagerAttachmentStore::materialize_into_workspace(&validated, &workspace_dir)
-            .map_err(|err| err.to_string())?;
-        let names = batch.names();
-        assert_eq!(
-            names,
-            vec![
-                String::from("design_spec_final_.png"),
-                String::from("design_spec_final_-2.png"),
+                expected_second_name.clone(),
             ]
         );
         batch.commit();
@@ -989,35 +1089,47 @@ mod tests {
         let disk_second = fs::read_to_string(
             workspace_dir
                 .join("attachments")
-                .join("design_spec_final_-2.png"),
+                .join(&expected_second_name),
         )
         .map_err(|err| err.to_string())?;
         assert_eq!(disk_first, "first-image-bytes");
         assert_eq!(disk_second, "second-image-bytes");
 
-        let third = store
-            .store(&project_id, &name_a, Body::from("third-image-bytes"))
+        let archive_name = AttachmentFileName::sanitized_from_client_name("archive.tar.gz");
+        let arch_a = store
+            .store(&project_id, &archive_name, Body::from("a"))
             .await
             .map_err(|err| err.to_string())?;
-        let validated_third = store
-            .validate_batch(&project_id, &[third.id])
+        let arch_b = store
+            .store(&project_id, &archive_name, Body::from("b"))
+            .await
             .map_err(|err| err.to_string())?;
-        let batch_third =
-            ManagerAttachmentStore::materialize_into_workspace(&validated_third, &workspace_dir)
-                .map_err(|err| err.to_string())?;
+        let arch_b_uuid = Uuid::parse_str(&arch_b.id).map_err(|err| err.to_string())?;
+        let arch_b_short = &arch_b_uuid.simple().to_string()[..8];
+        let arch_claimed = store
+            .claim_batch(&project_id, &[arch_a.id, arch_b.id])
+            .map_err(|err| err.to_string())?;
+        let arch_batch = arch_claimed
+            .materialize_into_workspace(&workspace_dir)
+            .map_err(|err| err.to_string())?;
         assert_eq!(
-            batch_third.names(),
-            vec![String::from("design_spec_final_-3.png")]
+            arch_batch.names(),
+            vec![
+                String::from("archive.tar.gz"),
+                format!("archive-{arch_b_short}.tar.gz"),
+            ]
         );
-        batch_third.commit();
+        arch_batch.commit();
         Ok(())
     }
 
     #[tokio::test]
-    async fn rejects_traversal_invalid_uuids_and_duplicates() -> Result<(), String> {
+    async fn rejects_traversal_invalid_uuids_duplicates_and_multi_file_dirs() -> Result<(), String>
+    {
         let root = TempDirGuard::new("validation").map_err(|err| err.to_string())?;
-        let store = ManagerAttachmentStore::open(root.path.join("pending"))
-            .map_err(|err| err.to_string())?;
+        let pending_root = root.path.join("pending");
+        let store =
+            ManagerAttachmentStore::open(pending_root.clone()).map_err(|err| err.to_string())?;
         let good_project = ProjectId::new(Uuid::new_v4().to_string());
         let bad_project = ProjectId::new("../escape");
         let name = AttachmentFileName::sanitized_from_client_name("notes.txt");
@@ -1047,59 +1159,181 @@ mod tests {
             .await
             .map_err(|err| err.to_string())?;
 
-        let dup = store.validate_batch(&good_project, &[staged.id.clone(), staged.id.clone()]);
+        let dup = store.claim_batch(&good_project, &[staged.id.clone(), staged.id.clone()]);
         assert!(matches!(
             dup,
             Err(ManagerAttachmentResolveError::DuplicateAttachmentId { .. })
         ));
 
-        let missing = store.validate_batch(&good_project, &[Uuid::new_v4().to_string()]);
+        let missing = store.claim_batch(&good_project, &[Uuid::new_v4().to_string()]);
         assert!(matches!(
             missing,
             Err(ManagerAttachmentResolveError::AttachmentNotFound { .. })
         ));
 
         let other_project = ProjectId::new(Uuid::new_v4().to_string());
-        let cross_project = store.validate_batch(&other_project, &[staged.id]);
+        let cross_project = store.claim_batch(&other_project, std::slice::from_ref(&staged.id));
         assert!(matches!(
             cross_project,
+            Err(ManagerAttachmentResolveError::AttachmentNotFound { .. })
+        ));
+
+        let upload_dir = pending_root.join(good_project.as_str()).join(&staged.id);
+        fs::write(upload_dir.join("unexpected.txt"), b"extra").map_err(|err| err.to_string())?;
+        let corrupt = store.claim_batch(&good_project, &[staged.id]);
+        assert!(matches!(
+            corrupt,
+            Err(ManagerAttachmentResolveError::UnexpectedDirectoryState { .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supports_dot_part_user_filename_end_to_end() -> Result<(), String> {
+        let root = TempDirGuard::new("dot-part").map_err(|err| err.to_string())?;
+        let store = ManagerAttachmentStore::open(root.path.join("pending"))
+            .map_err(|err| err.to_string())?;
+        let workspace_dir = root.path.join("workspace");
+        let project_id = ProjectId::new(Uuid::new_v4().to_string());
+        let name = AttachmentFileName::sanitized_from_client_name(".notes.part");
+        assert_eq!(name.as_str(), ".notes.part");
+
+        let staged = store
+            .store(&project_id, &name, Body::from("part-file-body"))
+            .await
+            .map_err(|err| err.to_string())?;
+        let claimed = store
+            .claim_batch(&project_id, &[staged.id])
+            .map_err(|err| err.to_string())?;
+        let batch = claimed
+            .materialize_into_workspace(&workspace_dir)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(batch.names(), vec![String::from(".notes.part")]);
+        batch.commit();
+
+        let disk = fs::read_to_string(workspace_dir.join("attachments").join(".notes.part"))
+            .map_err(|err| err.to_string())?;
+        assert_eq!(disk, "part-file-body");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn symlinked_attachments_dir_rejected_without_chmod_or_escape() -> Result<(), String> {
+        let root = TempDirGuard::new("symlink-attachments").map_err(|err| err.to_string())?;
+        let outside = root.path.join("outside");
+        fs::create_dir_all(&outside).map_err(|err| err.to_string())?;
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755))
+            .map_err(|err| err.to_string())?;
+        let workspace_dir = root.path.join("workspace");
+        fs::create_dir_all(&workspace_dir).map_err(|err| err.to_string())?;
+        symlink(&outside, workspace_dir.join("attachments")).map_err(|err| err.to_string())?;
+
+        let store = ManagerAttachmentStore::open(root.path.join("pending"))
+            .map_err(|err| err.to_string())?;
+        let project_id = ProjectId::new(Uuid::new_v4().to_string());
+        let name = AttachmentFileName::sanitized_from_client_name("secret.txt");
+        let staged = store
+            .store(&project_id, &name, Body::from("payload"))
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let claimed = store
+            .claim_batch(&project_id, std::slice::from_ref(&staged.id))
+            .map_err(|err| err.to_string())?;
+        let err = claimed.materialize_into_workspace(&workspace_dir);
+        assert!(matches!(
+            err,
+            Err(ManagerAttachmentMaterializeError::Confined {
+                source: ConfinedPathError::Symlink,
+                ..
+            })
+        ));
+
+        let outside_mode = fs::metadata(&outside)
+            .map_err(|err| err.to_string())?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(outside_mode, 0o755);
+        assert!(!outside.join("secret.txt").exists());
+        assert!(store.claim_batch(&project_id, &[staged.id]).is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn serializes_concurrent_claims_and_racing_delete() -> Result<(), String> {
+        let root = TempDirGuard::new("race").map_err(|err| err.to_string())?;
+        let store = ManagerAttachmentStore::open(root.path.join("pending"))
+            .map_err(|err| err.to_string())?;
+        let workspace_dir = root.path.join("workspace");
+        let project_id = ProjectId::new(Uuid::new_v4().to_string());
+        let name = AttachmentFileName::sanitized_from_client_name("race.txt");
+        let staged = store
+            .store(&project_id, &name, Body::from("content"))
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let first_claim = store
+            .claim_batch(&project_id, std::slice::from_ref(&staged.id))
+            .map_err(|err| err.to_string())?;
+        let second_claim = store.claim_batch(&project_id, std::slice::from_ref(&staged.id));
+        assert!(matches!(
+            second_claim,
+            Err(ManagerAttachmentResolveError::AttachmentNotFound { .. })
+        ));
+
+        store
+            .delete(&project_id, &staged.id)
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let batch = first_claim
+            .materialize_into_workspace(&workspace_dir)
+            .map_err(|err| err.to_string())?;
+        batch.rollback();
+
+        assert!(!workspace_dir.join("attachments").join("race.txt").exists());
+        assert!(matches!(
+            store.claim_batch(&project_id, &[staged.id]),
             Err(ManagerAttachmentResolveError::AttachmentNotFound { .. })
         ));
         Ok(())
     }
 
     #[tokio::test]
-    async fn delete_is_idempotent_and_clear_all_removes_stale_uploads() -> Result<(), String> {
+    async fn delete_project_and_clear_all_clean_pending_uploads() -> Result<(), String> {
         let root = TempDirGuard::new("cleanup").map_err(|err| err.to_string())?;
-        let store = ManagerAttachmentStore::open(root.path.join("pending"))
-            .map_err(|err| err.to_string())?;
-        let project_id = ProjectId::new(Uuid::new_v4().to_string());
+        let pending_root = root.path.join("pending");
+        let store =
+            ManagerAttachmentStore::open(pending_root.clone()).map_err(|err| err.to_string())?;
+        let project_a = ProjectId::new(Uuid::new_v4().to_string());
+        let project_b = ProjectId::new(Uuid::new_v4().to_string());
         let name = AttachmentFileName::sanitized_from_client_name("report.pdf");
 
-        let staged = store
-            .store(&project_id, &name, Body::from("pdf"))
+        let staged_a = store
+            .store(&project_a, &name, Body::from("pdf-a"))
             .await
             .map_err(|err| err.to_string())?;
-        store
-            .delete(&project_id, &staged.id)
+        let staged_b = store
+            .store(&project_b, &name, Body::from("pdf-b"))
             .await
             .map_err(|err| err.to_string())?;
-        store
-            .delete(&project_id, &staged.id)
-            .await
-            .map_err(|err| err.to_string())?;
+
+        store.delete_project(&project_a).await;
+        assert!(!pending_root.join(project_a.as_str()).exists());
         assert!(matches!(
-            store.validate_batch(&project_id, &[staged.id]),
+            store.claim_batch(&project_a, &[staged_a.id]),
             Err(ManagerAttachmentResolveError::AttachmentNotFound { .. })
         ));
+        assert!(
+            store
+                .claim_batch(&project_b, std::slice::from_ref(&staged_b.id))
+                .is_ok()
+        );
 
-        let stale = store
-            .store(&project_id, &name, Body::from("stale"))
-            .await
-            .map_err(|err| err.to_string())?;
         store.clear_all().await;
         assert!(matches!(
-            store.validate_batch(&project_id, &[stale.id]),
+            store.claim_batch(&project_b, &[staged_b.id]),
             Err(ManagerAttachmentResolveError::AttachmentNotFound { .. })
         ));
         Ok(())
@@ -1117,10 +1351,11 @@ mod tests {
             .store(&project_id, &name, Body::from("pngdata"))
             .await
             .map_err(|err| err.to_string())?;
-        let validated = store
-            .validate_batch(&project_id, std::slice::from_ref(&staged.id))
+        let claimed = store
+            .claim_batch(&project_id, std::slice::from_ref(&staged.id))
             .map_err(|err| err.to_string())?;
-        let batch = ManagerAttachmentStore::materialize_into_workspace(&validated, &workspace_dir)
+        let batch = claimed
+            .materialize_into_workspace(&workspace_dir)
             .map_err(|err| err.to_string())?;
         batch.rollback();
 
@@ -1130,9 +1365,31 @@ mod tests {
                 .join("diagram.png")
                 .exists()
         );
-        let revalidated = store.validate_batch(&project_id, &[staged.id]);
-        assert!(revalidated.is_ok());
+        let reclaimed = store.claim_batch(&project_id, &[staged.id]);
+        assert!(reclaimed.is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn formats_suffixes_for_simple_and_compound_extensions() {
+        assert_eq!(
+            format_with_suffix("shot.png", "abcd1234"),
+            "shot-abcd1234.png"
+        );
+        assert_eq!(
+            format_with_suffix("archive.tar.gz", "abcd1234"),
+            "archive-abcd1234.tar.gz"
+        );
+        assert_eq!(
+            format_with_suffix("backup.TAR.BZ2", "abcd1234"),
+            "backup-abcd1234.TAR.BZ2"
+        );
+        assert_eq!(
+            format_with_suffix(".notes.part", "abcd1234"),
+            ".notes-abcd1234.part"
+        );
+        assert_eq!(format_with_suffix(".env", "abcd1234"), ".env-abcd1234");
+        assert_eq!(format_with_suffix("README", "abcd1234"), "README-abcd1234");
     }
 
     #[test]

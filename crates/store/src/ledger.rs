@@ -47,6 +47,22 @@ impl LedgerStore for SqliteStore {
         })
     }
 
+    fn delete_empty_conversation(&self, id: ConversationId) -> Result<bool, Self::Error> {
+        self.transact(move |tx| {
+            let deleted = execute(
+                tx,
+                "delete empty conversation",
+                "DELETE FROM conversations
+                 WHERE id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM conversation_blocks WHERE conversation_id = ?1
+                   );",
+                params![id.as_i64()],
+            )?;
+            Ok(deleted > 0)
+        })
+    }
+
     fn get_conversation(&self, id: ConversationId) -> Result<Option<Conversation>, Self::Error> {
         self.with_connection(move |connection| query_conversation(connection, id))
     }

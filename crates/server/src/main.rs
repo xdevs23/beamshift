@@ -64,6 +64,7 @@ use axum::Router;
 use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::store::{Database, StoreStatus};
 use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError, resolve_daemon_bin};
+use beamshift_daemon_protocol::protocol::VmToolchainWire;
 use beamshift_daemon_protocol::run_dir::default_data_dir;
 use beamshift_isolated_vm::VmToolchain;
 use beamshift_ledger::reactivity::DeferSignal;
@@ -240,7 +241,9 @@ async fn initialize_runtime(
         host_command_conclusions: Arc::clone(&host_command_conclusions),
     };
     let (daemon, daemon_event_relay, shutdown_watcher) = connect_daemon_or_cancel(
-        DaemonClient::connect_or_spawn(paths.data_dir.clone(), paths.daemon_bin, paths.toolchain),
+        paths.data_dir.clone(),
+        paths.daemon_bin,
+        paths.toolchain,
         daemon_handler,
         &shutdown,
         shutdown_watcher,
@@ -312,11 +315,15 @@ type ConnectedDaemon = (
 );
 
 async fn connect_daemon_or_cancel(
-    connecting: impl Future<Output = Result<DaemonClient, DaemonClientError>>,
+    data_dir: PathBuf,
+    daemon_bin: PathBuf,
+    toolchain: VmToolchain,
     handler: DaemonEventHandler,
     shutdown: &CancellationToken,
     shutdown_watcher: task::JoinHandle<()>,
 ) -> Result<ConnectedDaemon, ServerError> {
+    let connecting =
+        DaemonClient::connect_or_spawn(data_dir, daemon_bin, vm_toolchain_wire(toolchain));
     match connect_daemon(connecting, handler, shutdown.clone()).await {
         Ok((daemon, relay)) => Ok((daemon, relay, shutdown_watcher)),
         Err(err) => {
@@ -793,6 +800,17 @@ fn watch_shutdown_signal(
             () = shutdown.cancelled() => {}
         }
     })
+}
+
+fn vm_toolchain_wire(toolchain: VmToolchain) -> VmToolchainWire {
+    VmToolchainWire {
+        agentic_vm_flake: toolchain.agentic_vm_flake,
+        vm_flake_attr: toolchain.vm_flake_attr,
+        launcher_bin: toolchain.launcher_bin,
+        attach_bin: toolchain.attach_bin,
+        manager_bin: toolchain.manager_bin,
+        nix_bin: toolchain.nix_bin,
+    }
 }
 
 fn default_fonts_dir() -> Option<PathBuf> {

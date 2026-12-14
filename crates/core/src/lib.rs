@@ -9,6 +9,8 @@ pub mod board_evidence;
 pub mod board_request;
 pub mod change;
 pub mod host_command;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod host_shell;
 pub mod ledger;
 pub mod manager_catalog;
 pub mod manager_session;

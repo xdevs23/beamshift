@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::env;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -10,14 +9,14 @@ pub struct VmHostFiles<'a> {
     pub agentd: Option<&'a Path>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct VmLauncherCommand {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub allow_unfree: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct VmToolchain {
     pub agentic_vm_flake: Option<String>,
     pub vm_flake_attr: Option<String>,
@@ -78,44 +77,11 @@ impl VmToolchain {
     }
 }
 
-#[must_use]
-pub fn host_shell_name() -> String {
-    resolve_host_shell().1
-}
-
-#[must_use]
-pub fn resolve_host_shell() -> (PathBuf, String) {
-    let env_shell = env::var_os("SHELL")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_file());
-
-    let shell_path = env_shell.unwrap_or_else(|| {
-        [
-            "/run/current-system/sw/bin/bash",
-            "/bin/bash",
-            "/usr/bin/bash",
-            "/bin/sh",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|candidate| candidate.is_file())
-        .unwrap_or_else(|| PathBuf::from("sh"))
-    });
-
-    let shell_name = Path::new(&shell_path).file_name().map_or_else(
-        || String::from("sh"),
-        |name| name.to_string_lossy().into_owned(),
-    );
-
-    (shell_path, shell_name)
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{VmLauncherCommand, VmToolchain};
+    use super::VmToolchain;
 
     #[test]
     fn launcher_command_prefers_explicit_binary_over_flake() {
@@ -124,14 +90,13 @@ mod tests {
             agentic_vm_flake: Some(String::from("github:example/flake")),
             ..VmToolchain::with_default_nix()
         };
-        assert_eq!(
-            toolchain.launcher_command(Some("cc")),
-            Some(VmLauncherCommand {
-                program: PathBuf::from("/bin/launcher"),
-                args: vec![String::from("--entrypoint"), String::from("cc")],
-                allow_unfree: false,
-            })
-        );
+        let command = toolchain.launcher_command(Some("cc"));
+        assert!(command.is_some());
+        if let Some(cmd) = command {
+            assert_eq!(cmd.program, PathBuf::from("/bin/launcher"));
+            assert_eq!(cmd.args, vec!["--entrypoint", "cc"]);
+            assert!(!cmd.allow_unfree);
+        }
     }
 
     #[test]
@@ -140,25 +105,31 @@ mod tests {
             agentic_vm_flake: Some(String::from("/flake")),
             ..VmToolchain::with_default_nix()
         };
-        assert_eq!(
-            toolchain.launcher_command(Some("pi")),
-            Some(VmLauncherCommand {
-                program: PathBuf::from("nix"),
-                args: vec![
-                    String::from("run"),
-                    String::from("--impure"),
-                    String::from("/flake#multi"),
-                    String::from("--"),
-                    String::from("--entrypoint"),
-                    String::from("pi"),
-                ],
-                allow_unfree: true,
-            })
-        );
+        let command = toolchain.launcher_command(Some("pi"));
+        assert!(command.is_some());
+        if let Some(cmd) = command {
+            assert_eq!(cmd.program, PathBuf::from("nix"));
+            assert_eq!(
+                cmd.args,
+                vec![
+                    "run",
+                    "--impure",
+                    "/flake#multi",
+                    "--",
+                    "--entrypoint",
+                    "pi"
+                ]
+            );
+            assert!(cmd.allow_unfree);
+        }
     }
 
     #[test]
     fn launcher_command_returns_none_when_unconfigured() {
-        assert_eq!(VmToolchain::with_default_nix().launcher_command(None), None);
+        assert!(
+            VmToolchain::with_default_nix()
+                .launcher_command(None)
+                .is_none()
+        );
     }
 }

@@ -16,7 +16,7 @@ impl<T> Latest<T> {
     }
 
     pub fn publish(&self, value: T) {
-        drop(self.tx.send_replace(value));
+        self.tx.send_modify(|slot| *slot = value);
     }
 
     #[must_use]

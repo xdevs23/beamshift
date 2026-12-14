@@ -22,6 +22,7 @@ name = "beamshift-mcp-stdio"
 path = "src/bin/beamshift_mcp_stdio.rs"
 
 [dependencies]
+beamshift-http-range.workspace = true
 
 [lints]
 workspace = true

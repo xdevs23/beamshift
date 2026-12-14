@@ -33,7 +33,6 @@ beamshift-actor = { path = "crates/actor" }
 beamshift-agent-protocol = { path = "crates/agent-protocol" }
 beamshift-confined-fs = { path = "crates/confined-fs" }
 beamshift-core = { path = "crates/core" }
-beamshift-clipboard-shim = { path = "crates/clipboard-shim" }
 beamshift-contracts = { path = "crates/contracts" }
 beamshift-daemon-protocol = { path = "crates/daemon-protocol" }
 beamshift-http-range = { path = "crates/http-range" }

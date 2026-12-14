@@ -5,9 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use beamshift_contracts::{RunningVmSummary, ScratchSummary, VmCatalogResponse, VmEntrypoint};
-use beamshift_isolated_vm::{
-    LiveVmEntry, host_shell_name, read_live_vm_entries, scan_live_vm_entries,
-};
+use beamshift_core::host_shell::host_shell_name;
+use beamshift_isolated_vm::{LiveVmEntry, read_live_vm_entries, scan_live_vm_entries};
 
 use crate::fs_browse;
 use crate::scratch::{self, ProjectRoots};

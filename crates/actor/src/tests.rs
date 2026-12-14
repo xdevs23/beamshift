@@ -14,7 +14,9 @@ use crate::{
 enum CounterMsg {
     Add(u64),
     Get(Reply<u64>),
+    Ignore(Reply<u64>),
     SpawnChild(oneshot::Sender<String>),
+    SpawnAndJoinChild(Arc<AtomicBool>, Reply<()>),
     Quit,
 }
 
@@ -27,12 +29,12 @@ struct CounterActor {
 impl Actor for CounterActor {
     type Message = CounterMsg;
 
-    fn handle(
+    async fn handle(
         &mut self,
         msg: Self::Message,
         ctx: &mut ActorContext<Self::Message>,
-    ) -> impl Future<Output = Control> + Send {
-        let control = match msg {
+    ) -> Control {
+        match msg {
             CounterMsg::Add(delta) => {
                 self.value += delta;
                 Control::Continue
@@ -41,16 +43,28 @@ impl Actor for CounterActor {
                 reply.send(self.value);
                 Control::Continue
             }
+            CounterMsg::Ignore(reply) => {
+                assert!(!reply.is_closed());
+                Control::Continue
+            }
             CounterMsg::SpawnChild(signal) => {
                 ctx.spawn(async move {
-                    drop(signal.send(String::from("started")));
+                    assert!(signal.send(String::from("started")).is_ok());
                     future::pending::<()>().await;
                 });
                 Control::Continue
             }
+            CounterMsg::SpawnAndJoinChild(completed, reply) => {
+                ctx.spawn(async move {
+                    tokio::task::yield_now().await;
+                    completed.store(true, Ordering::SeqCst);
+                });
+                ctx.join_children().await;
+                reply.send(());
+                Control::Continue
+            }
             CounterMsg::Quit => Control::Stop,
-        };
-        future::ready(control)
+        }
     }
 
     fn on_reclaim(
@@ -137,6 +151,58 @@ async fn actor_receives_memory_pressure_reclaim() -> Result<(), Box<dyn std::err
 
     runner.stop().await?;
     assert!(handle.is_closed());
+    Ok(())
+}
+
+#[tokio::test]
+async fn ask_returns_reply_dropped_when_actor_ignores_reply()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (handle, runner) = spawn_actor(CounterActor {
+        value: 0,
+        stopped: Arc::new(AtomicBool::new(false)),
+        reclaimed: None,
+    });
+
+    assert_eq!(
+        handle.ask(CounterMsg::Ignore).await,
+        Err(ActorError::ReplyDropped)
+    );
+    runner.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ask_queued_behind_stop_reports_stopped() -> Result<(), Box<dyn std::error::Error>> {
+    let (handle, runner) = spawn_actor(CounterActor {
+        value: 0,
+        stopped: Arc::new(AtomicBool::new(false)),
+        reclaimed: None,
+    });
+
+    handle.send(CounterMsg::Quit)?;
+    let result = handle.ask(CounterMsg::Get).await;
+    assert_eq!(result, Err(ActorError::Stopped));
+    runner.join().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn join_children_waits_for_spawned_child_completion() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (handle, runner) = spawn_actor(CounterActor {
+        value: 0,
+        stopped: Arc::new(AtomicBool::new(false)),
+        reclaimed: None,
+    });
+
+    let completed = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&completed);
+    handle
+        .ask(|reply| CounterMsg::SpawnAndJoinChild(flag, reply))
+        .await?;
+    assert!(completed.load(Ordering::SeqCst));
+
+    runner.stop().await?;
     Ok(())
 }
 

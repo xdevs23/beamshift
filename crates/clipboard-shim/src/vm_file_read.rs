@@ -6,10 +6,10 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
-use crate::http_range::{
+use crate::regular_file::{OpenRegularFileError, open_regular_file};
+use beamshift_http_range::{
     ConditionalRange, RangeResolution, ResolvedRange, etag_matches_if_none_match, format_etag,
 };
-use crate::{OpenRegularFileError, open_regular_file};
 
 use super::{
     ClipboardConfig, FILE_STREAM_CHUNK_BYTES, FILE_STREAM_TIMEOUT, ShimError, connect_bridge,

@@ -25,6 +25,7 @@ use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use beamshift_actor::lock_unpoison;
 use beamshift_contracts::{ClipboardOp, TermRow, TermServerMessage};
 use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
+use beamshift_core::host_shell::resolve_host_shell;
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{
     ClipboardLifecycle, LaunchSpec, TabExitHook, TabId, TabKind, TabMeta, TabOwner, TabState,
@@ -32,7 +33,7 @@ use beamshift_core::terminal::{
 };
 use beamshift_isolated_vm::{
     VmHostFiles, VmStopOutcome, VmToolchain, is_vm_handed_off, live_vm_ids_for_project,
-    resolve_host_shell, stop_vm_sync,
+    stop_vm_sync,
 };
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{Notify, broadcast, watch};

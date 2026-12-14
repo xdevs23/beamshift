@@ -356,13 +356,15 @@ dependencies = [
 [[package]]
 name = "beamshift-clipboard-shim"
 version = "0.1.0"
+dependencies = [
+ "beamshift-http-range",
+]
 
 [[package]]
 name = "beamshift-confined-fs"
 version = "0.1.0"
 dependencies = [
  "nix",
- "tokio-util",
  "tracing",
 ]
 
@@ -404,7 +406,6 @@ version = "0.1.0"
 dependencies = [
  "beamshift-contracts",
  "beamshift-core",
- "beamshift-isolated-vm",
  "serde",
  "serde_json",
  "tokio",

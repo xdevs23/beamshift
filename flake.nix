@@ -319,22 +319,30 @@
         nativeBuildInputs = [ pkgs.rustc ];
       } ''
         mkdir -p "$out/bin" build
+        rustc --edition 2024 -O --crate-type lib --crate-name beamshift_http_range \
+          ${./crates/http-range/src}/lib.rs --out-dir build
         rustc --edition 2024 -O --crate-type lib --crate-name beamshift_clipboard_shim \
-          ${./crates/clipboard-shim/src}/lib.rs --out-dir build
+          ${./crates/clipboard-shim/src}/lib.rs \
+          --extern beamshift_http_range=build/libbeamshift_http_range.rlib \
+          --out-dir build
         rustc --edition 2024 -O --crate-name wl_paste \
           ${./crates/clipboard-shim/src/bin/wl_paste.rs} \
+          -L dependency=build \
           --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
           -o "$out/bin/wl-paste"
         rustc --edition 2024 -O --crate-name wl_copy \
           ${./crates/clipboard-shim/src/bin/wl_copy.rs} \
+          -L dependency=build \
           --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
           -o "$out/bin/wl-copy"
         rustc --edition 2024 -O --crate-name beamshift_vm_filesd \
           ${./crates/clipboard-shim/src/bin/beamshift_vm_filesd.rs} \
+          -L dependency=build \
           --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
           -o "$out/bin/beamshift-vm-filesd"
         rustc --edition 2024 -O --crate-name beamshift_mcp_stdio \
           ${./crates/clipboard-shim/src/bin/beamshift_mcp_stdio.rs} \
+          -L dependency=build \
           --extern beamshift_clipboard_shim=build/libbeamshift_clipboard_shim.rlib \
           -o "$out/bin/beamshift-mcp-stdio"
       '';

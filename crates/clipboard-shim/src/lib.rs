@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-pub mod http_range;
+use beamshift_http_range as http_range;
+
 mod mcp_client;
 mod regular_file;
 mod vm_file_read;
@@ -19,7 +20,6 @@ mod vm_file_stat;
 mod vm_telemetry;
 
 pub use mcp_client::run_mcp_stdio;
-pub use regular_file::{OpenRegularFileError, open_regular_file};
 pub use vm_file_read::{VmFileRequest, VmReadMode, stream_file_to_bridge};
 pub use vm_file_receive::{
     UploadFileName, VmFileWriteRequest, receive_file_from_bridge, remove_leftover_partial_uploads,
@@ -372,21 +372,10 @@ fn parse_vm_file_command(text: &str) -> Result<VmFileCommand, ShimError> {
             } else {
                 let range = extract_json_string_field(text, "range")
                     .and_then(|raw| http_range::ByteRangeSpec::from_wire_str(&raw))
-                    .and_then(
-                        |spec| match extract_json_string_field(text, "if_range_etag") {
-                            None => Some(http_range::ConditionalRange {
-                                spec,
-                                if_range_etag: None,
-                            }),
-                            Some(etag) if http_range::is_valid_strong_etag(&etag) => {
-                                Some(http_range::ConditionalRange {
-                                    spec,
-                                    if_range_etag: Some(etag),
-                                })
-                            }
-                            Some(_) => None,
-                        },
-                    );
+                    .and_then(|spec| {
+                        let if_range = extract_json_string_field(text, "if_range_etag");
+                        http_range::parse_conditional_range(spec, if_range.as_deref())
+                    });
                 VmReadMode::Get { range }
             };
             Ok(VmFileCommand::Read(VmFileRequest {

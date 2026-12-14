@@ -12,7 +12,6 @@ use nix::errno::Errno;
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::{Mode, SFlag, fchmod, fstat, mkdirat};
 use nix::unistd::{SysconfVar, close, mkdir, sysconf};
-use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 #[derive(Debug)]
@@ -83,13 +82,23 @@ pub fn open_confined_regular_file(root: &Path, relative: &Path) -> Result<File, 
     .map_err(map_open_errno)?;
 
     for segment in parents {
-        dir_fd = openat_guarded(
+        let next_fd = openat_guarded(
             dir_fd.raw(),
             segment,
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
         .map_err(map_open_errno)?;
+        let stat =
+            fstat(next_fd.raw()).map_err(|errno| ConfinedOpenError::Io(io::Error::from(errno)))?;
+        let file_type = stat.st_mode & SFlag::S_IFMT.bits();
+        if file_type == SFlag::S_IFLNK.bits() {
+            return Err(ConfinedOpenError::Symlink);
+        }
+        if file_type != SFlag::S_IFDIR.bits() {
+            return Err(ConfinedOpenError::NotRegular);
+        }
+        dir_fd = next_fd;
     }
 
     let leaf_fd = openat_guarded(
@@ -121,9 +130,9 @@ pub fn open_confined_regular_file(root: &Path, relative: &Path) -> Result<File, 
 pub fn copy_dir_confined(
     src_root: &Path,
     dst_root: &Path,
-    cancel: &CancellationToken,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), io::Error> {
-    if cancel.is_cancelled() {
+    if is_cancelled() {
         return Err(cancelled_io_error());
     }
     let src_root_fd = match open_guarded(
@@ -142,15 +151,15 @@ pub fn copy_dir_confined(
     let mut total_bytes = 0_u64;
 
     while let Some(rel_dir) = pending_dirs.pop() {
-        if cancel.is_cancelled() {
+        if is_cancelled() {
             return Err(cancelled_io_error());
         }
         let src_dir = open_confined_dir_rel(&src_root_fd, &rel_dir)?;
         let dst_dir = open_confined_dir_rel(&dst_root_fd, &rel_dir)?;
-        let entry_names = collect_dir_entry_names(src_dir.raw(), cancel)?;
+        let entry_names = collect_dir_entry_names(src_dir.raw(), is_cancelled)?;
 
         for name in entry_names {
-            if cancel.is_cancelled() {
+            if is_cancelled() {
                 return Err(cancelled_io_error());
             }
             let entry_fd = openat_guarded(
@@ -171,7 +180,7 @@ pub fn copy_dir_confined(
                     dst_dir.raw(),
                     name.as_os_str(),
                     &mut copy_buf,
-                    cancel,
+                    is_cancelled,
                 )?;
                 total_bytes = total_bytes.saturating_add(copied);
             }
@@ -261,11 +270,11 @@ fn open_confined_dir_rel<'a>(
 
 fn collect_dir_entry_names(
     dir_fd: RawFd,
-    cancel: &CancellationToken,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<OsString>, io::Error> {
     let mut names = Vec::new();
     for entry_result in fs::read_dir(proc_fd_path(dir_fd))? {
-        if cancel.is_cancelled() {
+        if is_cancelled() {
             return Err(cancelled_io_error());
         }
         names.push(entry_result?.file_name());
@@ -293,7 +302,7 @@ fn copy_regular_file_confined(
     dst_dir_fd: RawFd,
     name: &OsStr,
     buf: &mut [u8],
-    cancel: &CancellationToken,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<u64, io::Error> {
     let mut src_file = File::open(proc_fd_path(src_entry_fd.raw()))?;
     if !src_file.metadata()?.is_file() {
@@ -319,7 +328,7 @@ fn copy_regular_file_confined(
 
     let mut copied = 0_u64;
     loop {
-        if cancel.is_cancelled() {
+        if is_cancelled() {
             return Err(cancelled_io_error());
         }
         let read_len = match src_file.read(buf) {

@@ -16,7 +16,7 @@ pub(super) async fn copy_session_dir(
 ) -> Result<(), io::Error> {
     task::spawn_blocking(move || {
         remove_dir_if_exists(&dst);
-        let outcome = copy_dir_confined(&src, &dst, &cancel);
+        let outcome = copy_dir_confined(&src, &dst, &|| cancel.is_cancelled());
         if outcome.is_err() {
             remove_dir_if_exists(&dst);
         }

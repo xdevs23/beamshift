@@ -718,7 +718,7 @@ async fn launch_project_tab(
             ProjectTabLaunch::LocalShell => LaunchSpec::LocalShell {
                 project_id: pid,
                 project_path: resolved.workdir,
-                label: beamshift_isolated_vm::host_shell_name(),
+                label: beamshift_core::host_shell::host_shell_name(),
             },
         };
         let opened = open_reserved_project_tab(&context, spec, size).await;

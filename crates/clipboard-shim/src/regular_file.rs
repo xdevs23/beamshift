@@ -36,7 +36,7 @@ const OPEN_NONBLOCK_NOCTTY: i32 = 0x0004 | 0x2_0000;
 const OPEN_NOFOLLOW: i32 = 0x0100;
 
 #[derive(Debug)]
-pub enum OpenRegularFileError {
+pub(crate) enum OpenRegularFileError {
     NotFound,
     NotRegular,
     PermissionDenied(io::Error),
@@ -82,7 +82,7 @@ impl std::error::Error for OpenRegularFileError {
 }
 
 #[cfg(target_os = "linux")]
-pub fn open_regular_file(
+pub(crate) fn open_regular_file(
     path: &Path,
     nofollow: bool,
 ) -> Result<(fs::File, fs::Metadata), OpenRegularFileError> {
@@ -112,7 +112,7 @@ pub fn open_regular_file(
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn open_regular_file(
+pub(crate) fn open_regular_file(
     path: &Path,
     nofollow: bool,
 ) -> Result<(fs::File, fs::Metadata), OpenRegularFileError> {

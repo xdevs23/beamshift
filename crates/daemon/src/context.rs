@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use beamshift_core::change::ChangeBus;
@@ -25,8 +25,12 @@ impl DaemonContext {
         let bus: Arc<dyn ChangeBus> = relay.clone();
         let clipboard: Arc<dyn ClipboardLifecycle> = relay.clone();
         let exit_hook: Arc<dyn TabExitHook> = relay.clone();
+        let default_toolchain = VmToolchain {
+            approval_socket: Some(approval_socket.clone()),
+            ..VmToolchain::with_default_nix()
+        };
         let pty = Arc::new(PtyRuntime::new(
-            with_approval_socket(VmToolchain::with_default_nix(), &approval_socket),
+            default_toolchain,
             bus,
             Some(clipboard),
             exit_hook,
@@ -41,13 +45,14 @@ impl DaemonContext {
     }
 
     pub fn vm_toolchain(&self, wire: VmToolchainWire) -> VmToolchain {
-        with_approval_socket(wire.into(), &self.approval_socket)
-    }
-}
-
-fn with_approval_socket(toolchain: VmToolchain, approval_socket: &Path) -> VmToolchain {
-    VmToolchain {
-        approval_socket: Some(approval_socket.to_path_buf()),
-        ..toolchain
+        VmToolchain {
+            agentic_vm_flake: wire.agentic_vm_flake,
+            vm_flake_attr: wire.vm_flake_attr,
+            launcher_bin: wire.launcher_bin,
+            attach_bin: wire.attach_bin,
+            manager_bin: wire.manager_bin,
+            nix_bin: wire.nix_bin,
+            approval_socket: Some(self.approval_socket.clone()),
+        }
     }
 }

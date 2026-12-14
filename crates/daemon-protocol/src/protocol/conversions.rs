@@ -4,11 +4,8 @@ use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{
     LaunchSpec, ScratchSession, TabId, TabKind, TabMeta, TabOwner, TabState,
 };
-use beamshift_isolated_vm::VmToolchain;
 
-use super::{
-    LaunchSpecWire, TabKindWire, TabMetaWire, TabOwnerWire, TabStateWire, VmToolchainWire,
-};
+use super::{LaunchSpecWire, TabKindWire, TabMetaWire, TabOwnerWire, TabStateWire};
 
 impl From<TabMeta> for TabMetaWire {
     fn from(meta: TabMeta) -> Self {
@@ -177,33 +174,6 @@ impl From<LaunchSpecWire> for LaunchSpec {
                 project_path,
                 label,
             },
-        }
-    }
-}
-
-impl From<VmToolchain> for VmToolchainWire {
-    fn from(toolchain: VmToolchain) -> Self {
-        Self {
-            agentic_vm_flake: toolchain.agentic_vm_flake,
-            vm_flake_attr: toolchain.vm_flake_attr,
-            launcher_bin: toolchain.launcher_bin,
-            attach_bin: toolchain.attach_bin,
-            manager_bin: toolchain.manager_bin,
-            nix_bin: toolchain.nix_bin,
-        }
-    }
-}
-
-impl From<VmToolchainWire> for VmToolchain {
-    fn from(wire: VmToolchainWire) -> Self {
-        Self {
-            agentic_vm_flake: wire.agentic_vm_flake,
-            vm_flake_attr: wire.vm_flake_attr,
-            launcher_bin: wire.launcher_bin,
-            attach_bin: wire.attach_bin,
-            manager_bin: wire.manager_bin,
-            nix_bin: wire.nix_bin,
-            approval_socket: None,
         }
     }
 }

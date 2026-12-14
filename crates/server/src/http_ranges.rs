@@ -123,24 +123,16 @@ fn parse_range_header(headers: &HeaderMap) -> Option<ByteRangeSpec> {
 fn parse_conditional_range(headers: &HeaderMap) -> Option<ConditionalRange> {
     let spec = parse_range_header(headers)?;
     let mut if_range_values = headers.get_all(IF_RANGE).iter();
-    let Some(first) = if_range_values.next() else {
-        return Some(ConditionalRange {
-            spec,
-            if_range_etag: None,
-        });
+    let raw_if_range = match if_range_values.next() {
+        None => None,
+        Some(first) => {
+            if if_range_values.next().is_some() {
+                return None;
+            }
+            Some(first.to_str().ok()?)
+        }
     };
-    if if_range_values.next().is_some() {
-        return None;
-    }
-    let raw = first.to_str().ok()?.trim_matches([' ', '\t']);
-    if is_valid_strong_etag(raw) {
-        Some(ConditionalRange {
-            spec,
-            if_range_etag: Some(raw.to_owned()),
-        })
-    } else {
-        None
-    }
+    beamshift_http_range::parse_conditional_range(spec, raw_if_range)
 }
 
 fn extract_if_none_match(headers: &HeaderMap) -> Option<String> {

@@ -10,34 +10,43 @@ use tokio::task::{JoinHandle, JoinSet};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActorError {
     Stopped,
+    ReplyDropped,
 }
 
 impl fmt::Display for ActorError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Stopped => formatter.write_str("actor has stopped"),
+            Self::ReplyDropped => formatter.write_str("actor dropped reply without responding"),
         }
     }
 }
 
 impl Error for ActorError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum ActorJoinError {
-    Panicked,
+    Panicked(tokio::task::JoinError),
     Cancelled,
 }
 
 impl fmt::Display for ActorJoinError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Panicked => formatter.write_str("actor task panicked"),
+            Self::Panicked(err) => write!(formatter, "actor task panicked: {err}"),
             Self::Cancelled => formatter.write_str("actor task was cancelled"),
         }
     }
 }
 
-impl Error for ActorJoinError {}
+impl Error for ActorJoinError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Panicked(err) => Some(err),
+            Self::Cancelled => None,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct Reply<T> {
@@ -51,7 +60,9 @@ impl<T> Reply<T> {
     }
 
     pub fn send(self, value: T) {
-        drop(self.tx.send(value));
+        if self.tx.send(value).is_err() {
+            tracing::trace!("actor reply receiver closed");
+        }
     }
 
     #[must_use]
@@ -175,7 +186,13 @@ impl<M> ActorHandle<M> {
         let (tx, rx) = oneshot::channel();
         let msg = build(Reply::new(tx));
         self.send(msg)?;
-        rx.await.map_err(|_| ActorError::Stopped)
+        rx.await.map_err(|_| {
+            if self.tx.is_closed() {
+                ActorError::Stopped
+            } else {
+                ActorError::ReplyDropped
+            }
+        })
     }
 
     #[must_use]
@@ -217,6 +234,7 @@ impl<M> WeakActorHandle<M> {
 }
 
 #[derive(Debug)]
+#[must_use]
 pub struct ActorRunner {
     stop_tx: Option<oneshot::Sender<()>>,
     join: JoinHandle<()>,
@@ -224,7 +242,7 @@ pub struct ActorRunner {
 
 impl ActorRunner {
     pub async fn stop(mut self) -> Result<(), ActorJoinError> {
-        drop(self.stop_tx.take());
+        self.stop_tx = None;
         map_join(self.join.await)
     }
 
@@ -240,16 +258,14 @@ fn map_join(res: Result<(), tokio::task::JoinError>) -> Result<(), ActorJoinErro
     match res {
         Ok(()) => Ok(()),
         Err(err) if err.is_cancelled() => Err(ActorJoinError::Cancelled),
-        Err(_) => Err(ActorJoinError::Panicked),
+        Err(err) => Err(ActorJoinError::Panicked(err)),
     }
 }
 
-#[must_use]
 pub fn spawn_actor<A: Actor>(actor: A) -> (ActorHandle<A::Message>, ActorRunner) {
     spawn_actor_inner(actor, None)
 }
 
-#[must_use]
 pub fn spawn_actor_with_pressure<A: Actor>(
     actor: A,
     pressure: watch::Receiver<PressureLevel>,
@@ -307,8 +323,9 @@ async fn run_actor<A: Actor>(
         let msg = tokio::select! {
             biased;
             stop_result = &mut stop_rx => {
-                drop(stop_result);
-                break;
+                match stop_result {
+                    Ok(()) | Err(_) => break,
+                }
             }
             maybe_level = next_pressure_change(&mut pressure) => {
                 match maybe_level {
@@ -335,10 +352,6 @@ async fn run_actor<A: Actor>(
         }
     }
 
-    rx.close();
-    while let Some(msg) = rx.recv().await {
-        drop(msg);
-    }
     drop(rx);
     actor.on_stop(&mut ctx).await;
     ctx.abort_and_drain().await;

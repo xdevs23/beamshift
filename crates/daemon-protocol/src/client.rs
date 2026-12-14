@@ -13,7 +13,6 @@ use beamshift_contracts::ClipboardOp;
 use beamshift_core::host_command::{HostCommandDecision, HostCommandId};
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{LaunchSpec, TabId, TabMeta, TerminalSize};
-use beamshift_isolated_vm::VmToolchain;
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
@@ -50,13 +49,13 @@ impl DaemonClient {
     pub async fn connect_or_spawn(
         data_dir: PathBuf,
         daemon_bin: PathBuf,
-        toolchain: VmToolchain,
+        toolchain: VmToolchainWire,
     ) -> Result<Self, DaemonClientError> {
         let client = Self {
             run_dir: RunDirectory::new(&data_dir),
             data_dir,
             daemon_bin,
-            toolchain: toolchain.into(),
+            toolchain,
         };
         client.ensure_running().await?;
         Ok(client)

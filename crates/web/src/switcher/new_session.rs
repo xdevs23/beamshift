@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::{ProjectRecord, VmCatalogResponse};
+use beamshift_contracts::{ManagerHarnessId, ProjectRecord, VmCatalogResponse};
 use leptos::html;
 use leptos::prelude::*;
 
@@ -10,7 +10,8 @@ use super::rows::{
     project_matches,
 };
 use super::{LaunchTarget, PaneEntry, SwitcherCtx, SwitcherPane};
-use crate::icons::{IconArrowLeft, IconChevronDown, IconGitBranch};
+use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
+use crate::icons::{IconArrowLeft, IconChevronDown, IconChevronRight, IconGitBranch, IconLock};
 use crate::project_display::{
     host_shell_label, is_managed_git, project_hover_title, project_subtitle,
 };
@@ -288,24 +289,85 @@ fn harness_options(catalog: &VmCatalogResponse, target: &LaunchTarget) -> Vec<Ha
 
 #[component]
 fn HarnessRow(ctx: SwitcherCtx, option: HarnessOption, position: usize) -> impl IntoView {
+    let consent = use_context::<HarnessConsentCtx>();
     let shortcut =
         char::from_digit(u32::try_from(position + 1).unwrap_or(u32::MAX), 10).map(String::from);
     let shortcut_attribute = shortcut.clone();
+    let entrypoint_id = match &option.request {
+        SessionRequest::LaunchVm { entrypoint, .. } => entrypoint.clone(),
+        SessionRequest::AttachVm { .. } | SessionRequest::HostShell { .. } => None,
+    };
+    let harness = entrypoint_id
+        .as_deref()
+        .and_then(ManagerHarnessId::from_entrypoint_id);
+    let is_nonfree = harness.is_some_and(ManagerHarnessId::is_nonfree);
     let request = option.request;
-    view! {
-        <button
-            type="button"
-            data-nav=""
-            data-autofocus=(position == 0).then_some("")
-            data-shortcut=shortcut_attribute
-            class="flex-none w-full min-h-[38px] max-md:min-h-11 pl-2 pr-2.5 rounded-[9px] flex items-center gap-2.5 text-left hover:bg-hover focus-visible:bg-hover focus-visible:outline-none transition-colors cursor-pointer"
-            on:click=move |_| ctx.open_session.run(request.clone())
-        >
-            <span class="w-5 h-5 flex-none rounded-md grid place-items-center font-mono text-[11px] font-semibold text-text-muted bg-hover shadow-[inset_0_0_0_1px_var(--border)]" aria-hidden="true">
-                {shortcut}
-            </span>
-            <span class="flex-1 min-w-0 text-[13.5px] font-medium text-text-strong truncate">{option.label}</span>
-            <span class="flex-none font-mono text-[11.5px] text-text-muted whitespace-nowrap">{option.flag}</span>
-        </button>
+    let label = option.label;
+    let flag = option.flag;
+
+    move || {
+        let locked_harness = entrypoint_id
+            .as_deref()
+            .and_then(|ep| consent.and_then(|c| c.is_entrypoint_locked(ep)));
+        let req = request.clone();
+        if let (Some(consent_ctx), Some(locked)) = (consent, locked_harness) {
+            let vendor = locked.vendor().unwrap_or("");
+            view! {
+                <button
+                    type="button"
+                    data-nav=""
+                    data-autofocus=(position == 0).then_some("")
+                    data-shortcut=shortcut_attribute.clone()
+                    class="flex-none w-full min-h-[42px] max-md:min-h-11 pl-2 pr-2.5 py-1.5 rounded-[9px] bg-well shadow-[inset_0_0_0_1px_var(--border)] hover:bg-hover hover:shadow-[inset_0_0_0_1px_var(--warn-ring)] focus-visible:bg-hover focus-visible:outline-none flex items-center gap-2.5 text-left transition-colors cursor-pointer"
+                    on:click=move |_| {
+                        let req = req.clone();
+                        consent_ctx.request_unlock(
+                            locked,
+                            Some(Callback::new(move |()| ctx.open_session.run(req.clone()))),
+                        );
+                    }
+                >
+                    <span
+                        class="w-6 h-6 flex-none rounded-[6px] bg-warn-bg text-warn shadow-[inset_0_0_0_1px_var(--warn-ring)] grid place-items-center"
+                        aria-hidden="true"
+                    >
+                        <IconLock class="!w-3 h-3" />
+                    </span>
+                    <span class="flex-1 min-w-0 flex flex-col">
+                        <span class="inline-flex items-center gap-1.5 min-w-0">
+                            <span class="text-[13px] font-medium text-text truncate">{label.clone()}</span>
+                            <NonFreeChip />
+                        </span>
+                        <span class="text-[11px] text-text-muted truncate">{vendor}</span>
+                    </span>
+                    <span class="flex-none inline-flex items-center gap-0.5 text-[12px] font-medium text-warn whitespace-nowrap">
+                        <span>"Unlock"</span>
+                        <IconChevronRight class="!w-3 !h-3" />
+                    </span>
+                </button>
+            }
+            .into_any()
+        } else {
+            view! {
+                <button
+                    type="button"
+                    data-nav=""
+                    data-autofocus=(position == 0).then_some("")
+                    data-shortcut=shortcut_attribute.clone()
+                    class="flex-none w-full min-h-[38px] max-md:min-h-11 pl-2 pr-2.5 rounded-[9px] flex items-center gap-2.5 text-left hover:bg-hover focus-visible:bg-hover focus-visible:outline-none transition-colors cursor-pointer"
+                    on:click=move |_| ctx.open_session.run(req.clone())
+                >
+                    <span class="w-5 h-5 flex-none rounded-md grid place-items-center font-mono text-[11px] font-semibold text-text-muted bg-hover shadow-[inset_0_0_0_1px_var(--border)]" aria-hidden="true">
+                        {shortcut.clone()}
+                    </span>
+                    <span class="flex-1 min-w-0 inline-flex items-center gap-1.5">
+                        <span class="text-[13.5px] font-medium text-text-strong truncate">{label.clone()}</span>
+                        {is_nonfree.then(|| view! { <NonFreeChip /> })}
+                    </span>
+                    <span class="flex-none font-mono text-[11.5px] text-text-muted whitespace-nowrap">{flag.clone()}</span>
+                </button>
+            }
+            .into_any()
+        }
     }
 }

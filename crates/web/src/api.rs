@@ -10,11 +10,12 @@ use beamshift_contracts::{
     CreateProjectRequest, CreateTaskCommentRequest, CreateTaskRelationRequest, CreateTaskRequest,
     CreateTaskSnippetRequest, CreateWorktreeRequest, DashboardSnapshot, DecideBoardDraftRequest,
     DecideHostCommandRequest, FileShareLinkResponse, ForkManagerContinuationRequest,
-    ForkManagerConversationResponse, FsBrowseResponse, HealthStatus, HostCommandRecord,
-    HostCommandSnapshotRecord, ManagerCatalogResponse, ManagerConversationResponse,
-    ManagerConversationSettingsDto, MilestoneDependencyRecord, MilestoneRecord,
-    OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, ProjectWorktreeRecord,
-    ResolveTaskRequestRequest, SendManagerMessageRequest, SendManagerMessageResponse,
+    ForkManagerConversationResponse, FsBrowseResponse, HarnessConsentResponse, HealthStatus,
+    HostCommandRecord, HostCommandSnapshotRecord, ManagerCatalogResponse,
+    ManagerConversationResponse, ManagerConversationSettingsDto, ManagerHarnessId,
+    MilestoneDependencyRecord, MilestoneRecord, OpenScratchTabRequest, OpenTabRequest,
+    OpenTabResponse, ProjectRecord, ProjectWorktreeRecord, ResolveTaskRequestRequest,
+    SendManagerMessageRequest, SendManagerMessageResponse, SetHarnessConsentRequest,
     StopManagerConversationResponse, StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord,
     TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord, UpdateManagerSettingsRequest,
     UpdateMilestoneRequest, UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse,
@@ -417,6 +418,23 @@ pub async fn fetch_manager_catalog() -> Result<ManagerCatalogResponse, ClientApi
 
 pub async fn refresh_manager_catalog() -> Result<ManagerCatalogResponse, ClientApiError> {
     request_json("POST", "/api/manager/catalog/refresh").await
+}
+
+pub async fn fetch_harness_consent() -> Result<HarnessConsentResponse, ClientApiError> {
+    get_json("/api/harnesses/consent").await
+}
+
+pub async fn set_harness_consent(
+    harness: ManagerHarnessId,
+    allowed: bool,
+) -> Result<HarnessConsentResponse, ClientApiError> {
+    let encoded = encode_path_segment(harness.entrypoint_id());
+    let url = format!("/api/harnesses/{encoded}/consent");
+    receive_json("PUT", &url, &SetHarnessConsentRequest { allowed }).await
+}
+
+pub async fn revoke_nonfree_harnesses() -> Result<HarnessConsentResponse, ClientApiError> {
+    request_json("POST", "/api/harnesses/revoke-nonfree").await
 }
 
 pub async fn fetch_manager_conversation(

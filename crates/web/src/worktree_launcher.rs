@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    CreateWorktreeRequest, ProjectWorktreeRecord, RunningVmSummary, TabStateWire, TabSummary,
-    VmCatalogResponse,
+    CreateWorktreeRequest, ManagerHarnessId, ProjectWorktreeRecord, RunningVmSummary, TabStateWire,
+    TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api;
+use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::icons::{
-    IconClock, IconClose, IconGitBranch, IconLoaderCircle, IconPlus, IconTerminal, IconTrash,
+    IconChevronRight, IconClock, IconClose, IconGitBranch, IconLoaderCircle, IconLock, IconPlus,
+    IconTerminal, IconTrash,
 };
 use crate::project_display::{
     find_tab_worktree, find_worktree_for_path, format_worktree_count, host_shell_label,
@@ -256,6 +258,7 @@ fn NewWorktreePane(
         let trimmed = raw.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     };
+    let consent = use_context::<HarnessConsentCtx>();
 
     view! {
         <div class="flex flex-col gap-1.5 min-h-0">
@@ -316,34 +319,94 @@ fn NewWorktreePane(
                             .entrypoints
                             .into_iter()
                             .map(|ep| {
+                                let harness = ManagerHarnessId::from_entrypoint_id(&ep.id);
+                                let is_nonfree = harness.is_some_and(ManagerHarnessId::is_nonfree);
+                                let locked_harness =
+                                    consent.and_then(|c| c.is_entrypoint_locked(&ep.id));
                                 let label = ep.label.clone();
                                 let ep_opt = is_non_shell_entrypoint(&ep.id).then_some(ep.id);
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="w-full min-h-[38px] max-md:min-h-11 px-2.5 rounded-[9px] flex items-center gap-2.5 text-left hover:enabled:bg-hover transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
-                                        disabled=move || creating_wt.get()
-                                        on:click=move |_| {
-                                            if creating_wt.get_untracked() {
-                                                return;
+                                if let (Some(consent_ctx), Some(locked)) =
+                                    (consent, locked_harness)
+                                {
+                                    let vendor = locked.vendor().unwrap_or("");
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="w-full min-h-[42px] max-md:min-h-11 px-2.5 py-1.5 rounded-[9px] bg-well shadow-[inset_0_0_0_1px_var(--border)] hover:enabled:bg-hover hover:enabled:shadow-[inset_0_0_0_1px_var(--warn-ring)] flex items-center gap-2.5 text-left transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
+                                            disabled=move || creating_wt.get()
+                                            on:click=move |_| {
+                                                if creating_wt.get_untracked() {
+                                                    return;
+                                                }
+                                                let branch = draft_branch_arg();
+                                                let ep_opt = ep_opt.clone();
+                                                let label = label.clone();
+                                                consent_ctx.request_unlock(
+                                                    locked,
+                                                    Some(Callback::new(move |()| {
+                                                        branch_draft.set(String::new());
+                                                        ctx.open_tab.run(OpenTabAction::Launch {
+                                                            entrypoint: ep_opt.clone(),
+                                                            label: label.clone(),
+                                                            worktree_id: None,
+                                                            branch: branch.clone(),
+                                                        });
+                                                    })),
+                                                );
                                             }
-                                            let branch = draft_branch_arg();
-                                            branch_draft.set(String::new());
-                                            ctx.open_tab.run(OpenTabAction::Launch {
-                                                entrypoint: ep_opt.clone(),
-                                                label: label.clone(),
-                                                worktree_id: None,
-                                                branch,
-                                            });
-                                        }
-                                    >
-                                        <span class="flex-1 min-w-0 text-[13.5px] font-medium text-text-strong truncate">
-                                            {ep.label}
-                                        </span>
-                                        <span class="flex-none font-mono text-[11.5px] text-text-muted whitespace-nowrap">
-                                            {ep.flag}
-                                        </span>
-                                    </button>
+                                        >
+                                            <span
+                                                class="w-6 h-6 rounded-[6px] bg-warn-bg text-warn shadow-[inset_0_0_0_1px_var(--warn-ring)] grid place-items-center flex-none"
+                                                aria-hidden="true"
+                                            >
+                                                <IconLock class="!w-3 h-3" />
+                                            </span>
+                                            <span class="flex-1 min-w-0 flex flex-col">
+                                                <span class="inline-flex items-center gap-1.5 min-w-0">
+                                                    <span class="text-[13px] font-medium text-text truncate">{ep.label}</span>
+                                                    <NonFreeChip />
+                                                </span>
+                                                <span class="text-[11px] text-text-muted truncate">{vendor}</span>
+                                            </span>
+                                            <span class="flex-none inline-flex items-center gap-0.5 text-[12px] font-medium text-warn whitespace-nowrap">
+                                                <span>"Unlock"</span>
+                                                <IconChevronRight class="!w-3 !h-3" />
+                                            </span>
+                                        </button>
+                                    }
+                                    .into_any()
+                                } else {
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="w-full min-h-[38px] max-md:min-h-11 px-2.5 rounded-[9px] flex items-center gap-2.5 text-left hover:enabled:bg-hover transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
+                                            disabled=move || creating_wt.get()
+                                            on:click=move |_| {
+                                                if creating_wt.get_untracked() {
+                                                    return;
+                                                }
+                                                let branch = draft_branch_arg();
+                                                branch_draft.set(String::new());
+                                                ctx.open_tab.run(OpenTabAction::Launch {
+                                                    entrypoint: ep_opt.clone(),
+                                                    label: label.clone(),
+                                                    worktree_id: None,
+                                                    branch,
+                                                });
+                                            }
+                                        >
+                                            <span class="flex-1 min-w-0 inline-flex items-center gap-1.5">
+                                                <span class="text-[13.5px] font-medium text-text-strong truncate">
+                                                    {ep.label}
+                                                </span>
+                                                {is_nonfree.then(|| view! { <NonFreeChip /> })}
+                                            </span>
+                                            <span class="flex-none font-mono text-[11.5px] text-text-muted whitespace-nowrap">
+                                                {ep.flag}
+                                            </span>
+                                        </button>
+                                    }
+                                    .into_any()
                                 }
                             })
                             .collect_view()
@@ -700,6 +763,7 @@ fn SelectedWorktreeHarnessBar(
         };
         deleting_wt_id.with(|deleting| deleting.as_deref() == Some(selected_id.as_str()))
     });
+    let consent = use_context::<HarnessConsentCtx>();
 
     view! {
         <div class="flex flex-col gap-1.5 p-0.5">
@@ -732,29 +796,76 @@ fn SelectedWorktreeHarnessBar(
                             {entrypoints
                                 .into_iter()
                                 .map(|ep| {
+                                    let harness = ManagerHarnessId::from_entrypoint_id(&ep.id);
+                                    let is_nonfree =
+                                        harness.is_some_and(ManagerHarnessId::is_nonfree);
+                                    let locked_harness =
+                                        consent.and_then(|c| c.is_entrypoint_locked(&ep.id));
                                     let button_text = ep.id.clone();
                                     let launch_label = ep.label.clone();
                                     let ep_opt = is_non_shell_entrypoint(&ep.id).then_some(ep.id);
-                                    view! {
-                                        <button
-                                            type="button"
-                                            class="min-w-0 overflow-hidden min-h-[34px] max-md:min-h-11 px-1.5 rounded-lg bg-surface-hi hover:enabled:bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] font-mono text-xs font-medium text-text-strong grid place-items-center transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
-                                            title=ep.label
-                                            disabled=move || is_deleting_selected.get()
-                                            on:click=move |_| {
-                                                let Some(wt_id) = selected_wt_id.get_untracked() else {
-                                                    return;
-                                                };
-                                                ctx.open_tab.run(OpenTabAction::Launch {
-                                                    entrypoint: ep_opt.clone(),
-                                                    label: launch_label.clone(),
-                                                    worktree_id: Some(wt_id),
-                                                    branch: None,
-                                                });
-                                            }
-                                        >
-                                            <span class="truncate max-w-full min-w-0">{button_text}</span>
-                                        </button>
+                                    if let (Some(consent_ctx), Some(locked)) =
+                                        (consent, locked_harness)
+                                    {
+                                        let title = format!("{} (Non-free · unlock)", ep.label);
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class="min-w-0 overflow-hidden min-h-[34px] max-md:min-h-11 px-1.5 rounded-lg bg-well hover:enabled:bg-hover shadow-[inset_0_0_0_1px_var(--border)] hover:enabled:shadow-[inset_0_0_0_1px_var(--warn-ring)] font-mono text-xs font-medium text-text-muted hover:enabled:text-text-strong inline-flex items-center justify-center gap-1 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
+                                                title=title
+                                                disabled=move || is_deleting_selected.get()
+                                                on:click=move |_| {
+                                                    let Some(wt_id) = selected_wt_id.get_untracked() else {
+                                                        return;
+                                                    };
+                                                    let ep_opt = ep_opt.clone();
+                                                    let launch_label = launch_label.clone();
+                                                    consent_ctx.request_unlock(
+                                                        locked,
+                                                        Some(Callback::new(move |()| {
+                                                            ctx.open_tab.run(OpenTabAction::Launch {
+                                                                entrypoint: ep_opt.clone(),
+                                                                label: launch_label.clone(),
+                                                                worktree_id: Some(wt_id.clone()),
+                                                                branch: None,
+                                                            });
+                                                        })),
+                                                    );
+                                                }
+                                            >
+                                                <IconLock class="!w-3 !h-3 text-warn flex-none" />
+                                                <span class="truncate min-w-0">{button_text}</span>
+                                            </button>
+                                        }
+                                        .into_any()
+                                    } else {
+                                        let title = if is_nonfree {
+                                            format!("{} (Non-free)", ep.label)
+                                        } else {
+                                            ep.label
+                                        };
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class="min-w-0 overflow-hidden min-h-[34px] max-md:min-h-11 px-1.5 rounded-lg bg-surface-hi hover:enabled:bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] font-mono text-xs font-medium text-text-strong grid place-items-center transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
+                                                title=title
+                                                disabled=move || is_deleting_selected.get()
+                                                on:click=move |_| {
+                                                    let Some(wt_id) = selected_wt_id.get_untracked() else {
+                                                        return;
+                                                    };
+                                                    ctx.open_tab.run(OpenTabAction::Launch {
+                                                        entrypoint: ep_opt.clone(),
+                                                        label: launch_label.clone(),
+                                                        worktree_id: Some(wt_id),
+                                                        branch: None,
+                                                    });
+                                                }
+                                            >
+                                                <span class="truncate max-w-full min-w-0">{button_text}</span>
+                                            </button>
+                                        }
+                                        .into_any()
                                     }
                                 })
                                 .collect_view()}

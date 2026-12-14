@@ -34,6 +34,7 @@ mod client_state;
 mod clipboard;
 mod dashboard;
 mod float_convert;
+mod harness_consent;
 mod host_command_card;
 mod host_commands;
 mod icons;
@@ -80,6 +81,7 @@ use board::BoardStage;
 use browser::ProjectFormSheet;
 use client_state::setup_project_ui_tracking;
 use dashboard::{DashboardDeps, DashboardStage};
+use harness_consent::{HarnessConsentCtx, HarnessUnlockDialog, setup_harness_consent_loader};
 use host_commands::{HostCommandsCtx, setup_host_commands_loader};
 use session_actions::{
     SessionActionDeps, build_close_tab_callback, build_open_session_callback,
@@ -175,6 +177,9 @@ fn App() -> impl IntoView {
     ));
 
     let show_toast = build_toast_callback(toast, toast_seq, set_toast, set_toast_seq);
+    let harness_consent = HarnessConsentCtx::new(show_toast);
+    provide_context(harness_consent);
+    setup_harness_consent_loader(catalog_rev, harness_consent);
     let host_commands = HostCommandsCtx::new(show_toast);
     setup_host_commands_loader(hostdo_rev, host_commands);
 
@@ -424,6 +429,7 @@ fn App() -> impl IntoView {
 
     setup_title_sync(url_state, workspace, active_scratch);
     install_window_listeners(
+        harness_consent,
         open_popover,
         set_open_popover,
         switcher_dialog,
@@ -516,6 +522,7 @@ fn App() -> impl IntoView {
         theme,
         set_theme,
         host_commands,
+        harness_consent,
         stopping_vm,
         stop_vm: on_stop_vm,
     };
@@ -616,6 +623,8 @@ fn App() -> impl IntoView {
         />
 
         <SwitcherDialogs ctx=switcher />
+
+        <HarnessUnlockDialog ctx=harness_consent />
 
         <ToastBanner toast=toast url_state=url_state />
     }
@@ -1053,7 +1062,10 @@ fn setup_worktrees_loader(deps: WorktreesLoaderDeps) {
                         spawn_worktrees_fetch(deps, req_seqs, project_id);
                     }
                 }
-                PopoverKind::None | PopoverKind::Connection | PopoverKind::StopVm => {}
+                PopoverKind::None
+                | PopoverKind::Connection
+                | PopoverKind::StopVm
+                | PopoverKind::HarnessAccess => {}
             }
         }
         current
@@ -1227,6 +1239,7 @@ fn build_open_tab_callback(
 }
 
 fn install_window_listeners(
+    harness_consent: HarnessConsentCtx,
     open_popover: ReadSignal<PopoverKind>,
     set_open_popover: WriteSignal<PopoverKind>,
     switcher_dialog: RwSignal<Option<SwitcherDialog>>,
@@ -1242,7 +1255,11 @@ fn install_window_listeners(
         if event.key() != "Escape" {
             return;
         }
-        if switcher_dialog.get_untracked().is_some() {
+        if harness_consent.is_unlock_open() {
+            event.prevent_default();
+            event.stop_propagation();
+            harness_consent.close_unlock();
+        } else if switcher_dialog.get_untracked().is_some() {
             switcher_dialog.set(None);
         } else if open_popover.get_untracked() != PopoverKind::None {
             set_open_popover.set(PopoverKind::None);

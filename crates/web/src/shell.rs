@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    ProjectWorktreeRecord, RunningVmSummary, ScratchSummary, TabKindWire, TabOwnerWire,
-    TabStateWire, TabSummary, VmCatalogResponse,
+    ManagerHarnessId, ProjectWorktreeRecord, RunningVmSummary, ScratchSummary, TabKindWire,
+    TabOwnerWire, TabStateWire, TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 
 use crate::attachments::AttachmentController;
 use crate::attachments_ui::AttachFilesDesktop;
+use crate::harness_consent::{HarnessAccessPopover, HarnessConsentCtx, NonFreeChip};
 use crate::host_commands::{HostCommandRail, HostCommandsCtx};
 use crate::icons::{
-    IconChevronDown, IconClose, IconColumns, IconHome, IconMessageSquare, IconMonitor, IconMoon,
-    IconPlus, IconRadar, IconShield, IconSquareDashed, IconStop, IconSun, IconTerminal,
+    IconChevronDown, IconChevronRight, IconClose, IconColumns, IconHome, IconLock,
+    IconMessageSquare, IconMonitor, IconMoon, IconPlus, IconRadar, IconShield,
+    IconSlidersHorizontal, IconSquareDashed, IconStop, IconSun, IconTerminal,
 };
 use crate::project_display::{
     BranchPill, BranchPillStyle, find_tab_worktree_branch, find_worktree_for_path,
@@ -41,12 +43,13 @@ pub enum PopoverKind {
     NewTab,
     Connection,
     StopVm,
+    HarnessAccess,
 }
 
 impl PopoverKind {
     fn top_bar_layer(self) -> &'static str {
         match self {
-            Self::Projects | Self::Connection | Self::StopVm => "z-[60]",
+            Self::Projects | Self::Connection | Self::StopVm | Self::HarnessAccess => "z-[60]",
             Self::None | Self::NewTab => "z-40",
         }
     }
@@ -84,6 +87,7 @@ pub struct TopIslandsCtx {
     pub theme: ReadSignal<ThemeMode>,
     pub set_theme: WriteSignal<ThemeMode>,
     pub host_commands: HostCommandsCtx,
+    pub harness_consent: HarnessConsentCtx,
     pub stopping_vm: ReadSignal<bool>,
     pub stop_vm: Callback<String>,
 }
@@ -253,6 +257,12 @@ fn SystemIsland(ctx: TopIslandsCtx, active_vm_id: Memo<Option<String>>) -> impl 
                     compact=false
                 />
 
+                <HarnessAccessTrigger
+                    open_popover=ctx.open_popover
+                    set_open_popover=ctx.set_open_popover
+                    compact=false
+                />
+
                 <ThemeToggleButton theme=ctx.theme set_theme=ctx.set_theme compact=false />
             </div>
 
@@ -261,6 +271,14 @@ fn SystemIsland(ctx: TopIslandsCtx, active_vm_id: Memo<Option<String>>) -> impl 
                     connection=ctx.connection
                     socket=ctx.socket
                     placement="absolute right-0 top-[calc(100%+10px)] w-[300px] z-[60]"
+                />
+            </Show>
+
+            <Show when=move || ctx.open_popover.get() == PopoverKind::HarnessAccess>
+                <HarnessAccessPopover
+                    ctx=ctx.harness_consent
+                    on_close=Callback::new(move |()| ctx.set_open_popover.set(PopoverKind::None))
+                    placement="absolute right-0 top-[calc(100%+10px)] w-[min(370px,calc(100vw-24px))] z-[60]"
                 />
             </Show>
 
@@ -365,6 +383,12 @@ fn MobileTopIsland(
                     compact=true
                 />
 
+                <HarnessAccessTrigger
+                    open_popover=ctx.open_popover
+                    set_open_popover=ctx.set_open_popover
+                    compact=true
+                />
+
                 <ThemeToggleButton theme=ctx.theme set_theme=ctx.set_theme compact=true />
             </div>
 
@@ -380,6 +404,14 @@ fn MobileTopIsland(
                     connection=ctx.connection
                     socket=ctx.socket
                     placement="absolute right-0 top-[calc(100%-2px)] w-[min(300px,calc(100cqw-20px))] z-[60]"
+                />
+            </Show>
+
+            <Show when=move || ctx.open_popover.get() == PopoverKind::HarnessAccess>
+                <HarnessAccessPopover
+                    ctx=ctx.harness_consent
+                    on_close=Callback::new(move |()| ctx.set_open_popover.set(PopoverKind::None))
+                    placement="fixed inset-x-2.5 top-[64px] w-auto z-[60]"
                 />
             </Show>
 
@@ -1044,6 +1076,34 @@ fn HostCommandsTrigger(host_commands: HostCommandsCtx, compact: bool) -> impl In
 }
 
 #[component]
+fn HarnessAccessTrigger(
+    open_popover: ReadSignal<PopoverKind>,
+    set_open_popover: WriteSignal<PopoverKind>,
+    compact: bool,
+) -> impl IntoView {
+    let size = if compact {
+        "w-9 h-10 flex-none"
+    } else {
+        "w-9 h-9"
+    };
+    view! {
+        <button
+            type="button"
+            class=format!("{size} rounded-[9px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong aria-[expanded=true]:bg-active aria-[expanded=true]:text-text-strong aria-[expanded=true]:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors cursor-pointer")
+            title="Harness access"
+            aria-label="Harness access"
+            aria-expanded=move || if open_popover.get() == PopoverKind::HarnessAccess { "true" } else { "false" }
+            on:click=move |event| {
+                event.stop_propagation();
+                toggle_popover(set_open_popover, PopoverKind::HarnessAccess);
+            }
+        >
+            <IconSlidersHorizontal />
+        </button>
+    }
+}
+
+#[component]
 fn ThemeToggleButton(
     theme: ReadSignal<ThemeMode>,
     set_theme: WriteSignal<ThemeMode>,
@@ -1263,6 +1323,7 @@ fn VmCatalogGroups(
     vm_loading: ReadSignal<bool>,
     on_open_tab: Callback<OpenTabAction>,
 ) -> impl IntoView {
+    let consent = use_context::<HarnessConsentCtx>();
     move || {
         if vm_loading.get() && vm_catalog.get().is_none() {
             return view! {
@@ -1287,24 +1348,68 @@ fn VmCatalogGroups(
                     .entrypoints
                     .into_iter()
                     .map(|ep| {
+                        let harness = ManagerHarnessId::from_entrypoint_id(&ep.id);
+                        let is_nonfree = harness.is_some_and(ManagerHarnessId::is_nonfree);
+                        let locked_harness = consent.and_then(|c| c.is_entrypoint_locked(&ep.id));
                         let label = ep.label.clone();
                         let ep_opt = is_non_shell_entrypoint(&ep.id).then_some(ep.id);
-                        view! {
-                            <button
-                                type="button"
-                                class="w-full px-2.5 py-2 rounded-[9px] flex items-center justify-between gap-2.5 text-left hover:bg-hover cursor-pointer"
-                                on:click=move |_| {
-                                    on_open_tab.run(OpenTabAction::Launch {
-                                        entrypoint: ep_opt.clone(),
-                                        label: label.clone(),
-                                        worktree_id: None,
-                                        branch: None,
-                                    });
-                                }
-                            >
-                                <span class="text-[13.5px] font-medium text-text-strong truncate">{ep.label}</span>
-                                <span class="font-mono text-xs text-text-muted">{ep.flag}</span>
-                            </button>
+                        let launch_action = OpenTabAction::Launch {
+                            entrypoint: ep_opt,
+                            label,
+                            worktree_id: None,
+                            branch: None,
+                        };
+                        if let (Some(consent_ctx), Some(locked)) = (consent, locked_harness) {
+                            let vendor = locked.vendor().unwrap_or("");
+                            view! {
+                                <button
+                                    type="button"
+                                    class="w-full px-2.5 py-2 rounded-[9px] bg-well shadow-[inset_0_0_0_1px_var(--border)] hover:bg-hover hover:shadow-[inset_0_0_0_1px_var(--warn-ring)] flex items-center justify-between gap-2.5 text-left transition-colors cursor-pointer"
+                                    on:click=move |_| {
+                                        let action = launch_action.clone();
+                                        consent_ctx.request_unlock(
+                                            locked,
+                                            Some(Callback::new(move |()| on_open_tab.run(action.clone()))),
+                                        );
+                                    }
+                                >
+                                    <span class="min-w-0 flex items-center gap-2.5 flex-1">
+                                        <span
+                                            class="w-7 h-7 rounded-[7px] bg-warn-bg text-warn shadow-[inset_0_0_0_1px_var(--warn-ring)] grid place-items-center flex-none"
+                                            aria-hidden="true"
+                                        >
+                                            <IconLock class="!w-3.5 !h-3.5" />
+                                        </span>
+                                        <span class="min-w-0 flex flex-col">
+                                            <span class="inline-flex items-center gap-1.5 min-w-0">
+                                                <span class="text-[13px] font-medium text-text truncate">{ep.label}</span>
+                                                <NonFreeChip />
+                                            </span>
+                                            <span class="text-[11.5px] text-text-muted truncate">{vendor}</span>
+                                        </span>
+                                    </span>
+                                    <span class="inline-flex items-center gap-0.5 text-[12px] font-medium text-warn flex-none">
+                                        <span>"Unlock"</span>
+                                        <IconChevronRight class="!w-3 !h-3" />
+                                    </span>
+                                </button>
+                            }
+                            .into_any()
+                        } else {
+                            view! {
+                                <button
+                                    type="button"
+                                    class="w-full px-2.5 py-2 rounded-[9px] flex items-center justify-between gap-2.5 text-left hover:bg-hover cursor-pointer"
+                                    on:click=move |_| on_open_tab.run(launch_action.clone())
+                                >
+                                    <span class="inline-flex items-center gap-1.5 min-w-0">
+                                        <span class="text-[13.5px] font-medium text-text-strong truncate">{ep.label}</span>
+                                        {is_nonfree.then(|| view! { <NonFreeChip /> })}
+                                    </span>
+                                    <span class="font-mono text-xs text-text-muted flex-none">{ep.flag}</span>
+                                </button>
+                            }
+                            .into_any()
                         }
                     })
                     .collect_view()}

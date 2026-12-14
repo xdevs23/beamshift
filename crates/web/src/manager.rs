@@ -3,6 +3,7 @@
 mod boot_status;
 mod composer;
 mod dictate;
+mod exploration;
 mod pickers;
 mod spine;
 mod tool_view;

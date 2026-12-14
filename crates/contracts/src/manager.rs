@@ -116,6 +116,8 @@ pub enum ManagerStreamKind {
     ToolCall {
         call_id: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        presentation: Option<Box<ManagerToolPresentationDto>>,
     },
     #[serde(other)]
     Unknown,
@@ -161,9 +163,28 @@ pub enum ManagerToolCategory {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerToolKind {
+    FileRead,
+    Search,
+    Command,
+    BoardRead,
+    BoardWrite,
+    Web,
+    Edit,
+    Schema,
+    #[default]
+    Other,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ManagerToolPresentationDto {
     pub category: ManagerToolCategory,
+    #[serde(default)]
+    pub kind: ManagerToolKind,
     pub label: String,
     pub summary: String,
     pub task_id: Option<i64>,

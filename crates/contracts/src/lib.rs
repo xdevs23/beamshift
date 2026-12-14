@@ -25,9 +25,9 @@ pub use manager::{
     ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
     ManagerHarnessDto, ManagerHarnessId, ManagerModelDto, ManagerNixProgressDto,
     ManagerQueuedMessageDto, ManagerRole, ManagerRunStage, ManagerRunStatusDto, ManagerStatusKind,
-    ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory, ManagerToolPresentationDto,
-    ReasoningEffortLevel, SendManagerMessageRequest, SendManagerMessageResponse,
-    StopManagerConversationResponse, UpdateManagerSettingsRequest,
+    ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory, ManagerToolKind,
+    ManagerToolPresentationDto, ReasoningEffortLevel, SendManagerMessageRequest,
+    SendManagerMessageResponse, StopManagerConversationResponse, UpdateManagerSettingsRequest,
 };
 
 // Product contract: bumped whenever wire messages change incompatibly between server and web client.

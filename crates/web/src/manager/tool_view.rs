@@ -2,27 +2,28 @@
 
 use std::collections::HashSet;
 
-use beamshift_contracts::{ManagerRunStatusDto, ManagerToolCategory};
+use beamshift_contracts::{ManagerRunStatusDto, ManagerToolCategory, ManagerToolKind};
 use leptos::prelude::*;
 use serde_json::Value;
 
 use crate::icons::{
-    IconAlertCircle, IconArrowUpRight, IconBraces, IconCheck, IconChevronRight, IconCircleCheck,
-    IconColumns, IconFileText, IconPlay, IconQuote, IconTerminal,
+    IconAlertCircle, IconArrowUpRight, IconBraces, IconChevronRight, IconCircleCheck, IconColumns,
+    IconFileText, IconQuote,
 };
 use crate::manager::boot_status::progress_percent;
 use crate::markdown::{render_inline_markdown, safe_project_file_href};
 
+pub const SHIMMER_LABEL_CLASS: &str = "min-w-0 flex-1 text-[13.5px] font-medium truncate bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-thinking-shimmer";
 const SPINE_LIVE_RING_CLASS: &str = "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-live-bg shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--live)_34%,transparent)] flex-none";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExpandKey {
     Thinking(i64),
     Exploration(i64),
+    ExplorationItem(i64),
+    ExplorationSchemaGroup(i64),
     Milestone(i64),
     MilestoneRaw(i64),
-    BranchCall(i64),
-    BranchResult(i64),
 }
 
 pub fn toggle_expand(expanded: RwSignal<HashSet<ExpandKey>>, key: ExpandKey) {
@@ -50,6 +51,7 @@ pub enum ToolRunStatus {
 pub struct ToolExecution {
     pub block_id: i64,
     pub category: ManagerToolCategory,
+    pub kind: ManagerToolKind,
     pub name: String,
     pub label: String,
     pub summary: String,
@@ -65,13 +67,13 @@ pub struct ToolExecution {
 
 impl ToolExecution {
     pub fn chip_label(&self) -> String {
-        let trimmed = self.summary.trim();
-        if !trimmed.is_empty() {
-            return truncate_chars(trimmed.rsplit('/').next().unwrap_or(trimmed), 28);
-        }
         let label = self.label.trim();
         if !label.is_empty() {
-            return truncate_chars(label, 28);
+            return label.to_owned();
+        }
+        let trimmed = self.summary.trim();
+        if !trimmed.is_empty() {
+            return trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned();
         }
         self.name.clone()
     }
@@ -93,14 +95,14 @@ impl ToolExecution {
         if self.status == ToolRunStatus::Error
             && let Some(err_out) = self.output.as_deref()
         {
-            let first = err_out.lines().next().unwrap_or(err_out).trim();
+            let first = first_non_empty_line(err_out);
             if !first.is_empty() {
-                return truncate_chars(first, 96);
+                return first;
             }
         }
         let trimmed = self.summary.trim();
         if !trimmed.is_empty() {
-            return truncate_chars(trimmed, 96);
+            return first_non_empty_line(trimmed);
         }
         self.output_preview()
     }
@@ -109,13 +111,21 @@ impl ToolExecution {
         let Some(raw) = self.output.as_deref() else {
             return String::from("Running…");
         };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return String::from("Completed");
+        let first = first_non_empty_line(raw);
+        if first.is_empty() {
+            String::from("Completed")
+        } else {
+            first
         }
-        let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
-        truncate_chars(first_line, 96)
     }
+}
+
+fn first_non_empty_line(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_owned()
 }
 
 #[component]
@@ -132,6 +142,7 @@ pub fn MilestoneToolRow(
     let is_running = tool.status == ToolRunStatus::Running;
     let label = tool.display_label();
     let summary = tool.display_summary();
+    let summary_tooltip = summary.clone();
     let status_label = (!is_error).then(|| tool.status_label.clone()).flatten();
     let quote_count = if is_error { 0 } else { tool.quotes.len() };
     let body_data = StoredValue::new(MilestoneBodyData::from_tool(tool));
@@ -161,7 +172,7 @@ pub fn MilestoneToolRow(
                         on:click=move |_| toggle_expand(expanded, expand_key)
                     >
                         <span class=label_cls>{label}</span>
-                        <span class=summary_cls>{summary}</span>
+                        <span class=summary_cls title=summary_tooltip>{summary}</span>
                         <span class="flex items-center gap-2 flex-none">
                             {status_label.map(|status| {
                                 view! {
@@ -441,136 +452,6 @@ fn render_draft_card(
     }
 }
 
-#[component]
-pub fn BranchedToolCard(
-    tool: ToolExecution,
-    expanded: RwSignal<HashSet<ExpandKey>>,
-) -> impl IntoView {
-    let call_key = ExpandKey::BranchCall(tool.block_id);
-    let result_key = ExpandKey::BranchResult(tool.block_id);
-    let is_running = tool.status == ToolRunStatus::Running;
-    let is_error = tool.status == ToolRunStatus::Error;
-    let target = tool.summary.trim().to_owned();
-    let output_summary = tool.output_preview();
-    let pretty_in = StoredValue::new(pretty_json(&tool.input));
-    let pretty_out = tool
-        .output
-        .as_deref()
-        .map(pretty_json)
-        .map(StoredValue::new);
-    let name = tool.name;
-
-    let pair_cls = if is_running {
-        "rounded-[11px] bg-surface shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--live)_34%,var(--border-strong))] min-w-0 overflow-hidden"
-    } else if is_error {
-        "rounded-[11px] bg-surface/70 shadow-[inset_0_0_0_1px_var(--danger-ring)] min-w-0 overflow-hidden"
-    } else {
-        "rounded-[11px] bg-surface/70 shadow-[inset_0_0_0_1px_var(--border-strong)] min-w-0 overflow-hidden"
-    };
-
-    view! {
-        <div class="relative min-w-0 before:content-[''] before:absolute before:-left-3.5 max-sm:before:-left-2.5 before:top-[17px] before:w-3.5 max-sm:before:w-2.5 before:h-px before:bg-border-strong">
-            <div class=pair_cls>
-                <div class="min-w-0">
-                    <button
-                        type="button"
-                        aria-expanded=move || if is_expanded(expanded, call_key) { "true" } else { "false" }
-                        class="w-full h-[34px] px-[11px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
-                        on:click=move |_| toggle_expand(expanded, call_key)
-                    >
-                        <span class=move || rotating_chevron_class(is_expanded(expanded, call_key))>
-                            <IconChevronRight class="!w-3 !h-3" />
-                        </span>
-                        {if is_running {
-                            view! { <IconPlay class="!w-3.5 !h-3.5 text-live flex-none" /> }.into_any()
-                        } else {
-                            view! { <IconTerminal class="!w-3.5 !h-3.5 text-text-muted flex-none" /> }.into_any()
-                        }}
-                        <span class="font-mono text-[11.5px] font-medium text-text-muted whitespace-nowrap flex-none">
-                            {name}
-                        </span>
-                        <span class="font-mono text-[12px] text-text-muted truncate flex-1 min-w-0">
-                            {target}
-                        </span>
-                        {is_running.then(|| view! {
-                            <span class="w-[7px] h-[7px] rounded-full bg-live flex-none motion-safe:animate-live-pulse"></span>
-                        })}
-                    </button>
-                    <Show when=move || is_expanded(expanded, call_key)>
-                        <div class="px-[11px] pb-[11px] min-w-0">
-                            <pre class="font-mono text-[12px] leading-[1.6] text-text bg-well rounded-[8px] px-3 py-2 overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] max-h-56">
-                                {pretty_in.get_value()}
-                            </pre>
-                        </div>
-                    </Show>
-                </div>
-                {pretty_out.map(|out| {
-                    view! {
-                        <BranchedToolResult
-                            result_key=result_key
-                            expanded=expanded
-                            is_error=is_error
-                            summary=output_summary
-                            output=out
-                        />
-                    }
-                })}
-            </div>
-        </div>
-    }
-}
-
-#[component]
-fn BranchedToolResult(
-    result_key: ExpandKey,
-    expanded: RwSignal<HashSet<ExpandKey>>,
-    is_error: bool,
-    summary: String,
-    output: StoredValue<String>,
-) -> impl IntoView {
-    let res_wrap_cls = if is_error {
-        "border-t border-[var(--danger-ring)] bg-danger-bg min-w-0"
-    } else {
-        "border-t border-border min-w-0"
-    };
-    let sum_cls = if is_error {
-        "text-[12.5px] font-medium text-danger-text truncate flex-1 min-w-0"
-    } else {
-        "text-[12.5px] font-medium text-text truncate flex-1 min-w-0"
-    };
-    let out_cls = if is_error {
-        "font-mono text-[12px] leading-[1.6] text-danger-text bg-danger-bg rounded-[8px] px-3 py-2 overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] max-h-60"
-    } else {
-        "font-mono text-[12px] leading-[1.6] text-text bg-well rounded-[8px] px-3 py-2 overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] max-h-60"
-    };
-
-    view! {
-        <div class=res_wrap_cls>
-            <button
-                type="button"
-                aria-expanded=move || if is_expanded(expanded, result_key) { "true" } else { "false" }
-                class="w-full h-[34px] px-[11px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
-                on:click=move |_| toggle_expand(expanded, result_key)
-            >
-                <span class=move || rotating_chevron_class(is_expanded(expanded, result_key))>
-                    <IconChevronRight class="!w-3 !h-3" />
-                </span>
-                {if is_error {
-                    view! { <IconAlertCircle class="!w-3.5 !h-3.5 text-danger-text flex-none" /> }.into_any()
-                } else {
-                    view! { <IconCheck class="!w-3.5 !h-3.5 text-live flex-none" /> }.into_any()
-                }}
-                <span class=sum_cls>{summary}</span>
-            </button>
-            <Show when=move || is_expanded(expanded, result_key)>
-                <div class="px-[11px] pb-[11px] min-w-0">
-                    <pre class=out_cls>{output.get_value()}</pre>
-                </div>
-            </Show>
-        </div>
-    }
-}
-
 fn milestone_classes(
     is_error: bool,
 ) -> (
@@ -675,14 +556,4 @@ pub fn pretty_json(raw: &str) -> String {
     serde_json::from_str::<Value>(raw)
         .and_then(|val| serde_json::to_string_pretty(&val))
         .unwrap_or_else(|_| raw.to_owned())
-}
-
-pub fn truncate_chars(text: &str, limit: usize) -> String {
-    let mut chars = text.chars();
-    let taken: String = chars.by_ref().take(limit).collect();
-    if chars.next().is_some() {
-        format!("{}…", taken.trim_end())
-    } else {
-        taken
-    }
 }

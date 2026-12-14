@@ -313,6 +313,81 @@ struct TextChunkContent {
     text: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+struct AcpRawInput {
+    #[serde(default, alias = "ToolName")]
+    tool_name: Option<String>,
+    #[serde(default, alias = "Arguments")]
+    arguments: Option<Value>,
+    #[serde(
+        default,
+        alias = "Path",
+        alias = "FilePath",
+        alias = "TargetFile",
+        alias = "AbsolutePath"
+    )]
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcpToolContentBlock {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    content: Option<AcpInnerContent>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AcpInnerContent {
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AcpOutputWrapper {
+    Output(AcpOutputField),
+    Text(AcpTextField),
+    Content(AcpContentField),
+    Error(AcpErrorField),
+    Message(AcpMessageField),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcpOutputField {
+    output: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcpTextField {
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcpContentField {
+    content: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcpErrorField {
+    error: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcpMessageField {
+    message: String,
+}
+
 #[derive(Deserialize)]
 struct PermissionRequestParams {
     #[serde(default)]
@@ -1397,14 +1472,11 @@ impl AgySessionActor {
                 let call_id = update
                     .tool_call_id
                     .unwrap_or_else(|| format!("{}-tool", turn.turn_id));
-                let name = update
-                    .title
-                    .or(update.kind)
-                    .unwrap_or_else(|| "tool".to_owned());
-                let input = update
-                    .raw_input
-                    .map(|val| serde_json::to_string(&val).unwrap_or_default())
-                    .unwrap_or_default();
+                let (name, input) = normalize_acp_tool_call(
+                    update.title.as_deref(),
+                    update.kind.as_deref(),
+                    update.raw_input.as_ref(),
+                );
                 turn.stream_seq += 1;
                 let stream_id = format!("{}-tool-{}", turn.turn_id, turn.stream_seq);
                 emit_event(
@@ -1449,7 +1521,8 @@ impl AgySessionActor {
                 };
                 let status = update.status.as_deref().unwrap_or("");
                 if status == "completed" {
-                    let content = extract_tool_output(update.content, update.raw_output);
+                    let content =
+                        extract_tool_output(update.content.as_ref(), update.raw_output.as_ref());
                     emit_event(
                         &self.events,
                         AgentdToHost::TurnEvent {
@@ -1458,7 +1531,8 @@ impl AgySessionActor {
                         },
                     );
                 } else if status == "failed" {
-                    let message = extract_tool_output(update.content, update.raw_output);
+                    let message =
+                        extract_tool_output(update.content.as_ref(), update.raw_output.as_ref());
                     emit_event(
                         &self.events,
                         AgentdToHost::TurnEvent {
@@ -1498,22 +1572,266 @@ fn extract_chunk_text(content: Option<Value>) -> Option<String> {
     parsed.text.filter(|text| !text.is_empty())
 }
 
-fn extract_tool_output(content: Option<Value>, raw_output: Option<Value>) -> String {
-    if let Some(val) = content {
-        if let Some(text) = val.as_str() {
-            return text.to_owned();
+fn serialize_json_input(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => serde_json::to_string(other).unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
+fn normalize_acp_tool_call(
+    title: Option<&str>,
+    kind: Option<&str>,
+    raw_input: Option<&Value>,
+) -> (String, String) {
+    let parsed_input = raw_input
+        .and_then(|val| serde_json::from_value::<AcpRawInput>(val.clone()).ok())
+        .unwrap_or_default();
+    let trimmed_title = title.map(str::trim).filter(|text| !text.is_empty());
+    let trimmed_kind = kind.map(str::trim).filter(|text| !text.is_empty());
+
+    let mcp_tool_name = parsed_input
+        .tool_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            trimmed_title
+                .and_then(|text| text.strip_prefix("MCP Tool "))
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        });
+
+    if let Some(tool_name) = mcp_tool_name {
+        let inner_input = parsed_input.arguments.as_ref().or(raw_input);
+        return (tool_name.to_owned(), serialize_json_input(inner_input));
+    }
+
+    let input = serialize_json_input(raw_input);
+    let canonical_from_kind = match trimmed_kind {
+        Some("read") => Some("read_file"),
+        Some("search") => Some("search_files"),
+        Some("execute") => Some("run_command"),
+        Some("edit") => Some("edit_file"),
+        Some("delete") => Some("delete_file"),
+        Some("move") => Some("move_file"),
+        Some("fetch") => Some("web_fetch"),
+        Some("think") => Some("think"),
+        _ => None,
+    };
+
+    if let Some(canonical) = canonical_from_kind {
+        return (canonical.to_owned(), input);
+    }
+
+    let has_path = parsed_input
+        .path
+        .as_deref()
+        .is_some_and(|path| !path.trim().is_empty());
+    let name = match trimmed_title {
+        Some(text) if text.starts_with("File ") && has_path => "read_file".to_owned(),
+        Some(text) if text.starts_with("Command ") => "run_command".to_owned(),
+        Some(text) => text.to_owned(),
+        None => trimmed_kind.unwrap_or("tool").to_owned(),
+    };
+    (name, input)
+}
+
+fn extract_content_block_text(block: AcpToolContentBlock) -> Option<String> {
+    if let Some(text) = block.content.and_then(|inner| inner.text) {
+        return (!text.is_empty()).then_some(text);
+    }
+    if let Some(text) = block.text {
+        return (!text.is_empty()).then_some(text);
+    }
+    if block.kind.as_deref() == Some("diff")
+        && let Some(path) = block.path.as_deref().map(str::trim)
+        && !path.is_empty()
+    {
+        return Some(format!("Updated {path}"));
+    }
+    None
+}
+
+fn extract_acp_output_value(val: &Value) -> Option<String> {
+    if let Some(text) = val.as_str() {
+        return (!text.is_empty()).then(|| text.to_owned());
+    }
+    if val.is_null() {
+        return None;
+    }
+    if let Ok(blocks) = serde_json::from_value::<Vec<AcpToolContentBlock>>(val.clone()) {
+        if blocks.is_empty() {
+            return None;
         }
-        if let Ok(text) = serde_json::to_string(&val) {
-            return text;
+        let texts: Vec<String> = blocks
+            .into_iter()
+            .filter_map(extract_content_block_text)
+            .collect();
+        if !texts.is_empty() {
+            return Some(texts.join("\n"));
         }
     }
-    if let Some(val) = raw_output {
-        if let Some(text) = val.as_str() {
-            return text.to_owned();
-        }
-        if let Ok(text) = serde_json::to_string(&val) {
-            return text;
-        }
+    if let Ok(block) = serde_json::from_value::<AcpToolContentBlock>(val.clone())
+        && (block.kind.is_some() || block.content.is_some())
+        && let Some(text) = extract_content_block_text(block)
+    {
+        return Some(text);
+    }
+    if let Ok(wrapper) = serde_json::from_value::<AcpOutputWrapper>(val.clone()) {
+        return match wrapper {
+            AcpOutputWrapper::Output(field) => extract_acp_output_value(&field.output),
+            AcpOutputWrapper::Content(field) => extract_acp_output_value(&field.content),
+            AcpOutputWrapper::Text(field) => (!field.text.is_empty()).then_some(field.text),
+            AcpOutputWrapper::Error(field) => (!field.error.is_empty()).then_some(field.error),
+            AcpOutputWrapper::Message(field) => {
+                (!field.message.is_empty()).then_some(field.message)
+            }
+        };
+    }
+    serde_json::to_string(val).ok()
+}
+
+fn extract_tool_output(content: Option<&Value>, raw_output: Option<&Value>) -> String {
+    if let Some(val) = content
+        && let Some(text) = extract_acp_output_value(val)
+    {
+        return text;
+    }
+    if let Some(val) = raw_output
+        && let Some(text) = extract_acp_output_value(val)
+    {
+        return text;
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{extract_tool_output, normalize_acp_tool_call};
+
+    #[test]
+    fn normalizes_mcp_tool_call_from_raw_input_and_unwraps_arguments() {
+        let raw_input = json!({
+            "ServerName": "beamshift",
+            "ToolName": "board_create_task",
+            "Arguments": {
+                "title": "Polish manager tool groups",
+                "status": "ready"
+            }
+        });
+        let (name, input) = normalize_acp_tool_call(
+            Some("MCP Tool board_create_task"),
+            Some("other"),
+            Some(&raw_input),
+        );
+        assert_eq!(name, "board_create_task");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&input).ok(),
+            Some(json!({
+                "title": "Polish manager tool groups",
+                "status": "ready"
+            }))
+        );
+    }
+
+    #[test]
+    fn normalizes_mcp_tool_call_from_title_when_arguments_absent() {
+        let raw_input = json!({"ServerName": "beamshift"});
+        let (name, input) =
+            normalize_acp_tool_call(Some("MCP Tool board_get_overview"), None, Some(&raw_input));
+        assert_eq!(name, "board_get_overview");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&input).ok(),
+            Some(raw_input)
+        );
+    }
+
+    #[test]
+    fn normalizes_file_read_from_acp_kind_and_legacy_title() {
+        let raw_input = json!({"Path": "/project/.cache/project-handoff.md"});
+        let (name_by_kind, _) = normalize_acp_tool_call(
+            Some("File ../../../../../project/.cache/project-handoff.md"),
+            Some("read"),
+            Some(&raw_input),
+        );
+        assert_eq!(name_by_kind, "read_file");
+
+        let (name_without_kind, _) = normalize_acp_tool_call(
+            Some("File ../../../../../project/.cache/project-handoff.md"),
+            Some("other"),
+            Some(&raw_input),
+        );
+        assert_eq!(name_without_kind, "read_file");
+    }
+
+    #[test]
+    fn normalizes_execute_and_search_kinds() {
+        let cmd_input = json!({"CommandLine": "git log -n 5"});
+        let (cmd_name, cmd_serialized) = normalize_acp_tool_call(
+            Some("Command git log -n 5"),
+            Some("execute"),
+            Some(&cmd_input),
+        );
+        assert_eq!(cmd_name, "run_command");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&cmd_serialized).ok(),
+            Some(cmd_input)
+        );
+
+        let search_input = json!({"Query": "ManagerToolCategory"});
+        let (search_name, _) = normalize_acp_tool_call(
+            Some("Search ManagerToolCategory"),
+            Some("search"),
+            Some(&search_input),
+        );
+        assert_eq!(search_name, "search_files");
+    }
+
+    #[test]
+    fn extracts_clean_text_from_acp_content_blocks() {
+        let content = json!([
+            {
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": "file does not exist"
+                }
+            }
+        ]);
+        assert_eq!(
+            extract_tool_output(Some(&content), None),
+            "file does not exist"
+        );
+
+        let multi = json!([
+            {"type": "text", "text": "first line"},
+            {"type": "content", "content": {"type": "text", "text": "second line"}}
+        ]);
+        assert_eq!(
+            extract_tool_output(Some(&multi), None),
+            "first line\nsecond line"
+        );
+    }
+
+    #[test]
+    fn unwraps_raw_output_wrappers_without_stripping_structured_results() {
+        let empty = json!([]);
+        let wrapped_output = json!({"output": "ok"});
+        assert_eq!(
+            extract_tool_output(Some(&empty), Some(&wrapped_output)),
+            "ok"
+        );
+        let wrapped_text = json!({"text": "done"});
+        assert_eq!(extract_tool_output(None, Some(&wrapped_text)), "done");
+        let structured = json!({"id": 42, "task_id": 42, "content": "comment body"});
+        let extracted = extract_tool_output(None, Some(&structured));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&extracted).ok(),
+            Some(structured)
+        );
+    }
 }

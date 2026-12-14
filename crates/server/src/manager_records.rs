@@ -1,88 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod tool_presentation;
+
 use std::collections::HashMap;
 
 use beamshift_contracts::{
     ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerConversationDto,
     ManagerConversationSettingsDto, ManagerHarnessId, ManagerQueuedMessageDto, ManagerRole,
-    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory,
-    ManagerToolPresentationDto,
+    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto,
 };
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockPayload, Conversation, ConversationId, Role,
     StatusKind, StreamingKind, StreamingTail,
 };
 use beamshift_ledger::agency::QueuedRecord;
-use serde::Deserialize;
 
 use crate::manager_catalog::{ConversationConfig, effort_to_wire, harness_from_stored};
-
-#[derive(Debug, Default, Deserialize)]
-struct ToolCallInputFields {
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    file_path: Option<String>,
-    #[serde(default)]
-    file: Option<String>,
-    #[serde(default)]
-    dir: Option<String>,
-    #[serde(default)]
-    query: Option<String>,
-    #[serde(default)]
-    pattern: Option<String>,
-    #[serde(default)]
-    glob: Option<String>,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    summary: Option<String>,
-    #[serde(default)]
-    command: Option<String>,
-    #[serde(default)]
-    cmd: Option<String>,
-    #[serde(default)]
-    task_id: Option<i64>,
-    #[serde(default)]
-    id: Option<i64>,
-    #[serde(default)]
-    draft_path: Option<String>,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    quotes: Vec<String>,
-}
-
-#[derive(Default)]
-struct ExtractedResultFields {
-    task_id: Option<i64>,
-    draft_path: Option<String>,
-    status_label: Option<String>,
-    description: Option<String>,
-    quotes: Vec<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ToolResultFields {
-    #[serde(default)]
-    task_id: Option<i64>,
-    #[serde(default)]
-    id: Option<i64>,
-    #[serde(default)]
-    draft_path: Option<String>,
-    #[serde(default)]
-    file_path: Option<String>,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    quotes: Vec<String>,
-}
+use tool_presentation::{
+    ToolResultEnrichment, build_tool_presentation, extract_result_fields,
+    resolve_effective_tool_name, unwrap_legacy_acp_text,
+};
 
 fn config_from_block(block: &Block) -> Option<ConversationConfig> {
     match &block.payload {
@@ -150,41 +87,77 @@ pub fn blocks_to_dtos(blocks: Vec<Block>) -> Vec<ManagerBlockDto> {
     let tool_names: HashMap<BlockId, String> = blocks
         .iter()
         .filter_map(|block| match &block.payload {
-            BlockPayload::ToolCall { name, .. } => Some((block.id, name.clone())),
+            BlockPayload::ToolCall { name, input, .. } => {
+                Some((block.id, resolve_effective_tool_name(name, input)))
+            }
+            _ => None,
+        })
+        .collect();
+    let result_enrichments: HashMap<BlockId, ToolResultEnrichment> = blocks
+        .iter()
+        .filter_map(|block| match &block.payload {
+            BlockPayload::ToolResult {
+                source_block_id,
+                content,
+                ..
+            } => {
+                let tool_name = tool_names.get(source_block_id).map(String::as_str);
+                let cleaned = unwrap_legacy_acp_text(content);
+                let extracted = extract_result_fields(tool_name, &cleaned);
+                if extracted.task_id.is_some() || extracted.title.is_some() {
+                    Some((
+                        *source_block_id,
+                        ToolResultEnrichment {
+                            task_id: extracted.task_id,
+                            title: extracted.title,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            }
             _ => None,
         })
         .collect();
     blocks
         .into_iter()
-        .filter_map(|block| block_to_dto(block, &tool_names))
+        .filter_map(|block| block_to_dto(block, &tool_names, &result_enrichments))
         .collect()
 }
 
 #[must_use]
 pub fn streaming_tail_to_dto(tail: StreamingTail) -> ManagerStreamingTailDto {
+    let kind = stream_kind_to_dto(tail.kind, &tail.content);
     ManagerStreamingTailDto {
         stream_id: tail.stream_id.as_str().to_owned(),
-        kind: stream_kind_to_dto(tail.kind),
+        kind,
         content: tail.content,
         updated_at: tail.updated_at,
     }
 }
 
-fn block_to_dto(block: Block, tool_names: &HashMap<BlockId, String>) -> Option<ManagerBlockDto> {
+fn block_to_dto(
+    block: Block,
+    tool_names: &HashMap<BlockId, String>,
+    result_enrichments: &HashMap<BlockId, ToolResultEnrichment>,
+) -> Option<ManagerBlockDto> {
     if !block.frontend_visible {
         return None;
     }
-    let payload = payload_to_dto(block.payload, tool_names)?;
+    let id = block.id;
+    let payload = payload_to_dto(id, block.payload, tool_names, result_enrichments)?;
     Some(ManagerBlockDto {
-        id: block.id.as_i64(),
+        id: id.as_i64(),
         created_at: block.created_at,
         payload,
     })
 }
 
 fn payload_to_dto(
+    block_id: BlockId,
     payload: BlockPayload,
     tool_names: &HashMap<BlockId, String>,
+    result_enrichments: &HashMap<BlockId, ToolResultEnrichment>,
 ) -> Option<ManagerBlockPayloadDto> {
     Some(match payload {
         BlockPayload::Text {
@@ -203,10 +176,12 @@ fn payload_to_dto(
             input,
             interactive,
         } => {
-            let presentation = build_tool_presentation(&name, &input);
+            let enrichment = result_enrichments.get(&block_id);
+            let presentation = build_tool_presentation(&name, &input, enrichment);
+            let canonical_name = tool_names.get(&block_id).cloned().unwrap_or(name);
             ManagerBlockPayloadDto::ToolCall {
                 call_id,
-                name,
+                name: canonical_name,
                 input,
                 interactive,
                 presentation,
@@ -219,15 +194,12 @@ fn payload_to_dto(
             render_version,
         } => {
             let tool_name = tool_names.get(&source_block_id).map(String::as_str);
-            let extracted = serde_json::from_str::<ToolResultFields>(&content)
-                .ok()
-                .map_or_else(ExtractedResultFields::default, |fields| {
-                    extract_result_fields(tool_name, fields)
-                });
+            let cleaned_content = unwrap_legacy_acp_text(&content).into_owned();
+            let extracted = extract_result_fields(tool_name, &cleaned_content);
             ManagerBlockPayloadDto::ToolResult {
                 call_id,
                 source_block_id: source_block_id.as_i64(),
-                content,
+                content: cleaned_content,
                 render_version: render_version.as_u32(),
                 task_id: extracted.task_id,
                 draft_path: extracted.draft_path,
@@ -243,7 +215,7 @@ fn payload_to_dto(
         } => ManagerBlockPayloadDto::ToolError {
             call_id,
             source_block_id: source_block_id.as_i64(),
-            message,
+            message: unwrap_legacy_acp_text(&message).into_owned(),
         },
         BlockPayload::ApprovalRequest {
             call_block_id,
@@ -282,249 +254,6 @@ fn payload_to_dto(
     })
 }
 
-fn build_tool_presentation(name: &str, input: &str) -> ManagerToolPresentationDto {
-    let category = classify_tool(name);
-    let fields = serde_json::from_str::<ToolCallInputFields>(input).unwrap_or_default();
-    let task_board_tool = is_task_board_tool(name);
-    let task_id = fields
-        .task_id
-        .or(if task_board_tool { fields.id } else { None });
-    let draft_path = fields
-        .draft_path
-        .as_deref()
-        .and_then(non_empty_trimmed)
-        .or_else(|| {
-            is_draft_tool(name)
-                .then(|| fields.file_path.as_deref().and_then(non_empty_trimmed))
-                .flatten()
-        })
-        .map(str::to_owned);
-    let status_label = fields
-        .status
-        .as_deref()
-        .and_then(non_empty_trimmed)
-        .map(str::to_owned);
-    let description = fields
-        .description
-        .as_deref()
-        .and_then(non_empty_trimmed)
-        .map(str::to_owned);
-    let quotes = clean_quotes(fields.quotes);
-
-    let path = fields
-        .path
-        .as_deref()
-        .or(fields.file_path.as_deref())
-        .or(fields.file.as_deref())
-        .or(fields.dir.as_deref())
-        .and_then(non_empty_trimmed);
-    let query = fields
-        .query
-        .as_deref()
-        .or(fields.pattern.as_deref())
-        .or(fields.glob.as_deref())
-        .and_then(non_empty_trimmed);
-    let title = fields
-        .title
-        .as_deref()
-        .or(fields.name.as_deref())
-        .or(fields.summary.as_deref())
-        .and_then(non_empty_trimmed);
-    let command = fields
-        .command
-        .as_deref()
-        .or(fields.cmd.as_deref())
-        .and_then(non_empty_trimmed);
-
-    let label = build_tool_label(category, name, task_id, path, query);
-    let summary = build_tool_summary(input, title, path, query, command);
-
-    ManagerToolPresentationDto {
-        category,
-        label,
-        summary,
-        task_id,
-        draft_path,
-        status_label,
-        description,
-        quotes,
-    }
-}
-
-fn build_tool_label(
-    category: ManagerToolCategory,
-    name: &str,
-    task_id: Option<i64>,
-    path: Option<&str>,
-    query: Option<&str>,
-) -> String {
-    match category {
-        ManagerToolCategory::Explore => {
-            if let Some(file_path) = path {
-                file_path.rsplit('/').next().unwrap_or(file_path).to_owned()
-            } else if let Some(search_query) = query {
-                format!("“{}”", truncate_chars(search_query, 28))
-            } else {
-                name.to_owned()
-            }
-        }
-        ManagerToolCategory::Milestone => match (name, task_id) {
-            ("create_board_task" | "board_create_task", Some(id)) => format!("Created #{id}"),
-            ("update_board_task" | "board_update_task", Some(id)) => format!("Updated #{id}"),
-            ("attach_design_draft" | "attach_draft" | "board_attach_draft", _) => {
-                String::from("Attached draft")
-            }
-            ("board_create_milestone", _) => String::from("Created milestone"),
-            ("board_update_milestone", _) => String::from("Updated milestone"),
-            _ => humanize_tool_name(name),
-        },
-        ManagerToolCategory::Other | ManagerToolCategory::Unknown => humanize_tool_name(name),
-    }
-}
-
-fn build_tool_summary(
-    input: &str,
-    title: Option<&str>,
-    path: Option<&str>,
-    query: Option<&str>,
-    command: Option<&str>,
-) -> String {
-    if let Some(text) = title {
-        truncate_chars(text, 80)
-    } else if let Some(file_path) = path {
-        file_path.to_owned()
-    } else if let Some(search_query) = query {
-        format!("“{}”", truncate_chars(search_query, 64))
-    } else if let Some(cmd) = command {
-        truncate_chars(cmd, 64)
-    } else {
-        let compact = input.trim();
-        if compact.is_empty() || compact == "{}" {
-            String::new()
-        } else {
-            truncate_chars(compact, 72)
-        }
-    }
-}
-
-fn extract_result_fields(
-    tool_name: Option<&str>,
-    fields: ToolResultFields,
-) -> ExtractedResultFields {
-    let task_board_tool = tool_name.is_some_and(is_task_board_tool);
-    let draft_tool = tool_name.is_some_and(is_draft_tool);
-    let task_id = fields
-        .task_id
-        .or(if task_board_tool { fields.id } else { None });
-    let draft_path = fields
-        .draft_path
-        .as_deref()
-        .and_then(non_empty_trimmed)
-        .or_else(|| {
-            draft_tool
-                .then(|| fields.file_path.as_deref().and_then(non_empty_trimmed))
-                .flatten()
-        })
-        .map(str::to_owned);
-    let status_label = fields
-        .status
-        .as_deref()
-        .and_then(non_empty_trimmed)
-        .map(str::to_owned);
-    let description = fields
-        .description
-        .as_deref()
-        .and_then(non_empty_trimmed)
-        .map(str::to_owned);
-    let quotes = clean_quotes(fields.quotes);
-    ExtractedResultFields {
-        task_id,
-        draft_path,
-        status_label,
-        description,
-        quotes,
-    }
-}
-
-fn classify_tool(name: &str) -> ManagerToolCategory {
-    match name {
-        "read_file" | "list_files" | "glob" | "grep" | "search_files" | "find_files" | "ls" => {
-            ManagerToolCategory::Explore
-        }
-        "create_board_task"
-        | "update_board_task"
-        | "attach_design_draft"
-        | "attach_draft"
-        | "board_create_task"
-        | "board_update_task"
-        | "board_attach_draft"
-        | "board_create_milestone"
-        | "board_update_milestone" => ManagerToolCategory::Milestone,
-        _ => ManagerToolCategory::Other,
-    }
-}
-
-fn is_task_board_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "create_board_task"
-            | "update_board_task"
-            | "attach_design_draft"
-            | "attach_draft"
-            | "board_create_task"
-            | "board_update_task"
-            | "board_attach_draft"
-    )
-}
-
-fn is_draft_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "attach_design_draft" | "attach_draft" | "board_attach_draft"
-    )
-}
-
-fn non_empty_trimmed(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then_some(trimmed)
-}
-
-fn clean_quotes(quotes: Vec<String>) -> Vec<String> {
-    quotes
-        .into_iter()
-        .filter_map(|quote| non_empty_trimmed(&quote).map(str::to_owned))
-        .collect()
-}
-
-fn humanize_tool_name(name: &str) -> String {
-    let mut output = String::with_capacity(name.len());
-    let mut uppercase_next = true;
-    for ch in name.chars() {
-        if ch == '_' || ch == '-' {
-            output.push(' ');
-            uppercase_next = false;
-        } else if uppercase_next {
-            for upper in ch.to_uppercase() {
-                output.push(upper);
-            }
-            uppercase_next = false;
-        } else {
-            output.push(ch);
-        }
-    }
-    output
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
-    }
-}
-
 const fn role_to_dto(role: Role) -> ManagerRole {
     match role {
         Role::System => ManagerRole::System,
@@ -547,10 +276,18 @@ const fn status_kind_to_dto(kind: StatusKind) -> ManagerStatusKind {
     }
 }
 
-fn stream_kind_to_dto(kind: StreamingKind) -> ManagerStreamKind {
+fn stream_kind_to_dto(kind: StreamingKind, content: &str) -> ManagerStreamKind {
     match kind {
         StreamingKind::Text => ManagerStreamKind::Text,
         StreamingKind::Thinking => ManagerStreamKind::Thinking,
-        StreamingKind::ToolCall { call_id, name } => ManagerStreamKind::ToolCall { call_id, name },
+        StreamingKind::ToolCall { call_id, name } => {
+            let presentation = build_tool_presentation(&name, content, None);
+            let canonical_name = resolve_effective_tool_name(&name, content);
+            ManagerStreamKind::ToolCall {
+                call_id,
+                name: canonical_name,
+                presentation: Some(Box::new(presentation)),
+            }
+        }
     }
 }

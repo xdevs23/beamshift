@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use beamshift_contracts::{
     ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole,
     ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto,
-    ManagerToolCategory,
+    ManagerToolCategory, ManagerToolKind,
 };
 use leptos::html::Textarea;
 use leptos::prelude::*;
@@ -16,20 +16,18 @@ use web_sys::KeyboardEvent;
 
 use crate::clipboard::write_text_to_clipboard;
 use crate::icons::{
-    IconAlertCircle, IconBrain, IconCheck, IconChevronRight, IconCopy, IconFileSearch, IconGitFork,
+    IconAlertCircle, IconBrain, IconCheck, IconChevronRight, IconCopy, IconGitFork,
     IconMessageSquare, IconPencil, IconShield, IconStop,
 };
 use crate::manager::COPY_FEEDBACK_MS;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
+use crate::manager::exploration::ExplorationGroupRow;
 use crate::manager::tool_view::{
-    BranchedToolCard, ExpandKey, MilestoneToolRow, ToolExecution, ToolRunStatus, is_expanded,
-    rotating_chevron_class, running_spine_dot_node, spine_item_class, toggle_expand,
-    truncate_chars, working_spine_dot_node,
+    ExpandKey, MilestoneToolRow, SHIMMER_LABEL_CLASS, ToolExecution, ToolRunStatus, is_expanded,
+    spine_item_class, toggle_expand, working_spine_dot_node,
 };
 use crate::markdown::{render_markdown, render_markdown_prose};
 use crate::styles::{BTN, BTN_PRIMARY, POP_SHEET};
-
-const SHIMMER_LABEL_CLASS: &str = "text-[13.5px] font-medium truncate bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-thinking-shimmer";
 
 #[derive(Clone, Copy)]
 pub struct SpineUiState {
@@ -754,11 +752,9 @@ fn ThinkingSpineRow(
         content
             .lines()
             .find(|line| !line.trim().is_empty())
-            .map_or_else(
-                || String::from("Thought"),
-                |line| truncate_chars(line.trim(), 72),
-            )
+            .map_or_else(|| String::from("Thought"), |line| line.trim().to_owned())
     };
+    let summary_tooltip = summary.clone();
     let has_body = !content.trim().is_empty();
     let body_text = StoredValue::new(content);
     let is_open = move || is_expanded(expanded, key) || (streaming && !has_body);
@@ -770,7 +766,7 @@ fn ThinkingSpineRow(
     let title_cls = if streaming {
         SHIMMER_LABEL_CLASS
     } else {
-        "text-[13.5px] font-medium text-text-muted group-hover/thinking:text-text-strong truncate transition-colors"
+        "min-w-0 flex-1 text-[13.5px] font-medium text-text-muted group-hover/thinking:text-text-strong truncate transition-colors"
     };
 
     view! {
@@ -785,7 +781,7 @@ fn ThinkingSpineRow(
                     class="group/thinking w-full min-h-[34px] px-2 pl-1.5 rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
                     on:click=move |_| toggle_expand(expanded, key)
                 >
-                    <span class=title_cls>{summary}</span>
+                    <span class=title_cls title=summary_tooltip>{summary}</span>
                     {streaming.then(|| view! {
                         <span class="ml-auto text-[12px] text-text-muted whitespace-nowrap flex-none">"Live"</span>
                     })}
@@ -807,91 +803,6 @@ fn ThinkingSpineRow(
                 <Show when=move || is_expanded(expanded, key) && has_body>
                     <div class="px-2.5 pt-1 pb-2 text-[13px] leading-[1.65] text-text-muted whitespace-pre-wrap [overflow-wrap:anywhere]">
                         {body_text.get_value()}
-                    </div>
-                </Show>
-            </div>
-        </div>
-    }
-}
-
-#[component]
-fn ExplorationGroupRow(
-    id: i64,
-    tools: Vec<ToolExecution>,
-    has_next: Signal<bool>,
-    expanded: RwSignal<HashSet<ExpandKey>>,
-) -> impl IntoView {
-    let key = ExpandKey::Exploration(id);
-    let any_running = tools.iter().any(|t| t.status == ToolRunStatus::Running);
-    let any_error = tools.iter().any(|t| t.status == ToolRunStatus::Error);
-    let label = exploration_group_label(&tools);
-
-    let mut seen_chips = HashSet::new();
-    let chips: Vec<String> = tools
-        .iter()
-        .map(ToolExecution::chip_label)
-        .filter(|chip| !chip.is_empty() && seen_chips.insert(chip.clone()))
-        .take(3)
-        .collect();
-
-    let stored_tools = StoredValue::new(tools);
-    let node_cls = if any_error {
-        "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] flex-none"
-    } else {
-        "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-well text-text-muted shadow-[inset_0_0_0_1px_var(--border)] flex-none"
-    };
-
-    view! {
-        <div class=move || spine_item_class(has_next.get())>
-            {if any_running {
-                running_spine_dot_node().into_any()
-            } else {
-                view! {
-                    <span class=node_cls aria-hidden="true">
-                        {if any_error {
-                            view! { <IconAlertCircle class="!w-3.5 !h-3.5" /> }.into_any()
-                        } else {
-                            view! { <IconFileSearch class="!w-3.5 !h-3.5" /> }.into_any()
-                        }}
-                    </span>
-                }
-                .into_any()
-            }}
-
-            <div class="min-w-0 flex flex-col">
-                <button
-                    type="button"
-                    aria-expanded=move || if is_expanded(expanded, key) { "true" } else { "false" }
-                    class="w-full min-h-[34px] px-2 pl-1.5 rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
-                    on:click=move |_| toggle_expand(expanded, key)
-                >
-                    <span class="text-[13px] font-medium text-text whitespace-nowrap flex-none">
-                        {label}
-                    </span>
-                    <span class="flex items-center gap-1.5 flex-1 min-w-0 overflow-hidden">
-                        {chips
-                            .into_iter()
-                            .map(|chip| {
-                                view! {
-                                    <span class="h-5 px-1.5 rounded-[5px] bg-hover shadow-[inset_0_0_0_1px_var(--border)] font-mono text-[11.5px] text-text-muted inline-flex items-center max-w-[168px] max-sm:max-w-[112px] truncate flex-[0_1_auto]">
-                                        {chip}
-                                    </span>
-                                }
-                            })
-                            .collect_view()}
-                    </span>
-                    <span class=move || rotating_chevron_class(is_expanded(expanded, key))>
-                        <IconChevronRight class="!w-3 !h-3" />
-                    </span>
-                </button>
-
-                <Show when=move || is_expanded(expanded, key)>
-                    <div class="relative mt-1 mb-0.5 ml-1 pl-3.5 max-sm:pl-2.5 flex flex-col gap-2 min-w-0 before:content-[''] before:absolute before:left-0 before:top-0 before:bottom-4 before:w-px before:bg-border-strong">
-                        {stored_tools
-                            .get_value()
-                            .into_iter()
-                            .map(|tool| view! { <BranchedToolCard tool=tool expanded=expanded /> })
-                            .collect_view()}
                     </div>
                 </Show>
             </div>
@@ -990,23 +901,6 @@ fn TurnErrorSpineRow(message: String, has_next: Signal<bool>) -> impl IntoView {
                 <span class="text-[12.5px] text-danger-text/90 [overflow-wrap:anywhere]">{message}</span>
             </div>
         </div>
-    }
-}
-
-fn exploration_group_label(tools: &[ToolExecution]) -> String {
-    if tools.iter().any(|t| t.status == ToolRunStatus::Running) {
-        return String::from("Exploring workspace…");
-    }
-    let count = tools.len();
-    if count == 1 {
-        let single = tools[0].label.trim();
-        if single.is_empty() {
-            String::from("Explored 1 item")
-        } else {
-            single.to_owned()
-        }
-    } else {
-        format!("Explored {count} items")
     }
 }
 
@@ -1266,23 +1160,38 @@ impl TurnBuilder {
                     streaming: true,
                 });
             }
-            ManagerStreamKind::ToolCall { call_id, name } => {
+            ManagerStreamKind::ToolCall {
+                call_id,
+                name,
+                presentation,
+            } => {
                 if !self.seen_calls.contains(call_id) {
-                    self.trace.push(RawTraceEntry::Tool(ToolExecution {
-                        block_id: synthetic_id,
-                        category: ManagerToolCategory::Other,
-                        name: name.clone(),
-                        label: name.clone(),
-                        summary: String::new(),
-                        input: tail.content.clone(),
-                        output: None,
-                        status: ToolRunStatus::Running,
-                        task_id: None,
-                        draft_path: None,
-                        status_label: None,
-                        description: None,
-                        quotes: Vec::new(),
-                    }));
+                    let tool = match presentation {
+                        Some(pres) => build_tool_execution(
+                            synthetic_id,
+                            name,
+                            &tail.content,
+                            pres.as_ref(),
+                            None,
+                        ),
+                        None => ToolExecution {
+                            block_id: synthetic_id,
+                            category: ManagerToolCategory::Other,
+                            kind: ManagerToolKind::Other,
+                            name: name.clone(),
+                            label: name.clone(),
+                            summary: String::new(),
+                            input: tail.content.clone(),
+                            output: None,
+                            status: ToolRunStatus::Running,
+                            task_id: None,
+                            draft_path: None,
+                            status_label: None,
+                            description: None,
+                            quotes: Vec::new(),
+                        },
+                    };
+                    self.trace.push(RawTraceEntry::Tool(tool));
                 }
             }
             ManagerStreamKind::Text => {
@@ -1316,6 +1225,7 @@ fn build_tool_execution(
         Some(result) if result.status == ToolRunStatus::Error => ToolExecution {
             block_id,
             category: presentation.category,
+            kind: presentation.kind,
             name: name.to_owned(),
             label: presentation.label.clone(),
             summary: presentation.summary.clone(),
@@ -1331,6 +1241,7 @@ fn build_tool_execution(
         Some(result) => ToolExecution {
             block_id,
             category: presentation.category,
+            kind: presentation.kind,
             name: name.to_owned(),
             label: presentation.label.clone(),
             summary: presentation.summary.clone(),
@@ -1359,6 +1270,7 @@ fn build_tool_execution(
         None => ToolExecution {
             block_id,
             category: presentation.category,
+            kind: presentation.kind,
             name: name.to_owned(),
             label: presentation.label.clone(),
             summary: presentation.summary.clone(),
@@ -1452,4 +1364,178 @@ fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode> {
     }
     flush_exploration(&mut exploration, &mut nodes);
     nodes
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::{
+        ManagerBlockDto, ManagerBlockPayloadDto, ManagerStreamKind, ManagerStreamingTailDto,
+        ManagerToolCategory, ManagerToolKind, ManagerToolPresentationDto,
+    };
+
+    use super::{AssistantSegment, SpineNode, TurnItem, build_turns};
+    use crate::manager::tool_view::ToolRunStatus;
+
+    fn presentation(
+        category: ManagerToolCategory,
+        kind: ManagerToolKind,
+        label: &str,
+        summary: &str,
+    ) -> ManagerToolPresentationDto {
+        ManagerToolPresentationDto {
+            category,
+            kind,
+            label: label.to_owned(),
+            summary: summary.to_owned(),
+            task_id: None,
+            draft_path: None,
+            status_label: None,
+            description: None,
+            quotes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn groups_consecutive_explores_and_live_streaming_explore_tail_together() {
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 1,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c1"),
+                    name: String::from("read_file"),
+                    input: String::from(r#"{"Path":"/project/TODO.md"}"#),
+                    interactive: false,
+                    presentation: presentation(
+                        ManagerToolCategory::Explore,
+                        ManagerToolKind::FileRead,
+                        "TODO.md",
+                        "TODO.md",
+                    ),
+                },
+            },
+            ManagerBlockDto {
+                id: 2,
+                created_at: 2,
+                payload: ManagerBlockPayloadDto::ToolResult {
+                    call_id: String::from("c1"),
+                    source_block_id: 1,
+                    content: String::from("todo contents"),
+                    render_version: 1,
+                    task_id: None,
+                    draft_path: None,
+                    status_label: None,
+                    description: None,
+                    quotes: Vec::new(),
+                },
+            },
+        ];
+        let tails = vec![ManagerStreamingTailDto {
+            stream_id: String::from("s1"),
+            kind: ManagerStreamKind::ToolCall {
+                call_id: String::from("c2"),
+                name: String::from("board_get_overview"),
+                presentation: Some(Box::new(presentation(
+                    ManagerToolCategory::Explore,
+                    ManagerToolKind::BoardRead,
+                    "Board overview",
+                    "Board overview",
+                ))),
+            },
+            content: String::from("{}"),
+            updated_at: 3,
+        }];
+
+        let turns = build_turns(&blocks, &tails);
+        assert_eq!(turns.len(), 1);
+        let found_tools = match &turns[0] {
+            TurnItem::Assistant { segments, .. } => match segments.as_slice() {
+                [AssistantSegment::Spine(nodes)] => match nodes.as_slice() {
+                    [SpineNode::ExplorationGroup { tools, .. }] => Some(tools),
+                    _ => None,
+                },
+                _ => None,
+            },
+            TurnItem::User { .. } => None,
+        };
+        assert!(found_tools.is_some());
+        if let Some(tools) = found_tools {
+            assert_eq!(tools.len(), 2);
+            assert_eq!(tools[0].status, ToolRunStatus::Done);
+            assert_eq!(tools[1].status, ToolRunStatus::Running);
+            assert_eq!(tools[1].kind, ManagerToolKind::BoardRead);
+        }
+    }
+
+    #[test]
+    fn milestone_splits_consecutive_exploration_groups() {
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 10,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c1"),
+                    name: String::from("read_file"),
+                    input: String::new(),
+                    interactive: false,
+                    presentation: presentation(
+                        ManagerToolCategory::Explore,
+                        ManagerToolKind::FileRead,
+                        "TODO.md",
+                        "TODO.md",
+                    ),
+                },
+            },
+            ManagerBlockDto {
+                id: 11,
+                created_at: 2,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c2"),
+                    name: String::from("board_create_task"),
+                    input: String::new(),
+                    interactive: false,
+                    presentation: presentation(
+                        ManagerToolCategory::Milestone,
+                        ManagerToolKind::BoardWrite,
+                        "Created #396",
+                        "Polish tool groups",
+                    ),
+                },
+            },
+            ManagerBlockDto {
+                id: 12,
+                created_at: 3,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c3"),
+                    name: String::from("run_command"),
+                    input: String::new(),
+                    interactive: false,
+                    presentation: presentation(
+                        ManagerToolCategory::Explore,
+                        ManagerToolKind::Command,
+                        "git status",
+                        "git status",
+                    ),
+                },
+            },
+        ];
+
+        let turns = build_turns(&blocks, &[]);
+        assert_eq!(turns.len(), 1);
+        let nodes = match &turns[0] {
+            TurnItem::Assistant { segments, .. } => match segments.as_slice() {
+                [AssistantSegment::Spine(nodes)] => Some(nodes.as_slice()),
+                _ => None,
+            },
+            TurnItem::User { .. } => None,
+        };
+        assert!(matches!(
+            nodes,
+            Some([
+                SpineNode::ExplorationGroup { .. },
+                SpineNode::Milestone(_),
+                SpineNode::ExplorationGroup { .. },
+            ])
+        ));
+    }
 }

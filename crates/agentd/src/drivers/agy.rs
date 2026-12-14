@@ -26,7 +26,8 @@ use crate::drivers::{
 const AGY_BIN_ENV: &str = "BEAMSHIFT_AGY_BIN";
 const AGY_PROGRAM: &str = "agy";
 const AGY_HARNESS_NAME: &str = "agy";
-const AGY_COMPACT_PROMPT: &str = "Produce a concise, self-contained handoff summary of this conversation so another assistant can continue seamlessly. Preserve all user goals, decisions, constraints, board task or milestone IDs, exact identifiers, and open questions. Output only the summary.";
+const AGY_COMPACT_PREFIX: &str = "Do not call any tools or run commands. Output only the summary.";
+const AGY_COMPACT_DEFAULT_TASK: &str = "Summarize this conversation concisely for handoff.";
 
 fn agy_program() -> OsString {
     resolve_harness_program(AGY_BIN_ENV, AGY_PROGRAM)
@@ -428,6 +429,40 @@ fn reply_server_request(
             jsonrpc: "2.0",
             id,
             result: PermissionOutcomeReply { outcome },
+        };
+        child.send_json(&reply)?;
+    } else {
+        let reply = JsonRpcErrorReply {
+            jsonrpc: "2.0",
+            id,
+            error: JsonRpcErrorOut {
+                code: -32601,
+                message: "Method not found",
+            },
+        };
+        child.send_json(&reply)?;
+    }
+    Ok(())
+}
+
+fn reply_compact_server_request(
+    child: &ChildProcess,
+    incoming: JsonRpcIncoming,
+) -> Result<(), DriverError> {
+    let Some(id) = incoming.id else {
+        return Ok(());
+    };
+    let method = incoming.method.as_deref().unwrap_or("");
+    if method == "session/request_permission" {
+        let reply = JsonRpcReply {
+            jsonrpc: "2.0",
+            id,
+            result: PermissionOutcomeReply {
+                outcome: PermissionOutcome {
+                    outcome: "cancelled",
+                    option_id: None,
+                },
+            },
         };
         child.send_json(&reply)?;
     } else {
@@ -1138,6 +1173,39 @@ impl AgySessionActor {
         Ok(parsed.session_id)
     }
 
+    async fn fork_compact_session(&mut self) -> String {
+        let rpc_id = self.alloc_rpc_id();
+        let params = SessionForkParams {
+            session_id: self.session_id.clone(),
+            cwd: self.cwd.clone(),
+        };
+        match rpc_call(&mut self.child, rpc_id, "session/fork", params).await {
+            Ok(value) => match serde_json::from_value::<SessionForkResult>(value) {
+                Ok(parsed) if !parsed.session_id.is_empty() => parsed.session_id,
+                Ok(_) => {
+                    debug!(
+                        "agy session/fork for compact returned empty sessionId; compacting original session"
+                    );
+                    self.session_id.clone()
+                }
+                Err(err) => {
+                    debug!(
+                        error = %err,
+                        "agy session/fork response invalid during compact; compacting original session"
+                    );
+                    self.session_id.clone()
+                }
+            },
+            Err(err) => {
+                debug!(
+                    error = %err,
+                    "agy session/fork failed during compact; compacting original session"
+                );
+                self.session_id.clone()
+            }
+        }
+    }
+
     async fn compact_session(
         &mut self,
         instructions: Option<String>,
@@ -1145,22 +1213,20 @@ impl AgySessionActor {
         if self.active_turn.is_some() {
             return Err(DriverError::TurnAlreadyRunning);
         }
-        let prompt_text = match instructions {
-            Some(extra) if !extra.trim().is_empty() => {
-                format!(
-                    "{AGY_COMPACT_PROMPT}\n\nAdditional focus:\n{}",
-                    extra.trim()
-                )
-            }
-            _ => AGY_COMPACT_PROMPT.to_owned(),
-        };
+        let compact_session_id = self.fork_compact_session().await;
+        let task = instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(AGY_COMPACT_DEFAULT_TASK);
+        let prompt_text = format!("{AGY_COMPACT_PREFIX}\n\n{task}");
         let rpc_id = self.alloc_rpc_id();
         let prompt_req = JsonRpcRequest {
             jsonrpc: "2.0",
             id: rpc_id,
             method: "session/prompt",
             params: SessionPromptParams {
-                session_id: self.session_id.clone(),
+                session_id: compact_session_id,
                 prompt: vec![PromptContentBlock {
                     kind: "text",
                     text: prompt_text,
@@ -1180,8 +1246,13 @@ impl AgySessionActor {
             if line.trim().is_empty() {
                 continue;
             }
-            let incoming: JsonRpcIncoming = serde_json::from_str(&line)
-                .map_err(|source| DriverError::Deserialize { source })?;
+            let incoming: JsonRpcIncoming = match serde_json::from_str(&line) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    warn!(error = %err, "failed to parse agy JSON-RPC line during compact");
+                    continue;
+                }
+            };
             if incoming.id.as_ref().and_then(Value::as_u64) == Some(rpc_id) {
                 if let Some(error) = incoming.error {
                     return Err(DriverError::Protocol {
@@ -1191,20 +1262,41 @@ impl AgySessionActor {
                         ),
                     });
                 }
+                let stop_reason = incoming
+                    .result
+                    .and_then(|value| serde_json::from_value::<SessionPromptResult>(value).ok())
+                    .and_then(|res| res.stop_reason);
+                if let Some(reason) = stop_reason
+                    && reason != "end_turn"
+                {
+                    return Err(DriverError::Protocol {
+                        message: format!("agy compact ended with stop reason {reason}"),
+                    });
+                }
+                if summary.trim().is_empty() {
+                    return Err(DriverError::Protocol {
+                        message: "agy compact returned an empty summary".to_owned(),
+                    });
+                }
                 return Ok(summary);
             }
             if incoming.method.is_some() && incoming.id.is_some() {
-                reply_server_request(&self.child, incoming)?;
+                reply_compact_server_request(&self.child, incoming)?;
             } else if incoming.method.as_deref() == Some("session/update")
                 && let Some(params) = incoming.params
             {
                 match serde_json::from_value::<SessionUpdateParams>(params) {
-                    Ok(parsed) if parsed.update.session_update == "agent_message_chunk" => {
-                        if let Some(text) = extract_chunk_text(parsed.update.content) {
-                            summary.push_str(&text);
+                    Ok(parsed) => match parsed.update.session_update.as_str() {
+                        "agent_message_chunk" => {
+                            if let Some(text) = extract_chunk_text(parsed.update.content) {
+                                summary.push_str(&text);
+                            }
                         }
-                    }
-                    Ok(_) => {}
+                        "tool_call" => {
+                            summary.clear();
+                        }
+                        _ => {}
+                    },
                     Err(err) => {
                         debug!(error = %err, "ignoring unrecognized agy session/update during compact");
                     }

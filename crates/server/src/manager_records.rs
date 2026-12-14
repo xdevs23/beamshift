@@ -4,8 +4,9 @@ use std::collections::HashMap;
 
 use beamshift_contracts::{
     ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerConversationDto,
-    ManagerConversationSettingsDto, ManagerQueuedMessageDto, ManagerRole, ManagerStatusKind,
-    ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory, ManagerToolPresentationDto,
+    ManagerConversationSettingsDto, ManagerHarnessId, ManagerQueuedMessageDto, ManagerRole,
+    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory,
+    ManagerToolPresentationDto,
 };
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockPayload, Conversation, ConversationId, Role,
@@ -83,9 +84,8 @@ struct ToolResultFields {
     quotes: Vec<String>,
 }
 
-#[must_use]
-pub fn active_conversation_config(blocks: &[Block]) -> Option<ConversationConfig> {
-    blocks.iter().rev().find_map(|block| match &block.payload {
+fn config_from_block(block: &Block) -> Option<ConversationConfig> {
+    match &block.payload {
         BlockPayload::ConversationConfig {
             harness,
             model,
@@ -96,7 +96,24 @@ pub fn active_conversation_config(blocks: &[Block]) -> Option<ConversationConfig
             reasoning_effort: *reasoning_effort,
         }),
         _ => None,
-    })
+    }
+}
+
+#[must_use]
+pub fn active_conversation_config(blocks: &[Block]) -> Option<ConversationConfig> {
+    blocks.iter().rev().find_map(config_from_block)
+}
+
+#[must_use]
+pub fn latest_conversation_config_for_harness(
+    blocks: &[Block],
+    harness: ManagerHarnessId,
+) -> Option<ConversationConfig> {
+    blocks
+        .iter()
+        .rev()
+        .filter_map(config_from_block)
+        .find(|cfg| cfg.harness == harness)
 }
 
 #[must_use]

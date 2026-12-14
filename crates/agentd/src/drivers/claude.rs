@@ -815,8 +815,7 @@ impl ClaudeSessionActor {
 
         let mut saw_compact_boundary = false;
         let mut compact_summary = String::new();
-        let mut captured_synthetic = false;
-        let mut stream_summary = String::new();
+        let mut streamed_summary = String::new();
         loop {
             let Some(line_result) = self.child.recv_line().await else {
                 return Err(DriverError::Protocol {
@@ -837,15 +836,13 @@ impl ClaudeSessionActor {
                 saw_compact_boundary = true;
             } else if saw_compact_boundary
                 && incoming.kind == "user"
+                && incoming.is_synthetic
                 && !incoming.is_replay
                 && let Some(message) = incoming.message
             {
                 let text = message.content.into_text();
-                if !text.trim().is_empty() && (incoming.is_synthetic || !captured_synthetic) {
+                if !text.trim().is_empty() && !text.contains("<local-command-stdout>") {
                     compact_summary = text;
-                    if incoming.is_synthetic {
-                        captured_synthetic = true;
-                    }
                 }
             } else if incoming.kind == "stream_event"
                 && let Some(event) = incoming.event
@@ -853,7 +850,7 @@ impl ClaudeSessionActor {
                 && let Some(delta) = event.delta
                 && let Some(text) = delta.text
             {
-                stream_summary.push_str(&text);
+                streamed_summary.push_str(&text);
             } else if incoming.kind == "result" {
                 if incoming.is_error == Some(true) {
                     let message = incoming
@@ -868,10 +865,12 @@ impl ClaudeSessionActor {
                 if !compact_summary.trim().is_empty() {
                     return Ok(compact_summary);
                 }
-                if !stream_summary.trim().is_empty() {
-                    return Ok(stream_summary);
+                if !streamed_summary.trim().is_empty() {
+                    return Ok(streamed_summary);
                 }
-                return Ok(incoming.result.unwrap_or_default());
+                return Err(DriverError::Protocol {
+                    message: "claude compact did not produce a summary".to_owned(),
+                });
             }
         }
     }

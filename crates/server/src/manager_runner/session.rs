@@ -227,7 +227,13 @@ impl ManagerRunner {
                     .start_session(lease.peer_id, resume_spec, turn_cancel)
                     .await
                 {
-                    Ok(_) => {
+                    Ok(resumed_sid) => {
+                        debug!(
+                            conversation_id = conv_id.as_i64(),
+                            from_harness = ?source.harness,
+                            resumed_session_id = %resumed_sid,
+                            "resumed prior harness session for handoff compaction"
+                        );
                         old_session_active = true;
                     }
                     Err(AgentdBridgeError::Cancelled) => {

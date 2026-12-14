@@ -223,44 +223,73 @@ const fn harness_sort_key(id: ManagerHarnessId) -> u8 {
     }
 }
 
+struct CloseCommand {
+    seq: u64,
+    request_id: String,
+}
+
 enum SessionWorkerCommand {
     StartSession {
+        seq: u64,
         request_id: String,
         spec: StartSessionSpec,
     },
     RunTurn {
+        seq: u64,
         request_id: String,
         request: TurnRequest,
     },
     ForkSession {
+        seq: u64,
         request_id: String,
         source_session_id: String,
         target_entry_id: Option<String>,
     },
     CompactSession {
+        seq: u64,
         request_id: String,
         instructions: Option<String>,
     },
+}
+
+impl SessionWorkerCommand {
+    const fn seq(&self) -> u64 {
+        match self {
+            Self::StartSession { seq, .. }
+            | Self::RunTurn { seq, .. }
+            | Self::ForkSession { seq, .. }
+            | Self::CompactSession { seq, .. } => *seq,
+        }
+    }
+
+    fn request_id(&self) -> &str {
+        match self {
+            Self::StartSession { request_id, .. }
+            | Self::RunTurn { request_id, .. }
+            | Self::ForkSession { request_id, .. }
+            | Self::CompactSession { request_id, .. } => request_id,
+        }
+    }
 }
 
 struct ConnectionDispatch {
     coalescer: Arc<DiscoveryCoalescer>,
     outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
     session_tx: mpsc::UnboundedSender<SessionWorkerCommand>,
-    close_tx: mpsc::UnboundedSender<String>,
+    close_tx: mpsc::UnboundedSender<CloseCommand>,
     active_sender: ActiveSessionSender,
 }
 
 enum WorkerStep {
     Disconnect,
-    Close(String),
+    Close(CloseCommand),
     Command(SessionWorkerCommand),
 }
 
 enum CommandOutcome {
     Completed,
     Disconnected,
-    CloseRequested(String),
+    CloseRequested(CloseCommand),
 }
 
 pub async fn run_client(
@@ -372,10 +401,11 @@ where
     let (mut ws_tx, mut ws_rx) = stream.split();
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<AgentdToHost>();
     let (session_tx, session_rx) = mpsc::unbounded_channel::<SessionWorkerCommand>();
-    let (close_tx, close_rx) = mpsc::unbounded_channel::<String>();
+    let (close_tx, close_rx) = mpsc::unbounded_channel::<CloseCommand>();
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let active_sender: ActiveSessionSender = Arc::new(StdMutex::new(None));
     let mut async_tasks = JoinSet::new();
+    let mut next_seq: u64 = 0;
 
     let session_worker = tokio::spawn(run_session_worker(
         session_rx,
@@ -427,6 +457,7 @@ where
                     incoming,
                     &mut ws_tx,
                     &dispatch,
+                    &mut next_seq,
                     &mut async_tasks,
                 )
                 .await
@@ -499,6 +530,7 @@ async fn handle_ws_incoming<S>(
     incoming: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
     ws_tx: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
     dispatch: &ConnectionDispatch,
+    next_seq: &mut u64,
     async_tasks: &mut JoinSet<()>,
 ) -> bool
 where
@@ -506,7 +538,7 @@ where
 {
     match incoming {
         Some(Ok(Message::Text(text))) => {
-            dispatch_host_text(text.as_str(), dispatch, async_tasks);
+            dispatch_host_text(text.as_str(), dispatch, next_seq, async_tasks);
             true
         }
         Some(Ok(Message::Ping(payload))) => {
@@ -529,7 +561,12 @@ where
     }
 }
 
-fn dispatch_host_text(text: &str, dispatch: &ConnectionDispatch, async_tasks: &mut JoinSet<()>) {
+fn dispatch_host_text(
+    text: &str,
+    dispatch: &ConnectionDispatch,
+    next_seq: &mut u64,
+    async_tasks: &mut JoinSet<()>,
+) {
     let command: HostToAgentd = match serde_json::from_str(text) {
         Ok(cmd) => cmd,
         Err(err) => {
@@ -577,7 +614,16 @@ fn dispatch_host_text(text: &str, dispatch: &ConnectionDispatch, async_tasks: &m
             debug!(?handle, "dispatched turn cancel task");
         }
         HostToAgentd::CloseSession { request_id } => {
-            if dispatch.close_tx.send(request_id.clone()).is_err() {
+            *next_seq += 1;
+            let seq = *next_seq;
+            if dispatch
+                .close_tx
+                .send(CloseCommand {
+                    seq,
+                    request_id: request_id.clone(),
+                })
+                .is_err()
+            {
                 emit_command_error(
                     &dispatch.outbound_tx,
                     request_id,
@@ -586,60 +632,82 @@ fn dispatch_host_text(text: &str, dispatch: &ConnectionDispatch, async_tasks: &m
                 );
             }
         }
-        other => dispatch_session_command(other, &dispatch.session_tx, &dispatch.outbound_tx),
+        other => {
+            dispatch_session_command(other, next_seq, &dispatch.session_tx, &dispatch.outbound_tx);
+        }
     }
 }
 
 fn dispatch_session_command(
     command: HostToAgentd,
+    next_seq: &mut u64,
     session_tx: &mpsc::UnboundedSender<SessionWorkerCommand>,
     outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
 ) {
     let (request_id, worker_cmd) = match command {
-        HostToAgentd::StartSession { request_id, spec } => (
-            request_id.clone(),
-            SessionWorkerCommand::StartSession { request_id, spec },
-        ),
+        HostToAgentd::StartSession { request_id, spec } => {
+            *next_seq += 1;
+            (
+                request_id.clone(),
+                SessionWorkerCommand::StartSession {
+                    seq: *next_seq,
+                    request_id,
+                    spec,
+                },
+            )
+        }
         HostToAgentd::RunTurn {
             request_id,
             turn_id,
             prompt,
             model,
             reasoning_effort,
-        } => (
-            request_id.clone(),
-            SessionWorkerCommand::RunTurn {
-                request_id,
-                request: TurnRequest {
-                    turn_id,
-                    prompt,
-                    model,
-                    reasoning_effort,
+        } => {
+            *next_seq += 1;
+            (
+                request_id.clone(),
+                SessionWorkerCommand::RunTurn {
+                    seq: *next_seq,
+                    request_id,
+                    request: TurnRequest {
+                        turn_id,
+                        prompt,
+                        model,
+                        reasoning_effort,
+                    },
                 },
-            },
-        ),
+            )
+        }
         HostToAgentd::ForkSession {
             request_id,
             source_session_id,
             target_entry_id,
-        } => (
-            request_id.clone(),
-            SessionWorkerCommand::ForkSession {
-                request_id,
-                source_session_id,
-                target_entry_id,
-            },
-        ),
+        } => {
+            *next_seq += 1;
+            (
+                request_id.clone(),
+                SessionWorkerCommand::ForkSession {
+                    seq: *next_seq,
+                    request_id,
+                    source_session_id,
+                    target_entry_id,
+                },
+            )
+        }
         HostToAgentd::CompactSession {
             request_id,
             instructions,
-        } => (
-            request_id.clone(),
-            SessionWorkerCommand::CompactSession {
-                request_id,
-                instructions,
-            },
-        ),
+        } => {
+            *next_seq += 1;
+            (
+                request_id.clone(),
+                SessionWorkerCommand::CompactSession {
+                    seq: *next_seq,
+                    request_id,
+                    instructions,
+                },
+            )
+        }
         HostToAgentd::DiscoverCatalog { .. }
         | HostToAgentd::CancelTurn { .. }
         | HostToAgentd::CloseSession { .. } => return,
@@ -665,33 +733,43 @@ fn enqueue_session_command(
 
 async fn run_session_worker(
     mut rx: mpsc::UnboundedReceiver<SessionWorkerCommand>,
-    mut close_rx: mpsc::UnboundedReceiver<String>,
+    mut close_rx: mpsc::UnboundedReceiver<CloseCommand>,
     registry: Arc<DriverRegistry>,
     outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
     active_sender: ActiveSessionSender,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let mut active_session: Option<LiveSessionHandle> = None;
+    let mut pending_cmd: Option<SessionWorkerCommand> = None;
     let mut interrupted_in_flight = false;
 
     loop {
-        let step = tokio::select! {
-            biased;
-            () = wait_cancelled(&mut cancel_rx) => WorkerStep::Disconnect,
-            Some(close_req) = close_rx.recv() => WorkerStep::Close(close_req),
-            cmd = rx.recv() => match cmd {
-                Some(cmd) => WorkerStep::Command(cmd),
-                None => WorkerStep::Disconnect,
-            },
+        let step = if *cancel_rx.borrow() {
+            WorkerStep::Disconnect
+        } else if let Ok(close_cmd) = close_rx.try_recv() {
+            WorkerStep::Close(close_cmd)
+        } else if let Some(cmd) = pending_cmd.take() {
+            WorkerStep::Command(cmd)
+        } else {
+            tokio::select! {
+                biased;
+                () = wait_cancelled(&mut cancel_rx) => WorkerStep::Disconnect,
+                Some(close_cmd) = close_rx.recv() => WorkerStep::Close(close_cmd),
+                cmd = rx.recv() => match cmd {
+                    Some(cmd) => WorkerStep::Command(cmd),
+                    None => WorkerStep::Disconnect,
+                },
+            }
         };
         match step {
             WorkerStep::Disconnect => break,
-            WorkerStep::Close(request_id) => {
+            WorkerStep::Close(close_cmd) => {
+                drain_stale_commands(close_cmd.seq, &mut pending_cmd, &mut rx, &outbound_tx);
                 let disconnected = tokio::select! {
                     biased;
                     () = wait_cancelled(&mut cancel_rx) => true,
                     () = handle_close_session(
-                        request_id,
+                        close_cmd.request_id,
                         &outbound_tx,
                         &active_sender,
                         &mut active_session,
@@ -702,10 +780,11 @@ async fn run_session_worker(
                 }
             }
             WorkerStep::Command(cmd) => {
+                let interrupted_req_id = cmd.request_id().to_owned();
                 let outcome = tokio::select! {
                     biased;
                     () = wait_cancelled(&mut cancel_rx) => CommandOutcome::Disconnected,
-                    Some(close_req) = close_rx.recv() => CommandOutcome::CloseRequested(close_req),
+                    Some(close_cmd) = close_rx.recv() => CommandOutcome::CloseRequested(close_cmd),
                     () = process_session_command(
                         cmd,
                         &registry,
@@ -720,12 +799,29 @@ async fn run_session_worker(
                         interrupted_in_flight = true;
                         break;
                     }
-                    CommandOutcome::CloseRequested(request_id) => {
+                    CommandOutcome::CloseRequested(close_cmd) => {
+                        emit_command_error(
+                            &outbound_tx,
+                            interrupted_req_id,
+                            AgentErrorCode::SessionNotActive,
+                            "session closed before command completed".to_owned(),
+                        );
                         *lock_unpoison(&active_sender) = None;
                         if let Some(session) = active_session.take() {
                             session.abort_and_join().await;
                         }
-                        emit_event(&outbound_tx, AgentdToHost::SessionClosed { request_id });
+                        drain_stale_commands(
+                            close_cmd.seq,
+                            &mut pending_cmd,
+                            &mut rx,
+                            &outbound_tx,
+                        );
+                        emit_event(
+                            &outbound_tx,
+                            AgentdToHost::SessionClosed {
+                                request_id: close_cmd.request_id,
+                            },
+                        );
                     }
                 }
             }
@@ -738,6 +834,40 @@ async fn run_session_worker(
             session.abort_and_join().await;
         } else if let Err(err) = session.close().await {
             warn!(error = %err, "failed to close active session on disconnect");
+        }
+    }
+}
+
+fn drain_stale_commands(
+    close_seq: u64,
+    pending_cmd: &mut Option<SessionWorkerCommand>,
+    rx: &mut mpsc::UnboundedReceiver<SessionWorkerCommand>,
+    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+) {
+    if let Some(cmd) = pending_cmd.take() {
+        if cmd.seq() < close_seq {
+            emit_command_error(
+                outbound_tx,
+                cmd.request_id().to_owned(),
+                AgentErrorCode::SessionNotActive,
+                "session closed before command started".to_owned(),
+            );
+        } else {
+            *pending_cmd = Some(cmd);
+            return;
+        }
+    }
+    while let Ok(queued) = rx.try_recv() {
+        if queued.seq() < close_seq {
+            emit_command_error(
+                outbound_tx,
+                queued.request_id().to_owned(),
+                AgentErrorCode::SessionNotActive,
+                "session closed before command started".to_owned(),
+            );
+        } else {
+            *pending_cmd = Some(queued);
+            break;
         }
     }
 }
@@ -761,7 +891,9 @@ async fn process_session_command(
     active_session: &mut Option<LiveSessionHandle>,
 ) {
     match command {
-        SessionWorkerCommand::StartSession { request_id, spec } => {
+        SessionWorkerCommand::StartSession {
+            request_id, spec, ..
+        } => {
             handle_start_session(
                 request_id,
                 spec,
@@ -775,6 +907,7 @@ async fn process_session_command(
         SessionWorkerCommand::RunTurn {
             request_id,
             request,
+            ..
         } => {
             handle_run_turn(request_id, request, outbound_tx, active_session.as_ref()).await;
         }
@@ -782,6 +915,7 @@ async fn process_session_command(
             request_id,
             source_session_id,
             target_entry_id,
+            ..
         } => {
             handle_fork_session(
                 request_id,
@@ -795,6 +929,7 @@ async fn process_session_command(
         SessionWorkerCommand::CompactSession {
             request_id,
             instructions,
+            ..
         } => {
             handle_compact_session(
                 request_id,

@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
 use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role};
-use beamshift_core::manager_catalog::CatalogHarness;
+use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel};
 use beamshift_core::project::Project;
 use beamshift_ledger::agency::Agency;
+use tracing::{debug, warn};
 
 use crate::manager_catalog::{
-    ConversationConfig, catalog_to_harness, effort_to_wire, harness_from_stored,
-    harness_to_catalog, resolve_config,
+    ConversationConfig, catalog_to_harness, effort_to_wire, harness_to_catalog, resolve_config,
 };
-use crate::manager_records::active_conversation_config;
+use crate::manager_records::{active_conversation_config, latest_conversation_config_for_harness};
 
 use super::TurnContext;
 use super::error::ManagerRunnerError;
@@ -28,6 +29,11 @@ pub(super) enum SessionSeed {
     ContinueNative,
     PriorTranscript,
     HandoffSummary(String),
+}
+
+pub(super) struct TrailingUserPrompt {
+    split_idx: usize,
+    latest_prompt: String,
 }
 
 pub(super) fn resolve_turn_config(
@@ -57,34 +63,49 @@ pub(super) fn resolve_prior_harness_config(
     ctx: &TurnContext,
     harness: ManagerHarnessId,
 ) -> Option<ResolvedTurnConfig> {
-    let catalog_harness = harness_to_catalog(harness).ok()?;
-    let prior = ctx
-        .blocks
-        .iter()
-        .rev()
-        .find_map(|block| match &block.payload {
-            BlockPayload::ConversationConfig {
-                harness: stored_harness,
-                model,
-                reasoning_effort,
-            } if harness_from_stored(stored_harness) == harness => Some(ConversationConfig {
-                harness,
-                model: model.clone(),
-                reasoning_effort: *reasoning_effort,
-            }),
-            _ => None,
-        });
-    let config = match prior {
-        Some(cfg) => resolve_config(
+    let catalog_harness = match harness_to_catalog(harness) {
+        Ok(catalog_harness) => catalog_harness,
+        Err(err) => {
+            warn!(
+                ?harness,
+                error = &err as &dyn Error,
+                "failed to map prior harness to catalog harness"
+            );
+            return None;
+        }
+    };
+    let config = if let Some(cfg) = latest_conversation_config_for_harness(&ctx.blocks, harness) {
+        match resolve_config(
             &ctx.models,
             Some(&cfg),
             Some(harness),
             Some(&cfg.model),
             Some(effort_to_wire(cfg.reasoning_effort)),
-        )
-        .or_else(|_| resolve_config(&ctx.models, None, Some(harness), None, None))
-        .unwrap_or(cfg),
-        None => resolve_config(&ctx.models, None, Some(harness), None, None).ok()?,
+        ) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                debug!(
+                    ?harness,
+                    model = %cfg.model,
+                    error = &err as &dyn Error,
+                    "prior harness model and effort rejected; retrying with default effort"
+                );
+                match resolve_config(&ctx.models, None, Some(harness), Some(&cfg.model), None) {
+                    Ok(resolved) => resolved,
+                    Err(model_err) => {
+                        warn!(
+                            ?harness,
+                            model = %cfg.model,
+                            error = &model_err as &dyn Error,
+                            "prior harness model unavailable in catalog; falling back to default harness model"
+                        );
+                        resolve_default_harness_config(&ctx.models, harness)?
+                    }
+                }
+            }
+        }
+    } else {
+        resolve_default_harness_config(&ctx.models, harness)?
     };
     Some(ResolvedTurnConfig {
         harness: config.harness,
@@ -92,6 +113,23 @@ pub(super) fn resolve_prior_harness_config(
         model: config.model,
         effort: effort_to_wire(config.reasoning_effort),
     })
+}
+
+fn resolve_default_harness_config(
+    models: &[CatalogModel],
+    harness: ManagerHarnessId,
+) -> Option<ConversationConfig> {
+    match resolve_config(models, None, Some(harness), None, None) {
+        Ok(resolved) => Some(resolved),
+        Err(err) => {
+            warn!(
+                ?harness,
+                error = &err as &dyn Error,
+                "failed to resolve default catalog model for prior harness"
+            );
+            None
+        }
+    }
 }
 
 pub(super) fn resolve_project_git_dir(project: &Project) -> Option<PathBuf> {
@@ -120,23 +158,35 @@ pub(super) fn first_trailing_user_block_id(blocks: &[Block]) -> Option<BlockId> 
     blocks.get(split_idx).map(|block| block.id)
 }
 
-pub(super) fn build_turn_prompt(blocks: &[Block], seed: &SessionSeed) -> Option<String> {
+pub(super) fn extract_trailing_user_prompt(blocks: &[Block]) -> Option<TrailingUserPrompt> {
     let (split_idx, user_segments) = trailing_user_segments(blocks)?;
-    let latest_prompt = user_segments.join("\n\n");
+    Some(TrailingUserPrompt {
+        split_idx,
+        latest_prompt: user_segments.join("\n\n"),
+    })
+}
+
+pub(super) fn build_turn_prompt(
+    blocks: &[Block],
+    trailing: &TrailingUserPrompt,
+    seed: &SessionSeed,
+) -> String {
     match seed {
-        SessionSeed::ContinueNative => Some(latest_prompt),
+        SessionSeed::ContinueNative => trailing.latest_prompt.clone(),
         SessionSeed::PriorTranscript => {
-            let transcript = format_prior_transcript(&blocks[..split_idx]);
+            let transcript = format_prior_transcript(&blocks[..trailing.split_idx]);
             if transcript.is_empty() {
-                return Some(latest_prompt);
+                return trailing.latest_prompt.clone();
             }
-            Some(format!(
-                "Here is the prior conversation history for context:\n\n{transcript}\n\nContinue the conversation and respond to the latest user message:\n\n{latest_prompt}"
-            ))
+            format!(
+                "Here is the prior conversation history for context:\n\n{transcript}\n\nContinue the conversation and respond to the latest user message:\n\n{}",
+                trailing.latest_prompt
+            )
         }
-        SessionSeed::HandoffSummary(summary) => Some(format!(
-            "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}\n\nContinue the conversation directly and respond to the latest user message:\n\n{latest_prompt}"
-        )),
+        SessionSeed::HandoffSummary(summary) => format!(
+            "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}\n\nContinue the conversation directly and respond to the latest user message:\n\n{}",
+            trailing.latest_prompt
+        ),
     }
 }
 

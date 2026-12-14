@@ -42,7 +42,10 @@ use crate::unpoison::lock_unpoison;
 
 use error::ManagerRunnerError;
 use events::CANCELLED_TOOL_ERROR;
-use prompt::{ResolvedTurnConfig, build_turn_prompt, resolve_project_git_dir, resolve_turn_config};
+use prompt::{
+    ResolvedTurnConfig, build_turn_prompt, extract_trailing_user_prompt, resolve_project_git_dir,
+    resolve_turn_config,
+};
 use session::native_pi_fork_source;
 
 const RESTART_INTERRUPTED_TOOL_ERROR: &str = "Interrupted by server restart.";
@@ -646,6 +649,9 @@ impl ManagerRunner {
             return Ok(None);
         };
         let config = resolve_turn_config(&ctx)?;
+        let Some(trailing_prompt) = extract_trailing_user_prompt(&ctx.blocks) else {
+            return Ok(None);
+        };
         if turn_cancel.is_cancelled() {
             return Err(ManagerRunnerError::Cancelled);
         }
@@ -694,9 +700,7 @@ impl ManagerRunner {
             return Err(ManagerRunnerError::Cancelled);
         }
 
-        let Some(prompt) = build_turn_prompt(&ctx.blocks, &prepared.seed) else {
-            return Ok(None);
-        };
+        let prompt = build_turn_prompt(&ctx.blocks, &trailing_prompt, &prepared.seed);
 
         let event_rx = self
             .agentd

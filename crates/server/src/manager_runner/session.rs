@@ -61,7 +61,7 @@ impl ManagerRunner {
             has_git_repo: ctx.git_dir.is_some(),
         };
 
-        if ctx.existing_session.is_none() && ctx.conversation.parent_id.is_some() {
+        if ctx.existing_harness_session_id().is_none() && ctx.conversation.parent_id.is_some() {
             let fork_source = copied_fork_session
                 .then(|| native_pi_fork_source(ctx, config))
                 .flatten();
@@ -70,7 +70,8 @@ impl ManagerRunner {
                 .await;
         }
 
-        if ctx.existing_session.is_none() && ctx.conversation.inherited_block_count > 0 {
+        if ctx.existing_harness_session_id().is_none() && ctx.conversation.inherited_block_count > 0
+        {
             let fresh_spec = build_start_session_spec(config, &paths, None);
             let session_id = self
                 .start_agentd_session(lease.peer_id, fresh_spec, turn_cancel)
@@ -80,11 +81,7 @@ impl ManagerRunner {
             return Ok(true);
         }
 
-        if let Some(prev_sid) = ctx
-            .existing_session
-            .as_ref()
-            .and_then(|record| record.harness_session_id.as_ref())
-        {
+        if let Some(prev_sid) = ctx.existing_harness_session_id() {
             let resume_spec = build_start_session_spec(config, &paths, Some(prev_sid));
             match self
                 .agentd

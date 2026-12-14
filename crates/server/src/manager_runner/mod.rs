@@ -19,7 +19,9 @@ use beamshift_core::ledger::{
     Block, BlockId, Conversation, ConversationId, LedgerStore, NewBlock, StreamId, StreamingDelta,
 };
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
-use beamshift_core::manager_session::{ManagerSessionRecord, ManagerSessionStore, TurnId};
+use beamshift_core::manager_session::{
+    HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, TurnId,
+};
 use beamshift_core::project::ProjectStore;
 use beamshift_ledger::agency::{
     SessionActor, WorkRequest, interrupted_recovery_batch, ratchet, turn_error_batch,
@@ -81,6 +83,14 @@ struct TurnContext {
     parent_session: Option<ManagerSessionRecord>,
     parent_last_block_id: Option<BlockId>,
     models: Vec<CatalogModel>,
+}
+
+impl TurnContext {
+    pub(super) fn existing_harness_session_id(&self) -> Option<&HarnessSessionId> {
+        self.existing_session
+            .as_ref()
+            .and_then(|record| record.harness_session_id.as_ref())
+    }
 }
 
 pub struct ManagerRunner {
@@ -211,23 +221,36 @@ impl ManagerRunner {
     where
         Fut: Future<Output = T>,
     {
-        let stop_lock = self.conversation_stop_lock(conv_id);
-        let stop_guard = stop_lock.lock().await;
-        self.cancel_turn_locked(conv_id).await;
-        let result = commit_stop().await;
-        drop(stop_guard);
-        drop(stop_lock);
-        self.prune_stop_lock(conv_id);
-        result
+        self.stop_conversations_and_commit(&[conv_id], commit_stop)
+            .await
     }
 
-    pub async fn cancel_turn(&self, conv_id: ConversationId) {
-        let stop_lock = self.conversation_stop_lock(conv_id);
-        let stop_guard = stop_lock.lock().await;
-        self.cancel_turn_locked(conv_id).await;
-        drop(stop_guard);
-        drop(stop_lock);
-        self.prune_stop_lock(conv_id);
+    pub async fn stop_conversations_and_commit<T, Fut>(
+        &self,
+        conv_ids: &[ConversationId],
+        commit: impl FnOnce() -> Fut,
+    ) -> T
+    where
+        Fut: Future<Output = T>,
+    {
+        let mut sorted_ids = conv_ids.to_vec();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+
+        let mut guards = Vec::with_capacity(sorted_ids.len());
+        for &conv_id in &sorted_ids {
+            let stop_lock = self.conversation_stop_lock(conv_id);
+            guards.push(stop_lock.lock_owned().await);
+        }
+        for &conv_id in &sorted_ids {
+            self.cancel_turn_locked(conv_id).await;
+        }
+        let result = commit().await;
+        drop(guards);
+        for conv_id in sorted_ids {
+            self.prune_stop_lock(conv_id);
+        }
+        result
     }
 
     async fn cancel_turn_locked(&self, conv_id: ConversationId) {
@@ -657,10 +680,7 @@ impl ManagerRunner {
                 handle.peer_id = Some(lease.peer_id);
             }
         }
-        let existing_sid = ctx
-            .existing_session
-            .as_ref()
-            .and_then(|record| record.harness_session_id.clone());
+        let existing_sid = ctx.existing_harness_session_id().cloned();
         self.persist_manager_session(
             conv_id,
             config.catalog_harness,
@@ -732,7 +752,9 @@ impl ManagerRunner {
         let Some(parent_id) = ctx.conversation.parent_id else {
             return Ok(false);
         };
-        if ctx.existing_session.is_some() || native_pi_fork_source(ctx, config).is_none() {
+        if ctx.existing_harness_session_id().is_some()
+            || native_pi_fork_source(ctx, config).is_none()
+        {
             return Ok(false);
         }
         if self.is_running(parent_id) {

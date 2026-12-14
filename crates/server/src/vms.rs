@@ -190,47 +190,47 @@ struct LiveVmRegistryEntry {
     project_path: Option<String>,
 }
 
-fn try_read_live_vm_registry_entry(path: &Path) -> Result<Option<LiveVmRegistryEntry>, io::Error> {
+fn read_live_vm_registry_entry(path: &Path) -> Option<LiveVmRegistryEntry> {
     if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-        return Ok(None);
+        return None;
     }
     let raw_text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            warn!(path = %path.display(), %err, "ignoring unreadable VM registry entry");
+            return None;
+        }
     };
     let mut record = match serde_json::from_str::<RawVmRecord>(&raw_text) {
         Ok(record) => record,
         Err(err) => {
             debug!(path = %path.display(), %err, "ignoring malformed VM registry entry");
-            return Ok(None);
+            return None;
         }
     };
     if record.is_auxiliary_build() {
-        return Ok(None);
+        return None;
     }
     if let Some(pid) = record.pid
         && !is_process_alive(pid)
     {
-        return Ok(None);
+        return None;
     }
-    let Some(id) = record
+    let id = record
         .id
         .take()
         .or_else(|| {
             path.file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
         })
-        .filter(|value| !value.is_empty())
-    else {
-        return Ok(None);
-    };
+        .filter(|value| !value.is_empty())?;
     let project_path = record.take_project_path();
-    Ok(Some(LiveVmRegistryEntry {
+    Some(LiveVmRegistryEntry {
         id,
         record,
         project_path,
-    }))
+    })
 }
 
 fn try_read_live_vm_registry_entries() -> Result<Vec<(PathBuf, LiveVmRegistryEntry)>, io::Error> {
@@ -247,9 +247,19 @@ fn try_read_live_vm_registry_entries() -> Result<Vec<(PathBuf, LiveVmRegistryEnt
     };
     let mut records = Vec::new();
     for entry_result in entries {
-        let entry = entry_result?;
+        let entry = match entry_result {
+            Ok(entry) => entry,
+            Err(err) => {
+                warn!(
+                    dir = %registry_dir.display(),
+                    %err,
+                    "ignoring unreadable entry in isolated-vm registry"
+                );
+                continue;
+            }
+        };
         let path = entry.path();
-        if let Some(parsed) = try_read_live_vm_registry_entry(&path)? {
+        if let Some(parsed) = read_live_vm_registry_entry(&path) {
             records.push((path, parsed));
         }
     }

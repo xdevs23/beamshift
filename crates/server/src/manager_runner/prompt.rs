@@ -29,6 +29,7 @@ pub(super) fn resolve_turn_config(
     let pinned_harness = ctx
         .existing_session
         .as_ref()
+        .filter(|session| session.harness_session_id.is_some())
         .map(|session| catalog_to_harness(session.harness));
     let config = match active_conversation_config(&ctx.blocks) {
         Some(cfg) => {

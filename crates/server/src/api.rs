@@ -451,40 +451,41 @@ pub async fn delete_project(
     .await
     .map_err(|_| ApiError::internal("storage task failed"))??;
 
-    let mut manager_dirs = Vec::with_capacity(conversation_ids.len() * 2);
-    for conv_id in conversation_ids {
-        context.manager_runner.cancel_turn(conv_id).await;
-        context.manager_vms.evict_conversation(conv_id).await;
-        manager_dirs.push((context.manager_vms.workspace_dir(conv_id), "workspace"));
-        manager_dirs.push((context.manager_vms.session_dir(conv_id), "session"));
-    }
+    let manager_dirs: Vec<(PathBuf, &'static str)> = conversation_ids
+        .iter()
+        .flat_map(|&conv_id| {
+            [
+                (context.manager_vms.workspace_dir(conv_id), "workspace"),
+                (context.manager_vms.session_dir(conv_id), "session"),
+            ]
+        })
+        .collect();
 
+    let manager_vms = Arc::clone(&context.manager_vms);
     let store = Arc::clone(&context.store);
-    let data_dir = context.data_dir.clone();
-    let deleted = task::spawn_blocking(move || -> Result<bool, ApiError> {
-        let removed = store
-            .delete_project(&project_id)
-            .map_err(ApiError::from_store)?;
-        if removed {
-            for (dir, kind) in manager_dirs {
-                remove_manager_dir(&dir, kind);
+    let conv_ids_to_evict = conversation_ids.clone();
+    let removed = context
+        .manager_runner
+        .stop_conversations_and_commit(&conversation_ids, || async move {
+            for conv_id in conv_ids_to_evict {
+                manager_vms.evict_conversation(conv_id).await;
             }
-            draft_storage::remove_project_drafts_dir(&data_dir, &project.id);
-            if project.source_kind == ProjectSourceKind::ManagedGit {
-                git_repos::remove_managed_project_dirs(
-                    &data_dir,
-                    &project.id,
-                    FsPath::new(&project.root_path),
-                );
-            }
-        }
-        Ok(removed)
-    })
-    .await
-    .map_err(|_| ApiError::internal("storage task failed"))?;
+            task::spawn_blocking(move || {
+                store
+                    .delete_project(&project_id)
+                    .map_err(ApiError::from_store)
+            })
+            .await
+            .map_err(|_| ApiError::internal("storage task failed"))?
+        })
+        .await?;
+
+    if removed {
+        remove_deleted_project_dirs(context.data_dir.clone(), project, manager_dirs).await;
+    }
     drop(lifecycle_guard);
 
-    if !deleted? {
+    if !removed {
         return Err(ApiError::not_found(
             "project_not_found",
             "Project not found.",
@@ -492,6 +493,30 @@ pub async fn delete_project(
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_deleted_project_dirs(
+    data_dir: PathBuf,
+    project: Project,
+    manager_dirs: Vec<(PathBuf, &'static str)>,
+) {
+    if let Err(err) = task::spawn_blocking(move || {
+        for (dir, kind) in manager_dirs {
+            remove_manager_dir(&dir, kind);
+        }
+        draft_storage::remove_project_drafts_dir(&data_dir, &project.id);
+        if project.source_kind == ProjectSourceKind::ManagedGit {
+            git_repos::remove_managed_project_dirs(
+                &data_dir,
+                &project.id,
+                FsPath::new(&project.root_path),
+            );
+        }
+    })
+    .await
+    {
+        warn!(%err, "project directory cleanup task ended abnormally");
+    }
 }
 
 fn remove_manager_dir(path: &FsPath, kind: &'static str) {

@@ -899,7 +899,9 @@ fn ensure_session_harness_unchanged(
     else {
         return Ok(());
     };
-    if catalog_to_harness(session.harness) != requested_harness {
+    if session.harness_session_id.is_some()
+        && catalog_to_harness(session.harness) != requested_harness
+    {
         return Err(ManagerApiError::HarnessSwitchUnsupported);
     }
     Ok(())

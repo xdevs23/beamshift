@@ -6,10 +6,10 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use beamshift_daemon::hostdo_wire::encode_refusal_line;
+use beamshift_daemon::hostdo_wire::{MAX_REQUEST_LINE_BYTES, encode_refusal_line};
 use beamshift_daemon::run_dir::{RunDirectory, restrict_socket_to_owner};
 use nix::errno::Errno;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
@@ -145,10 +145,29 @@ async fn handle_accept_error(
 }
 
 async fn handle_denied_hostdo_connection(
-    mut stream: UnixStream,
+    stream: UnixStream,
     reply_bytes: &[u8],
     cancel: CancellationToken,
 ) {
+    let mut reader = BufReader::new(stream);
+    let read_outcome = tokio::select! {
+        () = cancel.cancelled() => return,
+        outcome = read_request_line(&mut reader) => outcome,
+    };
+    match read_outcome {
+        Ok(0) => {
+            debug!("manager hostdo deny peer closed before sending request");
+            return;
+        }
+        Ok(bytes) => {
+            debug!(bytes, "drained denied manager hostdo request line");
+        }
+        Err(err) => {
+            debug!(%err, "failed reading denied manager hostdo request line");
+            return;
+        }
+    }
+    let mut stream = reader.into_inner();
     let write_outcome = tokio::select! {
         () = cancel.cancelled() => return,
         outcome = write_and_close(&mut stream, reply_bytes) => outcome,
@@ -156,6 +175,17 @@ async fn handle_denied_hostdo_connection(
     if let Err(err) = write_outcome {
         debug!(%err, "failed writing denied manager hostdo reply");
     }
+}
+
+async fn read_request_line<R>(reader: &mut R) -> io::Result<usize>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut line = Vec::new();
+    reader
+        .take(MAX_REQUEST_LINE_BYTES)
+        .read_until(b'\n', &mut line)
+        .await
 }
 
 async fn write_and_close(stream: &mut UnixStream, reply_bytes: &[u8]) -> io::Result<()> {

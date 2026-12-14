@@ -4,11 +4,14 @@ pub mod agy;
 pub mod claude;
 pub mod pi;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use beamshift_contracts::ReasoningEffortLevel;
 
 use crate::driver::DriverRegistry;
+
+const CC_MCP_CONFIG_ENV: &str = "BEAMSHIFT_CC_MCP_CONFIG";
 
 #[must_use]
 pub fn build_default_registry() -> DriverRegistry {
@@ -58,4 +61,14 @@ pub fn pick_preferred_effort(
         .first()
         .copied()
         .unwrap_or(ReasoningEffortLevel::None)
+}
+
+#[must_use]
+pub fn resolve_mcp_config_path(explicit: Option<&str>) -> Option<String> {
+    if let Some(path) = explicit.filter(|value| !value.trim().is_empty()) {
+        return Some(path.to_owned());
+    }
+    std::env::var(CC_MCP_CONFIG_ENV)
+        .ok()
+        .filter(|path| !path.trim().is_empty() && Path::new(path).is_file())
 }

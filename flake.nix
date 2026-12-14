@@ -713,7 +713,7 @@
                 printf 'share\t%s\t/repo.git\tro\n' "$BEAMSHIFT_MANAGER_GIT_DIR"
               fi
               if [ -n "''${BEAMSHIFT_MANAGER_SESSION_DIR-}" ] && [ -d "$BEAMSHIFT_MANAGER_SESSION_DIR" ]; then
-                printf 'share\t%s\t/session\trw\n' "$BEAMSHIFT_MANAGER_SESSION_DIR"
+                printf 'share\t%s\t%s\trw\n' "$BEAMSHIFT_MANAGER_SESSION_DIR" "$BEAMSHIFT_MANAGER_SESSION_DIR"
               fi
               if [ "''${BEAMSHIFT_MANAGER_MODE-}" = "1" ]; then
                 printf '1\n' > "$DATA_DIR/beamshift-manager-mode"
@@ -753,6 +753,7 @@
                 IS_SANDBOX = "1";
                 CLAUDE_CODE_SANDBOXED = "1";
                 BEAMSHIFT_MCP_CONFIG = "/run/isolated-vm-host/beamshift-mcp.json";
+                BEAMSHIFT_CC_MCP_CONFIG = "/run/isolated-vm-host/beamshift-cc-mcp.json";
               };
               serviceConfig = {
                 ExecStart = "${agentd}/bin/beamshift-agentd serve";

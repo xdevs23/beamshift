@@ -17,7 +17,9 @@ use crate::driver::{
     BoxFuture, DriverError, HarnessDriver, LiveSessionHandle, SessionCommand, StartedSession,
     TurnRequest, emit_event, reply_oneshot,
 };
-use crate::drivers::{parse_effort_token, pick_preferred_effort, sort_and_dedup_efforts};
+use crate::drivers::{
+    parse_effort_token, pick_preferred_effort, resolve_mcp_config_path, sort_and_dedup_efforts,
+};
 
 const AGY_PROGRAM: &str = "agy";
 const AGY_HARNESS_NAME: &str = "agy";
@@ -585,10 +587,10 @@ fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<DiscoveredMode
 }
 
 fn load_mcp_servers(path: Option<&str>) -> Result<Vec<AcpMcpServer>, DriverError> {
-    let Some(path) = path else {
+    let Some(path) = resolve_mcp_config_path(path) else {
         return Ok(Vec::new());
     };
-    let content = std::fs::read_to_string(Path::new(path)).map_err(|source| DriverError::Io {
+    let content = std::fs::read_to_string(Path::new(&path)).map_err(|source| DriverError::Io {
         context: "read mcp config file",
         source,
     })?;

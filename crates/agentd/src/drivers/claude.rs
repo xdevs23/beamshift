@@ -16,7 +16,9 @@ use crate::driver::{
     BoxFuture, DriverError, HarnessDriver, LiveSessionHandle, SessionCommand, StartedSession,
     TurnRequest, emit_event, reply_oneshot,
 };
-use crate::drivers::{parse_effort_token, pick_preferred_effort, sort_and_dedup_efforts};
+use crate::drivers::{
+    parse_effort_token, pick_preferred_effort, resolve_mcp_config_path, sort_and_dedup_efforts,
+};
 
 const CLAUDE_PROGRAM: &str = "claude";
 const CLAUDE_HARNESS_NAME: &str = "cc";
@@ -346,9 +348,9 @@ fn spawn_claude_live(
         args.push("--effort".to_owned());
         args.push(effort.to_owned());
     }
-    if let Some(mcp_path) = &spec.mcp_config_path {
+    if let Some(mcp_path) = resolve_mcp_config_path(spec.mcp_config_path.as_deref()) {
         args.push("--mcp-config".to_owned());
-        args.push(mcp_path.clone());
+        args.push(mcp_path);
     }
     if let Some(append) = &spec.system_prompt_append
         && !append.trim().is_empty()

@@ -54,8 +54,7 @@ impl<'a> DraftIndex<'a> {
 const fn review_rank(status: DraftStatusWire) -> Option<u8> {
     match status {
         DraftStatusWire::Waiting => Some(0),
-        DraftStatusWire::Rejected => Some(1),
-        DraftStatusWire::Approved => Some(2),
+        DraftStatusWire::Approved | DraftStatusWire::Rejected => Some(1),
         DraftStatusWire::Dismissed | DraftStatusWire::Unknown => None,
     }
 }
@@ -145,5 +144,93 @@ pub const fn status_tone(status: DraftStatusWire) -> &'static str {
         DraftStatusWire::Dismissed | DraftStatusWire::Unknown => {
             "bg-hover text-text-muted shadow-[inset_0_0_0_1px_var(--border)]"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::{BoardDraftRecord, DraftKindWire, DraftStatusWire};
+
+    use super::primary_draft;
+
+    fn draft(id: i64, status: DraftStatusWire) -> BoardDraftRecord {
+        BoardDraftRecord {
+            id,
+            project_id: String::from("p1"),
+            task_id: Some(30),
+            milestone_id: None,
+            kind: DraftKindWire::Design,
+            title: format!("Draft {id}"),
+            file_path: format!(".cache/specs/draft-{id}.html"),
+            author: String::from("agent"),
+            status,
+            feedback: String::new(),
+            created_at: id,
+            updated_at: id,
+            decided_at: (status != DraftStatusWire::Waiting).then_some(id),
+        }
+    }
+
+    #[test]
+    fn primary_draft_prefers_newest_approved_over_older_rejected() {
+        let drafts = [
+            draft(1, DraftStatusWire::Rejected),
+            draft(2, DraftStatusWire::Rejected),
+            draft(3, DraftStatusWire::Approved),
+        ];
+
+        let selected = primary_draft(drafts.iter());
+
+        assert_eq!(
+            selected.map(|item| (item.id, item.status)),
+            Some((3, DraftStatusWire::Approved))
+        );
+    }
+
+    #[test]
+    fn primary_draft_prefers_newest_rejected_over_older_approved() {
+        let drafts = [
+            draft(1, DraftStatusWire::Approved),
+            draft(2, DraftStatusWire::Rejected),
+        ];
+
+        let selected = primary_draft(drafts.iter());
+
+        assert_eq!(
+            selected.map(|item| (item.id, item.status)),
+            Some((2, DraftStatusWire::Rejected))
+        );
+    }
+
+    #[test]
+    fn primary_draft_surfaces_waiting_ahead_of_newer_decided_drafts() {
+        let drafts = [
+            draft(1, DraftStatusWire::Waiting),
+            draft(2, DraftStatusWire::Approved),
+            draft(3, DraftStatusWire::Rejected),
+        ];
+
+        let selected = primary_draft(drafts.iter());
+
+        assert_eq!(
+            selected.map(|item| (item.id, item.status)),
+            Some((1, DraftStatusWire::Waiting))
+        );
+    }
+
+    #[test]
+    fn primary_draft_ignores_dismissed_revisions() {
+        let drafts = [
+            draft(1, DraftStatusWire::Rejected),
+            draft(2, DraftStatusWire::Approved),
+            draft(3, DraftStatusWire::Dismissed),
+        ];
+
+        let selected = primary_draft(drafts.iter());
+
+        assert_eq!(
+            selected.map(|item| (item.id, item.status)),
+            Some((2, DraftStatusWire::Approved))
+        );
     }
 }

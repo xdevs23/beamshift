@@ -43,7 +43,7 @@ pub struct ComposerSignals {
     pub attached_files: RwSignal<Vec<String>>,
     pub open_popover: RwSignal<ComposerPopover>,
     pub is_running: Memo<bool>,
-    pub sending: ReadSignal<bool>,
+    pub sending: Memo<bool>,
     pub stopping: ReadSignal<bool>,
 }
 
@@ -587,7 +587,7 @@ fn ComposerRightBar(
     is_running: Memo<bool>,
     has_payload: Memo<bool>,
     has_model: Memo<bool>,
-    sending: ReadSignal<bool>,
+    sending: Memo<bool>,
     stopping: ReadSignal<bool>,
     on_send: Callback<()>,
     on_stop: Callback<()>,

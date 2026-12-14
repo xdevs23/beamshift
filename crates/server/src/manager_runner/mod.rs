@@ -5,7 +5,7 @@ mod events;
 mod prompt;
 mod session;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::future::Future;
 use std::io;
@@ -105,6 +105,7 @@ pub struct ManagerRunner {
     manager_vms: Arc<ManagerVmPool>,
     session: Arc<SessionActor<SqliteStore>>,
     active_turns: Arc<StdMutex<HashMap<ConversationId, ActiveTurnHandle>>>,
+    pending_wakes: StdMutex<HashSet<ConversationId>>,
     stop_locks: StdMutex<HashMap<ConversationId, Arc<AsyncMutex<()>>>>,
     peer_sessions: Arc<StdMutex<HashMap<Uuid, StartedPeerSession>>>,
     waker_tx: mpsc::UnboundedSender<ConversationId>,
@@ -130,6 +131,7 @@ impl ManagerRunner {
             manager_vms,
             session,
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
+            pending_wakes: StdMutex::new(HashSet::new()),
             stop_locks: StdMutex::new(HashMap::new()),
             peer_sessions: Arc::new(StdMutex::new(HashMap::new())),
             waker_tx,
@@ -205,10 +207,17 @@ impl ManagerRunner {
     }
 
     pub fn wake(&self, conv_id: ConversationId) {
-        if self.waker_tx.send(conv_id).is_err() {
+        if !lock_unpoison(&self.pending_wakes).insert(conv_id) {
             debug!(
                 conversation_id = conv_id.as_i64(),
-                "manager runner wake channel closed"
+                "manager runner wake already pending"
+            );
+        }
+        if self.waker_tx.send(conv_id).is_err() {
+            let removed = lock_unpoison(&self.pending_wakes).remove(&conv_id);
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                removed, "manager runner wake channel closed"
             );
         }
     }
@@ -216,6 +225,7 @@ impl ManagerRunner {
     #[must_use]
     pub fn is_running(&self, conv_id: ConversationId) -> bool {
         lock_unpoison(&self.active_turns).contains_key(&conv_id)
+            || lock_unpoison(&self.pending_wakes).contains(&conv_id)
     }
 
     pub async fn stop_and_commit<T, Fut>(
@@ -259,6 +269,12 @@ impl ManagerRunner {
     }
 
     async fn cancel_turn_locked(&self, conv_id: ConversationId) {
+        if lock_unpoison(&self.pending_wakes).remove(&conv_id) {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "cleared pending wake during manager turn cancellation"
+            );
+        }
         let (cancel_target, done_rx) = {
             let mut guard = lock_unpoison(&self.active_turns);
             match guard.get_mut(&conv_id) {
@@ -399,6 +415,7 @@ impl ManagerRunner {
 
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
+        lock_unpoison(&self.pending_wakes).clear();
         let active: Vec<(TurnId, Uuid)> = {
             let mut guard = lock_unpoison(&self.active_turns);
             guard
@@ -432,6 +449,7 @@ impl ManagerRunner {
     async fn handle_tick(self: &Arc<Self>, conv_id: ConversationId) {
         let stop_lock = self.conversation_stop_lock(conv_id);
         let stop_guard = stop_lock.lock().await;
+        let mut turn_registered = false;
         if !self.shutdown.is_cancelled() {
             match self.session.tick(conv_id).await {
                 Ok(outcome) => {
@@ -440,6 +458,7 @@ impl ManagerRunner {
                             self.session.mark_turn_finished(conv_id).await;
                         } else {
                             let scheduled = self.register_active_turn(conv_id);
+                            turn_registered = true;
                             let runner = Arc::clone(self);
                             let handle = self.tasks.spawn(async move {
                                 runner.run_model_turn(conv_id, scheduled).await;
@@ -460,6 +479,10 @@ impl ManagerRunner {
                     );
                 }
             }
+        }
+        let cleared_wake = lock_unpoison(&self.pending_wakes).remove(&conv_id);
+        if cleared_wake && !turn_registered && !self.is_running(conv_id) {
+            self.bus.push(ChangeTopic::Ledger);
         }
         drop(stop_guard);
         drop(stop_lock);

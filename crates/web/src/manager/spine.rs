@@ -21,10 +21,13 @@ use crate::icons::{
 use crate::manager::COPY_FEEDBACK_MS;
 use crate::manager::tool_view::{
     BranchedToolCard, ExpandKey, MilestoneToolRow, ToolExecution, ToolRunStatus, is_expanded,
-    rotating_chevron_class, spine_item_class, toggle_expand, truncate_chars,
+    rotating_chevron_class, running_spine_dot_node, spine_item_class, toggle_expand,
+    truncate_chars,
 };
 use crate::markdown::{render_markdown, render_markdown_prose};
 use crate::styles::{BTN, BTN_PRIMARY, POP_SHEET};
+
+const SHIMMER_LABEL_CLASS: &str = "text-[13.5px] font-medium truncate bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-thinking-shimmer";
 
 #[derive(Clone, Copy)]
 pub struct SpineUiState {
@@ -125,6 +128,7 @@ struct ApprovalOutcome {
 pub fn ManagerThreadView(
     blocks: Memo<Vec<ManagerBlockDto>>,
     streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
+    active_working: Memo<bool>,
     project_id: Memo<String>,
     project_root: Memo<String>,
     ui: SpineUiState,
@@ -136,6 +140,10 @@ pub fn ManagerThreadView(
     let turn_keys = Memo::new(move |_| {
         turns.with(|list| list.iter().map(|t| t.key().to_owned()).collect::<Vec<_>>())
     });
+    let show_standalone_working = Memo::new(move |_| {
+        active_working.get()
+            && turns.with(|list| !matches!(list.last(), Some(TurnItem::Assistant { .. })))
+    });
 
     view! {
         <div class="w-[min(780px,calc(100%-48px))] max-sm:w-[calc(100%-24px)] mx-auto pt-4 pb-8 flex flex-col gap-7 max-sm:gap-5 min-w-0">
@@ -143,20 +151,60 @@ pub fn ManagerThreadView(
                 <KeyedTurnSlot
                     turn_key=turn_key
                     turns=turns
+                    active_working=active_working
                     project_id=project_id
                     project_root=project_root
                     ui=ui
                     callbacks=callbacks
                 />
             </For>
+            <Show when=move || show_standalone_working.get()>
+                <div class="pr-8 max-md:pr-7 min-w-0">
+                    <WorkingSpineRow />
+                </div>
+            </Show>
         </div>
     }
+}
+
+#[component]
+fn WorkingSpineRow() -> impl IntoView {
+    view! {
+        <div class=spine_item_class(false) role="status">
+            {running_spine_dot_node()}
+            <div class="min-h-[34px] px-2 pl-1.5 flex items-center gap-2 min-w-0">
+                <span class=SHIMMER_LABEL_CLASS>
+                    "Working…"
+                </span>
+            </div>
+        </div>
+    }
+}
+
+fn turn_has_active_indicator(turn: &TurnItem) -> bool {
+    let TurnItem::Assistant { segments, .. } = turn else {
+        return false;
+    };
+    segments.iter().any(|segment| match segment {
+        AssistantSegment::Prose { streaming, .. } => *streaming,
+        AssistantSegment::Spine(nodes) => nodes.iter().any(|node| match node {
+            SpineNode::Thinking { streaming, .. } => *streaming,
+            SpineNode::ExplorationGroup { tools, .. } => tools
+                .iter()
+                .any(|tool| tool.status == ToolRunStatus::Running),
+            SpineNode::Milestone(tool) => tool.status == ToolRunStatus::Running,
+            SpineNode::Approval { .. }
+            | SpineNode::Stopped { .. }
+            | SpineNode::TurnError { .. } => false,
+        }),
+    })
 }
 
 #[component]
 fn KeyedTurnSlot(
     turn_key: String,
     turns: Memo<Vec<TurnItem>>,
+    active_working: Memo<bool>,
     project_id: Memo<String>,
     project_root: Memo<String>,
     ui: SpineUiState,
@@ -167,6 +215,18 @@ fn KeyedTurnSlot(
         lookup_key.with_value(|wanted| {
             turns.with(|list| list.iter().find(|item| item.key() == wanted).cloned())
         })
+    });
+    let show_inline_working = Memo::new(move |_| {
+        active_working.get()
+            && lookup_key.with_value(|wanted| {
+                turns.with(|list| {
+                    list.last().is_some_and(|last| {
+                        last.key() == wanted
+                            && matches!(last, TurnItem::Assistant { .. })
+                            && !turn_has_active_indicator(last)
+                    })
+                })
+            })
     });
 
     view! {
@@ -198,6 +258,7 @@ fn KeyedTurnSlot(
                         turn_key=key
                         segments=segments
                         copy_text=copy_text
+                        show_working=show_inline_working
                         project_id=project_id
                         project_root=project_root
                         ui=ui
@@ -447,6 +508,7 @@ fn AssistantTurnItem(
     turn_key: String,
     segments: Vec<AssistantSegment>,
     copy_text: String,
+    show_working: Memo<bool>,
     project_id: Memo<String>,
     project_root: Memo<String>,
     ui: SpineUiState,
@@ -495,6 +557,8 @@ fn AssistantTurnItem(
 
     let pid = project_id.get_untracked();
     let root = project_root.get_untracked();
+    let segment_count = segments.len();
+    let ends_with_spine = matches!(segments.last(), Some(AssistantSegment::Spine(_)));
 
     view! {
         <div class="group relative min-w-0">
@@ -526,25 +590,35 @@ fn AssistantTurnItem(
             <div class="flex flex-col gap-3 min-w-0">
                 {segments
                     .into_iter()
-                    .map(|segment| match segment {
-                        AssistantSegment::Spine(nodes) => view! {
-                            <SpineRun
-                                nodes=nodes
-                                expanded=ui.expanded
-                                project_id=project_id
-                                project_root=project_root
-                                on_open_task=on_open_task
-                            />
+                    .enumerate()
+                    .map(|(idx, segment)| {
+                        let is_last = idx + 1 == segment_count;
+                        match segment {
+                            AssistantSegment::Spine(nodes) => view! {
+                                <SpineRun
+                                    nodes=nodes
+                                    show_trailing_working=is_last.then_some(show_working)
+                                    expanded=ui.expanded
+                                    project_id=project_id
+                                    project_root=project_root
+                                    on_open_task=on_open_task
+                                />
+                            }
+                            .into_any(),
+                            AssistantSegment::Prose { content, streaming } => view! {
+                                <div class="pr-8 max-md:pr-7 min-w-0">
+                                    {render_markdown_prose(&content, &pid, &root, streaming)}
+                                </div>
+                            }
+                            .into_any(),
                         }
-                        .into_any(),
-                        AssistantSegment::Prose { content, streaming } => view! {
-                            <div class="pr-8 max-md:pr-7 min-w-0">
-                                {render_markdown_prose(&content, &pid, &root, streaming)}
-                            </div>
-                        }
-                        .into_any(),
                     })
                     .collect_view()}
+                <Show when=move || !ends_with_spine && show_working.get()>
+                    <div class="flex flex-col gap-2 min-w-0 pr-8 max-md:pr-7">
+                        <WorkingSpineRow />
+                    </div>
+                </Show>
             </div>
         </div>
     }
@@ -553,6 +627,7 @@ fn AssistantTurnItem(
 #[component]
 fn SpineRun(
     nodes: Vec<SpineNode>,
+    show_trailing_working: Option<Memo<bool>>,
     expanded: RwSignal<HashSet<ExpandKey>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
@@ -625,6 +700,13 @@ fn SpineRun(
                     }
                 })
                 .collect_view()}
+            {show_trailing_working.map(|show| {
+                view! {
+                    <Show when=move || show.get()>
+                        <WorkingSpineRow />
+                    </Show>
+                }
+            })}
         </div>
     }
 }
@@ -658,7 +740,7 @@ fn ThinkingSpineRow(
         "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-well text-text-muted shadow-[inset_0_0_0_1px_var(--border)] flex-none"
     };
     let title_cls = if streaming {
-        "text-[13.5px] font-medium truncate bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-thinking-shimmer"
+        SHIMMER_LABEL_CLASS
     } else {
         "text-[13.5px] font-medium text-text-muted group-hover:text-text-strong truncate transition-colors"
     };
@@ -725,9 +807,7 @@ fn ExplorationGroupRow(
         .collect();
 
     let stored_tools = StoredValue::new(tools);
-    let node_cls = if any_running {
-        "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-live-bg shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--live)_34%,transparent)] flex-none"
-    } else if any_error {
+    let node_cls = if any_error {
         "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] flex-none"
     } else {
         "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-well text-text-muted shadow-[inset_0_0_0_1px_var(--border)] flex-none"
@@ -735,18 +815,20 @@ fn ExplorationGroupRow(
 
     view! {
         <div class=spine_item_class(has_next)>
-            <span class=node_cls aria-hidden="true">
-                {if any_running {
-                    view! {
-                        <span class="w-[7px] h-[7px] rounded-full bg-live motion-safe:animate-live-pulse"></span>
-                    }
-                    .into_any()
-                } else if any_error {
-                    view! { <IconAlertCircle class="!w-3.5 !h-3.5" /> }.into_any()
-                } else {
-                    view! { <IconFileSearch class="!w-3.5 !h-3.5" /> }.into_any()
-                }}
-            </span>
+            {if any_running {
+                running_spine_dot_node().into_any()
+            } else {
+                view! {
+                    <span class=node_cls aria-hidden="true">
+                        {if any_error {
+                            view! { <IconAlertCircle class="!w-3.5 !h-3.5" /> }.into_any()
+                        } else {
+                            view! { <IconFileSearch class="!w-3.5 !h-3.5" /> }.into_any()
+                        }}
+                    </span>
+                }
+                .into_any()
+            }}
 
             <div class="min-w-0 flex flex-col">
                 <button

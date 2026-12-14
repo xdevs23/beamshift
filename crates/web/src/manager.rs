@@ -98,13 +98,13 @@ struct ThreadSignals {
     queued_messages: Memo<Vec<ManagerQueuedMessageDto>>,
     queued_parked_by_stop: Memo<bool>,
     is_running: Memo<bool>,
+    active_working: Memo<bool>,
     has_messages: Memo<bool>,
 }
 
 #[derive(Clone, Copy)]
 struct ResetTargets {
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
-    set_sending: WriteSignal<bool>,
     set_stopping: WriteSignal<bool>,
     quotes: RwSignal<Vec<String>>,
     attached_files: RwSignal<Vec<String>>,
@@ -127,7 +127,7 @@ struct ActionCtx {
     thread_menu_open: RwSignal<bool>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
-    set_sending: WriteSignal<bool>,
+    sending_target: RwSignal<Option<(String, ThreadTarget)>>,
     set_stopping: WriteSignal<bool>,
     set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
     set_catalog_refreshing: WriteSignal<bool>,
@@ -157,13 +157,22 @@ impl ActionCtx {
         let (catalog_refreshing, set_catalog_refreshing) = signal(false);
         let (snapshot, set_snapshot) = signal(Option::<ManagerConversationResponse>::None);
         let (local_refresh, set_local_refresh) = signal(0_u64);
-        let (sending, set_sending) = signal(false);
+        let sending_target = RwSignal::new(Option::<(String, ThreadTarget)>::None);
         let (stopping, set_stopping) = signal(false);
 
         let initial_target = ProjectUiState::load(&project_id.get_untracked())
             .manager_conversation_id()
             .map_or(ThreadTarget::Latest, ThreadTarget::Selected);
         let thread_target = RwSignal::new(initial_target);
+        let sending = Memo::new(move |_| {
+            let current_project = project_id.get();
+            let current_target = thread_target.get();
+            sending_target.with(|pending| {
+                pending.as_ref().is_some_and(|(pid, target)| {
+                    *pid == current_project && *target == current_target
+                })
+            })
+        });
         let model = ManagerModelState::new();
         let draft_text = RwSignal::new(String::new());
         let quotes = RwSignal::new(Vec::<String>::new());
@@ -182,7 +191,6 @@ impl ActionCtx {
 
         let reset_targets = ResetTargets {
             set_snapshot,
-            set_sending,
             set_stopping,
             quotes,
             attached_files,
@@ -208,7 +216,7 @@ impl ActionCtx {
         let draft_key = derive_draft_key(project_id, thread_target, snapshot);
         setup_draft_sync(draft_key, draft_text);
 
-        let thread = derive_thread_signals(project_id, thread_target, snapshot);
+        let thread = derive_thread_signals(project_id, thread_target, snapshot, sending);
         let composer = ComposerSignals {
             project_root,
             catalog,
@@ -235,7 +243,7 @@ impl ActionCtx {
             thread_menu_open,
             quote_popover,
             pinned_to_bottom,
-            set_sending,
+            sending_target,
             set_stopping,
             set_catalog,
             set_catalog_refreshing,
@@ -457,7 +465,6 @@ fn setup_project_reset(
         if previous.is_some_and(|prev| prev != pid) {
             dictation.cancel();
             targets.set_snapshot.set(None);
-            targets.set_sending.set(false);
             targets.set_stopping.set(false);
             targets.quotes.set(Vec::new());
             targets.attached_files.set(Vec::new());
@@ -476,6 +483,206 @@ fn setup_project_reset(
     on_cleanup(move || reset_effect.stop());
 }
 
+fn apply_conversation_snapshot(
+    pid: &str,
+    target: ThreadTarget,
+    resp: ManagerConversationResponse,
+    set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
+    model_state: ManagerModelState,
+) -> bool {
+    if target != ThreadTarget::NewChat {
+        if let Some(active) = &resp.active_conversation {
+            ProjectUiState::update(pid, |state| {
+                state.set_manager_conversation_id(Some(active.id));
+            });
+        }
+        if let Some(settings) = &resp.settings {
+            let Some(current_harness) = model_state.harness.try_get_untracked() else {
+                return false;
+            };
+            let Some(current_model) = model_state.model_id.try_get_untracked() else {
+                return false;
+            };
+            let Some(current_effort) = model_state.effort.try_get_untracked() else {
+                return false;
+            };
+            if (current_harness != settings.harness
+                && model_state.set_harness.try_set(settings.harness).is_some())
+                || (current_model != settings.model
+                    && model_state
+                        .set_model_id
+                        .try_set(settings.model.clone())
+                        .is_some())
+                || (current_effort != settings.reasoning_effort
+                    && model_state
+                        .set_effort
+                        .try_set(settings.reasoning_effort)
+                        .is_some())
+            {
+                return false;
+            }
+        }
+    }
+    if set_snapshot.is_disposed() {
+        return false;
+    }
+    set_snapshot.set(Some(resp));
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoaderStatus {
+    Idle,
+    InFlight { dirty: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LoaderState {
+    generation: u64,
+    status: LoaderStatus,
+}
+
+impl LoaderState {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            status: LoaderStatus::Idle,
+        }
+    }
+
+    fn reset_context(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.status = LoaderStatus::Idle;
+    }
+
+    fn begin_or_mark_dirty(&mut self, context_changed: bool) -> Option<u64> {
+        if !context_changed && matches!(self.status, LoaderStatus::InFlight { .. }) {
+            self.status = LoaderStatus::InFlight { dirty: true };
+            return None;
+        }
+        if context_changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.status = LoaderStatus::InFlight { dirty: false };
+        Some(self.generation)
+    }
+
+    fn take_dirty_or_idle(&mut self, generation: u64) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        match self.status {
+            LoaderStatus::InFlight { dirty: true } => {
+                self.status = LoaderStatus::InFlight { dirty: false };
+                true
+            }
+            LoaderStatus::InFlight { dirty: false } | LoaderStatus::Idle => {
+                self.status = LoaderStatus::Idle;
+                false
+            }
+        }
+    }
+
+    fn mark_idle_if_generation(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.status = LoaderStatus::Idle;
+        }
+    }
+}
+
+struct FetchInFlightGuard {
+    state: StoredValue<LoaderState>,
+    generation: u64,
+}
+
+impl Drop for FetchInFlightGuard {
+    fn drop(&mut self) {
+        drop(
+            self.state
+                .try_update_value(|slot| slot.mark_idle_if_generation(self.generation)),
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ConversationLoaderCtx {
+    project_id: Memo<String>,
+    thread_target: RwSignal<ThreadTarget>,
+    set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
+    model_state: ManagerModelState,
+    show_toast: Callback<(String, bool)>,
+    state: StoredValue<LoaderState>,
+}
+
+fn spawn_conversation_fetch_loop(
+    ctx: ConversationLoaderCtx,
+    pid: String,
+    target: ThreadTarget,
+    generation: u64,
+) {
+    let requested_id = match target {
+        ThreadTarget::Selected(id) => Some(id),
+        ThreadTarget::Latest | ThreadTarget::NewChat => None,
+    };
+    spawn_local(async move {
+        let in_flight_guard = FetchInFlightGuard {
+            state: ctx.state,
+            generation,
+        };
+        loop {
+            let outcome = api::fetch_manager_conversation(&pid, requested_id).await;
+            let same_generation = ctx
+                .state
+                .try_get_value()
+                .is_some_and(|slot| slot.generation == generation);
+            if !same_generation
+                || ctx.project_id.try_get_untracked().as_deref() != Some(pid.as_str())
+            {
+                break;
+            }
+            match outcome {
+                Ok(resp) => {
+                    if !apply_conversation_snapshot(
+                        &pid,
+                        target,
+                        resp,
+                        ctx.set_snapshot,
+                        ctx.model_state,
+                    ) {
+                        break;
+                    }
+                }
+                Err(ClientApiError::Server { status: 404, .. }) if requested_id.is_some() => {
+                    ProjectUiState::update(&pid, |state| {
+                        state.set_manager_conversation_id(None);
+                    });
+                    drop(
+                        ctx.state
+                            .try_update_value(|slot| slot.mark_idle_if_generation(generation)),
+                    );
+                    if !ctx.thread_target.is_disposed() {
+                        ctx.thread_target.set(ThreadTarget::Latest);
+                    }
+                    break;
+                }
+                Err(err) => {
+                    if !ctx.set_snapshot.is_disposed() {
+                        ctx.show_toast.run((err.to_string(), true));
+                    }
+                }
+            }
+            let should_continue = ctx
+                .state
+                .try_update_value(|slot| slot.take_dirty_or_idle(generation))
+                .unwrap_or(false);
+            if !should_continue {
+                break;
+            }
+        }
+        drop(in_flight_guard);
+    });
+}
+
 fn setup_conversation_loader(
     project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
@@ -485,70 +692,40 @@ fn setup_conversation_loader(
     model_state: ManagerModelState,
     show_toast: Callback<(String, bool)>,
 ) {
-    let req_seq = RwSignal::new(0_u64);
-    let load_conversation = Effect::new(move |_| {
-        let pid = project_id.get();
-        if pid.is_empty() {
-            set_snapshot.set(None);
-            return;
-        }
-        let target = thread_target.get();
-        ledger_rev.track();
-        local_refresh.track();
-        let requested_id = match target {
-            ThreadTarget::Selected(id) => Some(id),
-            ThreadTarget::Latest | ThreadTarget::NewChat => None,
-        };
-        let request = req_seq.get_untracked().wrapping_add(1);
-        req_seq.set(request);
+    let loader = ConversationLoaderCtx {
+        project_id,
+        thread_target,
+        set_snapshot,
+        model_state,
+        show_toast,
+        state: StoredValue::new(LoaderState::new()),
+    };
+    let load_conversation = Effect::new(
+        move |prev_context: Option<Option<(String, ThreadTarget)>>| {
+            let pid = loader.project_id.get();
+            if pid.is_empty() {
+                drop(loader.state.try_update_value(LoaderState::reset_context));
+                loader.set_snapshot.set(None);
+                return None;
+            }
+            let target = loader.thread_target.get();
+            ledger_rev.track();
+            local_refresh.track();
 
-        spawn_local(async move {
-            let outcome = api::fetch_manager_conversation(&pid, requested_id).await;
-            if req_seq.try_get_untracked() != Some(request)
-                || project_id.try_get_untracked().as_deref() != Some(pid.as_str())
-            {
-                return;
-            }
-            match outcome {
-                Ok(resp) => {
-                    if target != ThreadTarget::NewChat {
-                        if let Some(active) = &resp.active_conversation {
-                            ProjectUiState::update(&pid, |state| {
-                                state.set_manager_conversation_id(Some(active.id));
-                            });
-                        }
-                        if let Some(settings) = &resp.settings
-                            && (model_state.set_harness.try_set(settings.harness).is_some()
-                                || model_state
-                                    .set_model_id
-                                    .try_set(settings.model.clone())
-                                    .is_some()
-                                || model_state
-                                    .set_effort
-                                    .try_set(settings.reasoning_effort)
-                                    .is_some())
-                        {
-                            return;
-                        }
-                    }
-                    if set_snapshot.is_disposed() {
-                        return;
-                    }
-                    set_snapshot.set(Some(resp));
-                }
-                Err(ClientApiError::Server { status: 404, .. }) if requested_id.is_some() => {
-                    ProjectUiState::update(&pid, |state| {
-                        state.set_manager_conversation_id(None);
-                    });
-                    if thread_target.is_disposed() {
-                        return;
-                    }
-                    thread_target.set(ThreadTarget::Latest);
-                }
-                Err(err) => show_toast.run((err.to_string(), true)),
-            }
-        });
-    });
+            let current_context = (pid.clone(), target);
+            let context_changed = prev_context.flatten().as_ref() != Some(&current_context);
+            let Some(generation) = loader
+                .state
+                .try_update_value(|slot| slot.begin_or_mark_dirty(context_changed))
+                .flatten()
+            else {
+                return Some(current_context);
+            };
+            spawn_conversation_fetch_loop(loader, pid, target, generation);
+
+            Some(current_context)
+        },
+    );
     on_cleanup(move || load_conversation.stop());
 }
 
@@ -614,6 +791,7 @@ fn derive_thread_signals(
     project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
+    sending: Memo<bool>,
 ) -> ThreadSignals {
     let active_conversation = Memo::new(move |_| {
         if thread_target.get() == ThreadTarget::NewChat {
@@ -665,6 +843,7 @@ fn derive_thread_signals(
         thread_target.get() != ThreadTarget::NewChat
             && snapshot.with(|snap| snap.as_ref().is_some_and(|resp| resp.is_running))
     });
+    let active_working = Memo::new(move |_| is_running.get() || sending.get());
     let has_messages =
         Memo::new(move |_| !blocks.with(Vec::is_empty) || !streaming_tails.with(Vec::is_empty));
     ThreadSignals {
@@ -676,6 +855,7 @@ fn derive_thread_signals(
         queued_messages,
         queued_parked_by_stop,
         is_running,
+        active_working,
         has_messages,
     }
 }
@@ -805,7 +985,7 @@ impl ActionCtx {
         let draft_key = self.draft_key;
         let thread_target = self.thread_target;
         let pinned_to_bottom = self.pinned_to_bottom;
-        let set_sending = self.set_sending;
+        let sending_target = self.sending_target;
         let set_local_refresh = self.set_local_refresh;
         let show_toast = self.show_toast;
 
@@ -839,14 +1019,20 @@ impl ActionCtx {
             }
             composer.quotes.set(Vec::new());
             composer.attached_files.set(Vec::new());
-            set_sending.set(true);
+            sending_target.set(Some((pid.clone(), origin_thread)));
             composer.open_popover.set(ComposerPopover::None);
             spawn_local(async move {
                 let outcome = api::send_manager_message(&pid, &req).await;
                 let same_project =
                     thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
-                if same_project && !set_sending.is_disposed() {
-                    set_sending.set(false);
+                if !sending_target.is_disposed() {
+                    sending_target.update(|slot| {
+                        if slot.as_ref().is_some_and(|(pending_pid, pending_target)| {
+                            *pending_pid == pid && *pending_target == origin_thread
+                        }) {
+                            *slot = None;
+                        }
+                    });
                 }
                 match outcome {
                     Ok(resp) => {
@@ -886,7 +1072,7 @@ impl ActionCtx {
                         {
                             save_manager_draft(&key.project_id, key.conversation_id, &saved_draft);
                         }
-                        if same_project && !set_sending.is_disposed() {
+                        if same_project && !sending_target.is_disposed() {
                             show_toast.run((err.to_string(), true));
                         }
                     }
@@ -1153,6 +1339,7 @@ fn ScrollableThreadPane(
     let auto_follow = Effect::new(move |_| {
         thread.blocks.track();
         thread.streaming_tails.track();
+        thread.active_working.track();
         if pinned_to_bottom.get_untracked() {
             scroll_to_bottom();
         }
@@ -1220,6 +1407,7 @@ fn ScrollableThreadPane(
                         <ManagerThreadView
                             blocks=thread.blocks
                             streaming_tails=thread.streaming_tails
+                            active_working=thread.active_working
                             project_id=thread.project_id
                             project_root=project_root
                             ui=spine_ui

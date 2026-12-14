@@ -135,14 +135,20 @@ pub fn MilestoneToolRow(
     let expand_key = ExpandKey::Milestone(block_id);
     let raw_key = ExpandKey::MilestoneRaw(block_id);
 
-    let (node_cls, card_cls, head_cls, label_cls, summary_cls) =
-        milestone_classes(is_running, is_error);
+    let (node_cls, card_cls, head_cls, label_cls, summary_cls) = milestone_classes(is_error);
 
     view! {
         <div class=spine_item_class(has_next)>
-            <span class=node_cls aria-hidden="true">
-                {milestone_node_icon(is_running, is_error)}
-            </span>
+            {if is_running {
+                running_spine_dot_node().into_any()
+            } else {
+                view! {
+                    <span class=node_cls aria-hidden="true">
+                        {milestone_node_icon(is_error)}
+                    </span>
+                }
+                .into_any()
+            }}
             <div class="min-w-0 flex flex-col">
                 <div class=card_cls>
                     <button
@@ -563,7 +569,6 @@ fn BranchedToolResult(
 }
 
 fn milestone_classes(
-    is_running: bool,
     is_error: bool,
 ) -> (
     &'static str,
@@ -572,9 +577,7 @@ fn milestone_classes(
     &'static str,
     &'static str,
 ) {
-    let node = if is_running {
-        "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-live-bg shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--live)_34%,transparent)] flex-none"
-    } else if is_error {
+    let node = if is_error {
         "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] flex-none"
     } else {
         "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-live-bg text-live shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--live)_28%,transparent)] flex-none"
@@ -602,16 +605,22 @@ fn milestone_classes(
     (node, card, head, label, summary)
 }
 
-fn milestone_node_icon(is_running: bool, is_error: bool) -> AnyView {
-    if is_running {
-        view! {
-            <span class="w-[7px] h-[7px] rounded-full bg-live motion-safe:animate-live-pulse"></span>
-        }
-        .into_any()
-    } else if is_error {
+fn milestone_node_icon(is_error: bool) -> AnyView {
+    if is_error {
         view! { <IconAlertCircle class="!w-3.5 !h-3.5" /> }.into_any()
     } else {
         view! { <IconCircleCheck class="!w-3.5 !h-3.5" /> }.into_any()
+    }
+}
+
+pub fn running_spine_dot_node() -> impl IntoView {
+    view! {
+        <span
+            class="mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-live-bg shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--live)_34%,transparent)] flex-none"
+            aria-hidden="true"
+        >
+            <span class="w-[7px] h-[7px] rounded-full bg-live motion-safe:animate-live-pulse"></span>
+        </span>
     }
 }
 

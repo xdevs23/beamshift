@@ -11,4 +11,4 @@ pub use registry::{
     read_live_vm_entries, scan_live_vm_entries, try_is_vm_running, vm_data_dir,
 };
 pub use stop::{VmStopError, VmStopOutcome, stop_vm_async, stop_vm_sync};
-pub use toolchain::{VmHostFiles, VmLauncherCommand, VmToolchain};
+pub use toolchain::{VmHostFile, VmLauncherCommand, VmToolchain};

@@ -5,8 +5,8 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use beamshift_daemon_protocol::protocol::DaemonErrorWire;
-use beamshift_pty::PtyError;
+use beamshift_daemon_protocol::protocol::{DaemonErrorWire, InvalidHostFileReasonWire};
+use beamshift_pty::{InvalidHostFileReason, PtyError};
 
 #[derive(Debug)]
 pub enum DaemonError {
@@ -102,6 +102,21 @@ pub fn pty_error_to_wire(err: &PtyError) -> DaemonErrorWire {
         PtyError::DuplicateTabId { id } => DaemonErrorWire::DuplicateTabId { tab_id: id.clone() },
         PtyError::OpenCancelled { id } => DaemonErrorWire::OpenCancelled { tab_id: id.clone() },
         PtyError::ShuttingDown => DaemonErrorWire::ShuttingDown,
+        PtyError::InvalidHostFile { env_var, reason } => DaemonErrorWire::InvalidHostFile {
+            env_var: env_var.clone(),
+            reason: match reason {
+                InvalidHostFileReason::InvalidEnvVarName => {
+                    InvalidHostFileReasonWire::InvalidEnvVarName
+                }
+                InvalidHostFileReason::DuplicateEnvVar => {
+                    InvalidHostFileReasonWire::DuplicateEnvVar
+                }
+                InvalidHostFileReason::EmptyPath => InvalidHostFileReasonWire::EmptyPath,
+                InvalidHostFileReason::PathContainsNul => {
+                    InvalidHostFileReasonWire::PathContainsNul
+                }
+            },
+        },
         PtyError::SpawnCommand { .. } | PtyError::StopVm { .. } => DaemonErrorWire::CommandFailed {
             message: err.to_string(),
         },

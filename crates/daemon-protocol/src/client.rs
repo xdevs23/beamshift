@@ -5,10 +5,13 @@ mod error;
 mod spawn;
 mod tab_stream;
 
+use std::borrow::Borrow;
 use std::env;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
+use beamshift_actor::lock_unpoison;
 use beamshift_contracts::ClipboardOp;
 use beamshift_core::host_command::{HostCommandDecision, HostCommandId};
 use beamshift_core::project::ProjectId;
@@ -18,12 +21,13 @@ use tokio::time::timeout;
 
 pub use attachment::{AttachmentUpdate, DaemonEvent, ServerAttachment, ServerEventStream};
 pub use error::{DaemonClientError, DaemonExchangeStage};
-pub use tab_stream::{TabStreamReader, TabStreamWriter, TabSubscription};
+pub use tab_stream::{TabStreamMessage, TabStreamReader, TabStreamWriter, TabSubscription};
 
 use crate::frame::{FrameError, FrameReader, FrameWriter};
 use crate::protocol::{
-    ClientHello, DAEMON_PROTOCOL_VERSION, INPUT_CHUNK_BYTES, RpcRequest, RpcResponse,
-    SubscribeTabInit, VmToolchainWire,
+    ClientHello, DaemonCapabilities, DaemonCapability, HostFileWire, INPUT_CHUNK_BYTES,
+    LEGACY_WIRE_COMPAT_VERSION, RpcRequest, RpcResponse, SubscribeTabInit, VmToolchainWire,
+    encode_open_tab_host_files,
 };
 use crate::run_dir::RunDirectory;
 
@@ -31,18 +35,12 @@ const DAEMON_BINARY_NAME: &str = "beamshift-daemon";
 const QUICK_EXCHANGE_LIMIT: Duration = Duration::from_secs(5);
 const EXTERNAL_TOOL_REPLY_LIMIT: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, Default)]
-pub struct TabHostFiles {
-    pub clipboard: Option<PathBuf>,
-    pub mcp: Option<PathBuf>,
-    pub agentd: Option<PathBuf>,
-}
-
 pub struct DaemonClient {
     data_dir: PathBuf,
     run_dir: RunDirectory,
     daemon_bin: PathBuf,
     toolchain: VmToolchainWire,
+    capabilities: Mutex<DaemonCapabilities>,
 }
 
 impl DaemonClient {
@@ -56,9 +54,32 @@ impl DaemonClient {
             data_dir,
             daemon_bin,
             toolchain,
+            capabilities: Mutex::new(DaemonCapabilities::legacy_baseline()),
         };
         client.ensure_running().await?;
         Ok(client)
+    }
+
+    #[must_use]
+    pub fn capabilities(&self) -> DaemonCapabilities {
+        lock_unpoison(&self.capabilities).clone()
+    }
+
+    #[must_use]
+    pub fn supports(&self, cap: impl Borrow<DaemonCapability>) -> bool {
+        lock_unpoison(&self.capabilities).supports(cap.borrow())
+    }
+
+    pub(super) fn record_capabilities(&self, capabilities: DaemonCapabilities) {
+        *lock_unpoison(&self.capabilities) = capabilities;
+    }
+
+    fn require_capability(&self, cap: DaemonCapability) -> Result<(), DaemonClientError> {
+        if self.supports(&cap) {
+            Ok(())
+        } else {
+            Err(DaemonClientError::UnsupportedCapability(cap))
+        }
     }
 
     pub async fn ensure_running(&self) -> Result<(), DaemonClientError> {
@@ -80,6 +101,7 @@ impl DaemonClient {
         &self,
         project_id: Option<&ProjectId>,
     ) -> Result<Vec<TabMeta>, DaemonClientError> {
+        self.require_capability(DaemonCapability::Tabs)?;
         let request = RpcRequest::ListTabs {
             project_id: project_id.map(|id| id.as_str().to_owned()),
         };
@@ -90,6 +112,7 @@ impl DaemonClient {
     }
 
     pub async fn get_tab(&self, tab_id: &TabId) -> Result<Option<TabMeta>, DaemonClientError> {
+        self.require_capability(DaemonCapability::Tabs)?;
         let request = RpcRequest::GetTab {
             tab_id: tab_id.as_str().to_owned(),
         };
@@ -104,16 +127,26 @@ impl DaemonClient {
         tab_id: TabId,
         spec: LaunchSpec,
         size: TerminalSize,
-        host_files: TabHostFiles,
+        host_files: Vec<HostFileWire>,
     ) -> Result<TabMeta, DaemonClientError> {
+        self.require_capability(DaemonCapability::Tabs)?;
+        if matches!(
+            spec,
+            LaunchSpec::LaunchVm { .. } | LaunchSpec::AttachVm { .. }
+        ) {
+            self.require_capability(DaemonCapability::VmLaunch)?;
+        }
+        let capabilities = self.capabilities();
+        let (wire_host_files, legacy) = encode_open_tab_host_files(host_files, &capabilities);
         let request = RpcRequest::OpenTab {
             tab_id: tab_id.into_inner(),
             spec: Box::new(spec.into()),
             cols: size.cols(),
             rows: size.rows(),
-            clipboard_host_file: host_files.clipboard,
-            mcp_host_file: host_files.mcp,
-            agentd_host_file: host_files.agentd,
+            host_files: wire_host_files,
+            clipboard_host_file: legacy.clipboard,
+            mcp_host_file: legacy.mcp,
+            agentd_host_file: legacy.agentd,
             toolchain: Box::new(self.toolchain.clone()),
         };
         match self.call(request).await? {
@@ -123,6 +156,7 @@ impl DaemonClient {
     }
 
     pub async fn close_tab(&self, tab_id: &TabId) -> Result<bool, DaemonClientError> {
+        self.require_capability(DaemonCapability::Tabs)?;
         let request = RpcRequest::CloseTab {
             tab_id: tab_id.as_str().to_owned(),
         };
@@ -133,6 +167,7 @@ impl DaemonClient {
     }
 
     pub async fn write_input(&self, tab_id: &TabId, bytes: &[u8]) -> Result<(), DaemonClientError> {
+        self.require_capability(DaemonCapability::Tabs)?;
         for chunk in bytes.chunks(INPUT_CHUNK_BYTES) {
             self.call_for_unit(RpcRequest::WriteInput {
                 tab_id: tab_id.as_str().to_owned(),
@@ -148,6 +183,7 @@ impl DaemonClient {
         tab_id: &TabId,
         size: TerminalSize,
     ) -> Result<(), DaemonClientError> {
+        self.require_capability(DaemonCapability::Tabs)?;
         self.call_for_unit(RpcRequest::Resize {
             tab_id: tab_id.as_str().to_owned(),
             cols: size.cols(),
@@ -157,6 +193,7 @@ impl DaemonClient {
     }
 
     pub async fn scroll(&self, tab_id: &TabId, delta_lines: i32) -> Result<(), DaemonClientError> {
+        self.require_capability(DaemonCapability::TabScroll)?;
         self.call_for_unit(RpcRequest::Scroll {
             tab_id: tab_id.as_str().to_owned(),
             delta_lines,
@@ -165,6 +202,7 @@ impl DaemonClient {
     }
 
     pub async fn stop_vm(&self, vm_id: &str) -> Result<(), DaemonClientError> {
+        self.require_capability(DaemonCapability::StopVm)?;
         self.call_for_unit(RpcRequest::StopVm {
             vm_id: vm_id.to_owned(),
             manager_bin: self.toolchain.manager_bin.clone(),
@@ -178,6 +216,7 @@ impl DaemonClient {
         request_id: String,
         op: ClipboardOp,
     ) -> Result<usize, DaemonClientError> {
+        self.require_capability(DaemonCapability::ClipboardBridge)?;
         let request = RpcRequest::SendClipboardRequest {
             tab_id: tab_id.as_str().to_owned(),
             request_id,
@@ -194,6 +233,7 @@ impl DaemonClient {
         id: &HostCommandId,
         decision: HostCommandDecision,
     ) -> Result<bool, DaemonClientError> {
+        self.require_capability(DaemonCapability::HostCommands)?;
         let request = RpcRequest::ResolveHostCommand {
             id: id.as_str().to_owned(),
             decision: decision.into(),
@@ -208,6 +248,7 @@ impl DaemonClient {
         &self,
         tab_id: &TabId,
     ) -> Result<Option<TabSubscription>, DaemonClientError> {
+        self.require_capability(DaemonCapability::Tabs)?;
         let stream = self
             .open_connection(&ClientHello::SubscribeTab {
                 tab_id: tab_id.as_str().to_owned(),
@@ -223,6 +264,11 @@ impl DaemonClient {
             })),
             Some(SubscribeTabInit::NotFound) => Ok(None),
             Some(SubscribeTabInit::Error(error)) => Err(DaemonClientError::Daemon(error)),
+            Some(other @ SubscribeTabInit::Unknown { .. }) => {
+                Err(DaemonClientError::UnexpectedSubscribeReply {
+                    reply: Box::new(other),
+                })
+            }
             None => Err(DaemonClientError::ClosedWithoutReply),
         }
     }
@@ -233,32 +279,33 @@ impl DaemonClient {
     ) -> Result<ServerAttachment, DaemonClientError> {
         let stream = self
             .open_connection(&ClientHello::AttachServer {
-                protocol_version: DAEMON_PROTOCOL_VERSION,
+                protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
                 server_id: server_id.to_owned(),
                 toolchain: self.toolchain.clone(),
             })
             .await?;
-        within(
+        let attachment = within(
             DaemonExchangeStage::AwaitReply,
             QUICK_EXCHANGE_LIMIT,
             ServerAttachment::accept_welcome(FrameReader::new(stream)),
         )
-        .await
+        .await?;
+        self.record_capabilities(attachment.capabilities.clone());
+        Ok(attachment)
     }
 
     async fn ping(&self) -> Result<(), DaemonClientError> {
         match self.call(RpcRequest::Ping).await? {
             RpcResponse::Pong {
-                protocol_version: DAEMON_PROTOCOL_VERSION,
-                ..
-            } => Ok(()),
-            RpcResponse::Pong {
                 protocol_version,
                 daemon_pid,
-            } => Err(DaemonClientError::ProtocolMismatch {
-                daemon_protocol_version: protocol_version,
-                daemon_pid,
-            }),
+                capabilities,
+            } => {
+                let negotiated =
+                    DaemonCapabilities::from_handshake(capabilities, protocol_version, daemon_pid)?;
+                self.record_capabilities(negotiated);
+                Ok(())
+            }
             other => Err(unexpected_reply(other)),
         }
     }
@@ -336,7 +383,8 @@ fn reply_limit(request: &RpcRequest) -> Duration {
         | RpcRequest::Resize { .. }
         | RpcRequest::Scroll { .. }
         | RpcRequest::SendClipboardRequest { .. }
-        | RpcRequest::ResolveHostCommand { .. } => QUICK_EXCHANGE_LIMIT,
+        | RpcRequest::ResolveHostCommand { .. }
+        | RpcRequest::Unknown { .. } => QUICK_EXCHANGE_LIMIT,
     }
 }
 

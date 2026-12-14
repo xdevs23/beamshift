@@ -8,9 +8,10 @@ use beamshift_core::host_command::HostCommandId;
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{TabId, TerminalBackend, TerminalSize};
 use beamshift_daemon_protocol::protocol::{
-    DAEMON_PROTOCOL_VERSION, DaemonErrorWire, RpcRequest, RpcResponse, TabMetaWire,
+    DaemonCapabilities, DaemonErrorWire, LEGACY_WIRE_COMPAT_VERSION, RpcRequest, RpcResponse,
+    TabMetaWire, resolve_open_tab_host_files,
 };
-use beamshift_isolated_vm::VmHostFiles;
+use beamshift_isolated_vm::VmHostFile;
 use beamshift_pty::PtyError;
 use tokio::task;
 use tracing::warn;
@@ -22,8 +23,9 @@ pub async fn answer(context: &DaemonContext, request: RpcRequest) -> RpcResponse
     let pty = &context.pty;
     match request {
         RpcRequest::Ping => RpcResponse::Pong {
-            protocol_version: DAEMON_PROTOCOL_VERSION,
+            protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
             daemon_pid: process::id(),
+            capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
         },
         RpcRequest::ListTabs { project_id } => respond(
             pty.list_tabs(project_id.map(ProjectId::new).as_ref()),
@@ -37,6 +39,7 @@ pub async fn answer(context: &DaemonContext, request: RpcRequest) -> RpcResponse
             spec,
             cols,
             rows,
+            host_files,
             clipboard_host_file,
             mcp_host_file,
             agentd_host_file,
@@ -46,6 +49,18 @@ pub async fn answer(context: &DaemonContext, request: RpcRequest) -> RpcResponse
                 return RpcResponse::Failed(DaemonErrorWire::InvalidTerminalSize { cols, rows });
             };
             let toolchain = context.vm_toolchain(*toolchain);
+            let vm_host_files: Vec<VmHostFile> = resolve_open_tab_host_files(
+                host_files,
+                clipboard_host_file,
+                mcp_host_file,
+                agentd_host_file,
+            )
+            .into_iter()
+            .map(|file| VmHostFile {
+                env_var: file.env_var,
+                path: file.path,
+            })
+            .collect();
             let pty = Arc::clone(pty);
             respond_blocking(
                 move || {
@@ -53,11 +68,7 @@ pub async fn answer(context: &DaemonContext, request: RpcRequest) -> RpcResponse
                         TabId::new(tab_id),
                         (*spec).into(),
                         size,
-                        VmHostFiles {
-                            clipboard: clipboard_host_file.as_deref(),
-                            mcp: mcp_host_file.as_deref(),
-                            agentd: agentd_host_file.as_deref(),
-                        },
+                        &vm_host_files,
                         &toolchain,
                     )
                 },
@@ -98,6 +109,9 @@ pub async fn answer(context: &DaemonContext, request: RpcRequest) -> RpcResponse
         RpcRequest::ResolveHostCommand { id, decision } => RpcResponse::Resolved(
             HostCommandId::new(&id).is_ok_and(|id| context.hostdo.resolve(&id, decision.into())),
         ),
+        RpcRequest::Unknown { variant } => {
+            RpcResponse::Failed(DaemonErrorWire::Unsupported { operation: variant })
+        }
     }
 }
 

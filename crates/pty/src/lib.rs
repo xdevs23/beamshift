@@ -7,6 +7,8 @@ mod host_memory;
 mod osc52;
 mod runtime_tabs;
 mod scrollback;
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -32,15 +34,14 @@ use beamshift_core::terminal::{
     TerminalBackend, TerminalSize,
 };
 use beamshift_isolated_vm::{
-    VmHostFiles, VmStopOutcome, VmToolchain, is_vm_handed_off, live_vm_ids_for_project,
-    stop_vm_sync,
+    VmHostFile, VmStopOutcome, VmToolchain, is_vm_handed_off, live_vm_ids_for_project, stop_vm_sync,
 };
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{Notify, broadcast, watch};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-pub use error::PtyError;
+pub use error::{InvalidHostFileReason, PtyError};
 use grid::{GridDimensions, capture_frame};
 use host_memory::HostMemoryMonitor;
 pub use osc52::ClipboardStoreUpdate;
@@ -60,6 +61,8 @@ const BOOT_HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(500);
 // Brief grace window after `<vmDir>/handed-off` appears so launcher.sh sets HANDOFF=1 and
 // execs isolated-vm-attach before a detached tab terminates the attach client.
 const BOOT_HANDOFF_DETACH_GRACE: Duration = Duration::from_millis(250);
+const HOST_FILE_ENV_PREFIX: &str = "BEAMSHIFT_";
+const HOST_FILE_ENV_SUFFIX: &str = "_HOST_FILE";
 
 pub struct PtyRuntime {
     toolchain: Mutex<VmToolchain>,
@@ -139,7 +142,7 @@ impl PtyRuntime {
         tab_id: TabId,
         spec: LaunchSpec,
         size: TerminalSize,
-        host_files: VmHostFiles<'_>,
+        host_files: &[VmHostFile],
         toolchain: &VmToolchain,
     ) -> Result<TabMeta, PtyError> {
         let reservation = self.reserve_opening(tab_id)?;
@@ -160,7 +163,7 @@ impl PtyRuntime {
         reservation: OpeningReservation<'_>,
         spec: LaunchSpec,
         size: TerminalSize,
-        host_files: VmHostFiles<'_>,
+        host_files: &[VmHostFile],
         toolchain: &VmToolchain,
     ) -> Result<TabMeta, PtyError> {
         let tab_id = reservation.tab_id().clone();
@@ -353,9 +356,10 @@ impl PtyRuntime {
 
     fn build_command(
         spec: &LaunchSpec,
-        host_files: VmHostFiles<'_>,
+        host_files: &[VmHostFile],
         toolchain: &VmToolchain,
     ) -> Result<(CommandBuilder, String), PtyError> {
+        validate_host_files(host_files)?;
         match spec {
             LaunchSpec::LaunchVm {
                 workdir,
@@ -377,14 +381,8 @@ impl PtyRuntime {
                 cmd.cwd(workdir);
                 cmd.env("TERM", "xterm-256color");
                 cmd.env("COLORTERM", "truecolor");
-                if let Some(file_path) = host_files.clipboard {
-                    cmd.env("BEAMSHIFT_CLIPBOARD_HOST_FILE", file_path);
-                }
-                if let Some(file_path) = host_files.mcp {
-                    cmd.env("BEAMSHIFT_MCP_HOST_FILE", file_path);
-                }
-                if let Some(file_path) = host_files.agentd {
-                    cmd.env("BEAMSHIFT_AGENTD_HOST_FILE", file_path);
+                for host_file in host_files {
+                    cmd.env(&host_file.env_var, &host_file.path);
                 }
                 if let Some(repo_dir) = git_repo_dir.as_ref() {
                     cmd.env("BEAMSHIFT_GIT_REPO_DIR", repo_dir);
@@ -423,7 +421,7 @@ impl PtyRuntime {
         &self,
         tab_id: &TabId,
         spec: &LaunchSpec,
-        host_files: VmHostFiles<'_>,
+        host_files: &[VmHostFile],
         toolchain: &VmToolchain,
     ) -> Result<(CommandBuilder, String), PtyError> {
         if let (LaunchSpec::AttachVm { vm_id, .. }, Some(cb)) = (spec, self.clipboard.as_ref()) {
@@ -485,22 +483,8 @@ impl TerminalBackend for PtyRuntime {
 
     fn open_tab(&self, spec: LaunchSpec, size: TerminalSize) -> Result<TabMeta, Self::Error> {
         let reservation = self.reserve_opening(TabId::new(Uuid::new_v4().to_string()))?;
-        let clipboard_host_file = match (&spec, self.clipboard.as_ref()) {
-            (LaunchSpec::LaunchVm { .. }, Some(cb)) => cb.provision_tab(reservation.tab_id()),
-            _ => None,
-        };
         let toolchain = lock_unpoison(&self.toolchain).clone();
-        self.open_reserved_tab(
-            reservation,
-            spec,
-            size,
-            VmHostFiles {
-                clipboard: clipboard_host_file.as_deref(),
-                mcp: None,
-                agentd: None,
-            },
-            &toolchain,
-        )
+        self.open_reserved_tab(reservation, spec, size, &[], &toolchain)
     }
 
     fn close_tab(&self, id: &TabId) -> Result<bool, Self::Error> {
@@ -1147,6 +1131,47 @@ fn sorted_tab_metas(handles: &[Arc<SessionHandle>]) -> Vec<TabMeta> {
             .then_with(|| left.id.cmp(&right.id))
     });
     metas
+}
+
+fn is_valid_host_file_env_var(env_var: &str) -> bool {
+    let Some(middle) = env_var
+        .strip_prefix(HOST_FILE_ENV_PREFIX)
+        .and_then(|rest| rest.strip_suffix(HOST_FILE_ENV_SUFFIX))
+    else {
+        return false;
+    };
+    !middle.is_empty()
+        && middle.split('_').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        })
+}
+
+fn validate_host_files(host_files: &[VmHostFile]) -> Result<(), PtyError> {
+    let mut seen = HashSet::with_capacity(host_files.len());
+    for host_file in host_files {
+        let env_var = host_file.env_var.as_str();
+        let invalid = if !is_valid_host_file_env_var(env_var) {
+            Some(InvalidHostFileReason::InvalidEnvVarName)
+        } else if !seen.insert(env_var) {
+            Some(InvalidHostFileReason::DuplicateEnvVar)
+        } else if host_file.path.as_os_str().is_empty() {
+            Some(InvalidHostFileReason::EmptyPath)
+        } else if host_file.path.as_os_str().as_encoded_bytes().contains(&0) {
+            Some(InvalidHostFileReason::PathContainsNul)
+        } else {
+            None
+        };
+        if let Some(reason) = invalid {
+            return Err(PtyError::InvalidHostFile {
+                env_var: host_file.env_var.clone(),
+                reason,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn unix_millis_now() -> Result<i64, PtyError> {

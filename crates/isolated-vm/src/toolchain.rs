@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VmHostFiles<'a> {
-    pub clipboard: Option<&'a Path>,
-    pub mcp: Option<&'a Path>,
-    pub agentd: Option<&'a Path>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmHostFile {
+    pub env_var: String,
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Clone)]

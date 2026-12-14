@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use beamshift_daemon_protocol::frame::{FrameError, FrameReader, FrameWriter};
 use beamshift_daemon_protocol::protocol::{
-    DAEMON_PROTOCOL_VERSION, HostCommandRequestWire, ServerEvent, TabMetaWire, VmToolchainWire,
+    DaemonCapabilities, HostCommandRequestWire, LEGACY_WIRE_COMPAT_VERSION, ServerEvent,
+    TabMetaWire, VmToolchainWire,
 };
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
@@ -20,7 +21,7 @@ const REPLACED_NOTICE_TIMEOUT: Duration = Duration::from_secs(1);
 const SHUTDOWN_FLUSH_LIMIT: Duration = Duration::from_secs(1);
 
 pub struct AttachRequest {
-    pub protocol_version: u32,
+    pub protocol_version: Option<u32>,
     pub server_id: String,
     pub toolchain: VmToolchainWire,
 }
@@ -32,14 +33,17 @@ pub async fn serve(
     mut writer: FrameWriter<OwnedWriteHalf>,
     shutdown: &CancellationToken,
 ) -> Result<(), FrameError> {
-    if request.protocol_version != DAEMON_PROTOCOL_VERSION {
+    if let Some(version) = request.protocol_version
+        && version < LEGACY_WIRE_COMPAT_VERSION
+    {
         warn!(
-            server_protocol_version = request.protocol_version,
-            "refusing a server that speaks another protocol version"
+            server_protocol_version = version,
+            min_protocol_version = LEGACY_WIRE_COMPAT_VERSION,
+            "refusing server with unsupported legacy protocol version"
         );
         return writer
             .write(&ServerEvent::ProtocolMismatch {
-                daemon_protocol_version: DAEMON_PROTOCOL_VERSION,
+                daemon_protocol_version: LEGACY_WIRE_COMPAT_VERSION,
                 daemon_pid: process::id(),
             })
             .await;
@@ -125,8 +129,9 @@ impl AttachedSession<'_> {
         pty.update_toolchain(self.context.vm_toolchain(toolchain));
         let (live_tabs, background_boots) = pty.snapshot_attach_tabs();
         ServerEvent::Welcome {
-            protocol_version: DAEMON_PROTOCOL_VERSION,
+            protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
             daemon_pid: process::id(),
+            capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
             live_tabs: live_tabs.into_iter().map(TabMetaWire::from).collect(),
             background_boots: background_boots
                 .into_iter()
@@ -193,4 +198,132 @@ async fn expire_after_shutdown(shutdown: &CancellationToken) {
 async fn expire_after_replacement(replaced: &CancellationToken) {
     replaced.cancelled().await;
     sleep(REPLACED_NOTICE_TIMEOUT).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
+    use beamshift_daemon_protocol::frame::{FrameError, FrameReader, FrameWriter};
+    use beamshift_daemon_protocol::protocol::{
+        DaemonCapabilities, LEGACY_WIRE_COMPAT_VERSION, ServerEvent, VmToolchainWire,
+    };
+    use tokio::net::UnixStream;
+    use tokio::task::JoinHandle;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{AttachRequest, serve};
+    use crate::context::DaemonContext;
+
+    struct TestAttachClient {
+        reader: FrameReader<UnixStream>,
+        task: JoinHandle<Result<(), FrameError>>,
+    }
+
+    fn sample_toolchain() -> VmToolchainWire {
+        VmToolchainWire {
+            agentic_vm_flake: None,
+            vm_flake_attr: None,
+            launcher_bin: None,
+            attach_bin: None,
+            manager_bin: None,
+            nix_bin: PathBuf::from("nix"),
+        }
+    }
+
+    fn spawn_attach(
+        context: &Arc<DaemonContext>,
+        protocol_version: Option<u32>,
+        server_id: &str,
+        shutdown: &CancellationToken,
+    ) -> Result<TestAttachClient, Box<dyn Error>> {
+        let (server_stream, client_stream) = UnixStream::pair()?;
+        let (read_half, write_half) = server_stream.into_split();
+        let context = Arc::clone(context);
+        let shutdown = shutdown.clone();
+        let server_id = server_id.to_owned();
+        let task = tokio::spawn(async move {
+            serve(
+                &context,
+                AttachRequest {
+                    protocol_version,
+                    server_id,
+                    toolchain: sample_toolchain(),
+                },
+                FrameReader::new(read_half),
+                FrameWriter::new(write_half),
+                &shutdown,
+            )
+            .await
+        });
+        Ok(TestAttachClient {
+            reader: FrameReader::new(client_stream),
+            task,
+        })
+    }
+
+    #[tokio::test]
+    async fn pre_v5_attach_receives_protocol_mismatch_without_replacing_live_server()
+    -> Result<(), Box<dyn Error>> {
+        let context = Arc::new(DaemonContext::new(PathBuf::from("/tmp/hostdo.sock")));
+        let shutdown = CancellationToken::new();
+
+        let mut live = spawn_attach(
+            &context,
+            Some(LEGACY_WIRE_COMPAT_VERSION),
+            "live-srv",
+            &shutdown,
+        )?;
+        let Some(ServerEvent::Welcome {
+            protocol_version,
+            capabilities,
+            ..
+        }) = live.reader.read::<ServerEvent>().await?
+        else {
+            return Err("expected Welcome for v5 server".into());
+        };
+        assert_eq!(protocol_version, Some(LEGACY_WIRE_COMPAT_VERSION));
+        assert_eq!(
+            capabilities,
+            Some(DaemonCapabilities::current_daemon().to_wire())
+        );
+
+        let mut old = spawn_attach(&context, Some(4), "old-srv", &shutdown)?;
+        old.task.await??;
+        assert_eq!(
+            old.reader.read::<ServerEvent>().await?,
+            Some(ServerEvent::ProtocolMismatch {
+                daemon_protocol_version: LEGACY_WIRE_COMPAT_VERSION,
+                daemon_pid: std::process::id(),
+            })
+        );
+        assert_eq!(old.reader.read::<ServerEvent>().await?, None);
+
+        context.relay.publish(ChangeSignal::new(ChangeTopic::Tabs));
+        assert_eq!(
+            live.reader.read::<ServerEvent>().await?,
+            Some(ServerEvent::TabsChanged)
+        );
+
+        let mut future = spawn_attach(&context, None, "future-srv", &shutdown)?;
+        let Some(ServerEvent::Welcome {
+            protocol_version, ..
+        }) = future.reader.read::<ServerEvent>().await?
+        else {
+            return Err("expected Welcome for capability-only server".into());
+        };
+        assert_eq!(protocol_version, Some(LEGACY_WIRE_COMPAT_VERSION));
+        assert_eq!(
+            live.reader.read::<ServerEvent>().await?,
+            Some(ServerEvent::Replaced)
+        );
+
+        shutdown.cancel();
+        live.task.await??;
+        future.task.await??;
+        Ok(())
+    }
 }

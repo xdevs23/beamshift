@@ -9,7 +9,7 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, warn};
 
 use super::{DaemonClient, DaemonClientError, DaemonExchangeStage};
-use crate::protocol::{DAEMON_PROTOCOL_VERSION, DaemonReady};
+use crate::protocol::{DaemonCapabilities, DaemonReady};
 
 const READINESS_WAIT: Duration = Duration::from_secs(10);
 const EXIT_WAIT: Duration = Duration::from_secs(5);
@@ -61,39 +61,36 @@ pub(super) async fn start_daemon(client: &DaemonClient) -> Result<(), DaemonClie
         },
         None => None,
     };
-    match announced {
-        Some(DaemonReady {
-            protocol_version: DAEMON_PROTOCOL_VERSION,
-            ..
-        }) => Ok(()),
-        Some(DaemonReady {
-            protocol_version,
-            daemon_pid,
-        }) => Err(DaemonClientError::ProtocolMismatch {
-            daemon_protocol_version: protocol_version,
-            daemon_pid,
-        }),
-        None => {
-            let status = match timeout(EXIT_WAIT, child.wait()).await {
-                Ok(waited) => waited.map_err(|source| DaemonClientError::WaitForExit { source })?,
-                Err(_) => {
-                    return Err(abandon_wedged_daemon(
-                        &mut child,
-                        DaemonExchangeStage::SpawnExit,
-                        EXIT_WAIT,
-                    )
-                    .await);
-                }
-            };
-            timeout(CONCURRENT_START_WAIT, ping_until_answered(client))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(DaemonClientError::ExitedBeforeReady {
-                        status,
-                        log_path: run_dir.log_path(),
-                    })
+    if let Some(DaemonReady {
+        protocol_version,
+        daemon_pid,
+        capabilities,
+    }) = announced
+    {
+        let negotiated =
+            DaemonCapabilities::from_handshake(capabilities, protocol_version, daemon_pid)?;
+        client.record_capabilities(negotiated);
+        Ok(())
+    } else {
+        let status = match timeout(EXIT_WAIT, child.wait()).await {
+            Ok(waited) => waited.map_err(|source| DaemonClientError::WaitForExit { source })?,
+            Err(_) => {
+                return Err(abandon_wedged_daemon(
+                    &mut child,
+                    DaemonExchangeStage::SpawnExit,
+                    EXIT_WAIT,
+                )
+                .await);
+            }
+        };
+        timeout(CONCURRENT_START_WAIT, ping_until_answered(client))
+            .await
+            .unwrap_or_else(|_| {
+                Err(DaemonClientError::ExitedBeforeReady {
+                    status,
+                    log_path: run_dir.log_path(),
                 })
-        }
+            })
     }
 }
 

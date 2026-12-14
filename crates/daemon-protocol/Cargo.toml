@@ -6,14 +6,19 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+beamshift-actor.workspace = true
 beamshift-contracts.workspace = true
 beamshift-core.workspace = true
+beamshift-guest-wire.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

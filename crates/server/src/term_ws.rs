@@ -10,9 +10,10 @@ use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{TermClientMessage, TermServerMessage};
 use beamshift_core::terminal::TabId;
 use beamshift_daemon_protocol::client::{
-    DaemonClientError, TabStreamReader, TabStreamWriter, TabSubscription,
+    DaemonClient, DaemonClientError, TabStreamMessage, TabStreamReader, TabStreamWriter,
+    TabSubscription,
 };
-use beamshift_daemon_protocol::protocol::{TabStreamInbound, TabStreamOutbound};
+use beamshift_daemon_protocol::protocol::{DaemonCapability, TabStreamInbound};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio_util::sync::CancellationToken;
@@ -58,7 +59,7 @@ async fn serve_terminal(
 
     let stop = context.shutdown.child_token();
     let to_daemon = async {
-        pump_browser_to_daemon(stream, writer, &tab_id, &stop).await;
+        pump_browser_to_daemon(stream, writer, &context.daemon, &tab_id, &stop).await;
         stop.cancel();
     };
     let to_browser = async {
@@ -77,6 +78,7 @@ async fn serve_terminal(
 async fn pump_browser_to_daemon(
     mut stream: SplitStream<WebSocket>,
     mut terminal: TabStreamWriter,
+    daemon: &DaemonClient,
     tab_id: &TabId,
     stop: &CancellationToken,
 ) {
@@ -100,7 +102,7 @@ async fn pump_browser_to_daemon(
         };
         let sent = tokio::select! {
             () = stop.cancelled() => return,
-            sent = forward_client_message(&mut terminal, message) => sent,
+            sent = forward_client_message(&mut terminal, daemon, tab_id, message) => sent,
         };
         if let Err(err) = sent {
             warn!(tab = %tab_id, error = &err as &dyn Error, "failed to forward terminal input");
@@ -122,8 +124,8 @@ async fn pump_daemon_to_browser(
             outbound = terminal.next() => outbound,
         };
         let message = match outbound {
-            Ok(Some(TabStreamOutbound::Term(message))) => message,
-            Ok(Some(TabStreamOutbound::ClipboardCopy { text })) => {
+            Ok(Some(TabStreamMessage::Term(message))) => message,
+            Ok(Some(TabStreamMessage::ClipboardCopy { text })) => {
                 TermServerMessage::ClipboardCopy { text }
             }
             Ok(None) => return,
@@ -147,6 +149,8 @@ async fn pump_daemon_to_browser(
 
 async fn forward_client_message(
     terminal: &mut TabStreamWriter,
+    daemon: &DaemonClient,
+    tab_id: &TabId,
     message: TermClientMessage,
 ) -> Result<(), DaemonClientError> {
     match message {
@@ -160,6 +164,13 @@ async fn forward_client_message(
                 .await
         }
         TermClientMessage::Scroll { delta } => {
+            if !daemon.supports(DaemonCapability::TabScroll) {
+                debug!(
+                    tab = %tab_id,
+                    "ignoring terminal scroll because daemon does not support tab_scroll"
+                );
+                return Ok(());
+            }
             terminal.send(&TabStreamInbound::Scroll { delta }).await
         }
     }

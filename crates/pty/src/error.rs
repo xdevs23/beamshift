@@ -5,23 +5,67 @@ use std::fmt;
 use std::io;
 use std::time::SystemTimeError;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidHostFileReason {
+    InvalidEnvVarName,
+    DuplicateEnvVar,
+    EmptyPath,
+    PathContainsNul,
+}
+
 #[derive(Debug)]
 pub enum PtyError {
-    ToolchainNotConfigured { tool: &'static str },
-    OpenPty { detail: String },
-    SpawnCommand { command: String, detail: String },
-    CloneReader { detail: String },
-    TakeWriter { detail: String },
-    SpawnWriter { source: io::Error },
-    TabNotFound { id: String },
-    DuplicateTabId { id: String },
-    OpenCancelled { id: String },
+    ToolchainNotConfigured {
+        tool: &'static str,
+    },
+    InvalidHostFile {
+        env_var: String,
+        reason: InvalidHostFileReason,
+    },
+    OpenPty {
+        detail: String,
+    },
+    SpawnCommand {
+        command: String,
+        detail: String,
+    },
+    CloneReader {
+        detail: String,
+    },
+    TakeWriter {
+        detail: String,
+    },
+    SpawnWriter {
+        source: io::Error,
+    },
+    TabNotFound {
+        id: String,
+    },
+    DuplicateTabId {
+        id: String,
+    },
+    OpenCancelled {
+        id: String,
+    },
     ShuttingDown,
-    WriteInput { id: String, source: io::Error },
-    Resize { id: String, detail: String },
-    StopVm { vm_id: String, detail: String },
-    Clock { source: SystemTimeError },
-    InvalidTimestamp { raw: u128 },
+    WriteInput {
+        id: String,
+        source: io::Error,
+    },
+    Resize {
+        id: String,
+        detail: String,
+    },
+    StopVm {
+        vm_id: String,
+        detail: String,
+    },
+    Clock {
+        source: SystemTimeError,
+    },
+    InvalidTimestamp {
+        raw: u128,
+    },
 }
 
 impl fmt::Display for PtyError {
@@ -30,6 +74,24 @@ impl fmt::Display for PtyError {
             Self::ToolchainNotConfigured { tool } => {
                 write!(formatter, "{tool} is not configured for this server")
             }
+            Self::InvalidHostFile { env_var, reason } => match reason {
+                InvalidHostFileReason::InvalidEnvVarName => write!(
+                    formatter,
+                    "host file environment variable {env_var:?} must match BEAMSHIFT_<NAME>_HOST_FILE"
+                ),
+                InvalidHostFileReason::DuplicateEnvVar => write!(
+                    formatter,
+                    "duplicate host file environment variable {env_var:?}"
+                ),
+                InvalidHostFileReason::EmptyPath => write!(
+                    formatter,
+                    "host file path for {env_var:?} must not be empty"
+                ),
+                InvalidHostFileReason::PathContainsNul => write!(
+                    formatter,
+                    "host file path for {env_var:?} must not contain NUL"
+                ),
+            },
             Self::OpenPty { detail } => write!(formatter, "failed to open PTY: {detail}"),
             Self::SpawnCommand { command, detail } => {
                 write!(formatter, "failed to start {command}: {detail}")
@@ -70,6 +132,7 @@ impl Error for PtyError {
             Self::WriteInput { source, .. } | Self::SpawnWriter { source } => Some(source),
             Self::Clock { source } => Some(source),
             Self::ToolchainNotConfigured { .. }
+            | Self::InvalidHostFile { .. }
             | Self::OpenPty { .. }
             | Self::SpawnCommand { .. }
             | Self::CloneReader { .. }

@@ -91,6 +91,7 @@ impl DaemonEventHandler {
         let opening = self.opening_tabs.observe();
         let ServerAttachment {
             daemon_pid,
+            capabilities,
             live_tabs,
             background_boots,
             pending_host_commands,
@@ -98,6 +99,7 @@ impl DaemonEventHandler {
         } = daemon.attach_server(&self.server_id).await?;
         info!(
             daemon_pid,
+            ?capabilities,
             live_tabs = live_tabs.len(),
             background_boots = background_boots.len(),
             pending_host_commands = pending_host_commands.len(),

@@ -3,13 +3,15 @@
 use beamshift_core::host_command::{HostCommandId, NewHostCommandRequest};
 use beamshift_core::terminal::{TabId, TabMeta};
 use tokio::net::UnixStream;
+use tracing::debug;
 
 use super::DaemonClientError;
 use crate::frame::FrameReader;
-use crate::protocol::{DAEMON_PROTOCOL_VERSION, HostCommandRequestWire, ServerEvent};
+use crate::protocol::{DaemonCapabilities, HostCommandRequestWire, ServerEvent};
 
 pub struct ServerAttachment {
     pub daemon_pid: u32,
+    pub capabilities: DaemonCapabilities,
     pub live_tabs: Vec<TabMeta>,
     pub background_boots: Vec<TabMeta>,
     pub pending_host_commands: Vec<NewHostCommandRequest>,
@@ -43,32 +45,31 @@ impl ServerAttachment {
     ) -> Result<Self, DaemonClientError> {
         match read_event(&mut reader).await? {
             Some(ServerEvent::Welcome {
-                protocol_version: DAEMON_PROTOCOL_VERSION,
+                protocol_version,
                 daemon_pid,
+                capabilities,
                 live_tabs,
                 background_boots,
                 pending_host_commands,
-            }) => Ok(Self {
+            }) => {
+                let capabilities =
+                    DaemonCapabilities::from_handshake(capabilities, protocol_version, daemon_pid)?;
+                Ok(Self {
+                    daemon_pid,
+                    capabilities,
+                    live_tabs: live_tabs.into_iter().map(TabMeta::from).collect(),
+                    background_boots: background_boots.into_iter().map(TabMeta::from).collect(),
+                    pending_host_commands: pending_host_commands
+                        .into_iter()
+                        .map(parse_host_command)
+                        .collect::<Result<_, _>>()?,
+                    events: ServerEventStream { reader },
+                })
+            }
+            Some(ServerEvent::ProtocolMismatch {
+                daemon_protocol_version,
                 daemon_pid,
-                live_tabs: live_tabs.into_iter().map(TabMeta::from).collect(),
-                background_boots: background_boots.into_iter().map(TabMeta::from).collect(),
-                pending_host_commands: pending_host_commands
-                    .into_iter()
-                    .map(parse_host_command)
-                    .collect::<Result<_, _>>()?,
-                events: ServerEventStream { reader },
-            }),
-            Some(
-                ServerEvent::Welcome {
-                    protocol_version: daemon_protocol_version,
-                    daemon_pid,
-                    ..
-                }
-                | ServerEvent::ProtocolMismatch {
-                    daemon_protocol_version,
-                    daemon_pid,
-                },
-            ) => Err(DaemonClientError::ProtocolMismatch {
+            }) => Err(DaemonClientError::ProtocolMismatch {
                 daemon_protocol_version,
                 daemon_pid,
             }),
@@ -81,41 +82,47 @@ impl ServerAttachment {
 
 impl ServerEventStream {
     pub async fn next(&mut self) -> Result<AttachmentUpdate, DaemonClientError> {
-        let Some(event) = read_event(&mut self.reader).await? else {
-            return Ok(AttachmentUpdate::Closed);
-        };
-        let event = match event {
-            ServerEvent::Replaced => return Ok(AttachmentUpdate::Replaced),
-            ServerEvent::TabsChanged => DaemonEvent::TabsChanged,
-            ServerEvent::TabVmBound { tab_id, vm_id } => DaemonEvent::TabVmBound {
-                tab_id: TabId::new(tab_id),
-                vm_id,
-            },
-            ServerEvent::TabReleased { tab_id } => DaemonEvent::TabReleased {
-                tab_id: TabId::new(tab_id),
-            },
-            ServerEvent::TabExited { meta } => DaemonEvent::TabExited {
-                meta: Box::new((*meta).into()),
-            },
-            ServerEvent::HostCommandPending(request) => {
-                DaemonEvent::HostCommandPending(Box::new(parse_host_command(*request)?))
-            }
-            ServerEvent::HostCommandCancelled { id } => DaemonEvent::HostCommandCancelled {
-                id: HostCommandId::new(&id)
-                    .map_err(|source| DaemonClientError::InvalidHostCommandId { source })?,
-            },
-            ServerEvent::ProtocolMismatch {
-                daemon_protocol_version,
-                daemon_pid,
-            } => {
-                return Err(DaemonClientError::ProtocolMismatch {
+        loop {
+            let Some(event) = read_event(&mut self.reader).await? else {
+                return Ok(AttachmentUpdate::Closed);
+            };
+            let event = match event {
+                ServerEvent::Replaced => return Ok(AttachmentUpdate::Replaced),
+                ServerEvent::TabsChanged => DaemonEvent::TabsChanged,
+                ServerEvent::TabVmBound { tab_id, vm_id } => DaemonEvent::TabVmBound {
+                    tab_id: TabId::new(tab_id),
+                    vm_id,
+                },
+                ServerEvent::TabReleased { tab_id } => DaemonEvent::TabReleased {
+                    tab_id: TabId::new(tab_id),
+                },
+                ServerEvent::TabExited { meta } => DaemonEvent::TabExited {
+                    meta: Box::new((*meta).into()),
+                },
+                ServerEvent::HostCommandPending(request) => {
+                    DaemonEvent::HostCommandPending(Box::new(parse_host_command(*request)?))
+                }
+                ServerEvent::HostCommandCancelled { id } => DaemonEvent::HostCommandCancelled {
+                    id: HostCommandId::new(&id)
+                        .map_err(|source| DaemonClientError::InvalidHostCommandId { source })?,
+                },
+                ServerEvent::ProtocolMismatch {
                     daemon_protocol_version,
                     daemon_pid,
-                });
-            }
-            welcome @ ServerEvent::Welcome { .. } => return Err(unexpected_event(welcome)),
-        };
-        Ok(AttachmentUpdate::Event(event))
+                } => {
+                    return Err(DaemonClientError::ProtocolMismatch {
+                        daemon_protocol_version,
+                        daemon_pid,
+                    });
+                }
+                ServerEvent::Unknown => {
+                    debug!("ignoring unknown event from terminal daemon");
+                    continue;
+                }
+                welcome @ ServerEvent::Welcome { .. } => return Err(unexpected_event(welcome)),
+            };
+            return Ok(AttachmentUpdate::Event(event));
+        }
     }
 }
 

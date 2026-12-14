@@ -604,10 +604,7 @@ impl ClipboardBroker {
             _ => false,
         }
     }
-}
-
-impl ClipboardLifecycle for ClipboardBroker {
-    fn provision_tab(&self, tab_id: &TabId) -> Option<PathBuf> {
+    pub fn provision_tab(&self, tab_id: &TabId) -> Option<PathBuf> {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let file_path = self.host_file_path(tab_id);
         let Ok(payload) = serde_json::to_string(&ClipboardBridgeConfig {
@@ -627,7 +624,9 @@ impl ClipboardLifecycle for ClipboardBroker {
         }
         Some(file_path)
     }
+}
 
+impl ClipboardLifecycle for ClipboardBroker {
     fn bind_vm(&self, tab_id: &TabId, vm_id: &str) {
         let mut reg = lock_unpoison(&self.tokens);
         if let Some(token) = reg.token_by_tab.get(tab_id).cloned() {

@@ -410,8 +410,10 @@ dependencies = [
 name = "beamshift-daemon-protocol"
 version = "0.1.0"
 dependencies = [
+ "beamshift-actor",
  "beamshift-contracts",
  "beamshift-core",
+ "beamshift-guest-wire",
  "serde",
  "serde_json",
  "tokio",

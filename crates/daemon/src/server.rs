@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use beamshift_core::terminal::TabId;
 use beamshift_daemon_protocol::frame::{FrameError, FrameReader, FrameWriter};
-use beamshift_daemon_protocol::protocol::{ClientHello, DAEMON_PROTOCOL_VERSION, DaemonReady};
+use beamshift_daemon_protocol::protocol::{
+    ClientHello, DaemonCapabilities, DaemonErrorWire, DaemonReady, LEGACY_WIRE_COMPAT_VERSION,
+    RpcResponse,
+};
 use beamshift_daemon_protocol::run_dir::RunDirectory;
 use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
@@ -95,8 +98,9 @@ fn wait_for_termination() -> Result<impl Future<Output = ()>, DaemonError> {
 
 fn announce_readiness() -> Result<(), DaemonError> {
     let ready = DaemonReady {
-        protocol_version: DAEMON_PROTOCOL_VERSION,
+        protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
         daemon_pid: process::id(),
+        capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
     };
     let mut line =
         serde_json::to_vec(&ready).map_err(|source| DaemonError::EncodeReadiness { source })?;
@@ -168,6 +172,17 @@ async fn answer_connection(
             )
             .await
         }
+        ClientHello::Unknown { variant } => shutdown
+            .run_until_cancelled(async {
+                warn!(variant, "refusing unsupported client hello");
+                writer
+                    .write(&RpcResponse::Failed(DaemonErrorWire::Unsupported {
+                        operation: variant,
+                    }))
+                    .await
+            })
+            .await
+            .unwrap_or(Ok(())),
     }
 }
 

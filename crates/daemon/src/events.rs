@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use beamshift_actor::lock_unpoison;
@@ -173,11 +172,6 @@ impl ChangeBus for ServerEventRelay {
 }
 
 impl ClipboardLifecycle for ServerEventRelay {
-    fn provision_tab(&self, tab_id: &TabId) -> Option<PathBuf> {
-        debug!(tab = %tab_id, "clipboard credentials are provisioned by the attached server");
-        None
-    }
-
     fn bind_vm(&self, tab_id: &TabId, vm_id: &str) {
         self.relay_if_attached(ServerEvent::TabVmBound {
             tab_id: tab_id.as_str().to_owned(),

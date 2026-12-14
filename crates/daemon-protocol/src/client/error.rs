@@ -10,7 +10,10 @@ use std::time::Duration;
 use beamshift_core::host_command::HostCommandIdBlank;
 
 use crate::frame::FrameError;
-use crate::protocol::{DaemonErrorWire, RpcResponse, ServerEvent};
+use crate::protocol::{
+    DaemonCapability, DaemonErrorWire, LEGACY_WIRE_COMPAT_VERSION, RpcResponse, ServerEvent,
+    SubscribeTabInit,
+};
 
 #[derive(Debug)]
 pub enum DaemonClientError {
@@ -55,6 +58,9 @@ pub enum DaemonClientError {
     UnexpectedReply {
         reply: Box<RpcResponse>,
     },
+    UnexpectedSubscribeReply {
+        reply: Box<SubscribeTabInit>,
+    },
     UnexpectedEvent {
         event: Box<ServerEvent>,
     },
@@ -65,6 +71,11 @@ pub enum DaemonClientError {
         daemon_protocol_version: u32,
         daemon_pid: u32,
     },
+    IncompatibleLegacyDaemon {
+        daemon_protocol_version: Option<u32>,
+        daemon_pid: u32,
+    },
+    UnsupportedCapability(DaemonCapability),
     Daemon(DaemonErrorWire),
 }
 
@@ -160,6 +171,10 @@ impl fmt::Display for DaemonClientError {
                 formatter,
                 "terminal daemon sent a reply that does not match the request: {reply:?}"
             ),
+            Self::UnexpectedSubscribeReply { reply } => write!(
+                formatter,
+                "terminal daemon sent an unexpected tab subscription reply: {reply:?}"
+            ),
             Self::UnexpectedEvent { event } => write!(
                 formatter,
                 "terminal daemon sent an event out of order: {event:?}"
@@ -172,9 +187,30 @@ impl fmt::Display for DaemonClientError {
                 daemon_pid,
             } => write!(
                 formatter,
-                "terminal daemon (pid {daemon_pid}) speaks protocol version \
-                 {daemon_protocol_version}, this server speaks version {}",
-                crate::protocol::DAEMON_PROTOCOL_VERSION
+                "terminal daemon (pid {daemon_pid}) refused attachment because it requires \
+                 protocol version {daemon_protocol_version}"
+            ),
+            Self::IncompatibleLegacyDaemon {
+                daemon_protocol_version: Some(version),
+                daemon_pid,
+            } => write!(
+                formatter,
+                "terminal daemon (pid {daemon_pid}) uses legacy protocol version {version} \
+                 without capabilities; this server requires capabilities or legacy protocol \
+                 version {LEGACY_WIRE_COMPAT_VERSION}"
+            ),
+            Self::IncompatibleLegacyDaemon {
+                daemon_protocol_version: None,
+                daemon_pid,
+            } => write!(
+                formatter,
+                "terminal daemon (pid {daemon_pid}) advertised neither capabilities nor a \
+                 protocol version; this server requires capabilities or legacy protocol \
+                 version {LEGACY_WIRE_COMPAT_VERSION}"
+            ),
+            Self::UnsupportedCapability(capability) => write!(
+                formatter,
+                "terminal daemon does not advertise the {capability} capability"
             ),
             Self::Daemon(_) => formatter.write_str("terminal daemon refused the request"),
         }
@@ -199,8 +235,11 @@ impl Error for DaemonClientError {
             | Self::ClosedWithoutReply
             | Self::Replaced
             | Self::UnexpectedReply { .. }
+            | Self::UnexpectedSubscribeReply { .. }
             | Self::UnexpectedEvent { .. }
-            | Self::ProtocolMismatch { .. } => None,
+            | Self::ProtocolMismatch { .. }
+            | Self::IncompatibleLegacyDaemon { .. }
+            | Self::UnsupportedCapability(_) => None,
         }
     }
 }

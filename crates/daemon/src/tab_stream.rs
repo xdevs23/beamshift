@@ -152,6 +152,10 @@ fn apply_inbound(pty: &PtyRuntime, tab_id: &TabId, message: TabStreamInbound) {
             pty.resize(tab_id, size)
         }
         TabStreamInbound::Scroll { delta } => pty.scroll(tab_id, delta),
+        TabStreamInbound::Unknown => {
+            debug!(tab = %tab_id, "ignoring unknown tab stream inbound message");
+            return;
+        }
     };
     if let Err(err) = outcome {
         warn!(tab = %tab_id, error = &err as &dyn Error, "failed to apply terminal input");

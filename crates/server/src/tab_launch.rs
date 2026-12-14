@@ -8,8 +8,8 @@ use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{
     ClipboardLifecycle, LaunchSpec, ScratchSession, TabId, TabMeta, TabOwner, TerminalSize,
 };
-use beamshift_daemon_protocol::client::{DaemonClientError, TabHostFiles};
-use beamshift_daemon_protocol::protocol::DaemonErrorWire;
+use beamshift_daemon_protocol::client::DaemonClientError;
+use beamshift_daemon_protocol::protocol::{DaemonErrorWire, HostFileWire};
 use tokio::task;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -167,7 +167,7 @@ async fn provision_tab_host_files(
     context: &ServerContext,
     tab_id: &TabId,
     spec: &LaunchSpec,
-) -> Result<TabHostFiles, ApiError> {
+) -> Result<Vec<HostFileWire>, ApiError> {
     let LaunchSpec::LaunchVm {
         owner,
         entrypoint,
@@ -175,7 +175,7 @@ async fn provision_tab_host_files(
         ..
     } = spec
     else {
-        return Ok(TabHostFiles::default());
+        return Ok(Vec::new());
     };
     let provisioned_tab = tab_id.clone();
     let clipboard = with_clipboard(&context.clipboard, move |clipboard| {
@@ -236,11 +236,7 @@ async fn provision_tab_host_files(
         }
         TabOwner::Scratch(_) => None,
     };
-    Ok(TabHostFiles {
-        clipboard,
-        mcp,
-        agentd,
-    })
+    Ok(HostFileWire::from_known_files(clipboard, mcp, agentd))
 }
 
 async fn bind_attached_vm_credentials(

@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod capabilities;
 mod conversions;
 mod host_commands;
+#[cfg(test)]
+mod tests;
+mod wire_compat;
+mod wire_enum;
 
 use std::error::Error;
 use std::fmt;
@@ -10,143 +15,199 @@ use std::path::PathBuf;
 use beamshift_contracts::{ClipboardOp, TermServerMessage};
 use serde::{Deserialize, Serialize};
 
-pub const DAEMON_PROTOCOL_VERSION: u32 = 5;
+pub use capabilities::{DaemonCapabilities, DaemonCapability};
+pub(crate) use wire_compat::encode_open_tab_host_files;
+pub use wire_compat::resolve_open_tab_host_files;
+use wire_enum::define_wire_enum;
+
+pub const LEGACY_WIRE_COMPAT_VERSION: u32 = 5;
 pub const INPUT_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonReady {
-    pub protocol_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
     pub daemon_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<DaemonCapability>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ClientHello {
-    Rpc(RpcRequest),
-    SubscribeTab {
-        tab_id: String,
-    },
-    AttachServer {
-        protocol_version: u32,
-        server_id: String,
-        toolchain: VmToolchainWire,
-    },
+pub struct HostFileWire {
+    pub env_var: String,
+    pub path: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RpcRequest {
-    Ping,
-    ListTabs {
-        project_id: Option<String>,
-    },
-    GetTab {
-        tab_id: String,
-    },
-    OpenTab {
-        tab_id: String,
-        spec: Box<LaunchSpecWire>,
-        cols: u16,
-        rows: u16,
-        clipboard_host_file: Option<PathBuf>,
-        mcp_host_file: Option<PathBuf>,
-        agentd_host_file: Option<PathBuf>,
-        toolchain: Box<VmToolchainWire>,
-    },
-    CloseTab {
-        tab_id: String,
-    },
-    WriteInput {
-        tab_id: String,
-        bytes: Vec<u8>,
-    },
-    Resize {
-        tab_id: String,
-        cols: u16,
-        rows: u16,
-    },
-    Scroll {
-        tab_id: String,
-        delta_lines: i32,
-    },
-    StopVm {
-        vm_id: String,
-        manager_bin: Option<PathBuf>,
-    },
-    SendClipboardRequest {
-        tab_id: String,
-        request_id: String,
-        op: ClipboardOp,
-    },
-    ResolveHostCommand {
-        id: String,
-        decision: HostCommandDecisionWire,
-    },
+define_wire_enum! {
+    pub enum ClientHello {
+        Rpc(RpcRequest),
+        SubscribeTab {
+            tab_id: String,
+        },
+        AttachServer {
+            #[wire(default, skip_if = Option::is_none)]
+            protocol_version: Option<u32>,
+            server_id: String,
+            toolchain: VmToolchainWire,
+        },
+    }
+    unknown = named;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RpcResponse {
-    Pong {
-        protocol_version: u32,
-        daemon_pid: u32,
-    },
-    Tabs(Vec<TabMetaWire>),
-    Tab(Option<TabMetaWire>),
-    OpenedTab(TabMetaWire),
-    Closed(bool),
-    Unit,
-    Delivered(usize),
-    Resolved(bool),
-    Failed(DaemonErrorWire),
+define_wire_enum! {
+    pub enum RpcRequest {
+        Ping,
+        ListTabs {
+            #[wire(default)]
+            project_id: Option<String>,
+        },
+        GetTab {
+            tab_id: String,
+        },
+        OpenTab {
+            tab_id: String,
+            spec: Box<LaunchSpecWire>,
+            cols: u16,
+            rows: u16,
+            #[wire(default, skip_if = Vec::is_empty)]
+            host_files: Vec<HostFileWire>,
+            #[wire(default, skip_if = Option::is_none)]
+            clipboard_host_file: Option<PathBuf>,
+            #[wire(default, skip_if = Option::is_none)]
+            mcp_host_file: Option<PathBuf>,
+            #[wire(default, skip_if = Option::is_none)]
+            agentd_host_file: Option<PathBuf>,
+            toolchain: Box<VmToolchainWire>,
+        },
+        CloseTab {
+            tab_id: String,
+        },
+        WriteInput {
+            tab_id: String,
+            bytes: Vec<u8>,
+        },
+        Resize {
+            tab_id: String,
+            cols: u16,
+            rows: u16,
+        },
+        Scroll {
+            tab_id: String,
+            delta_lines: i32,
+        },
+        StopVm {
+            vm_id: String,
+            #[wire(default)]
+            manager_bin: Option<PathBuf>,
+        },
+        SendClipboardRequest {
+            tab_id: String,
+            request_id: String,
+            op: ClipboardOp,
+        },
+        ResolveHostCommand {
+            id: String,
+            decision: HostCommandDecisionWire,
+        },
+    }
+    unknown = named;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SubscribeTabInit {
-    Ready { snapshot: TermServerMessage },
-    NotFound,
-    Error(DaemonErrorWire),
+define_wire_enum! {
+    pub enum RpcResponse {
+        Pong {
+            #[wire(default, skip_if = Option::is_none)]
+            protocol_version: Option<u32>,
+            daemon_pid: u32,
+            #[wire(default, skip_if = Option::is_none)]
+            capabilities: Option<Vec<DaemonCapability>>,
+        },
+        Tabs(Vec<TabMetaWire>),
+        Tab(Option<TabMetaWire>),
+        OpenedTab(TabMetaWire),
+        Closed(bool),
+        Unit,
+        Delivered(usize),
+        Resolved(bool),
+        Failed(DaemonErrorWire),
+    }
+    unknown = named;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TabStreamOutbound {
-    Term(TermServerMessage),
-    ClipboardCopy { text: String },
+define_wire_enum! {
+    pub enum SubscribeTabInit {
+        Ready {
+            snapshot: TermServerMessage,
+        },
+        NotFound,
+        Error(DaemonErrorWire),
+    }
+    unknown = named;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TabStreamInbound {
-    Input { bytes: Vec<u8> },
-    Resize { cols: u16, rows: u16 },
-    Scroll { delta: i32 },
+define_wire_enum! {
+    pub enum TabStreamOutbound {
+        Term(TermServerMessage),
+        ClipboardCopy {
+            text: String,
+        },
+    }
+    unknown = unit;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ServerEvent {
-    Welcome {
-        protocol_version: u32,
-        daemon_pid: u32,
-        live_tabs: Vec<TabMetaWire>,
-        background_boots: Vec<TabMetaWire>,
-        pending_host_commands: Vec<HostCommandRequestWire>,
-    },
-    ProtocolMismatch {
-        daemon_protocol_version: u32,
-        daemon_pid: u32,
-    },
-    Replaced,
-    TabsChanged,
-    TabVmBound {
-        tab_id: String,
-        vm_id: String,
-    },
-    TabReleased {
-        tab_id: String,
-    },
-    TabExited {
-        meta: Box<TabMetaWire>,
-    },
-    HostCommandPending(Box<HostCommandRequestWire>),
-    HostCommandCancelled {
-        id: String,
-    },
+define_wire_enum! {
+    pub enum TabStreamInbound {
+        Input {
+            bytes: Vec<u8>,
+        },
+        Resize {
+            cols: u16,
+            rows: u16,
+        },
+        Scroll {
+            delta: i32,
+        },
+    }
+    unknown = unit;
+}
+
+define_wire_enum! {
+    pub enum ServerEvent {
+        Welcome {
+            #[wire(default, skip_if = Option::is_none)]
+            protocol_version: Option<u32>,
+            daemon_pid: u32,
+            #[wire(default, skip_if = Option::is_none)]
+            capabilities: Option<Vec<DaemonCapability>>,
+            #[wire(default)]
+            live_tabs: Vec<TabMetaWire>,
+            #[wire(default)]
+            background_boots: Vec<TabMetaWire>,
+            #[wire(default)]
+            pending_host_commands: Vec<HostCommandRequestWire>,
+        },
+        ProtocolMismatch {
+            daemon_protocol_version: u32,
+            daemon_pid: u32,
+        },
+        Replaced,
+        TabsChanged,
+        TabVmBound {
+            tab_id: String,
+            vm_id: String,
+        },
+        TabReleased {
+            tab_id: String,
+        },
+        TabExited {
+            meta: Box<TabMetaWire>,
+        },
+        HostCommandPending(Box<HostCommandRequestWire>),
+        HostCommandCancelled {
+            id: String,
+        },
+    }
+    unknown = unit;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,17 +324,53 @@ pub struct VmToolchainWire {
     pub nix_bin: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DaemonErrorWire {
-    ToolchainNotConfigured { message: String },
-    TabNotFound { tab_id: String },
-    DuplicateTabId { tab_id: String },
-    OpenCancelled { tab_id: String },
-    ShuttingDown,
-    CommandFailed { message: String },
-    InvalidTerminalSize { cols: u16, rows: u16 },
-    TerminalFailed { message: String },
-    TaskFailed { message: String },
+define_wire_enum! {
+    pub enum InvalidHostFileReasonWire {
+        InvalidEnvVarName,
+        DuplicateEnvVar,
+        EmptyPath,
+        PathContainsNul,
+    }
+    unknown = unit;
+}
+
+define_wire_enum! {
+    pub enum DaemonErrorWire {
+        ToolchainNotConfigured {
+            message: String,
+        },
+        TabNotFound {
+            tab_id: String,
+        },
+        DuplicateTabId {
+            tab_id: String,
+        },
+        OpenCancelled {
+            tab_id: String,
+        },
+        ShuttingDown,
+        CommandFailed {
+            message: String,
+        },
+        InvalidTerminalSize {
+            cols: u16,
+            rows: u16,
+        },
+        InvalidHostFile {
+            env_var: String,
+            reason: InvalidHostFileReasonWire,
+        },
+        TerminalFailed {
+            message: String,
+        },
+        TaskFailed {
+            message: String,
+        },
+        Unsupported {
+            operation: String,
+        },
+    }
+    unknown = named;
 }
 
 impl fmt::Display for DaemonErrorWire {
@@ -293,7 +390,35 @@ impl fmt::Display for DaemonErrorWire {
             Self::InvalidTerminalSize { cols, rows } => {
                 write!(formatter, "invalid terminal size {cols}x{rows}")
             }
+            Self::InvalidHostFile { env_var, reason } => match reason {
+                InvalidHostFileReasonWire::InvalidEnvVarName => write!(
+                    formatter,
+                    "host file environment variable {env_var:?} must match BEAMSHIFT_<NAME>_HOST_FILE"
+                ),
+                InvalidHostFileReasonWire::DuplicateEnvVar => write!(
+                    formatter,
+                    "duplicate host file environment variable {env_var:?}"
+                ),
+                InvalidHostFileReasonWire::EmptyPath => write!(
+                    formatter,
+                    "host file path for {env_var:?} must not be empty"
+                ),
+                InvalidHostFileReasonWire::PathContainsNul => write!(
+                    formatter,
+                    "host file path for {env_var:?} must not contain NUL"
+                ),
+                InvalidHostFileReasonWire::Unknown => {
+                    write!(formatter, "invalid host file for {env_var:?}")
+                }
+            },
             Self::TaskFailed { message } => write!(formatter, "terminal task failed: {message}"),
+            Self::Unsupported { operation } => {
+                write!(formatter, "terminal daemon does not support {operation}")
+            }
+            Self::Unknown { variant } => write!(
+                formatter,
+                "terminal daemon returned an unrecognized error ({variant})"
+            ),
         }
     }
 }

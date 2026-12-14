@@ -212,6 +212,13 @@ impl ApiError {
             DaemonClientError::Daemon(refusal @ DaemonErrorWire::CommandFailed { .. }) => {
                 Self::internal(refusal.to_string())
             }
+            DaemonClientError::UnsupportedCapability(capability) => Self::unavailable(
+                "daemon_capability_unsupported",
+                format!("The running terminal daemon does not support {capability}."),
+            ),
+            DaemonClientError::Daemon(refusal @ DaemonErrorWire::Unsupported { .. }) => {
+                Self::unavailable("daemon_operation_unsupported", refusal.to_string())
+            }
             other => {
                 error!(error = other as &dyn Error, "terminal operation failed");
                 Self::internal("terminal operation failed")
@@ -1069,6 +1076,9 @@ fn normalize_entrypoint(raw: Option<&str>) -> Result<(Option<String>, String), A
         Ok((None, String::from("shell")))
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 fn validate_vm_id(raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();

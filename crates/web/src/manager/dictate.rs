@@ -27,14 +27,116 @@ impl DictatePhase {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DictationInsert {
+    pub utf16_offset: usize,
+    pub inserted_any: bool,
+}
+
+impl DictationInsert {
+    pub const fn at_utf16(utf16_offset: usize) -> Self {
+        Self {
+            utf16_offset,
+            inserted_any: false,
+        }
+    }
+
+    pub const fn move_to(&mut self, utf16_offset: usize) {
+        self.utf16_offset = utf16_offset;
+        self.inserted_any = false;
+    }
+
+    pub fn shift_by(&mut self, added_utf16: usize, max_utf16: usize) {
+        self.utf16_offset = self.utf16_offset.saturating_add(added_utf16).min(max_utf16);
+    }
+
+    pub fn apply_delta(&mut self, draft: &mut String, delta: &str) -> bool {
+        if delta.is_empty() {
+            return false;
+        }
+        let insert_byte = utf16_offset_to_byte_index(draft, self.utf16_offset);
+        let first_in_session = !self.inserted_any || draft.is_empty();
+        let chunk = if first_in_session {
+            let trimmed = delta.trim_start();
+            if trimmed.is_empty() {
+                return false;
+            }
+            trimmed
+        } else {
+            delta
+        };
+        let base_utf16 = byte_index_to_utf16_offset(draft, insert_byte);
+        let prev_char = draft
+            .get(..insert_byte)
+            .and_then(|prefix| prefix.chars().next_back());
+        let next_char = draft
+            .get(insert_byte..)
+            .and_then(|suffix| suffix.chars().next());
+        let first_char = chunk.chars().next();
+        let last_char = chunk.chars().next_back();
+        let needs_leading_space = first_in_session
+            && prev_char.is_some_and(|ch| !ch.is_whitespace() && !is_opening_punctuation(ch))
+            && !first_char.is_some_and(is_closing_punctuation);
+        let needs_trailing_space = next_char
+            .is_some_and(|ch| !ch.is_whitespace() && !is_closing_punctuation(ch))
+            && last_char.is_some_and(|ch| !ch.is_whitespace());
+
+        let mut write_pos = insert_byte;
+        let mut added_utf16 = 0_usize;
+        if needs_leading_space {
+            draft.insert(write_pos, ' ');
+            write_pos += ' '.len_utf8();
+            added_utf16 += 1;
+        }
+        draft.insert_str(write_pos, chunk);
+        write_pos += chunk.len();
+        added_utf16 += chunk.encode_utf16().count();
+        if needs_trailing_space {
+            draft.insert(write_pos, ' ');
+        }
+        self.utf16_offset = base_utf16 + added_utf16;
+        self.inserted_any = true;
+        true
+    }
+}
+
+fn utf16_offset_to_byte_index(text: &str, utf16_offset: usize) -> usize {
+    let mut seen_utf16 = 0_usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if seen_utf16 >= utf16_offset {
+            return byte_idx;
+        }
+        seen_utf16 = seen_utf16.saturating_add(ch.len_utf16());
+    }
+    text.len()
+}
+
+fn byte_index_to_utf16_offset(text: &str, byte_index: usize) -> usize {
+    text.get(..byte_index).map_or_else(
+        || text.encode_utf16().count(),
+        |prefix| prefix.encode_utf16().count(),
+    )
+}
+
+const fn is_closing_punctuation(ch: char) -> bool {
+    matches!(ch, ',' | '.' | '!' | '?' | ';' | ':' | ')' | ']' | '}')
+}
+
+const fn is_opening_punctuation(ch: char) -> bool {
+    matches!(ch, '(' | '[' | '{' | '"' | '\'' | '`')
+}
+
 #[derive(Clone, Copy)]
 pub struct ManagerDictation {
     pub phase: ReadSignal<DictatePhase>,
     pub elapsed_secs: ReadSignal<u32>,
+    pub insert_offset: ReadSignal<Option<usize>>,
+    pub pending_caret: RwSignal<Option<usize>>,
     set_phase: WriteSignal<DictatePhase>,
     set_elapsed_secs: WriteSignal<u32>,
+    set_insert_offset: WriteSignal<Option<usize>>,
     voice_model: VoiceModelStatus,
-    on_transcript: Callback<String>,
+    draft_text: RwSignal<String>,
     show_toast: Callback<(String, bool)>,
     session: StoredValue<Option<ActiveDictation>, LocalStorage>,
     next_id: StoredValue<u64>,
@@ -43,18 +145,23 @@ pub struct ManagerDictation {
 impl ManagerDictation {
     pub fn new(
         voice_model: VoiceModelStatus,
-        on_transcript: Callback<String>,
+        draft_text: RwSignal<String>,
         show_toast: Callback<(String, bool)>,
     ) -> Self {
         let (phase, set_phase) = signal(DictatePhase::Idle);
         let (elapsed_secs, set_elapsed_secs) = signal(0_u32);
+        let (insert_offset, set_insert_offset) = signal(Option::<usize>::None);
+        let pending_caret = RwSignal::new(Option::<usize>::None);
         let controller = Self {
             phase,
             elapsed_secs,
+            insert_offset,
+            pending_caret,
             set_phase,
             set_elapsed_secs,
+            set_insert_offset,
             voice_model,
-            on_transcript,
+            draft_text,
             show_toast,
             session: StoredValue::new_local(None),
             next_id: StoredValue::new(0),
@@ -63,14 +170,56 @@ impl ManagerDictation {
         controller
     }
 
-    pub fn toggle(self) {
+    pub fn take_pending_caret(self) -> Option<usize> {
+        self.pending_caret
+            .try_update_untracked(Option::take)
+            .flatten()
+    }
+
+    pub fn toggle_at(self, anchor_utf16: Option<usize>) {
         let Some(current) = self.phase.try_get_untracked() else {
             return;
         };
         match current {
-            DictatePhase::Idle => self.start(),
+            DictatePhase::Idle => self.start(anchor_utf16),
             DictatePhase::Listening => self.stop(),
             DictatePhase::Preparing | DictatePhase::Finishing => self.cancel(),
+        }
+    }
+
+    pub fn update_insert_offset(self, utf16_offset: usize) {
+        let updated = self.session.try_update_value(|slot| {
+            if let Some(active) = slot.as_mut() {
+                active.insert.move_to(utf16_offset);
+                true
+            } else {
+                false
+            }
+        });
+        if updated == Some(true) && self.phase.try_get_untracked().is_some() {
+            self.set_insert_offset.set(Some(utf16_offset));
+            if !self.pending_caret.is_disposed() {
+                self.pending_caret.update_untracked(|slot| *slot = None);
+            }
+        }
+    }
+
+    pub fn shift_insert_offset(self, added_utf16: usize, max_utf16: usize) {
+        let shifted = self
+            .session
+            .try_update_value(|slot| {
+                let active = slot.as_mut()?;
+                active.insert.shift_by(added_utf16, max_utf16);
+                Some(active.insert.utf16_offset)
+            })
+            .flatten();
+        if let Some(offset) = shifted
+            && self.phase.try_get_untracked().is_some()
+        {
+            self.set_insert_offset.set(Some(offset));
+            if !self.pending_caret.is_disposed() {
+                self.pending_caret.set(Some(offset));
+            }
         }
     }
 
@@ -78,7 +227,7 @@ impl ManagerDictation {
         self.end_session(true);
     }
 
-    fn start(self) {
+    fn start(self, anchor_utf16: Option<usize>) {
         self.end_session(true);
         let (pending, capture) = match begin_capture() {
             Ok(started) => started,
@@ -98,14 +247,24 @@ impl ManagerDictation {
             capture.release();
             return;
         }
+        let max_offset = self
+            .draft_text
+            .try_with_untracked(|text| text.encode_utf16().count())
+            .unwrap_or(0);
+        let initial_offset = anchor_utf16.map_or(max_offset, |offset| offset.min(max_offset));
         self.set_elapsed_secs.set(0);
+        self.set_insert_offset.set(Some(initial_offset));
         self.set_phase.set(DictatePhase::Preparing);
+        if !self.pending_caret.is_disposed() {
+            self.pending_caret.set(Some(initial_offset));
+        }
         self.session.set_value(Some(ActiveDictation {
             id,
             socket: None,
             socket_opened: false,
             capture,
             timer: None,
+            insert: DictationInsert::at_utf16(initial_offset),
         }));
         spawn_local(async move {
             let started = pending
@@ -168,7 +327,11 @@ impl ManagerDictation {
         }
         if self.phase.try_get_untracked().is_some() {
             self.set_elapsed_secs.set(0);
+            self.set_insert_offset.set(None);
             self.set_phase.set(DictatePhase::Idle);
+        }
+        if send_cancel && !self.pending_caret.is_disposed() {
+            self.pending_caret.update_untracked(|slot| *slot = None);
         }
     }
 
@@ -222,11 +385,7 @@ impl ManagerDictation {
                     self.start_timer(id);
                 }
             }
-            VoiceServerMessage::Transcript { text } => {
-                if !text.is_empty() {
-                    self.on_transcript.run(text);
-                }
-            }
+            VoiceServerMessage::Transcript { text } => self.apply_transcript(id, &text),
             VoiceServerMessage::Done => self.end_session(false),
             VoiceServerMessage::Error { message, .. } => {
                 self.voice_model.refresh();
@@ -234,6 +393,44 @@ impl ManagerDictation {
                 self.show_toast.run((message, true));
             }
             VoiceServerMessage::Unknown => {}
+        }
+    }
+
+    fn apply_transcript(self, id: u64, delta: &str) {
+        if delta.is_empty() || self.draft_text.is_disposed() {
+            return;
+        }
+        let Some(mut insert) = self
+            .session
+            .try_with_value(|slot| {
+                slot.as_ref()
+                    .filter(|item| item.id == id)
+                    .map(|item| item.insert)
+            })
+            .flatten()
+        else {
+            return;
+        };
+        let mut changed = false;
+        self.draft_text.update(|text| {
+            changed = insert.apply_delta(text, delta);
+        });
+        if !changed {
+            return;
+        }
+        let stored = self.session.try_update_value(|slot| {
+            if let Some(active) = slot.as_mut().filter(|item| item.id == id) {
+                active.insert = insert;
+                true
+            } else {
+                false
+            }
+        });
+        if stored == Some(true) && self.phase.try_get_untracked().is_some() {
+            self.set_insert_offset.set(Some(insert.utf16_offset));
+            if !self.pending_caret.is_disposed() {
+                self.pending_caret.set(Some(insert.utf16_offset));
+            }
         }
     }
 
@@ -318,6 +515,7 @@ struct ActiveDictation {
     socket_opened: bool,
     capture: CaptureGuard,
     timer: Option<IntervalGuard>,
+    insert: DictationInsert,
 }
 
 impl ActiveDictation {
@@ -428,4 +626,123 @@ impl Drop for DictateSocket {
 
 pub fn format_elapsed(secs: u32) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DictationInsert;
+
+    #[test]
+    fn streams_subword_chunks_without_mid_word_spaces() {
+        let mut draft = String::new();
+        let mut insert = DictationInsert::at_utf16(0);
+        for chunk in [" wi", "ndow", " basic", "ally", " try", "ing", " ste", "p"] {
+            let applied = insert.apply_delta(&mut draft, chunk);
+            assert!(applied);
+        }
+        assert_eq!(draft, "window basically trying step");
+        assert_eq!(insert.utf16_offset, draft.encode_utf16().count());
+    }
+
+    #[test]
+    fn appends_new_session_with_single_space_only_when_needed() {
+        let mut draft = String::from("Hello");
+        let mut insert = DictationInsert::at_utf16(draft.encode_utf16().count());
+        assert!(insert.apply_delta(&mut draft, "world"));
+        assert_eq!(draft, "Hello world");
+
+        let mut trailing_space = String::from("Hello ");
+        let mut insert_after_space =
+            DictationInsert::at_utf16(trailing_space.encode_utf16().count());
+        assert!(insert_after_space.apply_delta(&mut trailing_space, "world"));
+        assert_eq!(trailing_space, "Hello world");
+
+        let mut leading_and_trailing_space = String::from("Hello ");
+        let mut insert_both_spaces =
+            DictationInsert::at_utf16(leading_and_trailing_space.encode_utf16().count());
+        assert!(insert_both_spaces.apply_delta(&mut leading_and_trailing_space, " world"));
+        assert_eq!(leading_and_trailing_space, "Hello world");
+    }
+
+    #[test]
+    fn omits_space_before_closing_punctuation_and_inserts_at_utf16_cursor() {
+        let mut draft = String::from("Hello");
+        let mut punct = DictationInsert::at_utf16(draft.encode_utf16().count());
+        assert!(punct.apply_delta(&mut draft, ","));
+        assert!(punct.apply_delta(&mut draft, " world"));
+        assert!(punct.apply_delta(&mut draft, "!"));
+        assert_eq!(draft, "Hello, world!");
+
+        let mut mid = String::from("Hi 🚀!");
+        let mut at_emoji_end = DictationInsert::at_utf16(5);
+        assert!(at_emoji_end.apply_delta(&mut mid, "there"));
+        assert!(at_emoji_end.apply_delta(&mut mid, " now"));
+        assert_eq!(mid, "Hi 🚀 there now!");
+        assert_eq!(at_emoji_end.utf16_offset, 15);
+    }
+
+    #[test]
+    fn ignores_leading_whitespace_only_chunk_before_first_word() {
+        let mut draft = String::from("Hello");
+        let mut insert = DictationInsert::at_utf16(5);
+        assert!(!insert.apply_delta(&mut draft, "   "));
+        assert!(!insert.inserted_any);
+        assert!(insert.apply_delta(&mut draft, "world"));
+        assert_eq!(draft, "Hello world");
+    }
+
+    #[test]
+    fn inserts_separating_space_before_existing_text_at_start_and_middle() {
+        let mut start_draft = String::from("Hello world");
+        let mut at_start = DictationInsert::at_utf16(0);
+        assert!(at_start.apply_delta(&mut start_draft, "Thanks"));
+        assert_eq!(start_draft, "Thanks Hello world");
+        assert_eq!(at_start.utf16_offset, 6);
+        assert!(at_start.apply_delta(&mut start_draft, "!"));
+        assert_eq!(start_draft, "Thanks! Hello world");
+        assert_eq!(at_start.utf16_offset, 7);
+
+        let mut mid_draft = String::from("Hello world");
+        let mut before_world = DictationInsert::at_utf16(6);
+        assert!(before_world.apply_delta(&mut mid_draft, "big"));
+        assert_eq!(mid_draft, "Hello big world");
+        assert_eq!(before_world.utf16_offset, 9);
+    }
+
+    #[test]
+    fn omits_leading_space_after_opening_punctuation() {
+        let mut draft = String::from("(");
+        let mut insert = DictationInsert::at_utf16(1);
+        assert!(insert.apply_delta(&mut draft, "hello"));
+        assert_eq!(draft, "(hello");
+
+        let mut braces = String::from("{}");
+        let mut inside_braces = DictationInsert::at_utf16(1);
+        assert!(inside_braces.apply_delta(&mut braces, "hello"));
+        assert_eq!(braces, "{hello}");
+    }
+
+    #[test]
+    fn resets_boundary_state_after_manual_cursor_move() {
+        let mut draft = String::from("Hello");
+        let mut insert = DictationInsert::at_utf16(5);
+        assert!(insert.apply_delta(&mut draft, "world"));
+        assert_eq!(draft, "Hello world");
+
+        draft.push(' ');
+        insert.move_to(draft.encode_utf16().count());
+        assert!(!insert.inserted_any);
+        assert!(insert.apply_delta(&mut draft, " next"));
+        assert_eq!(draft, "Hello world next");
+    }
+
+    #[test]
+    fn shifts_insertion_offset_and_clamps_to_draft_length() {
+        let mut insert = DictationInsert::at_utf16(5);
+        insert.shift_by(8, 20);
+        assert_eq!(insert.utf16_offset, 13);
+
+        insert.shift_by(10, 15);
+        assert_eq!(insert.utf16_offset, 15);
+    }
 }

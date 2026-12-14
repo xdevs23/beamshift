@@ -15,11 +15,12 @@ use beamshift_contracts::{
     ReasoningEffortLevel, SendManagerMessageRequest, UpdateManagerSettingsRequest,
 };
 use leptos::html::Div;
+use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
 use leptos::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{Element, Event, EventTarget, Node};
+use web_sys::{Element, Event, EventTarget, Node, ResizeObserver};
 
 use crate::api::{self, ClientApiError};
 use crate::client_state::{
@@ -182,11 +183,7 @@ impl ActionCtx {
         });
         let model = ManagerModelState::new();
         let draft_text = RwSignal::new(String::new());
-        let dictation = ManagerDictation::new(
-            voice_model,
-            build_transcript_callback(draft_text),
-            show_toast,
-        );
+        let dictation = ManagerDictation::new(voice_model, draft_text, show_toast);
         let draft_key = derive_draft_key(project_id, thread_target, snapshot);
         let thread = derive_thread_signals(
             project_id,
@@ -294,6 +291,7 @@ impl ActionCtx {
         );
         setup_consent_model_fallback(self.composer.catalog, self.model, self.consent);
         setup_project_reset(self.thread.project_id, dictation, reset_targets);
+        setup_thread_dictation_cancel(self.thread_target, dictation);
         setup_conversation_loader(loader, ledger_rev, local_refresh);
         setup_draft_sync(self.draft_key, self.composer.draft_text);
     }
@@ -390,22 +388,31 @@ impl ManagerModelState {
     }
 }
 
-fn build_transcript_callback(draft_text: RwSignal<String>) -> Callback<String> {
-    Callback::new(move |delta: String| {
-        if draft_text.is_disposed() {
+fn schedule_animation_frame(
+    slot: StoredValue<Option<AnimationFrameRequestHandle>, LocalStorage>,
+    label: &'static str,
+    run: impl FnOnce() + 'static,
+) {
+    cancel_animation_frame(slot);
+    match request_animation_frame_with_handle(move || {
+        if slot.try_update_value(|pending| *pending = None).is_none() {
             return;
         }
-        draft_text.update(|text| {
-            let trimmed_delta = delta.trim();
-            if trimmed_delta.is_empty() {
-                return;
-            }
-            if !text.is_empty() && !text.ends_with(char::is_whitespace) {
-                text.push(' ');
-            }
-            text.push_str(trimmed_delta);
-        });
-    })
+        run();
+    }) {
+        Ok(handle) => slot.set_value(Some(handle)),
+        Err(err) => {
+            web_sys::console::warn_1(&JsValue::from_str(&format!(
+                "{label} animation frame request failed: {err:?}"
+            )));
+        }
+    }
+}
+
+fn cancel_animation_frame(slot: StoredValue<Option<AnimationFrameRequestHandle>, LocalStorage>) {
+    if let Some(handle) = slot.try_update_value(Option::take).flatten() {
+        handle.cancel();
+    }
 }
 
 fn apply_loaded_catalog(
@@ -606,6 +613,20 @@ fn setup_project_reset(
         pid
     });
     on_cleanup(move || reset_effect.stop());
+}
+
+fn setup_thread_dictation_cancel(
+    thread_target: RwSignal<ThreadTarget>,
+    dictation: ManagerDictation,
+) {
+    let cancel_on_switch = Effect::new(move |previous: Option<ThreadTarget>| {
+        let current = thread_target.get();
+        if previous.is_some_and(|prev| prev != current) {
+            dictation.cancel();
+        }
+        current
+    });
+    on_cleanup(move || cancel_on_switch.stop());
 }
 
 fn clear_awaiting_snapshot(
@@ -1208,7 +1229,7 @@ impl ActionCtx {
             select_effort,
             refresh_catalog,
             send: self.build_send_callback(),
-            stop: self.build_stop_callback(),
+            stop: self.build_stop_callback(dictation),
             show_toast,
         }
     }
@@ -1313,7 +1334,7 @@ impl ActionCtx {
         })
     }
 
-    fn build_stop_callback(&self) -> Callback<()> {
+    fn build_stop_callback(&self, dictation: ManagerDictation) -> Callback<()> {
         let thread = self.thread;
         let composer = self.composer;
         let draft_key = self.draft_key;
@@ -1354,11 +1375,13 @@ impl ActionCtx {
                             } else {
                                 load_manager_draft(&pid, Some(conv.id))
                             };
-                            let merged =
+                            let (merged, added_prefix_utf16) =
                                 prepend_demoted_messages(&existing, &resp.demoted_messages);
                             save_manager_draft(&pid, Some(conv.id), &merged);
                             if same_conversation && !composer.draft_text.is_disposed() {
+                                let merged_utf16 = merged.encode_utf16().count();
                                 composer.draft_text.set(merged);
+                                dictation.shift_insert_offset(added_prefix_utf16, merged_utf16);
                             }
                         }
                         if same_project && !set_local_refresh.is_disposed() {
@@ -1571,6 +1594,59 @@ fn attach_selection_listener(on_change: Callback<()>) {
     });
 }
 
+fn install_scroll_resize_observer(
+    scroll_ref: NodeRef<Div>,
+    pinned_to_bottom: RwSignal<bool>,
+    last_client_height: StoredValue<i32>,
+) {
+    let observer_slot =
+        StoredValue::new_local(Option::<(ResizeObserver, Closure<dyn FnMut()>)>::None);
+    let attach = Effect::new(move |_| {
+        let Some(scroll_el) = scroll_ref.get() else {
+            return;
+        };
+        if observer_slot.with_value(Option::is_some) {
+            return;
+        }
+        last_client_height.set_value(scroll_el.client_height());
+        let container = scroll_el.clone();
+        let callback = Closure::<dyn FnMut()>::new(move || {
+            if pinned_to_bottom.is_disposed() {
+                return;
+            }
+            let next_height = container.client_height();
+            if last_client_height
+                .try_update_value(|height| *height = next_height)
+                .is_none()
+            {
+                return;
+            }
+            if pinned_to_bottom.get_untracked() {
+                container.set_scroll_top(container.scroll_height());
+            }
+        });
+        match ResizeObserver::new(callback.as_ref().unchecked_ref()) {
+            Ok(observer) => {
+                let element: &Element = scroll_el.as_ref();
+                observer.observe(element);
+                observer_slot.set_value(Some((observer, callback)));
+            }
+            Err(err) => {
+                web_sys::console::warn_2(&"thread scroll resize observer failed".into(), &err);
+            }
+        }
+    });
+    on_cleanup(move || {
+        attach.stop();
+        observer_slot.update_value(|slot| {
+            if let Some((observer, callback)) = slot.take() {
+                observer.disconnect();
+                drop(callback);
+            }
+        });
+    });
+}
+
 #[component]
 fn ScrollableThreadPane(
     active_project: Memo<Option<ProjectRecord>>,
@@ -1585,9 +1661,14 @@ fn ScrollableThreadPane(
 ) -> impl IntoView {
     let scroll_ref = NodeRef::<Div>::new();
     let thread_ref = NodeRef::<Div>::new();
+    let scroll_frame = StoredValue::new_local(Option::<AnimationFrameRequestHandle>::None);
+    let last_client_height = StoredValue::new(0_i32);
+
+    install_scroll_resize_observer(scroll_ref, pinned_to_bottom, last_client_height);
 
     let scroll_to_bottom = move || {
         if let Some(el) = scroll_ref.get_untracked() {
+            last_client_height.set_value(el.client_height());
             el.set_scroll_top(el.scroll_height());
             pinned_to_bottom.set(true);
         }
@@ -1598,10 +1679,20 @@ fn ScrollableThreadPane(
         thread.streaming_tails.track();
         thread.active_working.track();
         if pinned_to_bottom.get_untracked() {
-            scroll_to_bottom();
+            schedule_animation_frame(scroll_frame, "manager thread scroll", move || {
+                if pinned_to_bottom.try_get_untracked() == Some(true)
+                    && let Some(el) = scroll_ref.try_get_untracked().flatten()
+                {
+                    last_client_height.set_value(el.client_height());
+                    el.set_scroll_top(el.scroll_height());
+                }
+            });
         }
     });
-    on_cleanup(move || auto_follow.stop());
+    on_cleanup(move || {
+        auto_follow.stop();
+        cancel_animation_frame(scroll_frame);
+    });
 
     let update_quote_selection = Callback::new(move |()| {
         if quote_popover.is_disposed() {
@@ -1642,7 +1733,14 @@ fn ScrollableThreadPane(
                 on:scroll=move |_| {
                     quote_popover.set(None);
                     if let Some(el) = scroll_ref.get_untracked() {
-                        let distance = el.scroll_height() - el.scroll_top() - el.client_height();
+                        let current_height = el.client_height();
+                        let prev_height = last_client_height.get_value();
+                        last_client_height.set_value(current_height);
+                        if current_height < prev_height && pinned_to_bottom.get_untracked() {
+                            el.set_scroll_top(el.scroll_height());
+                            return;
+                        }
+                        let distance = el.scroll_height() - el.scroll_top() - current_height;
                         pinned_to_bottom.set(distance <= SCROLL_PIN_THRESHOLD_PX);
                     }
                 }
@@ -1958,15 +2056,17 @@ fn WaitingQueueStrip(
     }
 }
 
-fn prepend_demoted_messages(existing_draft: &str, demoted: &[String]) -> String {
+fn prepend_demoted_messages(existing_draft: &str, demoted: &[String]) -> (String, usize) {
     if demoted.is_empty() {
-        return existing_draft.to_owned();
+        return (existing_draft.to_owned(), 0);
     }
     let joined = demoted.join("\n\n");
+    let joined_utf16 = joined.encode_utf16().count();
     if existing_draft.trim().is_empty() {
-        joined
+        (joined, joined_utf16)
     } else {
-        format!("{joined}\n\n{existing_draft}")
+        let added_prefix_utf16 = joined_utf16.saturating_add(2);
+        (format!("{joined}\n\n{existing_draft}"), added_prefix_utf16)
     }
 }
 

@@ -5,9 +5,12 @@ use beamshift_contracts::{
     ReasoningEffortLevel,
 };
 use leptos::html::{Button, Textarea};
+use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{HtmlElement, KeyboardEvent};
+use web_sys::{HtmlElement, HtmlTextAreaElement, KeyboardEvent};
+
+use super::{cancel_animation_frame, schedule_animation_frame};
 
 use crate::api;
 use crate::client_state::ManagerModelPrefs;
@@ -63,11 +66,7 @@ pub struct ComposerActions {
 #[component]
 pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> impl IntoView {
     let textarea_ref = NodeRef::<Textarea>::new();
-
-    let sync_height = Effect::new(move |_| {
-        signals.draft_text.track();
-        resize_textarea(&textarea_ref);
-    });
+    install_textarea_sync(textarea_ref, signals.draft_text, actions.dictation);
 
     let active_model = derive_active_model(signals);
 
@@ -81,10 +80,7 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
         }
     });
 
-    on_cleanup(move || {
-        sync_height.stop();
-        close_unsupported_effort.stop();
-    });
+    on_cleanup(move || close_unsupported_effort.stop());
 
     let has_payload = Memo::new(move |_| {
         !signals.draft_text.with(|text| text.trim().is_empty())
@@ -96,37 +92,23 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
     let consent = use_context::<HarnessConsentCtx>();
 
     let on_keydown = move |event: KeyboardEvent| {
-        if consent.is_some_and(|ctx| ctx.is_unlock_open()) {
-            return;
-        }
-        if event.key() == "Enter"
-            && !event.shift_key()
-            && !event.is_composing()
-            && !event.ctrl_key()
-            && !event.meta_key()
-            && !event.alt_key()
-        {
-            event.prevent_default();
-            if has_payload.get_untracked()
-                && has_model.get_untracked()
-                && !signals.sending.get_untracked()
-            {
-                actions.send.run(());
-            }
-        } else if event.key() == "Escape"
-            && signals.open_popover.get_untracked() != ComposerPopover::None
-        {
-            event.prevent_default();
-            signals.open_popover.set(ComposerPopover::None);
-        }
+        handle_composer_keydown(
+            &event,
+            consent,
+            signals,
+            actions.send,
+            has_payload,
+            has_model,
+        );
     };
 
     view! {
         <div
-            class="relative w-full rounded-[16px] bg-surface shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border),0_18px_42px_-20px_var(--shade)] focus-within:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong),0_22px_48px_-18px_var(--shade)] transition-shadow flex flex-col"
+            class=move || composer_shell_class(actions.dictation.phase.get().is_active())
             on:click=move |event| event.stop_propagation()
         >
             <ComposerTopStrip quotes=signals.quotes attached_files=signals.attached_files />
+            <DictationLiveBanner dictation=actions.dictation draft_text=signals.draft_text />
 
             <div class="flex flex-col min-w-0">
                 <textarea
@@ -144,6 +126,16 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
                     prop:value=move || signals.draft_text.get()
                     on:input=move |event| {
                         signals.draft_text.set(event_target_value(&event));
+                        sync_insert_offset_from_textarea(&textarea_ref, actions.dictation, true);
+                    }
+                    on:select=move |_| {
+                        sync_insert_offset_from_textarea(&textarea_ref, actions.dictation, false);
+                    }
+                    on:mouseup=move |_| {
+                        sync_insert_offset_from_textarea(&textarea_ref, actions.dictation, false);
+                    }
+                    on:keyup=move |_| {
+                        sync_insert_offset_from_textarea(&textarea_ref, actions.dictation, false);
                     }
                     on:keydown=on_keydown
                 ></textarea>
@@ -170,6 +162,63 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
     }
 }
 
+fn install_textarea_sync(
+    textarea_ref: NodeRef<Textarea>,
+    draft_text: RwSignal<String>,
+    dictation: ManagerDictation,
+) {
+    let frame_slot = StoredValue::new_local(Option::<AnimationFrameRequestHandle>::None);
+    let sync_height = Effect::new(move |_| {
+        draft_text.track();
+        dictation.pending_caret.track();
+        if textarea_ref.get().is_none() {
+            return;
+        }
+        schedule_animation_frame(frame_slot, "composer textarea", move || {
+            if let Some(el) = textarea_ref.try_get_untracked().flatten() {
+                sync_textarea_layout(&el, dictation);
+            }
+        });
+    });
+    on_cleanup(move || {
+        sync_height.stop();
+        cancel_animation_frame(frame_slot);
+    });
+}
+
+fn handle_composer_keydown(
+    event: &KeyboardEvent,
+    consent: Option<HarnessConsentCtx>,
+    signals: ComposerSignals,
+    send: Callback<()>,
+    has_payload: Memo<bool>,
+    has_model: Memo<bool>,
+) {
+    if consent.is_some_and(|ctx| ctx.is_unlock_open()) {
+        return;
+    }
+    if event.key() == "Enter"
+        && !event.shift_key()
+        && !event.is_composing()
+        && !event.ctrl_key()
+        && !event.meta_key()
+        && !event.alt_key()
+    {
+        event.prevent_default();
+        if has_payload.get_untracked()
+            && has_model.get_untracked()
+            && !signals.sending.get_untracked()
+        {
+            send.run(());
+        }
+    } else if event.key() == "Escape"
+        && signals.open_popover.get_untracked() != ComposerPopover::None
+    {
+        event.prevent_default();
+        signals.open_popover.set(ComposerPopover::None);
+    }
+}
+
 fn derive_active_model(signals: ComposerSignals) -> Memo<Option<ManagerModelDto>> {
     Memo::new(move |_| {
         let wanted_harness = signals.selected_harness.get();
@@ -186,17 +235,158 @@ fn derive_active_model(signals: ComposerSignals) -> Memo<Option<ManagerModelDto>
     })
 }
 
-fn resize_textarea(textarea_ref: &NodeRef<Textarea>) {
-    if let Some(el) = textarea_ref.get() {
-        let html_el: &web_sys::HtmlElement = el.as_ref();
-        let style = html_el.style();
-        if let Err(err) = style.set_property("height", "auto") {
-            web_sys::console::warn_2(&"textarea height reset failed".into(), &err);
-        }
-        let scroll_height = el.scroll_height().clamp(46, 150);
-        if let Err(err) = style.set_property("height", &format!("{scroll_height}px")) {
-            web_sys::console::warn_2(&"textarea height update failed".into(), &err);
-        }
+const fn composer_shell_class(dictating: bool) -> &'static str {
+    if dictating {
+        "relative w-full rounded-[16px] bg-surface shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--danger-ring),0_18px_42px_-20px_var(--shade)] focus-within:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--danger-ring),0_22px_48px_-18px_var(--shade)] transition-shadow flex flex-col"
+    } else {
+        "relative w-full rounded-[16px] bg-surface shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border),0_18px_42px_-20px_var(--shade)] focus-within:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong),0_22px_48px_-18px_var(--shade)] transition-shadow flex flex-col"
+    }
+}
+
+const fn dictation_phase_announcement(phase: DictatePhase) -> &'static str {
+    match phase {
+        DictatePhase::Idle => "",
+        DictatePhase::Preparing => "Starting dictation…",
+        DictatePhase::Listening => "Dictating…",
+        DictatePhase::Finishing => "Finishing dictation…",
+    }
+}
+
+#[component]
+fn DictationLiveBanner(dictation: ManagerDictation, draft_text: RwSignal<String>) -> impl IntoView {
+    let inserting_mid_draft = Memo::new(move |_| {
+        dictation
+            .insert_offset
+            .get()
+            .is_some_and(|offset| draft_text.with(|text| offset < text.encode_utf16().count()))
+    });
+
+    view! {
+        <span class="sr-only" role="status" aria-live="polite">
+            {move || dictation_phase_announcement(dictation.phase.get())}
+        </span>
+        <Show when=move || dictation.phase.get().is_active()>
+            <div class="flex items-center justify-between gap-2 px-3.5 pt-2.5 pb-0 text-[12px]">
+                <span class="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] font-medium">
+                    {move || {
+                        let phase = dictation.phase.get();
+                        match phase {
+                            DictatePhase::Preparing | DictatePhase::Finishing => view! {
+                                <IconLoaderCircle class="!w-3 !h-3 animate-spin flex-none" />
+                                <span>{dictation_phase_announcement(phase)}</span>
+                            }
+                            .into_any(),
+                            DictatePhase::Listening => view! {
+                                <span
+                                    class="w-[7px] h-[7px] rounded-full bg-danger flex-none motion-safe:animate-live-pulse"
+                                    aria-hidden="true"
+                                ></span>
+                                <span>{dictation_phase_announcement(phase)}</span>
+                                <span class="font-mono text-[11px] font-semibold tabular-nums">
+                                    {move || format_elapsed(dictation.elapsed_secs.get())}
+                                </span>
+                            }
+                            .into_any(),
+                            DictatePhase::Idle => ().into_any(),
+                        }
+                    }}
+                </span>
+                <Show when=move || inserting_mid_draft.get()>
+                    <span class="text-[11.5px] text-text-muted">"Inserting at cursor"</span>
+                </Show>
+            </div>
+        </Show>
+    }
+}
+
+fn sync_textarea_layout(el: &HtmlTextAreaElement, dictation: ManagerDictation) {
+    resize_textarea(el);
+    if el.value().is_empty() {
+        el.set_scroll_top(0);
+    }
+    if let Some(insert_offset) = dictation.take_pending_caret() {
+        sync_dictation_caret(el, insert_offset);
+    }
+}
+
+fn sync_dictation_caret(el: &HtmlTextAreaElement, insert_offset: usize) {
+    let value_utf16_len = el.value().encode_utf16().count();
+    let target = insert_offset.min(value_utf16_len);
+    if is_textarea_focused(el) {
+        set_textarea_caret(el, target);
+    }
+    if insert_offset >= value_utf16_len {
+        el.set_scroll_top(el.scroll_height());
+    }
+}
+
+fn is_textarea_focused(el: &HtmlTextAreaElement) -> bool {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.active_element())
+        .is_some_and(|active| {
+            let target: &web_sys::Element = el.as_ref();
+            active.is_same_node(Some(target))
+        })
+}
+
+fn read_textarea_caret(el: &HtmlTextAreaElement) -> Option<usize> {
+    el.selection_end()
+        .ok()
+        .flatten()
+        .and_then(|pos| usize::try_from(pos).ok())
+}
+
+fn focused_textarea_caret(textarea_ref: &NodeRef<Textarea>) -> Option<usize> {
+    let el = textarea_ref.try_get_untracked().flatten()?;
+    if !is_textarea_focused(&el) {
+        return None;
+    }
+    read_textarea_caret(&el)
+}
+
+fn is_textarea_caret_collapsed(el: &HtmlTextAreaElement) -> bool {
+    match (el.selection_start(), el.selection_end()) {
+        (Ok(start), Ok(end)) => start == end,
+        _ => false,
+    }
+}
+
+fn set_textarea_caret(el: &HtmlTextAreaElement, utf16_offset: usize) {
+    if !is_textarea_caret_collapsed(el) {
+        return;
+    }
+    let pos = u32::try_from(utf16_offset).unwrap_or(u32::MAX);
+    if let Err(err) = el.set_selection_range(pos, pos) {
+        web_sys::console::warn_2(&"textarea caret update failed".into(), &err);
+    }
+}
+
+fn sync_insert_offset_from_textarea(
+    textarea_ref: &NodeRef<Textarea>,
+    dictation: ManagerDictation,
+    text_changed: bool,
+) {
+    if !dictation.phase.get_untracked().is_active() {
+        return;
+    }
+    if let Some(el) = textarea_ref.try_get_untracked().flatten()
+        && let Some(pos) = read_textarea_caret(&el)
+        && (text_changed || dictation.insert_offset.get_untracked() != Some(pos))
+    {
+        dictation.update_insert_offset(pos);
+    }
+}
+
+fn resize_textarea(el: &HtmlTextAreaElement) {
+    let html_el: &HtmlElement = el.as_ref();
+    let style = html_el.style();
+    if let Err(err) = style.set_property("height", "auto") {
+        web_sys::console::warn_2(&"textarea height reset failed".into(), &err);
+    }
+    let scroll_height = el.scroll_height().clamp(46, 150);
+    if let Err(err) = style.set_property("height", &format!("{scroll_height}px")) {
+        web_sys::console::warn_2(&"textarea height update failed".into(), &err);
     }
 }
 
@@ -368,7 +558,7 @@ fn ComposerLeftBar(
                 </Show>
             </div>
 
-            <DictateButton dictation=actions.dictation />
+            <DictateButton dictation=actions.dictation textarea_ref=textarea_ref />
 
             <ModelTriggerButton
                 signals=signals
@@ -393,7 +583,7 @@ fn ComposerLeftBar(
 }
 
 #[component]
-fn DictateButton(dictation: ManagerDictation) -> impl IntoView {
+fn DictateButton(dictation: ManagerDictation, textarea_ref: NodeRef<Textarea>) -> impl IntoView {
     view! {
         <button
             type="button"
@@ -419,7 +609,19 @@ fn DictateButton(dictation: ManagerDictation) -> impl IntoView {
                     "w-8 h-8 rounded-[8px] inline-flex items-center justify-center bg-hover hover:bg-active hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] text-text-muted hover:text-text-strong flex-none cursor-pointer transition-colors"
                 }
             }
-            on:click=move |_| dictation.toggle()
+            on:mousedown=move |event| event.prevent_default()
+            on:click=move |_| {
+                let was_active = dictation.phase.get_untracked().is_active();
+                let anchor = if was_active {
+                    None
+                } else {
+                    focused_textarea_caret(&textarea_ref)
+                };
+                dictation.toggle_at(anchor);
+                if !was_active && dictation.phase.get_untracked().is_active() {
+                    focus_textarea_ref(&textarea_ref);
+                }
+            }
         >
             {move || match dictation.phase.get() {
                 DictatePhase::Idle => view! { <IconMic class="!w-3.5 !h-3.5" /> }.into_any(),

@@ -110,10 +110,6 @@ impl VmCpuTracker {
     fn retain_keys(&mut self, live_keys: &HashSet<VmProcessKey>) {
         self.samples.retain(|key, _| live_keys.contains(key));
     }
-
-    pub fn clear(&mut self) {
-        self.samples.clear();
-    }
 }
 
 struct RawProcStat {

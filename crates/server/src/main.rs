@@ -487,6 +487,9 @@ fn start_background_tasks(
     context: &Arc<ServerContext>,
     inputs: BackgroundTaskInputs,
 ) -> BackgroundTasks {
+    context
+        .dashboard
+        .start_snapshot_maintainer(Arc::clone(context));
     let shutdown = context.shutdown.clone();
     let change_bridge = spawn_change_bridge(
         &context.store,

@@ -1777,7 +1777,7 @@ fn ScrollableThreadPane(
         <div class="relative flex-1 min-h-0">
             <div
                 node_ref=scroll_ref
-                class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain [mask-image:linear-gradient(to_bottom,transparent_0,transparent_8px,var(--base-000)_28px)]"
+                class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain"
                 on:scroll=move |_| {
                     quote_popover.set(None);
                     if let Some(el) = scroll_ref.get_untracked() {

@@ -29,6 +29,12 @@ pub trait LedgerStore: Send + Sync {
 
     fn list_all_conversations(&self) -> Result<Vec<Conversation>, Self::Error>;
 
+    fn delete_conversation(
+        &self,
+        project_id: &ProjectId,
+        id: ConversationId,
+    ) -> Result<bool, Self::Error>;
+
     fn fork_continuation(
         &self,
         parent_id: ConversationId,

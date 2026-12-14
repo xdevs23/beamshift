@@ -29,7 +29,7 @@ use beamshift_core::manager_session::{
 };
 use beamshift_core::project::ProjectStore;
 use beamshift_ledger::agency::{
-    SessionActor, WorkRequest, interrupted_recovery_batch, ratchet, turn_error_batch,
+    SessionActor, SessionError, WorkRequest, interrupted_recovery_batch, ratchet, turn_error_batch,
     unresolved_tool_error_batch,
 };
 use beamshift_store::{SqliteStore, StoreError};
@@ -254,6 +254,27 @@ impl ManagerRunner {
     {
         self.stop_conversations_and_commit(&[conv_id], commit_stop)
             .await
+    }
+
+    pub fn forget_conversation(&self, conv_id: ConversationId) {
+        if lock_unpoison(&self.pending_wakes).remove(&conv_id) {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "cleared pending wake during conversation cleanup"
+            );
+        }
+        let mut peers = lock_unpoison(&self.peer_sessions);
+        let before = peers.len();
+        peers.retain(|_, session| session.conv_id != conv_id);
+        let removed_peers = before.saturating_sub(peers.len());
+        drop(peers);
+        if removed_peers > 0 {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                removed_peers, "cleared peer sessions during conversation cleanup"
+            );
+        }
+        self.session.forget_conversation(conv_id);
     }
 
     pub async fn stop_conversations_and_commit<T, Fut>(
@@ -497,8 +518,13 @@ impl ManagerRunner {
                 for peer_id in stale_peers {
                     self.abort_cancelled_peer_session(peer_id);
                 }
-                if active_matches || had_stale_peer {
-                    self.manager_vms.evict_conversation(conv_id).await;
+                if (active_matches || had_stale_peer)
+                    && !self.manager_vms.evict_conversation(conv_id).await
+                {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        "manager VM did not confirm stop after harness consent revocation"
+                    );
                 }
             }
 
@@ -565,6 +591,12 @@ impl ManagerRunner {
                             );
                         }
                     }
+                }
+                Err(SessionError::ConversationNotFound { .. }) => {
+                    debug!(
+                        conversation_id = conv_id.as_i64(),
+                        "skipping manager session tick for deleted conversation"
+                    );
                 }
                 Err(err) => {
                     warn!(
@@ -1714,5 +1746,336 @@ mod tests {
         }
         assert!(!done_tx.is_closed());
         drop(tabs_signal);
+    }
+
+    enum RunnerTestError {
+        Io(std::io::Error),
+        Store(beamshift_store::StoreError),
+        Credentials(crate::guest_credentials::GuestCredentialsError),
+        McpAuth(crate::mcp_auth::McpAuthError),
+        Session(beamshift_ledger::agency::SessionError<beamshift_store::StoreError>),
+        Join(tokio::task::JoinError),
+    }
+
+    impl std::fmt::Debug for RunnerTestError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Io(err) => write!(formatter, "io error: {err}"),
+                Self::Store(err) => write!(formatter, "store error: {err}"),
+                Self::Credentials(err) => write!(formatter, "credentials error: {err}"),
+                Self::McpAuth(err) => write!(formatter, "mcp auth error: {err}"),
+                Self::Session(err) => write!(formatter, "session error: {err}"),
+                Self::Join(err) => write!(formatter, "join error: {err}"),
+            }
+        }
+    }
+
+    impl From<std::io::Error> for RunnerTestError {
+        fn from(err: std::io::Error) -> Self {
+            Self::Io(err)
+        }
+    }
+
+    impl From<beamshift_store::StoreError> for RunnerTestError {
+        fn from(err: beamshift_store::StoreError) -> Self {
+            Self::Store(err)
+        }
+    }
+
+    impl From<crate::guest_credentials::GuestCredentialsError> for RunnerTestError {
+        fn from(err: crate::guest_credentials::GuestCredentialsError) -> Self {
+            Self::Credentials(err)
+        }
+    }
+
+    impl From<crate::mcp_auth::McpAuthError> for RunnerTestError {
+        fn from(err: crate::mcp_auth::McpAuthError) -> Self {
+            Self::McpAuth(err)
+        }
+    }
+
+    impl From<beamshift_ledger::agency::SessionError<beamshift_store::StoreError>> for RunnerTestError {
+        fn from(err: beamshift_ledger::agency::SessionError<beamshift_store::StoreError>) -> Self {
+            Self::Session(err)
+        }
+    }
+
+    impl From<tokio::task::JoinError> for RunnerTestError {
+        fn from(err: tokio::task::JoinError) -> Self {
+            Self::Join(err)
+        }
+    }
+
+    struct TempDirGuard {
+        path: std::path::PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Err(err) = std::fs::remove_dir_all(&self.path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    %err,
+                    "failed to clean up runner delete test temp dir"
+                );
+            }
+        }
+    }
+
+    struct RunnerDeleteFixture {
+        temp_dir: TempDirGuard,
+        store: std::sync::Arc<beamshift_store::SqliteStore>,
+        pool: std::sync::Arc<crate::manager_vm::ManagerVmPool>,
+        runner: std::sync::Arc<super::ManagerRunner>,
+        credentials: crate::guest_credentials::GuestCredentials,
+        shutdown: CancellationToken,
+        mem_tx: tokio::sync::watch::Sender<Option<crate::dashboard::HostMemorySample>>,
+        tabs_signal: beamshift_ledger::reactivity::DeferSignal,
+        wake_rx: tokio::sync::mpsc::UnboundedReceiver<ConversationId>,
+    }
+
+    impl RunnerDeleteFixture {
+        async fn new(prefix: &str) -> Result<Self, RunnerTestError> {
+            use std::sync::Arc;
+
+            use beamshift_isolated_vm::VmToolchain;
+            use beamshift_store::SqliteStore;
+            use tokio::sync::watch;
+
+            use crate::agentd_bridge::AgentdBroker;
+            use crate::guest_credentials::GuestCredentials;
+            use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
+            use crate::mcp_auth::{McpTokenBroker, load_or_create_signing_key};
+
+            let temp_dir = TempDirGuard::new(prefix)?;
+            let store = Arc::new(SqliteStore::open(&temp_dir.path)?);
+            let (bus, tabs_signal) = ChangeHub::new();
+            let bus = Arc::new(bus);
+            let credentials =
+                GuestCredentials::start(temp_dir.path.join("guest-credentials")).await?;
+            let cred_handle = credentials.handle();
+            let agentd = Arc::new(AgentdBroker::new(
+                String::from("ws://127.0.0.1:0/agentd"),
+                cred_handle.clone(),
+            ));
+            let signing_key = load_or_create_signing_key(&temp_dir.path)?;
+            let mcp_auth = Arc::new(McpTokenBroker::new(
+                String::from("http://127.0.0.1:0/mcp"),
+                signing_key,
+                cred_handle,
+            ));
+            let (mem_tx, mem_rx) = watch::channel(None);
+            let shutdown = CancellationToken::new();
+            let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
+                data_dir: temp_dir.path.clone(),
+                toolchain: VmToolchain::with_default_nix(),
+                store: Arc::clone(&store),
+                bus: Arc::clone(&bus),
+                agentd: Arc::clone(&agentd),
+                mcp_auth: Arc::clone(&mcp_auth),
+                memory_samples: mem_rx,
+                shutdown: shutdown.clone(),
+            }));
+            let (runner, wake_rx) = super::ManagerRunner::new(
+                Arc::clone(&store),
+                Arc::clone(&bus),
+                Arc::clone(&agentd),
+                Arc::clone(&pool),
+                shutdown.clone(),
+            );
+            Ok(Self {
+                temp_dir,
+                store,
+                pool,
+                runner,
+                credentials,
+                shutdown,
+                mem_tx,
+                tabs_signal,
+                wake_rx,
+            })
+        }
+
+        async fn finish(self) {
+            self.shutdown.cancel();
+            self.runner.shutdown().await;
+            self.pool.shutdown_all().await;
+            self.credentials.shutdown().await;
+            drop(self.mem_tx);
+            drop(self.tabs_signal);
+            drop(self.wake_rx);
+            drop(self.temp_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_and_commit_delete_cancels_active_turn_and_blocks_resurrection()
+    -> Result<(), RunnerTestError> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use beamshift_core::ledger::{BlockPayload, LedgerStore, NewBlock, Role};
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+        use uuid::Uuid;
+
+        use super::StartedPeerSession;
+
+        let fixture = RunnerDeleteFixture::new("beamshift-runner-delete").await?;
+        let project_id = ProjectId::new("proj-runner-del");
+        let project_root = fixture.temp_dir.path.join("repo");
+        std::fs::create_dir_all(&project_root)?;
+        let project = fixture.store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Runner Del"),
+            root_path: project_root.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(project.id, project_id);
+
+        let (conv, ids) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("active turn"),
+                queued_from: None,
+            })],
+        )?;
+        assert_eq!(ids.len(), 1);
+
+        let turn_id = TurnId::new(String::from("turn-active"));
+        let (handle, done_tx) = make_active_turn(&turn_id);
+        let turn_cancel = handle.cancel.clone();
+        let peer_id = Uuid::new_v4();
+        {
+            let mut active = beamshift_actor::lock_unpoison(&fixture.runner.active_turns);
+            assert!(active.insert(conv.id, handle).is_none());
+        }
+        {
+            let mut peers = beamshift_actor::lock_unpoison(&fixture.runner.peer_sessions);
+            assert!(
+                peers
+                    .insert(
+                        peer_id,
+                        StartedPeerSession {
+                            conv_id: conv.id,
+                            harness: ManagerHarnessId::Pi,
+                        },
+                    )
+                    .is_none()
+            );
+        }
+        fixture.runner.wake(conv.id);
+        assert!(fixture.runner.is_running(conv.id));
+
+        let turn_finished = Arc::new(AtomicBool::new(false));
+        let turn_finished_task = Arc::clone(&turn_finished);
+        let active_turns_task = Arc::clone(&fixture.runner.active_turns);
+        let conv_id = conv.id;
+        let fake_turn = tokio::spawn(async move {
+            turn_cancel.cancelled().await;
+            assert!(
+                beamshift_actor::lock_unpoison(&active_turns_task)
+                    .remove(&conv_id)
+                    .is_some()
+            );
+            turn_finished_task.store(true, Ordering::SeqCst);
+            assert!(done_tx.send(true).is_ok());
+        });
+
+        let store_for_delete = Arc::clone(&fixture.store);
+        let runner_for_forget = Arc::clone(&fixture.runner);
+        let project_for_delete = project_id.clone();
+        let turn_finished_check = Arc::clone(&turn_finished);
+        let deleted = fixture
+            .runner
+            .stop_and_commit(conv_id, || async move {
+                assert!(turn_finished_check.load(Ordering::SeqCst));
+                let removed = store_for_delete.delete_conversation(&project_for_delete, conv_id)?;
+                if removed {
+                    runner_for_forget.forget_conversation(conv_id);
+                }
+                Ok::<bool, beamshift_store::StoreError>(removed)
+            })
+            .await?;
+        assert!(deleted);
+        fake_turn.await?;
+
+        assert!(!fixture.runner.is_running(conv_id));
+        assert!(beamshift_actor::lock_unpoison(&fixture.runner.peer_sessions).is_empty());
+        assert!(fixture.store.get_conversation(conv_id)?.is_none());
+
+        fixture.runner.unlatch();
+        fixture.runner.handle_tick(conv_id).await;
+        assert!(!fixture.runner.is_running(conv_id));
+        assert!(fixture.store.get_conversation(conv_id)?.is_none());
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forget_conversation_prunes_session_actor_dispatch_records()
+    -> Result<(), RunnerTestError> {
+        use beamshift_core::ledger::{BlockPayload, LedgerStore, NewBlock, Role};
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+        use beamshift_ledger::agency::{SessionError, WorkRequest};
+
+        let fixture = RunnerDeleteFixture::new("beamshift-runner-session-prune").await?;
+        let project_id = ProjectId::new("proj-session-prune");
+        let project_root = fixture.temp_dir.path.join("repo");
+        std::fs::create_dir_all(&project_root)?;
+        let project = fixture.store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Session Prune"),
+            root_path: project_root.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(project.id, project_id);
+
+        let (conv, ids) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("dispatch record test"),
+                queued_from: None,
+            })],
+        )?;
+        assert_eq!(ids.len(), 1);
+
+        fixture.runner.unlatch();
+        let first_tick = fixture.runner.session.tick(conv.id).await?;
+        assert_eq!(first_tick.dispatch, vec![WorkRequest::ModelTurn]);
+
+        let duplicate_tick = fixture.runner.session.tick(conv.id).await?;
+        assert!(duplicate_tick.dispatch.is_empty());
+
+        fixture.runner.forget_conversation(conv.id);
+
+        let after_forget = fixture.runner.session.tick(conv.id).await?;
+        assert_eq!(after_forget.dispatch, vec![WorkRequest::ModelTurn]);
+
+        assert!(fixture.store.delete_conversation(&project_id, conv.id)?);
+        fixture.runner.forget_conversation(conv.id);
+
+        let missing_tick = fixture.runner.session.tick(conv.id).await;
+        assert!(matches!(
+            missing_tick,
+            Err(SessionError::ConversationNotFound { conversation_id }) if conversation_id == conv.id
+        ));
+
+        fixture.finish().await;
+        Ok(())
     }
 }

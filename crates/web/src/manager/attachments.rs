@@ -288,6 +288,10 @@ impl ManagerAttachments {
         self.clear_and_delete_unclaimed();
     }
 
+    pub fn clear(self) {
+        self.clear_and_delete_unclaimed();
+    }
+
     fn clear_and_delete_unclaimed(self) {
         self.abort_all_in_flight();
         let removed = self.items.try_update(std::mem::take).unwrap_or_default();
@@ -638,7 +642,10 @@ pub fn ComposerDropOverlay(active: ReadSignal<bool>) -> impl IntoView {
 }
 
 #[component]
-pub fn ManagerAttachmentStrip(attachments: ManagerAttachments) -> impl IntoView {
+pub fn ManagerAttachmentStrip(
+    attachments: ManagerAttachments,
+    disabled: Memo<bool>,
+) -> impl IntoView {
     view! {
         <span class="sr-only" role="status" aria-live="polite">
             {move || attachments.last_announcement.get()}
@@ -657,6 +664,7 @@ pub fn ManagerAttachmentStrip(attachments: ManagerAttachments) -> impl IntoView 
                         is_image=item.is_image
                         preview_url=item.preview_url
                         attachments=attachments
+                        disabled=disabled
                     />
                 </For>
             </div>
@@ -682,6 +690,7 @@ fn AttachmentCard(
     is_image: bool,
     preview_url: Option<String>,
     attachments: ManagerAttachments,
+    disabled: Memo<bool>,
 ) -> impl IntoView {
     let live_state = Memo::new(move |_| {
         attachments.items.with(|list| {
@@ -699,6 +708,7 @@ fn AttachmentCard(
                 preview_url=url
                 live_state=live_state
                 attachments=attachments
+                disabled=disabled
             />
         }
         .into_any(),
@@ -709,6 +719,7 @@ fn AttachmentCard(
                 initial_size=initial_size
                 live_state=live_state
                 attachments=attachments
+                disabled=disabled
             />
         }
         .into_any(),
@@ -721,12 +732,14 @@ fn AttachmentRemoveButton(
     file_name: String,
     live_state: LiveAttachmentState,
     attachments: ManagerAttachments,
+    disabled: Memo<bool>,
     class: &'static str,
     icon_class: &'static str,
 ) -> impl IntoView {
     view! {
         <button
             type="button"
+            disabled=move || disabled.get()
             aria-label=move || {
                 if live_is_uploading(live_state) {
                     format!("Cancel upload of {file_name}")
@@ -744,7 +757,9 @@ fn AttachmentRemoveButton(
             class=class
             on:click=move |event| {
                 event.stop_propagation();
-                attachments.remove(local_id);
+                if !disabled.get_untracked() {
+                    attachments.remove(local_id);
+                }
             }
         >
             <IconClose class=icon_class />
@@ -793,6 +808,7 @@ fn ImageAttachmentCard(
     preview_url: String,
     live_state: LiveAttachmentState,
     attachments: ManagerAttachments,
+    disabled: Memo<bool>,
 ) -> impl IntoView {
     let title_name = file_name.clone();
     let label_name = file_name.clone();
@@ -867,7 +883,8 @@ fn ImageAttachmentCard(
                 file_name=remove_name
                 live_state=live_state
                 attachments=attachments
-                class="absolute top-1 right-1 z-10 w-5 h-5 rounded-full bg-glass-sheet/90 backdrop-blur-md shadow-[inset_0_0_0_1px_var(--border-strong),0_2px_6px_var(--shade)] grid place-items-center text-text-muted hover:bg-danger-bg hover:text-danger-text opacity-90 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 max-md:opacity-100 cursor-pointer transition-all"
+                disabled=disabled
+                class="absolute top-1 right-1 z-10 w-5 h-5 rounded-full bg-glass-sheet/90 backdrop-blur-md shadow-[inset_0_0_0_1px_var(--border-strong),0_2px_6px_var(--shade)] grid place-items-center text-text-muted hover:bg-danger-bg hover:text-danger-text opacity-90 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 max-md:opacity-100 cursor-pointer disabled:opacity-45 disabled:cursor-default transition-all"
                 icon_class="!w-3 !h-3 [stroke-width:2.2]"
             />
         </div>
@@ -881,6 +898,7 @@ fn FileAttachmentCard(
     initial_size: u64,
     live_state: LiveAttachmentState,
     attachments: ManagerAttachments,
+    disabled: Memo<bool>,
 ) -> impl IntoView {
     let visual_kind = classify_file_kind(&file_name);
     let title_name = file_name.clone();
@@ -947,7 +965,8 @@ fn FileAttachmentCard(
                 file_name=remove_name
                 live_state=live_state
                 attachments=attachments
-                class="w-6 h-6 rounded-[7px] grid place-items-center text-text-muted hover:bg-danger-bg hover:text-danger-text flex-none cursor-pointer transition-colors"
+                disabled=disabled
+                class="w-6 h-6 rounded-[7px] grid place-items-center text-text-muted hover:bg-danger-bg hover:text-danger-text flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
                 icon_class="!w-3 !h-3 [stroke-width:2]"
             />
 

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::error::Error;
-use std::fs;
-use std::io;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
@@ -428,67 +426,52 @@ pub async fn delete_project(
 
     let store = Arc::clone(&context.store);
     let project_for_check = project.clone();
-    let conversation_ids = task::spawn_blocking(move || -> Result<Vec<ConversationId>, ApiError> {
-        if let Some(bare_repo) = project_for_check.managed_git_dir() {
-            let worktrees = store
-                .list_worktrees(&project_for_check.id)
-                .map_err(ApiError::from_store)?;
-            if worktrees_api::project_has_active_sessions(store.as_ref(), &worktrees, &live_tabs)? {
-                return Err(ApiError::conflict(
-                    "project_has_active_sessions",
-                    "Stop running VMs and close active terminals in this project before deleting it.",
-                ));
-            }
-            if !force
-                && worktrees.iter().any(|worktree| {
-                    git_repos::inspect_worktree(
-                        bare_repo,
-                        &worktree.id,
-                        FsPath::new(&worktree.path),
-                    )
-                    .dirty
-                })
-            {
-                return Err(ApiError::conflict(
-                    "project_has_dirty_worktrees",
-                    "One or more worktrees have uncommitted changes or could not be verified. Pass force=1 to delete anyway.",
-                ));
-            }
-        }
-        let conversations = store
-            .list_conversations(&project_for_check.id)
-            .map_err(ApiError::from_store)?;
-        Ok(conversations.into_iter().map(|conv| conv.id).collect())
+    let conversation_ids = task::spawn_blocking(move || {
+        verify_project_deletable_and_list_conversations(
+            store.as_ref(),
+            &project_for_check,
+            &live_tabs,
+            force,
+        )
     })
     .await
     .map_err(|_| ApiError::internal("storage task failed"))??;
 
-    let manager_dirs: Vec<(PathBuf, &'static str)> = conversation_ids
-        .iter()
-        .flat_map(|&conv_id| {
-            [
-                (context.manager_vms.workspace_dir(conv_id), "workspace"),
-                (context.manager_vms.session_dir(conv_id), "session"),
-            ]
-        })
-        .collect();
-
     let manager_vms = Arc::clone(&context.manager_vms);
+    let runner_for_cleanup = Arc::clone(&context.manager_runner);
     let store = Arc::clone(&context.store);
     let conv_ids_to_evict = conversation_ids.clone();
     let removed = context
         .manager_runner
         .stop_conversations_and_commit(&conversation_ids, || async move {
-            for conv_id in conv_ids_to_evict {
-                manager_vms.evict_conversation(conv_id).await;
+            for &conv_id in &conv_ids_to_evict {
+                if !manager_vms.evict_conversation(conv_id).await {
+                    return Err(ApiError::internal(format!(
+                        "Failed to stop the running VM for conversation {}.",
+                        conv_id.as_i64()
+                    )));
+                }
             }
-            task::spawn_blocking(move || {
+            let deleted = task::spawn_blocking(move || {
                 store
                     .delete_project(&project_id)
                     .map_err(ApiError::from_store)
             })
             .await
-            .map_err(|_| ApiError::internal("storage task failed"))?
+            .map_err(|_| ApiError::internal("storage task failed"))??;
+            if deleted {
+                for conv_id in conv_ids_to_evict {
+                    runner_for_cleanup.forget_conversation(conv_id);
+                    if let Err(err) = manager_vms.remove_conversation_dirs(conv_id).await {
+                        warn!(
+                            conversation_id = conv_id.as_i64(),
+                            %err,
+                            "failed to remove manager conversation directories on project deletion"
+                        );
+                    }
+                }
+            }
+            Ok(deleted)
         })
         .await?;
 
@@ -497,7 +480,7 @@ pub async fn delete_project(
             .manager_attachments
             .delete_project(&project.id)
             .await;
-        remove_deleted_project_dirs(context.data_dir.clone(), project, manager_dirs).await;
+        remove_deleted_project_dirs(context.data_dir.clone(), project).await;
     }
     drop(lifecycle_guard);
 
@@ -511,15 +494,42 @@ pub async fn delete_project(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn remove_deleted_project_dirs(
-    data_dir: PathBuf,
-    project: Project,
-    manager_dirs: Vec<(PathBuf, &'static str)>,
-) {
-    if let Err(err) = task::spawn_blocking(move || {
-        for (dir, kind) in manager_dirs {
-            remove_manager_dir(&dir, kind);
+fn verify_project_deletable_and_list_conversations(
+    store: &beamshift_store::SqliteStore,
+    project: &Project,
+    live_tabs: &[beamshift_core::terminal::TabMeta],
+    force: bool,
+) -> Result<Vec<ConversationId>, ApiError> {
+    if let Some(bare_repo) = project.managed_git_dir() {
+        let worktrees = store
+            .list_worktrees(&project.id)
+            .map_err(ApiError::from_store)?;
+        if worktrees_api::project_has_active_sessions(store, &worktrees, live_tabs)? {
+            return Err(ApiError::conflict(
+                "project_has_active_sessions",
+                "Stop running VMs and close active terminals in this project before deleting it.",
+            ));
         }
+        if !force
+            && worktrees.iter().any(|worktree| {
+                git_repos::inspect_worktree(bare_repo, &worktree.id, FsPath::new(&worktree.path))
+                    .dirty
+            })
+        {
+            return Err(ApiError::conflict(
+                "project_has_dirty_worktrees",
+                "One or more worktrees have uncommitted changes or could not be verified. Pass force=1 to delete anyway.",
+            ));
+        }
+    }
+    let conversations = store
+        .list_conversations(&project.id)
+        .map_err(ApiError::from_store)?;
+    Ok(conversations.into_iter().map(|conv| conv.id).collect())
+}
+
+async fn remove_deleted_project_dirs(data_dir: PathBuf, project: Project) {
+    if let Err(err) = task::spawn_blocking(move || {
         draft_storage::remove_project_drafts_dir(&data_dir, &project.id);
         if project.source_kind == ProjectSourceKind::ManagedGit {
             git_repos::remove_managed_project_dirs(
@@ -532,19 +542,6 @@ async fn remove_deleted_project_dirs(
     .await
     {
         warn!(%err, "project directory cleanup task ended abnormally");
-    }
-}
-
-fn remove_manager_dir(path: &FsPath, kind: &'static str) {
-    if let Err(err) = fs::remove_dir_all(path)
-        && err.kind() != io::ErrorKind::NotFound
-    {
-        warn!(
-            path = %path.display(),
-            kind,
-            %err,
-            "failed to remove manager conversation directory on project deletion"
-        );
     }
 }
 

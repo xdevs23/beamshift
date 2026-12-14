@@ -15,6 +15,7 @@ use beamshift_contracts::{
     SendManagerMessageRequest, SendManagerMessageResponse, StopManagerConversationResponse,
     UpdateManagerSettingsRequest,
 };
+use beamshift_core::change::ChangeTopic;
 use beamshift_core::harness_consent::HarnessConsentStore;
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, BlockRef, CasOutcome, Conversation, ConversationId,
@@ -29,6 +30,7 @@ use serde::Deserialize;
 use tokio::task;
 use tracing::{error, warn};
 
+use crate::bus::ChangeHub;
 use crate::manager_attachments::{
     ClaimedBatch, ManagerAttachmentMaterializeError, ManagerAttachmentResolveError,
     ManagerAttachmentStore, format_message_with_attachments,
@@ -41,7 +43,8 @@ use crate::manager_records::{
     active_conversation_config, blocks_to_dtos, config_to_dto, conversation_to_dto,
     queued_record_to_dto, streaming_tail_to_dto,
 };
-use crate::manager_vm::CatalogRefreshError;
+use crate::manager_runner::ManagerRunner;
+use crate::manager_vm::{CatalogRefreshError, ManagerVmPool};
 use crate::routes::ServerContext;
 
 const MAX_CAS_ATTEMPTS: usize = 8;
@@ -52,6 +55,7 @@ pub struct ManagerConversationQuery {
     pub conversation_id: Option<i64>,
 }
 
+#[derive(Debug)]
 pub enum ManagerApiError {
     ProjectNotFound,
     ConversationNotFound { id: i64 },
@@ -69,6 +73,7 @@ pub enum ManagerApiError {
     QueueFull,
     QueuedNotWaiting { block_id: i64 },
     Conflict,
+    VmEvictionFailed { id: i64 },
     Storage,
 }
 
@@ -170,11 +175,9 @@ impl IntoResponse for ManagerApiError {
             Self::AttachmentNotFound { id } => {
                 attachment_error_details(AttachmentErrorKind::NotFound, &id)
             }
-            Self::AttachmentMaterialize => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "attachment_materialize_failed",
-                String::from("Failed to prepare attached files for the conversation."),
-            ),
+            Self::AttachmentMaterialize => {
+                attachment_error_details(AttachmentErrorKind::Materialize, "")
+            }
             Self::InvalidForkTarget { block_id } => (
                 StatusCode::BAD_REQUEST,
                 "invalid_fork_target",
@@ -219,6 +222,11 @@ impl IntoResponse for ManagerApiError {
                 "conversation_conflict",
                 String::from("Conversation changed concurrently. Please retry."),
             ),
+            Self::VmEvictionFailed { id } => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "vm_eviction_failed",
+                format!("Failed to stop the running VM for conversation {id}. Please retry."),
+            ),
             Self::Storage => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
@@ -241,6 +249,7 @@ enum AttachmentErrorKind {
     Invalid,
     Duplicate,
     NotFound,
+    Materialize,
 }
 
 fn attachment_error_details(
@@ -262,6 +271,11 @@ fn attachment_error_details(
             StatusCode::NOT_FOUND,
             "attachment_not_found",
             format!("Attachment {id} was not found or already used."),
+        ),
+        AttachmentErrorKind::Materialize => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "attachment_materialize_failed",
+            String::from("Failed to prepare attached files for the conversation."),
         ),
     }
 }
@@ -812,6 +826,81 @@ pub async fn stop_conversation(
         StatusCode::OK,
         Json(StopManagerConversationResponse { demoted_messages }),
     ))
+}
+
+pub async fn delete_conversation(
+    State(context): State<Arc<ServerContext>>,
+    Path((project_id, raw_conv_id)): Path<(String, i64)>,
+) -> Result<StatusCode, ManagerApiError> {
+    delete_project_conversation(
+        &context.store,
+        &context.manager_runner,
+        &context.manager_vms,
+        &context.bus,
+        ProjectId::new(project_id),
+        ConversationId::new(raw_conv_id),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_project_conversation(
+    store: &Arc<SqliteStore>,
+    manager_runner: &Arc<ManagerRunner>,
+    manager_vms: &Arc<ManagerVmPool>,
+    bus: &ChangeHub,
+    project_id: ProjectId,
+    conv_id: ConversationId,
+) -> Result<(), ManagerApiError> {
+    let validation_project_id = project_id.clone();
+    let validated_conv_id = run_storage(store, move |store| {
+        ensure_project_exists(store, &validation_project_id)?;
+        let conversation = load_project_conversation(store, &validation_project_id, conv_id)?;
+        Ok(conversation.id)
+    })
+    .await?;
+
+    let store = Arc::clone(store);
+    let manager_vms = Arc::clone(manager_vms);
+    let runner_for_cleanup = Arc::clone(manager_runner);
+    let deleted = manager_runner
+        .stop_and_commit(validated_conv_id, || async move {
+            if !manager_vms.evict_conversation(validated_conv_id).await {
+                return Err(ManagerApiError::VmEvictionFailed {
+                    id: validated_conv_id.as_i64(),
+                });
+            }
+            let deleted = run_storage(&store, move |store| {
+                store
+                    .delete_conversation(&project_id, validated_conv_id)
+                    .map_err(|err| ManagerApiError::from_store(&err))
+            })
+            .await?;
+            if deleted {
+                runner_for_cleanup.forget_conversation(validated_conv_id);
+                if let Err(err) = manager_vms
+                    .remove_conversation_dirs(validated_conv_id)
+                    .await
+                {
+                    warn!(
+                        conversation_id = validated_conv_id.as_i64(),
+                        %err,
+                        "failed to remove manager conversation directories after deletion"
+                    );
+                }
+            }
+            Ok::<bool, ManagerApiError>(deleted)
+        })
+        .await?;
+
+    if !deleted {
+        return Err(ManagerApiError::ConversationNotFound {
+            id: validated_conv_id.as_i64(),
+        });
+    }
+
+    bus.push(ChangeTopic::Ledger);
+    Ok(())
 }
 
 struct SelectionOverride {
@@ -1824,5 +1913,629 @@ mod send_message_attachment_tests {
             (Err(_), Err(_)) => Err(String::from("both concurrent sends failed")),
             (Ok(_), Err(_)) | (Err(_), Ok(_)) => Err(String::from("loser returned non-404 error")),
         }
+    }
+}
+
+#[cfg(test)]
+mod delete_conversation_tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use beamshift_contracts::ManagerRunStage;
+    use beamshift_core::change::ChangeTopic;
+    use beamshift_core::ledger::{
+        BlockPayload, ConversationId, LedgerStore, NewBlock, ReasoningEffort, Role, StreamId,
+        StreamingDelta, StreamingKind,
+    };
+    use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+    use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
+    use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+    use beamshift_isolated_vm::VmToolchain;
+    use beamshift_ledger::reactivity::DeferSignal;
+    use beamshift_store::{SqliteStore, StoreError};
+    use tokio::sync::{mpsc, watch};
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    use super::{ManagerApiError, delete_project_conversation};
+    use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
+    use crate::bus::ChangeHub;
+    use crate::dashboard::HostMemorySample;
+    use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
+    use crate::manager_runner::ManagerRunner;
+    use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
+    use crate::mcp_auth::{McpAuthError, McpTokenBroker, load_or_create_signing_key};
+
+    enum DeleteTestError {
+        Io(std::io::Error),
+        Store(StoreError),
+        Credentials(GuestCredentialsError),
+        McpAuth(McpAuthError),
+        Agentd(AgentdBridgeError),
+        Api(ManagerApiError),
+        Join(tokio::task::JoinError),
+        BusClosed,
+    }
+
+    impl std::fmt::Debug for DeleteTestError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Io(err) => write!(formatter, "io error: {err}"),
+                Self::Store(err) => write!(formatter, "store error: {err}"),
+                Self::Credentials(err) => write!(formatter, "credentials error: {err}"),
+                Self::McpAuth(err) => write!(formatter, "mcp auth error: {err}"),
+                Self::Agentd(err) => write!(formatter, "agentd error: {err}"),
+                Self::Api(err) => write!(formatter, "manager api error: {err:?}"),
+                Self::Join(err) => write!(formatter, "join error: {err}"),
+                Self::BusClosed => formatter.write_str("change bus closed unexpectedly"),
+            }
+        }
+    }
+
+    impl From<std::io::Error> for DeleteTestError {
+        fn from(err: std::io::Error) -> Self {
+            Self::Io(err)
+        }
+    }
+
+    impl From<StoreError> for DeleteTestError {
+        fn from(err: StoreError) -> Self {
+            Self::Store(err)
+        }
+    }
+
+    impl From<GuestCredentialsError> for DeleteTestError {
+        fn from(err: GuestCredentialsError) -> Self {
+            Self::Credentials(err)
+        }
+    }
+
+    impl From<McpAuthError> for DeleteTestError {
+        fn from(err: McpAuthError) -> Self {
+            Self::McpAuth(err)
+        }
+    }
+
+    impl From<AgentdBridgeError> for DeleteTestError {
+        fn from(err: AgentdBridgeError) -> Self {
+            Self::Agentd(err)
+        }
+    }
+
+    impl From<ManagerApiError> for DeleteTestError {
+        fn from(err: ManagerApiError) -> Self {
+            Self::Api(err)
+        }
+    }
+
+    impl From<tokio::task::JoinError> for DeleteTestError {
+        fn from(err: tokio::task::JoinError) -> Self {
+            Self::Join(err)
+        }
+    }
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    %err,
+                    "failed to clean up delete conversation test temp dir"
+                );
+            }
+        }
+    }
+
+    struct TestManagerFixture {
+        dir: TempDirGuard,
+        store: Arc<SqliteStore>,
+        bus: Arc<ChangeHub>,
+        agentd: Arc<AgentdBroker>,
+        mcp_auth: Arc<McpTokenBroker>,
+        pool: Arc<ManagerVmPool>,
+        runner: Arc<ManagerRunner>,
+        credentials: GuestCredentials,
+        shutdown: CancellationToken,
+        mem_tx: watch::Sender<Option<HostMemorySample>>,
+        defer_signal: DeferSignal,
+        wake_rx: Option<mpsc::UnboundedReceiver<ConversationId>>,
+    }
+
+    impl TestManagerFixture {
+        async fn new(prefix: &str) -> Result<Self, DeleteTestError> {
+            Self::with_toolchain(prefix, VmToolchain::with_default_nix()).await
+        }
+
+        async fn with_toolchain(
+            prefix: &str,
+            toolchain: VmToolchain,
+        ) -> Result<Self, DeleteTestError> {
+            let dir = TempDirGuard::new(prefix)?;
+            let store = Arc::new(SqliteStore::open(&dir.path)?);
+            let (bus, defer_signal) = ChangeHub::new();
+            let bus = Arc::new(bus);
+            let credentials = GuestCredentials::start(dir.path.join("guest-credentials")).await?;
+            let cred_handle = credentials.handle();
+            let agentd = Arc::new(AgentdBroker::new(
+                String::from("ws://127.0.0.1:0/agentd"),
+                cred_handle.clone(),
+            ));
+            let signing_key = load_or_create_signing_key(&dir.path)?;
+            let mcp_auth = Arc::new(McpTokenBroker::new(
+                String::from("http://127.0.0.1:0/mcp"),
+                signing_key,
+                cred_handle,
+            ));
+            let (mem_tx, mem_rx) = watch::channel(None);
+            let shutdown = CancellationToken::new();
+            let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
+                data_dir: dir.path.clone(),
+                toolchain,
+                store: Arc::clone(&store),
+                bus: Arc::clone(&bus),
+                agentd: Arc::clone(&agentd),
+                mcp_auth: Arc::clone(&mcp_auth),
+                memory_samples: mem_rx,
+                shutdown: shutdown.clone(),
+            }));
+            let (runner, wake_rx) = ManagerRunner::new(
+                Arc::clone(&store),
+                Arc::clone(&bus),
+                Arc::clone(&agentd),
+                Arc::clone(&pool),
+                shutdown.clone(),
+            );
+            Ok(Self {
+                dir,
+                store,
+                bus,
+                agentd,
+                mcp_auth,
+                pool,
+                runner,
+                credentials,
+                shutdown,
+                mem_tx,
+                defer_signal,
+                wake_rx: Some(wake_rx),
+            })
+        }
+
+        async fn finish(self) {
+            self.shutdown.cancel();
+            self.runner.shutdown().await;
+            self.pool.shutdown_all().await;
+            self.credentials.shutdown().await;
+            drop(self.mem_tx);
+            drop(self.defer_signal);
+            drop(self.wake_rx);
+            drop(self.dir);
+        }
+    }
+
+    fn create_test_project(
+        store: &SqliteStore,
+        id: &str,
+        root_dir: &std::path::Path,
+    ) -> Result<ProjectId, DeleteTestError> {
+        let project_id = ProjectId::new(id);
+        let root_path = root_dir.join(id);
+        fs::create_dir_all(&root_path)?;
+        let created = store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: format!("Project {id}"),
+            root_path: root_path.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(created.id, project_id);
+        Ok(project_id)
+    }
+
+    #[tokio::test]
+    async fn delete_conversation_cleans_store_dirs_credentials_and_publishes_change()
+    -> Result<(), DeleteTestError> {
+        let fixture = TestManagerFixture::new("beamshift-delete-conv-ok").await?;
+        let project_id = create_test_project(&fixture.store, "proj-a", &fixture.dir.path)?;
+
+        let (conv, ids) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("hello pm"),
+                    queued_from: None,
+                }),
+                NewBlock::hidden(BlockPayload::QueuedUserMessage {
+                    content: String::from("queued message"),
+                }),
+            ],
+        )?;
+        assert_eq!(ids.len(), 2);
+        let tail = fixture.store.upsert_streaming_tail(
+            conv.id,
+            &StreamingDelta {
+                stream_id: StreamId::new("stream-1"),
+                kind: StreamingKind::Text,
+                delta: String::from("streaming"),
+            },
+        )?;
+        assert_eq!(tail.stream_id, StreamId::new("stream-1"));
+        let session = fixture.store.upsert_manager_session(
+            conv.id,
+            CatalogHarness::Pi,
+            Some(&HarnessSessionId::new("sess-1")),
+            Some(&VmId::new("vm-1")),
+        )?;
+        assert_eq!(session.conversation_id, conv.id);
+
+        let (sibling, sibling_ids) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("keep sibling"),
+                queued_from: None,
+            })],
+        )?;
+        assert_eq!(sibling_ids.len(), 1);
+
+        let workspace_dir = fixture.pool.workspace_dir(conv.id);
+        let session_dir = fixture.pool.session_dir(conv.id);
+        fs::create_dir_all(&workspace_dir)?;
+        fs::create_dir_all(&session_dir)?;
+        fs::write(workspace_dir.join("note.txt"), "workspace")?;
+        fs::write(session_dir.join("state.json"), "{}")?;
+
+        let sibling_workspace = fixture.pool.workspace_dir(sibling.id);
+        fs::create_dir_all(&sibling_workspace)?;
+        fs::write(sibling_workspace.join("keep.txt"), "keep")?;
+
+        let mcp_file = fixture
+            .mcp_auth
+            .provision_manager_conversation(conv.id, &project_id)
+            .await?;
+        let agentd_file = fixture.agentd.provision_conversation(conv.id).await?;
+        assert!(mcp_file.exists());
+        assert!(agentd_file.exists());
+
+        let (mut bus_rx, attach) = fixture.bus.attach(None);
+        assert_eq!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { count: 0 }
+        );
+
+        delete_project_conversation(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.pool,
+            &fixture.bus,
+            project_id.clone(),
+            conv.id,
+        )
+        .await?;
+
+        assert!(fixture.store.get_conversation(conv.id)?.is_none());
+        assert!(fixture.store.get_manager_session(conv.id)?.is_none());
+        assert!(!workspace_dir.exists());
+        assert!(!session_dir.exists());
+        assert!(!mcp_file.exists());
+        assert!(!agentd_file.exists());
+
+        assert!(fixture.store.get_conversation(sibling.id)?.is_some());
+        assert!(sibling_workspace.join("keep.txt").exists());
+
+        let mut ledger_events = 0_usize;
+        while let Ok(envelope) = bus_rx.try_recv() {
+            if envelope.event.topic == ChangeTopic::Ledger {
+                ledger_events += 1;
+            }
+        }
+        assert_eq!(ledger_events, 2);
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_conversation_rejects_wrong_project_without_touching_state()
+    -> Result<(), DeleteTestError> {
+        let fixture = TestManagerFixture::new("beamshift-delete-conv-owner").await?;
+        let project_a = create_test_project(&fixture.store, "proj-a", &fixture.dir.path)?;
+        let project_b = create_test_project(&fixture.store, "proj-b", &fixture.dir.path)?;
+
+        let (conv, ids) = fixture.store.create_conversation_with_blocks(
+            &project_a,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("owned by a"),
+                queued_from: None,
+            })],
+        )?;
+        assert_eq!(ids.len(), 1);
+
+        let workspace_dir = fixture.pool.workspace_dir(conv.id);
+        let session_dir = fixture.pool.session_dir(conv.id);
+        fs::create_dir_all(&workspace_dir)?;
+        fs::create_dir_all(&session_dir)?;
+
+        let outcome = delete_project_conversation(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.pool,
+            &fixture.bus,
+            project_b,
+            conv.id,
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Err(ManagerApiError::ConversationNotFound { id }) if id == conv.id.as_i64()
+        ));
+
+        assert!(fixture.store.get_conversation(conv.id)?.is_some());
+        assert_eq!(fixture.store.list_blocks(conv.id)?.len(), 1);
+        assert!(workspace_dir.exists());
+        assert!(session_dir.exists());
+
+        let missing_project = delete_project_conversation(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.pool,
+            &fixture.bus,
+            ProjectId::new("missing-project"),
+            conv.id,
+        )
+        .await;
+        assert!(matches!(
+            missing_project,
+            Err(ManagerApiError::ProjectNotFound)
+        ));
+
+        let missing_conv = delete_project_conversation(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.pool,
+            &fixture.bus,
+            project_a,
+            ConversationId::new(999_999),
+        )
+        .await;
+        assert!(matches!(
+            missing_conv,
+            Err(ManagerApiError::ConversationNotFound { id: 999_999 })
+        ));
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remove_conversation_dirs_unlinks_symlinks_without_touching_targets()
+    -> Result<(), DeleteTestError> {
+        let fixture = TestManagerFixture::new("beamshift-delete-conv-symlink").await?;
+        let outside_workspace = fixture.dir.path.join("outside-workspace-target");
+        let outside_session = fixture.dir.path.join("outside-session-target");
+        let outside_nested = fixture.dir.path.join("outside-nested-target");
+        fs::create_dir_all(&outside_workspace)?;
+        fs::create_dir_all(&outside_session)?;
+        fs::create_dir_all(&outside_nested)?;
+        fs::write(outside_workspace.join("sentinel.txt"), "keep workspace")?;
+        fs::write(outside_session.join("sentinel.txt"), "keep session")?;
+        fs::write(outside_nested.join("sentinel.txt"), "keep nested")?;
+
+        let symlinked_conv = ConversationId::new(42);
+        fs::create_dir_all(fixture.pool.workspaces_root())?;
+        fs::create_dir_all(fixture.pool.sessions_root())?;
+        let workspace_link = fixture.pool.workspace_dir(symlinked_conv);
+        let session_link = fixture.pool.session_dir(symlinked_conv);
+        std::os::unix::fs::symlink(&outside_workspace, &workspace_link)?;
+        std::os::unix::fs::symlink(&outside_session, &session_link)?;
+
+        fixture
+            .pool
+            .remove_conversation_dirs(symlinked_conv)
+            .await?;
+
+        assert!(fs::symlink_metadata(&workspace_link).is_err());
+        assert!(fs::symlink_metadata(&session_link).is_err());
+        assert!(outside_workspace.join("sentinel.txt").exists());
+        assert!(outside_session.join("sentinel.txt").exists());
+
+        let nested_conv = ConversationId::new(43);
+        let nested_workspace = fixture.pool.workspace_dir(nested_conv);
+        let nested_session = fixture.pool.session_dir(nested_conv);
+        fs::create_dir_all(&nested_workspace)?;
+        fs::create_dir_all(&nested_session)?;
+        std::os::unix::fs::symlink(&outside_nested, nested_workspace.join("escape-dir"))?;
+        std::os::unix::fs::symlink(
+            outside_nested.join("sentinel.txt"),
+            nested_session.join("escape-file"),
+        )?;
+
+        fixture.pool.remove_conversation_dirs(nested_conv).await?;
+
+        assert!(!nested_workspace.exists());
+        assert!(!nested_session.exists());
+        assert!(outside_nested.join("sentinel.txt").exists());
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconcile_startup_sweeps_orphaned_conversation_dirs_and_preserves_live_ones()
+    -> Result<(), DeleteTestError> {
+        let fixture = TestManagerFixture::new("beamshift-delete-conv-sweep").await?;
+        let project_id = create_test_project(&fixture.store, "proj-sweep", &fixture.dir.path)?;
+        let (live_conv, ids) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("live conv"),
+                queued_from: None,
+            })],
+        )?;
+        assert_eq!(ids.len(), 1);
+
+        let live_workspace = fixture.pool.workspace_dir(live_conv.id);
+        let live_session = fixture.pool.session_dir(live_conv.id);
+        fs::create_dir_all(&live_workspace)?;
+        fs::create_dir_all(&live_session)?;
+        fs::write(live_workspace.join("keep.txt"), "live")?;
+        fs::write(live_session.join("keep.json"), "{}")?;
+
+        let orphan_id = ConversationId::new(9001);
+        let orphan_workspace = fixture.pool.workspace_dir(orphan_id);
+        let orphan_session = fixture.pool.session_dir(orphan_id);
+        fs::create_dir_all(&orphan_workspace)?;
+        fs::create_dir_all(&orphan_session)?;
+        fs::write(orphan_workspace.join("stale.txt"), "orphan")?;
+
+        let outside = fixture.dir.path.join("outside-orphan-link");
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("sentinel.txt"), "do not touch")?;
+        let symlink_orphan_id = ConversationId::new(9002);
+        let symlink_orphan_workspace = fixture.pool.workspace_dir(symlink_orphan_id);
+        std::os::unix::fs::symlink(&outside, &symlink_orphan_workspace)?;
+
+        fixture.pool.reconcile_startup().await;
+
+        assert!(live_workspace.join("keep.txt").exists());
+        assert!(live_session.join("keep.json").exists());
+        assert!(!orphan_workspace.exists());
+        assert!(!orphan_session.exists());
+        assert!(fs::symlink_metadata(&symlink_orphan_workspace).is_err());
+        assert!(outside.join("sentinel.txt").exists());
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_conversation_with_active_turn_cancels_cleans_and_blocks_resurrection()
+    -> Result<(), DeleteTestError> {
+        let launcher_dir = TempDirGuard::new("beamshift-delete-active-launcher")?;
+        let launcher_script = launcher_dir.path.join("fake-launcher.sh");
+        fs::write(&launcher_script, "#!/bin/sh\nexec sleep 300\n")?;
+        fs::set_permissions(&launcher_script, fs::Permissions::from_mode(0o755))?;
+
+        let mut toolchain = VmToolchain::with_default_nix();
+        toolchain.launcher_bin = Some(launcher_script);
+
+        let mut fixture =
+            TestManagerFixture::with_toolchain("beamshift-delete-active-turn", toolchain).await?;
+        let project_id = create_test_project(&fixture.store, "proj-active", &fixture.dir.path)?;
+
+        let seeded = fixture.store.replace_harness_models_if_allowed(
+            CatalogHarness::Pi,
+            &[CatalogModel {
+                harness: CatalogHarness::Pi,
+                id: String::from("pi-default"),
+                name: String::from("Pi Default"),
+                context: None,
+                default_effort: ReasoningEffort::Medium,
+                supported_efforts: vec![ReasoningEffort::Medium],
+            }],
+        )?;
+        assert!(seeded);
+
+        let (conv, ids) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("active turn via real runner"),
+                queued_from: None,
+            })],
+        )?;
+        assert_eq!(ids.len(), 1);
+
+        let (mut bus_rx, attach) = fixture.bus.attach(None);
+        assert_eq!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { count: 0 }
+        );
+
+        let wake_rx = fixture.wake_rx.take().ok_or(DeleteTestError::BusClosed)?;
+        let loop_handle = fixture.runner.spawn_loop(wake_rx);
+        fixture.runner.unlatch();
+        fixture.runner.wake(conv.id);
+
+        loop {
+            if fixture
+                .runner
+                .run_status(conv.id)
+                .is_some_and(|status| status.stage == ManagerRunStage::LaunchingVm)
+            {
+                break;
+            }
+            if bus_rx.recv().await.is_none() {
+                return Err(DeleteTestError::BusClosed);
+            }
+        }
+
+        let workspace_dir = fixture.pool.workspace_dir(conv.id);
+        let session_dir = fixture.pool.session_dir(conv.id);
+        assert!(fixture.runner.is_running(conv.id));
+        assert!(workspace_dir.exists());
+        assert!(session_dir.exists());
+
+        while bus_rx.try_recv().is_ok() {}
+
+        delete_project_conversation(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.pool,
+            &fixture.bus,
+            project_id.clone(),
+            conv.id,
+        )
+        .await?;
+
+        assert!(!fixture.runner.is_running(conv.id));
+        assert!(fixture.store.get_conversation(conv.id)?.is_none());
+        assert!(!workspace_dir.exists());
+        assert!(!session_dir.exists());
+
+        let mut post_start_ledger_events = 0_usize;
+        while let Ok(envelope) = bus_rx.try_recv() {
+            if envelope.event.topic == ChangeTopic::Ledger {
+                post_start_ledger_events += 1;
+            }
+        }
+        assert!(post_start_ledger_events >= 3);
+
+        fixture.runner.wake(conv.id);
+        loop {
+            let Some(envelope) = bus_rx.recv().await else {
+                return Err(DeleteTestError::BusClosed);
+            };
+            if envelope.event.topic == ChangeTopic::Ledger {
+                break;
+            }
+        }
+        assert!(!fixture.runner.is_running(conv.id));
+        assert!(fixture.store.get_conversation(conv.id)?.is_none());
+        assert!(!workspace_dir.exists());
+
+        fixture.finish().await;
+        loop_handle.await?;
+        drop(launcher_dir);
+        Ok(())
     }
 }

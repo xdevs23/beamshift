@@ -6,9 +6,10 @@ mod nix_progress;
 mod pressure;
 mod session_copy;
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use beamshift_actor::lock_unpoison;
-use beamshift_confined_fs::ConfinedRoot;
+use beamshift_confined_fs::{ConfinedPathError, ConfinedRoot};
 use beamshift_contracts::{ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto};
 use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::manager_catalog::CatalogHarness;
@@ -63,7 +64,7 @@ const LAUNCHER_STDERR_READ_CHUNK_BYTES: usize = 1024;
 pub fn workspace_dir_for(data_dir: &Path, conv_id: ConversationId) -> PathBuf {
     data_dir
         .join(MANAGER_WORKSPACES_DIR)
-        .join(format!("conv-{}", conv_id.as_i64()))
+        .join(conversation_dir_name(conv_id))
 }
 
 pub type BootStatusSink = Arc<dyn Fn(ManagerRunStatusDto) + Send + Sync>;
@@ -385,15 +386,53 @@ impl ManagerVmPool {
     }
 
     #[must_use]
+    pub fn sessions_root(&self) -> PathBuf {
+        self.data_dir.join("sessions")
+    }
+
+    #[must_use]
     pub fn workspace_dir(&self, conv_id: ConversationId) -> PathBuf {
         workspace_dir_for(&self.data_dir, conv_id)
     }
 
     #[must_use]
     pub fn session_dir(&self, conv_id: ConversationId) -> PathBuf {
-        self.data_dir
-            .join("sessions")
-            .join(format!("conv-{}", conv_id.as_i64()))
+        self.sessions_root().join(conversation_dir_name(conv_id))
+    }
+
+    pub async fn remove_conversation_dirs(&self, conv_id: ConversationId) -> Result<(), io::Error> {
+        let conv_lock = self.conversation_lock(conv_id);
+        let conv_guard = conv_lock.lock().await;
+        let workspaces_root = self.workspaces_root();
+        let sessions_root = self.sessions_root();
+        let dir_name = conversation_dir_name(conv_id);
+        let outcome = match task::spawn_blocking(move || {
+            let workspace_result = remove_confined_conversation_entry(
+                &workspaces_root,
+                &dir_name,
+                conv_id,
+                "workspace",
+            );
+            let session_result =
+                remove_confined_conversation_entry(&sessions_root, &dir_name, conv_id, "session");
+            workspace_result.and(session_result)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "manager conversation directory cleanup task ended abnormally"
+                );
+                Err(io::Error::other(err))
+            }
+        };
+        drop(conv_guard);
+        drop(conv_lock);
+        self.prune_conversation_lock(conv_id);
+        outcome
     }
 
     pub async fn acquire_vm(
@@ -510,7 +549,7 @@ impl ManagerVmPool {
         {
             Ok(files) => files,
             Err(err) => {
-                self.evict_conversation_locked(conv_id).await;
+                self.evict_failed_cold_boot(conv_id, "preparation").await;
                 return Err(err);
             }
         };
@@ -528,7 +567,7 @@ impl ManagerVmPool {
         ) {
             Ok(launched) => launched,
             Err(err) => {
-                self.evict_conversation_locked(conv_id).await;
+                self.evict_failed_cold_boot(conv_id, "launcher spawn").await;
                 return Err(err);
             }
         };
@@ -554,7 +593,7 @@ impl ManagerVmPool {
             Ok(peer_id) => peer_id,
             Err(err) => {
                 self.store_boot_handles(conv_id, child, stderr_drain).await;
-                self.evict_conversation_locked(conv_id).await;
+                self.evict_failed_cold_boot(conv_id, "boot wait").await;
                 return Err(err);
             }
         };
@@ -742,11 +781,14 @@ impl ManagerVmPool {
             }
         }
 
+        let mut all_tracked_evicted = true;
         for conv_id in conversation_ids {
             if self.shutdown.is_cancelled() {
                 return;
             }
-            self.evict_conversation(conv_id).await;
+            if !self.evict_conversation(conv_id).await {
+                all_tracked_evicted = false;
+            }
         }
         if self.shutdown.is_cancelled() {
             return;
@@ -757,11 +799,14 @@ impl ManagerVmPool {
             return;
         }
 
-        if orphans_reconciled {
+        if all_tracked_evicted && orphans_reconciled {
             self.cleanup_stale_discovery_workspaces().await;
+            self.cleanup_orphan_conversation_dirs().await;
         } else {
             warn!(
-                "skipping stale catalog discovery workspace cleanup because orphan VM reconciliation did not succeed"
+                all_tracked_evicted,
+                orphans_reconciled,
+                "skipping stale workspace and orphan conversation directory cleanup because VM reconciliation did not succeed"
             );
         }
         if self.shutdown.is_cancelled() {
@@ -769,6 +814,89 @@ impl ManagerVmPool {
         }
 
         self.sweep_stale_credentials().await;
+    }
+
+    async fn cleanup_orphan_conversation_dirs(&self) {
+        let store = Arc::clone(&self.store);
+        let existing_ids: HashSet<ConversationId> =
+            match task::spawn_blocking(move || store.list_all_conversations()).await {
+                Ok(Ok(conversations)) => conversations.into_iter().map(|conv| conv.id).collect(),
+                Ok(Err(err)) => {
+                    warn!(
+                        error = &err as &dyn Error,
+                        "failed to query conversations for startup orphan directory sweep"
+                    );
+                    return;
+                }
+                Err(err) => {
+                    warn!(
+                        %err,
+                        "startup orphan conversation directory query task ended abnormally"
+                    );
+                    return;
+                }
+            };
+
+        let workspaces_root = self.workspaces_root();
+        let sessions_root = self.sessions_root();
+        let candidate_ids = match task::spawn_blocking(move || {
+            let mut ids = BTreeSet::new();
+            collect_conversation_dir_ids(&workspaces_root, &mut ids);
+            collect_conversation_dir_ids(&sessions_root, &mut ids);
+            ids
+        })
+        .await
+        {
+            Ok(ids) => ids,
+            Err(err) => {
+                warn!(
+                    %err,
+                    "startup orphan conversation directory scan task ended abnormally"
+                );
+                return;
+            }
+        };
+
+        for conv_id in candidate_ids {
+            if self.shutdown.is_cancelled() {
+                return;
+            }
+            if existing_ids.contains(&conv_id) {
+                continue;
+            }
+            let store = Arc::clone(&self.store);
+            let still_missing =
+                match task::spawn_blocking(move || store.get_conversation(conv_id)).await {
+                    Ok(Ok(None)) => true,
+                    Ok(Ok(Some(_))) => false,
+                    Ok(Err(err)) => {
+                        warn!(
+                            conversation_id = conv_id.as_i64(),
+                            error = &err as &dyn Error,
+                            "failed to recheck conversation before orphan directory cleanup"
+                        );
+                        false
+                    }
+                    Err(err) => {
+                        warn!(
+                            conversation_id = conv_id.as_i64(),
+                            %err,
+                            "orphan conversation recheck task ended abnormally"
+                        );
+                        false
+                    }
+                };
+            if !still_missing {
+                continue;
+            }
+            if let Err(err) = self.remove_conversation_dirs(conv_id).await {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "failed to remove orphaned manager conversation directories on startup"
+                );
+            }
+        }
     }
 
     async fn stop_orphan_manager_vms(&self) -> bool {
@@ -818,13 +946,14 @@ impl ManagerVmPool {
         pressure::spawn_pressure_evictor(self, self.memory_samples.clone())
     }
 
-    pub async fn evict_conversation(&self, conv_id: ConversationId) {
+    pub async fn evict_conversation(&self, conv_id: ConversationId) -> bool {
         let conv_lock = self.conversation_lock(conv_id);
         let conv_guard = conv_lock.lock().await;
-        self.evict_conversation_locked(conv_id).await;
+        let stopped = self.evict_conversation_locked(conv_id).await;
         drop(conv_guard);
         drop(conv_lock);
         self.prune_conversation_lock(conv_id);
+        stopped
     }
 
     pub async fn evict_if_idle(&self, conv_id: ConversationId) -> bool {
@@ -841,11 +970,11 @@ impl ManagerVmPool {
             drop(conv_lock);
             return false;
         }
-        self.evict_conversation_locked(conv_id).await;
+        let stopped = self.evict_conversation_locked(conv_id).await;
         drop(conv_guard);
         drop(conv_lock);
         self.prune_conversation_lock(conv_id);
-        true
+        stopped
     }
 
     pub async fn shutdown_all(&self) {
@@ -856,7 +985,12 @@ impl ManagerVmPool {
             ids
         };
         for conv_id in conv_ids {
-            self.evict_conversation(conv_id).await;
+            if !self.evict_conversation(conv_id).await {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    "manager VM did not confirm stop during shutdown"
+                );
+            }
         }
         if !self.discovery_tasks.close() {
             debug!("catalog discovery task tracker was already closed");
@@ -1023,8 +1157,11 @@ impl ManagerVmPool {
                 needs_cleanup = true;
             }
         }
-        if needs_cleanup {
-            self.evict_conversation_locked(conv_id).await;
+        if needs_cleanup && !self.evict_conversation_locked(conv_id).await {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                "stale manager VM did not confirm stop before cold boot"
+            );
         }
         None
     }
@@ -1351,7 +1488,16 @@ impl ManagerVmPool {
         Ok(SpawnedVmLauncher { child, uses_nix })
     }
 
-    async fn evict_conversation_locked(&self, conv_id: ConversationId) {
+    async fn evict_failed_cold_boot(&self, conv_id: ConversationId, stage: &'static str) {
+        if !self.evict_conversation_locked(conv_id).await {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                stage, "manager VM did not confirm stop during failed cold boot cleanup"
+            );
+        }
+    }
+
+    async fn evict_conversation_locked(&self, conv_id: ConversationId) -> bool {
         let entry = self.vms.lock().await.remove(&conv_id);
         let (tracked_vm_id, child, stderr_drain) = match entry {
             Some(item) => (item.vm_id, item.child, item.stderr_drain),
@@ -1373,37 +1519,11 @@ impl ManagerVmPool {
         self.agentd.revoke_conversation(conv_id).await;
         self.mcp_auth.revoke_manager_conversation(conv_id).await;
 
-        let workspace_dir = self.workspace_dir(conv_id);
-        let discovered_vm_ids = match task::spawn_blocking(move || {
-            find_running_vms_for_workdir(&workspace_dir)
-        })
-        .await
-        {
-            Ok(Ok(ids)) => ids,
-            Ok(Err(err)) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    %err,
-                    "failed to read VM registry during manager VM eviction lookup"
-                );
-                Vec::new()
-            }
-            Err(err) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    %err,
-                    "manager VM lookup task ended abnormally"
-                );
-                Vec::new()
-            }
-        };
+        let (registry_verified, vm_ids) = self
+            .lookup_eviction_vm_ids(conv_id, tracked_vm_id.as_ref())
+            .await;
 
-        let vm_ids: BTreeSet<String> = tracked_vm_id
-            .map(VmId::into_inner)
-            .into_iter()
-            .chain(discovered_vm_ids)
-            .collect();
-
+        let mut remaining_vm_ids = Vec::new();
         for vm_id in vm_ids {
             if !self.stop_running_vm(Some(conv_id), &vm_id).await {
                 warn!(
@@ -1411,12 +1531,27 @@ impl ManagerVmPool {
                     %vm_id,
                     "evicted manager VM did not confirm stop"
                 );
+                remaining_vm_ids.push(vm_id);
             }
         }
         if let Some(child) = child {
             terminate_launcher_child(Some(conv_id), child).await;
         }
         abort_stderr_drain(Some(conv_id), stderr_drain).await;
+
+        let stopped = registry_verified && remaining_vm_ids.is_empty();
+        if !stopped {
+            if let Some(surviving_vm_id) = remaining_vm_ids
+                .into_iter()
+                .next()
+                .map(VmId::new)
+                .or(tracked_vm_id)
+            {
+                self.retain_unstopped_vm_entry(conv_id, surviving_vm_id)
+                    .await;
+            }
+            return false;
+        }
 
         let store = Arc::clone(&self.store);
         match task::spawn_blocking(move || store.clear_manager_session_vm(conv_id)).await {
@@ -1435,6 +1570,95 @@ impl ManagerVmPool {
                     "clearing manager session VM binding task ended abnormally"
                 );
             }
+        }
+        true
+    }
+
+    async fn lookup_eviction_vm_ids(
+        &self,
+        conv_id: ConversationId,
+        tracked_vm_id: Option<&VmId>,
+    ) -> (bool, BTreeSet<String>) {
+        let store_for_lookup = Arc::clone(&self.store);
+        let persisted_vm_id =
+            match task::spawn_blocking(move || store_for_lookup.get_manager_session(conv_id)).await
+            {
+                Ok(Ok(session)) => session.and_then(|record| record.vm_id),
+                Ok(Err(err)) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to read persisted manager session VM id during eviction"
+                    );
+                    None
+                }
+                Err(err) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        %err,
+                        "persisted manager session VM lookup task ended abnormally"
+                    );
+                    None
+                }
+            };
+
+        let workspace_dir = self.workspace_dir(conv_id);
+        let discovered_vm_ids = match task::spawn_blocking(move || {
+            find_running_vms_for_workdir(&workspace_dir)
+        })
+        .await
+        {
+            Ok(Ok(ids)) => Some(ids),
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "failed to read VM registry during manager VM eviction lookup"
+                );
+                None
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "manager VM lookup task ended abnormally"
+                );
+                None
+            }
+        };
+        let registry_verified = discovered_vm_ids.is_some();
+
+        let vm_ids: BTreeSet<String> = tracked_vm_id
+            .cloned()
+            .into_iter()
+            .chain(persisted_vm_id)
+            .map(VmId::into_inner)
+            .chain(discovered_vm_ids.unwrap_or_default())
+            .collect();
+        (registry_verified, vm_ids)
+    }
+
+    async fn retain_unstopped_vm_entry(&self, conv_id: ConversationId, vm_id: VmId) {
+        let mut guard = self.vms.lock().await;
+        if guard
+            .insert(
+                conv_id,
+                ManagedVmEntry {
+                    vm_id: Some(vm_id),
+                    child: None,
+                    stderr_drain: None,
+                    mounted_git_dir: None,
+                    mounted_project_dir: None,
+                    busy: false,
+                    last_active_at: Instant::now(),
+                },
+            )
+            .is_some()
+        {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "replaced tracked manager VM entry after incomplete eviction"
+            );
         }
     }
 
@@ -1910,5 +2134,139 @@ pub(super) async fn terminate_launcher_child(conv_id: Option<ConversationId>, mu
             %err,
             "failed to reap manager VM launcher process"
         );
+    }
+}
+
+fn conversation_dir_name(conv_id: ConversationId) -> String {
+    format!("conv-{}", conv_id.as_i64())
+}
+
+fn parse_conversation_dir_id(name: &str) -> Option<ConversationId> {
+    let raw = name.strip_prefix("conv-")?;
+    let id: i64 = raw.parse().ok()?;
+    let conv_id = ConversationId::new(id);
+    (id > 0 && conversation_dir_name(conv_id) == name).then_some(conv_id)
+}
+
+fn collect_conversation_dir_ids(root_dir: &Path, ids: &mut BTreeSet<ConversationId>) {
+    let entries = match fs::read_dir(root_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+        Err(err) => {
+            warn!(
+                path = %root_dir.display(),
+                %err,
+                "failed to list manager conversation directories for startup orphan sweep"
+            );
+            return;
+        }
+    };
+    for entry_result in entries {
+        let entry = match entry_result {
+            Ok(entry) => entry,
+            Err(err) => {
+                warn!(
+                    path = %root_dir.display(),
+                    %err,
+                    "failed to read manager conversation directory entry"
+                );
+                continue;
+            }
+        };
+        let file_name = entry.file_name();
+        ids.extend(file_name.to_str().and_then(parse_conversation_dir_id));
+    }
+}
+
+fn remove_confined_conversation_entry(
+    root_dir: &Path,
+    dir_name: &str,
+    conv_id: ConversationId,
+    kind: &'static str,
+) -> Result<(), io::Error> {
+    let root = match ConfinedRoot::open(root_dir) {
+        Ok(root) => root,
+        Err(ConfinedPathError::NotFound) => return Ok(()),
+        Err(err) => {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                path = %root_dir.display(),
+                kind,
+                %err,
+                "failed to open manager conversation root directory for cleanup"
+            );
+            return Err(io::Error::other(err));
+        }
+    };
+    let candidate = root.as_path().join(dir_name);
+    let metadata = match fs::symlink_metadata(&candidate) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                path = %candidate.display(),
+                kind,
+                %err,
+                "failed to inspect manager conversation directory for cleanup"
+            );
+            return Err(err);
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        return match fs::remove_file(&candidate) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    path = %candidate.display(),
+                    kind,
+                    %err,
+                    "failed to unlink symlinked manager conversation entry"
+                );
+                Err(err)
+            }
+        };
+    }
+    match root.resolve_dir_nofollow(Path::new(dir_name)) {
+        Ok(resolved) if resolved == candidate => match fs::remove_dir_all(&resolved) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    path = %resolved.display(),
+                    kind,
+                    %err,
+                    "failed to remove manager conversation directory"
+                );
+                Err(err)
+            }
+        },
+        Ok(resolved) => {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                path = %resolved.display(),
+                expected = %candidate.display(),
+                kind,
+                "refusing to remove manager conversation directory outside expected path"
+            );
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "resolved conversation directory did not match expected path",
+            ))
+        }
+        Err(ConfinedPathError::NotFound) => Ok(()),
+        Err(err) => {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                path = %candidate.display(),
+                kind,
+                %err,
+                "refusing to remove manager conversation directory"
+            );
+            Err(io::Error::other(err))
+        }
     }
 }

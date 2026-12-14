@@ -504,6 +504,15 @@ pub async fn withdraw_manager_queued_message(
     send_json::<()>("DELETE", &url, None).await
 }
 
+pub async fn delete_manager_conversation(
+    project_id: &str,
+    conv_id: i64,
+) -> Result<(), ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/manager/conversations/{conv_id}");
+    send_json::<()>("DELETE", &url, None).await
+}
+
 pub fn project_file_url(project_id: &str, relative_path: &str) -> String {
     let encoded_id = encode_path_segment(project_id);
     let encoded_path = relative_path

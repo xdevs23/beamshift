@@ -50,6 +50,7 @@ pub struct ComposerSignals {
     pub is_running: Memo<bool>,
     pub sending: Memo<bool>,
     pub stopping: ReadSignal<bool>,
+    pub deleting_active: Memo<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -63,13 +64,11 @@ pub struct ComposerActions {
     pub show_toast: Callback<(String, bool)>,
 }
 
-#[component]
-pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> impl IntoView {
-    let textarea_ref = NodeRef::<Textarea>::new();
-    install_textarea_sync(textarea_ref, signals.draft_text, actions.dictation);
-
-    let active_model = derive_active_model(signals);
-
+fn install_composer_effects(
+    signals: ComposerSignals,
+    active_model: Memo<Option<ManagerModelDto>>,
+    drop_state: DragDropState,
+) {
     let close_unsupported_effort = Effect::new(move |_| {
         let supports_effort = active_model.with(|m| {
             m.as_ref()
@@ -79,8 +78,25 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
             signals.open_popover.set(ComposerPopover::None);
         }
     });
+    let reset_drop_on_delete = Effect::new(move |_| {
+        if signals.deleting_active.get() {
+            drop_state.reset();
+        }
+    });
+    on_cleanup(move || {
+        close_unsupported_effort.stop();
+        reset_drop_on_delete.stop();
+    });
+}
 
-    on_cleanup(move || close_unsupported_effort.stop());
+#[component]
+pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> impl IntoView {
+    let textarea_ref = NodeRef::<Textarea>::new();
+    install_textarea_sync(textarea_ref, signals.draft_text, actions.dictation);
+
+    let active_model = derive_active_model(signals);
+    let drop_state = DragDropState::new();
+    install_composer_effects(signals, active_model, drop_state);
 
     let has_payload = Memo::new(move |_| {
         !signals.draft_text.with(|text| text.trim().is_empty())
@@ -94,7 +110,6 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
             signals.attachments.has_failed(),
         )
     });
-    let drop_state = DragDropState::new();
     let consent = use_context::<HarnessConsentCtx>();
 
     let on_keydown = Callback::new(move |event: KeyboardEvent| {
@@ -118,13 +133,32 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
                 )
             }
             on:click=move |event| event.stop_propagation()
-            on:dragenter=move |event| drop_state.handle_drag_enter(&event)
-            on:dragover=move |event| DragDropState::handle_drag_over(&event)
+            on:dragenter=move |event| {
+                if !signals.deleting_active.get_untracked() {
+                    drop_state.handle_drag_enter(&event);
+                }
+            }
+            on:dragover=move |event| {
+                if !signals.deleting_active.get_untracked() {
+                    DragDropState::handle_drag_over(&event);
+                }
+            }
             on:dragleave=move |event| drop_state.handle_drag_leave(&event)
-            on:drop=move |event| handle_composer_drop(drop_state, signals.attachments, &event)
+            on:drop=move |event| {
+                handle_composer_drop(
+                    drop_state,
+                    signals.attachments,
+                    signals.deleting_active,
+                    &event,
+                );
+            }
         >
             <ComposerDropOverlay active=drop_state.active />
-            <ComposerTopStrip quotes=signals.quotes attachments=signals.attachments />
+            <ComposerTopStrip
+                quotes=signals.quotes
+                attachments=signals.attachments
+                disabled=signals.deleting_active
+            />
             <DictationLiveBanner dictation=actions.dictation draft_text=signals.draft_text />
 
             <ComposerTextarea
@@ -132,6 +166,7 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
                 draft_text=signals.draft_text
                 dictation=actions.dictation
                 attachments=signals.attachments
+                deleting_active=signals.deleting_active
                 on_keydown=on_keydown
             />
 
@@ -149,6 +184,7 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
                     send_block=send_block
                     sending=signals.sending
                     stopping=signals.stopping
+                    deleting_active=signals.deleting_active
                     on_send=actions.send
                     on_stop=actions.stop
                 />
@@ -163,6 +199,7 @@ fn ComposerTextarea(
     draft_text: RwSignal<String>,
     dictation: ManagerDictation,
     attachments: ManagerAttachments,
+    deleting_active: Memo<bool>,
     on_keydown: Callback<KeyboardEvent>,
 ) -> impl IntoView {
     view! {
@@ -178,13 +215,17 @@ fn ComposerTextarea(
                         "Message the Project Manager…"
                     }
                 }
-                class="block w-full min-h-[46px] max-h-[150px] border-0 outline-none resize-none bg-transparent text-text-strong placeholder:text-text-muted text-[14px] leading-[1.55] px-4 pt-3 pb-2 overflow-y-auto"
+                class="block w-full min-h-[46px] max-h-[150px] border-0 outline-none resize-none bg-transparent text-text-strong placeholder:text-text-muted text-[14px] leading-[1.55] px-4 pt-3 pb-2 overflow-y-auto disabled:opacity-55 disabled:cursor-default"
+                disabled=move || deleting_active.get()
                 prop:value=move || draft_text.get()
                 on:input=move |event| {
+                    if deleting_active.get_untracked() {
+                        return;
+                    }
                     draft_text.set(event_target_value(&event));
                     sync_insert_offset_from_textarea(&textarea_ref, dictation, true);
                 }
-                on:paste=move |event| handle_composer_paste(attachments, &event)
+                on:paste=move |event| handle_composer_paste(attachments, deleting_active, &event)
                 on:select=move |_| {
                     sync_insert_offset_from_textarea(&textarea_ref, dictation, false);
                 }
@@ -200,7 +241,15 @@ fn ComposerTextarea(
     }
 }
 
-fn handle_composer_paste(attachments: ManagerAttachments, event: &ClipboardEvent) {
+fn handle_composer_paste(
+    attachments: ManagerAttachments,
+    deleting_active: Memo<bool>,
+    event: &ClipboardEvent,
+) {
+    if deleting_active.get_untracked() {
+        event.prevent_default();
+        return;
+    }
     let Some(transfer) = event.clipboard_data() else {
         return;
     };
@@ -215,14 +264,19 @@ fn handle_composer_paste(attachments: ManagerAttachments, event: &ClipboardEvent
 fn handle_composer_drop(
     drop_state: DragDropState,
     attachments: ManagerAttachments,
+    deleting_active: Memo<bool>,
     event: &web_sys::DragEvent,
 ) {
-    if let Some(dropped) = drop_state.handle_drop(event) {
-        if dropped.has_folders {
-            attachments.report_folders_skipped();
-        }
-        attachments.attach_files(dropped.files);
+    let Some(dropped) = drop_state.handle_drop(event) else {
+        return;
+    };
+    if deleting_active.get_untracked() {
+        return;
     }
+    if dropped.has_folders {
+        attachments.report_folders_skipped();
+    }
+    attachments.attach_files(dropped.files);
 }
 
 fn install_textarea_sync(
@@ -258,7 +312,7 @@ fn handle_composer_keydown(
     has_model: Memo<bool>,
     send_block: Memo<Option<&'static str>>,
 ) {
-    if consent.is_some_and(|ctx| ctx.is_unlock_open()) {
+    if consent.is_some_and(|ctx| ctx.is_unlock_open()) || signals.deleting_active.get_untracked() {
         return;
     }
     if event.key() == "Enter"
@@ -467,6 +521,7 @@ fn resize_textarea(el: &HtmlTextAreaElement) {
 fn ComposerTopStrip(
     quotes: RwSignal<Vec<String>>,
     attachments: ManagerAttachments,
+    disabled: Memo<bool>,
 ) -> impl IntoView {
     view! {
         <Show when=move || !quotes.with(Vec::is_empty) || attachments.has_any()>
@@ -487,10 +542,14 @@ fn ComposerTopStrip(
                                             </span>
                                             <button
                                                 type="button"
+                                                disabled=move || disabled.get()
                                                 aria-label="Remove quote"
                                                 title="Remove quote"
-                                                class="w-5 h-5 rounded-[5px] grid place-items-center text-text-muted hover:bg-danger-bg hover:text-danger-text flex-none cursor-pointer transition-colors"
+                                                class="w-5 h-5 rounded-[5px] grid place-items-center text-text-muted hover:bg-danger-bg hover:text-danger-text flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
                                                 on:click=move |_| {
+                                                    if disabled.get_untracked() {
+                                                        return;
+                                                    }
                                                     quotes.update(|list| {
                                                         if idx < list.len() {
                                                             drop(list.remove(idx));
@@ -508,7 +567,7 @@ fn ComposerTopStrip(
                     </div>
                 </Show>
 
-                <ManagerAttachmentStrip attachments=attachments />
+                <ManagerAttachmentStrip attachments=attachments disabled=disabled />
             </div>
         </Show>
     }
@@ -541,6 +600,9 @@ fn ComposerLeftBar(
 ) -> impl IntoView {
     let file_picker_ref = NodeRef::<Input>::new();
     let toggle_popover = move |target: ComposerPopover| {
+        if signals.deleting_active.get_untracked() {
+            return;
+        }
         signals.open_popover.update(|current| {
             *current = if *current == target {
                 ComposerPopover::None
@@ -559,6 +621,9 @@ fn ComposerLeftBar(
             .map(|list| file_list_items(&list))
             .unwrap_or_default();
         picker.set_value("");
+        if signals.deleting_active.get_untracked() {
+            return;
+        }
         signals.attachments.attach_files(files);
         focus_textarea_ref(&textarea_ref);
     };
@@ -576,6 +641,7 @@ fn ComposerLeftBar(
                 node_ref=file_picker_ref
                 type="file"
                 multiple
+                disabled=move || signals.deleting_active.get()
                 class="hidden"
                 tabindex="-1"
                 aria-hidden="true"
@@ -583,11 +649,15 @@ fn ComposerLeftBar(
             />
             <button
                 type="button"
+                disabled=move || signals.deleting_active.get()
                 aria-label="Attach files"
                 title="Attach files"
-                class="w-8 h-8 rounded-[8px] grid place-items-center bg-hover hover:bg-active hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] text-text-muted hover:text-text-strong flex-none cursor-pointer transition-colors"
+                class="w-8 h-8 rounded-[8px] grid place-items-center bg-hover hover:bg-active hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] text-text-muted hover:text-text-strong flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
                 on:mousedown=move |event| event.prevent_default()
                 on:click=move |_| {
+                    if signals.deleting_active.get_untracked() {
+                        return;
+                    }
                     signals.open_popover.set(ComposerPopover::None);
                     if let Some(picker) = file_picker_ref.get_untracked() {
                         picker.click();
@@ -597,7 +667,11 @@ fn ComposerLeftBar(
                 <IconPaperclip class="!w-3.5 !h-3.5" />
             </button>
 
-            <DictateButton dictation=actions.dictation textarea_ref=textarea_ref />
+            <DictateButton
+                dictation=actions.dictation
+                textarea_ref=textarea_ref
+                disabled=signals.deleting_active
+            />
 
             <ModelTriggerButton
                 signals=signals
@@ -622,10 +696,15 @@ fn ComposerLeftBar(
 }
 
 #[component]
-fn DictateButton(dictation: ManagerDictation, textarea_ref: NodeRef<Textarea>) -> impl IntoView {
+fn DictateButton(
+    dictation: ManagerDictation,
+    textarea_ref: NodeRef<Textarea>,
+    disabled: Memo<bool>,
+) -> impl IntoView {
     view! {
         <button
             type="button"
+            disabled=move || disabled.get()
             aria-pressed=move || if dictation.phase.get().is_active() { "true" } else { "false" }
             aria-label=move || {
                 if dictation.phase.get().is_active() {
@@ -643,13 +722,16 @@ fn DictateButton(dictation: ManagerDictation, textarea_ref: NodeRef<Textarea>) -
             }
             class=move || {
                 if dictation.phase.get().is_active() {
-                    "h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center justify-center gap-1.5 bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] flex-none cursor-pointer transition-colors"
+                    "h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center justify-center gap-1.5 bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
                 } else {
-                    "w-8 h-8 rounded-[8px] inline-flex items-center justify-center bg-hover hover:bg-active hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] text-text-muted hover:text-text-strong flex-none cursor-pointer transition-colors"
+                    "w-8 h-8 rounded-[8px] inline-flex items-center justify-center bg-hover hover:bg-active hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] text-text-muted hover:text-text-strong flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
                 }
             }
             on:mousedown=move |event| event.prevent_default()
             on:click=move |_| {
+                if disabled.get_untracked() {
+                    return;
+                }
                 let was_active = dictation.phase.get_untracked().is_active();
                 let anchor = if was_active {
                     None
@@ -707,6 +789,7 @@ fn ModelTriggerButton(
             <button
                 node_ref=trigger_ref
                 type="button"
+                disabled=move || signals.deleting_active.get()
                 aria-haspopup="listbox"
                 aria-expanded=move || if signals.open_popover.get() == ComposerPopover::Model { "true" } else { "false" }
                 aria-label=move || {
@@ -791,6 +874,7 @@ fn EffortTriggerButton(
             <button
                 node_ref=trigger_ref
                 type="button"
+                disabled=move || signals.deleting_active.get()
                 aria-haspopup="menu"
                 aria-expanded=move || if signals.open_popover.get() == ComposerPopover::Effort { "true" } else { "false" }
                 aria-label=move || format!("Reasoning effort: {}", effort_label(signals.selected_effort.get()))
@@ -839,6 +923,7 @@ fn ComposerRightBar(
     send_block: Memo<Option<&'static str>>,
     sending: Memo<bool>,
     stopping: ReadSignal<bool>,
+    deleting_active: Memo<bool>,
     on_send: Callback<()>,
     on_stop: Callback<()>,
 ) -> impl IntoView {
@@ -855,6 +940,7 @@ fn ComposerRightBar(
                                     || !has_model.get()
                                     || sending.get()
                                     || send_block.get().is_some()
+                                    || deleting_active.get()
                             }
                             aria-label=move || send_block.get().unwrap_or("Send message")
                             title=move || send_block.get().unwrap_or("Send message")
@@ -873,10 +959,10 @@ fn ComposerRightBar(
             >
                 <button
                     type="button"
-                    disabled=move || stopping.get()
+                    disabled=move || stopping.get() || deleting_active.get()
                     aria-label="Stop response"
                     title="Stop response"
-                    class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] hover:bg-danger-bg hover:text-danger-text hover:shadow-[inset_0_0_0_1px_var(--danger-ring)] disabled:opacity-50 flex-none cursor-pointer transition-colors"
+                    class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] hover:bg-danger-bg hover:text-danger-text hover:shadow-[inset_0_0_0_1px_var(--danger-ring)] disabled:opacity-50 disabled:cursor-default flex-none cursor-pointer transition-colors"
                     on:click=move |_| on_stop.run(())
                 >
                     <IconStop class="!w-3 !h-3 fill-current" />
@@ -888,8 +974,8 @@ fn ComposerRightBar(
 
 const fn trigger_class(expanded: bool) -> &'static str {
     if expanded {
-        "h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center gap-1.5 max-sm:gap-1 text-[12.5px] max-sm:text-[12px] font-medium text-text-strong bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] whitespace-nowrap min-w-0 max-w-full cursor-pointer transition-colors"
+        "h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center gap-1.5 max-sm:gap-1 text-[12.5px] max-sm:text-[12px] font-medium text-text-strong bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] whitespace-nowrap min-w-0 max-w-full cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
     } else {
-        "h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center gap-1.5 max-sm:gap-1 text-[12.5px] max-sm:text-[12px] font-medium text-text bg-hover hover:bg-active hover:text-text-strong hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] whitespace-nowrap min-w-0 max-w-full cursor-pointer transition-colors"
+        "h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center gap-1.5 max-sm:gap-1 text-[12.5px] max-sm:text-[12px] font-medium text-text bg-hover hover:bg-active hover:text-text-strong hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] whitespace-nowrap min-w-0 max-w-full cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
     }
 }

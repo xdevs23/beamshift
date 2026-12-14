@@ -6,6 +6,8 @@ mod error;
 mod rows;
 mod spelling;
 mod streaming;
+#[cfg(test)]
+mod tests;
 
 use beamshift_core::ledger::{
     Block, BlockId, CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation,
@@ -15,6 +17,7 @@ use beamshift_core::ledger::{
 use beamshift_core::project::ProjectId;
 use beamshift_ledger::agency::{active_queued_count, is_prefix_settled};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use tracing::debug;
 
 pub use error::LedgerError;
 pub(crate) use spelling::StoredSpelling;
@@ -97,6 +100,15 @@ impl LedgerStore for SqliteStore {
                 map_conversation_row,
             )
         })
+    }
+
+    fn delete_conversation(
+        &self,
+        project_id: &ProjectId,
+        id: ConversationId,
+    ) -> Result<bool, Self::Error> {
+        let project_id = project_id.clone();
+        self.transact(move |tx| delete_project_conversation(tx, &project_id, id))
     }
 
     fn fork_conversation(&self, parent_id: ConversationId) -> Result<Conversation, Self::Error> {
@@ -530,6 +542,47 @@ fn insert_conversation(
         last_processed_block_id: 0,
         created_at: now,
     })
+}
+
+fn delete_project_conversation(
+    tx: &Transaction<'_>,
+    project_id: &ProjectId,
+    id: ConversationId,
+) -> Result<bool, StoreError> {
+    let belongs: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM conversations
+                WHERE id = ?1 AND project_id = ?2
+            );",
+            params![id.as_i64(), project_id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "check conversation ownership before delete",
+            source,
+        })?;
+    if !belongs {
+        return Ok(false);
+    }
+    let detached_blocks = execute(
+        tx,
+        "delete conversation blocks",
+        "DELETE FROM conversation_blocks WHERE conversation_id = ?1;",
+        params![id.as_i64()],
+    )?;
+    let deleted = execute(
+        tx,
+        "delete conversation",
+        "DELETE FROM conversations WHERE id = ?1 AND project_id = ?2;",
+        params![id.as_i64(), project_id.as_str()],
+    )?;
+    verify_single_row("delete conversation", deleted)?;
+    debug!(
+        conversation_id = id.as_i64(),
+        detached_blocks, "deleted manager conversation"
+    );
+    Ok(true)
 }
 
 fn ensure_block_in_conversation(

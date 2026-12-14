@@ -170,6 +170,17 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
         record.in_flight_turn = false;
     }
 
+    pub fn forget_conversation(&self, conversation_id: ConversationId) {
+        with_locked(&self.dispatch_records, |records| {
+            if records.remove(&conversation_id).is_none() {
+                tracing::debug!(
+                    conversation_id = conversation_id.as_i64(),
+                    "dispatch record already absent during conversation cleanup"
+                );
+            }
+        });
+    }
+
     pub async fn tick(
         &self,
         conversation_id: ConversationId,
@@ -191,12 +202,21 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
         conversation_id: ConversationId,
         reason: TickReason,
     ) -> Result<TickOutcome, SessionError<S::Error>> {
-        let record = self.conversation_record(conversation_id);
-        let mut record = record.lock().await;
+        let record_lock = self.conversation_record(conversation_id);
+        let mut record = record_lock.lock().await;
         let mut cursor_advance = None;
         let mut materialized = Vec::new();
         let (plan, stood_down) = loop {
-            let (conversation, blocks) = self.load(conversation_id).await?;
+            let (conversation, blocks) = match self.load(conversation_id).await {
+                Ok(loaded) => loaded,
+                Err(err @ SessionError::ConversationNotFound { .. }) => {
+                    drop(record);
+                    drop(record_lock);
+                    self.prune_conversation_record(conversation_id);
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             let plan = ratchet::evaluate(&conversation, &blocks);
             if let Some(to) = plan.cursor_advanced_to {
                 let advance = self
@@ -271,6 +291,21 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
         with_locked(&self.dispatch_records, |records| {
             Arc::clone(records.entry(conversation_id).or_default())
         })
+    }
+
+    fn prune_conversation_record(&self, conversation_id: ConversationId) {
+        with_locked(&self.dispatch_records, |records| {
+            if records
+                .get(&conversation_id)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1)
+                && records.remove(&conversation_id).is_none()
+            {
+                tracing::debug!(
+                    conversation_id = conversation_id.as_i64(),
+                    "dispatch record already pruned"
+                );
+            }
+        });
     }
 
     async fn load(

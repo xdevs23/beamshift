@@ -25,8 +25,9 @@ path = "src/bin/beamshift_mcp_stdio.rs"
 beamshift-confined-fs.workspace = true
 beamshift-guest-wire.workspace = true
 beamshift-http-range.workspace = true
+percent-encoding.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 ureq.workspace = true
 
 [lints]

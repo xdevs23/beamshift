@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use beamshift_confined_fs::{OpenRegularFileError, open_regular_file};
 use beamshift_guest_wire::{
     HEADER_FILE_ETAG, HEADER_FILE_MTIME_SECS, HEADER_FILE_NAME, HEADER_FILE_RANGE_END,
-    HEADER_FILE_RANGE_START, HEADER_FILE_SIZE, HEADER_FILE_STATUS, VmFileStreamStatus,
+    HEADER_FILE_RANGE_START, HEADER_FILE_SIZE, HEADER_FILE_STATUS, VM_FILES_STREAM_SUBPATH,
+    VmFileStreamStatus,
 };
 use beamshift_http_range::{
     ConditionalRange, RangeResolution, ResolvedRange, etag_matches_if_none_match, format_etag,
@@ -143,7 +144,10 @@ fn send_file_stream_response(
     file: &mut fs::File,
 ) -> Result<(), ShimError> {
     let encoded_id = percent_encode(request_id);
-    let url = join_vm_files_url(&config.base_url, &format!("/stream/{encoded_id}"));
+    let url = join_vm_files_url(
+        &config.base_url,
+        &format!("{VM_FILES_STREAM_SUBPATH}/{encoded_id}"),
+    );
 
     let (status_tag, body_len, range_bounds) = match *plan {
         FileStreamPlan::NotModified => (VmFileStreamStatus::NotModified, 0, None),
@@ -198,7 +202,10 @@ fn post_vm_file_status(
     status: VmFileStreamStatus,
 ) -> Result<(), ShimError> {
     let encoded_id = percent_encode(request_id);
-    let url = join_vm_files_url(&config.base_url, &format!("/stream/{encoded_id}"));
+    let url = join_vm_files_url(
+        &config.base_url,
+        &format!("{VM_FILES_STREAM_SUBPATH}/{encoded_id}"),
+    );
     let agent = build_agent(RequestTimeouts::standard());
     let mut response = agent
         .post(&url)
@@ -212,9 +219,9 @@ fn post_vm_file_status(
     check_response_status(&mut response)
 }
 
-struct ExactLengthReader<'a, R: Read> {
-    inner: &'a mut R,
-    remaining: u64,
+pub(crate) struct ExactLengthReader<'a, R: Read> {
+    pub(crate) inner: &'a mut R,
+    pub(crate) remaining: u64,
 }
 
 impl<R: Read> Read for ExactLengthReader<'_, R> {

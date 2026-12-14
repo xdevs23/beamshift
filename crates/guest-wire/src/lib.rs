@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+pub const DEFAULT_HOST_RUNTIME_DIR: &str = "/run/isolated-vm-host";
 pub const CLIPBOARD_CONFIG_FILE_NAME: &str = "beamshift-clipboard.json";
 pub const CLIPBOARD_CONFIG_ENV_VAR: &str = "BEAMSHIFT_CLIPBOARD_CONFIG";
 pub const MCP_CONFIG_FILE_NAME: &str = "beamshift-mcp.json";
@@ -16,7 +17,16 @@ pub const CLIPBOARD_TYPES_SUBPATH: &str = "/types";
 pub const CLIPBOARD_PASTE_SUBPATH: &str = "/paste";
 pub const CLIPBOARD_COPY_SUBPATH: &str = "/copy";
 pub const CLIPBOARD_CLEAR_SUBPATH: &str = "/clear";
+
 pub const VM_FILES_API_PREFIX: &str = "/api/vm-files";
+pub const VM_FILES_POLL_SUBPATH: &str = "/poll";
+pub const VM_FILES_STREAM_SUBPATH: &str = "/stream";
+pub const VM_FILES_RECEIVE_SUBPATH: &str = "/receive";
+pub const VM_FILES_DONE_SUBPATH: &str = "/done";
+pub const VM_FILES_STAT_SUBPATH: &str = "/stat";
+pub const VM_FILES_TELEMETRY_SUBPATH: &str = "/telemetry";
+
+pub const MCP_API_PATH: &str = "/mcp";
 
 pub const HEADER_VM_FILES_CAPABILITIES: &str = "x-beamshift-vm-files-capabilities";
 pub const CAPABILITY_TELEMETRY: &str = "telemetry";
@@ -60,11 +70,6 @@ impl fmt::Debug for McpBridgeConfig {
             .field("token", &format_args!("<redacted>"))
             .finish()
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BridgeErrorBody {
-    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

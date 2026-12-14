@@ -9,10 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use beamshift_guest_wire::{VmTelemetryProcess, VmTelemetryReport};
-use serde::Deserialize;
+use beamshift_guest_wire::{VM_FILES_TELEMETRY_SUBPATH, VmTelemetryProcess, VmTelemetryReport};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
 
-use super::{ClipboardConfig, ShimError, percent_encode, post_vm_files_json};
+use super::{ClipboardConfig, ShimError, percent_encode, post_vm_files_json, write_stderr_line};
 
 const KIB_BYTES: u64 = 1024;
 const AT_NULL: usize = 0;
@@ -62,7 +64,11 @@ impl TelemetryProbeGuard {
             top_processes,
         };
         let encoded_id = percent_encode(request_id);
-        post_vm_files_json(config, &format!("/telemetry/{encoded_id}"), &report)
+        post_vm_files_json(
+            config,
+            &format!("{VM_FILES_TELEMETRY_SUBPATH}/{encoded_id}"),
+            &report,
+        )
     }
 }
 
@@ -94,32 +100,68 @@ pub(crate) struct VmResourceBytes {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IsolatedVmResources {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy")]
     memory: IsolatedVmMemory,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy")]
     files_in_memory: IsolatedVmFilesInMemory,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_vec")]
     disks: Vec<IsolatedVmDisk>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IsolatedVmMemory {
+    #[serde(default, deserialize_with = "deserialize_lossy")]
     launched: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_lossy")]
     held_back: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_lossy")]
     available: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
 struct IsolatedVmFilesInMemory {
+    #[serde(default, deserialize_with = "deserialize_lossy")]
     used: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct IsolatedVmDisk {
+    #[serde(default, deserialize_with = "deserialize_lossy")]
     path: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy")]
     used: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_lossy")]
     size: Option<u64>,
+}
+
+fn deserialize_lossy<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let raw = Option::<Box<RawValue>>::deserialize(deserializer)?;
+    Ok(raw
+        .and_then(|value| serde_json::from_str::<T>(value.get()).ok())
+        .unwrap_or_default())
+}
+
+fn deserialize_lossy_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let raw = Option::<Box<RawValue>>::deserialize(deserializer)?;
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let Ok(items) = serde_json::from_str::<Vec<Box<RawValue>>>(raw.get()) else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|item| serde_json::from_str::<T>(item.get()).ok())
+        .collect())
 }
 
 enum ChildWaitOutcome {
@@ -323,10 +365,14 @@ fn terminate_and_reap(child: &mut Child) {
     if let Err(err) = child.kill()
         && err.kind() != io::ErrorKind::InvalidInput
     {
-        eprintln!("beamshift-vm-filesd: failed to kill isolated-vm-resources: {err}");
+        write_stderr_line(format_args!(
+            "beamshift-vm-filesd: failed to kill isolated-vm-resources: {err}"
+        ));
     }
     if let Err(err) = child.wait() {
-        eprintln!("beamshift-vm-filesd: failed to reap isolated-vm-resources: {err}");
+        write_stderr_line(format_args!(
+            "beamshift-vm-filesd: failed to reap isolated-vm-resources: {err}"
+        ));
     }
 }
 

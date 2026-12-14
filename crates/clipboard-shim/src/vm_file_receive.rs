@@ -7,13 +7,17 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use beamshift_guest_wire::{HEADER_FILE_PATH, HEADER_FILE_STATUS, VmFileWriteStatus};
+use beamshift_guest_wire::{
+    HEADER_FILE_PATH, HEADER_FILE_STATUS, VM_FILES_DONE_SUBPATH, VM_FILES_RECEIVE_SUBPATH,
+    VmFileWriteStatus,
+};
 use ureq::Body;
 use ureq::http::Response;
 
 use super::{
     ClipboardConfig, FILE_STREAM_TIMEOUT, RequestTimeouts, STREAM_CHUNK_BYTES, ShimError,
     bearer_header, build_agent, check_response_status, join_vm_files_url, percent_encode,
+    write_stderr_line,
 };
 
 const UPLOAD_DIR: &str = "/tmp/beamshift-uploads";
@@ -92,13 +96,23 @@ pub fn receive_file_from_bridge(
     config: &ClipboardConfig,
     req: &VmFileWriteRequest,
 ) -> Result<(), ShimError> {
-    let saved_path = match save_upload(config, req) {
+    receive_file_from_bridge_in(config, req, Path::new(UPLOAD_DIR))
+}
+
+pub(crate) fn receive_file_from_bridge_in(
+    config: &ClipboardConfig,
+    req: &VmFileWriteRequest,
+    upload_dir: &Path,
+) -> Result<(), ShimError> {
+    let saved_path = match save_upload(config, req, upload_dir) {
         Ok(path) => path,
         Err(err) => {
             if let Err(report_err) =
                 post_write_report(config, &req.request_id, &WriteReport::for_error(&err))
             {
-                eprintln!("beamshift-vm-filesd: failed to report upload failure: {report_err}");
+                write_stderr_line(format_args!(
+                    "beamshift-vm-filesd: failed to report upload failure: {report_err}"
+                ));
             }
             return Err(err);
         }
@@ -115,8 +129,11 @@ pub fn receive_file_from_bridge(
     reported
 }
 
-fn save_upload(config: &ClipboardConfig, req: &VmFileWriteRequest) -> Result<PathBuf, ShimError> {
-    let upload_dir = Path::new(UPLOAD_DIR);
+fn save_upload(
+    config: &ClipboardConfig,
+    req: &VmFileWriteRequest,
+    upload_dir: &Path,
+) -> Result<PathBuf, ShimError> {
     prepare_private_upload_dir(upload_dir)?;
     let final_path = upload_dir.join(req.filename.as_str());
     let PartialUpload { mut file, guard } =
@@ -217,7 +234,7 @@ fn open_upload_stream(
 ) -> Result<Response<Body>, ShimError> {
     let url = join_vm_files_url(
         &config.base_url,
-        &format!("/receive/{}", percent_encode(request_id)),
+        &format!("{VM_FILES_RECEIVE_SUBPATH}/{}", percent_encode(request_id)),
     );
     let agent = build_agent(RequestTimeouts::stream(FILE_STREAM_TIMEOUT));
     let mut response = agent
@@ -235,7 +252,8 @@ fn open_upload_stream(
         .get_all("transfer-encoding")
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .any(|raw| raw.to_ascii_lowercase().contains("chunked"));
+        .flat_map(|raw| raw.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("chunked"));
     if !has_chunked && response.body().content_length().is_none() {
         return Err(ShimError::Protocol {
             detail: String::from("upload stream was not framed"),
@@ -251,7 +269,7 @@ fn post_write_report(
 ) -> Result<(), ShimError> {
     let url = join_vm_files_url(
         &config.base_url,
-        &format!("/done/{}", percent_encode(request_id)),
+        &format!("{VM_FILES_DONE_SUBPATH}/{}", percent_encode(request_id)),
     );
     let agent = build_agent(RequestTimeouts::standard());
     let mut request = agent
@@ -272,10 +290,10 @@ fn remove_unclaimed_upload(path: &Path) {
     if let Err(err) = fs::remove_file(path)
         && err.kind() != io::ErrorKind::NotFound
     {
-        eprintln!(
+        write_stderr_line(format_args!(
             "beamshift-vm-filesd: failed to remove unclaimed upload {}: {err}",
             path.display()
-        );
+        ));
     }
 }
 

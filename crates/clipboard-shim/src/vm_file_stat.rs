@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use beamshift_guest_wire::VmFileStatEntry;
+use beamshift_guest_wire::{VM_FILES_STAT_SUBPATH, VmFileStatEntry};
 
 use super::{ClipboardConfig, ShimError, percent_encode, post_vm_files_json};
 
@@ -38,7 +38,11 @@ pub fn stat_paths_for_bridge(
     }
 
     let encoded_id = percent_encode(&req.request_id);
-    post_vm_files_json(config, &format!("/stat/{encoded_id}"), &existing)
+    post_vm_files_json(
+        config,
+        &format!("{VM_FILES_STAT_SUBPATH}/{encoded_id}"),
+        &existing,
+    )
 }
 
 fn resolve_home_dir() -> Option<PathBuf> {

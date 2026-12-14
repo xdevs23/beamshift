@@ -5,7 +5,9 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use beamshift_clipboard_shim::{STREAM_CHUNK_BYTES, load_config, percent_encode, stream_get};
+use beamshift_clipboard_shim::{
+    STREAM_CHUNK_BYTES, load_config, percent_encode, stream_get, write_stderr_line,
+};
 use beamshift_guest_wire::{CLIPBOARD_PASTE_SUBPATH, CLIPBOARD_TYPES_SUBPATH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,7 +28,7 @@ fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(parsed) => parsed,
         Err(msg) => {
-            eprintln!("wl-paste: {msg}");
+            write_stderr_line(format_args!("wl-paste: {msg}"));
             return ExitCode::from(2);
         }
     };
@@ -58,7 +60,7 @@ fn main() -> ExitCode {
     let config = match load_config() {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("wl-paste: {err}");
+            write_stderr_line(format_args!("wl-paste: {err}"));
             return ExitCode::FAILURE;
         }
     };
@@ -91,13 +93,13 @@ fn main() -> ExitCode {
                 stdout.flush()
             };
             if let Err(err) = finish_result {
-                eprintln!("wl-paste: {err}");
+                write_stderr_line(format_args!("wl-paste: {err}"));
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{err}");
+            write_stderr_line(format_args!("{err}"));
             ExitCode::FAILURE
         }
     }

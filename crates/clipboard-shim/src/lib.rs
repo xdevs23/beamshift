@@ -5,16 +5,18 @@ use std::env;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use beamshift_guest_wire::{
-    BridgeErrorBody, CAPABILITY_TELEMETRY, CLIPBOARD_API_PREFIX, CLIPBOARD_CONFIG_ENV_VAR,
-    ClipboardBridgeConfig, HEADER_VM_FILES_CAPABILITIES, VM_FILES_API_PREFIX, VmFilePollCommand,
+    CAPABILITY_TELEMETRY, CLIPBOARD_API_PREFIX, CLIPBOARD_CONFIG_ENV_VAR,
+    CLIPBOARD_CONFIG_FILE_NAME, ClipboardBridgeConfig, DEFAULT_HOST_RUNTIME_DIR,
+    HEADER_VM_FILES_CAPABILITIES, VM_FILES_API_PREFIX, VM_FILES_POLL_SUBPATH, VmFilePollCommand,
 };
 use beamshift_http_range as http_range;
-use serde::Serialize;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use ureq::http::{Response, Uri};
 use ureq::{Agent, Body, SendBody};
 
@@ -32,13 +34,28 @@ pub use vm_file_receive::{
 pub use vm_file_stat::{VmFileStatRequest, stat_paths_for_bridge};
 pub use vm_telemetry::TelemetryProbeGuard;
 
-const DEFAULT_CONFIG_PATH: &str = "/run/isolated-vm-host/beamshift-clipboard.json";
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_READ_TIMEOUT: Duration = Duration::from_secs(40);
 pub(crate) const FILE_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_ERROR_BODY_BYTES: u64 = 512;
 const MAX_POLL_BODY_BYTES: u64 = 1024 * 1024;
+const UNRESERVED_URI_CHARS: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+#[derive(Deserialize)]
+struct BridgeErrorBody {
+    message: String,
+}
+
+pub fn write_stderr_line(args: fmt::Arguments<'_>) {
+    match writeln!(io::stderr(), "{args}") {
+        Ok(()) | Err(_) => {}
+    }
+}
 
 #[derive(Clone)]
 pub struct ClipboardConfig {
@@ -250,18 +267,21 @@ pub(crate) fn build_agent(timeouts: RequestTimeouts) -> Agent {
 
 pub fn load_config() -> Result<ClipboardConfig, ShimError> {
     let parsed: ClipboardBridgeConfig =
-        read_bridge_config_file(CLIPBOARD_CONFIG_ENV_VAR, DEFAULT_CONFIG_PATH)?;
+        read_bridge_config_file(CLIPBOARD_CONFIG_ENV_VAR, CLIPBOARD_CONFIG_FILE_NAME)?;
     let (base_url, token) = validate_bridge_credentials(&parsed.url, &parsed.token)?;
     Ok(ClipboardConfig { base_url, token })
 }
 
 pub(crate) fn read_bridge_config_file<T: DeserializeOwned>(
     env_var: &str,
-    default_path: &str,
+    default_file_name: &str,
 ) -> Result<T, ShimError> {
     let path = env::var_os(env_var)
         .filter(|value| !value.is_empty())
-        .map_or_else(|| PathBuf::from(default_path), PathBuf::from);
+        .map_or_else(
+            || Path::new(DEFAULT_HOST_RUNTIME_DIR).join(default_file_name),
+            PathBuf::from,
+        );
     let raw = fs::read_to_string(&path).map_err(|source| ShimError::ConfigMissing {
         path: path.clone(),
         source,
@@ -409,7 +429,7 @@ pub fn post_empty(config: &ClipboardConfig, sub_path: &str) -> Result<(), ShimEr
 }
 
 pub fn poll_vm_file_command(config: &ClipboardConfig) -> Result<Option<VmFileCommand>, ShimError> {
-    let url = join_vm_files_url(&config.base_url, "/poll");
+    let url = join_vm_files_url(&config.base_url, VM_FILES_POLL_SUBPATH);
     let agent = build_agent(RequestTimeouts::poll());
     let mut response = agent
         .get(&url)
@@ -580,28 +600,7 @@ pub(crate) fn join_vm_files_url(clipboard_base_url: &str, suffix: &str) -> Strin
 
 #[must_use]
 pub fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
-        if safe {
-            out.push(char::from(byte));
-        } else {
-            let hi = hex_nibble(byte >> 4);
-            let lo = hex_nibble(byte & 0x0f);
-            out.push('%');
-            out.push(hi);
-            out.push(lo);
-        }
-    }
-    out
-}
-
-const fn hex_nibble(value: u8) -> char {
-    match value {
-        0..=9 => (b'0' + value) as char,
-        10..=15 => (b'A' + (value - 10)) as char,
-        _ => '0',
-    }
+    utf8_percent_encode(input, UNRESERVED_URI_CHARS).to_string()
 }
 
 fn sanitize_header_value(value: &str) -> String {

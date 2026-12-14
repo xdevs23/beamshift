@@ -66,6 +66,7 @@ use beamshift_core::store::{Database, StoreStatus};
 use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError, resolve_daemon_bin};
 use beamshift_daemon_protocol::protocol::VmToolchainWire;
 use beamshift_daemon_protocol::run_dir::default_data_dir;
+use beamshift_guest_wire::{CLIPBOARD_API_PREFIX, MCP_API_PATH};
 use beamshift_isolated_vm::VmToolchain;
 use beamshift_ledger::reactivity::DeferSignal;
 use beamshift_store::SqliteStore;
@@ -725,8 +726,8 @@ async fn resolve_vm_bridge_urls(
         .map_or(local_addr.port(), VmBridgeListener::port);
     let urls = VmBridgeUrls {
         clipboard_base: clipboard_override
-            .unwrap_or_else(|| format!("http://host.internal:{port}/api/clipboard")),
-        mcp: mcp_override.unwrap_or_else(|| format!("http://host.internal:{port}/mcp")),
+            .unwrap_or_else(|| format!("http://host.internal:{port}{CLIPBOARD_API_PREFIX}")),
+        mcp: mcp_override.unwrap_or_else(|| format!("http://host.internal:{port}{MCP_API_PATH}")),
         agentd_ws: agentd_override
             .unwrap_or_else(|| format!("ws://host.internal:{port}/api/agentd/connect")),
     };

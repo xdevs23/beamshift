@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::{
-    BridgeErrorBody, ClipboardBridgeConfig, McpBridgeConfig, UnknownVmFileStreamStatus,
-    UnknownVmFileWriteStatus, VmFilePollCommand, VmFileStatEntry, VmFileStreamStatus,
-    VmFileWriteStatus, VmTelemetryProcess, VmTelemetryReport,
+    ClipboardBridgeConfig, McpBridgeConfig, UnknownVmFileStreamStatus, UnknownVmFileWriteStatus,
+    VmFilePollCommand, VmFileStatEntry, VmFileStreamStatus, VmFileWriteStatus, VmTelemetryProcess,
+    VmTelemetryReport,
 };
 
 #[test]
@@ -29,17 +29,6 @@ fn clipboard_and_mcp_configs_roundtrip_and_redact_debug() -> Result<(), serde_js
     let mcp_debug = format!("{mcp:?}");
     assert!(!mcp_debug.contains("secret-mcp-jwt"));
     assert!(mcp_debug.contains("<redacted>"));
-    Ok(())
-}
-
-#[test]
-fn bridge_error_body_roundtrip() -> Result<(), serde_json::Error> {
-    let body = BridgeErrorBody {
-        message: String::from("No browser connected"),
-    };
-    let json = serde_json::to_string(&body)?;
-    let decoded: BridgeErrorBody = serde_json::from_str(&json)?;
-    assert_eq!(decoded, body);
     Ok(())
 }
 

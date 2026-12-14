@@ -360,6 +360,7 @@ dependencies = [
  "beamshift-confined-fs",
  "beamshift-guest-wire",
  "beamshift-http-range",
+ "percent-encoding",
  "serde",
  "serde_json",
  "ureq 3.4.2",

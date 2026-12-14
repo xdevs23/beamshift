@@ -11,6 +11,12 @@ use axum::{Json, Router};
 use beamshift_contracts::{HealthStatus, PROTOCOL_VERSION};
 use beamshift_core::store::Database;
 use beamshift_daemon_protocol::client::DaemonClient;
+use beamshift_guest_wire::{
+    CLIPBOARD_API_PREFIX, CLIPBOARD_CLEAR_SUBPATH, CLIPBOARD_COPY_SUBPATH, CLIPBOARD_PASTE_SUBPATH,
+    CLIPBOARD_TYPES_SUBPATH, MCP_API_PATH, VM_FILES_API_PREFIX, VM_FILES_DONE_SUBPATH,
+    VM_FILES_POLL_SUBPATH, VM_FILES_RECEIVE_SUBPATH, VM_FILES_STAT_SUBPATH,
+    VM_FILES_STREAM_SUBPATH, VM_FILES_TELEMETRY_SUBPATH,
+};
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
 use tokio::sync::Mutex;
@@ -200,34 +206,49 @@ pub fn build_vm_bridge_router(context: Arc<ServerContext>) -> Router {
 
 fn vm_bridge_routes() -> Router<Arc<ServerContext>> {
     Router::new()
-        .route("/api/clipboard/types", get(clipboard::list_types))
-        .route("/api/clipboard/paste", get(clipboard::paste))
-        .route("/api/clipboard/copy", post(clipboard::copy_from_vm))
-        .route("/api/clipboard/clear", post(clipboard::clear_from_vm))
-        .route("/api/vm-files/poll", get(vm_files::poll_requests))
         .route(
-            "/api/vm-files/stream/{request_id}",
+            &format!("{CLIPBOARD_API_PREFIX}{CLIPBOARD_TYPES_SUBPATH}"),
+            get(clipboard::list_types),
+        )
+        .route(
+            &format!("{CLIPBOARD_API_PREFIX}{CLIPBOARD_PASTE_SUBPATH}"),
+            get(clipboard::paste),
+        )
+        .route(
+            &format!("{CLIPBOARD_API_PREFIX}{CLIPBOARD_COPY_SUBPATH}"),
+            post(clipboard::copy_from_vm),
+        )
+        .route(
+            &format!("{CLIPBOARD_API_PREFIX}{CLIPBOARD_CLEAR_SUBPATH}"),
+            post(clipboard::clear_from_vm),
+        )
+        .route(
+            &format!("{VM_FILES_API_PREFIX}{VM_FILES_POLL_SUBPATH}"),
+            get(vm_files::poll_requests),
+        )
+        .route(
+            &format!("{VM_FILES_API_PREFIX}{VM_FILES_STREAM_SUBPATH}/{{request_id}}"),
             post(vm_files::upload_stream),
         )
         .route(
-            "/api/vm-files/receive/{request_id}",
+            &format!("{VM_FILES_API_PREFIX}{VM_FILES_RECEIVE_SUBPATH}/{{request_id}}"),
             get(vm_files::receive_upload_stream),
         )
         .route(
-            "/api/vm-files/done/{request_id}",
+            &format!("{VM_FILES_API_PREFIX}{VM_FILES_DONE_SUBPATH}/{{request_id}}"),
             post(vm_files::receive_upload_done),
         )
         .route(
-            "/api/vm-files/stat/{request_id}",
+            &format!("{VM_FILES_API_PREFIX}{VM_FILES_STAT_SUBPATH}/{{request_id}}"),
             post(vm_files::receive_stat_results),
         )
         .route(
-            "/api/vm-files/telemetry/{request_id}",
+            &format!("{VM_FILES_API_PREFIX}{VM_FILES_TELEMETRY_SUBPATH}/{{request_id}}"),
             post(vm_files::receive_telemetry_results),
         )
         .route("/api/agentd/connect", get(agentd_bridge::connect_ws))
         .route(
-            "/mcp",
+            MCP_API_PATH,
             post(mcp_server::handle_post).get(mcp_server::method_not_allowed),
         )
 }

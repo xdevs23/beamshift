@@ -7,14 +7,16 @@ use std::time::Duration;
 use beamshift_clipboard_shim::{
     ClipboardConfig, TelemetryProbeGuard, VmFileCommand, load_config, poll_vm_file_command,
     receive_file_from_bridge, remove_leftover_partial_uploads, stat_paths_for_bridge,
-    stream_file_to_bridge,
+    stream_file_to_bridge, write_stderr_line,
 };
 
 const RETRY_BACKOFF: Duration = Duration::from_secs(2);
 
 fn main() {
     if let Err(err) = remove_leftover_partial_uploads() {
-        eprintln!("beamshift-vm-filesd: failed to remove leftover partial uploads: {err}");
+        write_stderr_line(format_args!(
+            "beamshift-vm-filesd: failed to remove leftover partial uploads: {err}"
+        ));
     }
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     loop {
@@ -43,7 +45,7 @@ fn dispatch_command(
             if let Some(probe) = TelemetryProbeGuard::try_acquire() {
                 workers.push(thread::spawn(move || {
                     if let Err(err) = probe.collect_and_post(&config, &request_id) {
-                        eprintln!("beamshift-vm-filesd: {err}");
+                        write_stderr_line(format_args!("beamshift-vm-filesd: {err}"));
                     }
                 }));
             }
@@ -64,7 +66,7 @@ fn run_vm_file_command(config: &ClipboardConfig, command: &VmFileCommand) {
         VmFileCommand::Telemetry { .. } => Ok(()),
     };
     if let Err(err) = outcome {
-        eprintln!("beamshift-vm-filesd: {err}");
+        write_stderr_line(format_args!("beamshift-vm-filesd: {err}"));
     }
 }
 
@@ -74,7 +76,9 @@ fn join_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
     *workers = running;
     for worker in finished {
         if worker.join().is_err() {
-            eprintln!("beamshift-vm-filesd: a file transfer worker panicked");
+            write_stderr_line(format_args!(
+                "beamshift-vm-filesd: a file transfer worker panicked"
+            ));
         }
     }
 }

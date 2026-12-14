@@ -686,7 +686,11 @@
           vmLib = agentic-vm.lib.perSystem.${system};
           cc10xBase = (claude-code-10x.packages.${system} or { }).claude-base or null;
           jsonFormat = pkgs.formats.json { };
-          beamshiftCcMcpConfig = jsonFormat.generate "beamshift-cc-mcp.json" {
+          clipboardConfigFile = "beamshift-clipboard.json";
+          mcpConfigFile = "beamshift-mcp.json";
+          ccMcpConfigFile = "beamshift-cc-mcp.json";
+          agentdConfigFile = "beamshift-agentd.json";
+          beamshiftCcMcpConfig = jsonFormat.generate ccMcpConfigFile {
             mcpServers.beamshift.command = "beamshift-mcp-stdio";
           };
           beamshiftAgyPluginJson = jsonFormat.generate "beamshift-agy-plugin.json" {
@@ -708,8 +712,8 @@
             text = ''
               DATA_DIR="$3"
               if [ -n "''${BEAMSHIFT_CLIPBOARD_HOST_FILE-}" ] && [ -r "$BEAMSHIFT_CLIPBOARD_HOST_FILE" ]; then
-                cp "$BEAMSHIFT_CLIPBOARD_HOST_FILE" "$DATA_DIR/beamshift-clipboard.json"
-                chmod 600 "$DATA_DIR/beamshift-clipboard.json"
+                cp "$BEAMSHIFT_CLIPBOARD_HOST_FILE" "$DATA_DIR/${clipboardConfigFile}"
+                chmod 600 "$DATA_DIR/${clipboardConfigFile}"
               fi
             '';
           };
@@ -719,8 +723,8 @@
             text = ''
               DATA_DIR="$3"
               if [ -n "''${BEAMSHIFT_AGENTD_HOST_FILE-}" ] && [ -r "$BEAMSHIFT_AGENTD_HOST_FILE" ]; then
-                cp "$BEAMSHIFT_AGENTD_HOST_FILE" "$DATA_DIR/beamshift-agentd.json"
-                chmod 600 "$DATA_DIR/beamshift-agentd.json"
+                cp "$BEAMSHIFT_AGENTD_HOST_FILE" "$DATA_DIR/${agentdConfigFile}"
+                chmod 600 "$DATA_DIR/${agentdConfigFile}"
               fi
             '';
           };
@@ -734,10 +738,10 @@
                 echo "$*"
               }
               if [ -n "''${BEAMSHIFT_MCP_HOST_FILE-}" ] && [ -r "$BEAMSHIFT_MCP_HOST_FILE" ]; then
-                cp "$BEAMSHIFT_MCP_HOST_FILE" "$DATA_DIR/beamshift-mcp.json"
-                chmod 600 "$DATA_DIR/beamshift-mcp.json"
-                cp "${beamshiftCcMcpConfig}" "$DATA_DIR/beamshift-cc-mcp.json"
-                chmod 644 "$DATA_DIR/beamshift-cc-mcp.json"
+                cp "$BEAMSHIFT_MCP_HOST_FILE" "$DATA_DIR/${mcpConfigFile}"
+                chmod 600 "$DATA_DIR/${mcpConfigFile}"
+                cp "${beamshiftCcMcpConfig}" "$DATA_DIR/${ccMcpConfigFile}"
+                chmod 644 "$DATA_DIR/${ccMcpConfigFile}"
 
                 emit rule ro "$HOME/.gemini/config/plugins/beamshift" "${beamshiftAgyMcpPlugin}"
 
@@ -805,7 +809,9 @@
           };
           clipboardGuestModule = { config, lib, ... }:
             let
-              clipboardConfigPath = "${config.isolatedVm.runtimeDir}/beamshift-clipboard.json";
+              runtimeDir = config.isolatedVm.runtimeDir;
+              clipboardConfigPath = "${runtimeDir}/${clipboardConfigFile}";
+              mcpConfigPath = "${runtimeDir}/${mcpConfigFile}";
             in
             {
               environment.systemPackages = [ shim ];
@@ -813,6 +819,7 @@
                 WAYLAND_DISPLAY = lib.mkForce "beamshift";
                 CLAUDE_CODE_NO_FLICKER = "1";
                 BEAMSHIFT_CLIPBOARD_CONFIG = clipboardConfigPath;
+                BEAMSHIFT_MCP_CONFIG = mcpConfigPath;
               };
               systemd.services.beamshift-vm-filesd = {
                 description = "Beamshift VM file streaming daemon";
@@ -833,7 +840,7 @@
           agentdGuestModule = { config, lib, pkgs, harnessPkgs ? pkgs, ... }:
             let
               runtimeDir = config.isolatedVm.runtimeDir;
-              agentdConfigPath = "${runtimeDir}/beamshift-agentd.json";
+              agentdConfigPath = "${runtimeDir}/${agentdConfigFile}";
               hasCc = builtins.hasAttr "cc" vmLib.harnesses;
               hasAgy = builtins.hasAttr "agy" vmLib.harnesses;
               hasPi = builtins.hasAttr "pi" vmLib.harnesses;
@@ -852,9 +859,9 @@
                   IS_SANDBOX = "1";
                   CLAUDE_CODE_SANDBOXED = "1";
                   BEAMSHIFT_AGENTD_CONFIG = agentdConfigPath;
-                  BEAMSHIFT_CLIPBOARD_CONFIG = "${runtimeDir}/beamshift-clipboard.json";
-                  BEAMSHIFT_MCP_CONFIG = "${runtimeDir}/beamshift-mcp.json";
-                  BEAMSHIFT_CC_MCP_CONFIG = "${runtimeDir}/beamshift-cc-mcp.json";
+                  BEAMSHIFT_CLIPBOARD_CONFIG = "${runtimeDir}/${clipboardConfigFile}";
+                  BEAMSHIFT_MCP_CONFIG = "${runtimeDir}/${mcpConfigFile}";
+                  BEAMSHIFT_CC_MCP_CONFIG = "${runtimeDir}/${ccMcpConfigFile}";
                 }
                 // lib.optionalAttrs hasCc {
                   BEAMSHIFT_CC_BIN = lib.getExe config.agenticVm.cc.package;
@@ -902,7 +909,7 @@
             };
           mcpGuestModule = { config, lib, pkgs, ... }:
             let
-              mcpConfigPath = "${config.isolatedVm.runtimeDir}/beamshift-mcp.json";
+              mcpConfigPath = "${config.isolatedVm.runtimeDir}/${mcpConfigFile}";
               hasCc = builtins.hasAttr "cc" vmLib.harnesses;
               ccCfg = config.agenticVm.cc;
               ccVmHostPlugin = pkgs.runCommand "beamshift-cc-vm-host-plugin" { } ''
@@ -925,9 +932,7 @@
                   --dangerously-skip-permissions "''${mcp_args[@]}" "$@"
               '';
             in
-            {
-              environment.variables.BEAMSHIFT_MCP_CONFIG = mcpConfigPath;
-            } // lib.optionalAttrs hasCc {
+            lib.optionalAttrs hasCc {
               agenticVm.harnesses.cc.command = lib.mkForce ccStart;
             };
           cc10xGuestModule = { config, lib, pkgs, ... }:
@@ -950,7 +955,7 @@
               start = pkgs.writeShellScript "beamshift-10x" ''
                 export CLAUDE_CODE_PLUGIN_DIRS="${vmHostPlugin}''${CLAUDE_CODE_PLUGIN_DIRS:+:$CLAUDE_CODE_PLUGIN_DIRS}"
                 mcp_args=()
-                if [ -r "${config.isolatedVm.runtimeDir}/beamshift-mcp.json" ]; then
+                if [ -r "${config.isolatedVm.runtimeDir}/${mcpConfigFile}" ]; then
                   mcp_args=(--mcp-config "${beamshiftCcMcpConfig}")
                 fi
                 exec ${lib.getExe entrypoint} ${lib.getExe cc10xPkg} ${config.agenticVm.promptFile} \

@@ -1,28 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 use std::time::Duration;
 
-use beamshift_guest_wire::{MCP_CONFIG_ENV_VAR, McpBridgeConfig};
+use beamshift_guest_wire::{MCP_CONFIG_ENV_VAR, MCP_CONFIG_FILE_NAME, McpBridgeConfig};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::{
     RequestTimeouts, ShimError, bearer_header, build_agent, read_bounded_body,
-    read_bridge_config_file, read_error_detail, validate_bridge_credentials,
+    read_bridge_config_file, read_error_detail, validate_bridge_credentials, write_stderr_line,
 };
 
-const DEFAULT_MCP_CONFIG_PATH: &str = "/run/isolated-vm-host/beamshift-mcp.json";
 const MCP_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const JSONRPC_TRANSPORT_ERROR: i32 = -32000;
 const JSONRPC_INVALID_REQUEST: i32 = -32600;
 
 #[derive(Clone)]
-struct McpConfig {
-    url: String,
-    token: String,
+pub(crate) struct McpConfig {
+    pub(crate) url: String,
+    pub(crate) token: String,
 }
 
 impl fmt::Debug for McpConfig {
@@ -37,7 +37,7 @@ impl fmt::Debug for McpConfig {
 
 fn load_mcp_config() -> Result<McpConfig, ShimError> {
     let parsed: McpBridgeConfig =
-        read_bridge_config_file(MCP_CONFIG_ENV_VAR, DEFAULT_MCP_CONFIG_PATH)?;
+        read_bridge_config_file(MCP_CONFIG_ENV_VAR, MCP_CONFIG_FILE_NAME)?;
     let (url, token) = validate_bridge_credentials(&parsed.url, &parsed.token)?;
     Ok(McpConfig { url, token })
 }
@@ -56,7 +56,7 @@ pub fn run_mcp_stdio<R: BufRead, W: Write>(
             LineRead::TooLong => {
                 write_jsonrpc_error(
                     writer,
-                    Value::Null,
+                    None,
                     JSONRPC_INVALID_REQUEST,
                     "JSON-RPC message exceeded maximum size.",
                 )?;
@@ -65,7 +65,7 @@ pub fn run_mcp_stdio<R: BufRead, W: Write>(
                 let Ok(line_str) = std::str::from_utf8(&line_buf) else {
                     write_jsonrpc_error(
                         writer,
-                        Value::Null,
+                        None,
                         JSONRPC_INVALID_REQUEST,
                         "JSON-RPC message was not valid UTF-8.",
                     )?;
@@ -86,7 +86,7 @@ pub fn run_mcp_stdio<R: BufRead, W: Write>(
                         IncomingId::Scalar(id) => {
                             write_jsonrpc_error(
                                 writer,
-                                id,
+                                Some(&id),
                                 JSONRPC_TRANSPORT_ERROR,
                                 &err.to_string(),
                             )?;
@@ -94,13 +94,15 @@ pub fn run_mcp_stdio<R: BufRead, W: Write>(
                         IncomingId::Malformed => {
                             write_jsonrpc_error(
                                 writer,
-                                Value::Null,
+                                None,
                                 JSONRPC_TRANSPORT_ERROR,
                                 &err.to_string(),
                             )?;
                         }
                         IncomingId::Notification => {
-                            eprintln!("beamshift-mcp-stdio: notification delivery failed: {err}");
+                            write_stderr_line(format_args!(
+                                "beamshift-mcp-stdio: notification delivery failed: {err}"
+                            ));
                         }
                     },
                 }
@@ -115,12 +117,24 @@ enum LineRead {
     TooLong,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum IncomingId {
-    Scalar(Value),
+    Scalar(Box<RawValue>),
     Notification,
     Malformed,
 }
+
+impl PartialEq for IncomingId {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Scalar(left), Self::Scalar(right)) => left.get() == right.get(),
+            (Self::Notification, Self::Notification) | (Self::Malformed, Self::Malformed) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for IncomingId {}
 
 fn read_bounded_line<R: BufRead>(
     reader: &mut R,
@@ -170,7 +184,7 @@ fn send_with_reauth(
     }
 }
 
-fn post_mcp_json(config: &McpConfig, body: &[u8]) -> Result<Option<String>, ShimError> {
+pub(crate) fn post_mcp_json(config: &McpConfig, body: &[u8]) -> Result<Option<String>, ShimError> {
     let agent = build_agent(RequestTimeouts::mcp(MCP_WRITE_TIMEOUT));
     let mut response = agent
         .post(&config.url)
@@ -224,7 +238,7 @@ fn collapse_single_line(text: &str) -> String {
 #[derive(Serialize)]
 struct JsonRpcErrorResponse<'a> {
     jsonrpc: &'static str,
-    id: Value,
+    id: Option<&'a RawValue>,
     error: JsonRpcErrorObject<'a>,
 }
 
@@ -236,7 +250,7 @@ struct JsonRpcErrorObject<'a> {
 
 pub(crate) fn write_jsonrpc_error<W: Write>(
     writer: &mut W,
-    id: Value,
+    id: Option<&RawValue>,
     code: i32,
     message: &str,
 ) -> Result<(), io::Error> {
@@ -250,19 +264,31 @@ pub(crate) fn write_jsonrpc_error<W: Write>(
     writer.flush()
 }
 
+fn is_jsonrpc_scalar_id(raw: &RawValue) -> bool {
+    matches!(
+        serde_json::from_str::<serde_json::Value>(raw.get()),
+        Ok(serde_json::Value::Null | serde_json::Value::String(_) | serde_json::Value::Number(_))
+    )
+}
+
 pub(crate) fn classify_incoming_id(input: &str) -> IncomingId {
-    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(input) else {
+    let Ok(mut fields) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(input) else {
         return IncomingId::Malformed;
     };
-    if let Some(id) = map.remove("id") {
-        if matches!(id, Value::String(_) | Value::Number(_) | Value::Null) {
-            IncomingId::Scalar(id)
-        } else {
-            IncomingId::Malformed
+    match fields.remove("id") {
+        Some(raw) => {
+            if is_jsonrpc_scalar_id(&raw) {
+                IncomingId::Scalar(raw)
+            } else {
+                IncomingId::Malformed
+            }
         }
-    } else if map.contains_key("method") {
-        IncomingId::Notification
-    } else {
-        IncomingId::Malformed
+        None => {
+            if fields.contains_key("method") {
+                IncomingId::Notification
+            } else {
+                IncomingId::Malformed
+            }
+        }
     }
 }

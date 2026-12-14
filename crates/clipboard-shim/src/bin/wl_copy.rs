@@ -5,7 +5,7 @@ use std::env;
 use std::io::{self, Cursor, Write};
 use std::process::ExitCode;
 
-use beamshift_clipboard_shim::{load_config, post_empty, stream_post};
+use beamshift_clipboard_shim::{load_config, post_empty, stream_post, write_stderr_line};
 use beamshift_guest_wire::{CLIPBOARD_CLEAR_SUBPATH, CLIPBOARD_COPY_SUBPATH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +27,7 @@ fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(parsed) => parsed,
         Err(msg) => {
-            eprintln!("wl-copy: {msg}");
+            write_stderr_line(format_args!("wl-copy: {msg}"));
             return ExitCode::from(2);
         }
     };
@@ -59,7 +59,7 @@ fn main() -> ExitCode {
     let config = match load_config() {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("wl-copy: {err}");
+            write_stderr_line(format_args!("wl-copy: {err}"));
             return ExitCode::FAILURE;
         }
     };
@@ -90,7 +90,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("wl-copy: {err}");
+            write_stderr_line(format_args!("wl-copy: {err}"));
             ExitCode::FAILURE
         }
     }

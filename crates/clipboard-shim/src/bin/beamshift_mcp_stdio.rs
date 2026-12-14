@@ -4,7 +4,7 @@
 use std::io;
 use std::process::ExitCode;
 
-use beamshift_clipboard_shim::run_mcp_stdio;
+use beamshift_clipboard_shim::{run_mcp_stdio, write_stderr_line};
 
 fn main() -> ExitCode {
     let stdin = io::stdin();
@@ -12,7 +12,7 @@ fn main() -> ExitCode {
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
     if let Err(err) = run_mcp_stdio(&mut reader, &mut writer) {
-        eprintln!("beamshift-mcp-stdio: {err}");
+        write_stderr_line(format_args!("beamshift-mcp-stdio: {err}"));
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

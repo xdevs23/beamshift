@@ -30,7 +30,6 @@ use crate::private_files::{
 };
 
 const SIGNING_KEY_FILE_NAME: &str = "mcp-signing-key";
-const VM_MCP_CONFIG_FILE_NAME: &str = MCP_CONFIG_FILE_NAME;
 const HOST_FILE_PREFIX: &str = "tab-";
 const MANAGER_HOST_FILE_PREFIX: &str = "manager-";
 const HOST_FILE_SUFFIX: &str = ".json";
@@ -622,7 +621,7 @@ impl McpTokenBroker {
                 vm_id: vm_id.to_owned(),
             });
         };
-        let config_path = vm_dir.join(VM_MCP_CONFIG_FILE_NAME);
+        let config_path = vm_dir.join(MCP_CONFIG_FILE_NAME);
         let jti = Uuid::new_v4().to_string();
         let subject = McpSubject::Vm(vm_id.to_owned());
         let principal = McpPrincipal::for_role(
@@ -742,7 +741,7 @@ impl McpTokenBroker {
             remove_host_file(&path);
         }
         if let Some(vm_dir) = beamshift_isolated_vm::vm_data_dir(vm_id) {
-            remove_host_file(&vm_dir.join(VM_MCP_CONFIG_FILE_NAME));
+            remove_host_file(&vm_dir.join(MCP_CONFIG_FILE_NAME));
         }
     }
 

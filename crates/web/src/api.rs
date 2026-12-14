@@ -454,6 +454,16 @@ pub async fn send_manager_message(
     receive_json("POST", &url, payload).await
 }
 
+pub async fn delete_manager_attachment(
+    project_id: &str,
+    attachment_id: &str,
+) -> Result<(), ClientApiError> {
+    let encoded_project = encode_path_segment(project_id);
+    let encoded_attachment = encode_path_segment(attachment_id);
+    let url = format!("/api/projects/{encoded_project}/manager/attachments/{encoded_attachment}");
+    send_json::<()>("DELETE", &url, None).await
+}
+
 pub async fn fork_manager_conversation(
     project_id: &str,
     conv_id: i64,

@@ -5,6 +5,7 @@ use std::fmt;
 
 use beamshift_contracts::{ATTACHMENT_FILENAME_HEADER, AttachmentUploadResponse};
 use leptos::prelude::*;
+use serde::de::DeserializeOwned;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{File, ProgressEvent, XmlHttpRequest};
@@ -191,7 +192,18 @@ impl AttachmentController {
             .flatten();
         match step {
             Some(BatchStep::Send { tab_id, file }) => {
-                match FileUpload::send(&tab_id, &file, self, id) {
+                let url = format!("/api/tabs/{}/attachments", encode_path_segment(&tab_id));
+                let file_name = file.name();
+                match StreamingFileUpload::send::<AttachmentUploadResponse>(
+                    &url,
+                    &file,
+                    &file_name,
+                    move |loaded, _| controller_progress(self, id, loaded),
+                    move |outcome| {
+                        self.handle_file_finished(id, outcome.map(|resp| resp.path));
+                    },
+                    move || self.handle_file_aborted(id),
+                ) {
                     Ok(request) => self.batch.update_value(|slot| {
                         if let Some(batch) = slot.as_mut().filter(|batch| batch.id == id) {
                             batch.current = Some(InFlightFile {
@@ -200,10 +212,9 @@ impl AttachmentController {
                             });
                         }
                     }),
-                    Err(cause) => self.end_batch(Some(AttachmentNotice::UploadFailed {
-                        file_name: file.name(),
-                        cause,
-                    })),
+                    Err(cause) => {
+                        self.end_batch(Some(AttachmentNotice::UploadFailed { file_name, cause }))
+                    }
                 }
             }
             Some(BatchStep::Finish) => self.end_batch(None),
@@ -252,6 +263,16 @@ impl AttachmentController {
             }
             Some(Err(failure)) => self.end_batch(Some(failure)),
             None => {}
+        }
+    }
+
+    fn handle_file_aborted(self, id: u64) {
+        let is_active = self
+            .batch
+            .try_with_value(|slot| slot.as_ref().is_some_and(|batch| batch.id == id))
+            .unwrap_or(false);
+        if is_active {
+            self.end_batch(Some(AttachmentNotice::UploadCancelled));
         }
     }
 
@@ -315,30 +336,36 @@ impl UploadBatch {
     }
 }
 
-struct InFlightFile {
-    file: File,
-    _request: FileUpload,
+fn controller_progress(controller: AttachmentController, id: u64, loaded: f64) {
+    controller.handle_progress(id, loaded);
 }
 
-struct FileUpload {
+struct InFlightFile {
+    file: File,
+    _request: StreamingFileUpload,
+}
+
+pub(crate) struct StreamingFileUpload {
     xhr: XmlHttpRequest,
     _on_progress: Closure<dyn FnMut(ProgressEvent)>,
     _on_load: Closure<dyn FnMut()>,
     _on_error: Closure<dyn FnMut()>,
+    _on_abort: Closure<dyn FnMut()>,
 }
 
-impl FileUpload {
-    fn send(
-        tab_id: &str,
+impl StreamingFileUpload {
+    pub(crate) fn send<T: DeserializeOwned + 'static>(
+        url: &str,
         file: &File,
-        controller: AttachmentController,
-        batch_id: u64,
+        file_name: &str,
+        mut on_progress: impl FnMut(f64, f64) + 'static,
+        on_finish: impl FnMut(Result<T, ClientApiError>) + 'static,
+        mut on_abort: impl FnMut() + 'static,
     ) -> Result<Self, ClientApiError> {
         let xhr = XmlHttpRequest::new().map_err(|_| ClientApiError::RequestBuild)?;
-        let url = format!("/api/tabs/{}/attachments", encode_path_segment(tab_id));
-        xhr.open("POST", &url)
+        xhr.open("POST", url)
             .map_err(|_| ClientApiError::RequestBuild)?;
-        let encoded_name = js_sys::encode_uri_component(&file.name())
+        let encoded_name = js_sys::encode_uri_component(file_name)
             .as_string()
             .ok_or(ClientApiError::RequestBuild)?;
         for (name, value) in [
@@ -350,27 +377,47 @@ impl FileUpload {
                 .map_err(|_| ClientApiError::RequestBuild)?;
         }
 
-        let on_progress = Closure::<dyn FnMut(ProgressEvent)>::new(move |event: ProgressEvent| {
-            controller.handle_progress(batch_id, event.loaded());
-        });
+        let fallback_total = file.size().max(0.0);
+        let on_progress_cb =
+            Closure::<dyn FnMut(ProgressEvent)>::new(move |event: ProgressEvent| {
+                let total = if event.length_computable() {
+                    event.total()
+                } else {
+                    fallback_total
+                };
+                on_progress(event.loaded(), total);
+            });
         let finished_xhr = xhr.clone();
-        let on_load = Closure::<dyn FnMut()>::new(move || {
-            controller.handle_file_finished(batch_id, read_upload_response(&finished_xhr));
+        let on_finish_cell = std::rc::Rc::new(std::cell::RefCell::new(on_finish));
+        let on_load_finish = std::rc::Rc::clone(&on_finish_cell);
+        let on_load_cb = Closure::<dyn FnMut()>::new(move || {
+            let outcome = read_upload_response::<T>(&finished_xhr);
+            if let Ok(mut callback) = on_load_finish.try_borrow_mut() {
+                callback(outcome);
+            }
         });
-        let on_error = Closure::<dyn FnMut()>::new(move || {
-            controller.handle_file_finished(batch_id, Err(ClientApiError::Network));
+        let on_error_finish = on_finish_cell;
+        let on_error_cb = Closure::<dyn FnMut()>::new(move || {
+            if let Ok(mut callback) = on_error_finish.try_borrow_mut() {
+                callback(Err(ClientApiError::Network));
+            }
+        });
+        let on_abort_cb = Closure::<dyn FnMut()>::new(move || {
+            on_abort();
         });
         xhr.upload()
             .map_err(|_| ClientApiError::RequestBuild)?
-            .set_onprogress(Some(on_progress.as_ref().unchecked_ref()));
-        xhr.set_onload(Some(on_load.as_ref().unchecked_ref()));
-        xhr.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+            .set_onprogress(Some(on_progress_cb.as_ref().unchecked_ref()));
+        xhr.set_onload(Some(on_load_cb.as_ref().unchecked_ref()));
+        xhr.set_onerror(Some(on_error_cb.as_ref().unchecked_ref()));
+        xhr.set_onabort(Some(on_abort_cb.as_ref().unchecked_ref()));
 
         let request = Self {
             xhr,
-            _on_progress: on_progress,
-            _on_load: on_load,
-            _on_error: on_error,
+            _on_progress: on_progress_cb,
+            _on_load: on_load_cb,
+            _on_error: on_error_cb,
+            _on_abort: on_abort_cb,
         };
         request
             .xhr
@@ -380,10 +427,11 @@ impl FileUpload {
     }
 }
 
-impl Drop for FileUpload {
+impl Drop for StreamingFileUpload {
     fn drop(&mut self) {
         self.xhr.set_onload(None);
         self.xhr.set_onerror(None);
+        self.xhr.set_onabort(None);
         match self.xhr.upload() {
             Ok(upload) => upload.set_onprogress(None),
             Err(cause) => warn_attachment_failure("upload progress detach", &cause),
@@ -396,7 +444,7 @@ impl Drop for FileUpload {
     }
 }
 
-fn read_upload_response(xhr: &XmlHttpRequest) -> Result<String, ClientApiError> {
+fn read_upload_response<T: DeserializeOwned>(xhr: &XmlHttpRequest) -> Result<T, ClientApiError> {
     let status = xhr.status().map_err(|_| ClientApiError::InvalidResponse)?;
     let body = xhr
         .response_text()
@@ -406,12 +454,10 @@ fn read_upload_response(xhr: &XmlHttpRequest) -> Result<String, ClientApiError> 
     if !(200..300).contains(&status) {
         return Err(parse_server_error(status, &body));
     }
-    serde_json::from_str::<AttachmentUploadResponse>(&body)
-        .map(|response| response.path)
-        .map_err(|_| ClientApiError::InvalidResponse)
+    serde_json::from_str::<T>(&body).map_err(|_| ClientApiError::InvalidResponse)
 }
 
-fn whole_percent(part: f64, whole: f64) -> u8 {
+pub(crate) fn whole_percent(part: f64, whole: f64) -> u8 {
     if whole <= 0.0 {
         return 0;
     }

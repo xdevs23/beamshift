@@ -16,23 +16,19 @@ const COPY_DROP_EFFECT: &str = "copy";
 const FILE_ITEM_KIND: &str = "file";
 
 #[derive(Clone, Copy)]
-pub struct FileDropZone {
+pub struct DragDropState {
     pub active: ReadSignal<bool>,
     set_active: WriteSignal<bool>,
     entered_depth: StoredValue<u32>,
-    attachments: AttachmentController,
-    tab_id: Memo<Option<String>>,
 }
 
-impl FileDropZone {
-    pub fn new(attachments: AttachmentController, tab_id: Memo<Option<String>>) -> Self {
+impl DragDropState {
+    pub fn new() -> Self {
         let (active, set_active) = signal(false);
         Self {
             active,
             set_active,
             entered_depth: StoredValue::new(0),
-            attachments,
-            tab_id,
         }
     }
 
@@ -69,20 +65,66 @@ impl FileDropZone {
         }
     }
 
-    pub fn handle_drop(self, event: &DragEvent) {
+    pub fn handle_drop(self, event: &DragEvent) -> Option<DroppedItems> {
         if !carries_files(event) {
-            return;
+            return None;
         }
         event.prevent_default();
+        self.reset();
+        Some(
+            event
+                .data_transfer()
+                .map(|transfer| DroppedItems::read(&transfer.items()))
+                .unwrap_or_default(),
+        )
+    }
+
+    pub fn reset(self) {
         self.entered_depth.set_value(0);
-        self.set_active.set(false);
+        if self.active.get_untracked() {
+            self.set_active.set(false);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct FileDropZone {
+    pub active: ReadSignal<bool>,
+    drag: DragDropState,
+    attachments: AttachmentController,
+    tab_id: Memo<Option<String>>,
+}
+
+impl FileDropZone {
+    pub fn new(attachments: AttachmentController, tab_id: Memo<Option<String>>) -> Self {
+        let drag = DragDropState::new();
+        Self {
+            active: drag.active,
+            drag,
+            attachments,
+            tab_id,
+        }
+    }
+
+    pub fn handle_drag_enter(self, event: &DragEvent) {
+        self.drag.handle_drag_enter(event);
+    }
+
+    pub fn handle_drag_over(event: &DragEvent) {
+        DragDropState::handle_drag_over(event);
+    }
+
+    pub fn handle_drag_leave(self, event: &DragEvent) {
+        self.drag.handle_drag_leave(event);
+    }
+
+    pub fn handle_drop(self, event: &DragEvent) {
+        let Some(dropped) = self.drag.handle_drop(event) else {
+            return;
+        };
         let Some(tab_id) = self.tab_id.get_untracked() else {
             return;
         };
-        let dropped = event
-            .data_transfer()
-            .map(|transfer| DroppedItems::read(&transfer.items()))
-            .unwrap_or_default();
         if dropped.has_folders {
             self.attachments.report_folders_skipped();
         }
@@ -91,13 +133,13 @@ impl FileDropZone {
 }
 
 #[derive(Default)]
-struct DroppedItems {
-    files: Vec<File>,
-    has_folders: bool,
+pub struct DroppedItems {
+    pub files: Vec<File>,
+    pub has_folders: bool,
 }
 
 impl DroppedItems {
-    fn read(list: &DataTransferItemList) -> Self {
+    pub fn read(list: &DataTransferItemList) -> Self {
         let mut dropped = Self::default();
         let file_items = (0..list.length())
             .filter_map(|index| list.get(index))
@@ -137,7 +179,7 @@ fn warn_drop_failure(step: &'static str, cause: &JsValue) {
     );
 }
 
-fn carries_files(event: &DragEvent) -> bool {
+pub fn carries_files(event: &DragEvent) -> bool {
     event.data_transfer().is_some_and(|transfer| {
         transfer
             .types()

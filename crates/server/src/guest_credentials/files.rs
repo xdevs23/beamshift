@@ -11,16 +11,23 @@ use tracing::warn;
 
 use crate::private_files::{PreviousAccess, create_private_dir, write_private_file_atomic};
 
-use super::{CredentialOwner, GuestCredentialsError, GuestService};
+use super::{CredentialOwner, GuestCredentialsError, GuestService, SweepScope};
 
 const TAB_PREFIX: &str = "tab-";
 const VM_PREFIX: &str = "vm-";
 const CONVERSATION_PREFIX: &str = "conv-";
+const LEGACY_MANAGER_PREFIX: &str = "manager-";
 const DISCOVERY_PREFIX: &str = "discover-";
 const FILE_SUFFIX: &str = ".json";
 
 pub(super) fn service_dir(root_dir: &Path, service: GuestService) -> PathBuf {
     root_dir.join(service.dir_name())
+}
+
+pub(super) fn legacy_service_dir(root_dir: &Path, service: GuestService) -> Option<PathBuf> {
+    root_dir
+        .parent()
+        .map(|data_dir| data_dir.join(service.legacy_dir_name()))
 }
 
 pub(super) fn owner_file_name(owner: &CredentialOwner) -> String {
@@ -44,18 +51,53 @@ pub(super) fn owner_host_file_path(
     service_dir(root_dir, service).join(owner_file_name(owner))
 }
 
-pub(super) fn is_managed_filename(file_name: &OsStr) -> bool {
+pub(super) fn legacy_owner_file_name(
+    service: GuestService,
+    owner: &CredentialOwner,
+) -> Option<String> {
+    match (service, owner) {
+        (GuestService::Clipboard | GuestService::Mcp, CredentialOwner::Tab(tab_id)) => {
+            is_safe_filename_segment(tab_id.as_str())
+                .then(|| format!("{TAB_PREFIX}{}{FILE_SUFFIX}", tab_id.as_str()))
+        }
+        (GuestService::Mcp, CredentialOwner::ManagerConversation(conv_id)) => Some(format!(
+            "{LEGACY_MANAGER_PREFIX}{}{FILE_SUFFIX}",
+            conv_id.as_i64()
+        )),
+        (GuestService::Agentd, _) => Some(owner_file_name(owner)),
+        _ => None,
+    }
+}
+
+pub(super) fn legacy_owner_host_file_path(
+    root_dir: &Path,
+    service: GuestService,
+    owner: &CredentialOwner,
+) -> Option<PathBuf> {
+    let dir = legacy_service_dir(root_dir, service)?;
+    let file_name = legacy_owner_file_name(service, owner)?;
+    Some(dir.join(file_name))
+}
+
+pub(super) fn matches_sweep_scope(file_name: &OsStr, scope: SweepScope) -> bool {
     let Some(name) = file_name.to_str() else {
         return false;
     };
     let Some(stem) = name.strip_suffix(FILE_SUFFIX) else {
         return false;
     };
-    stem.strip_prefix(TAB_PREFIX)
-        .or_else(|| stem.strip_prefix(VM_PREFIX))
-        .or_else(|| stem.strip_prefix(CONVERSATION_PREFIX))
-        .or_else(|| stem.strip_prefix(DISCOVERY_PREFIX))
-        .is_some_and(|rest| !rest.is_empty())
+    let rest = match scope {
+        SweepScope::All => stem
+            .strip_prefix(TAB_PREFIX)
+            .or_else(|| stem.strip_prefix(VM_PREFIX))
+            .or_else(|| stem.strip_prefix(CONVERSATION_PREFIX))
+            .or_else(|| stem.strip_prefix(LEGACY_MANAGER_PREFIX))
+            .or_else(|| stem.strip_prefix(DISCOVERY_PREFIX)),
+        SweepScope::ManagerOnly => stem
+            .strip_prefix(CONVERSATION_PREFIX)
+            .or_else(|| stem.strip_prefix(LEGACY_MANAGER_PREFIX)),
+    };
+    rest.is_some_and(|suffix| !suffix.is_empty())
 }
 
 pub(super) fn init_credential_dirs(root_dir: &Path) -> Result<(), GuestCredentialsError> {
@@ -101,7 +143,11 @@ pub(super) fn remove_files(paths: &[PathBuf]) {
     }
 }
 
-pub(super) fn sweep_untracked_files(dir: &Path, kept_filenames: &HashSet<OsString>) {
+pub(super) fn sweep_untracked_files(
+    dir: &Path,
+    kept_filenames: &HashSet<OsString>,
+    scope: SweepScope,
+) {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return,
@@ -123,10 +169,23 @@ pub(super) fn sweep_untracked_files(dir: &Path, kept_filenames: &HashSet<OsStrin
             }
         };
         let file_name = entry.file_name();
-        if !is_managed_filename(&file_name) || kept_filenames.contains(&file_name) {
+        if !matches_sweep_scope(&file_name, scope) || kept_filenames.contains(&file_name) {
             continue;
         }
         remove_single_file(&entry.path());
+    }
+}
+
+pub(super) fn remove_dir_if_empty(dir: &Path) {
+    if let Err(err) = fs::remove_dir(dir)
+        && err.kind() != io::ErrorKind::NotFound
+        && err.kind() != io::ErrorKind::DirectoryNotEmpty
+    {
+        warn!(
+            path = %dir.display(),
+            %err,
+            "failed to remove empty legacy guest credential directory"
+        );
     }
 }
 
@@ -156,4 +215,8 @@ fn remove_single_file(path: &Path) {
 fn hashed_filename(prefix: &str, raw_id: &str) -> String {
     let digest = Sha256::digest(raw_id.as_bytes());
     format!("{prefix}{digest:x}{FILE_SUFFIX}")
+}
+
+fn is_safe_filename_segment(raw: &str) -> bool {
+    !raw.is_empty() && !raw.contains(['/', '\\', '\0']) && raw != "." && raw != ".."
 }

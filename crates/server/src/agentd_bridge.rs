@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
+use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -30,7 +31,8 @@ use uuid::Uuid;
 
 use crate::file_share::generate_token;
 use crate::guest_credentials::{
-    CredentialOwner, GuestCredentialsError, GuestCredentialsHandle, GuestService, tokens_equal,
+    CredentialOwner, GuestCredentialsError, GuestCredentialsHandle, GuestService, SweepScope,
+    tokens_equal,
 };
 use crate::manager_catalog::{harness_to_catalog, wire_to_effort};
 use crate::routes::ServerContext;
@@ -171,12 +173,41 @@ struct PeerHandle {
     turn_subscribers: HashMap<String, mpsc::Sender<HarnessTurnEvent>>,
 }
 
+struct RegisteredToken {
+    token: AgentdToken,
+    write_seq: u64,
+}
+
+enum TokenInsertOutcome {
+    Inserted,
+    Replaced,
+    SkippedStale,
+}
+
+fn upsert_token<K: Eq + Hash>(
+    map: &mut HashMap<K, RegisteredToken>,
+    key: K,
+    entry: RegisteredToken,
+) -> TokenInsertOutcome {
+    if map
+        .get(&key)
+        .is_some_and(|existing| entry.write_seq < existing.write_seq)
+    {
+        return TokenInsertOutcome::SkippedStale;
+    }
+    if map.insert(key, entry).is_some() {
+        TokenInsertOutcome::Replaced
+    } else {
+        TokenInsertOutcome::Inserted
+    }
+}
+
 #[derive(Default)]
 struct BrokerState {
-    tokens_by_vm: HashMap<String, AgentdToken>,
-    tokens_by_tab: HashMap<TabId, AgentdToken>,
-    tokens_by_conversation: HashMap<ConversationId, AgentdToken>,
-    tokens_by_discovery: HashMap<Uuid, AgentdToken>,
+    tokens_by_vm: HashMap<String, RegisteredToken>,
+    tokens_by_tab: HashMap<TabId, RegisteredToken>,
+    tokens_by_conversation: HashMap<ConversationId, RegisteredToken>,
+    tokens_by_discovery: HashMap<Uuid, RegisteredToken>,
     tab_to_vm: HashMap<TabId, String>,
     peers: BTreeMap<Uuid, PeerHandle>,
 }
@@ -204,13 +235,19 @@ impl AgentdBroker {
     }
 
     pub async fn provision_tab(&self, tab_id: &TabId) -> Result<PathBuf, AgentdBridgeError> {
-        let (path, replaced) = self
-            .provision_runtime_credential(CredentialOwner::Tab(tab_id.clone()), |state, token| {
-                state.tokens_by_tab.insert(tab_id.clone(), token)
+        let (path, outcome) = self
+            .provision_runtime_credential(CredentialOwner::Tab(tab_id.clone()), |state, entry| {
+                upsert_token(&mut state.tokens_by_tab, tab_id.clone(), entry)
             })
             .await?;
-        if replaced.is_some() {
-            debug!(tab = %tab_id, "replaced existing tab agentd credential");
+        match outcome {
+            TokenInsertOutcome::Inserted => {}
+            TokenInsertOutcome::Replaced => {
+                debug!(tab = %tab_id, "replaced existing tab agentd credential");
+            }
+            TokenInsertOutcome::SkippedStale => {
+                debug!(tab = %tab_id, "skipped stale tab agentd credential registration");
+            }
         }
         Ok(path)
     }
@@ -218,19 +255,32 @@ impl AgentdBroker {
     pub async fn provision_vm(&self, vm_id: &str) -> Result<PathBuf, AgentdBridgeError> {
         let token = mint_agentd_token()?;
         let encoded = self.encode_client_config(&token)?;
-        let target_path = self
+        let provisioned = self
             .credentials
-            .provision_vm_file(GuestService::Agentd, vm_id.to_owned(), encoded, true)
+            .provision_vm_file(GuestService::Agentd, vm_id.to_owned(), encoded)
             .await
             .map_err(AgentdBridgeError::Credentials)?;
-        if lock_unpoison(&self.state)
-            .tokens_by_vm
-            .insert(vm_id.to_owned(), token)
-            .is_some()
-        {
-            debug!(%vm_id, "replaced existing VM agentd credential");
+        match upsert_token(
+            &mut lock_unpoison(&self.state).tokens_by_vm,
+            vm_id.to_owned(),
+            RegisteredToken {
+                token,
+                write_seq: provisioned.write_seq,
+            },
+        ) {
+            TokenInsertOutcome::Inserted => {}
+            TokenInsertOutcome::Replaced => {
+                debug!(%vm_id, "replaced existing VM agentd credential");
+            }
+            TokenInsertOutcome::SkippedStale => {
+                debug!(
+                    %vm_id,
+                    write_seq = provisioned.write_seq,
+                    "skipped stale VM agentd credential registration"
+                );
+            }
         }
-        Ok(target_path)
+        Ok(provisioned.path)
     }
 
     pub async fn bind_vm(&self, tab_id: &TabId, vm_id: &str) {
@@ -239,9 +289,15 @@ impl AgentdBroker {
             .await;
         let promoted = {
             let mut guard = lock_unpoison(&self.state);
-            if let Some(token) = guard.tokens_by_tab.remove(tab_id) {
-                if guard.tokens_by_vm.insert(vm_id.to_owned(), token).is_some() {
-                    debug!(tab = %tab_id, %vm_id, "replaced VM agentd token on promotion");
+            if let Some(entry) = guard.tokens_by_tab.remove(tab_id) {
+                match upsert_token(&mut guard.tokens_by_vm, vm_id.to_owned(), entry) {
+                    TokenInsertOutcome::Inserted => {}
+                    TokenInsertOutcome::Replaced => {
+                        debug!(tab = %tab_id, %vm_id, "replaced VM agentd token on promotion");
+                    }
+                    TokenInsertOutcome::SkippedStale => {
+                        debug!(tab = %tab_id, %vm_id, "kept newer VM agentd token during tab promotion");
+                    }
                 }
                 if guard
                     .tab_to_vm
@@ -280,19 +336,50 @@ impl AgentdBroker {
     pub async fn adopt_or_provision_vm(&self, vm_id: &str) {
         let adopted = match self
             .credentials
-            .read_vm_file(GuestService::Agentd, vm_id.to_owned(), true)
+            .read_vm_file(GuestService::Agentd, vm_id.to_owned())
             .await
         {
-            Ok(Some(bytes)) => decode_persisted_token(&bytes),
-            Ok(None) | Err(_) => None,
+            Ok(Some(loaded)) => match decode_persisted_token(&loaded.bytes) {
+                Ok(Some(token)) => Some(RegisteredToken {
+                    token,
+                    write_seq: loaded.write_seq,
+                }),
+                Ok(None) => {
+                    debug!(%vm_id, "persisted agentd credential file had an empty token");
+                    None
+                }
+                Err(err) => {
+                    warn!(
+                        %vm_id,
+                        error = &err as &dyn Error,
+                        "failed to decode persisted agentd credential file"
+                    );
+                    None
+                }
+            },
+            Ok(None) => None,
+            Err(err) => {
+                warn!(
+                    %vm_id,
+                    error = &err as &dyn Error,
+                    "failed to read persisted agentd credential file"
+                );
+                None
+            }
         };
-        if let Some(token) = adopted {
-            if lock_unpoison(&self.state)
-                .tokens_by_vm
-                .insert(vm_id.to_owned(), token)
-                .is_some()
-            {
-                debug!(%vm_id, "refreshed adopted agentd token registration");
+        if let Some(entry) = adopted {
+            match upsert_token(
+                &mut lock_unpoison(&self.state).tokens_by_vm,
+                vm_id.to_owned(),
+                entry,
+            ) {
+                TokenInsertOutcome::Inserted => {}
+                TokenInsertOutcome::Replaced => {
+                    debug!(%vm_id, "refreshed adopted agentd token registration");
+                }
+                TokenInsertOutcome::SkippedStale => {
+                    debug!(%vm_id, "skipped stale adopted agentd token registration");
+                }
             }
             return;
         }
@@ -423,12 +510,14 @@ impl AgentdBroker {
         let live_vm_ids_owned: HashSet<String> =
             live_vm_ids.into_iter().map(str::to_owned).collect();
         self.credentials
-            .reconcile_tabs(GuestService::Agentd, kept_tabs, live_vm_ids_owned, true)
+            .reconcile_tabs(GuestService::Agentd, kept_tabs, live_vm_ids_owned)
             .await;
     }
 
     pub async fn sweep_stale_runtime_files(&self) {
-        self.credentials.sweep_stale(GuestService::Agentd).await;
+        self.credentials
+            .sweep_stale(GuestService::Agentd, SweepScope::All)
+            .await;
     }
 
     pub async fn revoke_vm(&self, vm_id: &str) {
@@ -455,17 +544,26 @@ impl AgentdBroker {
         &self,
         conv_id: ConversationId,
     ) -> Result<PathBuf, AgentdBridgeError> {
-        let (path, replaced) = self
+        let (path, outcome) = self
             .provision_runtime_credential(
                 CredentialOwner::ManagerConversation(conv_id),
-                |state, token| state.tokens_by_conversation.insert(conv_id, token),
+                |state, entry| upsert_token(&mut state.tokens_by_conversation, conv_id, entry),
             )
             .await?;
-        if replaced.is_some() {
-            debug!(
-                conversation_id = conv_id.as_i64(),
-                "replaced existing conversation agentd credential"
-            );
+        match outcome {
+            TokenInsertOutcome::Inserted => {}
+            TokenInsertOutcome::Replaced => {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    "replaced existing conversation agentd credential"
+                );
+            }
+            TokenInsertOutcome::SkippedStale => {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    "skipped stale conversation agentd credential registration"
+                );
+            }
         }
         Ok(path)
     }
@@ -509,14 +607,20 @@ impl AgentdBroker {
         &self,
         discovery_id: Uuid,
     ) -> Result<PathBuf, AgentdBridgeError> {
-        let (path, replaced) = self
+        let (path, outcome) = self
             .provision_runtime_credential(
                 CredentialOwner::Discovery(discovery_id),
-                |state, token| state.tokens_by_discovery.insert(discovery_id, token),
+                |state, entry| upsert_token(&mut state.tokens_by_discovery, discovery_id, entry),
             )
             .await?;
-        if replaced.is_some() {
-            debug!(%discovery_id, "replaced existing discovery agentd credential");
+        match outcome {
+            TokenInsertOutcome::Inserted => {}
+            TokenInsertOutcome::Replaced => {
+                debug!(%discovery_id, "replaced existing discovery agentd credential");
+            }
+            TokenInsertOutcome::SkippedStale => {
+                debug!(%discovery_id, "skipped stale discovery agentd credential registration");
+            }
         }
         Ok(path)
     }
@@ -547,23 +651,29 @@ impl AgentdBroker {
     async fn provision_runtime_credential(
         &self,
         owner: CredentialOwner,
-        insert: impl FnOnce(&mut BrokerState, AgentdToken) -> Option<AgentdToken>,
-    ) -> Result<(PathBuf, Option<AgentdToken>), AgentdBridgeError> {
+        insert: impl FnOnce(&mut BrokerState, RegisteredToken) -> TokenInsertOutcome,
+    ) -> Result<(PathBuf, TokenInsertOutcome), AgentdBridgeError> {
         let token = mint_agentd_token()?;
         let encoded = self.encode_client_config(&token)?;
-        let target_path = self
+        let provisioned = self
             .credentials
             .provision_host_file(GuestService::Agentd, owner, encoded)
             .await
             .map_err(AgentdBridgeError::Credentials)?;
-        let replaced = insert(&mut lock_unpoison(&self.state), token);
-        Ok((target_path, replaced))
+        let outcome = insert(
+            &mut lock_unpoison(&self.state),
+            RegisteredToken {
+                token,
+                write_seq: provisioned.write_seq,
+            },
+        );
+        Ok((provisioned.path, outcome))
     }
 
     fn revoke_scoped_credential(
         &self,
         owner: &PeerOwner,
-        remove_token: impl FnOnce(&mut BrokerState) -> Option<AgentdToken>,
+        remove_token: impl FnOnce(&mut BrokerState) -> Option<RegisteredToken>,
     ) -> usize {
         let mut guard = lock_unpoison(&self.state);
         let before = guard.peers.len();
@@ -793,23 +903,23 @@ impl AgentdBroker {
         let candidate = extract_bearer_token(headers)?;
         let guard = lock_unpoison(&self.state);
         let mut matched: Option<PeerIdentity> = None;
-        for (vm_id, token) in &guard.tokens_by_vm {
-            if tokens_equal(token.as_str(), candidate) {
+        for (vm_id, entry) in &guard.tokens_by_vm {
+            if tokens_equal(entry.token.as_str(), candidate) {
                 matched = Some(PeerIdentity::Vm(vm_id.clone()));
             }
         }
-        for (tab_id, token) in &guard.tokens_by_tab {
-            if tokens_equal(token.as_str(), candidate) {
+        for (tab_id, entry) in &guard.tokens_by_tab {
+            if tokens_equal(entry.token.as_str(), candidate) {
                 matched = Some(PeerIdentity::Tab(tab_id.clone()));
             }
         }
-        for (&conv_id, token) in &guard.tokens_by_conversation {
-            if tokens_equal(token.as_str(), candidate) {
+        for (&conv_id, entry) in &guard.tokens_by_conversation {
+            if tokens_equal(entry.token.as_str(), candidate) {
                 matched = Some(PeerIdentity::Conversation(conv_id));
             }
         }
-        for (&discovery_id, token) in &guard.tokens_by_discovery {
-            if tokens_equal(token.as_str(), candidate) {
+        for (&discovery_id, entry) in &guard.tokens_by_discovery {
+            if tokens_equal(entry.token.as_str(), candidate) {
                 matched = Some(PeerIdentity::Discovery(discovery_id));
             }
         }
@@ -1090,7 +1200,7 @@ fn has_active_token(guard: &BrokerState, identity: &PeerIdentity, token: &str) -
         PeerIdentity::Conversation(conv_id) => guard.tokens_by_conversation.get(conv_id),
         PeerIdentity::Discovery(discovery_id) => guard.tokens_by_discovery.get(discovery_id),
     };
-    stored.is_some_and(|active| tokens_equal(active.as_str(), token))
+    stored.is_some_and(|active| tokens_equal(active.token.as_str(), token))
 }
 
 pub async fn connect_ws(
@@ -1413,7 +1523,47 @@ fn mint_agentd_token() -> Result<AgentdToken, AgentdBridgeError> {
     Ok(AgentdToken::new(token))
 }
 
-fn decode_persisted_token(bytes: &[u8]) -> Option<AgentdToken> {
-    let config: AgentdClientConfig = serde_json::from_slice(bytes).ok()?;
-    (!config.token.as_str().trim().is_empty()).then_some(config.token)
+fn decode_persisted_token(bytes: &[u8]) -> Result<Option<AgentdToken>, serde_json::Error> {
+    let config: AgentdClientConfig = serde_json::from_slice(bytes)?;
+    Ok((!config.token.as_str().trim().is_empty()).then_some(config.token))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use beamshift_agent_protocol::AgentdToken;
+
+    use super::{RegisteredToken, TokenInsertOutcome, upsert_token};
+
+    #[test]
+    fn stale_write_seq_does_not_clobber_newer_agentd_token() {
+        let mut tokens = HashMap::new();
+        assert!(matches!(
+            upsert_token(
+                &mut tokens,
+                String::from("vm-1"),
+                RegisteredToken {
+                    token: AgentdToken::new(String::from("token-newer")),
+                    write_seq: 7,
+                },
+            ),
+            TokenInsertOutcome::Inserted
+        ));
+        assert!(matches!(
+            upsert_token(
+                &mut tokens,
+                String::from("vm-1"),
+                RegisteredToken {
+                    token: AgentdToken::new(String::from("token-stale")),
+                    write_seq: 3,
+                },
+            ),
+            TokenInsertOutcome::SkippedStale
+        ));
+        assert_eq!(
+            tokens.get("vm-1").map(|entry| entry.token.as_str()),
+            Some("token-newer")
+        );
+    }
 }

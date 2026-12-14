@@ -25,7 +25,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::guest_credentials::{
-    CredentialOwner, GuestCredentialsError, GuestCredentialsHandle, GuestService,
+    CredentialOwner, GuestCredentialsError, GuestCredentialsHandle, GuestService, SweepScope,
 };
 use crate::private_files::{
     PreviousAccess, create_private_dir, read_private_file, write_private_file_atomic,
@@ -186,6 +186,15 @@ struct ActiveSession {
     role: McpRole,
     active_tab: Option<TabId>,
     vm_id: Option<String>,
+    write_seq: u64,
+}
+
+struct SessionRegistration {
+    jti: String,
+    subject: McpSubject,
+    role: McpRole,
+    project_id: ProjectId,
+    write_seq: u64,
 }
 
 struct PendingProjectTab {
@@ -203,66 +212,77 @@ struct SessionRegistry {
 }
 
 impl SessionRegistry {
-    fn register_tab(
-        &mut self,
-        tab_id: &TabId,
-        jti: String,
-        subject: McpSubject,
-        role: McpRole,
-        project_id: ProjectId,
-    ) {
+    fn has_newer_write(&self, jti: Option<&String>, write_seq: u64) -> bool {
+        jti.and_then(|key| self.by_jti.get(key))
+            .is_some_and(|session| write_seq < session.write_seq)
+    }
+
+    fn register_tab(&mut self, tab_id: &TabId, reg: SessionRegistration) {
+        if self.has_newer_write(self.jti_by_tab.get(tab_id), reg.write_seq) {
+            debug!(
+                tab = %tab_id,
+                write_seq = reg.write_seq,
+                "skipping stale MCP tab session registration"
+            );
+            return;
+        }
         self.forget_pending_project_tab(tab_id);
-        if let Some(replaced_jti) = self.jti_by_tab.insert(tab_id.clone(), jti.clone())
-            && replaced_jti != jti
+        if let Some(replaced_jti) = self.jti_by_tab.insert(tab_id.clone(), reg.jti.clone())
+            && replaced_jti != reg.jti
             && self.by_jti.remove(&replaced_jti).is_some()
         {
             self.jti_by_vm
                 .retain(|_, bound_jti| bound_jti != &replaced_jti);
         }
         let session = ActiveSession {
-            project_id,
-            subject,
-            role,
+            project_id: reg.project_id,
+            subject: reg.subject,
+            role: reg.role,
             active_tab: Some(tab_id.clone()),
             vm_id: None,
+            write_seq: reg.write_seq,
         };
-        if self.by_jti.insert(jti, session).is_some() {
+        if self.by_jti.insert(reg.jti, session).is_some() {
             warn!(tab = %tab_id, "replaced an existing MCP session binding");
         }
     }
 
-    fn register_vm_session(
-        &mut self,
-        tab_id: &TabId,
-        vm_id: &str,
-        jti: String,
-        subject: McpSubject,
-        role: McpRole,
-        project_id: ProjectId,
-    ) {
+    fn register_vm_session(&mut self, tab_id: &TabId, vm_id: &str, reg: SessionRegistration) {
+        if self.has_newer_write(self.jti_by_vm.get(vm_id), reg.write_seq)
+            || self.has_newer_write(self.jti_by_tab.get(tab_id), reg.write_seq)
+        {
+            debug!(
+                tab = %tab_id,
+                %vm_id,
+                write_seq = reg.write_seq,
+                "skipping stale MCP VM session registration"
+            );
+            return;
+        }
         self.forget_pending_project_tab(tab_id);
-        if let Some(prev_vm_jti) = self.jti_by_vm.insert(vm_id.to_owned(), jti.clone())
-            && prev_vm_jti != jti
+        if let Some(prev_vm_jti) = self.jti_by_vm.insert(vm_id.to_owned(), reg.jti.clone())
+            && prev_vm_jti != reg.jti
             && self.by_jti.remove(&prev_vm_jti).is_some()
         {
             self.jti_by_tab
                 .retain(|_, bound_jti| bound_jti != &prev_vm_jti);
         }
-        if let Some(prev_tab_jti) = self.jti_by_tab.insert(tab_id.clone(), jti.clone())
-            && prev_tab_jti != jti
+        if let Some(prev_tab_jti) = self.jti_by_tab.insert(tab_id.clone(), reg.jti.clone())
+            && prev_tab_jti != reg.jti
             && self.by_jti.remove(&prev_tab_jti).is_some()
         {
             self.jti_by_vm
                 .retain(|_, bound_jti| bound_jti != &prev_tab_jti);
         }
         let session = ActiveSession {
-            project_id,
-            subject,
-            role,
+            project_id: reg.project_id,
+            subject: reg.subject,
+            role: reg.role,
             active_tab: Some(tab_id.clone()),
             vm_id: Some(vm_id.to_owned()),
+            write_seq: reg.write_seq,
         };
-        if self.by_jti.insert(jti, session).is_some() {
+        if self.by_jti.insert(reg.jti, session).is_some() {
             warn!(tab = %tab_id, %vm_id, "replaced an existing MCP VM session binding");
         }
     }
@@ -277,16 +297,17 @@ impl SessionRegistry {
         }
     }
 
-    fn register_manager_conversation(
-        &mut self,
-        conv_id: ConversationId,
-        jti: String,
-        subject: McpSubject,
-        role: McpRole,
-        project_id: ProjectId,
-    ) {
-        if let Some(replaced_jti) = self.jti_by_manager.insert(conv_id, jti.clone())
-            && replaced_jti != jti
+    fn register_manager_conversation(&mut self, conv_id: ConversationId, reg: SessionRegistration) {
+        if self.has_newer_write(self.jti_by_manager.get(&conv_id), reg.write_seq) {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                write_seq = reg.write_seq,
+                "skipping stale MCP manager session registration"
+            );
+            return;
+        }
+        if let Some(replaced_jti) = self.jti_by_manager.insert(conv_id, reg.jti.clone())
+            && replaced_jti != reg.jti
             && self.by_jti.remove(&replaced_jti).is_some()
         {
             debug!(
@@ -295,13 +316,14 @@ impl SessionRegistry {
             );
         }
         let session = ActiveSession {
-            project_id,
-            subject,
-            role,
+            project_id: reg.project_id,
+            subject: reg.subject,
+            role: reg.role,
             active_tab: None,
             vm_id: None,
+            write_seq: reg.write_seq,
         };
-        if self.by_jti.insert(jti, session).is_some() {
+        if self.by_jti.insert(reg.jti, session).is_some() {
             warn!(
                 conversation_id = conv_id.as_i64(),
                 "replaced an existing MCP manager session binding"
@@ -432,7 +454,7 @@ impl McpTokenBroker {
         );
         let token = mint_jwt(&self.signing_key, &principal)?;
         let payload = encode_config_json(&self.mcp_url, &token)?;
-        let file_path = self
+        let provisioned = self
             .credentials
             .provision_host_file(
                 GuestService::Mcp,
@@ -441,8 +463,17 @@ impl McpTokenBroker {
             )
             .await
             .map_err(McpAuthError::Credentials)?;
-        lock_unpoison(&self.registry).register_tab(tab_id, jti, subject, role, project_id.clone());
-        Ok(file_path)
+        lock_unpoison(&self.registry).register_tab(
+            tab_id,
+            SessionRegistration {
+                jti,
+                subject,
+                role,
+                project_id: project_id.clone(),
+                write_seq: provisioned.write_seq,
+            },
+        );
+        Ok(provisioned.path)
     }
 
     pub async fn provision_manager_conversation(
@@ -462,7 +493,7 @@ impl McpTokenBroker {
         );
         let token = mint_jwt(&self.signing_key, &principal)?;
         let payload = encode_config_json(&self.mcp_url, &token)?;
-        let file_path = self
+        let provisioned = self
             .credentials
             .provision_host_file(
                 GuestService::Mcp,
@@ -473,12 +504,15 @@ impl McpTokenBroker {
             .map_err(McpAuthError::Credentials)?;
         lock_unpoison(&self.registry).register_manager_conversation(
             conv_id,
-            jti,
-            subject,
-            role,
-            project_id.clone(),
+            SessionRegistration {
+                jti,
+                subject,
+                role,
+                project_id: project_id.clone(),
+                write_seq: provisioned.write_seq,
+            },
         );
-        Ok(file_path)
+        Ok(provisioned.path)
     }
 
     pub async fn bind_vm(&self, tab_id: &TabId, vm_id: &str) {
@@ -559,12 +593,12 @@ impl McpTokenBroker {
         let token = mint_jwt(&self.signing_key, &principal)?;
         let payload = encode_config_json(&self.mcp_url, &token)?;
 
-        let written_path = self
+        let provisioned = self
             .credentials
-            .provision_vm_file(GuestService::Mcp, vm_id.to_owned(), payload, false)
+            .provision_vm_file(GuestService::Mcp, vm_id.to_owned(), payload)
             .await
             .map_err(McpAuthError::Credentials)?;
-        debug!(tab = %tab_id, %vm_id, path = %written_path.display(), "attached MCP credentials to VM");
+        debug!(tab = %tab_id, %vm_id, path = %provisioned.path.display(), "attached MCP credentials to VM");
         self.credentials
             .release_tab_host_file(GuestService::Mcp, tab_id.clone())
             .await;
@@ -574,10 +608,13 @@ impl McpTokenBroker {
         lock_unpoison(&self.registry).register_vm_session(
             tab_id,
             vm_id,
-            jti,
-            subject,
-            role,
-            project_id.clone(),
+            SessionRegistration {
+                jti,
+                subject,
+                role,
+                project_id: project_id.clone(),
+                write_seq: provisioned.write_seq,
+            },
         );
         Ok(())
     }
@@ -739,12 +776,14 @@ impl McpTokenBroker {
         let live_vm_ids_owned: HashSet<String> =
             live_vm_ids.into_iter().map(str::to_owned).collect();
         self.credentials
-            .reconcile_tabs(GuestService::Mcp, kept_tabs, live_vm_ids_owned, false)
+            .reconcile_tabs(GuestService::Mcp, kept_tabs, live_vm_ids_owned)
             .await;
     }
 
     pub async fn sweep_stale_manager_files(&self) {
-        self.credentials.sweep_stale(GuestService::Mcp).await;
+        self.credentials
+            .sweep_stale(GuestService::Mcp, SweepScope::ManagerOnly)
+            .await;
     }
 
     pub fn has_vm_session(&self, vm_id: &str) -> bool {
@@ -819,8 +858,8 @@ fn mint_jwt(
 }
 
 fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, McpAuthError> {
-    let parsed_header = decode_header(token).map_err(|err| map_jwt_header_error(&err))?;
-    if parsed_header.alg != Algorithm::HS256 || parsed_header.typ.as_deref() != Some(JWT_TYP_JWT) {
+    let header = decode_header(token).map_err(|err| map_jwt_header_error(&err))?;
+    if header.typ.as_deref() != Some(JWT_TYP_JWT) {
         return Err(McpAuthError::InvalidHeader);
     }
 
@@ -829,18 +868,10 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
     validation.set_issuer(&[JWT_ISSUER]);
     validation.set_required_spec_claims(&["iss", "sub"]);
     let decoding_key = DecodingKey::from_secret(&signing_key.0);
-    let token_data = decode::<JwtClaims>(token, &decoding_key, &validation)
-        .map_err(|err| map_jwt_decode_error(&err))?;
-    if token_data.header.alg != Algorithm::HS256
-        || token_data.header.typ.as_deref() != Some(JWT_TYP_JWT)
-    {
-        return Err(McpAuthError::InvalidHeader);
-    }
-    let claims = token_data.claims;
-    if claims.iss != JWT_ISSUER
-        || claims.jti.trim().is_empty()
-        || claims.project_id.trim().is_empty()
-    {
+    let claims = decode::<JwtClaims>(token, &decoding_key, &validation)
+        .map_err(|err| map_jwt_decode_error(&err))?
+        .claims;
+    if claims.jti.trim().is_empty() || claims.project_id.trim().is_empty() {
         return Err(McpAuthError::InvalidClaims);
     }
 

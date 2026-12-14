@@ -44,6 +44,15 @@ impl GuestService {
     }
 
     #[must_use]
+    pub const fn legacy_dir_name(self) -> &'static str {
+        match self {
+            Self::Clipboard => "clipboard-runtime",
+            Self::Mcp => "mcp-runtime",
+            Self::Agentd => "agentd-runtime",
+        }
+    }
+
+    #[must_use]
     pub const fn vm_config_file_name(self) -> &'static str {
         match self {
             Self::Clipboard => CLIPBOARD_CONFIG_FILE_NAME,
@@ -51,6 +60,34 @@ impl GuestService {
             Self::Agentd => AGENTD_CONFIG_FILE_NAME,
         }
     }
+
+    #[must_use]
+    pub const fn fallback_to_host_file(self) -> bool {
+        matches!(self, Self::Agentd)
+    }
+
+    #[must_use]
+    pub const fn revoke_stale_vms(self) -> bool {
+        matches!(self, Self::Agentd)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepScope {
+    All,
+    ManagerOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionedFile {
+    pub path: PathBuf,
+    pub write_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedFile {
+    pub bytes: Vec<u8>,
+    pub write_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -170,7 +207,7 @@ impl GuestCredentialsHandle {
         service: GuestService,
         owner: CredentialOwner,
         payload: Vec<u8>,
-    ) -> Result<PathBuf, GuestCredentialsError> {
+    ) -> Result<ProvisionedFile, GuestCredentialsError> {
         self.handle
             .ask(|reply| GuestCredentialsMsg::ProvisionHostFile {
                 service,
@@ -187,14 +224,12 @@ impl GuestCredentialsHandle {
         service: GuestService,
         vm_id: String,
         payload: Vec<u8>,
-        fallback_to_host_file: bool,
-    ) -> Result<PathBuf, GuestCredentialsError> {
+    ) -> Result<ProvisionedFile, GuestCredentialsError> {
         self.handle
             .ask(|reply| GuestCredentialsMsg::ProvisionVmFile {
                 service,
                 vm_id,
                 payload,
-                fallback_to_host_file,
                 reply,
             })
             .await
@@ -205,13 +240,11 @@ impl GuestCredentialsHandle {
         &self,
         service: GuestService,
         owner: CredentialOwner,
-        track_if_found: bool,
-    ) -> Result<Option<Vec<u8>>, GuestCredentialsError> {
+    ) -> Result<Option<LoadedFile>, GuestCredentialsError> {
         self.handle
             .ask(|reply| GuestCredentialsMsg::ReadHostFile {
                 service,
                 owner,
-                track_if_found,
                 reply,
             })
             .await
@@ -222,13 +255,11 @@ impl GuestCredentialsHandle {
         &self,
         service: GuestService,
         vm_id: String,
-        track_if_found: bool,
-    ) -> Result<Option<Vec<u8>>, GuestCredentialsError> {
+    ) -> Result<Option<LoadedFile>, GuestCredentialsError> {
         self.handle
             .ask(|reply| GuestCredentialsMsg::ReadVmFile {
                 service,
                 vm_id,
-                track_if_found,
                 reply,
             })
             .await
@@ -283,7 +314,6 @@ impl GuestCredentialsHandle {
         service: GuestService,
         kept_tabs: impl FnOnce() -> HashSet<TabId> + Send + 'static,
         live_vm_ids: HashSet<String>,
-        revoke_stale_vms: bool,
     ) {
         if let Err(err) = self
             .handle
@@ -291,7 +321,6 @@ impl GuestCredentialsHandle {
                 service,
                 kept_tabs: Box::new(kept_tabs),
                 live_vm_ids,
-                revoke_stale_vms,
                 reply,
             })
             .await
@@ -300,10 +329,14 @@ impl GuestCredentialsHandle {
         }
     }
 
-    pub async fn sweep_stale(&self, service: GuestService) {
+    pub async fn sweep_stale(&self, service: GuestService, scope: SweepScope) {
         if let Err(err) = self
             .handle
-            .ask(|reply| GuestCredentialsMsg::SweepStale { service, reply })
+            .ask(|reply| GuestCredentialsMsg::SweepStale {
+                service,
+                scope,
+                reply,
+            })
             .await
         {
             warn!(?service, %err, "guest credential actor stopped before sweep_stale");

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
@@ -10,17 +11,17 @@ use beamshift_core::board::TaskStatus;
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::ProjectId;
-use beamshift_core::terminal::TabId;
+use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner, TabState};
 use beamshift_guest_wire::McpBridgeConfig;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::guest_credentials::GuestCredentials;
+use crate::guest_credentials::{GuestCredentials, GuestService};
 
 use super::{
     JWT_ISSUER, JwtClaims, McpAuthError, McpSigningKey, McpTokenBroker, SIGNING_KEY_LEN,
-    SignedMcpToken, mint_jwt, verify_jwt,
+    SessionRegistration, SessionRegistry, SignedMcpToken, mint_jwt, verify_jwt,
 };
 
 fn test_signing_key(seed: u8) -> McpSigningKey {
@@ -326,4 +327,141 @@ async fn broker_provisions_authenticates_and_revokes_tab_and_manager_sessions()
 
     credentials.shutdown().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn reconcile_live_tabs_then_sweep_stale_manager_files_preserves_kept_tabs()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("beamshift-mcp-reconcile-sweep")?;
+    let creds_root = temp.path.join("guest-credentials");
+    let credentials = GuestCredentials::start(creds_root.clone()).await?;
+    let broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        test_signing_key(0x77),
+        credentials.handle(),
+    );
+
+    let tab_id = TabId::new("tab-booting-1");
+    let project_id = ProjectId::new("proj-mcp-2");
+    let tab_file = broker
+        .provision_tab(
+            &tab_id,
+            &project_id,
+            McpRole::ManualSession,
+            String::from("claude"),
+        )
+        .await?;
+    let stale_conv_file = broker
+        .provision_manager_conversation(ConversationId::new(91), &project_id)
+        .await?;
+    credentials.shutdown().await;
+
+    let legacy_mcp_dir = temp.path.join(GuestService::Mcp.legacy_dir_name());
+    fs::create_dir_all(&legacy_mcp_dir)?;
+    let stale_legacy_manager = legacy_mcp_dir.join("manager-105.json");
+    fs::write(&stale_legacy_manager, b"{\"url\":\"\",\"token\":\"old\"}")?;
+
+    let restarted_creds = GuestCredentials::start(creds_root).await?;
+    let restarted_broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        test_signing_key(0x77),
+        restarted_creds.handle(),
+    );
+    let live_tab = TabMeta {
+        id: tab_id.clone(),
+        owner: TabOwner::Project(project_id),
+        kind: TabKind::Vm,
+        label: String::from("claude"),
+        entrypoint: Some(String::from("claude")),
+        vm_id: None,
+        workdir: None,
+        title: None,
+        state: TabState::Running,
+        created_at: 1_700_000_000,
+    };
+    let kept_tab = tab_id.clone();
+    restarted_broker
+        .reconcile_live_tabs(&[live_tab], move || HashSet::from([kept_tab.clone()]))
+        .await;
+
+    fs::write(&stale_conv_file, b"{\"url\":\"\",\"token\":\"stale-conv\"}")?;
+    fs::create_dir_all(&legacy_mcp_dir)?;
+    fs::write(
+        &stale_legacy_manager,
+        b"{\"url\":\"\",\"token\":\"stale-mgr\"}",
+    )?;
+
+    restarted_broker.sweep_stale_manager_files().await;
+
+    assert!(tab_file.exists());
+    assert!(!stale_conv_file.exists());
+    assert!(!stale_legacy_manager.exists());
+    assert!(!legacy_mcp_dir.exists());
+
+    restarted_creds.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn stale_write_seq_does_not_clobber_newer_session_registration() {
+    let mut registry = SessionRegistry::default();
+    let tab_id = TabId::new("tab-race");
+    let project_id = ProjectId::new("proj-race");
+    let vm_id = "vm-race";
+
+    registry.register_vm_session(
+        &tab_id,
+        vm_id,
+        SessionRegistration {
+            jti: String::from("jti-newer"),
+            subject: McpSubject::Vm(vm_id.to_owned()),
+            role: McpRole::ManualSession,
+            project_id: project_id.clone(),
+            write_seq: 10,
+        },
+    );
+    registry.register_vm_session(
+        &tab_id,
+        vm_id,
+        SessionRegistration {
+            jti: String::from("jti-stale"),
+            subject: McpSubject::Vm(vm_id.to_owned()),
+            role: McpRole::ManualSession,
+            project_id: project_id.clone(),
+            write_seq: 4,
+        },
+    );
+    assert_eq!(
+        registry.jti_by_vm.get(vm_id).map(String::as_str),
+        Some("jti-newer")
+    );
+    assert!(registry.by_jti.contains_key("jti-newer"));
+    assert!(!registry.by_jti.contains_key("jti-stale"));
+
+    let conv_id = ConversationId::new(8);
+    registry.register_manager_conversation(
+        conv_id,
+        SessionRegistration {
+            jti: String::from("mgr-newer"),
+            subject: McpSubject::ManagerConversation(conv_id),
+            role: McpRole::ProjectManager,
+            project_id: project_id.clone(),
+            write_seq: 12,
+        },
+    );
+    registry.register_manager_conversation(
+        conv_id,
+        SessionRegistration {
+            jti: String::from("mgr-stale"),
+            subject: McpSubject::ManagerConversation(conv_id),
+            role: McpRole::ProjectManager,
+            project_id,
+            write_seq: 9,
+        },
+    );
+    assert_eq!(
+        registry.jti_by_manager.get(&conv_id).map(String::as_str),
+        Some("mgr-newer")
+    );
+    assert!(!registry.by_jti.contains_key("mgr-stale"));
 }

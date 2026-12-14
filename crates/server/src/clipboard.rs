@@ -45,6 +45,7 @@ pub struct PasteQuery {
 struct TokenBinding {
     active_tab: TabId,
     vm_id: Option<String>,
+    write_seq: u64,
 }
 
 #[derive(Default)]
@@ -55,7 +56,21 @@ struct TokenRegistry {
 }
 
 impl TokenRegistry {
-    fn bind_host_file(&mut self, tab_id: &TabId, token: String) {
+    fn has_newer_write(&self, token: Option<&String>, write_seq: u64) -> bool {
+        token
+            .and_then(|key| self.by_token.get(key))
+            .is_some_and(|binding| write_seq < binding.write_seq)
+    }
+
+    fn bind_host_file(&mut self, tab_id: &TabId, token: String, write_seq: u64) {
+        if self.has_newer_write(self.token_by_tab.get(tab_id), write_seq) {
+            debug!(
+                tab = %tab_id,
+                write_seq,
+                "skipping stale clipboard token registration"
+            );
+            return;
+        }
         if let Some(replaced) = self.token_by_tab.insert(tab_id.clone(), token.clone())
             && replaced != token
             && self.by_token.remove(&replaced).is_some()
@@ -65,10 +80,61 @@ impl TokenRegistry {
         let binding = TokenBinding {
             active_tab: tab_id.clone(),
             vm_id: None,
+            write_seq,
         };
         if self.by_token.insert(token, binding).is_some() {
             warn!(tab = %tab_id, "replaced an existing clipboard token binding");
         }
+    }
+
+    fn bind_reloaded_vm_token(
+        &mut self,
+        tab_id: &TabId,
+        vm_id: &str,
+        token: String,
+        write_seq: u64,
+    ) -> bool {
+        if self.has_newer_write(self.token_by_tab.get(tab_id), write_seq)
+            || self.has_newer_write(self.token_by_vm.get(vm_id), write_seq)
+        {
+            debug!(
+                tab = %tab_id,
+                %vm_id,
+                write_seq,
+                "skipping stale reloaded clipboard VM token"
+            );
+            return false;
+        }
+        if self
+            .token_by_tab
+            .insert(tab_id.clone(), token.clone())
+            .is_some()
+        {
+            debug!(tab = %tab_id, %vm_id, "replaced tab clipboard token on reload");
+        }
+        if self
+            .token_by_vm
+            .insert(vm_id.to_owned(), token.clone())
+            .is_some()
+        {
+            debug!(tab = %tab_id, %vm_id, "replaced VM clipboard token on reload");
+        }
+        if self
+            .by_token
+            .insert(
+                token,
+                TokenBinding {
+                    active_tab: tab_id.clone(),
+                    vm_id: Some(vm_id.to_owned()),
+                    write_seq,
+                },
+            )
+            .is_some()
+        {
+            debug!(tab = %tab_id, %vm_id, "replaced clipboard token binding on reload");
+        }
+        self.forget_unreferenced_tokens();
+        true
     }
 
     fn bound_tabs(&self) -> HashSet<TabId> {
@@ -425,7 +491,7 @@ impl ClipboardBroker {
         let live_vm_ids_owned: HashSet<String> =
             live_vm_ids.into_iter().map(str::to_owned).collect();
         self.credentials
-            .reconcile_tabs(GuestService::Clipboard, kept_tabs, live_vm_ids_owned, false)
+            .reconcile_tabs(GuestService::Clipboard, kept_tabs, live_vm_ids_owned)
             .await;
     }
 
@@ -436,23 +502,22 @@ impl ClipboardBroker {
         {
             return;
         }
-        let bytes = match self
+        let loaded = match self
             .credentials
             .read_host_file(
                 GuestService::Clipboard,
                 CredentialOwner::Tab(tab_id.clone()),
-                true,
             )
             .await
         {
-            Ok(Some(bytes)) => bytes,
+            Ok(Some(loaded)) => loaded,
             Ok(None) => return,
             Err(err) => {
                 warn!(tab = %tab_id, error = &err as &dyn Error, "failed to adopt clipboard credential file");
                 return;
             }
         };
-        let token = match decode_clipboard_token(&bytes) {
+        let token = match decode_clipboard_token(&loaded.bytes) {
             Ok(Some(token)) => token,
             Ok(None) => return,
             Err(err) => {
@@ -460,7 +525,7 @@ impl ClipboardBroker {
                 return;
             }
         };
-        lock_unpoison(&self.tokens).bind_host_file(tab_id, token);
+        lock_unpoison(&self.tokens).bind_host_file(tab_id, token, loaded.write_seq);
     }
 
     pub fn token_for_tab(&self, tab_id: &TabId) -> Option<String> {
@@ -580,7 +645,7 @@ impl ClipboardBroker {
             return None;
         };
 
-        let file_path = match self
+        let provisioned = match self
             .credentials
             .provision_host_file(
                 GuestService::Clipboard,
@@ -589,14 +654,14 @@ impl ClipboardBroker {
             )
             .await
         {
-            Ok(path) => path,
+            Ok(provisioned) => provisioned,
             Err(err) => {
                 warn!(tab = %tab_id, error = &err as &dyn Error, "failed to write clipboard credential file");
                 return None;
             }
         };
-        lock_unpoison(&self.tokens).bind_host_file(tab_id, token);
-        Some(file_path)
+        lock_unpoison(&self.tokens).bind_host_file(tab_id, token, provisioned.write_seq);
+        Some(provisioned.path)
     }
 
     pub async fn bind_vm(&self, tab_id: &TabId, vm_id: &str) {
@@ -632,43 +697,49 @@ impl ClipboardBroker {
             return;
         }
 
-        let reloaded_token = match self
+        let loaded = match self
             .credentials
-            .read_vm_file(GuestService::Clipboard, vm_id.to_owned(), true)
+            .read_vm_file(GuestService::Clipboard, vm_id.to_owned())
             .await
         {
-            Ok(Some(bytes)) => decode_clipboard_token(&bytes).ok().flatten(),
-            Ok(None) | Err(_) => None,
+            Ok(Some(loaded)) => loaded,
+            Ok(None) => return,
+            Err(err) => {
+                warn!(
+                    tab = %tab_id,
+                    %vm_id,
+                    error = &err as &dyn Error,
+                    "failed to read clipboard credential file from VM runtime directory"
+                );
+                return;
+            }
         };
-        if let Some(token) = reloaded_token {
-            let mut reg = lock_unpoison(&self.tokens);
-            if reg
-                .token_by_tab
-                .insert(tab_id.clone(), token.clone())
-                .is_some()
-            {
-                debug!(tab = %tab_id, %vm_id, "replaced tab clipboard token on reload");
+        let token = match decode_clipboard_token(&loaded.bytes) {
+            Ok(Some(token)) => token,
+            Ok(None) => {
+                debug!(
+                    tab = %tab_id,
+                    %vm_id,
+                    "clipboard credential file in VM runtime directory had an empty token"
+                );
+                return;
             }
-            if reg
-                .token_by_vm
-                .insert(vm_id.to_owned(), token.clone())
-                .is_some()
-            {
-                debug!(tab = %tab_id, %vm_id, "replaced VM clipboard token on reload");
+            Err(err) => {
+                warn!(
+                    tab = %tab_id,
+                    %vm_id,
+                    error = &err as &dyn Error,
+                    "failed to decode clipboard credential file from VM runtime directory"
+                );
+                return;
             }
-            if reg
-                .by_token
-                .insert(
-                    token,
-                    TokenBinding {
-                        active_tab: tab_id.clone(),
-                        vm_id: Some(vm_id.to_owned()),
-                    },
-                )
-                .is_some()
-            {
-                debug!(tab = %tab_id, %vm_id, "replaced clipboard token binding on reload");
-            }
+        };
+        if lock_unpoison(&self.tokens).bind_reloaded_vm_token(
+            tab_id,
+            vm_id,
+            token,
+            loaded.write_seq,
+        ) {
             migrate_tab_staged_to_vm(&mut lock_unpoison(&self.staged), tab_id, vm_id);
             debug!(tab = %tab_id, %vm_id, "reloaded clipboard token from VM runtime directory");
         }
@@ -1230,4 +1301,38 @@ fn decode_clipboard_token(bytes: &[u8]) -> Result<Option<String>, serde_json::Er
     let parsed = serde_json::from_slice::<ClipboardBridgeConfig>(bytes)?;
     let token = parsed.token.trim();
     Ok((!token.is_empty()).then(|| token.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_core::terminal::TabId;
+
+    use super::TokenRegistry;
+
+    #[test]
+    fn stale_write_seq_does_not_clobber_newer_clipboard_token() {
+        let mut registry = TokenRegistry::default();
+        let tab_id = TabId::new("tab-clip-race");
+
+        registry.bind_host_file(&tab_id, String::from("clip-newer"), 9);
+        registry.bind_host_file(&tab_id, String::from("clip-stale"), 5);
+
+        assert_eq!(
+            registry.token_by_tab.get(&tab_id).map(String::as_str),
+            Some("clip-newer")
+        );
+        assert!(registry.by_token.contains_key("clip-newer"));
+        assert!(!registry.by_token.contains_key("clip-stale"));
+
+        assert!(!registry.bind_reloaded_vm_token(
+            &tab_id,
+            "vm-clip-race",
+            String::from("clip-vm-stale"),
+            6,
+        ));
+        assert_eq!(
+            registry.token_by_tab.get(&tab_id).map(String::as_str),
+            Some("clip-newer")
+        );
+    }
 }

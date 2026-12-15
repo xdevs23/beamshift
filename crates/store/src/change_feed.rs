@@ -50,6 +50,7 @@ impl TableChange {
             "manager_catalog_models" | "manager_catalog_model_efforts" | "harness_consent" => {
                 Some(ChangeTopic::Catalog)
             }
+            "schedules" => Some(ChangeTopic::Schedules),
             table if table.starts_with("block_") => Some(ChangeTopic::Ledger),
             _ => None,
         }

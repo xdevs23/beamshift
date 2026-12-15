@@ -15,6 +15,7 @@ use crate::board_link_error::BoardLinkError;
 use crate::board_transition_error::BoardTransitionError;
 use crate::host_command_error::HostCommandStoreError;
 use crate::ledger::LedgerError;
+use crate::schedule::ScheduleStoreError;
 use crate::writer::WriterError;
 
 #[derive(Debug)]
@@ -399,6 +400,7 @@ pub enum StoreError {
     Writer(WriterError),
     Ledger(LedgerError),
     Catalog(CatalogStoreError),
+    Schedule(ScheduleStoreError),
 }
 
 impl fmt::Display for StoreError {
@@ -486,6 +488,7 @@ impl fmt::Display for StoreError {
             Self::BoardTransition(err) => err.fmt(f),
             Self::HostCommand(err) => err.fmt(f),
             Self::Catalog(err) => err.fmt(f),
+            Self::Schedule(err) => err.fmt(f),
         }
     }
 }
@@ -556,6 +559,7 @@ impl Error for StoreError {
             Self::Writer(source) => Some(source),
             Self::Ledger(source) => Some(source),
             Self::Catalog(source) => Some(source),
+            Self::Schedule(source) => Some(source),
             Self::ForeignKeyViolation(source) => Some(source),
             Self::TaskWriteRefused(source) => Some(source),
             Self::InvalidStoredValue(source) => Some(source),
@@ -637,5 +641,11 @@ impl From<WriterError> for StoreError {
 impl From<CatalogStoreError> for StoreError {
     fn from(error: CatalogStoreError) -> Self {
         Self::Catalog(error)
+    }
+}
+
+impl From<ScheduleStoreError> for StoreError {
+    fn from(error: ScheduleStoreError) -> Self {
+        Self::Schedule(error)
     }
 }

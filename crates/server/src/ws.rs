@@ -134,5 +134,6 @@ const fn map_topic(topic: ChangeTopic) -> WireTopic {
         ChangeTopic::Catalog => WireTopic::Catalog,
         ChangeTopic::Hostdo => WireTopic::Hostdo,
         ChangeTopic::Voice => WireTopic::Voice,
+        ChangeTopic::Schedules => WireTopic::Schedules,
     }
 }

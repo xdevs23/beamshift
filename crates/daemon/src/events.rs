@@ -166,7 +166,8 @@ impl ChangeBus for ServerEventRelay {
             | ChangeTopic::Ledger
             | ChangeTopic::Catalog
             | ChangeTopic::Hostdo
-            | ChangeTopic::Voice => {}
+            | ChangeTopic::Voice
+            | ChangeTopic::Schedules => {}
         }
     }
 }

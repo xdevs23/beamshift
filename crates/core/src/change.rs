@@ -10,6 +10,7 @@ pub enum ChangeTopic {
     Catalog,
     Hostdo,
     Voice,
+    Schedules,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

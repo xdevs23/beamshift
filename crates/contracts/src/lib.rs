@@ -63,6 +63,7 @@ pub enum ChangeTopic {
     Catalog,
     Hostdo,
     Voice,
+    Schedules,
     #[serde(other)]
     Unknown,
 }

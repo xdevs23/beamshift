@@ -65,12 +65,14 @@ base64 = "=0.22.1"
 bzip2 = "=0.6.1"
 clap = "=4.6.10"
 console_error_panic_hook = "=0.1.7"
+croner = { version = "=5.0.2", default-features = false, features = ["std", "jiff"] }
 futures-util = "=0.3.34"
 getrandom = "=0.3.4"
 http = "=1.5.0"
 httpdate = "=1.0.3"
 hyper = "=1.13.0"
 hyper-util = "=0.1.21"
+jiff = { version = "=1.1.1", default-features = false, features = ["std", "tz-fat", "tzdb-bundle-always"] }
 js-sys = "=0.3.106"
 jsonwebtoken = { version = "=10.3.0", default-features = false }
 leptos = "=0.8.23"

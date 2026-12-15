@@ -659,7 +659,7 @@ impl RevSignals {
             ChangeTopic::Catalog => bump_rev(self.catalog),
             ChangeTopic::Hostdo => bump_rev(self.hostdo),
             ChangeTopic::Voice => bump_rev(self.voice),
-            ChangeTopic::Unknown => {}
+            ChangeTopic::Schedules | ChangeTopic::Unknown => {}
         }
     }
 }

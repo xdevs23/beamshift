@@ -1068,7 +1068,7 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(24));
+    assert_eq!(status.schema_version, SchemaVersion::new(25));
     assert!(status.foreign_keys_enabled);
 
     let conv_id = ConversationId::new(7);

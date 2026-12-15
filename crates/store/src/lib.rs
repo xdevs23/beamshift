@@ -24,6 +24,7 @@ mod ledger;
 mod manager_catalog;
 mod manager_sessions;
 mod migrations;
+mod schedule;
 mod worktrees;
 mod writer;
 
@@ -49,6 +50,7 @@ pub use error::{
 };
 pub use host_command_error::HostCommandStoreError;
 pub use ledger::LedgerError;
+pub use schedule::{ScheduleColumnParseError, ScheduleStoreError};
 pub use writer::WriterError;
 
 use writer::SqliteWriter;

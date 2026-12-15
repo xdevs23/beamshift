@@ -798,4 +798,54 @@ pub const MIGRATIONS: &[Migration] = &[
         ALTER TABLE harness_consent_next RENAME TO harness_consent;",
         disables_foreign_keys: true,
     },
+    Migration {
+        version: SchemaVersion::new(25),
+        name: "create_schedules_table",
+        sql: "CREATE TABLE schedules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_kind TEXT NOT NULL CHECK (owner_kind IN ('project', 'conversation')),
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+            label TEXT CHECK (label IS NULL OR length(trim(label)) > 0),
+            trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('once', 'interval', 'cron')),
+            trigger_payload TEXT NOT NULL,
+            action_kind TEXT NOT NULL CHECK (action_kind IN ('wake_manager_conversation', 'start_manager_conversation')),
+            action_payload TEXT NOT NULL,
+            misfire_policy TEXT NOT NULL CHECK (misfire_policy IN ('skip', 'fire_once')),
+            overlap_policy TEXT NOT NULL CHECK (overlap_policy IN ('skip_if_busy', 'coalesce', 'queue')),
+            status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'completed', 'failed_paused')),
+            max_fires INTEGER CHECK (max_fires IS NULL OR max_fires > 0),
+            fire_count INTEGER NOT NULL DEFAULT 0 CHECK (fire_count >= 0),
+            consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+            next_fire_at INTEGER,
+            last_fired_at INTEGER,
+            last_run_id TEXT CHECK (last_run_id IS NULL OR length(trim(last_run_id)) > 0),
+            last_outcome_run_id TEXT CHECK (last_outcome_run_id IS NULL OR length(trim(last_outcome_run_id)) > 0),
+            last_outcome_kind TEXT CHECK (last_outcome_kind IS NULL OR last_outcome_kind IN ('succeeded', 'skipped_stopped', 'skipped_busy', 'coalesced', 'failed', 'misfired_skipped')),
+            last_outcome_detail TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            CHECK (
+                (owner_kind = 'project' AND conversation_id IS NULL)
+                OR (owner_kind = 'conversation' AND conversation_id IS NOT NULL)
+            ),
+            CHECK (
+                (action_kind = 'wake_manager_conversation' AND owner_kind = 'conversation')
+                OR (action_kind = 'start_manager_conversation' AND owner_kind = 'project')
+            ),
+            CHECK (
+                (status = 'active' AND next_fire_at IS NOT NULL)
+                OR (status IN ('paused', 'completed', 'failed_paused') AND next_fire_at IS NULL)
+            )
+        ) STRICT;
+        CREATE INDEX idx_schedules_next_fire
+            ON schedules(next_fire_at)
+            WHERE status = 'active' AND next_fire_at IS NOT NULL;
+        CREATE INDEX idx_schedules_project
+            ON schedules(project_id);
+        CREATE INDEX idx_schedules_conversation
+            ON schedules(conversation_id)
+            WHERE conversation_id IS NOT NULL;",
+        disables_foreign_keys: false,
+    },
 ];

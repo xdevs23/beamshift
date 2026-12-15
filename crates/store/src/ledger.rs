@@ -718,6 +718,13 @@ fn move_project_conversation(
         ],
     )?;
     verify_single_row("move conversation to target project", updated)?;
+    let moved_schedules = crate::schedule::move_conversation_schedules(
+        tx,
+        id,
+        source_project_id,
+        target_project_id,
+        now,
+    )?;
     let removed_sessions = execute(
         tx,
         "delete manager session on conversation move",
@@ -730,6 +737,7 @@ fn move_project_conversation(
         source_project_id = source_project_id.as_str(),
         target_project_id = target_project_id.as_str(),
         detached_children,
+        moved_schedules,
         removed_sessions,
         demoted_count = demoted_messages.len(),
         "moved manager conversation between projects"

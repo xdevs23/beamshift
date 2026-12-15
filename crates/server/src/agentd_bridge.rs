@@ -15,6 +15,7 @@ use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{
     AGENT_PROTOCOL_VERSION, AgentErrorCode, AgentdClientConfig, AgentdToHost, AgentdToken,
     DiscoveredHarness, HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd, StartSessionSpec,
+    TurnAttachment,
 };
 use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
 use beamshift_core::ledger::ConversationId;
@@ -164,6 +165,13 @@ impl PeerOwner {
             _ => false,
         }
     }
+}
+
+pub struct RunTurnParams {
+    pub prompt: String,
+    pub attachments: Vec<TurnAttachment>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffortLevel>,
 }
 
 struct PeerHandle {
@@ -743,9 +751,7 @@ impl AgentdBroker {
         &self,
         peer_id: Uuid,
         turn_id: &TurnId,
-        prompt: String,
-        model: Option<String>,
-        reasoning_effort: Option<ReasoningEffortLevel>,
+        params: RunTurnParams,
         cancel: &CancellationToken,
     ) -> Result<mpsc::Receiver<HarnessTurnEvent>, AgentdBridgeError> {
         let (event_tx, event_rx) = mpsc::channel(TURN_EVENT_CHANNEL_CAPACITY);
@@ -772,9 +778,10 @@ impl AgentdBroker {
         let command = HostToAgentd::RunTurn {
             request_id: request_id.clone(),
             turn_id: turn_id.as_str().to_owned(),
-            prompt,
-            model,
-            reasoning_effort,
+            prompt: params.prompt,
+            attachments: params.attachments,
+            model: params.model,
+            reasoning_effort: params.reasoning_effort,
         };
         match self
             .send_request(peer_id, request_id, command, cancel)

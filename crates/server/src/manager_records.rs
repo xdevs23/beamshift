@@ -6,11 +6,12 @@ mod tool_presentation;
 use std::collections::HashMap;
 
 use beamshift_contracts::{
-    ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason,
-    ManagerConversationDto, ManagerConversationSettingsDto, ManagerHarnessId,
-    ManagerQueuedMessageDto, ManagerRole, ManagerStatusKind, ManagerStreamKind,
-    ManagerStreamingTailDto,
+    AttachmentBlockDto, ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto,
+    ManagerCompactionReason, ManagerConversationDto, ManagerConversationSettingsDto,
+    ManagerHarnessId, ManagerQueuedMessageDto, ManagerRole, ManagerStatusKind, ManagerStreamKind,
+    ManagerStreamingTailDto, is_safe_inline_image,
 };
+use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockPayload, CompactionCause, Conversation,
     ConversationId, Role, StatusKind, StreamingKind, StreamingTail,
@@ -86,10 +87,22 @@ pub fn config_to_dto(config: ConversationConfig) -> ManagerConversationSettingsD
 }
 
 #[must_use]
+pub fn attachment_to_dto(attachment: &StoredAttachment) -> AttachmentBlockDto {
+    AttachmentBlockDto {
+        storage_name: attachment.storage_name.clone(),
+        display_name: attachment.display_name.clone(),
+        media_type: attachment.media_type.clone(),
+        size_bytes: attachment.size_bytes,
+        is_image: is_safe_inline_image(&attachment.media_type),
+    }
+}
+
+#[must_use]
 pub fn queued_record_to_dto(record: &QueuedRecord) -> ManagerQueuedMessageDto {
     ManagerQueuedMessageDto {
         block_id: record.block_id.as_i64(),
         content: record.content.clone(),
+        attachments: record.attachments.iter().map(attachment_to_dto).collect(),
     }
 }
 
@@ -204,6 +217,15 @@ fn payload_to_dto(
             content,
             queued_from: queued_from.map(BlockId::as_i64),
         },
+        BlockPayload::Attachment {
+            role,
+            attachment,
+            queued_from,
+        } => ManagerBlockPayloadDto::Attachment {
+            role: role_to_dto(role),
+            attachment: attachment_to_dto(&attachment),
+            queued_from: queued_from.map(BlockId::as_i64),
+        },
         BlockPayload::Thinking { content } => ManagerBlockPayloadDto::Thinking { content },
         BlockPayload::ToolCall {
             call_id,
@@ -227,28 +249,15 @@ fn payload_to_dto(
             source_block_id,
             content,
             render_version,
-        } => {
-            let parsed = parsed_results.remove(&block_id).unwrap_or_else(|| {
-                let tool_name = tool_names.get(&source_block_id).map(String::as_str);
-                let cleaned_content = unwrap_legacy_acp_text(&content).into_owned();
-                let extracted = extract_result_fields(tool_name, &cleaned_content);
-                ParsedToolResult {
-                    cleaned_content,
-                    extracted,
-                }
-            });
-            ManagerBlockPayloadDto::ToolResult {
-                call_id,
-                source_block_id: source_block_id.as_i64(),
-                content: parsed.cleaned_content,
-                render_version: render_version.as_u32(),
-                task_id: parsed.extracted.task_id,
-                draft_path: parsed.extracted.draft_path,
-                status_label: parsed.extracted.status_label,
-                description: parsed.extracted.description,
-                quotes: parsed.extracted.quotes,
-            }
-        }
+        } => tool_result_to_dto(
+            block_id,
+            call_id,
+            source_block_id,
+            &content,
+            render_version,
+            tool_names,
+            parsed_results,
+        ),
         BlockPayload::ToolError {
             call_id,
             source_block_id,
@@ -290,6 +299,37 @@ fn payload_to_dto(
         | BlockPayload::QueuedRemoved { .. }
         | BlockPayload::ConversationConfig { .. } => return None,
     })
+}
+
+fn tool_result_to_dto(
+    block_id: BlockId,
+    call_id: String,
+    source_block_id: BlockId,
+    content: &str,
+    render_version: beamshift_core::ledger::RenderVersion,
+    tool_names: &HashMap<BlockId, String>,
+    parsed_results: &mut HashMap<BlockId, ParsedToolResult>,
+) -> ManagerBlockPayloadDto {
+    let parsed = parsed_results.remove(&block_id).unwrap_or_else(|| {
+        let tool_name = tool_names.get(&source_block_id).map(String::as_str);
+        let cleaned_content = unwrap_legacy_acp_text(content).into_owned();
+        let extracted = extract_result_fields(tool_name, &cleaned_content);
+        ParsedToolResult {
+            cleaned_content,
+            extracted,
+        }
+    });
+    ManagerBlockPayloadDto::ToolResult {
+        call_id,
+        source_block_id: source_block_id.as_i64(),
+        content: parsed.cleaned_content,
+        render_version: render_version.as_u32(),
+        task_id: parsed.extracted.task_id,
+        draft_path: parsed.extracted.draft_path,
+        status_label: parsed.extracted.status_label,
+        description: parsed.extracted.description,
+        quotes: parsed.extracted.quotes,
+    }
 }
 
 const fn role_to_dto(role: Role) -> ManagerRole {

@@ -11,8 +11,8 @@ pub use block::{
     StreamableBlockKind,
 };
 pub use conversation::{
-    CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation, MovedConversation,
-    ObservedState, ParkingReason, StandingGrant, StandingMode,
+    CasOutcome, Conversation, ConversationId, CursorAdvance, DemotedQueuedMessage,
+    ForkContinuation, MovedConversation, ObservedState, ParkingReason, StandingGrant, StandingMode,
 };
 pub use store::LedgerStore;
 pub use streaming::{StreamId, StreamingDelta, StreamingKind, StreamingTail};

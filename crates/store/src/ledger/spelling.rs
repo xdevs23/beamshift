@@ -30,6 +30,7 @@ impl StoredSpelling for BlockKind {
     const COLUMN: &'static str = "blocks.block_type";
     const ALL: &'static [Self] = &[
         Self::Text,
+        Self::Attachment,
         Self::Thinking,
         Self::ToolCall,
         Self::ToolResult,
@@ -48,6 +49,7 @@ impl StoredSpelling for BlockKind {
     fn spelling(self) -> &'static str {
         match self {
             Self::Text => "text",
+            Self::Attachment => "attachment",
             Self::Thinking => "thinking",
             Self::ToolCall => "tool_call",
             Self::ToolResult => "tool_result",

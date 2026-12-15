@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{BlockId, BlockPayload, BlockRef, ConversationId, NewBlock};
 use rusqlite::{Connection, ErrorCode, ToSql, params};
 
@@ -106,6 +107,9 @@ fn map_membership_error(conversation_id: ConversationId, source: rusqlite::Error
 
 const INSERT_TEXT: &str = "INSERT INTO block_text (block_id, role, content, queued_from)
     VALUES (?1, ?2, ?3, ?4);";
+const INSERT_ATTACHMENT: &str = "INSERT INTO block_attachment
+    (block_id, role, storage_name, display_name, media_type, size_bytes, queued_from_block_id)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);";
 const INSERT_THINKING: &str = "INSERT INTO block_thinking (block_id, content) VALUES (?1, ?2);";
 const INSERT_TOOL_CALL: &str = "INSERT INTO block_tool_call
     (block_id, call_id, name, input, interactive) VALUES (?1, ?2, ?3, ?4, ?5);";
@@ -122,6 +126,9 @@ const INSERT_APPROVAL_DECISION: &str = "INSERT INTO block_approval_decision
     VALUES (?1, ?2, ?3, ?4, ?5, ?6);";
 const INSERT_QUEUED_USER: &str = "INSERT INTO block_queued_user (block_id, content)
     VALUES (?1, ?2);";
+const INSERT_QUEUED_ATTACHMENT: &str = "INSERT INTO block_queued_attachment
+    (block_id, position, storage_name, display_name, media_type, size_bytes)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6);";
 const INSERT_QUEUED_REMOVED: &str = "INSERT INTO block_queued_removed (block_id, queued_block_id)
     VALUES (?1, ?2);";
 const INSERT_STATUS: &str = "INSERT INTO block_status (block_id, kind, detail)
@@ -141,6 +148,7 @@ fn insert_content(
     let id = id.as_i64();
     let inserted = match payload {
         BlockPayload::Text { .. } => insert_text(conn, id, payload),
+        BlockPayload::Attachment { .. } => insert_attachment(conn, id, payload),
         BlockPayload::Thinking { content } => insert_row(conn, INSERT_THINKING, &[&id, content]),
         BlockPayload::ToolCall { .. }
         | BlockPayload::ToolResult { .. }
@@ -148,9 +156,10 @@ fn insert_content(
         BlockPayload::GateResponse { .. }
         | BlockPayload::ApprovalRequest { .. }
         | BlockPayload::ApprovalDecision { .. } => insert_approval(conn, id, payload),
-        BlockPayload::QueuedUserMessage { content } => {
-            insert_row(conn, INSERT_QUEUED_USER, &[&id, content])
-        }
+        BlockPayload::QueuedUserMessage {
+            content,
+            attachments,
+        } => insert_queued_user(conn, id, content, attachments),
         BlockPayload::QueuedRemoved { queued_block_id } => insert_row(
             conn,
             INSERT_QUEUED_REMOVED,
@@ -205,6 +214,73 @@ fn insert_text(conn: &Connection, id: i64, payload: &BlockPayload) -> Result<usi
         );
     }
     Ok(0)
+}
+
+fn insert_attachment(
+    conn: &Connection,
+    id: i64,
+    payload: &BlockPayload,
+) -> Result<usize, StoreError> {
+    if let BlockPayload::Attachment {
+        role,
+        attachment,
+        queued_from,
+    } = payload
+    {
+        let size_bytes = encode_size_bytes(attachment.size_bytes)?;
+        return insert_row(
+            conn,
+            INSERT_ATTACHMENT,
+            &[
+                &id,
+                &role.spelling(),
+                &attachment.storage_name,
+                &attachment.display_name,
+                &attachment.media_type,
+                &size_bytes,
+                &queued_from.map(BlockId::as_i64),
+            ],
+        );
+    }
+    Ok(0)
+}
+
+fn insert_queued_user(
+    conn: &Connection,
+    id: i64,
+    content: &str,
+    attachments: &[StoredAttachment],
+) -> Result<usize, StoreError> {
+    let inserted = insert_row(conn, INSERT_QUEUED_USER, &[&id, &content])?;
+    for (position, attachment) in attachments.iter().enumerate() {
+        let pos = i64::try_from(position)
+            .map_err(|_| LedgerError::AttachmentPositionOverflow { raw: position })?;
+        let size_bytes = encode_size_bytes(attachment.size_bytes)?;
+        let att_inserted = insert_row(
+            conn,
+            INSERT_QUEUED_ATTACHMENT,
+            &[
+                &id,
+                &pos,
+                &attachment.storage_name,
+                &attachment.display_name,
+                &attachment.media_type,
+                &size_bytes,
+            ],
+        )?;
+        if att_inserted != 1 {
+            return Err(StoreError::UnexpectedRowCount {
+                operation: "insert queued attachment",
+                expected: 1,
+                actual: att_inserted,
+            });
+        }
+    }
+    Ok(inserted)
+}
+
+fn encode_size_bytes(raw: u64) -> Result<i64, StoreError> {
+    i64::try_from(raw).map_err(|_| LedgerError::SizeBytesOverflow { raw }.into())
 }
 
 fn insert_tool(conn: &Connection, id: i64, payload: &BlockPayload) -> Result<usize, StoreError> {

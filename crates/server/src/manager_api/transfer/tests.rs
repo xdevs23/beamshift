@@ -33,6 +33,7 @@ use super::{
 use crate::agentd_bridge::AgentdBroker;
 use crate::bus::ChangeHub;
 use crate::guest_credentials::GuestCredentials;
+use crate::manager_attachments::ManagerAttachmentStore;
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
 use crate::mcp_auth::{McpTokenBroker, load_or_create_signing_key};
@@ -64,6 +65,7 @@ fn text_block(role: Role, content: &str) -> NewBlock {
 fn queued_block(content: &str) -> NewBlock {
     NewBlock::hidden(BlockPayload::QueuedUserMessage {
         content: content.to_owned(),
+        attachments: Vec::new(),
     })
 }
 
@@ -99,6 +101,7 @@ async fn run_fixture_transfer(
         store: &fixture.store,
         manager_runner: &fixture.runner,
         manager_vms: &fixture.pool,
+        manager_attachments: &fixture.attachments,
         bus: &fixture.bus,
         project_lifecycle_lock: &lifecycle_lock,
     };
@@ -169,8 +172,16 @@ async fn move_conversation_stops_active_turn_demotes_queue_keeps_attachments_and
     let (launcher_dir, toolchain) = fake_launcher_toolchain("beamshift-move-active-launcher")?;
     let mut fixture =
         TestManagerFixture::with_toolchain("beamshift-move-active-turn", toolchain).await?;
-    let source_project = create_test_project(&fixture.store, "proj-src", &fixture.dir.path)?;
-    let target_project = create_test_project(&fixture.store, "proj-dst", &fixture.dir.path)?;
+    let source_project = create_test_project(
+        &fixture.store,
+        &uuid::Uuid::new_v4().to_string(),
+        &fixture.dir.path,
+    )?;
+    let target_project = create_test_project(
+        &fixture.store,
+        &uuid::Uuid::new_v4().to_string(),
+        &fixture.dir.path,
+    )?;
     seed_pi_catalog(&fixture.store)?;
 
     let (conv, ids) = fixture.store.create_conversation_with_blocks(
@@ -182,7 +193,15 @@ async fn move_conversation_stops_active_turn_demotes_queue_keeps_attachments_and
     let queued_ids = fixture.store.append_blocks(
         conv.id,
         &[
-            queued_block("queued followup 1"),
+            NewBlock::hidden(BlockPayload::QueuedUserMessage {
+                content: String::from("queued followup 1"),
+                attachments: vec![beamshift_core::attachment::StoredAttachment {
+                    storage_name: String::from("spec.txt"),
+                    display_name: String::from("spec.txt"),
+                    media_type: String::from("text/plain"),
+                    size_bytes: 15,
+                }],
+            }),
             queued_block("queued followup 2"),
         ],
     )?;
@@ -215,6 +234,18 @@ async fn move_conversation_stops_active_turn_demotes_queue_keeps_attachments_and
             String::from("queued followup 1"),
             String::from("queued followup 2"),
         ]
+    );
+    assert_eq!(outcome.demoted_attachments.len(), 1);
+    assert_eq!(outcome.demoted_attachments[0].name, "spec.txt");
+    assert_eq!(outcome.demoted_attachments[0].size_bytes, 15);
+    assert!(
+        fixture
+            .attachments
+            .claim_batch(
+                &target_project,
+                std::slice::from_ref(&outcome.demoted_attachments[0].id),
+            )
+            .is_ok()
     );
     assert!(!fixture.runner.is_running(conv.id));
     assert!(fixture.store.get_manager_session(conv.id)?.is_none());
@@ -302,11 +333,13 @@ async fn move_conversation_aborts_without_mutating_db_when_vm_eviction_fails()
         shutdown.clone(),
     );
 
+    let attachments = Arc::new(ManagerAttachmentStore::open_under_data_dir(&dir.path)?);
     let lifecycle_lock = Arc::new(Mutex::new(()));
     let runtime = TransferRuntime {
         store: &store,
         manager_runner: &runner,
         manager_vms: &pool,
+        manager_attachments: &attachments,
         bus: &bus,
         project_lifecycle_lock: &lifecycle_lock,
     };

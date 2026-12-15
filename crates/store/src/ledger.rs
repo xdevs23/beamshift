@@ -220,6 +220,18 @@ impl LedgerStore for SqliteStore {
         })
     }
 
+    fn find_conversation_attachment_display_name(
+        &self,
+        conversation_id: ConversationId,
+        storage_name: &str,
+    ) -> Result<Option<String>, Self::Error> {
+        let storage_name = storage_name.to_owned();
+        self.with_connection(move |connection| {
+            ensure_conversation_exists(connection, conversation_id)?;
+            block_read::find_attachment_display_name(connection, conversation_id, &storage_name)
+        })
+    }
+
     fn list_streaming_tails(&self, id: ConversationId) -> Result<Vec<StreamingTail>, Self::Error> {
         self.with_connection(move |connection| {
             ensure_conversation_exists(connection, id)?;

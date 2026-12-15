@@ -11,16 +11,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::body::Body;
 use beamshift_confined_fs::{ConfinedDir, ConfinedFileMoveError, ConfinedPathError, ConfinedRoot};
+use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::project::ProjectId;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::attachment_media::sniff_file_media_type;
 use crate::attachment_name::AttachmentFileName;
 use crate::local_attachments::{StreamFileError, remove_tree_logged, stream_body_to_temp_file};
 
 const PENDING_UPLOADS_SUBDIR: &str = "manager/pending-uploads";
 const TEMP_UPLOADS_DIR: &str = ".tmp";
-const WORKSPACE_ATTACHMENTS_DIR: &str = "attachments";
+pub const WORKSPACE_ATTACHMENTS_DIR: &str = "attachments";
 const SHORT_UPLOAD_ID_HEX_CHARS: usize = 8;
 
 #[derive(Debug, Clone, Copy)]
@@ -64,7 +66,7 @@ pub struct MaterializedBatch {
 struct MovedAttachment {
     upload_dir: ConfinedDir,
     source_name: String,
-    final_name: String,
+    metadata: StoredAttachment,
 }
 
 struct ClaimGuard {
@@ -181,10 +183,43 @@ impl ClaimedBatch {
                 attachment.upload_id,
             ) {
                 Ok(final_name) => {
+                    let metadata = match inspect_materialized_file(
+                        &attachments_dir,
+                        &final_name,
+                        &attachment.file_name,
+                    ) {
+                        Ok(metadata) => metadata,
+                        Err(source) => {
+                            let dest_path = attachments_dir.as_path().join(&final_name);
+                            if let Err(rollback_err) = attachments_dir.move_regular_file_replacing(
+                                OsStr::new(&final_name),
+                                &attachment.upload_dir,
+                                OsStr::new(&attachment.file_name),
+                            ) {
+                                warn!(
+                                    source = %dest_path.display(),
+                                    target = %attachment.upload_dir.as_path().join(&attachment.file_name).display(),
+                                    err = %rollback_err,
+                                    "failed to roll back materialized manager attachment after inspect error"
+                                );
+                            }
+                            MaterializedBatch {
+                                dest_dir: Some(attachments_dir),
+                                moved,
+                                guard,
+                                committed: false,
+                            }
+                            .rollback();
+                            return Err(ManagerAttachmentMaterializeError::InspectFile {
+                                path: dest_path,
+                                source,
+                            });
+                        }
+                    };
                     moved.push(MovedAttachment {
                         upload_dir: attachment.upload_dir,
                         source_name: attachment.file_name,
-                        final_name,
+                        metadata,
                     });
                 }
                 Err((dest_name, source)) => {
@@ -226,10 +261,10 @@ impl MaterializedBatch {
     }
 
     #[must_use]
-    pub fn names(&self) -> Vec<String> {
+    pub fn attachments(&self) -> Vec<StoredAttachment> {
         self.moved
             .iter()
-            .map(|entry| entry.final_name.clone())
+            .map(|entry| entry.metadata.clone())
             .collect()
     }
 
@@ -258,12 +293,12 @@ impl MaterializedBatch {
         if let Some(dest_dir) = self.dest_dir.take() {
             for entry in self.moved.drain(..).rev() {
                 if let Err(err) = dest_dir.move_regular_file_replacing(
-                    OsStr::new(&entry.final_name),
+                    OsStr::new(&entry.metadata.storage_name),
                     &entry.upload_dir,
                     OsStr::new(&entry.source_name),
                 ) {
                     warn!(
-                        source = %dest_dir.as_path().join(&entry.final_name).display(),
+                        source = %dest_dir.as_path().join(&entry.metadata.storage_name).display(),
                         target = %entry.upload_dir.as_path().join(&entry.source_name).display(),
                         %err,
                         "failed to roll back materialized manager attachment"
@@ -482,6 +517,10 @@ pub enum ManagerAttachmentMaterializeError {
         dest_path: PathBuf,
         source: ConfinedFileMoveError,
     },
+    InspectFile {
+        path: PathBuf,
+        source: io::Error,
+    },
 }
 
 impl fmt::Display for ManagerAttachmentMaterializeError {
@@ -502,6 +541,11 @@ impl fmt::Display for ManagerAttachmentMaterializeError {
                 source_path.display(),
                 dest_path.display()
             ),
+            Self::InspectFile { path, .. } => write!(
+                formatter,
+                "failed to inspect materialized attachment {}",
+                path.display()
+            ),
         }
     }
 }
@@ -511,6 +555,50 @@ impl Error for ManagerAttachmentMaterializeError {
         match self {
             Self::Confined { source, .. } => Some(source),
             Self::MoveFile { source, .. } => Some(source),
+            Self::InspectFile { source, .. } => Some(source),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ManagerAttachmentRestageError {
+    InvalidProjectId,
+    NotFound,
+    Confined {
+        path: PathBuf,
+        source: ConfinedPathError,
+    },
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+}
+
+impl fmt::Display for ManagerAttachmentRestageError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidProjectId => formatter.write_str("invalid project identifier"),
+            Self::NotFound => formatter.write_str("workspace attachment not found"),
+            Self::Confined { path, .. } => write!(
+                formatter,
+                "failed confinement check for {} during attachment restage",
+                path.display()
+            ),
+            Self::Io { path, .. } => write!(
+                formatter,
+                "failed to restage workspace attachment {}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl Error for ManagerAttachmentRestageError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidProjectId | Self::NotFound => None,
+            Self::Confined { source, .. } => Some(source),
+            Self::Io { source, .. } => Some(source),
         }
     }
 }
@@ -804,6 +892,76 @@ impl ManagerAttachmentStore {
         })
     }
 
+    pub fn restage_from_workspace(
+        &self,
+        project_id: &ProjectId,
+        workspace_dir: &Path,
+        attachment: &StoredAttachment,
+    ) -> Result<StagedManagerAttachment, ManagerAttachmentRestageError> {
+        let project_uuid = Uuid::parse_str(project_id.as_str())
+            .map_err(|_| ManagerAttachmentRestageError::InvalidProjectId)?;
+        let workspace =
+            ConfinedDir::open_nofollow(workspace_dir).map_err(|source| match source {
+                ConfinedPathError::NotFound => ManagerAttachmentRestageError::NotFound,
+                other => ManagerAttachmentRestageError::Confined {
+                    path: workspace_dir.to_path_buf(),
+                    source: other,
+                },
+            })?;
+        let attachments_dir = workspace
+            .open_subdir_nofollow(OsStr::new(WORKSPACE_ATTACHMENTS_DIR))
+            .map_err(|source| match source {
+                ConfinedPathError::NotFound => ManagerAttachmentRestageError::NotFound,
+                other => ManagerAttachmentRestageError::Confined {
+                    path: workspace_dir.join(WORKSPACE_ATTACHMENTS_DIR),
+                    source: other,
+                },
+            })?;
+        let source_path = attachments_dir.as_path().join(&attachment.storage_name);
+        let mut source_file = attachments_dir
+            .open_regular_file_nofollow(OsStr::new(&attachment.storage_name))
+            .map_err(|source| ManagerAttachmentRestageError::Io {
+                path: source_path.clone(),
+                source,
+            })?
+            .ok_or(ManagerAttachmentRestageError::NotFound)?;
+
+        let upload_uuid = Uuid::new_v4();
+        let upload_dir = self
+            .root
+            .open_dir_handle()
+            .and_then(|root_dir| {
+                let project_dir =
+                    root_dir.ensure_private_subdir(OsStr::new(&project_uuid.to_string()))?;
+                project_dir.ensure_private_subdir(OsStr::new(&upload_uuid.to_string()))
+            })
+            .map_err(|source| ManagerAttachmentRestageError::Confined {
+                path: self.root.as_path().to_path_buf(),
+                source,
+            })?;
+        let safe_name = AttachmentFileName::sanitized_from_client_name(&attachment.display_name);
+        let size_bytes = match upload_dir
+            .write_new_private_file(OsStr::new(safe_name.as_str()), &mut source_file)
+        {
+            Ok(bytes) => bytes,
+            Err(source) => {
+                let upload_dir_path = upload_dir.as_path().to_path_buf();
+                drop(upload_dir);
+                remove_tree_sync_logged(&upload_dir_path);
+                return Err(ManagerAttachmentRestageError::Io {
+                    path: upload_dir_path.join(safe_name.as_str()),
+                    source,
+                });
+            }
+        };
+
+        Ok(StagedManagerAttachment {
+            id: upload_uuid.to_string(),
+            name: safe_name.as_str().to_owned(),
+            size_bytes,
+        })
+    }
+
     fn acquire_claim_guard(
         &self,
         project_uuid: Uuid,
@@ -874,23 +1032,22 @@ impl ManagerAttachmentStore {
     }
 }
 
-#[must_use]
-pub fn format_message_with_attachments(attachment_names: &[String], content: &str) -> String {
-    let trimmed = content.trim();
-    if attachment_names.is_empty() {
-        return trimmed.to_owned();
-    }
-    let listed = attachment_names
-        .iter()
-        .map(|name| format!("`{WORKSPACE_ATTACHMENTS_DIR}/{name}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let header = format!("Attached files: {listed}");
-    if trimmed.is_empty() {
-        header
-    } else {
-        format!("{header}\n\n{trimmed}")
-    }
+fn inspect_materialized_file(
+    attachments_dir: &ConfinedDir,
+    storage_name: &str,
+    display_name: &str,
+) -> io::Result<StoredAttachment> {
+    let mut file = attachments_dir
+        .open_regular_file_nofollow(OsStr::new(storage_name))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "materialized file missing"))?;
+    let size_bytes = file.metadata()?.len();
+    let media_type = sniff_file_media_type(&mut file, display_name)?;
+    Ok(StoredAttachment {
+        storage_name: storage_name.to_owned(),
+        display_name: display_name.to_owned(),
+        media_type: media_type.to_owned(),
+        size_bytes,
+    })
 }
 
 fn lock_in_flight(map: &InFlightMap) -> MutexGuard<'_, HashMap<(Uuid, Uuid), InFlightOp>> {
@@ -1010,7 +1167,7 @@ mod tests {
     use super::{
         ManagerAttachmentDeleteError, ManagerAttachmentMaterializeError,
         ManagerAttachmentResolveError, ManagerAttachmentStore, ManagerAttachmentStoreError,
-        format_message_with_attachments, format_with_suffix,
+        format_with_suffix,
     };
 
     struct TempDirGuard {
@@ -1071,12 +1228,26 @@ mod tests {
         let batch = claimed
             .materialize_into_workspace(&workspace_dir)
             .map_err(|err| err.to_string())?;
+        let batch_names: Vec<String> = batch
+            .attachments()
+            .into_iter()
+            .map(|entry| entry.storage_name)
+            .collect();
         assert_eq!(
-            batch.names(),
+            batch_names,
             vec![
                 String::from("design_spec_final_.png"),
                 expected_second_name.clone(),
             ]
+        );
+        assert_eq!(
+            batch.attachments()[1].display_name,
+            "design_spec_final_.png"
+        );
+        assert_eq!(batch.attachments()[0].size_bytes, 17);
+        assert_eq!(
+            batch.attachments()[0].media_type,
+            "application/octet-stream"
         );
         batch.commit();
 
@@ -1112,8 +1283,13 @@ mod tests {
         let arch_batch = arch_claimed
             .materialize_into_workspace(&workspace_dir)
             .map_err(|err| err.to_string())?;
+        let arch_names: Vec<String> = arch_batch
+            .attachments()
+            .into_iter()
+            .map(|entry| entry.storage_name)
+            .collect();
         assert_eq!(
-            arch_batch.names(),
+            arch_names,
             vec![
                 String::from("archive.tar.gz"),
                 format!("archive-{arch_b_short}.tar.gz"),
@@ -1208,7 +1384,14 @@ mod tests {
         let batch = claimed
             .materialize_into_workspace(&workspace_dir)
             .map_err(|err| err.to_string())?;
-        assert_eq!(batch.names(), vec![String::from(".notes.part")]);
+        assert_eq!(
+            batch
+                .attachments()
+                .into_iter()
+                .map(|entry| entry.storage_name)
+                .collect::<Vec<_>>(),
+            vec![String::from(".notes.part")]
+        );
         batch.commit();
 
         let disk = fs::read_to_string(workspace_dir.join("attachments").join(".notes.part"))
@@ -1393,18 +1576,76 @@ mod tests {
     }
 
     #[test]
-    fn formats_message_with_and_without_user_text() {
-        assert_eq!(
-            format_message_with_attachments(&[String::from("shot.png")], ""),
-            "Attached files: `attachments/shot.png`"
-        );
-        assert_eq!(
-            format_message_with_attachments(
-                &[String::from("a.png"), String::from("b.pdf")],
-                "  Inspect these  ",
-            ),
-            "Attached files: `attachments/a.png`, `attachments/b.pdf`\n\nInspect these"
-        );
-        assert_eq!(format_message_with_attachments(&[], "  hello "), "hello");
+    fn restage_from_workspace_copies_regular_file_and_rejects_symlinks_and_missing()
+    -> Result<(), String> {
+        use beamshift_core::attachment::StoredAttachment;
+
+        use super::ManagerAttachmentRestageError;
+
+        let root = TempDirGuard::new("restage").map_err(|err| err.to_string())?;
+        let pending_root = root.path.join("pending");
+        let workspace_dir = root.path.join("workspace");
+        let ws_att_dir = workspace_dir.join("attachments");
+        fs::create_dir_all(&ws_att_dir).map_err(|err| err.to_string())?;
+        fs::write(
+            ws_att_dir.join("shot-1234.png"),
+            b"\x89PNG\r\n\x1a\npayload",
+        )
+        .map_err(|err| err.to_string())?;
+        symlink(
+            ws_att_dir.join("shot-1234.png"),
+            ws_att_dir.join("link.png"),
+        )
+        .map_err(|err| err.to_string())?;
+
+        let store = ManagerAttachmentStore::open(pending_root).map_err(|err| err.to_string())?;
+        let project_id = ProjectId::new(Uuid::new_v4().to_string());
+
+        let stored = StoredAttachment {
+            storage_name: String::from("shot-1234.png"),
+            display_name: String::from("shot.png"),
+            media_type: String::from("image/png"),
+            size_bytes: 15,
+        };
+        let restaged = store
+            .restage_from_workspace(&project_id, &workspace_dir, &stored)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(restaged.name, "shot.png");
+        assert_eq!(restaged.size_bytes, 15);
+
+        let claimed = store
+            .claim_batch(&project_id, std::slice::from_ref(&restaged.id))
+            .map_err(|err| err.to_string())?;
+        let next_workspace = root.path.join("next-workspace");
+        let batch = claimed
+            .materialize_into_workspace(&next_workspace)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(batch.attachments().len(), 1);
+        assert_eq!(batch.attachments()[0].display_name, "shot.png");
+        assert_eq!(batch.attachments()[0].media_type, "image/png");
+        batch.commit();
+
+        let symlink_att = StoredAttachment {
+            storage_name: String::from("link.png"),
+            display_name: String::from("link.png"),
+            media_type: String::from("image/png"),
+            size_bytes: 15,
+        };
+        assert!(matches!(
+            store.restage_from_workspace(&project_id, &workspace_dir, &symlink_att),
+            Err(ManagerAttachmentRestageError::NotFound)
+        ));
+
+        let missing_att = StoredAttachment {
+            storage_name: String::from("missing.png"),
+            display_name: String::from("missing.png"),
+            media_type: String::from("image/png"),
+            size_bytes: 15,
+        };
+        assert!(matches!(
+            store.restage_from_workspace(&project_id, &workspace_dir, &missing_att),
+            Err(ManagerAttachmentRestageError::NotFound)
+        ));
+        Ok(())
     }
 }

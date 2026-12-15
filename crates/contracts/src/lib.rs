@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+mod attachments;
 mod dashboard;
 mod harness_consent;
 mod manager;
@@ -10,6 +11,10 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+pub use attachments::{
+    AttachmentBlockDto, SAFE_INLINE_IMAGE_MEDIA_TYPES, SNIFF_HEADER_BYTES, is_safe_inline_image,
+    sniff_attachment_media_type,
+};
 pub use dashboard::{
     DashboardSnapshot, HostCpuVitals, HostDiskVitals, HostMemoryVitals, HostNetworkVitals,
     HostSystemPill, HostVitalsSnapshot, SubsystemStateWire, VitalsHistoryPoint, VitalsSourceWire,

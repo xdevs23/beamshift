@@ -18,11 +18,12 @@ use beamshift_contracts::{
     SendManagerMessageRequest, SendManagerMessageResponse, StopManagerConversationResponse,
     UpdateManagerSettingsRequest,
 };
+use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::harness_consent::HarnessConsentStore;
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, BlockRef, CasOutcome, Conversation, ConversationId,
-    ForkContinuation, LedgerStore, NewBlock, ObservedState, Role,
+    DemotedQueuedMessage, ForkContinuation, LedgerStore, NewBlock, ObservedState, Role,
 };
 use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::ManagerSessionStore;
@@ -35,11 +36,12 @@ use tokio::task;
 use tracing::{error, warn};
 
 pub use transfer::transfer_conversation;
+use transfer::{restage_demoted_messages, rollback_failed_fork};
 
 use crate::bus::ChangeHub;
 use crate::manager_attachments::{
     ClaimedBatch, ManagerAttachmentMaterializeError, ManagerAttachmentResolveError,
-    ManagerAttachmentStore, format_message_with_attachments,
+    ManagerAttachmentStore,
 };
 use crate::manager_catalog::{
     CatalogSelectionError, catalog_response, catalog_to_harness, config_block,
@@ -628,15 +630,8 @@ fn commit_new_conversation_send(
             return Err(ManagerApiError::from_attachment_materialize(&err));
         }
     };
-    let final_content = format_message_with_attachments(&materialized.names(), trimmed);
-    let batch = [
-        cfg_block,
-        NewBlock::visible(BlockPayload::Text {
-            role: Role::User,
-            content: final_content,
-            queued_from: None,
-        }),
-    ];
+    let mut batch = vec![cfg_block];
+    batch.extend(build_user_turn_blocks(trimmed, &materialized.attachments()));
     match store.append_blocks(conversation.id, &batch) {
         Ok(ids) => {
             if let Some(block_id) = ids.last().copied() {
@@ -677,6 +672,7 @@ fn commit_existing_conversation_send(
             input.project_id,
             conv_id,
             trimmed,
+            &[],
             input.selection,
         );
     }
@@ -684,13 +680,14 @@ fn commit_existing_conversation_send(
     let materialized = claimed
         .materialize_into_workspace(&workspace_dir)
         .map_err(|err| ManagerApiError::from_attachment_materialize(&err))?;
-    let final_content = format_message_with_attachments(&materialized.names(), trimmed);
+    let stored_attachments = materialized.attachments();
     match append_or_queue_user_message(
         store,
         catalog,
         input.project_id,
         conv_id,
-        &final_content,
+        trimmed,
+        &stored_attachments,
         input.selection,
     ) {
         Ok(resp) => {
@@ -785,6 +782,7 @@ pub async fn fork_conversation(
         reasoning_effort: payload.reasoning_effort,
     };
 
+    let fork_project_id = project_id.clone();
     let (forked, appended_ids) = run_storage(&context.store, move |store| {
         let (allowed, models) = load_allowed_catalog_models(store)?;
         let catalog = AllowedCatalog {
@@ -792,8 +790,8 @@ pub async fn fork_conversation(
             models: &models,
         };
         validate_selection_override(&catalog, &selection)?;
-        ensure_project_exists(store, &project_id)?;
-        let parent = load_project_conversation(store, &project_id, conv_id)?;
+        ensure_project_exists(store, &fork_project_id)?;
+        let parent = load_project_conversation(store, &fork_project_id, conv_id)?;
         let parent_blocks = store
             .list_blocks(parent.id)
             .map_err(|err| ManagerApiError::from_store(&err))?;
@@ -813,6 +811,21 @@ pub async fn fork_conversation(
             .map_err(|err| ManagerApiError::from_store(&err))
     })
     .await?;
+
+    if let Err(err) = context
+        .manager_vms
+        .copy_conversation_attachments(conv_id, forked.id)
+        .await
+    {
+        warn!(
+            source_conversation_id = conv_id.as_i64(),
+            target_conversation_id = forked.id.as_i64(),
+            %err,
+            "failed to copy manager conversation attachments after fork; rolling back fork"
+        );
+        rollback_failed_fork(&context.store, &context.manager_vms, &project_id, forked.id).await;
+        return Err(ManagerApiError::AttachmentCopyFailed);
+    }
 
     if should_wake {
         context.manager_runner.wake(forked.id);
@@ -843,20 +856,33 @@ pub async fn stop_conversation(
     .await?;
 
     let store = Arc::clone(&context.store);
-    let demoted_messages = context
+    let stop_project_id = project_id.clone();
+    let demoted = context
         .manager_runner
         .stop_and_commit(validated_conv_id, || async move {
             run_storage(&store, move |store| {
-                ensure_project_exists(store, &project_id)?;
-                stop_conversation_cas(store, &project_id, validated_conv_id)
+                ensure_project_exists(store, &stop_project_id)?;
+                stop_conversation_cas(store, &stop_project_id, validated_conv_id)
             })
             .await
         })
         .await?;
 
+    let workspace_dir = context.manager_vms.workspace_dir(validated_conv_id);
+    let (demoted_messages, demoted_attachments) = restage_demoted_messages(
+        &context.manager_attachments,
+        &project_id,
+        workspace_dir,
+        demoted,
+    )
+    .await;
+
     Ok((
         StatusCode::OK,
-        Json(StopManagerConversationResponse { demoted_messages }),
+        Json(StopManagerConversationResponse {
+            demoted_messages,
+            demoted_attachments,
+        }),
     ))
 }
 
@@ -1088,6 +1114,9 @@ fn validate_fork_target(
                     BlockPayload::Text {
                         role: Role::User,
                         ..
+                    } | BlockPayload::Attachment {
+                        role: Role::User,
+                        ..
                     }
                 )
         }
@@ -1190,12 +1219,32 @@ fn build_fork_continuation(
     })
 }
 
+fn build_user_turn_blocks(trimmed: &str, attachments: &[StoredAttachment]) -> Vec<NewBlock> {
+    let mut blocks = Vec::with_capacity(attachments.len() + usize::from(!trimmed.is_empty()));
+    for attachment in attachments {
+        blocks.push(NewBlock::visible(BlockPayload::Attachment {
+            role: Role::User,
+            attachment: attachment.clone(),
+            queued_from: None,
+        }));
+    }
+    if !trimmed.is_empty() {
+        blocks.push(NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: trimmed.to_owned(),
+            queued_from: None,
+        }));
+    }
+    blocks
+}
+
 fn append_or_queue_user_message(
     store: &SqliteStore,
     catalog: &AllowedCatalog<'_>,
     project_id: &ProjectId,
     conv_id: ConversationId,
     content: &str,
+    attachments: &[StoredAttachment],
     selection: &SelectionOverride,
 ) -> Result<SendManagerMessageResponse, ManagerApiError> {
     for _ in 0..MAX_CAS_ATTEMPTS {
@@ -1231,11 +1280,7 @@ fn append_or_queue_user_message(
                 tail_block_id: tail,
                 cursor_block_id: tail,
             };
-            batch.push(NewBlock::visible(BlockPayload::Text {
-                role: Role::User,
-                content: content.to_owned(),
-                queued_from: None,
-            }));
+            batch.extend(build_user_turn_blocks(content, attachments));
             (
                 false,
                 store.append_blocks_if_unchanged(conv_id, observed, &batch),
@@ -1243,6 +1288,7 @@ fn append_or_queue_user_message(
         } else {
             batch.push(NewBlock::hidden(BlockPayload::QueuedUserMessage {
                 content: content.to_owned(),
+                attachments: attachments.to_vec(),
             }));
             let result = if has_config_override {
                 store.append_queued_blocks_bounded_if_unchanged(
@@ -1342,14 +1388,10 @@ fn stop_conversation_cas(
     store: &SqliteStore,
     project_id: &ProjectId,
     conv_id: ConversationId,
-) -> Result<Vec<String>, ManagerApiError> {
+) -> Result<Vec<DemotedQueuedMessage>, ManagerApiError> {
     run_conversation_cas(store, project_id, conv_id, |conversation, blocks| {
-        let (batch, demoted_messages) = queued_state(conversation, blocks).stop_batch();
-        Ok((
-            observed_state(conversation, blocks),
-            batch,
-            demoted_messages,
-        ))
+        let (batch, demoted) = queued_state(conversation, blocks).stop_batch();
+        Ok((observed_state(conversation, blocks), batch, demoted))
     })
 }
 
@@ -1793,6 +1835,22 @@ mod send_message_attachment_tests {
         Ok(())
     }
 
+    fn assert_workspace_attachment_text(
+        env: &TestEnv,
+        conv_id: ConversationId,
+        storage_name: &str,
+        expected: &str,
+    ) -> Result<(), String> {
+        let actual = fs::read_to_string(
+            env.workspace_dir(conv_id)
+                .join("attachments")
+                .join(storage_name),
+        )
+        .map_err(|err| err.to_string())?;
+        assert_eq!(actual, expected);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn send_message_accepts_attachment_only_and_matches_collision_filenames()
     -> Result<(), String> {
@@ -1837,23 +1895,28 @@ mod send_message_attachment_tests {
             .store
             .list_blocks(conv_id)
             .map_err(|err| err.to_string())?;
-        let user_text = blocks.iter().find_map(|block| match &block.payload {
+        assert!(!blocks.iter().any(|block| matches!(
+            block.payload,
             BlockPayload::Text {
                 role: Role::User,
-                content,
                 ..
-            } => Some(content.as_str()),
-            _ => None,
-        });
-        let expected_first_msg = format!("Attached files: `attachments/{expected_first_name}`");
-        assert_eq!(user_text, Some(expected_first_msg.as_str()));
-        let ws_first = fs::read_to_string(
-            env.workspace_dir(conv_id)
-                .join("attachments")
-                .join(&expected_first_name),
-        )
-        .map_err(|err| err.to_string())?;
-        assert_eq!(ws_first, "png-one");
+            }
+        )));
+        let first_attachment = blocks
+            .iter()
+            .find_map(|block| match &block.payload {
+                BlockPayload::Attachment {
+                    role: Role::User,
+                    attachment,
+                    queued_from: None,
+                } => Some(attachment),
+                _ => None,
+            })
+            .ok_or_else(|| String::from("expected user attachment block"))?;
+        assert_eq!(first_attachment.storage_name, expected_first_name);
+        assert_eq!(first_attachment.display_name, "mockup.png");
+        assert_eq!(first_attachment.size_bytes, 7);
+        assert_workspace_attachment_text(&env, conv_id, &expected_first_name, "png-one")?;
 
         let second = env
             .attachments
@@ -1877,27 +1940,25 @@ mod send_message_attachment_tests {
         )
         .map_err(|_| String::from("expected followup send to succeed"))?;
         assert_eq!(followup.conversation_id, created.conversation_id);
+        assert!(followup.queued);
+        assert_workspace_attachment_text(&env, conv_id, &expected_second_name, "png-two")?;
 
-        let ws_second = fs::read_to_string(
-            env.workspace_dir(conv_id)
-                .join("attachments")
-                .join(&expected_second_name),
-        )
-        .map_err(|err| err.to_string())?;
-        assert_eq!(ws_second, "png-two");
         let blocks_after = env
             .store
             .list_blocks(conv_id)
             .map_err(|err| err.to_string())?;
-        let last_block_content = blocks_after.last().and_then(|block| match &block.payload {
-            BlockPayload::Text { content, .. } | BlockPayload::QueuedUserMessage { content } => {
-                Some(content.as_str())
-            }
-            _ => None,
-        });
-        let expected_second_msg =
-            format!("Attached files: `attachments/{expected_second_name}`\n\nUpdated version");
-        assert_eq!(last_block_content, Some(expected_second_msg.as_str()));
+        let Some(BlockPayload::QueuedUserMessage {
+            content,
+            attachments,
+        }) = blocks_after.last().map(|block| &block.payload)
+        else {
+            return Err(String::from("expected queued user message block"));
+        };
+        assert_eq!(content, "Updated version");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].storage_name, expected_second_name);
+        assert_eq!(attachments[0].display_name, "mockup.png");
+        assert_eq!(attachments[0].size_bytes, 7);
         Ok(())
     }
 
@@ -2165,6 +2226,7 @@ pub(super) mod delete_conversation_tests {
     use crate::bus::ChangeHub;
     use crate::dashboard::HostMemorySample;
     use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
+    use crate::manager_attachments::{ManagerAttachmentOpenError, ManagerAttachmentStore};
     use crate::manager_runner::ManagerRunner;
     use crate::manager_vm::{ConversationDirScope, ManagerVmPool, ManagerVmPoolConfig};
     use crate::mcp_auth::{McpAuthError, McpTokenBroker, load_or_create_signing_key};
@@ -2172,6 +2234,7 @@ pub(super) mod delete_conversation_tests {
     pub(in crate::manager_api) enum DeleteTestError {
         Io(std::io::Error),
         Store(StoreError),
+        Attachments(ManagerAttachmentOpenError),
         Credentials(GuestCredentialsError),
         McpAuth(McpAuthError),
         Agentd(AgentdBridgeError),
@@ -2185,6 +2248,7 @@ pub(super) mod delete_conversation_tests {
             match self {
                 Self::Io(err) => write!(formatter, "io error: {err}"),
                 Self::Store(err) => write!(formatter, "store error: {err}"),
+                Self::Attachments(err) => write!(formatter, "attachments error: {err}"),
                 Self::Credentials(err) => write!(formatter, "credentials error: {err}"),
                 Self::McpAuth(err) => write!(formatter, "mcp auth error: {err}"),
                 Self::Agentd(err) => write!(formatter, "agentd error: {err}"),
@@ -2204,6 +2268,12 @@ pub(super) mod delete_conversation_tests {
     impl From<StoreError> for DeleteTestError {
         fn from(err: StoreError) -> Self {
             Self::Store(err)
+        }
+    }
+
+    impl From<ManagerAttachmentOpenError> for DeleteTestError {
+        fn from(err: ManagerAttachmentOpenError) -> Self {
+            Self::Attachments(err)
         }
     }
 
@@ -2270,6 +2340,7 @@ pub(super) mod delete_conversation_tests {
         pub(in crate::manager_api) agentd: Arc<AgentdBroker>,
         pub(in crate::manager_api) mcp_auth: Arc<McpTokenBroker>,
         pub(in crate::manager_api) pool: Arc<ManagerVmPool>,
+        pub(in crate::manager_api) attachments: Arc<ManagerAttachmentStore>,
         pub(in crate::manager_api) runner: Arc<ManagerRunner>,
         credentials: GuestCredentials,
         shutdown: CancellationToken,
@@ -2315,6 +2386,7 @@ pub(super) mod delete_conversation_tests {
                 memory_samples: mem_rx,
                 shutdown: shutdown.clone(),
             }));
+            let attachments = Arc::new(ManagerAttachmentStore::open_under_data_dir(&dir.path)?);
             let (runner, wake_rx) = ManagerRunner::new(
                 Arc::clone(&store),
                 Arc::clone(&bus),
@@ -2329,6 +2401,7 @@ pub(super) mod delete_conversation_tests {
                 agentd,
                 mcp_auth,
                 pool,
+                attachments,
                 runner,
                 credentials,
                 shutdown,
@@ -2385,6 +2458,7 @@ pub(super) mod delete_conversation_tests {
                 }),
                 NewBlock::hidden(BlockPayload::QueuedUserMessage {
                     content: String::from("queued message"),
+                    attachments: Vec::new(),
                 }),
             ],
         )?;

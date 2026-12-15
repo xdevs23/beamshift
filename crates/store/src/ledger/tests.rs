@@ -6,9 +6,9 @@ use std::io;
 use std::path::PathBuf;
 
 use beamshift_core::ledger::{
-    BlockPayload, BlockRef, CompactionCause, ConversationId, CursorAdvance, ForkContinuation,
-    LedgerStore, NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind, StreamId,
-    StreamingDelta, StreamingKind,
+    BlockPayload, BlockRef, CompactionCause, ConversationId, CursorAdvance, DemotedQueuedMessage,
+    ForkContinuation, LedgerStore, NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind,
+    StreamId, StreamingDelta, StreamingKind,
 };
 use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
@@ -163,6 +163,7 @@ fn delete_conversation_removes_rows_blocks_queue_streams_and_session() -> Result
             }),
             NewBlock::hidden(BlockPayload::QueuedUserMessage {
                 content: String::from("queued follow-up"),
+                attachments: Vec::new(),
             }),
         ],
     )?;
@@ -379,6 +380,7 @@ fn text_block(role: Role, content: &str) -> NewBlock {
 fn queued_block(content: &str) -> NewBlock {
     NewBlock::hidden(BlockPayload::QueuedUserMessage {
         content: content.to_owned(),
+        attachments: Vec::new(),
     })
 }
 
@@ -537,9 +539,11 @@ fn move_conversation_demotes_queued_messages_atomically_and_preserves_source_on_
             }),
             NewBlock::hidden(BlockPayload::QueuedUserMessage {
                 content: String::from("queued one"),
+                attachments: Vec::new(),
             }),
             NewBlock::hidden(BlockPayload::QueuedUserMessage {
                 content: String::from("queued two"),
+                attachments: Vec::new(),
             }),
         ],
     )?;
@@ -587,7 +591,16 @@ fn move_conversation_demotes_queued_messages_atomically_and_preserves_source_on_
     assert_eq!(moved.conversation.project_id, project_b);
     assert_eq!(
         moved.demoted_messages,
-        vec![String::from("queued one"), String::from("queued two")]
+        vec![
+            DemotedQueuedMessage {
+                content: String::from("queued one"),
+                attachments: Vec::new(),
+            },
+            DemotedQueuedMessage {
+                content: String::from("queued two"),
+                attachments: Vec::new(),
+            },
+        ]
     );
     let moved_blocks = store.list_blocks(conv.id)?;
     let last_block = moved_blocks
@@ -889,5 +902,243 @@ fn create_conversation_with_settled_blocks_advances_cursor_atomically()
         .get_conversation(empty_conv.id)?
         .ok_or(LedgerTestError::MissingConversation(empty_conv.id))?;
     assert_eq!(loaded_empty.last_processed_block_id, 0);
+    Ok(())
+}
+
+fn make_stored_attachment(
+    storage_name: &str,
+    display_name: &str,
+    media_type: &str,
+    size_bytes: u64,
+) -> beamshift_core::attachment::StoredAttachment {
+    beamshift_core::attachment::StoredAttachment {
+        storage_name: storage_name.to_owned(),
+        display_name: display_name.to_owned(),
+        media_type: media_type.to_owned(),
+        size_bytes,
+    }
+}
+
+#[test]
+fn attachment_and_queued_attachment_blocks_roundtrip_fork_and_cascade_delete()
+-> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-ledger-attachments")?;
+    let store = SqliteStore::open(&temp.path)?;
+    let project_id = create_project(&store, "proj-att")?;
+
+    let first_att = make_stored_attachment("shot-11111111.png", "shot.png", "image/png", 2048);
+    let second_att = make_stored_attachment("spec.pdf", "spec.pdf", "application/pdf", 8192);
+    let removed_att = make_stored_attachment("withdrawn.txt", "withdrawn.txt", "text/plain", 32);
+
+    let (conv, ids) = store.create_conversation_with_blocks(
+        &project_id,
+        &[
+            NewBlock::visible(BlockPayload::Attachment {
+                role: Role::User,
+                attachment: first_att.clone(),
+                queued_from: None,
+            }),
+            NewBlock::hidden(BlockPayload::QueuedUserMessage {
+                content: String::from("review both"),
+                attachments: vec![second_att.clone(), first_att.clone()],
+            }),
+            NewBlock::hidden(BlockPayload::QueuedUserMessage {
+                content: String::from("cancel me"),
+                attachments: vec![removed_att.clone()],
+            }),
+        ],
+    )?;
+    assert_eq!(ids.len(), 3);
+    let queued_id = ids[1];
+
+    assert_eq!(
+        store.find_conversation_attachment_display_name(conv.id, &first_att.storage_name)?,
+        Some(first_att.display_name.clone())
+    );
+    assert_eq!(
+        store.find_conversation_attachment_display_name(conv.id, &second_att.storage_name)?,
+        Some(second_att.display_name.clone())
+    );
+    assert_eq!(
+        store.find_conversation_attachment_display_name(conv.id, "unreferenced.png")?,
+        None
+    );
+
+    assert_eq!(
+        store
+            .append_blocks(
+                conv.id,
+                &[NewBlock::hidden(BlockPayload::QueuedRemoved {
+                    queued_block_id: BlockRef::Stored(ids[2]),
+                })],
+            )?
+            .len(),
+        1
+    );
+    assert_eq!(
+        store.find_conversation_attachment_display_name(conv.id, &removed_att.storage_name)?,
+        None
+    );
+
+    let before_materialize = store.list_blocks(conv.id)?;
+    let mat_batch = queued_state(&conv, &before_materialize).materialization_batch();
+    assert_eq!(mat_batch.len(), 3);
+    assert_eq!(store.append_blocks(conv.id, &mat_batch)?.len(), 3);
+
+    let blocks = store.list_blocks(conv.id)?;
+    assert_eq!(blocks.len(), 7);
+    assert_eq!(
+        blocks[4].payload,
+        BlockPayload::Attachment {
+            role: Role::User,
+            attachment: second_att,
+            queued_from: Some(queued_id),
+        }
+    );
+    assert_eq!(
+        blocks[5].payload,
+        BlockPayload::Attachment {
+            role: Role::User,
+            attachment: first_att,
+            queued_from: Some(queued_id),
+        }
+    );
+
+    let forked = store.fork_conversation(conv.id)?;
+    assert_eq!(store.list_blocks(forked.id)?, blocks);
+    assert!(store.delete_conversation(&project_id, conv.id)?);
+    assert_eq!(store.list_blocks(forked.id)?, blocks);
+    assert!(store.delete_conversation(&project_id, forked.id)?);
+
+    let db = Connection::open(temp.path.join("state.db"))?;
+    assert_eq!(count_rows(&db, "block_attachment")?, 0);
+    assert_eq!(count_rows(&db, "block_queued_attachment")?, 0);
+    assert_eq!(count_rows(&db, "blocks")?, 0);
+    Ok(())
+}
+
+fn seed_v21_ledger_db(db_path: &std::path::Path) -> Result<(), LedgerTestError> {
+    use beamshift_core::store::SchemaVersion;
+
+    let mut conn = Connection::open(db_path)?;
+    crate::configure_connection(&conn)?;
+    let pre_v22: Vec<_> = crate::migrations::MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version < SchemaVersion::new(22))
+        .copied()
+        .collect();
+    crate::apply_migrations(&mut conn, &pre_v22)?;
+
+    let statements = [
+        "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+         VALUES ('proj-v21', 'Legacy', '/tmp/v21', 1, 1);",
+        "INSERT INTO conversations
+            (id, project_id, parent_id, inherited_block_count, last_processed_block_id, created_at)
+         VALUES (7, 'proj-v21', NULL, 0, 1, 1);",
+        "INSERT INTO blocks (id, block_type, frontend_visible, created_at)
+         VALUES (1, 'text', 1, 1);",
+        "INSERT INTO block_text (block_id, role, content, queued_from)
+         VALUES (1, 'user', 'pre-upgrade message', NULL);",
+        "INSERT INTO conversation_blocks (conversation_id, block_id)
+         VALUES (7, 1);",
+    ];
+    for sql in statements {
+        assert_eq!(conn.execute(sql, [])?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<(), LedgerTestError>
+{
+    use beamshift_core::store::{Database, SchemaVersion};
+
+    let temp = TempDirGuard::new("beamshift-m22-upgrade")?;
+    let db_path = temp.path.join("state.db");
+    seed_v21_ledger_db(&db_path)?;
+
+    let store = SqliteStore::open(&temp.path)?;
+    let status = store.status()?;
+    assert_eq!(status.schema_version, SchemaVersion::new(22));
+    assert!(status.foreign_keys_enabled);
+
+    let conv_id = ConversationId::new(7);
+    let existing = store.list_blocks(conv_id)?;
+    assert_eq!(existing.len(), 1);
+    assert_eq!(
+        existing[0].payload,
+        BlockPayload::Text {
+            role: Role::User,
+            content: String::from("pre-upgrade message"),
+            queued_from: None,
+        }
+    );
+
+    for bad_name in [
+        "",
+        ".",
+        "..",
+        "../secret.png",
+        "dir/file.png",
+        "dir\\file.png",
+    ] {
+        let bad_att = make_stored_attachment(bad_name, "bad.png", "image/png", 16);
+        assert!(
+            store
+                .append_blocks(
+                    conv_id,
+                    &[NewBlock::visible(BlockPayload::Attachment {
+                        role: Role::User,
+                        attachment: bad_att.clone(),
+                        queued_from: None,
+                    })],
+                )
+                .is_err(),
+            "expected block_attachment to reject storage_name {bad_name:?}"
+        );
+        assert!(
+            store
+                .append_blocks(
+                    conv_id,
+                    &[NewBlock::hidden(BlockPayload::QueuedUserMessage {
+                        content: String::from("queued"),
+                        attachments: vec![bad_att],
+                    })],
+                )
+                .is_err(),
+            "expected block_queued_attachment to reject storage_name {bad_name:?}"
+        );
+    }
+
+    let db = Connection::open(&db_path)?;
+    crate::configure_connection(&db)?;
+    let fk_err = db.execute(
+        "INSERT INTO block_queued_attachment
+            (block_id, position, storage_name, display_name, media_type, size_bytes)
+         VALUES (1, 0, 'ok.png', 'ok.png', 'image/png', 16);",
+        [],
+    );
+    assert!(
+        fk_err.is_err(),
+        "expected block_queued_attachment to reject non-queued block_id"
+    );
+
+    let valid_att = make_stored_attachment("good-1234.png", "good.png", "image/png", 42);
+    let appended = store.append_blocks(
+        conv_id,
+        &[
+            NewBlock::visible(BlockPayload::Attachment {
+                role: Role::User,
+                attachment: valid_att.clone(),
+                queued_from: None,
+            }),
+            NewBlock::hidden(BlockPayload::QueuedUserMessage {
+                content: String::from("follow up"),
+                attachments: vec![valid_att],
+            }),
+        ],
+    )?;
+    assert_eq!(appended.len(), 2);
+    assert_eq!(store.list_blocks(conv_id)?.len(), 3);
     Ok(())
 }

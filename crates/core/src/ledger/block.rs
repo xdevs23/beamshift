@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::attachment::StoredAttachment;
 use crate::manager_catalog::CatalogHarness;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -119,6 +120,7 @@ impl ReasoningEffort {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockKind {
     Text,
+    Attachment,
     Thinking,
     ToolCall,
     ToolResult,
@@ -157,7 +159,8 @@ impl StreamableBlockKind {
             BlockKind::Text => Some(Self::Text),
             BlockKind::Thinking => Some(Self::Thinking),
             BlockKind::ToolCall => Some(Self::ToolCall),
-            BlockKind::ToolResult
+            BlockKind::Attachment
+            | BlockKind::ToolResult
             | BlockKind::ToolError
             | BlockKind::GateResponse
             | BlockKind::ApprovalRequest
@@ -177,6 +180,11 @@ pub enum BlockPayload<R = BlockId> {
     Text {
         role: Role,
         content: String,
+        queued_from: Option<R>,
+    },
+    Attachment {
+        role: Role,
+        attachment: StoredAttachment,
         queued_from: Option<R>,
     },
     Thinking {
@@ -218,6 +226,7 @@ pub enum BlockPayload<R = BlockId> {
     },
     QueuedUserMessage {
         content: String,
+        attachments: Vec<StoredAttachment>,
     },
     QueuedRemoved {
         queued_block_id: R,
@@ -243,6 +252,7 @@ impl<R> BlockPayload<R> {
     pub const fn kind(&self) -> BlockKind {
         match self {
             Self::Text { .. } => BlockKind::Text,
+            Self::Attachment { .. } => BlockKind::Attachment,
             Self::Thinking { .. } => BlockKind::Thinking,
             Self::ToolCall { .. } => BlockKind::ToolCall,
             Self::ToolResult { .. } => BlockKind::ToolResult,
@@ -273,6 +283,15 @@ impl<R> BlockPayload<R> {
                 content,
                 queued_from: queued_from.map(&mut resolve).transpose()?,
             },
+            Self::Attachment {
+                role,
+                attachment,
+                queued_from,
+            } => BlockPayload::Attachment {
+                role,
+                attachment,
+                queued_from: queued_from.map(&mut resolve).transpose()?,
+            },
             Self::Thinking { content } => BlockPayload::Thinking { content },
             Self::ToolCall {
                 call_id,
@@ -285,58 +304,13 @@ impl<R> BlockPayload<R> {
                 input,
                 interactive,
             },
-            Self::ToolResult {
-                call_id,
-                source_block_id,
+            Self::QueuedUserMessage {
                 content,
-                render_version,
-            } => BlockPayload::ToolResult {
-                call_id,
-                source_block_id: resolve(source_block_id)?,
+                attachments,
+            } => BlockPayload::QueuedUserMessage {
                 content,
-                render_version,
+                attachments,
             },
-            Self::ToolError {
-                call_id,
-                source_block_id,
-                message,
-            } => BlockPayload::ToolError {
-                call_id,
-                source_block_id: resolve(source_block_id)?,
-                message,
-            },
-            Self::GateResponse {
-                call_block_id,
-                outcome,
-                reason,
-            } => BlockPayload::GateResponse {
-                call_block_id: resolve(call_block_id)?,
-                outcome,
-                reason,
-            },
-            Self::ApprovalRequest {
-                call_block_id,
-                target,
-                reason,
-            } => BlockPayload::ApprovalRequest {
-                call_block_id: resolve(call_block_id)?,
-                target,
-                reason,
-            },
-            Self::ApprovalDecision {
-                for_block_id,
-                decision,
-                user_reason,
-                system_reason,
-                auto,
-            } => BlockPayload::ApprovalDecision {
-                for_block_id: resolve(for_block_id)?,
-                decision,
-                user_reason,
-                system_reason,
-                auto,
-            },
-            Self::QueuedUserMessage { content } => BlockPayload::QueuedUserMessage { content },
             Self::QueuedRemoved { queued_block_id } => BlockPayload::QueuedRemoved {
                 queued_block_id: resolve(queued_block_id)?,
             },
@@ -354,8 +328,69 @@ impl<R> BlockPayload<R> {
                 model,
                 reasoning_effort,
             },
+            other => try_map_tool_and_approval_refs(other, resolve)?,
         })
     }
+}
+
+fn try_map_tool_and_approval_refs<R, T, E>(
+    payload: BlockPayload<R>,
+    mut resolve: impl FnMut(R) -> Result<T, E>,
+) -> Result<BlockPayload<T>, E> {
+    Ok(match payload {
+        BlockPayload::ToolResult {
+            call_id,
+            source_block_id,
+            content,
+            render_version,
+        } => BlockPayload::ToolResult {
+            call_id,
+            source_block_id: resolve(source_block_id)?,
+            content,
+            render_version,
+        },
+        BlockPayload::ToolError {
+            call_id,
+            source_block_id,
+            message,
+        } => BlockPayload::ToolError {
+            call_id,
+            source_block_id: resolve(source_block_id)?,
+            message,
+        },
+        BlockPayload::GateResponse {
+            call_block_id,
+            outcome,
+            reason,
+        } => BlockPayload::GateResponse {
+            call_block_id: resolve(call_block_id)?,
+            outcome,
+            reason,
+        },
+        BlockPayload::ApprovalRequest {
+            call_block_id,
+            target,
+            reason,
+        } => BlockPayload::ApprovalRequest {
+            call_block_id: resolve(call_block_id)?,
+            target,
+            reason,
+        },
+        BlockPayload::ApprovalDecision {
+            for_block_id,
+            decision,
+            user_reason,
+            system_reason,
+            auto,
+        } => BlockPayload::ApprovalDecision {
+            for_block_id: resolve(for_block_id)?,
+            decision,
+            user_reason,
+            system_reason,
+            auto,
+        },
+        other => other.try_map_refs(resolve)?,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

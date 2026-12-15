@@ -4,7 +4,9 @@
 mod agentd_bridge;
 mod api;
 mod assets;
+mod attachment_media;
 mod attachment_name;
+mod attachment_serving;
 mod attachments_api;
 mod auth;
 mod board_api;

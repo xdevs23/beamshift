@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod api;
+mod attachment_blocks;
 mod attachment_drop;
 mod attachments;
 mod attachments_ui;
@@ -51,6 +52,8 @@ mod session_actions;
 mod sessions;
 mod shell;
 mod socket;
+mod staged_attachments;
+mod staged_attachments_ui;
 mod stages;
 mod styles;
 mod switcher;

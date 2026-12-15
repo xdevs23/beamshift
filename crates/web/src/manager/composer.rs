@@ -22,14 +22,14 @@ use crate::icons::{
     IconChevronDown, IconClose, IconLoaderCircle, IconMic, IconPaperclip, IconQuote,
     IconSendHorizontal, IconSlidersHorizontal, IconStop,
 };
-use crate::manager::attachments::{
-    ComposerDropOverlay, ManagerAttachmentStrip, ManagerAttachments, read_clipboard_files,
-    send_block_reason, should_intercept_paste,
-};
 use crate::manager::dictate::{DictatePhase, ManagerDictation, format_elapsed};
 use crate::manager::pickers::{
     EffortMeter, EffortPickerPopover, ModelPickerPopover, effort_label, effort_short_label,
 };
+use crate::staged_attachments::{
+    StagedAttachmentController, read_clipboard_files, send_block_reason, should_intercept_paste,
+};
+use crate::staged_attachments_ui::{ComposerDropOverlay, StagedAttachmentStrip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerPopover {
@@ -49,7 +49,7 @@ pub struct ComposerSignals {
     pub model_prefs: RwSignal<ManagerModelPrefs>,
     pub draft_text: RwSignal<String>,
     pub quotes: RwSignal<Vec<String>>,
-    pub attachments: ManagerAttachments,
+    pub attachments: StagedAttachmentController,
     pub open_popover: RwSignal<ComposerPopover>,
     pub is_running: Memo<bool>,
     pub sending: Memo<bool>,
@@ -344,7 +344,7 @@ fn ComposerTextarea(
     textarea_ref: NodeRef<Textarea>,
     draft_text: RwSignal<String>,
     dictation: ManagerDictation,
-    attachments: ManagerAttachments,
+    attachments: StagedAttachmentController,
     deleting_active: Memo<bool>,
     on_keydown: Callback<KeyboardEvent>,
 ) -> impl IntoView {
@@ -389,7 +389,7 @@ fn ComposerTextarea(
 }
 
 fn handle_composer_paste(
-    attachments: ManagerAttachments,
+    attachments: StagedAttachmentController,
     deleting_active: Memo<bool>,
     event: &ClipboardEvent,
 ) {
@@ -410,7 +410,7 @@ fn handle_composer_paste(
 
 fn handle_composer_drop(
     drop_state: DragDropState,
-    attachments: ManagerAttachments,
+    attachments: StagedAttachmentController,
     deleting_active: Memo<bool>,
     event: &web_sys::DragEvent,
 ) {
@@ -667,7 +667,7 @@ fn resize_textarea(el: &HtmlTextAreaElement) {
 #[component]
 fn ComposerTopStrip(
     quotes: RwSignal<Vec<String>>,
-    attachments: ManagerAttachments,
+    attachments: StagedAttachmentController,
     disabled: Memo<bool>,
 ) -> impl IntoView {
     view! {
@@ -714,7 +714,7 @@ fn ComposerTopStrip(
                     </div>
                 </Show>
 
-                <ManagerAttachmentStrip attachments=attachments disabled=disabled />
+                <StagedAttachmentStrip attachments=attachments disabled=disabled />
             </div>
         </Show>
     }

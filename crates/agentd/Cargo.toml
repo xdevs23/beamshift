@@ -10,8 +10,10 @@ name = "beamshift-agentd"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 beamshift-actor.workspace = true
 beamshift-agent-protocol.workspace = true
+beamshift-confined-fs.workspace = true
 beamshift-contracts.workspace = true
 clap = { workspace = true, features = ["derive"] }
 futures-util.workspace = true

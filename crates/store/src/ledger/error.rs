@@ -8,6 +8,9 @@ pub enum LedgerError {
     ConversationNotFound { id: i64 },
     InvalidStoredValue { column: &'static str, raw: String },
     InvalidRenderVersion { raw: i64 },
+    InvalidSizeBytes { raw: i64 },
+    SizeBytesOverflow { raw: u64 },
+    AttachmentPositionOverflow { raw: usize },
     MissingBlockContent { block_id: i64 },
     ForwardBatchReference { index: usize },
     ReferenceOutsideConversation { conversation_id: i64, block_id: i64 },
@@ -28,6 +31,18 @@ impl fmt::Display for LedgerError {
             }
             Self::InvalidRenderVersion { raw } => {
                 write!(formatter, "stored render version {raw} is out of u32 range")
+            }
+            Self::InvalidSizeBytes { raw } => {
+                write!(formatter, "stored attachment size {raw} is negative")
+            }
+            Self::SizeBytesOverflow { raw } => {
+                write!(formatter, "attachment size {raw} exceeds sqlite i64 range")
+            }
+            Self::AttachmentPositionOverflow { raw } => {
+                write!(
+                    formatter,
+                    "attachment position {raw} exceeds sqlite i64 range"
+                )
             }
             Self::MissingBlockContent { block_id } => {
                 write!(formatter, "block {block_id} has no stored content")

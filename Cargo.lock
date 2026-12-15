@@ -349,8 +349,10 @@ dependencies = [
 name = "beamshift-agentd"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "beamshift-actor",
  "beamshift-agent-protocol",
+ "beamshift-confined-fs",
  "beamshift-contracts",
  "clap",
  "futures-util",

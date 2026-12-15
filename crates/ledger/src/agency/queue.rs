@@ -2,8 +2,10 @@
 
 use std::collections::HashSet;
 
+use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
-    Block, BlockId, BlockPayload, BlockRef, Conversation, NewBlock, ParkingReason, Role, StatusKind,
+    Block, BlockId, BlockPayload, BlockRef, Conversation, DemotedQueuedMessage, NewBlock,
+    ParkingReason, Role, StatusKind,
 };
 
 use crate::agency::Agency;
@@ -12,6 +14,7 @@ use crate::agency::Agency;
 pub struct QueuedRecord {
     pub block_id: BlockId,
     pub content: String,
+    pub attachments: Vec<StoredAttachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,22 +48,33 @@ impl QueuedState {
     #[must_use]
     pub fn materialization_batch(&self) -> Vec<NewBlock> {
         match self {
-            Self::Deliverable(records) => records
-                .iter()
-                .map(|record| {
-                    NewBlock::visible(BlockPayload::Text {
-                        role: Role::User,
-                        content: record.content.clone(),
-                        queued_from: Some(BlockRef::Stored(record.block_id)),
-                    })
-                })
-                .collect(),
+            Self::Deliverable(records) => {
+                let mut batch = Vec::new();
+                for record in records {
+                    let queued_from = Some(BlockRef::Stored(record.block_id));
+                    for attachment in &record.attachments {
+                        batch.push(NewBlock::visible(BlockPayload::Attachment {
+                            role: Role::User,
+                            attachment: attachment.clone(),
+                            queued_from,
+                        }));
+                    }
+                    if !record.content.trim().is_empty() || record.attachments.is_empty() {
+                        batch.push(NewBlock::visible(BlockPayload::Text {
+                            role: Role::User,
+                            content: record.content.clone(),
+                            queued_from,
+                        }));
+                    }
+                }
+                batch
+            }
             Self::Parked { .. } => Vec::new(),
         }
     }
 
     #[must_use]
-    pub fn stop_batch(&self) -> (Vec<NewBlock>, Vec<String>) {
+    pub fn stop_batch(&self) -> (Vec<NewBlock>, Vec<DemotedQueuedMessage>) {
         let records = self.records();
         let mut batch = Vec::with_capacity(records.len() + 1);
         let mut demoted_messages = Vec::with_capacity(records.len());
@@ -68,7 +82,12 @@ impl QueuedState {
             batch.push(NewBlock::hidden(BlockPayload::QueuedRemoved {
                 queued_block_id: BlockRef::Stored(record.block_id),
             }));
-            demoted_messages.push(record.content.clone());
+            if !record.content.trim().is_empty() || !record.attachments.is_empty() {
+                demoted_messages.push(DemotedQueuedMessage {
+                    content: record.content.clone(),
+                    attachments: record.attachments.clone(),
+                });
+            }
         }
         batch.push(NewBlock::visible(BlockPayload::Status {
             kind: StatusKind::Interrupted { detail: None },
@@ -118,9 +137,13 @@ fn active_queued_records(own: &[&Block]) -> Vec<QueuedRecord> {
     own.iter()
         .filter(|block| !resolved.contains(&block.id))
         .filter_map(|block| match &block.payload {
-            BlockPayload::QueuedUserMessage { content } => Some(QueuedRecord {
+            BlockPayload::QueuedUserMessage {
+                content,
+                attachments,
+            } => Some(QueuedRecord {
                 block_id: block.id,
                 content: content.clone(),
+                attachments: attachments.clone(),
             }),
             _ => None,
         })
@@ -141,6 +164,9 @@ fn unresumed_interrupt_in_own(own: &[&Block], active: &[QueuedRecord]) -> Option
             && matches!(
                 block.payload,
                 BlockPayload::Text {
+                    role: Role::User,
+                    ..
+                } | BlockPayload::Attachment {
                     role: Role::User,
                     ..
                 }

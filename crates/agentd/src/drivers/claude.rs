@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::path::Path;
 
 use beamshift_agent_protocol::{
     AgentdToHost, CompactionReason, DiscoveredModel, HarnessTurnEvent, StartSessionSpec,
@@ -18,6 +19,9 @@ use crate::child_io::ChildProcess;
 use crate::driver::{
     BoxFuture, DriverError, HarnessDriver, LiveSessionHandle, SessionCommand, StartedSession,
     TurnRequest, emit_event, reply_oneshot,
+};
+use crate::drivers::attachments::{
+    PreparedTurnAttachments, compose_turn_text, prepare_turn_attachments,
 };
 use crate::drivers::{
     parse_effort_token, pick_preferred_effort, resolve_harness_program, resolve_mcp_config_path,
@@ -86,14 +90,46 @@ struct UserMessageOut {
 #[derive(Serialize)]
 struct UserMessagePayload {
     role: &'static str,
-    content: Vec<UserTextBlock>,
+    content: Vec<UserContentBlock>,
 }
 
 #[derive(Serialize)]
-struct UserTextBlock {
+#[serde(tag = "type", rename_all = "snake_case")]
+enum UserContentBlock {
+    Text { text: String },
+    Image { source: ClaudeImageSource },
+}
+
+#[derive(Serialize)]
+struct ClaudeImageSource {
     #[serde(rename = "type")]
     kind: &'static str,
-    text: String,
+    media_type: String,
+    data: String,
+}
+
+fn build_user_message(prompt: &str, prepared: PreparedTurnAttachments) -> UserMessageOut {
+    let text = compose_turn_text(prompt, &prepared);
+    let mut content = Vec::with_capacity(prepared.images.len() + 1);
+    for img in prepared.images {
+        content.push(UserContentBlock::Image {
+            source: ClaudeImageSource {
+                kind: "base64",
+                media_type: img.media_type,
+                data: img.data_base64,
+            },
+        });
+    }
+    if !text.is_empty() || content.is_empty() {
+        content.push(UserContentBlock::Text { text });
+    }
+    UserMessageOut {
+        kind: "user",
+        message: UserMessagePayload {
+            role: "user",
+            content,
+        },
+    }
 }
 
 #[derive(Deserialize)]
@@ -891,16 +927,9 @@ impl ClaudeSessionActor {
             self.spec.model = model;
         }
 
-        let user_msg = UserMessageOut {
-            kind: "user",
-            message: UserMessagePayload {
-                role: "user",
-                content: vec![UserTextBlock {
-                    kind: "text",
-                    text: request.prompt,
-                }],
-            },
-        };
+        let prepared =
+            prepare_turn_attachments(Path::new(&self.spec.cwd), &request.attachments, true).await;
+        let user_msg = build_user_message(&request.prompt, prepared);
         self.child.send_json(&user_msg)?;
         self.active_turn = Some(ActiveClaudeTurn {
             turn_id: request.turn_id,
@@ -1028,10 +1057,7 @@ impl ClaudeSessionActor {
             kind: "user",
             message: UserMessagePayload {
                 role: "user",
-                content: vec![UserTextBlock {
-                    kind: "text",
-                    text: prompt,
-                }],
+                content: vec![UserContentBlock::Text { text: prompt }],
             },
         };
         self.child.send_json(&user_msg)?;
@@ -1527,6 +1553,72 @@ mod tests {
         )?;
         emit_claude_compaction_event(&incoming, None, &tx);
         assert!(drain_turn_events(&mut rx).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn user_message_serializes_multimodal_images_and_fallbacks_cleanly()
+    -> Result<(), std::io::Error> {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        use crate::drivers::attachments::prepare_turn_attachments;
+        use crate::drivers::attachments::test_fixtures::AttachmentTestWorkspace;
+
+        use super::build_user_message;
+
+        let ws = AttachmentTestWorkspace::create("cc-wire")?;
+        let prepared_img =
+            prepare_turn_attachments(&ws.cwd, std::slice::from_ref(&ws.png_att), true).await;
+
+        let with_text =
+            serde_json::to_value(build_user_message("inspect this", prepared_img.clone()))
+                .map_err(std::io::Error::other)?;
+        assert_eq!(with_text["type"], "user");
+        assert_eq!(with_text["message"]["role"], "user");
+        assert_eq!(
+            with_text["message"]["content"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(with_text["message"]["content"][0]["type"], "image");
+        assert_eq!(
+            with_text["message"]["content"][0]["source"]["type"],
+            "base64"
+        );
+        assert_eq!(
+            with_text["message"]["content"][0]["source"]["media_type"],
+            "image/png"
+        );
+        assert_eq!(
+            with_text["message"]["content"][0]["source"]["data"],
+            STANDARD.encode(&ws.png_bytes)
+        );
+        assert_eq!(with_text["message"]["content"][1]["type"], "text");
+        assert_eq!(with_text["message"]["content"][1]["text"], "inspect this");
+
+        let image_only = serde_json::to_value(build_user_message("", prepared_img))
+            .map_err(std::io::Error::other)?;
+        assert_eq!(
+            image_only["message"]["content"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(image_only["message"]["content"][0]["type"], "image");
+
+        let prepared_fallback =
+            prepare_turn_attachments(&ws.cwd, &ws.fallback_attachments(), true).await;
+        let fallback_json = serde_json::to_value(build_user_message("", prepared_fallback))
+            .map_err(std::io::Error::other)?;
+        assert_eq!(
+            fallback_json["message"]["content"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(fallback_json["message"]["content"][0]["type"], "text");
+        let fallback_text = fallback_json["message"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(fallback_text.contains("spec.pdf"));
+        assert!(fallback_text.contains("link.png"));
+        assert!(fallback_text.contains("huge.png"));
         Ok(())
     }
 }

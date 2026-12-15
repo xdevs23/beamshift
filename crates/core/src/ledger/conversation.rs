@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::attachment::StoredAttachment;
 use crate::ledger::block::{BlockId, NewBlock};
 use crate::project::ProjectId;
 
@@ -37,9 +38,15 @@ pub struct Conversation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DemotedQueuedMessage {
+    pub content: String,
+    pub attachments: Vec<StoredAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MovedConversation {
     pub conversation: Conversation,
-    pub demoted_messages: Vec<String>,
+    pub demoted_messages: Vec<DemotedQueuedMessage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

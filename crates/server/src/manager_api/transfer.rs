@@ -3,24 +3,27 @@
 #[cfg(test)]
 mod tests;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use beamshift_contracts::{
-    ManagerTransferModeWire, TransferManagerConversationRequest,
+    ManagerAttachmentUploadResponse, ManagerTransferModeWire, TransferManagerConversationRequest,
     TransferManagerConversationResponse,
 };
 use beamshift_core::change::ChangeTopic;
-use beamshift_core::ledger::{Conversation, ConversationId, LedgerStore};
+use beamshift_core::ledger::{Conversation, ConversationId, DemotedQueuedMessage, LedgerStore};
 use beamshift_core::project::ProjectId;
 use beamshift_store::SqliteStore;
 use tokio::sync::Mutex;
+use tokio::task;
 use tracing::{error, warn};
 
 use super::{ManagerApiError, ensure_project_exists, load_project_conversation, run_storage};
 use crate::bus::ChangeHub;
+use crate::manager_attachments::ManagerAttachmentStore;
 use crate::manager_records::conversation_to_dto;
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::{ConversationDirScope, ManagerVmPool};
@@ -45,6 +48,7 @@ pub(super) struct TransferRuntime<'a> {
     pub(super) store: &'a Arc<SqliteStore>,
     pub(super) manager_runner: &'a Arc<ManagerRunner>,
     pub(super) manager_vms: &'a Arc<ManagerVmPool>,
+    pub(super) manager_attachments: &'a Arc<ManagerAttachmentStore>,
     pub(super) bus: &'a ChangeHub,
     pub(super) project_lifecycle_lock: &'a Arc<Mutex<()>>,
 }
@@ -60,6 +64,7 @@ pub(super) struct TransferOutcome {
     pub(super) status: StatusCode,
     pub(super) conversation: Conversation,
     pub(super) demoted_messages: Vec<String>,
+    pub(super) demoted_attachments: Vec<ManagerAttachmentUploadResponse>,
 }
 
 pub async fn transfer_conversation(
@@ -71,6 +76,7 @@ pub async fn transfer_conversation(
         store: &context.store,
         manager_runner: &context.manager_runner,
         manager_vms: &context.manager_vms,
+        manager_attachments: &context.manager_attachments,
         bus: &context.bus,
         project_lifecycle_lock: &context.project_lifecycle_lock,
     };
@@ -86,6 +92,7 @@ pub async fn transfer_conversation(
         Json(TransferManagerConversationResponse {
             conversation: conversation_to_dto(outcome.conversation),
             demoted_messages: outcome.demoted_messages,
+            demoted_attachments: outcome.demoted_attachments,
         }),
     ))
 }
@@ -141,6 +148,7 @@ async fn move_project_conversation_runtime(
     let store = Arc::clone(runtime.store);
     let manager_vms = Arc::clone(runtime.manager_vms);
     let runner_for_cleanup = Arc::clone(runtime.manager_runner);
+    let move_target_project_id = target_project_id.clone();
     let moved = runtime
         .manager_runner
         .stop_conversations_and_commit(&[validated_conv_id], || async move {
@@ -151,7 +159,11 @@ async fn move_project_conversation_runtime(
             }
             let moved = run_storage(&store, move |store| {
                 store
-                    .move_conversation(&source_project_id, validated_conv_id, &target_project_id)
+                    .move_conversation(
+                        &source_project_id,
+                        validated_conv_id,
+                        &move_target_project_id,
+                    )
                     .map_err(|err| ManagerApiError::from_store(&err))
             })
             .await?;
@@ -171,11 +183,21 @@ async fn move_project_conversation_runtime(
         })
         .await?;
 
+    let workspace_dir = runtime.manager_vms.workspace_dir(validated_conv_id);
+    let (demoted_messages, demoted_attachments) = restage_demoted_messages(
+        runtime.manager_attachments,
+        &target_project_id,
+        workspace_dir,
+        moved.demoted_messages,
+    )
+    .await;
+
     runtime.bus.push(ChangeTopic::Ledger);
     Ok(TransferOutcome {
         status: StatusCode::OK,
         conversation: moved.conversation,
-        demoted_messages: moved.demoted_messages,
+        demoted_messages,
+        demoted_attachments,
     })
 }
 
@@ -221,7 +243,13 @@ async fn fork_project_conversation_runtime(
             %err,
             "failed to copy manager conversation attachments after fork; rolling back fork"
         );
-        rollback_failed_fork(runtime, &target_project_id, forked.id).await;
+        rollback_failed_fork(
+            runtime.store,
+            runtime.manager_vms,
+            &target_project_id,
+            forked.id,
+        )
+        .await;
         return Err(ManagerApiError::AttachmentCopyFailed);
     }
 
@@ -230,16 +258,17 @@ async fn fork_project_conversation_runtime(
         status: StatusCode::CREATED,
         conversation: forked,
         demoted_messages: Vec::new(),
+        demoted_attachments: Vec::new(),
     })
 }
 
-async fn rollback_failed_fork(
-    runtime: &TransferRuntime<'_>,
+pub(crate) async fn rollback_failed_fork(
+    store: &Arc<SqliteStore>,
+    manager_vms: &Arc<ManagerVmPool>,
     target_project_id: &ProjectId,
     forked_id: ConversationId,
 ) {
-    if let Err(err) = runtime
-        .manager_vms
+    if let Err(err) = manager_vms
         .remove_conversation_dirs(forked_id, ConversationDirScope::All)
         .await
     {
@@ -250,7 +279,7 @@ async fn rollback_failed_fork(
         );
     }
     let project_id = target_project_id.clone();
-    if let Err(err) = run_storage(runtime.store, move |store| {
+    if let Err(err) = run_storage(store, move |store| {
         store
             .delete_conversation(&project_id, forked_id)
             .map(|_| ())
@@ -264,4 +293,55 @@ async fn rollback_failed_fork(
             "failed to delete forked conversation row while rolling back failed fork"
         );
     }
+}
+
+pub(super) async fn restage_demoted_messages(
+    manager_attachments: &Arc<ManagerAttachmentStore>,
+    project_id: &ProjectId,
+    workspace_dir: PathBuf,
+    demoted: Vec<DemotedQueuedMessage>,
+) -> (Vec<String>, Vec<ManagerAttachmentUploadResponse>) {
+    let mut texts = Vec::with_capacity(demoted.len());
+    let mut to_restage = Vec::new();
+    for entry in demoted {
+        if !entry.content.trim().is_empty() {
+            texts.push(entry.content);
+        }
+        to_restage.extend(entry.attachments);
+    }
+    if to_restage.is_empty() {
+        return (texts, Vec::new());
+    }
+    let attachments = Arc::clone(manager_attachments);
+    let pid = project_id.clone();
+    let restaged = match task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(to_restage.len());
+        for att in &to_restage {
+            match attachments.restage_from_workspace(&pid, &workspace_dir, att) {
+                Ok(staged) => out.push(ManagerAttachmentUploadResponse {
+                    id: staged.id,
+                    name: staged.name,
+                    size_bytes: staged.size_bytes,
+                }),
+                Err(err) => {
+                    warn!(
+                        project_id = pid.as_str(),
+                        storage_name = %att.storage_name,
+                        %err,
+                        "failed to restage demoted queued attachment back to composer"
+                    );
+                }
+            }
+        }
+        out
+    })
+    .await
+    {
+        Ok(restaged) => restaged,
+        Err(err) => {
+            warn!(%err, "demoted attachment restage task failed");
+            Vec::new()
+        }
+    };
+    (texts, restaged)
 }

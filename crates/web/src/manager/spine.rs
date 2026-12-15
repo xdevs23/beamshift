@@ -3,9 +3,10 @@
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason,
-    ManagerHarnessId, ManagerRole, ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind,
-    ManagerStreamingTailDto, ManagerToolCategory, ManagerToolKind, first_non_empty_line,
+    AttachmentBlockDto, ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto,
+    ManagerCompactionReason, ManagerHarnessId, ManagerRole, ManagerRunStatusDto, ManagerStatusKind,
+    ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory, ManagerToolKind,
+    first_non_empty_line,
 };
 use leptos::html::Textarea;
 use leptos::prelude::*;
@@ -14,12 +15,14 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
+use crate::attachment_blocks::AttachmentBlockList;
 use crate::clipboard::write_text_to_clipboard;
 use crate::icons::{
     IconAlertCircle, IconArrowRight, IconBrain, IconCheck, IconChevronRight, IconCopy, IconGitFork,
     IconLayers, IconMessageSquare, IconPencil, IconShield, IconStop,
 };
 use crate::manager::COPY_FEEDBACK_MS;
+use crate::manager::attachments::manager_conversation_attachments_base_url;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
 use crate::manager::exploration::ExplorationGroupRow;
 use crate::manager::tool_view::{
@@ -70,6 +73,9 @@ enum TurnItem {
         block_id: i64,
         prev_block_id: Option<i64>,
         content: String,
+        attachments: Vec<AttachmentBlockDto>,
+        has_text: bool,
+        queued_from: Option<i64>,
     },
     Assistant {
         key: String,
@@ -147,9 +153,15 @@ pub fn ManagerThreadView(
     run_status: Memo<Option<ManagerRunStatusDto>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    conversation_id: Memo<Option<i64>>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
 ) -> impl IntoView {
+    let attachment_base_url = Memo::new(move |_| {
+        let pid = project_id.get();
+        let cid = conversation_id.get()?;
+        (!pid.is_empty()).then(|| manager_conversation_attachments_base_url(&pid, cid))
+    });
     let turns = Memo::new(move |_| {
         blocks.with(|block_list| streaming_tails.with(|tails| build_turns(block_list, tails)))
     });
@@ -171,6 +183,7 @@ pub fn ManagerThreadView(
                     run_status=run_status
                     project_id=project_id
                     project_root=project_root
+                    attachment_base_url=attachment_base_url
                     ui=ui
                     callbacks=callbacks
                 />
@@ -245,6 +258,7 @@ fn KeyedTurnSlot(
     run_status: Memo<Option<ManagerRunStatusDto>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    attachment_base_url: Memo<Option<String>>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
 ) -> impl IntoView {
@@ -274,14 +288,17 @@ fn KeyedTurnSlot(
                     block_id,
                     prev_block_id,
                     content,
+                    attachments,
                     ..
                 } => view! {
                     <UserMessageItem
                         block_id=block_id
                         prev_block_id=prev_block_id
                         content=content
+                        attachments=attachments
                         project_id=project_id
                         project_root=project_root
+                        attachment_base_url=attachment_base_url
                         ui=ui
                         callbacks=callbacks
                     />
@@ -483,12 +500,15 @@ fn UserMessageItem(
     block_id: i64,
     prev_block_id: Option<i64>,
     content: String,
+    attachments: Vec<AttachmentBlockDto>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    attachment_base_url: Memo<Option<String>>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
 ) -> impl IntoView {
     let original = StoredValue::new(content);
+    let stored_attachments = StoredValue::new(attachments);
     let is_editing = Memo::new(move |_| {
         ui.editing
             .with(|state| state.as_ref().is_some_and(|(id, _)| *id == block_id))
@@ -496,7 +516,7 @@ fn UserMessageItem(
     let fork_open = Memo::new(move |_| ui.fork_menu_block.get() == Some(block_id));
 
     view! {
-        <div class="group self-end max-w-[78%] max-md:max-w-[88%] flex flex-col items-end gap-1 min-w-0">
+        <div class="group self-end max-w-[78%] max-md:max-w-[88%] flex flex-col items-end gap-1.5 min-w-0">
             <Show
                 when=move || is_editing.get()
                 fallback=move || {
@@ -504,8 +524,10 @@ fn UserMessageItem(
                         <UserBubbleDisplay
                             block_id=block_id
                             original=original
+                            attachments=stored_attachments
                             project_id=project_id
                             project_root=project_root
+                            attachment_base_url=attachment_base_url
                             fork_open=fork_open
                             ui=ui
                             callbacks=callbacks
@@ -528,8 +550,58 @@ fn UserMessageItem(
 fn UserBubbleDisplay(
     block_id: i64,
     original: StoredValue<String>,
+    attachments: StoredValue<Vec<AttachmentBlockDto>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    attachment_base_url: Memo<Option<String>>,
+    fork_open: Memo<bool>,
+    ui: SpineUiState,
+    callbacks: SpineCallbacks,
+) -> impl IntoView {
+    let attachment_list = attachments.get_value();
+    let has_attachments = !attachment_list.is_empty();
+    let has_text = original.with_value(|raw| !raw.trim().is_empty());
+
+    view! {
+        {has_attachments.then(|| view! {
+            <AttachmentBlockList
+                attachments=attachment_list
+                base_url=attachment_base_url
+                align_end=true
+            />
+        })}
+        {has_text.then(|| view! {
+            <div class="px-4 py-[11px] rounded-[18px] rounded-br-[6px] bg-surface shadow-[inset_0_0_0_1px_var(--border-strong)] max-w-full min-w-0">
+                {move || {
+                    let pid = project_id.get();
+                    let root = project_root.get();
+                    original.with_value(|raw| {
+                        render_markdown(
+                            raw,
+                            &pid,
+                            &root,
+                            "text-[14px] leading-[1.6] text-text-strong gap-2 [&_p]:leading-[1.7]",
+                        )
+                    })
+                }}
+            </div>
+        })}
+        <UserBubbleActions
+            block_id=block_id
+            original=original
+            has_text=has_text
+            fork_open=fork_open
+            ui=ui
+            callbacks=callbacks
+        />
+    }
+}
+
+#[component]
+fn UserBubbleActions(
+    block_id: i64,
+    original: StoredValue<String>,
+    has_text: bool,
     fork_open: Memo<bool>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
@@ -543,33 +615,21 @@ fn UserBubbleDisplay(
     };
 
     view! {
-        <div class="px-4 py-[11px] rounded-[18px] rounded-br-[6px] bg-surface shadow-[inset_0_0_0_1px_var(--border-strong)] max-w-full min-w-0">
-            {move || {
-                let pid = project_id.get();
-                let root = project_root.get();
-                original.with_value(|raw| {
-                    render_markdown(
-                        raw,
-                        &pid,
-                        &root,
-                        "text-[14px] leading-[1.6] text-text-strong gap-2 [&_p]:leading-[1.7]",
-                    )
-                })
-            }}
-        </div>
         <div class=acts_cls on:click=move |event| event.stop_propagation()>
-            <button
-                type="button"
-                aria-label="Edit message"
-                title="Edit message"
-                class="w-7 h-7 rounded-[8px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
-                on:click=move |_| {
-                    ui.fork_menu_block.set(None);
-                    ui.editing.set(Some((block_id, original.get_value())));
-                }
-            >
-                <IconPencil class="!w-3.5 !h-3.5" />
-            </button>
+            {has_text.then(|| view! {
+                <button
+                    type="button"
+                    aria-label="Edit message"
+                    title="Edit message"
+                    class="w-7 h-7 rounded-[8px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
+                    on:click=move |_| {
+                        ui.fork_menu_block.set(None);
+                        ui.editing.set(Some((block_id, original.get_value())));
+                    }
+                >
+                    <IconPencil class="!w-3.5 !h-3.5" />
+                </button>
+            })}
             <button
                 type="button"
                 aria-label="Fork conversation"
@@ -1249,6 +1309,75 @@ impl TurnBuilder {
         self.turns.push(item);
     }
 
+    fn push_user_attachment(
+        &mut self,
+        block_id: i64,
+        prev_block_id: Option<i64>,
+        attachment: AttachmentBlockDto,
+        queued_from: Option<i64>,
+    ) {
+        self.flush_assistant();
+        if let Some(TurnItem::User {
+            block_id: turn_block_id,
+            attachments,
+            has_text,
+            queued_from: turn_queued_from,
+            ..
+        }) = self.turns.last_mut()
+            && !*has_text
+            && *turn_queued_from == queued_from
+        {
+            *turn_block_id = block_id;
+            attachments.push(attachment);
+            return;
+        }
+        self.turns.push(TurnItem::User {
+            key: format!("u-{block_id}"),
+            block_id,
+            prev_block_id,
+            content: String::new(),
+            attachments: vec![attachment],
+            has_text: false,
+            queued_from,
+        });
+    }
+
+    fn push_user_text(
+        &mut self,
+        block_id: i64,
+        prev_block_id: Option<i64>,
+        content: String,
+        queued_from: Option<i64>,
+    ) {
+        self.flush_assistant();
+        if let Some(TurnItem::User {
+            block_id: turn_block_id,
+            prev_block_id: turn_prev_block_id,
+            content: turn_content,
+            has_text,
+            queued_from: turn_queued_from,
+            ..
+        }) = self.turns.last_mut()
+            && !*has_text
+            && *turn_queued_from == queued_from
+        {
+            *turn_block_id = block_id;
+            *turn_prev_block_id = prev_block_id;
+            *turn_content = content;
+            *has_text = true;
+            return;
+        }
+        self.turns.push(TurnItem::User {
+            key: format!("u-{block_id}"),
+            block_id,
+            prev_block_id,
+            content,
+            attachments: Vec::new(),
+            has_text: true,
+            queued_from,
+        });
+    }
+
     fn push_block(
         &mut self,
         block: &ManagerBlockDto,
@@ -1256,16 +1385,23 @@ impl TurnBuilder {
         index: &BlockOutcomeIndex,
     ) {
         match &block.payload {
+            ManagerBlockPayloadDto::Attachment {
+                role: ManagerRole::User,
+                attachment,
+                queued_from,
+            } => {
+                self.push_user_attachment(
+                    block.id,
+                    prev_block_id,
+                    attachment.clone(),
+                    *queued_from,
+                );
+            }
             ManagerBlockPayloadDto::Text {
                 role: ManagerRole::User,
                 content,
-                ..
-            } => self.push_boundary(TurnItem::User {
-                key: format!("u-{}", block.id),
-                block_id: block.id,
-                prev_block_id,
-                content: content.clone(),
-            }),
+                queued_from,
+            } => self.push_user_text(block.id, prev_block_id, content.clone(), *queued_from),
             ManagerBlockPayloadDto::Compacted { reason } => {
                 self.push_boundary(TurnItem::Compacted {
                     key: format!("cp-{}", block.id),
@@ -1358,6 +1494,7 @@ impl TurnBuilder {
                 });
             }
             ManagerBlockPayloadDto::Text { .. }
+            | ManagerBlockPayloadDto::Attachment { .. }
             | ManagerBlockPayloadDto::ToolResult { .. }
             | ManagerBlockPayloadDto::ToolError { .. }
             | ManagerBlockPayloadDto::ApprovalDecision { .. }
@@ -2053,6 +2190,105 @@ mod tests {
                 )),
                 format!("Shared Model ({})", ManagerHarnessId::Cc.display_name()),
             )
+        );
+    }
+
+    fn make_attachment_block(
+        id: i64,
+        attachment: beamshift_contracts::AttachmentBlockDto,
+        queued_from: Option<i64>,
+    ) -> ManagerBlockDto {
+        ManagerBlockDto {
+            id,
+            created_at: id,
+            payload: ManagerBlockPayloadDto::Attachment {
+                role: ManagerRole::User,
+                attachment,
+                queued_from,
+            },
+        }
+    }
+
+    #[test]
+    fn groups_user_attachment_and_text_blocks_and_preserves_edit_fork_prev_block_id() {
+        use beamshift_contracts::AttachmentBlockDto;
+
+        let img = AttachmentBlockDto {
+            storage_name: String::from("shot.png"),
+            display_name: String::from("shot.png"),
+            media_type: String::from("image/png"),
+            size_bytes: 2048,
+            is_image: true,
+        };
+        let pdf = AttachmentBlockDto {
+            storage_name: String::from("spec.pdf"),
+            display_name: String::from("spec.pdf"),
+            media_type: String::from("application/pdf"),
+            size_bytes: 4096,
+            is_image: false,
+        };
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 1,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::Assistant,
+                    content: String::from("welcome"),
+                    queued_from: None,
+                },
+            },
+            make_attachment_block(2, img.clone(), None),
+            make_attachment_block(3, pdf.clone(), None),
+            ManagerBlockDto {
+                id: 4,
+                created_at: 4,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::User,
+                    content: String::from("inspect both"),
+                    queued_from: None,
+                },
+            },
+            make_attachment_block(5, img.clone(), Some(99)),
+            make_attachment_block(6, pdf.clone(), Some(100)),
+        ];
+
+        let turns = build_turns(&blocks, &[]);
+        assert_eq!(turns.len(), 4);
+        assert_eq!(
+            turns[1],
+            TurnItem::User {
+                key: String::from("u-2"),
+                block_id: 4,
+                prev_block_id: Some(3),
+                content: String::from("inspect both"),
+                attachments: vec![img.clone(), pdf.clone()],
+                has_text: true,
+                queued_from: None,
+            }
+        );
+        assert_eq!(
+            turns[2],
+            TurnItem::User {
+                key: String::from("u-5"),
+                block_id: 5,
+                prev_block_id: Some(4),
+                content: String::new(),
+                attachments: vec![img],
+                has_text: false,
+                queued_from: Some(99),
+            }
+        );
+        assert_eq!(
+            turns[3],
+            TurnItem::User {
+                key: String::from("u-6"),
+                block_id: 6,
+                prev_block_id: Some(5),
+                content: String::new(),
+                attachments: vec![pdf],
+                has_text: false,
+                queued_from: Some(100),
+            }
         );
     }
 }

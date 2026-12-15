@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use beamshift_agent_protocol::{
     AgentErrorCode, AgentdToHost, DiscoveredHarness, DiscoveredModel, HarnessDiscoveryError,
-    StartSessionSpec,
+    StartSessionSpec, TurnAttachment,
 };
 use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
 use futures_util::future::join_all;
@@ -148,6 +148,7 @@ impl Error for DriverError {
 pub struct TurnRequest {
     pub turn_id: String,
     pub prompt: String,
+    pub attachments: Vec<TurnAttachment>,
     pub model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffortLevel>,
 }

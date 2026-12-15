@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod agy;
+mod attachments;
 pub mod claude;
 pub mod pi;
 

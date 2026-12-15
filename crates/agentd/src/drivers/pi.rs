@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::path::Path;
 
 use beamshift_agent_protocol::{
     AgentdToHost, CompactionReason, DiscoveredModel, HarnessTurnEvent, StartSessionSpec,
@@ -17,6 +18,9 @@ use crate::child_io::ChildProcess;
 use crate::driver::{
     BoxFuture, DriverError, HarnessDriver, LiveSessionHandle, SessionCommand, StartedSession,
     TurnRequest, emit_event, reply_oneshot,
+};
+use crate::drivers::attachments::{
+    PreparedTurnAttachments, compose_turn_text, prepare_turn_attachments,
 };
 use crate::drivers::{pick_preferred_effort, resolve_harness_program};
 
@@ -89,6 +93,40 @@ struct PromptCommand {
     #[serde(rename = "type")]
     kind: &'static str,
     message: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    images: Vec<PiImageContent>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PiImageContent {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    data: String,
+    mime_type: String,
+}
+
+fn build_prompt_command(
+    id: String,
+    prompt: &str,
+    prepared: PreparedTurnAttachments,
+) -> PromptCommand {
+    let message = compose_turn_text(prompt, &prepared);
+    let images = prepared
+        .images
+        .into_iter()
+        .map(|img| PiImageContent {
+            kind: "image",
+            data: img.data_base64,
+            mime_type: img.media_type,
+        })
+        .collect();
+    PromptCommand {
+        id,
+        kind: "prompt",
+        message,
+        images,
+    }
 }
 
 #[derive(Serialize)]
@@ -459,6 +497,7 @@ async fn start_pi_session(
     let actor = PiSessionActor {
         child,
         events,
+        cwd: spec.cwd,
         session_id: session_id.clone(),
         current_model: spec.model,
         current_effort: spec.reasoning_effort,
@@ -489,6 +528,7 @@ struct ActivePiTurn {
 struct PiSessionActor {
     child: ChildProcess,
     events: mpsc::UnboundedSender<AgentdToHost>,
+    cwd: String,
     session_id: String,
     current_model: String,
     current_effort: ReasoningEffortLevel,
@@ -604,12 +644,10 @@ impl PiSessionActor {
             self.current_effort = effort;
         }
 
+        let prepared =
+            prepare_turn_attachments(Path::new(&self.cwd), &request.attachments, true).await;
         let prompt_rpc_id = self.alloc_rpc_id("prompt");
-        let cmd = PromptCommand {
-            id: prompt_rpc_id.clone(),
-            kind: "prompt",
-            message: request.prompt,
-        };
+        let cmd = build_prompt_command(prompt_rpc_id.clone(), &request.prompt, prepared);
         self.child.send_json(&cmd)?;
         self.active_turn = Some(ActivePiTurn {
             turn_id: request.turn_id,
@@ -1214,6 +1252,58 @@ mod tests {
         )?;
         emit_pi_compaction_event(&incoming, None, &tx);
         assert!(drain_turn_events(&mut rx).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prompt_command_serializes_multimodal_images_and_fallbacks_cleanly()
+    -> Result<(), std::io::Error> {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        use crate::drivers::attachments::prepare_turn_attachments;
+        use crate::drivers::attachments::test_fixtures::AttachmentTestWorkspace;
+
+        use super::build_prompt_command;
+
+        let ws = AttachmentTestWorkspace::create("pi-wire")?;
+        let prepared_img =
+            prepare_turn_attachments(&ws.cwd, std::slice::from_ref(&ws.png_att), true).await;
+        let with_text = serde_json::to_value(build_prompt_command(
+            String::from("p-1"),
+            "check screenshot",
+            prepared_img.clone(),
+        ))
+        .map_err(std::io::Error::other)?;
+        assert_eq!(with_text["type"], "prompt");
+        assert_eq!(with_text["message"], "check screenshot");
+        assert_eq!(with_text["images"].as_array().map(Vec::len), Some(1));
+        assert_eq!(with_text["images"][0]["type"], "image");
+        assert_eq!(with_text["images"][0]["mimeType"], "image/png");
+        assert_eq!(
+            with_text["images"][0]["data"],
+            STANDARD.encode(&ws.png_bytes)
+        );
+
+        let image_only =
+            serde_json::to_value(build_prompt_command(String::from("p-2"), "", prepared_img))
+                .map_err(std::io::Error::other)?;
+        assert_eq!(image_only["message"], "");
+        assert_eq!(image_only["images"].as_array().map(Vec::len), Some(1));
+
+        let prepared_fallback =
+            prepare_turn_attachments(&ws.cwd, &ws.fallback_attachments(), true).await;
+        let fallback_json = serde_json::to_value(build_prompt_command(
+            String::from("p-3"),
+            "",
+            prepared_fallback,
+        ))
+        .map_err(std::io::Error::other)?;
+        assert!(fallback_json.get("images").is_none());
+        let msg = fallback_json["message"].as_str().unwrap_or("");
+        assert!(msg.contains("spec.pdf"));
+        assert!(msg.contains("link.png"));
+        assert!(msg.contains("huge.png"));
         Ok(())
     }
 }

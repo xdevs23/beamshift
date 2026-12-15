@@ -51,6 +51,10 @@ impl ModelSwitchTracker {
             ManagerBlockPayloadDto::Text {
                 role: ManagerRole::User,
                 ..
+            }
+            | ManagerBlockPayloadDto::Attachment {
+                role: ManagerRole::User,
+                ..
             } => {
                 self.flush_pending(catalog_models, out);
                 false

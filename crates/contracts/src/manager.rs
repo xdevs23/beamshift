@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::attachments::AttachmentBlockDto;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagerHarnessId {
@@ -236,6 +238,12 @@ pub enum ManagerBlockPayloadDto {
         content: String,
         queued_from: Option<i64>,
     },
+    Attachment {
+        role: ManagerRole,
+        attachment: AttachmentBlockDto,
+        #[serde(default)]
+        queued_from: Option<i64>,
+    },
     Thinking {
         content: String,
     },
@@ -319,6 +327,8 @@ pub struct ManagerStreamingTailDto {
 pub struct ManagerQueuedMessageDto {
     pub block_id: i64,
     pub content: String,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentBlockDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -534,6 +544,8 @@ pub struct ForkManagerConversationResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopManagerConversationResponse {
     pub demoted_messages: Vec<String>,
+    #[serde(default)]
+    pub demoted_attachments: Vec<ManagerAttachmentUploadResponse>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -554,6 +566,8 @@ pub struct TransferManagerConversationResponse {
     pub conversation: ManagerConversationDto,
     #[serde(default)]
     pub demoted_messages: Vec<String>,
+    #[serde(default)]
+    pub demoted_attachments: Vec<ManagerAttachmentUploadResponse>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

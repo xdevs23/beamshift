@@ -14,9 +14,17 @@ impl Agency for Block {
                 role: Role::User | Role::Tool,
                 ..
             }
+            | BlockPayload::Attachment {
+                role: Role::User | Role::Tool,
+                ..
+            }
             | BlockPayload::ToolResult { .. }
             | BlockPayload::ToolError { .. } => Some(Awaiting::Model),
             BlockPayload::Text {
+                role: Role::Assistant,
+                ..
+            }
+            | BlockPayload::Attachment {
                 role: Role::Assistant,
                 ..
             }
@@ -28,6 +36,9 @@ impl Agency for Block {
                 .is_none()
                 .then_some(Awaiting::User),
             BlockPayload::Text {
+                role: Role::System, ..
+            }
+            | BlockPayload::Attachment {
                 role: Role::System, ..
             }
             | BlockPayload::Thinking { .. }
@@ -48,6 +59,9 @@ impl Agency for Block {
         matches!(
             self.payload,
             BlockPayload::Text {
+                role: Role::System,
+                ..
+            } | BlockPayload::Attachment {
                 role: Role::System,
                 ..
             } | BlockPayload::Thinking { .. }
@@ -80,6 +94,10 @@ impl Agency for Block {
     fn resolves_queued_record(&self) -> Option<BlockId> {
         match &self.payload {
             BlockPayload::Text {
+                queued_from: Some(queued_block_id),
+                ..
+            }
+            | BlockPayload::Attachment {
                 queued_from: Some(queued_block_id),
                 ..
             }
@@ -184,6 +202,7 @@ mod tests {
             3,
             BlockPayload::QueuedUserMessage {
                 content: String::from("follow up"),
+                attachments: Vec::new(),
             },
         );
         let blocks = vec![user, compacted.clone(), queued];
@@ -260,5 +279,87 @@ mod tests {
             Some(BlockId::new(2))
         );
         assert!(queued_state(&conversation, &blocks).is_parked_by_stop());
+    }
+
+    #[test]
+    fn user_attachment_block_triggers_model_turn_and_resumes_after_interrupt() {
+        use beamshift_core::attachment::StoredAttachment;
+
+        let attachment = StoredAttachment {
+            storage_name: String::from("diagram.png"),
+            display_name: String::from("diagram.png"),
+            media_type: String::from("image/png"),
+            size_bytes: 512,
+        };
+        let blocks = vec![
+            make_block(
+                1,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("first"),
+                    queued_from: None,
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::Attachment {
+                    role: Role::User,
+                    attachment: attachment.clone(),
+                    queued_from: None,
+                },
+            ),
+        ];
+        let conversation = make_conversation(3);
+
+        assert!(!blocks[2].frontier_transparent());
+        assert_eq!(blocks[2].awaiting(&blocks), Some(Awaiting::Model));
+        assert_eq!(unresumed_interrupt(&conversation, &blocks), None);
+        assert!(!send_admissible(&conversation, &blocks));
+        assert!(ratchet::evaluate(&conversation, &blocks).fires_model_turn());
+
+        let queued_only_attachment = vec![
+            make_block(
+                1,
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("ready"),
+                    queued_from: None,
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::QueuedUserMessage {
+                    content: String::new(),
+                    attachments: vec![attachment.clone()],
+                },
+            ),
+        ];
+        let conv = make_conversation(2);
+        let state = queued_state(&conv, &queued_only_attachment);
+        let batch = state.materialization_batch();
+        assert_eq!(batch.len(), 1);
+        assert!(matches!(
+            &batch[0].payload,
+            BlockPayload::Attachment {
+                role: Role::User,
+                queued_from: Some(beamshift_core::ledger::BlockRef::Stored(id)),
+                ..
+            } if *id == BlockId::new(2)
+        ));
+        let (stop_blocks, demoted) = state.stop_batch();
+        assert_eq!(stop_blocks.len(), 2);
+        assert_eq!(
+            demoted,
+            vec![beamshift_core::ledger::DemotedQueuedMessage {
+                content: String::new(),
+                attachments: vec![attachment],
+            }]
+        );
     }
 }

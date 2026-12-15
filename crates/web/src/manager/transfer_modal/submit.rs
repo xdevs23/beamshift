@@ -164,6 +164,7 @@ async fn run_transfer_flow(
             target_project_name,
             conversation: resp.conversation,
             demoted_messages: resp.demoted_messages,
+            demoted_attachments: resp.demoted_attachments,
             should_navigate: false,
         }),
         Err(err) => {

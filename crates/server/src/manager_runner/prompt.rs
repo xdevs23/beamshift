@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use beamshift_agent_protocol::TurnAttachment;
 use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
+use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role};
 use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel};
 use beamshift_core::project::{Project, ProjectSourceKind};
 use beamshift_ledger::agency::Agency;
 use tracing::{debug, warn};
 
+use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
 use crate::manager_catalog::{
     ConversationConfig, catalog_to_harness, effort_to_wire, harness_to_catalog, resolve_config,
 };
@@ -36,6 +39,7 @@ pub(super) enum SessionSeed {
 pub(super) struct TrailingUserPrompt {
     split_idx: usize,
     latest_prompt: String,
+    attachments: Vec<StoredAttachment>,
 }
 
 pub(super) fn resolve_turn_config(
@@ -195,16 +199,61 @@ pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -
 }
 
 pub(super) fn first_trailing_user_block_id(blocks: &[Block]) -> Option<BlockId> {
-    let (split_idx, _) = trailing_user_segments(blocks)?;
+    let (split_idx, _, _) = trailing_user_segments(blocks)?;
     blocks.get(split_idx).map(|block| block.id)
 }
 
 pub(super) fn extract_trailing_user_prompt(blocks: &[Block]) -> Option<TrailingUserPrompt> {
-    let (split_idx, user_segments) = trailing_user_segments(blocks)?;
+    let (split_idx, user_segments, attachments) = trailing_user_segments(blocks)?;
     Some(TrailingUserPrompt {
         split_idx,
         latest_prompt: user_segments.join("\n\n"),
+        attachments,
     })
+}
+
+pub(super) fn build_turn_attachments(
+    workspace_dir: &Path,
+    trailing: &TrailingUserPrompt,
+) -> Result<Vec<TurnAttachment>, ManagerRunnerError> {
+    let workspace_str = workspace_dir
+        .to_str()
+        .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "workspace" })?;
+    let attachments_dir = Path::new(workspace_str).join(WORKSPACE_ATTACHMENTS_DIR);
+    let mut out = Vec::with_capacity(trailing.attachments.len());
+    for attachment in &trailing.attachments {
+        if !is_single_safe_filename(&attachment.storage_name) {
+            return Err(ManagerRunnerError::InvalidAttachmentName {
+                name: attachment.storage_name.clone(),
+            });
+        }
+        let full_path = attachments_dir.join(&attachment.storage_name);
+        let path = full_path
+            .to_str()
+            .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "attachment" })?
+            .to_owned();
+        out.push(TurnAttachment {
+            path,
+            display_name: attachment.display_name.clone(),
+            media_type: attachment.media_type.clone(),
+            size_bytes: attachment.size_bytes,
+        });
+    }
+    Ok(out)
+}
+
+fn is_single_safe_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
 pub(super) fn build_turn_prompt(
@@ -219,20 +268,33 @@ pub(super) fn build_turn_prompt(
             if transcript.is_empty() {
                 return trailing.latest_prompt.clone();
             }
-            format!(
-                "Here is the prior conversation history for context:\n\n{transcript}\n\nContinue the conversation and respond to the latest user message:\n\n{}",
-                trailing.latest_prompt
-            )
+            if trailing.latest_prompt.trim().is_empty() {
+                format!("Here is the prior conversation history for context:\n\n{transcript}")
+            } else {
+                format!(
+                    "Here is the prior conversation history for context:\n\n{transcript}\n\nContinue the conversation and respond to the latest user message:\n\n{}",
+                    trailing.latest_prompt
+                )
+            }
         }
-        SessionSeed::HandoffSummary(summary) => format!(
-            "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}\n\nContinue the conversation directly and respond to the latest user message:\n\n{}",
-            trailing.latest_prompt
-        ),
+        SessionSeed::HandoffSummary(summary) => {
+            if trailing.latest_prompt.trim().is_empty() {
+                format!(
+                    "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}"
+                )
+            } else {
+                format!(
+                    "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}\n\nContinue the conversation directly and respond to the latest user message:\n\n{}",
+                    trailing.latest_prompt
+                )
+            }
+        }
     }
 }
 
-fn trailing_user_segments(blocks: &[Block]) -> Option<(usize, Vec<&str>)> {
+fn trailing_user_segments(blocks: &[Block]) -> Option<(usize, Vec<&str>, Vec<StoredAttachment>)> {
     let mut user_segments = Vec::new();
+    let mut attachments = Vec::new();
     let mut split_idx = blocks.len();
     for (index, block) in blocks.iter().enumerate().rev() {
         if block.frontier_transparent() {
@@ -247,14 +309,23 @@ fn trailing_user_segments(blocks: &[Block]) -> Option<(usize, Vec<&str>)> {
                 user_segments.push(content.as_str());
                 split_idx = index;
             }
+            BlockPayload::Attachment {
+                role: Role::User,
+                attachment,
+                ..
+            } => {
+                attachments.push(attachment.clone());
+                split_idx = index;
+            }
             _ => break,
         }
     }
-    if user_segments.is_empty() {
+    if user_segments.is_empty() && attachments.is_empty() {
         return None;
     }
     user_segments.reverse();
-    Some((split_idx, user_segments))
+    attachments.reverse();
+    Some((split_idx, user_segments, attachments))
 }
 
 fn format_prior_transcript(blocks: &[Block]) -> String {
@@ -270,6 +341,20 @@ fn format_prior_transcript(blocks: &[Block]) -> String {
                 ..
             } if !content.trim().is_empty() => {
                 parts.push(format!("User:\n{}", content.trim()));
+            }
+            BlockPayload::Attachment {
+                role: Role::User,
+                attachment,
+                ..
+            } => {
+                parts.push(format!(
+                    "User:\n[Attached file: {} ({}, {} bytes) at {}/{}]",
+                    attachment.display_name,
+                    attachment.media_type,
+                    attachment.size_bytes,
+                    WORKSPACE_ATTACHMENTS_DIR,
+                    attachment.storage_name
+                ));
             }
             BlockPayload::Text {
                 role: Role::Assistant,
@@ -538,5 +623,146 @@ mod tests {
         assert!(!prompt.contains("automatic"));
         assert!(!prompt.contains("handoff"));
         Ok(())
+    }
+
+    #[test]
+    fn extracts_trailing_user_attachments_and_projects_prior_attachment_transcript()
+    -> Result<(), &'static str> {
+        use std::path::Path;
+
+        use beamshift_core::attachment::StoredAttachment;
+        use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role};
+
+        use super::{
+            SessionSeed, build_turn_attachments, build_turn_prompt, extract_trailing_user_prompt,
+            first_trailing_user_block_id,
+        };
+
+        let earlier_att = StoredAttachment {
+            storage_name: String::from("old.pdf"),
+            display_name: String::from("old.pdf"),
+            media_type: String::from("application/pdf"),
+            size_bytes: 1024,
+        };
+        let latest_att = StoredAttachment {
+            storage_name: String::from("screen-abcd1234.png"),
+            display_name: String::from("screen.png"),
+            media_type: String::from("image/png"),
+            size_bytes: 4096,
+        };
+        let blocks = vec![
+            Block {
+                id: BlockId::new(1),
+                created_at: 1,
+                frontend_visible: true,
+                payload: BlockPayload::Attachment {
+                    role: Role::User,
+                    attachment: earlier_att,
+                    queued_from: None,
+                },
+            },
+            Block {
+                id: BlockId::new(2),
+                created_at: 2,
+                frontend_visible: true,
+                payload: BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("reviewed pdf"),
+                    queued_from: None,
+                },
+            },
+            Block {
+                id: BlockId::new(3),
+                created_at: 3,
+                frontend_visible: true,
+                payload: BlockPayload::Attachment {
+                    role: Role::User,
+                    attachment: latest_att,
+                    queued_from: None,
+                },
+            },
+        ];
+
+        assert_eq!(first_trailing_user_block_id(&blocks), Some(BlockId::new(3)));
+        let trailing =
+            extract_trailing_user_prompt(&blocks).ok_or("expected trailing user prompt")?;
+        assert_eq!(
+            build_turn_prompt(&blocks, &trailing, &SessionSeed::ContinueNative),
+            ""
+        );
+        let turn_atts = build_turn_attachments(Path::new("/workspace/conv-9"), &trailing)
+            .map_err(|_| "expected valid turn attachments")?;
+        assert_eq!(turn_atts.len(), 1);
+        assert_eq!(
+            turn_atts[0].path,
+            "/workspace/conv-9/attachments/screen-abcd1234.png"
+        );
+        assert_eq!(turn_atts[0].display_name, "screen.png");
+        assert_eq!(turn_atts[0].media_type, "image/png");
+        assert_eq!(turn_atts[0].size_bytes, 4096);
+
+        let transcript_prompt =
+            build_turn_prompt(&blocks, &trailing, &SessionSeed::PriorTranscript);
+        assert!(transcript_prompt.contains("old.pdf"));
+        assert!(transcript_prompt.contains("attachments/old.pdf"));
+        assert!(transcript_prompt.contains("reviewed pdf"));
+        assert!(!transcript_prompt.contains("screen-abcd1234.png"));
+        assert!(!transcript_prompt.contains("respond to the attached files"));
+
+        let handoff_prompt = build_turn_prompt(
+            &blocks,
+            &trailing,
+            &SessionSeed::HandoffSummary(String::from("summary text")),
+        );
+        assert!(handoff_prompt.contains("summary text"));
+        assert!(!handoff_prompt.contains("respond to the attached files"));
+        Ok(())
+    }
+
+    #[test]
+    fn build_turn_attachments_rejects_unsafe_names_and_non_utf8_workspace() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::path::Path;
+
+        use beamshift_core::attachment::StoredAttachment;
+
+        use super::super::error::ManagerRunnerError;
+        use super::{TrailingUserPrompt, build_turn_attachments};
+
+        let make_trailing = |storage_name: &str| TrailingUserPrompt {
+            split_idx: 0,
+            latest_prompt: String::new(),
+            attachments: vec![StoredAttachment {
+                storage_name: storage_name.to_owned(),
+                display_name: String::from("file.png"),
+                media_type: String::from("image/png"),
+                size_bytes: 12,
+            }],
+        };
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../secret.png",
+            "sub/file.png",
+            "sub\\file.png",
+            "bad\0.png",
+        ] {
+            let err = build_turn_attachments(Path::new("/workspace/conv-1"), &make_trailing(bad));
+            assert!(
+                matches!(err, Err(ManagerRunnerError::InvalidAttachmentName { .. })),
+                "expected InvalidAttachmentName for {bad:?}"
+            );
+        }
+
+        let non_utf8_workspace =
+            PathBuf::from(OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xFF]));
+        let err = build_turn_attachments(&non_utf8_workspace, &make_trailing("valid.png"));
+        assert!(matches!(
+            err,
+            Err(ManagerRunnerError::InvalidPathEncoding { kind: "workspace" })
+        ));
     }
 }

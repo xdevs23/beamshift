@@ -30,13 +30,14 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{Element, Event, EventTarget, Node, ResizeObserver};
 
 use crate::api::{self, ClientApiError};
+use crate::attachment_blocks::QueuedAttachmentBadges;
 use crate::client_state::{
     ManagerModelPrefs, PersistedManagerTarget, ProjectUiState, load_manager_draft,
     save_manager_draft,
 };
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote};
-use crate::manager::attachments::{ManagerAttachments, StagedSendAttachments, send_block_reason};
+use crate::manager::attachments::new_manager_attachments;
 use crate::manager::composer::{
     ComposerActions, ComposerPopover, ComposerSignals, ManagerComposer,
 };
@@ -54,6 +55,9 @@ use crate::manager::thread_switcher::ThreadSwitcherBar;
 use crate::manager::transfer_modal::{
     ConversationTransferModal, TransferCompleted, TransferModalCtx, TransferMode,
     focus_manager_post_transfer,
+};
+use crate::staged_attachments::{
+    StagedAttachmentController, StagedSendAttachments, send_block_reason,
 };
 use crate::styles::{BTN, POP_SHEET};
 use crate::url_state::{BoardItem, Stage, UrlState};
@@ -151,7 +155,7 @@ struct ResetTargets {
     set_stopping: WriteSignal<bool>,
     awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     quotes: RwSignal<Vec<String>>,
-    attachments: ManagerAttachments,
+    attachments: StagedAttachmentController,
     open_popover: RwSignal<ComposerPopover>,
     thread_menu_open: RwSignal<bool>,
     transfer_modal_conv_id: RwSignal<Option<i64>>,
@@ -262,7 +266,7 @@ impl ActionCtx {
             sending,
             awaiting_run_snapshot,
         );
-        let attachments = ManagerAttachments::new(project_id, show_toast);
+        let attachments = new_manager_attachments(project_id, show_toast);
         let composer = ComposerSignals {
             catalog,
             catalog_refreshing,
@@ -374,7 +378,7 @@ impl ActionCtx {
             self.show_toast,
         );
         setup_consent_model_fallback(self.composer.catalog, self.model, self.consent);
-        setup_project_reset(self, dictation, reset_targets);
+        setup_project_reset(self, dictation, &reset_targets);
         setup_thread_dictation_cancel(self.thread_target, self.materializer, dictation);
         setup_conversation_busy_composer_reset(
             self.composer.deleting_active,
@@ -750,8 +754,9 @@ fn try_switch_thread_target(
     true
 }
 
-fn setup_project_reset(ctx: &ActionCtx, dictation: ManagerDictation, targets: ResetTargets) {
+fn setup_project_reset(ctx: &ActionCtx, dictation: ManagerDictation, targets: &ResetTargets) {
     let ctx = *ctx;
+    let targets = *targets;
     let project_id = ctx.thread.project_id;
     let reset_effect = Effect::new(move |previous: Option<String>| {
         let pid = project_id.get();
@@ -767,7 +772,7 @@ fn setup_project_reset(ctx: &ActionCtx, dictation: ManagerDictation, targets: Re
                 had_entries
             });
             targets.quotes.set(Vec::new());
-            targets.attachments.reset_for_project_switch();
+            targets.attachments.reset_for_project_switch(&pid);
             targets.open_popover.set(ComposerPopover::None);
             targets.thread_menu_open.set(false);
             targets.transfer_modal_conv_id.set(None);
@@ -1704,6 +1709,17 @@ impl ActionCtx {
                                 dictation.shift_insert_offset(added_prefix_utf16, merged_utf16);
                             }
                         }
+                        if !resp.demoted_attachments.is_empty() {
+                            if !conv_deleted && same_project && same_conversation {
+                                composer
+                                    .attachments
+                                    .prepend_server_attachments(&pid, resp.demoted_attachments);
+                            } else {
+                                composer
+                                    .attachments
+                                    .discard_server_attachments(&pid, resp.demoted_attachments);
+                            }
+                        }
                         if same_project && !set_local_refresh.is_disposed() {
                             set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
                         }
@@ -1953,6 +1969,17 @@ fn apply_transferred_conversation(
         let merged_draft = merge_moved_draft(&existing_draft, &completed.demoted_messages);
         if !merged_draft.is_empty() {
             save_manager_draft(&target_pid, Some(target_conv_id), &merged_draft);
+        }
+        if !completed.demoted_attachments.is_empty() {
+            if completed.should_navigate {
+                ctx.composer
+                    .attachments
+                    .prepend_server_attachments(&target_pid, completed.demoted_attachments);
+            } else {
+                ctx.composer
+                    .attachments
+                    .discard_server_attachments(&target_pid, completed.demoted_attachments);
+            }
         }
         apply_deleted_conversation(
             ctx,
@@ -2846,6 +2873,11 @@ fn ScrollableThreadPane(
                             run_status=thread.run_status
                             project_id=thread.project_id
                             project_root=project_root
+                            conversation_id=Memo::new(move |_| {
+                                thread
+                                    .active_conversation
+                                    .with(|conv| conv.as_ref().map(|item| item.id))
+                            })
                             ui=spine_ui
                             callbacks=spine_callbacks
                         />
@@ -2987,9 +3019,18 @@ fn WaitingQueueStrip(
                 <For each=move || messages.get() key=|item| item.block_id let:item>
                     {
                         let block_id = item.block_id;
+                        let has_text = !item.content.trim().is_empty();
+                        let has_attachments = !item.attachments.is_empty();
                         view! {
                             <div class="flex items-center gap-2 pl-2.5 pr-1 py-1 rounded-[8px] bg-hover text-[12.5px] text-text min-w-0">
-                                <span class="flex-1 min-w-0 truncate">{item.content}</span>
+                                <div class="flex-1 min-w-0 flex flex-col gap-1">
+                                    {has_attachments.then(|| view! {
+                                        <QueuedAttachmentBadges attachments=item.attachments />
+                                    })}
+                                    {has_text.then(|| view! {
+                                        <span class="truncate">{item.content}</span>
+                                    })}
+                                </div>
                                 <button
                                     type="button"
                                     aria-label="Withdraw queued message"

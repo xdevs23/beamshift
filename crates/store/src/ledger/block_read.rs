@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 
+use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockKind, BlockPayload, ConversationId, GateOutcome,
     ReasoningEffort, RenderVersion, Role,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::StoreError;
 use crate::ledger::LedgerError;
@@ -16,8 +17,9 @@ use crate::ledger::spelling::{StoredSpelling, decode_status};
 type StoredContent = (i64, BlockPayload);
 type ContentReader = fn(&Connection, ConversationId) -> Result<Vec<StoredContent>, StoreError>;
 
-const CONTENT_READERS: [ContentReader; 14] = [
+const CONTENT_READERS: [ContentReader; 15] = [
     read_text,
+    read_attachments,
     read_thinking,
     read_tool_calls,
     read_tool_results,
@@ -32,6 +34,46 @@ const CONTENT_READERS: [ContentReader; 14] = [
     read_turn_retries,
     read_conversation_configs,
 ];
+
+pub fn find_attachment_display_name(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    storage_name: &str,
+) -> Result<Option<String>, StoreError> {
+    connection
+        .query_row(
+            "SELECT display_name FROM (
+                SELECT 0 AS source_priority, ba.block_id AS block_id, 0 AS position, ba.display_name AS display_name
+                FROM block_attachment AS ba
+                JOIN conversation_blocks AS cb ON cb.block_id = ba.block_id
+                WHERE cb.conversation_id = ?1 AND ba.storage_name = ?2
+                UNION ALL
+                SELECT 1 AS source_priority, bqa.block_id AS block_id, bqa.position AS position, bqa.display_name AS display_name
+                FROM block_queued_attachment AS bqa
+                JOIN conversation_blocks AS cb ON cb.block_id = bqa.block_id
+                JOIN conversations AS conv ON conv.id = cb.conversation_id
+                WHERE cb.conversation_id = ?1
+                  AND bqa.storage_name = ?2
+                  AND bqa.block_id > conv.inherited_block_count
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM block_queued_removed AS bqr
+                      JOIN conversation_blocks AS rcb ON rcb.block_id = bqr.block_id
+                      WHERE rcb.conversation_id = ?1
+                        AND bqr.queued_block_id = bqa.block_id
+                  )
+            )
+            ORDER BY source_priority ASC, block_id ASC, position ASC
+            LIMIT 1;",
+            params![conversation_id.as_i64(), storage_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "find conversation attachment display name",
+            source,
+        })
+}
 
 pub fn read_blocks(
     connection: &Connection,
@@ -114,6 +156,54 @@ fn read_text(
             },
         ))
     })
+    .collect()
+}
+
+fn read_attachments(
+    connection: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Vec<StoredContent>, StoreError> {
+    query_rows(
+        connection,
+        "read attachment blocks",
+        "SELECT c.block_id, c.role, c.storage_name, c.display_name, c.media_type, c.size_bytes,
+                c.queued_from_block_id
+         FROM block_attachment AS c
+         JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
+         WHERE cb.conversation_id = ?1;",
+        params![conversation_id.as_i64()],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+            ))
+        },
+    )?
+    .into_iter()
+    .map(
+        |(id, role, storage_name, display_name, media_type, raw_size, queued_from)| {
+            let size_bytes = u64::try_from(raw_size)
+                .map_err(|_| LedgerError::InvalidSizeBytes { raw: raw_size })?;
+            Ok((
+                id,
+                BlockPayload::Attachment {
+                    role: Role::parse_stored(&role)?,
+                    attachment: StoredAttachment {
+                        storage_name,
+                        display_name,
+                        media_type,
+                        size_bytes,
+                    },
+                    queued_from: queued_from.map(BlockId::new),
+                },
+            ))
+        },
+    )
     .collect()
 }
 
@@ -337,6 +427,40 @@ fn read_queued_user_messages(
     connection: &Connection,
     conversation_id: ConversationId,
 ) -> Result<Vec<StoredContent>, StoreError> {
+    let attachment_rows = query_rows(
+        connection,
+        "read queued user attachments",
+        "SELECT c.block_id, c.storage_name, c.display_name, c.media_type, c.size_bytes
+         FROM block_queued_attachment AS c
+         JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
+         WHERE cb.conversation_id = ?1
+         ORDER BY c.block_id ASC, c.position ASC;",
+        params![conversation_id.as_i64()],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        },
+    )?;
+    let mut attachments_by_block: HashMap<i64, Vec<StoredAttachment>> = HashMap::new();
+    for (block_id, storage_name, display_name, media_type, raw_size) in attachment_rows {
+        let size_bytes =
+            u64::try_from(raw_size).map_err(|_| LedgerError::InvalidSizeBytes { raw: raw_size })?;
+        attachments_by_block
+            .entry(block_id)
+            .or_default()
+            .push(StoredAttachment {
+                storage_name,
+                display_name,
+                media_type,
+                size_bytes,
+            });
+    }
+
     query_rows(
         connection,
         "read queued user message blocks",
@@ -345,15 +469,20 @@ fn read_queued_user_messages(
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
          WHERE cb.conversation_id = ?1;",
         params![conversation_id.as_i64()],
-        |row| {
-            Ok((
-                row.get(0)?,
-                BlockPayload::QueuedUserMessage {
-                    content: row.get(1)?,
-                },
-            ))
-        },
-    )
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    )?
+    .into_iter()
+    .map(|(id, content)| {
+        let attachments = attachments_by_block.remove(&id).unwrap_or_default();
+        Ok((
+            id,
+            BlockPayload::QueuedUserMessage {
+                content,
+                attachments,
+            },
+        ))
+    })
+    .collect()
 }
 
 fn read_queued_removals(

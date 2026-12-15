@@ -654,4 +654,29 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX IF NOT EXISTS idx_board_events_project_seq ON board_events(project_id, seq);",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(22),
+        name: "create_attachment_block_tables",
+        sql: "CREATE TABLE block_attachment (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            role TEXT NOT NULL,
+            storage_name TEXT NOT NULL CHECK (storage_name <> '' AND instr(storage_name, '/') = 0 AND instr(storage_name, char(92)) = 0 AND storage_name NOT IN ('.', '..')),
+            display_name TEXT NOT NULL,
+            media_type TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+            queued_from_block_id INTEGER REFERENCES blocks(id) DEFERRABLE INITIALLY DEFERRED
+        ) STRICT;
+        CREATE INDEX idx_block_attachment_storage_name ON block_attachment(storage_name);
+        CREATE TABLE block_queued_attachment (
+            block_id INTEGER NOT NULL REFERENCES block_queued_user(block_id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK (position >= 0),
+            storage_name TEXT NOT NULL CHECK (storage_name <> '' AND instr(storage_name, '/') = 0 AND instr(storage_name, char(92)) = 0 AND storage_name NOT IN ('.', '..')),
+            display_name TEXT NOT NULL,
+            media_type TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+            PRIMARY KEY (block_id, position)
+        ) STRICT;
+        CREATE INDEX idx_block_queued_attachment_storage_name ON block_queued_attachment(storage_name);",
+        disables_foreign_keys: false,
+    },
 ];

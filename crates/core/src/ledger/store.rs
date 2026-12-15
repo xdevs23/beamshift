@@ -65,6 +65,12 @@ pub trait LedgerStore: Send + Sync {
 
     fn list_blocks(&self, id: ConversationId) -> Result<Vec<Block>, Self::Error>;
 
+    fn find_conversation_attachment_display_name(
+        &self,
+        conversation_id: ConversationId,
+        storage_name: &str,
+    ) -> Result<Option<String>, Self::Error>;
+
     fn list_streaming_tails(&self, id: ConversationId) -> Result<Vec<StreamingTail>, Self::Error>;
 
     fn advance_cursor(&self, id: ConversationId, to: BlockId)

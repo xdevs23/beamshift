@@ -54,6 +54,9 @@ pub enum ManagerRunnerError {
     InvalidPathEncoding {
         kind: &'static str,
     },
+    InvalidAttachmentName {
+        name: String,
+    },
     AcquireVm {
         source: ManagerVmLeaseError,
     },
@@ -120,6 +123,9 @@ impl fmt::Display for ManagerRunnerError {
             Self::InvalidPathEncoding { kind } => {
                 write!(formatter, "Manager {kind} path is not valid UTF-8.")
             }
+            Self::InvalidAttachmentName { name } => {
+                write!(formatter, "Invalid manager attachment filename: {name}")
+            }
             Self::AcquireVm { source } => source.fmt(formatter),
             Self::Agentd { operation, source } => {
                 write!(formatter, "Manager agentd {operation} failed: {source}")
@@ -148,6 +154,7 @@ impl Error for ManagerRunnerError {
             Self::ProjectNotFound
             | Self::HarnessConsentRequired { .. }
             | Self::InvalidPathEncoding { .. }
+            | Self::InvalidAttachmentName { .. }
             | Self::Cancelled => None,
         }
     }

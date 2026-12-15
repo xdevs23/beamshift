@@ -40,7 +40,7 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
+use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker, RunTurnParams};
 use crate::bus::ChangeHub;
 use crate::manager_catalog::{filter_allowed_models, harness_to_catalog};
 use crate::manager_vm::{BootStatusSink, ManagerVmLease, ManagerVmLeaseError, ManagerVmPool};
@@ -48,8 +48,8 @@ use crate::manager_vm::{BootStatusSink, ManagerVmLease, ManagerVmLeaseError, Man
 use error::ManagerRunnerError;
 use events::CANCELLED_TOOL_ERROR;
 use prompt::{
-    ResolvedTurnConfig, build_turn_prompt, extract_trailing_user_prompt, resolve_project_dir,
-    resolve_project_git_dir, resolve_turn_config,
+    ResolvedTurnConfig, build_turn_attachments, build_turn_prompt, extract_trailing_user_prompt,
+    resolve_project_dir, resolve_project_git_dir, resolve_turn_config,
 };
 use session::native_pi_fork_source;
 
@@ -929,15 +929,19 @@ impl ManagerRunner {
         }
 
         let prompt = build_turn_prompt(&ctx.blocks, &trailing_prompt, &prepared.seed);
+        let turn_attachments = build_turn_attachments(&lease.workspace_dir, &trailing_prompt)?;
         let has_commit_session = prepared.commit_session_id.is_some();
         let event_rx = self
             .agentd
             .run_turn(
                 lease.peer_id,
                 turn_id,
-                prompt,
-                Some(config.model.clone()),
-                Some(config.effort),
+                RunTurnParams {
+                    prompt,
+                    attachments: turn_attachments,
+                    model: Some(config.model.clone()),
+                    reasoning_effort: Some(config.effort),
+                },
                 turn_cancel,
             )
             .await

@@ -18,6 +18,9 @@ use crate::driver::{
     BoxFuture, DriverError, HarnessDriver, LiveSessionHandle, SessionCommand, StartedSession,
     TurnRequest, emit_event, reply_oneshot,
 };
+use crate::drivers::attachments::{
+    PreparedTurnAttachments, compose_turn_text, prepare_turn_attachments,
+};
 use crate::drivers::{
     parse_effort_token, pick_preferred_effort, resolve_harness_program, resolve_mcp_config_path,
     sort_and_dedup_efforts,
@@ -127,6 +130,37 @@ struct ClientInfo {
 #[derive(Serialize)]
 struct EmptyObject {}
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitializeResult {
+    #[serde(default)]
+    agent_capabilities: AgentCapabilities,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentCapabilities {
+    #[serde(default)]
+    prompt_capabilities: PromptCapabilities,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptCapabilities {
+    #[serde(default)]
+    image: bool,
+}
+
+fn parse_supports_image_prompt(init_result: &Value) -> bool {
+    match serde_json::from_value::<InitializeResult>(init_result.clone()) {
+        Ok(parsed) => parsed.agent_capabilities.prompt_capabilities.image,
+        Err(err) => {
+            debug!(error = %err, "failed to parse agy initialize agentCapabilities; defaulting image support to false");
+            false
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionNewParams {
@@ -208,10 +242,44 @@ struct SessionPromptParams {
 }
 
 #[derive(Serialize)]
-struct PromptContentBlock {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    text: String,
+#[serde(tag = "type", rename_all = "snake_case")]
+enum PromptContentBlock {
+    Text {
+        text: String,
+    },
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+}
+
+fn build_session_prompt_request(
+    rpc_id: u64,
+    session_id: String,
+    prompt: &str,
+    prepared: PreparedTurnAttachments,
+) -> JsonRpcRequest<SessionPromptParams> {
+    let text = compose_turn_text(prompt, &prepared);
+    let mut prompt_blocks = Vec::with_capacity(prepared.images.len() + 1);
+    for img in prepared.images {
+        prompt_blocks.push(PromptContentBlock::Image {
+            data: img.data_base64,
+            mime_type: img.media_type,
+        });
+    }
+    if !text.is_empty() || prompt_blocks.is_empty() {
+        prompt_blocks.push(PromptContentBlock::Text { text });
+    }
+    JsonRpcRequest {
+        jsonrpc: "2.0",
+        id: rpc_id,
+        method: "session/prompt",
+        params: SessionPromptParams {
+            session_id,
+            prompt: prompt_blocks,
+        },
+    }
 }
 
 #[derive(Serialize)]
@@ -947,12 +1015,15 @@ async fn start_agy_session(
         },
         client_capabilities: EmptyObject {},
     };
-    let init_res = rpc_call(&mut child, next_rpc_id, "initialize", init_params).await;
+    let init_value = match rpc_call(&mut child, next_rpc_id, "initialize", init_params).await {
+        Ok(value) => value,
+        Err(err) => {
+            child.terminate().await;
+            return Err(err);
+        }
+    };
     next_rpc_id += 1;
-    if let Err(err) = init_res {
-        child.terminate().await;
-        return Err(err);
-    }
+    let supports_image_prompt = parse_supports_image_prompt(&init_value);
 
     let session_value = match open_or_resume_agy_session(&mut child, &spec, &mut next_rpc_id).await
     {
@@ -1004,6 +1075,7 @@ async fn start_agy_session(
         events,
         cwd: spec.cwd,
         session_id: session_id.clone(),
+        supports_image_prompt,
         current_model: spec.model,
         current_effort,
         next_rpc_id,
@@ -1137,6 +1209,7 @@ struct AgySessionActor {
     events: mpsc::UnboundedSender<AgentdToHost>,
     cwd: String,
     session_id: String,
+    supports_image_prompt: bool,
     current_model: String,
     current_effort: Option<ReasoningEffortLevel>,
     next_rpc_id: u64,
@@ -1255,19 +1328,19 @@ impl AgySessionActor {
             }
         }
 
+        let prepared = prepare_turn_attachments(
+            Path::new(&self.cwd),
+            &request.attachments,
+            self.supports_image_prompt,
+        )
+        .await;
         let prompt_rpc_id = self.alloc_rpc_id();
-        let prompt_req = JsonRpcRequest {
-            jsonrpc: "2.0",
-            id: prompt_rpc_id,
-            method: "session/prompt",
-            params: SessionPromptParams {
-                session_id: self.session_id.clone(),
-                prompt: vec![PromptContentBlock {
-                    kind: "text",
-                    text: request.prompt,
-                }],
-            },
-        };
+        let prompt_req = build_session_prompt_request(
+            prompt_rpc_id,
+            self.session_id.clone(),
+            &request.prompt,
+            prepared,
+        );
         self.child.send_json(&prompt_req)?;
         self.active_turn = Some(ActiveAgyTurn {
             turn_id: request.turn_id,
@@ -1382,10 +1455,7 @@ impl AgySessionActor {
             method: "session/prompt",
             params: SessionPromptParams {
                 session_id: compact_session_id,
-                prompt: vec![PromptContentBlock {
-                    kind: "text",
-                    text: prompt_text,
-                }],
+                prompt: vec![PromptContentBlock::Text { text: prompt_text }],
             },
         };
         self.child.send_json(&prompt_req)?;
@@ -1961,7 +2031,7 @@ fn extract_tool_output(content: Option<&Value>, raw_output: Option<&Value>) -> S
 mod tests {
     use serde_json::json;
 
-    use super::{extract_tool_output, normalize_acp_tool_call};
+    use super::{extract_tool_output, normalize_acp_tool_call, parse_supports_image_prompt};
 
     #[test]
     fn normalizes_mcp_tool_call_from_raw_input_and_unwraps_arguments() {
@@ -2191,5 +2261,111 @@ mod tests {
             Some(&json!({"url": "https://kernel.org"})),
         );
         assert_eq!(fetch_name, "web_fetch");
+    }
+
+    #[test]
+    fn parses_acp_prompt_image_capability_defaulting_to_false() {
+        assert!(!parse_supports_image_prompt(&json!({})));
+        assert!(!parse_supports_image_prompt(&json!({
+            "agentCapabilities": {}
+        })));
+        assert!(!parse_supports_image_prompt(&json!({
+            "agentCapabilities": { "promptCapabilities": { "image": false } }
+        })));
+        assert!(parse_supports_image_prompt(&json!({
+            "agentCapabilities": { "promptCapabilities": { "image": true } }
+        })));
+    }
+
+    #[tokio::test]
+    async fn session_prompt_respects_image_capability_and_serializes_wire_payloads()
+    -> Result<(), std::io::Error> {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        use crate::drivers::attachments::prepare_turn_attachments;
+        use crate::drivers::attachments::test_fixtures::AttachmentTestWorkspace;
+
+        use super::build_session_prompt_request;
+
+        let ws = AttachmentTestWorkspace::create("agy-wire")?;
+
+        let cap_false =
+            prepare_turn_attachments(&ws.cwd, std::slice::from_ref(&ws.png_att), false).await;
+        let no_img_json = serde_json::to_value(build_session_prompt_request(
+            1,
+            String::from("sess-1"),
+            "look",
+            cap_false,
+        ))
+        .map_err(std::io::Error::other)?;
+        assert_eq!(no_img_json["method"], "session/prompt");
+        assert_eq!(
+            no_img_json["params"]["prompt"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(no_img_json["params"]["prompt"][0]["type"], "text");
+        let fallback_str = no_img_json["params"]["prompt"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(fallback_str.contains("shot.png"));
+        assert!(fallback_str.ends_with("\n\nlook"));
+
+        let cap_true =
+            prepare_turn_attachments(&ws.cwd, std::slice::from_ref(&ws.png_att), true).await;
+        let with_text = serde_json::to_value(build_session_prompt_request(
+            2,
+            String::from("sess-1"),
+            "describe",
+            cap_true.clone(),
+        ))
+        .map_err(std::io::Error::other)?;
+        assert_eq!(
+            with_text["params"]["prompt"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(with_text["params"]["prompt"][0]["type"], "image");
+        assert_eq!(with_text["params"]["prompt"][0]["mimeType"], "image/png");
+        assert_eq!(
+            with_text["params"]["prompt"][0]["data"],
+            STANDARD.encode(&ws.png_bytes)
+        );
+        assert_eq!(with_text["params"]["prompt"][1]["type"], "text");
+        assert_eq!(with_text["params"]["prompt"][1]["text"], "describe");
+
+        let image_only = serde_json::to_value(build_session_prompt_request(
+            3,
+            String::from("sess-1"),
+            "",
+            cap_true,
+        ))
+        .map_err(std::io::Error::other)?;
+        assert_eq!(
+            image_only["params"]["prompt"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(image_only["params"]["prompt"][0]["type"], "image");
+
+        let prepared_fallback =
+            prepare_turn_attachments(&ws.cwd, &ws.fallback_attachments(), true).await;
+        let fallback_json = serde_json::to_value(build_session_prompt_request(
+            4,
+            String::from("sess-1"),
+            "",
+            prepared_fallback,
+        ))
+        .map_err(std::io::Error::other)?;
+        assert_eq!(
+            fallback_json["params"]["prompt"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(fallback_json["params"]["prompt"][0]["type"], "text");
+        let text = fallback_json["params"]["prompt"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(text.contains("spec.pdf"));
+        assert!(text.contains("link.png"));
+        assert!(text.contains("huge.png"));
+        Ok(())
     }
 }

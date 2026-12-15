@@ -661,6 +661,7 @@ fn dispatch_session_command(
             request_id,
             turn_id,
             prompt,
+            attachments,
             model,
             reasoning_effort,
         } => {
@@ -673,6 +674,7 @@ fn dispatch_session_command(
                     request: TurnRequest {
                         turn_id,
                         prompt,
+                        attachments,
                         model,
                         reasoning_effort,
                     },

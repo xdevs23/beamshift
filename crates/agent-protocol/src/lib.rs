@@ -166,6 +166,14 @@ pub struct StartSessionSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnAttachment {
+    pub path: String,
+    pub display_name: String,
+    pub media_type: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostToAgentd {
     DiscoverCatalog {
@@ -181,6 +189,8 @@ pub enum HostToAgentd {
         request_id: String,
         turn_id: String,
         prompt: String,
+        #[serde(default)]
+        attachments: Vec<TurnAttachment>,
         #[serde(default)]
         model: Option<String>,
         #[serde(default)]

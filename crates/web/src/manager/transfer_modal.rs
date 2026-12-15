@@ -7,7 +7,9 @@ mod submit;
 
 use std::collections::HashSet;
 
-use beamshift_contracts::{ManagerConversationDto, ManagerTransferModeWire, ProjectRecord};
+use beamshift_contracts::{
+    ManagerAttachmentUploadResponse, ManagerConversationDto, ManagerTransferModeWire, ProjectRecord,
+};
 use leptos::html::{Button, Div};
 use leptos::prelude::*;
 use web_sys::HtmlElement;
@@ -46,6 +48,7 @@ pub(super) struct TransferCompleted {
     pub target_project_name: String,
     pub conversation: ManagerConversationDto,
     pub demoted_messages: Vec<String>,
+    pub demoted_attachments: Vec<ManagerAttachmentUploadResponse>,
     pub should_navigate: bool,
 }
 

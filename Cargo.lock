@@ -349,22 +349,24 @@ dependencies = [
 name = "beamshift-agentd"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "beamshift-actor",
  "beamshift-agent-protocol",
- "beamshift-confined-fs",
  "beamshift-contracts",
+ "beamshift-harness",
+ "beamshift-harness-agy",
+ "beamshift-harness-cc",
+ "beamshift-harness-pi",
+ "beamshift-registry",
+ "beamshift-registry-build",
  "clap",
  "futures-util",
  "http",
- "nix",
  "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -442,6 +444,72 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "beamshift-harness"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "beamshift-agent-protocol",
+ "beamshift-confined-fs",
+ "beamshift-contracts",
+ "beamshift-registry",
+ "futures-util",
+ "nix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "beamshift-harness-agy"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "beamshift-agent-protocol",
+ "beamshift-contracts",
+ "beamshift-harness",
+ "beamshift-registry",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "beamshift-harness-cc"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "beamshift-agent-protocol",
+ "beamshift-contracts",
+ "beamshift-harness",
+ "beamshift-registry",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "beamshift-harness-pi"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "beamshift-agent-protocol",
+ "beamshift-contracts",
+ "beamshift-harness",
+ "beamshift-registry",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

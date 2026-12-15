@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#![forbid(unsafe_code)]
+
+mod attachments;
+mod child_io;
+mod descriptor;
+mod driver;
+mod effort;
+mod id;
+mod layer;
+mod process;
+
+pub use attachments::{
+    EncodedImageAttachment, MAX_INLINE_IMAGE_BYTES, PreparedTurnAttachments, compose_turn_text,
+    prepare_turn_attachments,
+};
+pub use child_io::ChildProcess;
+pub use descriptor::{
+    ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessEntrypoint, ImagePromptSupport,
+};
+pub use driver::{
+    BoxFuture, DriverError, DriverTurnEvent, HarnessDriver, HarnessModel, LiveSessionHandle,
+    SessionCommand, SessionStartSpec, StartedSession, TurnEventSink, TurnRequest, reply_oneshot,
+};
+pub use effort::{parse_effort_token, pick_preferred_effort, sort_and_dedup_efforts};
+pub use id::{HarnessId, InvalidHarnessId, MAX_HARNESS_ID_LEN};
+pub use layer::{DiscoveredHarnessModels, HarnessLayer, HarnessLayerError, HarnessProbeError};
+pub use process::{
+    is_descriptor_available, is_executable_available, resolve_harness_program,
+    resolve_mcp_config_path,
+};

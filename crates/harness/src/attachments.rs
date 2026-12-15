@@ -13,18 +13,18 @@ use tokio::task;
 use tracing::warn;
 
 const WORKSPACE_ATTACHMENTS_DIR: &str = "attachments";
-pub(super) const MAX_INLINE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_INLINE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct EncodedImageAttachment {
-    pub(super) media_type: String,
-    pub(super) data_base64: String,
+pub struct EncodedImageAttachment {
+    pub media_type: String,
+    pub data_base64: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct PreparedTurnAttachments {
-    pub(super) images: Vec<EncodedImageAttachment>,
-    pub(super) file_references: Vec<String>,
+pub struct PreparedTurnAttachments {
+    pub images: Vec<EncodedImageAttachment>,
+    pub file_references: Vec<String>,
 }
 
 enum InlineImageRead {
@@ -38,7 +38,7 @@ enum InlineImageRead {
     Io(io::Error),
 }
 
-pub(super) async fn prepare_turn_attachments(
+pub async fn prepare_turn_attachments(
     cwd: &Path,
     attachments: &[TurnAttachment],
     allow_inline_images: bool,
@@ -117,7 +117,7 @@ pub(super) async fn prepare_turn_attachments(
 }
 
 #[must_use]
-pub(super) fn compose_turn_text(prompt: &str, prepared: &PreparedTurnAttachments) -> String {
+pub fn compose_turn_text(prompt: &str, prepared: &PreparedTurnAttachments) -> String {
     if prepared.file_references.is_empty() {
         return prompt.to_owned();
     }
@@ -257,7 +257,7 @@ fn read_confined_inline_image_sync(cwd: &Path, file_name: &OsStr) -> InlineImage
 }
 
 #[cfg(test)]
-pub(super) mod test_fixtures {
+mod tests {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::os::unix::fs::symlink;
@@ -266,23 +266,22 @@ pub(super) mod test_fixtures {
     use beamshift_agent_protocol::TurnAttachment;
     use uuid::Uuid;
 
-    use super::MAX_INLINE_IMAGE_BYTES;
+    use super::{MAX_INLINE_IMAGE_BYTES, compose_turn_text, prepare_turn_attachments};
 
-    pub(in crate::drivers) struct AttachmentTestWorkspace {
-        pub(in crate::drivers) cwd: PathBuf,
-        pub(in crate::drivers) png_bytes: Vec<u8>,
-        pub(in crate::drivers) png_att: TurnAttachment,
-        pub(in crate::drivers) pdf_att: TurnAttachment,
-        pub(in crate::drivers) symlink_att: TurnAttachment,
-        pub(in crate::drivers) huge_att: TurnAttachment,
-        pub(in crate::drivers) missing_att: TurnAttachment,
-        pub(in crate::drivers) svg_att: TurnAttachment,
-        pub(in crate::drivers) spoofed_att: TurnAttachment,
-        pub(in crate::drivers) outside_att: TurnAttachment,
+    struct AttachmentTestWorkspace {
+        cwd: PathBuf,
+        png_att: TurnAttachment,
+        pdf_att: TurnAttachment,
+        symlink_att: TurnAttachment,
+        huge_att: TurnAttachment,
+        missing_att: TurnAttachment,
+        svg_att: TurnAttachment,
+        spoofed_att: TurnAttachment,
+        outside_att: TurnAttachment,
     }
 
     impl AttachmentTestWorkspace {
-        pub(in crate::drivers) fn create(label: &str) -> Result<Self, std::io::Error> {
+        fn create(label: &str) -> Result<Self, std::io::Error> {
             let cwd = std::env::temp_dir().join(format!("beamshift-{label}-{}", Uuid::new_v4()));
             let att_dir = cwd.join("attachments");
             fs::create_dir_all(&att_dir)?;
@@ -326,16 +325,7 @@ pub(super) mod test_fixtures {
                 spoofed_att: make_att(&spoofed_path, "spoofed.png", "image/png", 27),
                 outside_att: make_att(&outside_path, "outside.png", "image/png", png_len),
                 cwd,
-                png_bytes,
             })
-        }
-
-        pub(in crate::drivers) fn fallback_attachments(&self) -> Vec<TurnAttachment> {
-            vec![
-                self.pdf_att.clone(),
-                self.symlink_att.clone(),
-                self.huge_att.clone(),
-            ]
         }
     }
 
@@ -362,17 +352,11 @@ pub(super) mod test_fixtures {
             size_bytes,
         }
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::test_fixtures::AttachmentTestWorkspace;
-    use super::{compose_turn_text, prepare_turn_attachments};
 
     #[tokio::test]
     async fn prepares_inline_images_only_for_verified_confined_rasters_and_omits_inlined_headers()
     -> Result<(), std::io::Error> {
-        let ws = AttachmentTestWorkspace::create("agentd-att")?;
+        let ws = AttachmentTestWorkspace::create("harness-att")?;
 
         let prepared_img =
             prepare_turn_attachments(&ws.cwd, std::slice::from_ref(&ws.png_att), true).await;

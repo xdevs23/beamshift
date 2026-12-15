@@ -11,6 +11,10 @@ members = [
     "crates/clipboard-shim",
     "crates/daemon-protocol",
     "crates/guest-wire",
+    "crates/harness",
+    "crates/harness-agy",
+    "crates/harness-cc",
+    "crates/harness-pi",
     "crates/http-range",
     "crates/isolated-vm",
     "crates/ledger",
@@ -39,6 +43,10 @@ beamshift-core = { path = "crates/core" }
 beamshift-contracts = { path = "crates/contracts" }
 beamshift-daemon-protocol = { path = "crates/daemon-protocol" }
 beamshift-guest-wire = { path = "crates/guest-wire" }
+beamshift-harness = { path = "crates/harness" }
+beamshift-harness-agy = { path = "crates/harness-agy" }
+beamshift-harness-cc = { path = "crates/harness-cc" }
+beamshift-harness-pi = { path = "crates/harness-pi" }
 beamshift-http-range = { path = "crates/http-range" }
 beamshift-isolated-vm = { path = "crates/isolated-vm" }
 beamshift-ledger = { path = "crates/ledger" }

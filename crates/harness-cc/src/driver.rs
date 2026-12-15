@@ -3,11 +3,18 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
+use std::sync::Arc;
 
-use beamshift_agent_protocol::{
-    AgentdToHost, CompactionReason, DiscoveredModel, HarnessTurnEvent, StartSessionSpec,
+use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
+use beamshift_contracts::ReasoningEffortLevel;
+use beamshift_harness::{
+    BoxFuture, ChildProcess, DriverError, DriverTurnEvent, ForkSupport, HarnessCapabilities,
+    HarnessDescriptor, HarnessDriver, HarnessEntrypoint, HarnessModel, ImagePromptSupport,
+    LiveSessionHandle, PreparedTurnAttachments, SessionCommand, SessionStartSpec, StartedSession,
+    TurnEventSink, TurnRequest, compose_turn_text, parse_effort_token, pick_preferred_effort,
+    prepare_turn_attachments, reply_oneshot, resolve_harness_program, resolve_mcp_config_path,
+    sort_and_dedup_efforts,
 };
-use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
@@ -15,44 +22,77 @@ use tokio::sync::mpsc;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::child_io::ChildProcess;
-use crate::driver::{
-    BoxFuture, DriverError, HarnessDriver, LiveSessionHandle, SessionCommand, StartedSession,
-    TurnRequest, emit_event, reply_oneshot,
-};
-use crate::drivers::attachments::{
-    PreparedTurnAttachments, compose_turn_text, prepare_turn_attachments,
-};
-use crate::drivers::{
-    parse_effort_token, pick_preferred_effort, resolve_harness_program, resolve_mcp_config_path,
-    sort_and_dedup_efforts,
-};
+const CC_ENTRYPOINTS: &[HarnessEntrypoint] = &[
+    HarnessEntrypoint {
+        id: "cc",
+        label: "Claude Code",
+        flag: "--entrypoint cc",
+        package_name: None,
+    },
+    HarnessEntrypoint {
+        id: "10x",
+        label: "Claude Code 10x",
+        flag: "--entrypoint 10x",
+        package_name: Some("claude-code-10x"),
+    },
+];
 
-const CLAUDE_BIN_ENV: &str = "BEAMSHIFT_CC_BIN";
-const CLAUDE_PROGRAM: &str = "claude";
-const CLAUDE_HARNESS_NAME: &str = "cc";
+pub const CC_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
+    id: "cc",
+    display_name: "Claude Code",
+    short_label: "CC",
+    vendor: Some("Anthropic"),
+    package_name: "claude-code",
+    binary_name: "claude",
+    binary_env_var: "BEAMSHIFT_CC_BIN",
+    mcp_config_env_var: Some("BEAMSHIFT_CC_MCP_CONFIG"),
+    mcp_schema_path_prefix: None,
+    terminal_entrypoints: CC_ENTRYPOINTS,
+    accent_css_var: "--brand",
+    sort_order: 20,
+    capabilities: HarnessCapabilities {
+        fork: ForkSupport::Session {
+            session_dir_copy: false,
+        },
+        native_compact: true,
+        native_session_resume: true,
+        image_prompt_support: ImagePromptSupport::Always,
+    },
+};
 
 fn claude_program() -> OsString {
-    resolve_harness_program(CLAUDE_BIN_ENV, CLAUDE_PROGRAM)
+    resolve_harness_program(CC_DESCRIPTOR.binary_env_var, CC_DESCRIPTOR.binary_name)
 }
 
-pub struct ClaudeDriver;
+#[derive(Debug, Clone, Copy)]
+pub struct CcDriver;
 
-impl HarnessDriver for ClaudeDriver {
-    fn harness_id(&self) -> ManagerHarnessId {
-        ManagerHarnessId::Cc
+impl CcDriver {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self
+    }
+}
+
+impl HarnessDriver for CcDriver {
+    fn descriptor(&self) -> &'static HarnessDescriptor {
+        &CC_DESCRIPTOR
     }
 
-    fn discover_models(&self) -> BoxFuture<'_, Result<Vec<DiscoveredModel>, DriverError>> {
+    fn discover_models(&self) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
         Box::pin(discover_claude_models())
     }
 
     fn start_session(
         &self,
-        spec: StartSessionSpec,
-        events: mpsc::UnboundedSender<AgentdToHost>,
+        spec: SessionStartSpec,
+        events: Arc<dyn TurnEventSink>,
     ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
-        Box::pin(start_claude_session(spec, events))
+        let allow_inline_images = matches!(
+            self.descriptor().capabilities.image_prompt_support,
+            ImagePromptSupport::Always
+        );
+        Box::pin(start_claude_session(spec, events, allow_inline_images))
     }
 }
 
@@ -304,7 +344,7 @@ const fn claude_effort_arg(level: ReasoningEffortLevel) -> Option<&'static str> 
     }
 }
 
-async fn discover_claude_models() -> Result<Vec<DiscoveredModel>, DriverError> {
+async fn discover_claude_models() -> Result<Vec<HarnessModel>, DriverError> {
     let mut command = Command::new(claude_program());
     let configured = command.args([
         "-p",
@@ -315,7 +355,7 @@ async fn discover_claude_models() -> Result<Vec<DiscoveredModel>, DriverError> {
         "--verbose",
         "--no-session-persistence",
     ]);
-    let mut child = ChildProcess::spawn(CLAUDE_PROGRAM, configured, CLAUDE_HARNESS_NAME)?;
+    let mut child = ChildProcess::spawn(CC_DESCRIPTOR.binary_name, configured, CC_DESCRIPTOR.id)?;
 
     let init_id = "init-1".to_owned();
     let request = ControlRequestOut {
@@ -343,7 +383,7 @@ async fn discover_claude_models() -> Result<Vec<DiscoveredModel>, DriverError> {
     Ok(models)
 }
 
-fn map_claude_model(info: ClaudeModelInfo) -> DiscoveredModel {
+fn map_claude_model(info: ClaudeModelInfo) -> HarnessModel {
     let mut supported_efforts = Vec::new();
     if info.supports_effort {
         for raw_level in &info.supported_effort_levels {
@@ -366,10 +406,9 @@ fn map_claude_model(info: ClaudeModelInfo) -> DiscoveredModel {
     } else {
         info.display_name
     };
-    DiscoveredModel {
+    HarnessModel {
         id: info.value,
         name,
-        harness: ManagerHarnessId::Cc,
         context: None,
         default_effort,
         supported_efforts,
@@ -414,7 +453,7 @@ async fn wait_control_response(
 }
 
 fn spawn_claude_live(
-    spec: &StartSessionSpec,
+    spec: &SessionStartSpec,
     initial_session_id: Option<&str>,
     fork_session: bool,
 ) -> Result<ChildProcess, DriverError> {
@@ -441,7 +480,10 @@ fn spawn_claude_live(
         args.push("--effort".to_owned());
         args.push(effort.to_owned());
     }
-    if let Some(mcp_path) = resolve_mcp_config_path(spec.mcp_config_path.as_deref()) {
+    if let Some(mcp_path) = resolve_mcp_config_path(
+        spec.mcp_config_path.as_deref(),
+        CC_DESCRIPTOR.mcp_config_env_var,
+    ) {
         args.push("--mcp-config".to_owned());
         args.push(mcp_path);
     }
@@ -469,12 +511,13 @@ fn spawn_claude_live(
         args.push(session_id.to_owned());
     }
     let configured = command.args(args).current_dir(&spec.cwd);
-    ChildProcess::spawn(CLAUDE_PROGRAM, configured, CLAUDE_HARNESS_NAME)
+    ChildProcess::spawn(CC_DESCRIPTOR.binary_name, configured, CC_DESCRIPTOR.id)
 }
 
 async fn start_claude_session(
-    spec: StartSessionSpec,
-    events: mpsc::UnboundedSender<AgentdToHost>,
+    spec: SessionStartSpec,
+    events: Arc<dyn TurnEventSink>,
+    allow_inline_images: bool,
 ) -> Result<StartedSession, DriverError> {
     let generated_session_id = spec
         .resume_session_id
@@ -516,6 +559,7 @@ async fn start_claude_session(
         events,
         spec,
         session_id: session_id.clone(),
+        allow_inline_images,
         next_control_id: 2,
         active_turn: None,
     };
@@ -551,18 +595,14 @@ struct ActiveClaudeTurn {
 }
 
 impl ActiveClaudeTurn {
-    fn flush_all(&mut self, events: &mpsc::UnboundedSender<AgentdToHost>) {
+    fn flush_all(&mut self, events: &dyn TurnEventSink) {
         let blocks = std::mem::take(&mut self.open_blocks);
         for (_, block) in blocks {
             emit_block_end(&self.turn_id, block, events);
         }
     }
 
-    fn handle_stream_event(
-        &mut self,
-        event: ClaudeStreamEvent,
-        events: &mpsc::UnboundedSender<AgentdToHost>,
-    ) {
+    fn handle_stream_event(&mut self, event: ClaudeStreamEvent, events: &dyn TurnEventSink) {
         let index = event.index.unwrap_or(0);
         self.saw_stream_events = true;
         match event.kind.as_str() {
@@ -589,7 +629,7 @@ impl ActiveClaudeTurn {
         &mut self,
         index: usize,
         block: ClaudeContentBlock,
-        events: &mpsc::UnboundedSender<AgentdToHost>,
+        events: &dyn TurnEventSink,
     ) {
         let open = match block.kind.as_str() {
             "text" => {
@@ -671,7 +711,7 @@ impl ActiveClaudeTurn {
         &mut self,
         index: usize,
         delta: ClaudeDelta,
-        events: &mpsc::UnboundedSender<AgentdToHost>,
+        events: &dyn TurnEventSink,
     ) {
         if delta.kind == "thinking_delta" {
             if let Some(thinking) = delta.thinking {
@@ -722,12 +762,7 @@ impl ActiveClaudeTurn {
         }
     }
 
-    fn append_thinking_delta(
-        &mut self,
-        index: usize,
-        delta: &str,
-        events: &mpsc::UnboundedSender<AgentdToHost>,
-    ) {
+    fn append_thinking_delta(&mut self, index: usize, delta: &str, events: &dyn TurnEventSink) {
         if delta.is_empty() {
             return;
         }
@@ -767,21 +802,14 @@ impl ActiveClaudeTurn {
     }
 }
 
-fn emit_turn_event(
-    events: &mpsc::UnboundedSender<AgentdToHost>,
-    turn_id: &str,
-    event: HarnessTurnEvent,
-) {
-    emit_event(
-        events,
-        AgentdToHost::TurnEvent {
-            turn_id: turn_id.to_owned(),
-            event,
-        },
-    );
+fn emit_turn_event(events: &dyn TurnEventSink, turn_id: &str, event: HarnessTurnEvent) {
+    events.emit(DriverTurnEvent {
+        turn_id: turn_id.to_owned(),
+        event,
+    });
 }
 
-fn emit_block_end(turn_id: &str, block: OpenBlock, events: &mpsc::UnboundedSender<AgentdToHost>) {
+fn emit_block_end(turn_id: &str, block: OpenBlock, events: &dyn TurnEventSink) {
     let event = match block {
         OpenBlock::Text { stream_id, content } => HarnessTurnEvent::TextEnd { stream_id, content },
         OpenBlock::Thinking { stream_id, content } => {
@@ -801,20 +829,15 @@ fn emit_block_end(turn_id: &str, block: OpenBlock, events: &mpsc::UnboundedSende
             input,
         },
     };
-    emit_event(
-        events,
-        AgentdToHost::TurnEvent {
-            turn_id: turn_id.to_owned(),
-            event,
-        },
-    );
+    emit_turn_event(events, turn_id, event);
 }
 
 struct ClaudeSessionActor {
     child: ChildProcess,
-    events: mpsc::UnboundedSender<AgentdToHost>,
-    spec: StartSessionSpec,
+    events: Arc<dyn TurnEventSink>,
+    spec: SessionStartSpec,
     session_id: String,
+    allow_inline_images: bool,
     next_control_id: u64,
     active_turn: Option<ActiveClaudeTurn>,
 }
@@ -927,8 +950,12 @@ impl ClaudeSessionActor {
             self.spec.model = model;
         }
 
-        let prepared =
-            prepare_turn_attachments(Path::new(&self.spec.cwd), &request.attachments, true).await;
+        let prepared = prepare_turn_attachments(
+            Path::new(&self.spec.cwd),
+            &request.attachments,
+            self.allow_inline_images,
+        )
+        .await;
         let user_msg = build_user_message(&request.prompt, prepared);
         self.child.send_json(&user_msg)?;
         self.active_turn = Some(ActiveClaudeTurn {
@@ -978,7 +1005,7 @@ impl ClaudeSessionActor {
         }
         if target_entry_id.is_some() {
             return Err(DriverError::ForkUnsupported {
-                harness: ManagerHarnessId::Cc,
+                harness: self.spec.harness.clone(),
                 reason: "forking at a specific entry id is not supported",
             });
         }
@@ -995,7 +1022,7 @@ impl ClaudeSessionActor {
 
     async fn restart_with_spec(
         &mut self,
-        next_spec: StartSessionSpec,
+        next_spec: SessionStartSpec,
         fork_session: bool,
         turn_id: Option<&str>,
     ) -> Result<(), DriverError> {
@@ -1035,7 +1062,7 @@ impl ClaudeSessionActor {
         self.session_id.clone_from(&sid);
         if let Some(tid) = turn_id {
             emit_turn_event(
-                &self.events,
+                self.events.as_ref(),
                 tid,
                 HarnessTurnEvent::SessionUpdated { session_id: sid },
             );
@@ -1146,7 +1173,11 @@ impl ClaudeSessionActor {
 
         match incoming.kind.as_str() {
             "system" => {
-                emit_claude_compaction_event(&incoming, self.active_turn.as_mut(), &self.events);
+                emit_claude_compaction_event(
+                    &incoming,
+                    self.active_turn.as_mut(),
+                    self.events.as_ref(),
+                );
             }
             "stream_event" => {
                 if let Some(event) = incoming.event {
@@ -1177,7 +1208,7 @@ impl ClaudeSessionActor {
 
     fn handle_stream_event(&mut self, event: ClaudeStreamEvent) {
         if let Some(turn) = &mut self.active_turn {
-            turn.handle_stream_event(event, &self.events);
+            turn.handle_stream_event(event, self.events.as_ref());
         }
     }
 
@@ -1201,13 +1232,7 @@ impl ClaudeSessionActor {
             } else {
                 HarnessTurnEvent::ToolResult { call_id, content }
             };
-            emit_event(
-                &self.events,
-                AgentdToHost::TurnEvent {
-                    turn_id: turn.turn_id.clone(),
-                    event,
-                },
-            );
+            emit_turn_event(self.events.as_ref(), &turn.turn_id, event);
         }
     }
 
@@ -1223,33 +1248,27 @@ impl ClaudeSessionActor {
                 && let Some(text) = block.text
             {
                 let stream_id = format!("{}-text-{idx}", turn.turn_id);
-                emit_event(
-                    &self.events,
-                    AgentdToHost::TurnEvent {
-                        turn_id: turn.turn_id.clone(),
-                        event: HarnessTurnEvent::TextStart {
-                            stream_id: stream_id.clone(),
-                        },
+                emit_turn_event(
+                    self.events.as_ref(),
+                    &turn.turn_id,
+                    HarnessTurnEvent::TextStart {
+                        stream_id: stream_id.clone(),
                     },
                 );
-                emit_event(
-                    &self.events,
-                    AgentdToHost::TurnEvent {
-                        turn_id: turn.turn_id.clone(),
-                        event: HarnessTurnEvent::TextDelta {
-                            stream_id: stream_id.clone(),
-                            delta: text.clone(),
-                        },
+                emit_turn_event(
+                    self.events.as_ref(),
+                    &turn.turn_id,
+                    HarnessTurnEvent::TextDelta {
+                        stream_id: stream_id.clone(),
+                        delta: text.clone(),
                     },
                 );
-                emit_event(
-                    &self.events,
-                    AgentdToHost::TurnEvent {
-                        turn_id: turn.turn_id.clone(),
-                        event: HarnessTurnEvent::TextEnd {
-                            stream_id,
-                            content: text,
-                        },
+                emit_turn_event(
+                    self.events.as_ref(),
+                    &turn.turn_id,
+                    HarnessTurnEvent::TextEnd {
+                        stream_id,
+                        content: text,
                     },
                 );
             }
@@ -1266,7 +1285,7 @@ impl ClaudeSessionActor {
         let Some(mut turn) = self.active_turn.take() else {
             return;
         };
-        turn.flush_all(&self.events);
+        turn.flush_all(self.events.as_ref());
         let cancelled = turn.cancel_requested || subtype == Some("interrupted");
         let event = if is_error == Some(true) && !cancelled {
             let message = result
@@ -1277,24 +1296,16 @@ impl ClaudeSessionActor {
         } else {
             HarnessTurnEvent::TurnCompleted { cancelled }
         };
-        emit_event(
-            &self.events,
-            AgentdToHost::TurnEvent {
-                turn_id: turn.turn_id,
-                event,
-            },
-        );
+        emit_turn_event(self.events.as_ref(), &turn.turn_id, event);
     }
 
     fn fail_active_turn(&mut self, message: String) {
         if let Some(mut turn) = self.active_turn.take() {
-            turn.flush_all(&self.events);
-            emit_event(
-                &self.events,
-                AgentdToHost::TurnEvent {
-                    turn_id: turn.turn_id,
-                    event: HarnessTurnEvent::TurnFailed { message },
-                },
+            turn.flush_all(self.events.as_ref());
+            emit_turn_event(
+                self.events.as_ref(),
+                &turn.turn_id,
+                HarnessTurnEvent::TurnFailed { message },
             );
         }
     }
@@ -1339,7 +1350,7 @@ fn claude_compaction_reason(metadata: Option<&ClaudeCompactMetadata>) -> Compact
 fn emit_claude_compaction_event(
     incoming: &ClaudeIncoming,
     active_turn: Option<&mut ActiveClaudeTurn>,
-    events: &mpsc::UnboundedSender<AgentdToHost>,
+    events: &dyn TurnEventSink,
 ) {
     if incoming.kind == "system"
         && incoming.subtype.as_deref() == Some("compact_boundary")
@@ -1347,12 +1358,10 @@ fn emit_claude_compaction_event(
     {
         turn.flush_all(events);
         let reason = claude_compaction_reason(incoming.compact_metadata.as_ref());
-        emit_event(
+        emit_turn_event(
             events,
-            AgentdToHost::TurnEvent {
-                turn_id: turn.turn_id.clone(),
-                event: HarnessTurnEvent::ContextCompacted { reason },
-            },
+            &turn.turn_id,
+            HarnessTurnEvent::ContextCompacted { reason },
         );
     }
 }
@@ -1360,14 +1369,32 @@ fn emit_claude_compaction_event(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
 
-    use beamshift_agent_protocol::{AgentdToHost, CompactionReason, HarnessTurnEvent};
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent, TurnAttachment};
+    use beamshift_harness::{
+        DriverTurnEvent, MAX_INLINE_IMAGE_BYTES, TurnEventSink, prepare_turn_attachments,
+    };
     use tokio::sync::mpsc;
+    use uuid::Uuid;
 
     use super::{
         ActiveClaudeTurn, ClaudeContentBlock, ClaudeDelta, ClaudeIncoming, ClaudeStreamEvent,
-        emit_claude_compaction_event,
+        build_user_message, emit_claude_compaction_event,
     };
+
+    struct ChannelSink(mpsc::UnboundedSender<DriverTurnEvent>);
+
+    impl TurnEventSink for ChannelSink {
+        fn emit(&self, event: DriverTurnEvent) {
+            assert!(self.0.send(event).is_ok());
+        }
+    }
 
     fn new_turn() -> ActiveClaudeTurn {
         ActiveClaudeTurn {
@@ -1378,12 +1405,12 @@ mod tests {
         }
     }
 
-    fn drain_turn_events(rx: &mut mpsc::UnboundedReceiver<AgentdToHost>) -> Vec<HarnessTurnEvent> {
+    fn drain_turn_events(
+        rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>,
+    ) -> Vec<HarnessTurnEvent> {
         let mut out = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            if let AgentdToHost::TurnEvent { event, .. } = msg {
-                out.push(event);
-            }
+            out.push(msg.event);
         }
         out
     }
@@ -1441,16 +1468,81 @@ mod tests {
         }
     }
 
+    struct WireTestWorkspace {
+        cwd: PathBuf,
+        png_bytes: Vec<u8>,
+        png_att: TurnAttachment,
+        fallback_atts: Vec<TurnAttachment>,
+    }
+
+    impl WireTestWorkspace {
+        fn create() -> Result<Self, std::io::Error> {
+            let cwd = std::env::temp_dir().join(format!("beamshift-cc-wire-{}", Uuid::new_v4()));
+            let att_dir = cwd.join("attachments");
+            fs::create_dir_all(&att_dir)?;
+            let png_bytes = b"\x89PNG\r\n\x1a\npayload".to_vec();
+            let png_path = att_dir.join("shot.png");
+            fs::write(&png_path, &png_bytes)?;
+            let pdf_path = att_dir.join("spec.pdf");
+            fs::write(&pdf_path, b"%PDF-1.7\n")?;
+            let link_path = att_dir.join("link.png");
+            symlink(&png_path, &link_path)?;
+            let huge_path = att_dir.join("huge.png");
+            let mut huge_file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&huge_path)?;
+            huge_file.write_all(&png_bytes)?;
+            huge_file.set_len(MAX_INLINE_IMAGE_BYTES + 1)?;
+            drop(huge_file);
+
+            let png_len = u64::try_from(png_bytes.len()).unwrap_or(0);
+            let make = |path: &std::path::Path, name: &str, mime: &str, size: u64| TurnAttachment {
+                path: path.to_string_lossy().into_owned(),
+                display_name: name.to_owned(),
+                media_type: mime.to_owned(),
+                size_bytes: size,
+            };
+            Ok(Self {
+                png_att: make(&png_path, "shot.png", "image/png", png_len),
+                fallback_atts: vec![
+                    make(&pdf_path, "spec.pdf", "application/pdf", 9),
+                    make(&link_path, "link.png", "image/png", png_len),
+                    make(
+                        &huge_path,
+                        "huge.png",
+                        "image/png",
+                        MAX_INLINE_IMAGE_BYTES + 1,
+                    ),
+                ],
+                cwd,
+                png_bytes,
+            })
+        }
+    }
+
+    impl Drop for WireTestWorkspace {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.cwd)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed for {}: {err}", self.cwd.display());
+            }
+        }
+    }
+
     #[test]
     fn whitespace_then_content_emits_start_once_and_preserves_prefix() {
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = ChannelSink(tx);
         let mut turn = new_turn();
 
-        turn.handle_stream_event(thinking_start(0, Some("  ")), &tx);
-        turn.handle_stream_event(thinking_delta(0, "\n"), &tx);
+        turn.handle_stream_event(thinking_start(0, Some("  ")), &sink);
+        turn.handle_stream_event(thinking_delta(0, "\n"), &sink);
         assert!(drain_turn_events(&mut rx).is_empty());
 
-        turn.handle_stream_event(thinking_delta(0, "Checking"), &tx);
+        turn.handle_stream_event(thinking_delta(0, "Checking"), &sink);
         assert_eq!(
             drain_turn_events(&mut rx),
             vec![
@@ -1464,8 +1556,8 @@ mod tests {
             ]
         );
 
-        turn.handle_stream_event(thinking_delta(0, " files"), &tx);
-        turn.handle_stream_event(block_stop(0), &tx);
+        turn.handle_stream_event(thinking_delta(0, " files"), &sink);
+        turn.handle_stream_event(block_stop(0), &sink);
         assert_eq!(
             drain_turn_events(&mut rx),
             vec![
@@ -1484,15 +1576,16 @@ mod tests {
     #[test]
     fn signature_only_and_empty_thinking_blocks_emit_nothing() {
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = ChannelSink(tx);
         let mut turn = new_turn();
 
-        turn.handle_stream_event(thinking_start(0, Some("")), &tx);
-        turn.handle_stream_event(signature_delta(0), &tx);
-        turn.handle_stream_event(block_stop(0), &tx);
+        turn.handle_stream_event(thinking_start(0, Some("")), &sink);
+        turn.handle_stream_event(signature_delta(0), &sink);
+        turn.handle_stream_event(block_stop(0), &sink);
 
-        turn.handle_stream_event(thinking_start(1, None), &tx);
-        turn.handle_stream_event(thinking_delta(1, "  \t\n "), &tx);
-        turn.handle_stream_event(block_stop(1), &tx);
+        turn.handle_stream_event(thinking_start(1, None), &sink);
+        turn.handle_stream_event(thinking_delta(1, "  \t\n "), &sink);
+        turn.handle_stream_event(block_stop(1), &sink);
 
         assert!(drain_turn_events(&mut rx).is_empty());
     }
@@ -1501,10 +1594,11 @@ mod tests {
     fn compact_boundary_during_active_turn_flushes_and_emits_typed_reason()
     -> Result<(), serde_json::Error> {
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = ChannelSink(tx);
         let mut active_turn = Some(new_turn());
 
         if let Some(turn) = active_turn.as_mut() {
-            turn.handle_stream_event(thinking_start(0, Some("Working")), &tx);
+            turn.handle_stream_event(thinking_start(0, Some("Working")), &sink);
         }
 
         for line in [
@@ -1514,7 +1608,7 @@ mod tests {
             r#"{"type":"system","subtype":"init"}"#,
         ] {
             let incoming: ClaudeIncoming = serde_json::from_str(line)?;
-            emit_claude_compaction_event(&incoming, active_turn.as_mut(), &tx);
+            emit_claude_compaction_event(&incoming, active_turn.as_mut(), &sink);
         }
 
         assert_eq!(
@@ -1548,10 +1642,11 @@ mod tests {
     #[test]
     fn compact_boundary_without_active_turn_emits_nothing() -> Result<(), serde_json::Error> {
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = ChannelSink(tx);
         let incoming: ClaudeIncoming = serde_json::from_str(
             r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto"}}"#,
         )?;
-        emit_claude_compaction_event(&incoming, None, &tx);
+        emit_claude_compaction_event(&incoming, None, &sink);
         assert!(drain_turn_events(&mut rx).is_empty());
         Ok(())
     }
@@ -1559,15 +1654,7 @@ mod tests {
     #[tokio::test]
     async fn user_message_serializes_multimodal_images_and_fallbacks_cleanly()
     -> Result<(), std::io::Error> {
-        use base64::Engine;
-        use base64::engine::general_purpose::STANDARD;
-
-        use crate::drivers::attachments::prepare_turn_attachments;
-        use crate::drivers::attachments::test_fixtures::AttachmentTestWorkspace;
-
-        use super::build_user_message;
-
-        let ws = AttachmentTestWorkspace::create("cc-wire")?;
+        let ws = WireTestWorkspace::create()?;
         let prepared_img =
             prepare_turn_attachments(&ws.cwd, std::slice::from_ref(&ws.png_att), true).await;
 
@@ -1604,8 +1691,7 @@ mod tests {
         );
         assert_eq!(image_only["message"]["content"][0]["type"], "image");
 
-        let prepared_fallback =
-            prepare_turn_attachments(&ws.cwd, &ws.fallback_attachments(), true).await;
+        let prepared_fallback = prepare_turn_attachments(&ws.cwd, &ws.fallback_atts, true).await;
         let fallback_json = serde_json::to_value(build_user_message("", prepared_fallback))
             .map_err(std::io::Error::other)?;
         assert_eq!(

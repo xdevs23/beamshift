@@ -32,6 +32,10 @@
         "daemon"
         "daemon-protocol"
         "guest-wire"
+        "harness"
+        "harness-agy"
+        "harness-cc"
+        "harness-pi"
         "host-memory"
         "http-range"
         "icon-tools"
@@ -45,6 +49,8 @@
         "voice"
         "web"
       ];
+
+      harnessCrates = builtins.filter (nixpkgs.lib.hasPrefix "harness-") workspaceCrates;
 
       cleanWorkspaceArtifacts = ''
         for pkg in \
@@ -64,6 +70,10 @@
           beamshift_daemon beamshift-daemon \
           beamshift_daemon_protocol beamshift-daemon-protocol \
           beamshift_guest_wire beamshift-guest-wire \
+          beamshift_harness beamshift-harness \
+          beamshift_harness_agy beamshift-harness-agy \
+          beamshift_harness_cc beamshift-harness-cc \
+          beamshift_harness_pi beamshift-harness-pi \
           beamshift_isolated_vm beamshift-isolated-vm \
           beamshift_voice beamshift-voice \
           beamshift_server beamshift-server \
@@ -102,6 +112,7 @@
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_board_notify.rs"
         '' else if name == "agentd" then ''
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
+          printf 'fn main() {}\n' > "$out/crates/${name}/build.rs"
         '' else if name == "icon-tools" then ''
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
         '' else if name == "daemon" then ''
@@ -238,7 +249,7 @@
       agentdSrcFor = pkgs:
         let
           fs = pkgs.lib.fileset;
-          realCrates = [ "actor" "confined-fs" "contracts" "agent-protocol" "registry" "registry-build" "agentd" ];
+          realCrates = [ "actor" "confined-fs" "contracts" "agent-protocol" "registry" "registry-build" "harness" "agentd" ] ++ harnessCrates;
           realAgentdCrates = fs.toSource {
             root = ./.;
             fileset = fs.unions ([

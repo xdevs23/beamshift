@@ -1,28 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-pub mod agy;
-mod attachments;
-pub mod claude;
-pub mod pi;
-
-use std::ffi::OsString;
-use std::path::Path;
-use std::sync::Arc;
-
 use beamshift_contracts::ReasoningEffortLevel;
-
-use crate::driver::DriverRegistry;
-
-const CC_MCP_CONFIG_ENV: &str = "BEAMSHIFT_CC_MCP_CONFIG";
-
-#[must_use]
-pub fn build_default_registry() -> DriverRegistry {
-    let mut registry = DriverRegistry::new();
-    registry.register(Arc::new(claude::ClaudeDriver));
-    registry.register(Arc::new(agy::AgyDriver));
-    registry.register(Arc::new(pi::PiDriver));
-    registry
-}
 
 #[must_use]
 pub fn parse_effort_token(token: &str) -> Option<ReasoningEffortLevel> {
@@ -63,21 +41,4 @@ pub fn pick_preferred_effort(
         .first()
         .copied()
         .unwrap_or(ReasoningEffortLevel::None)
-}
-
-#[must_use]
-pub fn resolve_harness_program(env_var: &str, default_program: &'static str) -> OsString {
-    std::env::var_os(env_var)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| OsString::from(default_program))
-}
-
-#[must_use]
-pub fn resolve_mcp_config_path(explicit: Option<&str>) -> Option<String> {
-    if let Some(path) = explicit.filter(|value| !value.trim().is_empty()) {
-        return Some(path.to_owned());
-    }
-    std::env::var(CC_MCP_CONFIG_ENV)
-        .ok()
-        .filter(|path| !path.trim().is_empty() && Path::new(path).is_file())
 }

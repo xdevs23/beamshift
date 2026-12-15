@@ -11,9 +11,13 @@ use std::time::Duration;
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{
     AGENT_PROTOCOL_VERSION, AgentErrorCode, AgentdClientConfig, AgentdToHost, DiscoveredHarness,
-    HarnessDiscoveryError, HostToAgentd, StartSessionSpec,
+    DiscoveredModel, HarnessDiscoveryError, HostToAgentd, StartSessionSpec,
 };
 use beamshift_contracts::ManagerHarnessId;
+use beamshift_harness::{
+    DriverError, DriverTurnEvent, HarnessId, HarnessLayer, InvalidHarnessId, LiveSessionHandle,
+    SessionCommand, SessionStartSpec, TurnEventSink, TurnRequest,
+};
 use futures_util::{SinkExt, StreamExt};
 use http::HeaderValue;
 use http::header::AUTHORIZATION;
@@ -24,10 +28,6 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::{debug, info, warn};
-
-use crate::driver::{
-    DriverError, DriverRegistry, LiveSessionHandle, SessionCommand, TurnRequest, emit_event,
-};
 
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
@@ -92,26 +92,165 @@ impl Error for ClientError {
     }
 }
 
+struct OutboundTurnSink {
+    outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
+}
+
+impl TurnEventSink for OutboundTurnSink {
+    fn emit(&self, event: DriverTurnEvent) {
+        emit_event(
+            &self.outbound_tx,
+            AgentdToHost::TurnEvent {
+                turn_id: event.turn_id,
+                event: event.event,
+            },
+        );
+    }
+}
+
+fn emit_event(events: &mpsc::UnboundedSender<AgentdToHost>, message: AgentdToHost) {
+    if events.send(message).is_err() {
+        warn!("host outbound channel closed while emitting turn event");
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProtocolHarnessError {
+    Unknown,
+    InvalidId {
+        harness: ManagerHarnessId,
+        source: InvalidHarnessId,
+    },
+}
+
+impl fmt::Display for ProtocolHarnessError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown => formatter.write_str("unsupported harness: Unknown"),
+            Self::InvalidId { harness, source } => {
+                write!(formatter, "invalid harness id for {harness:?}: {source}")
+            }
+        }
+    }
+}
+
+impl Error for ProtocolHarnessError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Unknown => None,
+            Self::InvalidId { source, .. } => Some(source),
+        }
+    }
+}
+
+fn harness_id_from_protocol(harness: ManagerHarnessId) -> Result<HarnessId, ProtocolHarnessError> {
+    if harness == ManagerHarnessId::Unknown {
+        return Err(ProtocolHarnessError::Unknown);
+    }
+    HarnessId::parse(harness.entrypoint_id())
+        .map_err(|source| ProtocolHarnessError::InvalidId { harness, source })
+}
+
+fn harness_id_to_protocol(id: &HarnessId) -> ManagerHarnessId {
+    ManagerHarnessId::from_entrypoint_id(id.as_str()).unwrap_or(ManagerHarnessId::Unknown)
+}
+
+fn session_spec_from_protocol(
+    spec: StartSessionSpec,
+) -> Result<(ManagerHarnessId, SessionStartSpec), ProtocolHarnessError> {
+    let StartSessionSpec {
+        harness,
+        cwd,
+        session_dir,
+        resume_session_id,
+        model,
+        reasoning_effort,
+        system_prompt_append,
+        mcp_config_path,
+        disable_subagents,
+    } = spec;
+    let harness_id = harness_id_from_protocol(harness)?;
+    Ok((
+        harness,
+        SessionStartSpec {
+            harness: harness_id,
+            cwd,
+            session_dir,
+            resume_session_id,
+            model,
+            reasoning_effort,
+            system_prompt_append,
+            mcp_config_path,
+            disable_subagents,
+        },
+    ))
+}
+
+async fn discover_protocol_harnesses(
+    layer: &HarnessLayer,
+    requested: &[ManagerHarnessId],
+) -> DiscoveryOutcome {
+    let mut valid_ids = Vec::with_capacity(requested.len());
+    let mut errors = Vec::new();
+    for &proto_id in requested {
+        match harness_id_from_protocol(proto_id) {
+            Ok(harness_id) => valid_ids.push(harness_id),
+            Err(err) => errors.push(HarnessDiscoveryError {
+                harness: proto_id,
+                message: err.to_string(),
+            }),
+        }
+    }
+    let (discovered, probe_errors) = layer.discover(&valid_ids).await;
+    let harnesses = discovered
+        .into_iter()
+        .map(|entry| {
+            let proto_id = harness_id_to_protocol(&entry.id);
+            let models = entry
+                .models
+                .into_iter()
+                .map(|model| DiscoveredModel {
+                    id: model.id,
+                    name: model.name,
+                    harness: proto_id,
+                    context: model.context,
+                    default_effort: model.default_effort,
+                    supported_efforts: model.supported_efforts,
+                })
+                .collect();
+            DiscoveredHarness {
+                id: proto_id,
+                models,
+            }
+        })
+        .collect();
+    errors.extend(probe_errors.into_iter().map(|err| HarnessDiscoveryError {
+        harness: harness_id_to_protocol(&err.harness),
+        message: err.message,
+    }));
+    (harnesses, errors)
+}
+
 struct InFlightDiscovery {
     waiters: Vec<oneshot::Sender<DiscoveryOutcome>>,
     task: Option<JoinHandle<()>>,
 }
 
 struct DiscoveryCoalescer {
-    registry: Arc<DriverRegistry>,
+    layer: Arc<HarnessLayer>,
     in_flight: Arc<StdMutex<HashMap<Vec<ManagerHarnessId>, InFlightDiscovery>>>,
 }
 
 impl DiscoveryCoalescer {
-    fn new(registry: Arc<DriverRegistry>) -> Self {
+    fn new(layer: Arc<HarnessLayer>) -> Self {
         Self {
-            registry,
+            layer,
             in_flight: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
     async fn discover(&self, requested: Vec<ManagerHarnessId>) -> Option<DiscoveryOutcome> {
-        let key = normalize_harness_targets(requested);
+        let key = normalize_harness_targets(&self.layer, requested);
         if key.is_empty() {
             return Some((Vec::new(), Vec::new()));
         }
@@ -139,7 +278,7 @@ impl DiscoveryCoalescer {
         };
 
         if should_spawn {
-            let registry = Arc::clone(&self.registry);
+            let layer = Arc::clone(&self.layer);
             let in_flight = Arc::clone(&self.in_flight);
             let task_key = key.clone();
             let handle = tokio::spawn(async move {
@@ -148,7 +287,7 @@ impl DiscoveryCoalescer {
                     key: task_key.clone(),
                     armed: true,
                 };
-                let outcome = registry.discover(&task_key).await;
+                let outcome = discover_protocol_harnesses(&layer, &task_key).await;
                 let waiters = {
                     let mut map = lock_unpoison(&in_flight);
                     guard.armed = false;
@@ -204,19 +343,30 @@ impl Drop for DiscoveryKeyGuard {
     }
 }
 
-fn normalize_harness_targets(mut targets: Vec<ManagerHarnessId>) -> Vec<ManagerHarnessId> {
-    targets.sort_by_key(|id| harness_sort_key(*id));
+fn normalize_harness_targets(
+    layer: &HarnessLayer,
+    mut targets: Vec<ManagerHarnessId>,
+) -> Vec<ManagerHarnessId> {
+    targets.sort_by_key(|id| harness_sort_key(layer, *id));
     targets.dedup();
     targets
 }
 
-const fn harness_sort_key(id: ManagerHarnessId) -> u8 {
-    match id {
-        ManagerHarnessId::Cc => 0,
-        ManagerHarnessId::Agy => 1,
-        ManagerHarnessId::Pi => 2,
-        ManagerHarnessId::Unknown => 3,
-    }
+fn harness_sort_key(layer: &HarnessLayer, id: ManagerHarnessId) -> (u16, &'static str) {
+    let sort_order = match harness_id_from_protocol(id) {
+        Ok(harness_id) => layer
+            .get(&harness_id)
+            .map_or(u16::MAX, |driver| driver.descriptor().sort_order),
+        Err(err) => {
+            debug!(
+                harness = ?id,
+                error = &err as &dyn Error,
+                "sorting unrecognized protocol harness last"
+            );
+            u16::MAX
+        }
+    };
+    (sort_order, id.entrypoint_id())
 }
 
 struct CloseCommand {
@@ -293,10 +443,7 @@ enum CommandOutcome {
     CloseRequested(CloseCommand),
 }
 
-pub async fn run_client(
-    config_path: &Path,
-    registry: Arc<DriverRegistry>,
-) -> Result<(), ClientError> {
+pub async fn run_client(config_path: &Path, layer: Arc<HarnessLayer>) -> Result<(), ClientError> {
     let raw = tokio::fs::read_to_string(config_path)
         .await
         .map_err(|source| ClientError::ReadConfig {
@@ -309,7 +456,7 @@ pub async fn run_client(
             source,
         })?;
 
-    let coalescer = Arc::new(DiscoveryCoalescer::new(Arc::clone(&registry)));
+    let coalescer = Arc::new(DiscoveryCoalescer::new(Arc::clone(&layer)));
     let mut sigterm =
         signal(SignalKind::terminate()).map_err(|source| ClientError::SignalSetup { source })?;
     let mut backoff = INITIAL_RECONNECT_DELAY;
@@ -332,12 +479,12 @@ pub async fn run_client(
         };
 
         match connect_outcome {
-            Ok((stream, _response)) => {
+            Ok((stream, _)) => {
                 backoff = INITIAL_RECONNECT_DELAY;
                 info!(url = %config.url, "connected to beamshift host");
                 let shutdown = run_connection(
                     stream,
-                    Arc::clone(&registry),
+                    Arc::clone(&layer),
                     Arc::clone(&coalescer),
                     &mut sigterm,
                 )
@@ -392,7 +539,7 @@ fn build_ws_request(config: &AgentdClientConfig) -> Result<http::Request<()>, Cl
 
 async fn run_connection<S>(
     stream: tokio_tungstenite::WebSocketStream<S>,
-    registry: Arc<DriverRegistry>,
+    layer: Arc<HarnessLayer>,
     coalescer: Arc<DiscoveryCoalescer>,
     sigterm: &mut tokio::signal::unix::Signal,
 ) -> bool
@@ -411,7 +558,7 @@ where
     let session_worker = tokio::spawn(run_session_worker(
         session_rx,
         close_rx,
-        registry,
+        layer,
         outbound_tx.clone(),
         Arc::clone(&active_sender),
         cancel_rx,
@@ -737,7 +884,7 @@ fn enqueue_session_command(
 struct SessionWorker {
     rx: mpsc::UnboundedReceiver<SessionWorkerCommand>,
     close_rx: mpsc::UnboundedReceiver<CloseCommand>,
-    registry: Arc<DriverRegistry>,
+    layer: Arc<HarnessLayer>,
     outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
     active_sender: ActiveSessionSender,
     cancel_rx: watch::Receiver<bool>,
@@ -830,7 +977,7 @@ impl SessionWorker {
             Some(close_cmd) = self.close_rx.recv() => CommandOutcome::CloseRequested(close_cmd),
             () = process_session_command(
                 cmd,
-                &self.registry,
+                &self.layer,
                 &self.outbound_tx,
                 &self.active_sender,
                 &mut self.active_session,
@@ -880,7 +1027,7 @@ impl SessionWorker {
 async fn run_session_worker(
     rx: mpsc::UnboundedReceiver<SessionWorkerCommand>,
     close_rx: mpsc::UnboundedReceiver<CloseCommand>,
-    registry: Arc<DriverRegistry>,
+    layer: Arc<HarnessLayer>,
     outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
     active_sender: ActiveSessionSender,
     cancel_rx: watch::Receiver<bool>,
@@ -888,7 +1035,7 @@ async fn run_session_worker(
     SessionWorker {
         rx,
         close_rx,
-        registry,
+        layer,
         outbound_tx,
         active_sender,
         cancel_rx,
@@ -947,7 +1094,7 @@ async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
 
 async fn process_session_command(
     command: SessionWorkerCommand,
-    registry: &Arc<DriverRegistry>,
+    layer: &Arc<HarnessLayer>,
     outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
     active_sender: &ActiveSessionSender,
     active_session: &mut Option<LiveSessionHandle>,
@@ -959,7 +1106,7 @@ async fn process_session_command(
             handle_start_session(
                 request_id,
                 spec,
-                registry,
+                layer,
                 outbound_tx,
                 active_sender,
                 active_session,
@@ -1023,7 +1170,7 @@ fn emit_command_error(
 async fn handle_start_session(
     request_id: String,
     spec: StartSessionSpec,
-    registry: &Arc<DriverRegistry>,
+    layer: &Arc<HarnessLayer>,
     outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
     active_sender: &ActiveSessionSender,
     active_session: &mut Option<LiveSessionHandle>,
@@ -1034,17 +1181,31 @@ async fn handle_start_session(
     {
         warn!(error = %err, "failed to close prior session before start");
     }
-    let harness = spec.harness;
-    let Some(driver) = registry.get(harness) else {
+    let (harness, start_spec) = match session_spec_from_protocol(spec) {
+        Ok(mapped) => mapped,
+        Err(err) => {
+            emit_command_error(
+                outbound_tx,
+                request_id,
+                AgentErrorCode::UnsupportedHarness,
+                err.to_string(),
+            );
+            return;
+        }
+    };
+    let Some(driver) = layer.get(&start_spec.harness) else {
         emit_command_error(
             outbound_tx,
             request_id,
             AgentErrorCode::UnsupportedHarness,
-            format!("unsupported harness: {harness:?}"),
+            format!("unsupported harness: {}", start_spec.harness),
         );
         return;
     };
-    match driver.start_session(spec, outbound_tx.clone()).await {
+    let sink: Arc<dyn TurnEventSink> = Arc::new(OutboundTurnSink {
+        outbound_tx: outbound_tx.clone(),
+    });
+    match driver.start_session(start_spec, sink).await {
         Ok(started) => {
             *lock_unpoison(active_sender) = Some(started.handle.commands_sender());
             *active_session = Some(started.handle);
@@ -1214,4 +1375,283 @@ async fn handle_close_session(
         return;
     }
     emit_event(outbound_tx, AgentdToHost::SessionClosed { request_id });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fmt;
+    use std::sync::Arc;
+
+    use beamshift_agent_protocol::StartSessionSpec;
+    use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
+    use beamshift_harness::{
+        BoxFuture, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessDriver,
+        HarnessId, HarnessLayer, HarnessLayerError, HarnessModel, ImagePromptSupport,
+        InvalidHarnessId, SessionStartSpec, StartedSession, TurnEventSink,
+    };
+    use beamshift_registry::Registry;
+
+    use super::{
+        ProtocolHarnessError, discover_protocol_harnesses, harness_id_from_protocol,
+        harness_id_to_protocol, normalize_harness_targets, session_spec_from_protocol,
+    };
+
+    #[derive(Debug)]
+    enum ClientTestError {
+        Layer(HarnessLayerError),
+        InvalidId(InvalidHarnessId),
+        Protocol(ProtocolHarnessError),
+    }
+
+    impl fmt::Display for ClientTestError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Layer(err) => err.fmt(formatter),
+                Self::InvalidId(err) => err.fmt(formatter),
+                Self::Protocol(err) => err.fmt(formatter),
+            }
+        }
+    }
+
+    impl Error for ClientTestError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            match self {
+                Self::Layer(err) => Some(err),
+                Self::InvalidId(err) => Some(err),
+                Self::Protocol(err) => Some(err),
+            }
+        }
+    }
+
+    impl From<HarnessLayerError> for ClientTestError {
+        fn from(err: HarnessLayerError) -> Self {
+            Self::Layer(err)
+        }
+    }
+
+    impl From<InvalidHarnessId> for ClientTestError {
+        fn from(err: InvalidHarnessId) -> Self {
+            Self::InvalidId(err)
+        }
+    }
+
+    impl From<ProtocolHarnessError> for ClientTestError {
+        fn from(err: ProtocolHarnessError) -> Self {
+            Self::Protocol(err)
+        }
+    }
+
+    const TEST_CAPS: HarnessCapabilities = HarnessCapabilities {
+        fork: ForkSupport::Unsupported,
+        native_compact: false,
+        native_session_resume: false,
+        image_prompt_support: ImagePromptSupport::Unsupported,
+    };
+
+    const FIRST_DESC: HarnessDescriptor = HarnessDescriptor {
+        id: "pi",
+        display_name: "First",
+        short_label: "F1",
+        vendor: None,
+        package_name: "first-pkg",
+        binary_name: "first-bin",
+        binary_env_var: "BEAMSHIFT_TEST_FIRST_BIN",
+        mcp_config_env_var: None,
+        mcp_schema_path_prefix: None,
+        terminal_entrypoints: &[],
+        accent_css_var: "--live",
+        sort_order: 10,
+        capabilities: TEST_CAPS,
+    };
+
+    const SECOND_DESC: HarnessDescriptor = HarnessDescriptor {
+        id: "cc",
+        display_name: "Second",
+        short_label: "S2",
+        vendor: None,
+        package_name: "second-pkg",
+        binary_name: "second-bin",
+        binary_env_var: "BEAMSHIFT_TEST_SECOND_BIN",
+        mcp_config_env_var: None,
+        mcp_schema_path_prefix: None,
+        terminal_entrypoints: &[],
+        accent_css_var: "--brand",
+        sort_order: 20,
+        capabilities: TEST_CAPS,
+    };
+
+    struct StubDriver {
+        descriptor: &'static HarnessDescriptor,
+        fail_discovery: bool,
+    }
+
+    impl HarnessDriver for StubDriver {
+        fn descriptor(&self) -> &'static HarnessDescriptor {
+            self.descriptor
+        }
+
+        fn discover_models(&self) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+            let descriptor = self.descriptor;
+            let fail = self.fail_discovery;
+            Box::pin(async move {
+                if fail {
+                    return Err(DriverError::Protocol {
+                        message: format!("{} probe failed", descriptor.id),
+                    });
+                }
+                Ok(vec![HarnessModel {
+                    id: format!("{}-default", descriptor.id),
+                    name: descriptor.display_name.to_owned(),
+                    context: Some(String::from("200K")),
+                    default_effort: ReasoningEffortLevel::High,
+                    supported_efforts: vec![
+                        ReasoningEffortLevel::Medium,
+                        ReasoningEffortLevel::High,
+                    ],
+                }])
+            })
+        }
+
+        fn start_session(
+            &self,
+            spec: SessionStartSpec,
+            events: Arc<dyn TurnEventSink>,
+        ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
+            drop(spec);
+            drop(events);
+            Box::pin(async { Err(DriverError::SessionClosed) })
+        }
+    }
+
+    fn build_test_layer() -> Result<HarnessLayer, HarnessLayerError> {
+        let mut registry = Registry::new();
+        registry.push::<dyn HarnessDriver>(Arc::new(StubDriver {
+            descriptor: &SECOND_DESC,
+            fail_discovery: true,
+        }));
+        registry.push::<dyn HarnessDriver>(Arc::new(StubDriver {
+            descriptor: &FIRST_DESC,
+            fail_discovery: false,
+        }));
+        HarnessLayer::from_registry(&registry)
+    }
+
+    #[test]
+    fn converts_protocol_harness_ids_and_rejects_unknown() -> Result<(), ClientTestError> {
+        for proto_id in ManagerHarnessId::ALL {
+            let parsed = harness_id_from_protocol(proto_id)?;
+            assert_eq!(parsed.as_str(), proto_id.entrypoint_id());
+            assert_eq!(harness_id_to_protocol(&parsed), proto_id);
+        }
+
+        assert_eq!(
+            harness_id_from_protocol(ManagerHarnessId::Unknown),
+            Err(ProtocolHarnessError::Unknown)
+        );
+        let custom = HarnessId::parse("custom_harness")?;
+        assert_eq!(harness_id_to_protocol(&custom), ManagerHarnessId::Unknown);
+
+        let spec = StartSessionSpec {
+            harness: ManagerHarnessId::Pi,
+            cwd: String::from("/workspace"),
+            session_dir: String::from("/sessions"),
+            resume_session_id: Some(String::from("sess-1")),
+            model: String::from("model-a"),
+            reasoning_effort: ReasoningEffortLevel::High,
+            system_prompt_append: Some(String::from("extra")),
+            mcp_config_path: Some(String::from("/etc/mcp.json")),
+            disable_subagents: true,
+        };
+        let (proto_id, mapped) = session_spec_from_protocol(spec)?;
+        assert_eq!(proto_id, ManagerHarnessId::Pi);
+        assert_eq!(mapped.harness.as_str(), "pi");
+        assert_eq!(mapped.cwd, "/workspace");
+        assert_eq!(mapped.session_dir, "/sessions");
+        assert_eq!(mapped.resume_session_id.as_deref(), Some("sess-1"));
+        assert_eq!(mapped.model, "model-a");
+        assert_eq!(mapped.reasoning_effort, ReasoningEffortLevel::High);
+        assert_eq!(mapped.system_prompt_append.as_deref(), Some("extra"));
+        assert_eq!(mapped.mcp_config_path.as_deref(), Some("/etc/mcp.json"));
+        assert!(mapped.disable_subagents);
+
+        let unknown_spec = StartSessionSpec {
+            harness: ManagerHarnessId::Unknown,
+            cwd: String::new(),
+            session_dir: String::new(),
+            resume_session_id: None,
+            model: String::new(),
+            reasoning_effort: ReasoningEffortLevel::None,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            disable_subagents: false,
+        };
+        assert_eq!(
+            session_spec_from_protocol(unknown_spec),
+            Err(ProtocolHarnessError::Unknown)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn normalizes_targets_by_descriptor_order_and_deduplicates() -> Result<(), ClientTestError> {
+        let layer = build_test_layer()?;
+        let normalized = normalize_harness_targets(
+            &layer,
+            vec![
+                ManagerHarnessId::Unknown,
+                ManagerHarnessId::Agy,
+                ManagerHarnessId::Cc,
+                ManagerHarnessId::Pi,
+                ManagerHarnessId::Cc,
+                ManagerHarnessId::Unknown,
+            ],
+        );
+        assert_eq!(
+            normalized,
+            vec![
+                ManagerHarnessId::Pi,
+                ManagerHarnessId::Cc,
+                ManagerHarnessId::Agy,
+                ManagerHarnessId::Unknown,
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovers_protocol_harnesses_and_reports_unknown_and_probe_errors()
+    -> Result<(), ClientTestError> {
+        let layer = build_test_layer()?;
+        let (harnesses, errors) = discover_protocol_harnesses(
+            &layer,
+            &[
+                ManagerHarnessId::Unknown,
+                ManagerHarnessId::Pi,
+                ManagerHarnessId::Cc,
+                ManagerHarnessId::Agy,
+            ],
+        )
+        .await;
+
+        assert_eq!(harnesses.len(), 1);
+        assert_eq!(harnesses[0].id, ManagerHarnessId::Pi);
+        assert_eq!(harnesses[0].models.len(), 1);
+        assert_eq!(harnesses[0].models[0].id, "pi-default");
+        assert_eq!(harnesses[0].models[0].harness, ManagerHarnessId::Pi);
+
+        let error_harnesses: Vec<ManagerHarnessId> = errors.iter().map(|err| err.harness).collect();
+        assert_eq!(
+            error_harnesses,
+            vec![
+                ManagerHarnessId::Unknown,
+                ManagerHarnessId::Cc,
+                ManagerHarnessId::Agy,
+            ]
+        );
+        assert!(errors[0].message.contains("Unknown"));
+        assert!(errors[1].message.contains("cc probe failed"));
+        assert!(errors[2].message.contains("unsupported harness"));
+        Ok(())
+    }
 }

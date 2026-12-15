@@ -3,9 +3,18 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use beamshift_agent_protocol::{AgentdToHost, DiscoveredModel, HarnessTurnEvent, StartSessionSpec};
-use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
+use beamshift_agent_protocol::HarnessTurnEvent;
+use beamshift_contracts::ReasoningEffortLevel;
+use beamshift_harness::{
+    BoxFuture, ChildProcess, DriverError, DriverTurnEvent, ForkSupport, HarnessCapabilities,
+    HarnessDescriptor, HarnessDriver, HarnessEntrypoint, HarnessId, HarnessModel,
+    ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments, SessionCommand,
+    SessionStartSpec, StartedSession, TurnEventSink, TurnRequest, compose_turn_text,
+    parse_effort_token, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
+    resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
@@ -13,46 +22,69 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::child_io::ChildProcess;
-use crate::driver::{
-    BoxFuture, DriverError, HarnessDriver, LiveSessionHandle, SessionCommand, StartedSession,
-    TurnRequest, emit_event, reply_oneshot,
-};
-use crate::drivers::attachments::{
-    PreparedTurnAttachments, compose_turn_text, prepare_turn_attachments,
-};
-use crate::drivers::{
-    parse_effort_token, pick_preferred_effort, resolve_harness_program, resolve_mcp_config_path,
-    sort_and_dedup_efforts,
+const AGY_ENTRYPOINTS: &[HarnessEntrypoint] = &[HarnessEntrypoint {
+    id: "agy",
+    label: "Antigravity",
+    flag: "--entrypoint agy",
+    package_name: None,
+}];
+
+pub const AGY_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
+    id: "agy",
+    display_name: "Antigravity",
+    short_label: "AGY",
+    vendor: Some("Google"),
+    package_name: "antigravity-cli",
+    binary_name: "agy",
+    binary_env_var: "BEAMSHIFT_AGY_BIN",
+    mcp_config_env_var: Some("BEAMSHIFT_CC_MCP_CONFIG"),
+    mcp_schema_path_prefix: Some(".gemini/antigravity-cli/mcp/"),
+    terminal_entrypoints: AGY_ENTRYPOINTS,
+    accent_css_var: "--info",
+    sort_order: 30,
+    capabilities: HarnessCapabilities {
+        fork: ForkSupport::Session {
+            session_dir_copy: false,
+        },
+        native_compact: true,
+        native_session_resume: true,
+        image_prompt_support: ImagePromptSupport::Negotiated,
+    },
 };
 
-const AGY_BIN_ENV: &str = "BEAMSHIFT_AGY_BIN";
-const AGY_PROGRAM: &str = "agy";
-const AGY_HARNESS_NAME: &str = "agy";
 const AGY_COMPACT_PREFIX: &str = "Do not call any tools or run commands. Output only the summary.";
 const AGY_COMPACT_DEFAULT_TASK: &str = "Summarize this conversation concisely for handoff.";
 
 fn agy_program() -> OsString {
-    resolve_harness_program(AGY_BIN_ENV, AGY_PROGRAM)
+    resolve_harness_program(AGY_DESCRIPTOR.binary_env_var, AGY_DESCRIPTOR.binary_name)
 }
 
+#[derive(Debug, Clone, Copy)]
 pub struct AgyDriver;
 
+impl AgyDriver {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self
+    }
+}
+
 impl HarnessDriver for AgyDriver {
-    fn harness_id(&self) -> ManagerHarnessId {
-        ManagerHarnessId::Agy
+    fn descriptor(&self) -> &'static HarnessDescriptor {
+        &AGY_DESCRIPTOR
     }
 
-    fn discover_models(&self) -> BoxFuture<'_, Result<Vec<DiscoveredModel>, DriverError>> {
+    fn discover_models(&self) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
         Box::pin(discover_agy_models())
     }
 
     fn start_session(
         &self,
-        spec: StartSessionSpec,
-        events: mpsc::UnboundedSender<AgentdToHost>,
+        spec: SessionStartSpec,
+        events: Arc<dyn TurnEventSink>,
     ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
-        Box::pin(start_agy_session(spec, events))
+        let image_support = self.descriptor().capabilities.image_prompt_support;
+        Box::pin(start_agy_session(spec, events, image_support))
     }
 }
 
@@ -571,7 +603,7 @@ fn spawn_agy(cwd: Option<&str>, skip_permissions: bool) -> Result<ChildProcess, 
         Some(dir) => configured.current_dir(dir),
         None => configured,
     };
-    ChildProcess::spawn(AGY_PROGRAM, configured, AGY_HARNESS_NAME)
+    ChildProcess::spawn(AGY_DESCRIPTOR.binary_name, configured, AGY_DESCRIPTOR.id)
 }
 
 async fn rpc_call<P: Serialize>(
@@ -735,7 +767,7 @@ impl Drop for EphemeralDir {
     }
 }
 
-async fn discover_agy_models() -> Result<Vec<DiscoveredModel>, DriverError> {
+async fn discover_agy_models() -> Result<Vec<HarnessModel>, DriverError> {
     let temp_dir = EphemeralDir::create().await?;
     let cwd = temp_dir.as_str()?.to_owned();
 
@@ -768,7 +800,7 @@ async fn discover_agy_models() -> Result<Vec<DiscoveredModel>, DriverError> {
     Ok(parse_discovered_agy_models(&parsed))
 }
 
-fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<DiscoveredModel> {
+fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<HarnessModel> {
     let model_option = session
         .config_options
         .iter()
@@ -840,10 +872,9 @@ fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<DiscoveredMode
         } else {
             choice.name.clone()
         };
-        models.push(DiscoveredModel {
+        models.push(HarnessModel {
             id: choice.value.clone(),
             name,
-            harness: ManagerHarnessId::Agy,
             context: None,
             default_effort,
             supported_efforts,
@@ -853,7 +884,7 @@ fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<DiscoveredMode
 }
 
 fn load_mcp_servers(path: Option<&str>) -> Result<Vec<AcpMcpServer>, DriverError> {
-    let Some(path) = resolve_mcp_config_path(path) else {
+    let Some(path) = resolve_mcp_config_path(path, AGY_DESCRIPTOR.mcp_config_env_var) else {
         return Ok(Vec::new());
     };
     let content = std::fs::read_to_string(Path::new(&path)).map_err(|source| DriverError::Io {
@@ -879,7 +910,7 @@ fn load_mcp_servers(path: Option<&str>) -> Result<Vec<AcpMcpServer>, DriverError
     Ok(servers)
 }
 
-fn build_session_meta(spec: &StartSessionSpec) -> Option<AcpSessionMeta> {
+fn build_session_meta(spec: &SessionStartSpec) -> Option<AcpSessionMeta> {
     let mut parts = Vec::new();
     if let Some(append) = &spec.system_prompt_append
         && !append.trim().is_empty()
@@ -916,7 +947,7 @@ const fn agy_effort_value(level: ReasoningEffortLevel) -> Option<&'static str> {
 
 async fn open_or_resume_agy_session(
     child: &mut ChildProcess,
-    spec: &StartSessionSpec,
+    spec: &SessionStartSpec,
     next_rpc_id: &mut u64,
 ) -> Result<Value, DriverError> {
     if let Some(resume_id) = &spec.resume_session_id {
@@ -962,7 +993,7 @@ async fn open_or_resume_agy_session(
 async fn configure_agy_session(
     child: &mut ChildProcess,
     session_id: &str,
-    spec: &StartSessionSpec,
+    spec: &SessionStartSpec,
     initial_effort: Option<ReasoningEffortLevel>,
     next_rpc_id: &mut u64,
 ) -> Result<Option<ReasoningEffortLevel>, DriverError> {
@@ -1001,8 +1032,9 @@ async fn configure_agy_session(
 }
 
 async fn start_agy_session(
-    spec: StartSessionSpec,
-    events: mpsc::UnboundedSender<AgentdToHost>,
+    spec: SessionStartSpec,
+    events: Arc<dyn TurnEventSink>,
+    image_support: ImagePromptSupport,
 ) -> Result<StartedSession, DriverError> {
     let mut child = spawn_agy(Some(&spec.cwd), true)?;
     let mut next_rpc_id: u64 = 1;
@@ -1023,7 +1055,11 @@ async fn start_agy_session(
         }
     };
     next_rpc_id += 1;
-    let supports_image_prompt = parse_supports_image_prompt(&init_value);
+    let supports_image_prompt = match image_support {
+        ImagePromptSupport::Always => true,
+        ImagePromptSupport::Negotiated => parse_supports_image_prompt(&init_value),
+        ImagePromptSupport::Unsupported => false,
+    };
 
     let session_value = match open_or_resume_agy_session(&mut child, &spec, &mut next_rpc_id).await
     {
@@ -1073,6 +1109,7 @@ async fn start_agy_session(
     let actor = AgySessionActor {
         child,
         events,
+        harness: spec.harness,
         cwd: spec.cwd,
         session_id: session_id.clone(),
         supports_image_prompt,
@@ -1086,6 +1123,13 @@ async fn start_agy_session(
         session_id,
         handle: LiveSessionHandle::new(cmd_tx, task),
     })
+}
+
+fn emit_turn_event(events: &dyn TurnEventSink, turn_id: &str, event: HarnessTurnEvent) {
+    events.emit(DriverTurnEvent {
+        turn_id: turn_id.to_owned(),
+        event,
+    });
 }
 
 enum OpenStreamKind {
@@ -1108,7 +1152,7 @@ struct ActiveAgyTurn {
 }
 
 impl ActiveAgyTurn {
-    fn flush_stream(&mut self, events: &mpsc::UnboundedSender<AgentdToHost>) {
+    fn flush_stream(&mut self, events: &dyn TurnEventSink) {
         if let Some(stream) = self.open_stream.take() {
             let event = match stream.kind {
                 OpenStreamKind::Text => HarnessTurnEvent::TextEnd {
@@ -1120,22 +1164,11 @@ impl ActiveAgyTurn {
                     content: stream.content,
                 },
             };
-            emit_event(
-                events,
-                AgentdToHost::TurnEvent {
-                    turn_id: self.turn_id.clone(),
-                    event,
-                },
-            );
+            emit_turn_event(events, &self.turn_id, event);
         }
     }
 
-    fn push_chunk(
-        &mut self,
-        kind: OpenStreamKind,
-        delta: String,
-        events: &mpsc::UnboundedSender<AgentdToHost>,
-    ) {
+    fn push_chunk(&mut self, kind: OpenStreamKind, delta: String, events: &dyn TurnEventSink) {
         let same_kind = matches!(
             (&self.open_stream, &kind),
             (
@@ -1168,13 +1201,7 @@ impl ActiveAgyTurn {
                     stream_id: stream_id.clone(),
                 },
             };
-            emit_event(
-                events,
-                AgentdToHost::TurnEvent {
-                    turn_id: self.turn_id.clone(),
-                    event: start_event,
-                },
-            );
+            emit_turn_event(events, &self.turn_id, start_event);
             self.open_stream = Some(OpenStream {
                 kind,
                 stream_id,
@@ -1193,20 +1220,15 @@ impl ActiveAgyTurn {
                     delta,
                 },
             };
-            emit_event(
-                events,
-                AgentdToHost::TurnEvent {
-                    turn_id: self.turn_id.clone(),
-                    event: delta_event,
-                },
-            );
+            emit_turn_event(events, &self.turn_id, delta_event);
         }
     }
 }
 
 struct AgySessionActor {
     child: ChildProcess,
-    events: mpsc::UnboundedSender<AgentdToHost>,
+    events: Arc<dyn TurnEventSink>,
+    harness: HarnessId,
     cwd: String,
     session_id: String,
     supports_image_prompt: bool,
@@ -1380,7 +1402,7 @@ impl AgySessionActor {
         }
         if target_entry_id.is_some() {
             return Err(DriverError::ForkUnsupported {
-                harness: ManagerHarnessId::Agy,
+                harness: self.harness.clone(),
                 reason: "forking at a specific entry id is not supported",
             });
         }
@@ -1563,7 +1585,7 @@ impl AgySessionActor {
             .as_ref()
             .is_some_and(|turn| response_id == Some(turn.prompt_rpc_id));
         if matches_turn && let Some(mut turn) = self.active_turn.take() {
-            turn.flush_stream(&self.events);
+            turn.flush_stream(self.events.as_ref());
             let event = if let Some(error) = incoming.error {
                 if turn.cancel_requested {
                     HarnessTurnEvent::TurnCompleted { cancelled: true }
@@ -1581,13 +1603,7 @@ impl AgySessionActor {
                     turn.cancel_requested || stop_reason.as_deref() == Some("cancelled");
                 HarnessTurnEvent::TurnCompleted { cancelled }
             };
-            emit_event(
-                &self.events,
-                AgentdToHost::TurnEvent {
-                    turn_id: turn.turn_id,
-                    event,
-                },
-            );
+            emit_turn_event(self.events.as_ref(), &turn.turn_id, event);
         }
     }
 
@@ -1606,16 +1622,16 @@ impl AgySessionActor {
         match update.session_update.as_str() {
             "agent_message_chunk" => {
                 if let Some(text) = extract_chunk_text(update.content) {
-                    turn.push_chunk(OpenStreamKind::Text, text, &self.events);
+                    turn.push_chunk(OpenStreamKind::Text, text, self.events.as_ref());
                 }
             }
             "agent_thought_chunk" => {
                 if let Some(text) = extract_chunk_text(update.content) {
-                    turn.push_chunk(OpenStreamKind::Thinking, text, &self.events);
+                    turn.push_chunk(OpenStreamKind::Thinking, text, self.events.as_ref());
                 }
             }
             "tool_call" => {
-                turn.flush_stream(&self.events);
+                turn.flush_stream(self.events.as_ref());
                 let call_id = update
                     .tool_call_id
                     .unwrap_or_else(|| format!("{}-tool", turn.turn_id));
@@ -1626,39 +1642,33 @@ impl AgySessionActor {
                 );
                 turn.stream_seq += 1;
                 let stream_id = format!("{}-tool-{}", turn.turn_id, turn.stream_seq);
-                emit_event(
-                    &self.events,
-                    AgentdToHost::TurnEvent {
-                        turn_id: turn.turn_id.clone(),
-                        event: HarnessTurnEvent::ToolCallStart {
-                            stream_id: stream_id.clone(),
-                            call_id: call_id.clone(),
-                            name: name.clone(),
-                        },
+                emit_turn_event(
+                    self.events.as_ref(),
+                    &turn.turn_id,
+                    HarnessTurnEvent::ToolCallStart {
+                        stream_id: stream_id.clone(),
+                        call_id: call_id.clone(),
+                        name: name.clone(),
                     },
                 );
                 if !input.is_empty() {
-                    emit_event(
-                        &self.events,
-                        AgentdToHost::TurnEvent {
-                            turn_id: turn.turn_id.clone(),
-                            event: HarnessTurnEvent::ToolCallDelta {
-                                stream_id,
-                                call_id: call_id.clone(),
-                                delta: input.clone(),
-                            },
+                    emit_turn_event(
+                        self.events.as_ref(),
+                        &turn.turn_id,
+                        HarnessTurnEvent::ToolCallDelta {
+                            stream_id,
+                            call_id: call_id.clone(),
+                            delta: input.clone(),
                         },
                     );
                 }
-                emit_event(
-                    &self.events,
-                    AgentdToHost::TurnEvent {
-                        turn_id: turn.turn_id.clone(),
-                        event: HarnessTurnEvent::ToolCallEnd {
-                            call_id,
-                            name,
-                            input,
-                        },
+                emit_turn_event(
+                    self.events.as_ref(),
+                    &turn.turn_id,
+                    HarnessTurnEvent::ToolCallEnd {
+                        call_id,
+                        name,
+                        input,
                     },
                 );
             }
@@ -1670,22 +1680,18 @@ impl AgySessionActor {
                 if status == "completed" {
                     let content =
                         extract_tool_output(update.content.as_ref(), update.raw_output.as_ref());
-                    emit_event(
-                        &self.events,
-                        AgentdToHost::TurnEvent {
-                            turn_id: turn.turn_id.clone(),
-                            event: HarnessTurnEvent::ToolResult { call_id, content },
-                        },
+                    emit_turn_event(
+                        self.events.as_ref(),
+                        &turn.turn_id,
+                        HarnessTurnEvent::ToolResult { call_id, content },
                     );
                 } else if status == "failed" {
                     let message =
                         extract_tool_output(update.content.as_ref(), update.raw_output.as_ref());
-                    emit_event(
-                        &self.events,
-                        AgentdToHost::TurnEvent {
-                            turn_id: turn.turn_id.clone(),
-                            event: HarnessTurnEvent::ToolError { call_id, message },
-                        },
+                    emit_turn_event(
+                        self.events.as_ref(),
+                        &turn.turn_id,
+                        HarnessTurnEvent::ToolError { call_id, message },
                     );
                 }
             }
@@ -1695,13 +1701,11 @@ impl AgySessionActor {
 
     fn fail_active_turn(&mut self, message: String) {
         if let Some(mut turn) = self.active_turn.take() {
-            turn.flush_stream(&self.events);
-            emit_event(
-                &self.events,
-                AgentdToHost::TurnEvent {
-                    turn_id: turn.turn_id,
-                    event: HarnessTurnEvent::TurnFailed { message },
-                },
+            turn.flush_stream(self.events.as_ref());
+            emit_turn_event(
+                self.events.as_ref(),
+                &turn.turn_id,
+                HarnessTurnEvent::TurnFailed { message },
             );
         }
     }
@@ -2029,9 +2033,86 @@ fn extract_tool_output(content: Option<&Value>, raw_output: Option<&Value>) -> S
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
 
-    use super::{extract_tool_output, normalize_acp_tool_call, parse_supports_image_prompt};
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use beamshift_agent_protocol::TurnAttachment;
+    use beamshift_harness::{MAX_INLINE_IMAGE_BYTES, prepare_turn_attachments};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::{
+        build_session_prompt_request, extract_tool_output, normalize_acp_tool_call,
+        parse_supports_image_prompt,
+    };
+
+    struct WireTestWorkspace {
+        cwd: PathBuf,
+        png_bytes: Vec<u8>,
+        png_att: TurnAttachment,
+        fallback_atts: Vec<TurnAttachment>,
+    }
+
+    impl WireTestWorkspace {
+        fn create() -> Result<Self, std::io::Error> {
+            let cwd = std::env::temp_dir().join(format!("beamshift-agy-wire-{}", Uuid::new_v4()));
+            let att_dir = cwd.join("attachments");
+            fs::create_dir_all(&att_dir)?;
+            let png_bytes = b"\x89PNG\r\n\x1a\npayload".to_vec();
+            let png_path = att_dir.join("shot.png");
+            fs::write(&png_path, &png_bytes)?;
+            let pdf_path = att_dir.join("spec.pdf");
+            fs::write(&pdf_path, b"%PDF-1.7\n")?;
+            let link_path = att_dir.join("link.png");
+            symlink(&png_path, &link_path)?;
+            let huge_path = att_dir.join("huge.png");
+            let mut huge_file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&huge_path)?;
+            huge_file.write_all(&png_bytes)?;
+            huge_file.set_len(MAX_INLINE_IMAGE_BYTES + 1)?;
+            drop(huge_file);
+
+            let png_len = u64::try_from(png_bytes.len()).unwrap_or(0);
+            let make = |path: &std::path::Path, name: &str, mime: &str, size: u64| TurnAttachment {
+                path: path.to_string_lossy().into_owned(),
+                display_name: name.to_owned(),
+                media_type: mime.to_owned(),
+                size_bytes: size,
+            };
+            Ok(Self {
+                png_att: make(&png_path, "shot.png", "image/png", png_len),
+                fallback_atts: vec![
+                    make(&pdf_path, "spec.pdf", "application/pdf", 9),
+                    make(&link_path, "link.png", "image/png", png_len),
+                    make(
+                        &huge_path,
+                        "huge.png",
+                        "image/png",
+                        MAX_INLINE_IMAGE_BYTES + 1,
+                    ),
+                ],
+                cwd,
+                png_bytes,
+            })
+        }
+    }
+
+    impl Drop for WireTestWorkspace {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.cwd)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed for {}: {err}", self.cwd.display());
+            }
+        }
+    }
 
     #[test]
     fn normalizes_mcp_tool_call_from_raw_input_and_unwraps_arguments() {
@@ -2280,15 +2361,7 @@ mod tests {
     #[tokio::test]
     async fn session_prompt_respects_image_capability_and_serializes_wire_payloads()
     -> Result<(), std::io::Error> {
-        use base64::Engine;
-        use base64::engine::general_purpose::STANDARD;
-
-        use crate::drivers::attachments::prepare_turn_attachments;
-        use crate::drivers::attachments::test_fixtures::AttachmentTestWorkspace;
-
-        use super::build_session_prompt_request;
-
-        let ws = AttachmentTestWorkspace::create("agy-wire")?;
+        let ws = WireTestWorkspace::create()?;
 
         let cap_false =
             prepare_turn_attachments(&ws.cwd, std::slice::from_ref(&ws.png_att), false).await;
@@ -2346,8 +2419,7 @@ mod tests {
         );
         assert_eq!(image_only["params"]["prompt"][0]["type"], "image");
 
-        let prepared_fallback =
-            prepare_turn_attachments(&ws.cwd, &ws.fallback_attachments(), true).await;
+        let prepared_fallback = prepare_turn_attachments(&ws.cwd, &ws.fallback_atts, true).await;
         let fallback_json = serde_json::to_value(build_session_prompt_request(
             4,
             String::from("sess-1"),

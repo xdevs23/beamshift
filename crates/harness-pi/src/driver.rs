@@ -3,33 +3,55 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
+use std::sync::Arc;
 
-use beamshift_agent_protocol::{
-    AgentdToHost, CompactionReason, DiscoveredModel, HarnessTurnEvent, StartSessionSpec,
+use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
+use beamshift_contracts::ReasoningEffortLevel;
+use beamshift_harness::{
+    BoxFuture, ChildProcess, DriverError, DriverTurnEvent, ForkSupport, HarnessCapabilities,
+    HarnessDescriptor, HarnessDriver, HarnessEntrypoint, HarnessModel, ImagePromptSupport,
+    LiveSessionHandle, PreparedTurnAttachments, SessionCommand, SessionStartSpec, StartedSession,
+    TurnEventSink, TurnRequest, compose_turn_text, pick_preferred_effort, prepare_turn_attachments,
+    reply_oneshot, resolve_harness_program,
 };
-use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::child_io::ChildProcess;
-use crate::driver::{
-    BoxFuture, DriverError, HarnessDriver, LiveSessionHandle, SessionCommand, StartedSession,
-    TurnRequest, emit_event, reply_oneshot,
-};
-use crate::drivers::attachments::{
-    PreparedTurnAttachments, compose_turn_text, prepare_turn_attachments,
-};
-use crate::drivers::{pick_preferred_effort, resolve_harness_program};
+const PI_ENTRYPOINTS: &[HarnessEntrypoint] = &[HarnessEntrypoint {
+    id: "pi",
+    label: "Pi",
+    flag: "--entrypoint pi",
+    package_name: None,
+}];
 
-const PI_BIN_ENV: &str = "BEAMSHIFT_PI_BIN";
-const PI_PROGRAM: &str = "pi";
-const PI_HARNESS_NAME: &str = "pi";
+pub const PI_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
+    id: "pi",
+    display_name: "Pi",
+    short_label: "PI",
+    vendor: None,
+    package_name: "pi-coding-agent",
+    binary_name: "pi",
+    binary_env_var: "BEAMSHIFT_PI_BIN",
+    mcp_config_env_var: None,
+    mcp_schema_path_prefix: None,
+    terminal_entrypoints: PI_ENTRYPOINTS,
+    accent_css_var: "--live",
+    sort_order: 10,
+    capabilities: HarnessCapabilities {
+        fork: ForkSupport::Entry {
+            session_dir_copy: true,
+        },
+        native_compact: true,
+        native_session_resume: true,
+        image_prompt_support: ImagePromptSupport::Always,
+    },
+};
 
 fn pi_program() -> OsString {
-    resolve_harness_program(PI_BIN_ENV, PI_PROGRAM)
+    resolve_harness_program(PI_DESCRIPTOR.binary_env_var, PI_DESCRIPTOR.binary_name)
 }
 
 const PI_THINKING_LEVELS: &[(&str, ReasoningEffortLevel)] = &[
@@ -42,23 +64,35 @@ const PI_THINKING_LEVELS: &[(&str, ReasoningEffortLevel)] = &[
     ("max", ReasoningEffortLevel::Maximum),
 ];
 
+#[derive(Debug, Clone, Copy)]
 pub struct PiDriver;
 
+impl PiDriver {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self
+    }
+}
+
 impl HarnessDriver for PiDriver {
-    fn harness_id(&self) -> ManagerHarnessId {
-        ManagerHarnessId::Pi
+    fn descriptor(&self) -> &'static HarnessDescriptor {
+        &PI_DESCRIPTOR
     }
 
-    fn discover_models(&self) -> BoxFuture<'_, Result<Vec<DiscoveredModel>, DriverError>> {
+    fn discover_models(&self) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
         Box::pin(discover_pi_models())
     }
 
     fn start_session(
         &self,
-        spec: StartSessionSpec,
-        events: mpsc::UnboundedSender<AgentdToHost>,
+        spec: SessionStartSpec,
+        events: Arc<dyn TurnEventSink>,
     ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
-        Box::pin(start_pi_session(spec, events))
+        let allow_inline_images = matches!(
+            self.descriptor().capabilities.image_prompt_support,
+            ImagePromptSupport::Always
+        );
+        Box::pin(start_pi_session(spec, events, allow_inline_images))
     }
 }
 
@@ -352,7 +386,7 @@ async fn wait_pi_response(
     }
 }
 
-async fn discover_pi_models() -> Result<Vec<DiscoveredModel>, DriverError> {
+async fn discover_pi_models() -> Result<Vec<HarnessModel>, DriverError> {
     let mut command = Command::new(pi_program());
     let configured = command.args([
         "--mode",
@@ -365,7 +399,7 @@ async fn discover_pi_models() -> Result<Vec<DiscoveredModel>, DriverError> {
         "--no-themes",
         "--no-mcp",
     ]);
-    let mut child = ChildProcess::spawn(PI_PROGRAM, configured, PI_HARNESS_NAME)?;
+    let mut child = ChildProcess::spawn(PI_DESCRIPTOR.binary_name, configured, PI_DESCRIPTOR.id)?;
 
     let req_id = "discover-1".to_owned();
     let request = SimpleRpcCommand {
@@ -404,10 +438,9 @@ async fn discover_pi_models() -> Result<Vec<DiscoveredModel>, DriverError> {
                 entry.name
             };
             let context = format_context_window(entry.context_window);
-            DiscoveredModel {
+            HarnessModel {
                 id: full_id,
                 name,
-                harness: ManagerHarnessId::Pi,
                 context,
                 default_effort,
                 supported_efforts,
@@ -418,8 +451,9 @@ async fn discover_pi_models() -> Result<Vec<DiscoveredModel>, DriverError> {
 }
 
 async fn start_pi_session(
-    spec: StartSessionSpec,
-    events: mpsc::UnboundedSender<AgentdToHost>,
+    spec: SessionStartSpec,
+    events: Arc<dyn TurnEventSink>,
+    allow_inline_images: bool,
 ) -> Result<StartedSession, DriverError> {
     let mut command = Command::new(pi_program());
     let mut args = vec![
@@ -456,7 +490,7 @@ async fn start_pi_session(
     }
 
     let configured = command.args(args).current_dir(&spec.cwd);
-    let mut child = ChildProcess::spawn(PI_PROGRAM, configured, PI_HARNESS_NAME)?;
+    let mut child = ChildProcess::spawn(PI_DESCRIPTOR.binary_name, configured, PI_DESCRIPTOR.id)?;
 
     let state_id = "state-1".to_owned();
     let state_req = SimpleRpcCommand {
@@ -499,6 +533,7 @@ async fn start_pi_session(
         events,
         cwd: spec.cwd,
         session_id: session_id.clone(),
+        allow_inline_images,
         current_model: spec.model,
         current_effort: spec.reasoning_effort,
         next_rpc_id: 2,
@@ -509,6 +544,13 @@ async fn start_pi_session(
         session_id,
         handle: LiveSessionHandle::new(cmd_tx, task),
     })
+}
+
+fn emit_turn_event(events: &dyn TurnEventSink, turn_id: &str, event: HarnessTurnEvent) {
+    events.emit(DriverTurnEvent {
+        turn_id: turn_id.to_owned(),
+        event,
+    });
 }
 
 struct ActivePiToolCall {
@@ -527,9 +569,10 @@ struct ActivePiTurn {
 
 struct PiSessionActor {
     child: ChildProcess,
-    events: mpsc::UnboundedSender<AgentdToHost>,
+    events: Arc<dyn TurnEventSink>,
     cwd: String,
     session_id: String,
+    allow_inline_images: bool,
     current_model: String,
     current_effort: ReasoningEffortLevel,
     next_rpc_id: u64,
@@ -644,8 +687,12 @@ impl PiSessionActor {
             self.current_effort = effort;
         }
 
-        let prepared =
-            prepare_turn_attachments(Path::new(&self.cwd), &request.attachments, true).await;
+        let prepared = prepare_turn_attachments(
+            Path::new(&self.cwd),
+            &request.attachments,
+            self.allow_inline_images,
+        )
+        .await;
         let prompt_rpc_id = self.alloc_rpc_id("prompt");
         let cmd = build_prompt_command(prompt_rpc_id.clone(), &request.prompt, prepared);
         self.child.send_json(&cmd)?;
@@ -774,12 +821,10 @@ impl PiSessionActor {
                     let message = incoming
                         .error
                         .unwrap_or_else(|| "pi prompt command failed".to_owned());
-                    emit_event(
-                        &self.events,
-                        AgentdToHost::TurnEvent {
-                            turn_id: turn.turn_id,
-                            event: HarnessTurnEvent::TurnFailed { message },
-                        },
+                    emit_turn_event(
+                        self.events.as_ref(),
+                        &turn.turn_id,
+                        HarnessTurnEvent::TurnFailed { message },
                     );
                 }
             }
@@ -803,17 +848,19 @@ impl PiSessionActor {
                 );
             }
             "compaction_end" => {
-                emit_pi_compaction_event(&incoming, self.active_turn.as_ref(), &self.events);
+                emit_pi_compaction_event(
+                    &incoming,
+                    self.active_turn.as_ref(),
+                    self.events.as_ref(),
+                );
             }
             "agent_settled" => {
                 if let Some(turn) = self.active_turn.take() {
                     let cancelled = turn.cancel_requested || incoming.aborted == Some(true);
-                    emit_event(
-                        &self.events,
-                        AgentdToHost::TurnEvent {
-                            turn_id: turn.turn_id,
-                            event: HarnessTurnEvent::TurnCompleted { cancelled },
-                        },
+                    emit_turn_event(
+                        self.events.as_ref(),
+                        &turn.turn_id,
+                        HarnessTurnEvent::TurnCompleted { cancelled },
                     );
                 }
             }
@@ -862,13 +909,7 @@ impl PiSessionActor {
             },
             _ => return,
         };
-        emit_event(
-            &self.events,
-            AgentdToHost::TurnEvent {
-                turn_id: turn.turn_id.clone(),
-                event: mapped,
-            },
-        );
+        emit_turn_event(self.events.as_ref(), &turn.turn_id, mapped);
     }
 
     fn handle_toolcall_event(&mut self, index: usize, event: PiAssistantEvent) {
@@ -903,15 +944,13 @@ impl PiSessionActor {
             .or_else(|| partial_block.and_then(|blk| blk.name.clone()))
             .unwrap_or_else(|| "tool".to_owned());
         let stream_id = format!("{}-tool-{index}", turn.turn_id);
-        emit_event(
-            &self.events,
-            AgentdToHost::TurnEvent {
-                turn_id: turn.turn_id.clone(),
-                event: HarnessTurnEvent::ToolCallStart {
-                    stream_id: stream_id.clone(),
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                },
+        emit_turn_event(
+            self.events.as_ref(),
+            &turn.turn_id,
+            HarnessTurnEvent::ToolCallStart {
+                stream_id: stream_id.clone(),
+                call_id: call_id.clone(),
+                name: name.clone(),
             },
         );
         if let Some(previous) = turn.tool_calls.insert(
@@ -937,15 +976,13 @@ impl PiSessionActor {
                 format!("{}-call-{index}", turn.turn_id),
             ),
         };
-        emit_event(
-            &self.events,
-            AgentdToHost::TurnEvent {
-                turn_id: turn.turn_id.clone(),
-                event: HarnessTurnEvent::ToolCallDelta {
-                    stream_id,
-                    call_id,
-                    delta: event.delta.unwrap_or_default(),
-                },
+        emit_turn_event(
+            self.events.as_ref(),
+            &turn.turn_id,
+            HarnessTurnEvent::ToolCallDelta {
+                stream_id,
+                call_id,
+                delta: event.delta.unwrap_or_default(),
             },
         );
     }
@@ -980,15 +1017,13 @@ impl PiSessionActor {
             return;
         };
         turn.emitted_tool_ends.push(call_id.clone());
-        emit_event(
-            &self.events,
-            AgentdToHost::TurnEvent {
-                turn_id: turn.turn_id.clone(),
-                event: HarnessTurnEvent::ToolCallEnd {
-                    call_id,
-                    name,
-                    input,
-                },
+        emit_turn_event(
+            self.events.as_ref(),
+            &turn.turn_id,
+            HarnessTurnEvent::ToolCallEnd {
+                call_id,
+                name,
+                input,
             },
         );
     }
@@ -1013,15 +1048,13 @@ impl PiSessionActor {
             .map(|val| serde_json::to_string(&val).unwrap_or_default())
             .unwrap_or_default();
         turn.emitted_tool_ends.push(call_id.clone());
-        emit_event(
-            &self.events,
-            AgentdToHost::TurnEvent {
-                turn_id: turn.turn_id.clone(),
-                event: HarnessTurnEvent::ToolCallEnd {
-                    call_id,
-                    name,
-                    input,
-                },
+        emit_turn_event(
+            self.events.as_ref(),
+            &turn.turn_id,
+            HarnessTurnEvent::ToolCallEnd {
+                call_id,
+                name,
+                input,
             },
         );
     }
@@ -1050,23 +1083,15 @@ impl PiSessionActor {
                 content: text,
             }
         };
-        emit_event(
-            &self.events,
-            AgentdToHost::TurnEvent {
-                turn_id: turn.turn_id.clone(),
-                event,
-            },
-        );
+        emit_turn_event(self.events.as_ref(), &turn.turn_id, event);
     }
 
     fn fail_active_turn(&mut self, message: String) {
         if let Some(turn) = self.active_turn.take() {
-            emit_event(
-                &self.events,
-                AgentdToHost::TurnEvent {
-                    turn_id: turn.turn_id,
-                    event: HarnessTurnEvent::TurnFailed { message },
-                },
+            emit_turn_event(
+                self.events.as_ref(),
+                &turn.turn_id,
+                HarnessTurnEvent::TurnFailed { message },
             );
         }
     }
@@ -1151,17 +1176,15 @@ fn parse_pi_compaction_reason(incoming: &PiIncoming) -> Option<CompactionReason>
 fn emit_pi_compaction_event(
     incoming: &PiIncoming,
     active_turn: Option<&ActivePiTurn>,
-    events: &mpsc::UnboundedSender<AgentdToHost>,
+    events: &dyn TurnEventSink,
 ) {
     if let Some(reason) = parse_pi_compaction_reason(incoming)
         && let Some(turn) = active_turn
     {
-        emit_event(
+        emit_turn_event(
             events,
-            AgentdToHost::TurnEvent {
-                turn_id: turn.turn_id.clone(),
-                event: HarnessTurnEvent::ContextCompacted { reason },
-            },
+            &turn.turn_id,
+            HarnessTurnEvent::ContextCompacted { reason },
         );
     }
 }
@@ -1169,11 +1192,29 @@ fn emit_pi_compaction_event(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
 
-    use beamshift_agent_protocol::{AgentdToHost, CompactionReason, HarnessTurnEvent};
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent, TurnAttachment};
+    use beamshift_harness::{
+        DriverTurnEvent, MAX_INLINE_IMAGE_BYTES, TurnEventSink, prepare_turn_attachments,
+    };
     use tokio::sync::mpsc;
+    use uuid::Uuid;
 
-    use super::{ActivePiTurn, PiIncoming, emit_pi_compaction_event};
+    use super::{ActivePiTurn, PiIncoming, build_prompt_command, emit_pi_compaction_event};
+
+    struct ChannelSink(mpsc::UnboundedSender<DriverTurnEvent>);
+
+    impl TurnEventSink for ChannelSink {
+        fn emit(&self, event: DriverTurnEvent) {
+            assert!(self.0.send(event).is_ok());
+        }
+    }
 
     fn new_turn() -> ActivePiTurn {
         ActivePiTurn {
@@ -1185,20 +1226,85 @@ mod tests {
         }
     }
 
-    fn drain_turn_events(rx: &mut mpsc::UnboundedReceiver<AgentdToHost>) -> Vec<HarnessTurnEvent> {
+    fn drain_turn_events(
+        rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>,
+    ) -> Vec<HarnessTurnEvent> {
         let mut out = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            if let AgentdToHost::TurnEvent { event, .. } = msg {
-                out.push(event);
-            }
+            out.push(msg.event);
         }
         out
+    }
+
+    struct WireTestWorkspace {
+        cwd: PathBuf,
+        png_bytes: Vec<u8>,
+        png_att: TurnAttachment,
+        fallback_atts: Vec<TurnAttachment>,
+    }
+
+    impl WireTestWorkspace {
+        fn create() -> Result<Self, std::io::Error> {
+            let cwd = std::env::temp_dir().join(format!("beamshift-pi-wire-{}", Uuid::new_v4()));
+            let att_dir = cwd.join("attachments");
+            fs::create_dir_all(&att_dir)?;
+            let png_bytes = b"\x89PNG\r\n\x1a\npayload".to_vec();
+            let png_path = att_dir.join("shot.png");
+            fs::write(&png_path, &png_bytes)?;
+            let pdf_path = att_dir.join("spec.pdf");
+            fs::write(&pdf_path, b"%PDF-1.7\n")?;
+            let link_path = att_dir.join("link.png");
+            symlink(&png_path, &link_path)?;
+            let huge_path = att_dir.join("huge.png");
+            let mut huge_file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&huge_path)?;
+            huge_file.write_all(&png_bytes)?;
+            huge_file.set_len(MAX_INLINE_IMAGE_BYTES + 1)?;
+            drop(huge_file);
+
+            let png_len = u64::try_from(png_bytes.len()).unwrap_or(0);
+            let make = |path: &std::path::Path, name: &str, mime: &str, size: u64| TurnAttachment {
+                path: path.to_string_lossy().into_owned(),
+                display_name: name.to_owned(),
+                media_type: mime.to_owned(),
+                size_bytes: size,
+            };
+            Ok(Self {
+                png_att: make(&png_path, "shot.png", "image/png", png_len),
+                fallback_atts: vec![
+                    make(&pdf_path, "spec.pdf", "application/pdf", 9),
+                    make(&link_path, "link.png", "image/png", png_len),
+                    make(
+                        &huge_path,
+                        "huge.png",
+                        "image/png",
+                        MAX_INLINE_IMAGE_BYTES + 1,
+                    ),
+                ],
+                cwd,
+                png_bytes,
+            })
+        }
+    }
+
+    impl Drop for WireTestWorkspace {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.cwd)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed for {}: {err}", self.cwd.display());
+            }
+        }
     }
 
     #[test]
     fn compaction_end_replays_real_pi_payloads_and_filters_failures()
     -> Result<(), serde_json::Error> {
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = ChannelSink(tx);
         let active_turn = Some(new_turn());
 
         for ignored in [
@@ -1210,7 +1316,7 @@ mod tests {
             r#"{"type":"compaction","result":{"summary":"legacy"}}"#,
         ] {
             let incoming: PiIncoming = serde_json::from_str(ignored)?;
-            emit_pi_compaction_event(&incoming, active_turn.as_ref(), &tx);
+            emit_pi_compaction_event(&incoming, active_turn.as_ref(), &sink);
         }
         assert!(drain_turn_events(&mut rx).is_empty());
 
@@ -1221,7 +1327,7 @@ mod tests {
             r#"{"type":"compaction_end","result":{"summary":"No reason field"},"aborted":false,"willRetry":false}"#,
         ] {
             let incoming: PiIncoming = serde_json::from_str(emitted)?;
-            emit_pi_compaction_event(&incoming, active_turn.as_ref(), &tx);
+            emit_pi_compaction_event(&incoming, active_turn.as_ref(), &sink);
         }
 
         assert_eq!(
@@ -1247,10 +1353,11 @@ mod tests {
     #[test]
     fn compaction_end_without_active_turn_emits_nothing() -> Result<(), serde_json::Error> {
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = ChannelSink(tx);
         let incoming: PiIncoming = serde_json::from_str(
             r#"{"type":"compaction_end","reason":"threshold","result":{"summary":"condensed"},"aborted":false,"willRetry":false}"#,
         )?;
-        emit_pi_compaction_event(&incoming, None, &tx);
+        emit_pi_compaction_event(&incoming, None, &sink);
         assert!(drain_turn_events(&mut rx).is_empty());
         Ok(())
     }
@@ -1258,15 +1365,7 @@ mod tests {
     #[tokio::test]
     async fn prompt_command_serializes_multimodal_images_and_fallbacks_cleanly()
     -> Result<(), std::io::Error> {
-        use base64::Engine;
-        use base64::engine::general_purpose::STANDARD;
-
-        use crate::drivers::attachments::prepare_turn_attachments;
-        use crate::drivers::attachments::test_fixtures::AttachmentTestWorkspace;
-
-        use super::build_prompt_command;
-
-        let ws = AttachmentTestWorkspace::create("pi-wire")?;
+        let ws = WireTestWorkspace::create()?;
         let prepared_img =
             prepare_turn_attachments(&ws.cwd, std::slice::from_ref(&ws.png_att), true).await;
         let with_text = serde_json::to_value(build_prompt_command(
@@ -1291,8 +1390,7 @@ mod tests {
         assert_eq!(image_only["message"], "");
         assert_eq!(image_only["images"].as_array().map(Vec::len), Some(1));
 
-        let prepared_fallback =
-            prepare_turn_attachments(&ws.cwd, &ws.fallback_attachments(), true).await;
+        let prepared_fallback = prepare_turn_attachments(&ws.cwd, &ws.fallback_atts, true).await;
         let fallback_json = serde_json::to_value(build_prompt_command(
             String::from("p-3"),
             "",

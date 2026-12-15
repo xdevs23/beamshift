@@ -3,25 +3,79 @@
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    AuthorKindWire, CreateTaskCommentRequest, TaskCommentRecord, TaskTrackWire,
+    AuthorKindWire, CommentBlockRecord, CreateTaskCommentRequest, TaskCommentRecord, TaskTrackWire,
 };
+use leptos::html::Input;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
-use crate::api;
+use crate::api::{self, encode_path_segment};
+use crate::attachment_blocks::{AttachmentBlockItem, AttachmentBlockList};
+use crate::attachment_drop::DragDropState;
 use crate::board_fields::{SaveError, SaveFailure, SaveIndicator, SaveState, run_save};
 use crate::board_form::{AuthorBadge, blur_event_target};
 use crate::board_state::BoardCtx;
-use crate::icons::{IconReply, IconTrash};
+use crate::icons::{IconPaperclip, IconReply, IconTrash};
 use crate::markdown::render_markdown;
 use crate::sessions::format_relative_age;
+use crate::staged_attachments::{
+    StagedAttachmentController, StagedAttachmentEndpoint, attach_picked_files, handle_staged_drop,
+    handle_staged_paste, send_block_reason,
+};
+use crate::staged_attachments_ui::{ComposerDropOverlay, StagedAttachmentStrip};
 use crate::styles::{BTN, BTN_PRIMARY, FIELD, ROW_ACTION};
+
+const BOARD_ATTACHMENT_ENDPOINT: StagedAttachmentEndpoint = StagedAttachmentEndpoint {
+    upload_url: board_attachments_url,
+    delete_url: board_attachment_delete_url,
+};
+
+fn board_attachments_url(project_id: &str) -> String {
+    format!(
+        "/api/projects/{}/board/attachments",
+        encode_path_segment(project_id)
+    )
+}
+
+fn board_attachment_delete_url(project_id: &str, attachment_id: &str) -> String {
+    format!(
+        "{}/{}",
+        board_attachments_url(project_id),
+        encode_path_segment(attachment_id)
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommentThread {
     root: TaskCommentRecord,
     replies: Vec<TaskCommentRecord>,
+}
+
+enum RenderedCommentSegment {
+    Text(String),
+    Attachments(Vec<AttachmentBlockItem>),
+}
+
+fn group_comment_blocks(blocks: &[CommentBlockRecord]) -> Vec<RenderedCommentSegment> {
+    let mut segments = Vec::new();
+    for block in blocks {
+        match block {
+            CommentBlockRecord::Text { content } => {
+                segments.push(RenderedCommentSegment::Text(content.clone()));
+            }
+            CommentBlockRecord::Attachment { id, attachment } => {
+                let item = AttachmentBlockItem::from_id_and_dto(id.clone(), attachment.clone());
+                if let Some(RenderedCommentSegment::Attachments(group)) = segments.last_mut() {
+                    group.push(item);
+                } else {
+                    segments.push(RenderedCommentSegment::Attachments(vec![item]));
+                }
+            }
+            CommentBlockRecord::Unknown => {}
+        }
+    }
+    segments
 }
 
 fn build_comment_threads(comments: &[TaskCommentRecord]) -> Vec<CommentThread> {
@@ -146,7 +200,7 @@ pub fn TaskCommentSection(
                     />
                 </div>
             </Show>
-            <CommentComposer task_id=task_id track=track />
+            <TaskCommentComposer ctx=ctx task_id=task_id track=Some(track) />
         </section>
     }
 }
@@ -181,12 +235,9 @@ fn CommentThreadView(
     });
     let active_reply_target = Memo::new(move |_| {
         let target = replying_to.get()?;
-        if target == root_id || reply_ids.with(|ids| ids.contains(&target)) {
-            Some(target)
-        } else {
-            None
-        }
+        (target == root_id || reply_ids.with(|ids| ids.contains(&target))).then_some(target)
     });
+    let close_reply = Callback::new(move |()| replying_to.set(None));
 
     view! {
         <div class="flex flex-col gap-2">
@@ -224,10 +275,11 @@ fn CommentThreadView(
                         }
                     />
                     {move || active_reply_target.get().map(|parent_id| view! {
-                        <ReplyComposer
+                        <TaskCommentComposer
+                            ctx=ctx
                             task_id=task_id
-                            parent_comment_id=parent_id
-                            replying_to=replying_to
+                            parent_comment_id=Some(parent_id)
+                            on_cancel=Some(close_reply)
                         />
                     })}
                 </div>
@@ -246,9 +298,44 @@ fn CommentCard(
     removal: RwSignal<SaveState>,
     now_secs: ReadSignal<u64>,
 ) -> impl IntoView {
-    let confirming_delete = RwSignal::new(false);
-    let reply_count = Memo::new(move |_| comments.with(|list| descendant_count(list, comment_id)));
-    let is_confirming = Memo::new(move |_| reply_count.get() > 0 && confirming_delete.get());
+    let project_id = StoredValue::new(ctx.project_id.get_untracked().unwrap_or_default());
+    let project_root = StoredValue::new(ctx.project_root.get_untracked().unwrap_or_default());
+    let attachment_base_url = Memo::new(move |_| {
+        ctx.project_id
+            .get()
+            .filter(|pid| !pid.is_empty())
+            .map(|pid| board_attachments_url(&pid))
+    });
+
+    view! {
+        <div class="group flex flex-col gap-[5px]">
+            <CommentCardHeader
+                comment_id=comment_id
+                comment=comment
+                comments=comments
+                replying_to=replying_to
+                removal=removal
+                now_secs=now_secs
+            />
+            <CommentCardBlocks
+                comment=comment
+                project_id=project_id
+                project_root=project_root
+                attachment_base_url=attachment_base_url
+            />
+        </div>
+    }
+}
+
+#[component]
+fn CommentCardHeader(
+    comment_id: i64,
+    comment: Memo<Option<TaskCommentRecord>>,
+    comments: Memo<Vec<TaskCommentRecord>>,
+    replying_to: RwSignal<Option<i64>>,
+    removal: RwSignal<SaveState>,
+    now_secs: ReadSignal<u64>,
+) -> impl IntoView {
     let can_delete = Memo::new(move |_| {
         comment.with(|current| {
             current
@@ -256,6 +343,51 @@ fn CommentCard(
                 .is_some_and(|record| record.author_kind == AuthorKindWire::User)
         })
     });
+
+    view! {
+        <div class="flex items-center gap-[7px] min-h-[22px]">
+            {move || comment.get().map(|record| view! {
+                <AuthorBadge kind=record.author_kind label=record.author_label />
+            })}
+            <button
+                type="button"
+                class="inline-flex items-center gap-1 h-[22px] px-1.5 rounded-md text-[11.5px] font-medium text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                on:click=move |_| {
+                    replying_to.update(|current| {
+                        *current = if *current == Some(comment_id) {
+                            None
+                        } else {
+                            Some(comment_id)
+                        };
+                    });
+                }
+            >
+                <IconReply class="!w-3 !h-3" />
+                <span>"Reply"</span>
+            </button>
+            <span class="ml-auto text-[11.5px] text-text-muted tabular-nums whitespace-nowrap">
+                {move || comment.with(|current| {
+                    current
+                        .as_ref()
+                        .map_or_else(String::new, |record| format_relative_age(record.created_at, now_secs.get()))
+                })}
+            </span>
+            <Show when=move || can_delete.get()>
+                <CommentDeleteButton comment_id=comment_id comments=comments removal=removal />
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn CommentDeleteButton(
+    comment_id: i64,
+    comments: Memo<Vec<TaskCommentRecord>>,
+    removal: RwSignal<SaveState>,
+) -> impl IntoView {
+    let confirming_delete = RwSignal::new(false);
+    let reply_count = Memo::new(move |_| comments.with(|list| descendant_count(list, comment_id)));
+    let is_confirming = Memo::new(move |_| reply_count.get() > 0 && confirming_delete.get());
     let delete_label = Memo::new(move |_| {
         if is_confirming.get() {
             let count = reply_count.get();
@@ -265,127 +397,236 @@ fn CommentCard(
             String::from("Delete comment")
         }
     });
-    let project_id = StoredValue::new(ctx.project_id.get_untracked().unwrap_or_default());
-    let project_root = StoredValue::new(ctx.project_root.get_untracked().unwrap_or_default());
 
     view! {
-        <div class="group flex flex-col gap-[5px]">
-            <div class="flex items-center gap-[7px] min-h-[22px]">
-                {move || comment.get().map(|record| view! {
-                    <AuthorBadge kind=record.author_kind label=record.author_label />
-                })}
-                <button
-                    type="button"
-                    class="inline-flex items-center gap-1 h-[22px] px-1.5 rounded-md text-[11.5px] font-medium text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
-                    on:click=move |_| {
-                        replying_to.update(|current| {
-                            *current = if *current == Some(comment_id) {
-                                None
-                            } else {
-                                Some(comment_id)
-                            };
-                        });
-                    }
-                >
-                    <IconReply class="!w-3 !h-3" />
-                    <span>"Reply"</span>
-                </button>
-                <span class="ml-auto text-[11.5px] text-text-muted tabular-nums whitespace-nowrap">
-                    {move || comment.with(|current| {
-                        current
-                            .as_ref()
-                            .map_or_else(String::new, |record| format_relative_age(record.created_at, now_secs.get()))
-                    })}
-                </span>
-                <Show when=move || can_delete.get()>
-                    <button
-                        type="button"
-                        class=move || {
-                            if is_confirming.get() {
-                                format!("{ROW_ACTION} !w-auto px-1.5 inline-flex items-center gap-1 !opacity-100 !bg-danger-bg !text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)]")
-                            } else {
-                                String::from(ROW_ACTION)
-                            }
-                        }
-                        aria-label=move || delete_label.get()
-                        title=move || delete_label.get()
-                        on:blur=move |_| confirming_delete.set(false)
-                        on:click=move |_| {
-                            if reply_count.get_untracked() > 0 && !confirming_delete.get_untracked() {
-                                confirming_delete.set(true);
-                            } else {
-                                confirming_delete.set(false);
-                                run_save(removal, api::delete_task_comment(comment_id));
-                            }
-                        }
-                    >
-                        <IconTrash class="!w-3.5 !h-3.5" />
-                        <Show when=move || is_confirming.get()>
-                            <span class="text-[11px] font-semibold whitespace-nowrap">"Delete?"</span>
-                        </Show>
-                    </button>
-                </Show>
-            </div>
-            {move || comment.with(|current| {
-                current.as_ref().map(|record| {
-                    project_id.with_value(|pid| {
-                        project_root.with_value(|root| {
-                            render_markdown(
-                                &record.body,
-                                pid,
-                                root,
-                                "text-[13px] leading-[1.5] text-text gap-1.5",
-                            )
-                        })
-                    })
-                })
-            })}
-        </div>
+        <button
+            type="button"
+            class=move || {
+                if is_confirming.get() {
+                    format!("{ROW_ACTION} !w-auto px-1.5 inline-flex items-center gap-1 !opacity-100 !bg-danger-bg !text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)]")
+                } else {
+                    String::from(ROW_ACTION)
+                }
+            }
+            aria-label=move || delete_label.get()
+            title=move || delete_label.get()
+            on:blur=move |_| confirming_delete.set(false)
+            on:click=move |_| {
+                if reply_count.get_untracked() > 0 && !confirming_delete.get_untracked() {
+                    confirming_delete.set(true);
+                } else {
+                    confirming_delete.set(false);
+                    run_save(removal, api::delete_task_comment(comment_id));
+                }
+            }
+        >
+            <IconTrash class="!w-3.5 !h-3.5" />
+            <Show when=move || is_confirming.get()>
+                <span class="text-[11px] font-semibold whitespace-nowrap">"Delete?"</span>
+            </Show>
+        </button>
     }
 }
 
 #[component]
-fn ReplyComposer(
-    task_id: i64,
-    parent_comment_id: i64,
-    replying_to: RwSignal<Option<i64>>,
+fn CommentCardBlocks(
+    comment: Memo<Option<TaskCommentRecord>>,
+    project_id: StoredValue<String>,
+    project_root: StoredValue<String>,
+    attachment_base_url: Memo<Option<String>>,
 ) -> impl IntoView {
-    let body = RwSignal::new(String::new());
-    let save = RwSignal::new(SaveState::Idle);
-    let is_blank = Memo::new(move |_| body.with(|text| text.trim().is_empty()));
+    view! {
+        {move || comment.with(|current| {
+            current.as_ref().map(|record| {
+                let segments = group_comment_blocks(&record.blocks);
+                view! {
+                    <div class="flex flex-col gap-2 min-w-0">
+                        {segments
+                            .into_iter()
+                            .map(|segment| match segment {
+                                RenderedCommentSegment::Text(content) => {
+                                    project_id.with_value(|pid| {
+                                        project_root.with_value(|root| {
+                                            render_markdown(
+                                                &content,
+                                                pid,
+                                                root,
+                                                "text-[13px] leading-[1.5] text-text gap-1.5",
+                                            )
+                                        })
+                                    })
+                                    .into_any()
+                                }
+                                RenderedCommentSegment::Attachments(items) => view! {
+                                    <AttachmentBlockList
+                                        attachments=items
+                                        base_url=attachment_base_url
+                                    />
+                                }
+                                .into_any(),
+                            })
+                            .collect_view()}
+                    </div>
+                }
+            })
+        })}
+    }
+}
 
-    let submit = move || {
-        if is_blank.get_untracked() || save.with_untracked(SaveState::is_saving) {
+struct ComposerPresentation {
+    container_class: &'static str,
+    textarea_min_height: &'static str,
+    placeholder: &'static str,
+    aria_label: &'static str,
+    submit_label: &'static str,
+    saving_label: &'static str,
+}
+
+const fn composer_presentation(is_reply: bool) -> ComposerPresentation {
+    if is_reply {
+        ComposerPresentation {
+            container_class: "relative flex flex-col gap-[7px] p-[9px] rounded-[9px] bg-well shadow-[inset_0_0_0_1px_var(--border-strong)]",
+            textarea_min_height: "min-h-[62px]",
+            placeholder: "Reply to thread (Markdown, paste or drop files)",
+            aria_label: "Reply to thread",
+            submit_label: "Reply",
+            saving_label: "Replying…",
+        }
+    } else {
+        ComposerPresentation {
+            container_class: "relative flex flex-col gap-2 mt-0.5 rounded-[12px]",
+            textarea_min_height: "min-h-[64px]",
+            placeholder: "Write a comment (Markdown, paste or drop files)",
+            aria_label: "Write a comment",
+            submit_label: "Comment",
+            saving_label: "Posting…",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CommentSubmitContext {
+    ctx: BoardCtx,
+    task_id: i64,
+    parent_comment_id: Option<i64>,
+    body: RwSignal<String>,
+    save: RwSignal<SaveState>,
+    is_saving: Memo<bool>,
+    send_block: Memo<Option<&'static str>>,
+    attachments: StagedAttachmentController,
+    on_success: Option<Callback<()>>,
+}
+
+fn submit_comment(submit: &CommentSubmitContext) {
+    let submit = *submit;
+    if submit.is_saving.get_untracked() {
+        return;
+    }
+    if let Some(reason) = submit.send_block.get_untracked() {
+        submit.ctx.show_toast.run((
+            String::from(reason),
+            submit.attachments.has_failed_untracked(),
+        ));
+        return;
+    }
+    let raw_body = submit.body.get_untracked();
+    let staged = submit.attachments.take_ready_for_send();
+    let attachment_ids = staged.attachment_ids();
+    let trimmed_body = (!raw_body.trim().is_empty()).then_some(raw_body);
+    if trimmed_body.is_none() && attachment_ids.is_empty() {
+        return;
+    }
+    let payload = CreateTaskCommentRequest {
+        parent_comment_id: submit.parent_comment_id,
+        body: trimmed_body,
+        attachment_ids,
+    };
+    submit.save.set(SaveState::Saving);
+    spawn_local(async move {
+        let outcome = api::create_task_comment(submit.task_id, &payload).await;
+        if submit.save.is_disposed() {
+            if outcome.is_err() {
+                staged.discard_on_server();
+            }
             return;
         }
-        let payload = CreateTaskCommentRequest {
-            parent_comment_id: Some(parent_comment_id),
-            body: body.get_untracked(),
-        };
-        save.set(SaveState::Saving);
-        spawn_local(async move {
-            let outcome = api::create_task_comment(task_id, &payload).await;
-            if save.is_disposed() {
-                return;
-            }
-            match outcome {
-                Ok(_) => {
-                    body.set(String::new());
-                    save.set(SaveState::Idle);
-                    replying_to.set(None);
+        match outcome {
+            Ok(_) => {
+                drop(staged);
+                submit.body.set(String::new());
+                submit.save.set(SaveState::Idle);
+                if let Some(on_success) = submit.on_success {
+                    on_success.run(());
                 }
-                Err(err) => save.set(SaveState::Failed(SaveFailure::Request(err))),
             }
-        });
+            Err(err) => {
+                submit.attachments.restore_after_failed_send(staged);
+                submit
+                    .save
+                    .set(SaveState::Failed(SaveFailure::Request(err)));
+            }
+        }
+    });
+}
+
+#[component]
+fn TaskCommentComposer(
+    ctx: BoardCtx,
+    task_id: i64,
+    #[prop(default = None)] parent_comment_id: Option<i64>,
+    #[prop(default = None)] track: Option<Signal<TaskTrackWire>>,
+    #[prop(default = None)] on_cancel: Option<Callback<()>>,
+) -> impl IntoView {
+    let style = composer_presentation(parent_comment_id.is_some());
+    let body = RwSignal::new(String::new());
+    let save = RwSignal::new(SaveState::Idle);
+    let is_saving = Memo::new(move |_| save.with(SaveState::is_saving));
+    let scope_id = Memo::new(move |_| ctx.project_id.get().unwrap_or_default());
+    let attachments =
+        StagedAttachmentController::new(scope_id, BOARD_ATTACHMENT_ENDPOINT, ctx.show_toast);
+    let drop_state = DragDropState::new();
+    let send_block = Memo::new(move |_| {
+        send_block_reason(attachments.has_uploading(), attachments.has_failed())
+    });
+    let has_payload =
+        Memo::new(move |_| body.with(|text| !text.trim().is_empty()) || attachments.has_ready());
+    let can_submit =
+        Memo::new(move |_| has_payload.get() && send_block.get().is_none() && !is_saving.get());
+    let submit_ctx = CommentSubmitContext {
+        ctx,
+        task_id,
+        parent_comment_id,
+        body,
+        save,
+        is_saving,
+        send_block,
+        attachments,
+        on_success: on_cancel,
     };
 
     view! {
-        <div class="flex flex-col gap-[7px] p-[9px] rounded-[9px] bg-well shadow-[inset_0_0_0_1px_var(--border-strong)]">
+        <div
+            class=style.container_class
+            on:dragenter=move |event| {
+                if !is_saving.get_untracked() {
+                    drop_state.handle_drag_enter(&event);
+                }
+            }
+            on:dragover=move |event| {
+                if !is_saving.get_untracked() {
+                    DragDropState::handle_drag_over(&event);
+                }
+            }
+            on:dragleave=move |event| drop_state.handle_drag_leave(&event)
+            on:drop=move |event| handle_staged_drop(drop_state, attachments, is_saving, &event)
+        >
+            <ComposerDropOverlay active=drop_state.active />
+            <StagedAttachmentStrip attachments=attachments disabled=is_saving />
             <textarea
-                class=format!("block w-full min-h-[62px] px-[11px] py-[7px] rounded-[9px] resize-y disabled:opacity-60 {FIELD}")
-                placeholder="Reply to thread (Markdown)"
-                aria-label="Reply to thread"
-                prop:disabled=move || save.with(SaveState::is_saving)
+                class=format!("block w-full {} px-[11px] py-[7px] rounded-[9px] resize-y disabled:opacity-60 {FIELD}", style.textarea_min_height)
+                placeholder=style.placeholder
+                aria-label=style.aria_label
+                prop:disabled=move || is_saving.get()
                 prop:value=move || body.get()
                 on:input=move |event| {
                     if save.with_untracked(|state| matches!(state, SaveState::Failed(_))) {
@@ -393,15 +634,19 @@ fn ReplyComposer(
                     }
                     body.set(event_target_value(&event));
                 }
+                on:paste=move |event| handle_staged_paste(attachments, is_saving, &event)
                 on:keydown=move |event: KeyboardEvent| match event.key().as_str() {
                     "Enter" if event.ctrl_key() || event.meta_key() => {
                         event.prevent_default();
-                        submit();
+                        submit_comment(&submit_ctx);
                     }
                     "Escape" => {
                         event.stop_propagation();
-                        if is_blank.get_untracked() {
-                            replying_to.set(None);
+                        if let Some(cancel) = on_cancel
+                            && !has_payload.get_untracked()
+                            && !attachments.has_any()
+                        {
+                            cancel.run(());
                         } else {
                             blur_event_target(&event);
                         }
@@ -410,22 +655,58 @@ fn ReplyComposer(
                 }
             ></textarea>
             <SaveError state=save />
-            <div class="flex items-center justify-end gap-[7px]">
+            <ComposerFooter
+                attachments=attachments
+                is_saving=is_saving
+                can_submit=can_submit
+                send_block=send_block
+                track=track
+                on_cancel=on_cancel
+                submit_label=style.submit_label
+                saving_label=style.saving_label
+                on_submit=Callback::new(move |()| submit_comment(&submit_ctx))
+            />
+        </div>
+    }
+}
+
+#[component]
+fn ComposerFooter(
+    attachments: StagedAttachmentController,
+    is_saving: Memo<bool>,
+    can_submit: Memo<bool>,
+    send_block: Memo<Option<&'static str>>,
+    track: Option<Signal<TaskTrackWire>>,
+    on_cancel: Option<Callback<()>>,
+    submit_label: &'static str,
+    saving_label: &'static str,
+    on_submit: Callback<()>,
+) -> impl IntoView {
+    view! {
+        <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0 overflow-hidden">
+                <ComposerAttachButton attachments=attachments is_saving=is_saving />
+                {track.map(|track_signal| view! { <ComposerTrackHint track=track_signal /> })}
+            </div>
+            <div class="flex items-center gap-[7px] flex-none">
+                {on_cancel.map(|cancel| view! {
+                    <button
+                        type="button"
+                        class=format!("{BTN} !min-h-[30px] max-md:!min-h-10 !px-2.5 !text-[12.5px] !rounded-lg")
+                        disabled=move || is_saving.get()
+                        on:click=move |_| cancel.run(())
+                    >
+                        "Cancel"
+                    </button>
+                })}
                 <button
                     type="button"
-                    class=format!("{BTN} !min-h-[30px] max-md:!min-h-10 !px-2.5 !text-[12.5px] !rounded-lg")
-                    disabled=move || save.with(SaveState::is_saving)
-                    on:click=move |_| replying_to.set(None)
+                    class=format!("{BTN_PRIMARY} !min-h-[30px] max-md:!min-h-10 !px-[11px] !text-[12.5px] !rounded-lg flex-none")
+                    disabled=move || !can_submit.get()
+                    title=move || send_block.get().unwrap_or("")
+                    on:click=move |_| on_submit.run(())
                 >
-                    "Cancel"
-                </button>
-                <button
-                    type="button"
-                    class=format!("{BTN_PRIMARY} !min-h-[30px] max-md:!min-h-10 !px-[11px] !text-[12.5px] !rounded-lg")
-                    disabled=move || is_blank.get() || save.with(SaveState::is_saving)
-                    on:click=move |_| submit()
-                >
-                    {move || if save.with(SaveState::is_saving) { "Replying…" } else { "Reply" }}
+                    {move || if is_saving.get() { saving_label } else { submit_label }}
                 </button>
             </div>
         </div>
@@ -433,87 +714,60 @@ fn ReplyComposer(
 }
 
 #[component]
-fn CommentComposer(task_id: i64, track: Signal<TaskTrackWire>) -> impl IntoView {
-    let body = RwSignal::new(String::new());
-    let save = RwSignal::new(SaveState::Idle);
-    let is_blank = Memo::new(move |_| body.with(|text| text.trim().is_empty()));
-
-    let submit = move || {
-        if is_blank.get_untracked() || save.with_untracked(SaveState::is_saving) {
-            return;
-        }
-        let payload = CreateTaskCommentRequest {
-            parent_comment_id: None,
-            body: body.get_untracked(),
-        };
-        save.set(SaveState::Saving);
-        spawn_local(async move {
-            let outcome = api::create_task_comment(task_id, &payload).await;
-            if save.is_disposed() {
-                return;
-            }
-            match outcome {
-                Ok(_) => {
-                    body.set(String::new());
-                    save.set(SaveState::Idle);
-                }
-                Err(err) => save.set(SaveState::Failed(SaveFailure::Request(err))),
-            }
-        });
-    };
-
+fn ComposerAttachButton(
+    attachments: StagedAttachmentController,
+    is_saving: Memo<bool>,
+) -> impl IntoView {
+    let file_picker_ref = NodeRef::<Input>::new();
     view! {
-        <div class="flex flex-col gap-2 mt-0.5">
-            <textarea
-                class=format!("block w-full min-h-[64px] px-[11px] py-[7px] rounded-[9px] resize-y disabled:opacity-60 {FIELD}")
-                placeholder="Write a comment (Markdown)"
-                aria-label="Write a comment"
-                prop:disabled=move || save.with(SaveState::is_saving)
-                prop:value=move || body.get()
-                on:input=move |event| {
-                    if save.with_untracked(|state| matches!(state, SaveState::Failed(_))) {
-                        save.set(SaveState::Idle);
-                    }
-                    body.set(event_target_value(&event));
+        <input
+            node_ref=file_picker_ref
+            type="file"
+            multiple
+            disabled=move || is_saving.get()
+            class="hidden"
+            tabindex="-1"
+            aria-hidden="true"
+            on:change=move |_| {
+                attach_picked_files(&file_picker_ref, attachments, is_saving.get_untracked());
+            }
+        />
+        <button
+            type="button"
+            disabled=move || is_saving.get()
+            aria-label="Attach files"
+            title="Attach files"
+            class="w-[30px] h-[30px] rounded-lg grid place-items-center bg-hover hover:bg-active text-text-muted hover:text-text-strong flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
+            on:click=move |_| {
+                if !is_saving.get_untracked()
+                    && let Some(picker) = file_picker_ref.get_untracked()
+                {
+                    picker.click();
                 }
-                on:keydown=move |event: KeyboardEvent| match event.key().as_str() {
-                    "Enter" if event.ctrl_key() || event.meta_key() => {
-                        event.prevent_default();
-                        submit();
-                    }
-                    "Escape" => {
-                        event.stop_propagation();
-                        blur_event_target(&event);
-                    }
-                    _ => {}
+            }
+        >
+            <IconPaperclip class="!w-3.5 !h-3.5" />
+        </button>
+    }
+}
+
+#[component]
+fn ComposerTrackHint(track: Signal<TaskTrackWire>) -> impl IntoView {
+    view! {
+        <span class="inline-flex items-center gap-1.5 text-[11.5px] text-text-muted min-w-0 overflow-hidden">
+            {move || if track.get() == TaskTrackWire::Orchestrated {
+                view! {
+                    <span class="w-[7px] h-[7px] rounded-full flex-none bg-info" aria-hidden="true"></span>
+                    <span class="overflow-hidden text-ellipsis whitespace-nowrap">"Orchestrated run context"</span>
                 }
-            ></textarea>
-            <SaveError state=save />
-            <div class="flex items-center justify-between gap-2">
-                <span class="inline-flex items-center gap-1.5 text-[11.5px] text-text-muted min-w-0 overflow-hidden">
-                    {move || if track.get() == TaskTrackWire::Orchestrated {
-                        view! {
-                            <span class="w-[7px] h-[7px] rounded-full flex-none bg-info" aria-hidden="true"></span>
-                            <span class="overflow-hidden text-ellipsis whitespace-nowrap">"Orchestrated run context"</span>
-                        }
-                        .into_any()
-                    } else {
-                        view! {
-                            <span class="w-[7px] h-[7px] rounded-full flex-none bg-live" aria-hidden="true"></span>
-                            <span class="overflow-hidden text-ellipsis whitespace-nowrap">"Manual VM agents can reply here"</span>
-                        }
-                        .into_any()
-                    }}
-                </span>
-                <button
-                    type="button"
-                    class=format!("{BTN_PRIMARY} !min-h-[30px] max-md:!min-h-10 !px-[11px] !text-[12.5px] !rounded-lg flex-none")
-                    disabled=move || is_blank.get() || save.with(SaveState::is_saving)
-                    on:click=move |_| submit()
-                >
-                    {move || if save.with(SaveState::is_saving) { "Posting…" } else { "Comment" }}
-                </button>
-            </div>
-        </div>
+                .into_any()
+            } else {
+                view! {
+                    <span class="w-[7px] h-[7px] rounded-full flex-none bg-live" aria-hidden="true"></span>
+                    <span class="overflow-hidden text-ellipsis whitespace-nowrap">"Manual VM agents can reply here"</span>
+                }
+                .into_any()
+            }}
+        </span>
     }
 }

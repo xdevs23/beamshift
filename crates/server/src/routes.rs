@@ -30,6 +30,8 @@ use crate::assets;
 use crate::attachments_api;
 use crate::auth;
 use crate::board_api;
+use crate::board_attachments::BoardAttachmentStore;
+use crate::board_attachments_api;
 use crate::board_comments_api;
 use crate::board_drafts_api;
 use crate::board_events_api;
@@ -82,6 +84,7 @@ pub struct ServerContext {
     pub dashboard: Arc<DashboardHub>,
     pub local_attachments: Arc<LocalAttachmentStore>,
     pub manager_attachments: Arc<ManagerAttachmentStore>,
+    pub board_attachments: Arc<BoardAttachmentStore>,
     pub opening_tabs: Arc<OpeningTabs>,
     pub voice: Arc<VoiceRuntime>,
     pub fonts_dir: Option<PathBuf>,
@@ -332,6 +335,15 @@ fn board_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/milestone-dependencies/{id}",
             delete(board_relations_api::delete_milestone_dependency),
+        )
+        .route(
+            "/api/projects/{id}/board/attachments",
+            post(board_attachments_api::upload_attachment),
+        )
+        .route(
+            "/api/projects/{id}/board/attachments/{attachment_id}",
+            get(board_attachments_api::serve_attachment)
+                .delete(board_attachments_api::delete_attachment),
         )
         .route(
             "/api/tasks/{id}/comments",

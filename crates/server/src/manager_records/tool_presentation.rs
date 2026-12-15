@@ -211,6 +211,8 @@ struct ToolResultFields {
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     title: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    filename: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     draft_path: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     file_path: Option<String>,
@@ -540,9 +542,10 @@ fn classify_tool(
 ) -> ManagerToolKind {
     if let Some(tool) = board_tool {
         return match tool {
-            BoardTool::GetOverview | BoardTool::GetChanges | BoardTool::GetTask => {
-                ManagerToolKind::BoardRead
-            }
+            BoardTool::GetOverview
+            | BoardTool::GetChanges
+            | BoardTool::GetTask
+            | BoardTool::GetAttachment => ManagerToolKind::BoardRead,
             BoardTool::CreateTask
             | BoardTool::UpdateTask
             | BoardTool::MoveTaskStatus
@@ -771,11 +774,13 @@ pub(super) fn extract_result_fields(
     } else {
         ExtractedRelationFields::default()
     };
-    let title = fields
-        .title
-        .as_deref()
-        .and_then(non_empty_trimmed)
-        .map(str::to_owned);
+    let title = first_non_empty([
+        fields.title.as_deref(),
+        (board_tool == Some(BoardTool::GetAttachment))
+            .then_some(fields.filename.as_deref())
+            .flatten(),
+    ])
+    .map(str::to_owned);
     let draft_path = first_non_empty([
         fields.draft_path.as_deref(),
         (board_tool == Some(BoardTool::AttachDraft))
@@ -840,6 +845,10 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
             match (ctx.board_tool, display_task_key(ctx.task_key, ctx.task_id)) {
                 (Some(BoardTool::GetTask), Some(key)) => format!("Task {key}"),
                 (Some(BoardTool::GetTask), None) => String::from("Board task"),
+                (Some(BoardTool::GetAttachment), _) => match ctx.title {
+                    Some(filename) => format!("Attachment {filename}"),
+                    None => String::from("Board attachment"),
+                },
                 _ => String::from("Board overview"),
             }
         }
@@ -924,9 +933,16 @@ fn build_milestone_label(ctx: &PresentationContext<'_>) -> String {
             Some((from, to)) => format!("Unlinked {from} → {to}"),
             None => String::from("Unlink relation"),
         },
-        (Some(BoardTool::GetOverview | BoardTool::GetChanges | BoardTool::GetTask) | None, _) => {
-            humanize_tool_name(ctx.canonical)
-        }
+        (
+            Some(
+                BoardTool::GetOverview
+                | BoardTool::GetChanges
+                | BoardTool::GetTask
+                | BoardTool::GetAttachment,
+            )
+            | None,
+            _,
+        ) => humanize_tool_name(ctx.canonical),
     }
 }
 
@@ -949,6 +965,10 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
             match (ctx.board_tool, display_task_key(ctx.task_key, ctx.task_id)) {
                 (Some(BoardTool::GetTask), Some(key)) => format!("Task {key}"),
                 (Some(BoardTool::GetTask), None) => String::from("Board task"),
+                (Some(BoardTool::GetAttachment), _) => match ctx.title {
+                    Some(filename) => format!("Attachment {filename}"),
+                    None => String::from("Board attachment"),
+                },
                 (Some(BoardTool::GetChanges), Some(key)) => format!("Board changes · {key}"),
                 (Some(BoardTool::GetChanges), None) => String::from("Board changes"),
                 _ => match ctx.status_label {
@@ -1519,5 +1539,54 @@ mod tests {
         assert_eq!(unlinked_subtask.label, "Unlinked #12.1 → #15");
         assert_eq!(unlinked_subtask.summary, "#12.1 depends on #15");
         assert_eq!(unlinked_subtask.task_id, Some(45));
+    }
+
+    #[test]
+    fn formats_board_get_attachment_and_scopes_filename_extraction() {
+        let pending = build_tool_presentation(
+            "mcp__beamshift__board_get_attachment",
+            &json!({ "attachment_id": "att-123" }).to_string(),
+            None,
+        );
+        assert_eq!(pending.kind, ManagerToolKind::BoardRead);
+        assert_eq!(pending.kind.category(), ManagerToolCategory::Explore);
+        assert_eq!(pending.label, "Board attachment");
+        assert_eq!(pending.summary, "Board attachment");
+
+        let attachment_result = json!({
+            "id": "att-123",
+            "filename": "screenshot.png",
+            "media_type": "image/png",
+            "size_bytes": 4096
+        })
+        .to_string();
+        let extracted = extract_result_fields(Some("board_get_attachment"), &attachment_result);
+        assert_eq!(extracted.title.as_deref(), Some("screenshot.png"));
+
+        let enriched = build_tool_presentation(
+            "call_mcp_tool",
+            &json!({
+                "ServerName": "beamshift",
+                "ToolName": "board_get_attachment",
+                "Arguments": { "attachment_id": "att-123" }
+            })
+            .to_string(),
+            extracted.to_enrichment().as_ref(),
+        );
+        assert_eq!(enriched.kind, ManagerToolKind::BoardRead);
+        assert_eq!(enriched.label, "Attachment screenshot.png");
+        assert_eq!(enriched.summary, "Attachment screenshot.png");
+
+        let unrelated = extract_result_fields(
+            Some("custom_tool"),
+            &json!({ "filename": "should-not-become-title.txt" }).to_string(),
+        );
+        assert_eq!(unrelated.title, None);
+
+        let other_board_tool = extract_result_fields(
+            Some("board_get_task"),
+            &json!({ "id": 12, "filename": "ignored.png" }).to_string(),
+        );
+        assert_eq!(other_board_tool.title, None);
     }
 }

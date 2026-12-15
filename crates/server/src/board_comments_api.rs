@@ -5,14 +5,23 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use beamshift_contracts::{CreateTaskCommentRequest, TaskCommentRecord};
+use beamshift_contracts::{
+    AttachmentBlockDto, CommentBlockRecord, CreateTaskCommentRequest, TaskCommentRecord,
+    is_safe_inline_image,
+};
 use beamshift_core::board::{BoardAuthor, BoardStore, TaskId};
 use beamshift_core::board_comment::{
-    NewTaskComment, TaskComment, TaskCommentId, TaskCommentRejection,
+    CommentBlock, MAX_COMMENT_BODY_CHARS, NewTaskComment, TaskComment, TaskCommentId,
+    TaskCommentRejection,
 };
+use beamshift_store::SqliteStore;
 use tokio::task;
+use tracing::{error, warn};
 
 use crate::board_api::{BoardApiError, author_kind_to_wire};
+use crate::board_attachments::{
+    BoardAttachmentMaterializeError, BoardAttachmentResolveError, BoardAttachmentStore,
+};
 use crate::board_relations_api::storage_task_failed;
 use crate::routes::ServerContext;
 
@@ -21,20 +30,72 @@ pub async fn create_task_comment(
     Path(task_id): Path<i64>,
     Json(payload): Json<CreateTaskCommentRequest>,
 ) -> Result<(StatusCode, Json<TaskCommentRecord>), BoardApiError> {
-    let input = NewTaskComment::new(
+    let task_id = TaskId::new(task_id);
+    let store = Arc::clone(&context.store);
+    let board_attachments = Arc::clone(&context.board_attachments);
+    let created = task::spawn_blocking(move || {
+        commit_create_task_comment(&store, &board_attachments, task_id, payload)
+    })
+    .await
+    .map_err(|err| storage_task_failed(&err))??;
+
+    Ok((StatusCode::CREATED, Json(task_comment_to_record(created))))
+}
+
+fn commit_create_task_comment(
+    store: &SqliteStore,
+    board_attachments: &BoardAttachmentStore,
+    task_id: TaskId,
+    payload: CreateTaskCommentRequest,
+) -> Result<TaskComment, BoardApiError> {
+    let body_text = payload
+        .body
+        .as_deref()
+        .filter(|text| !text.trim().is_empty());
+    if let Some(text) = body_text
+        && text.chars().count() > MAX_COMMENT_BODY_CHARS
+    {
+        return Err(rejected_comment(TaskCommentRejection::BodyTooLong));
+    }
+    if body_text.is_none() && payload.attachment_ids.is_empty() {
+        return Err(rejected_comment(TaskCommentRejection::BodyBlank));
+    }
+
+    let Some(task) = store
+        .get_task(task_id)
+        .map_err(|err| BoardApiError::from_store(&err))?
+    else {
+        return Err(BoardApiError::not_found(
+            "task_not_found",
+            format!("Task #{} not found.", task_id.as_i64()),
+        ));
+    };
+
+    let claimed = board_attachments
+        .claim_batch(&task.project_id, &payload.attachment_ids)
+        .map_err(from_attachment_resolve)?;
+    let materialized = claimed
+        .materialize()
+        .map_err(|err| from_attachment_materialize(&err))?;
+
+    let input = NewTaskComment::from_parts(
         payload.parent_comment_id.map(TaskCommentId::new),
         BoardAuthor::user(),
         payload.body,
+        materialized.attachments(),
     )
     .map_err(rejected_comment)?;
-    let task_id = TaskId::new(task_id);
-    let store = Arc::clone(&context.store);
-    let created = task::spawn_blocking(move || store.create_task_comment(task_id, &input, None))
-        .await
-        .map_err(|err| storage_task_failed(&err))?
-        .map_err(|err| BoardApiError::from_store(&err))?;
 
-    Ok((StatusCode::CREATED, Json(task_comment_to_record(created))))
+    match store.create_task_comment(task_id, &input, None) {
+        Ok(created) => {
+            materialized.commit();
+            Ok(created)
+        }
+        Err(err) => {
+            materialized.rollback();
+            Err(BoardApiError::from_store(&err))
+        }
+    }
 }
 
 pub async fn delete_task_comment(
@@ -48,24 +109,60 @@ pub async fn delete_task_comment(
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
 
-    if deleted {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(BoardApiError::not_found(
+    let Some(deleted_comment) = deleted else {
+        return Err(BoardApiError::not_found(
             "comment_not_found",
             "Comment not found.",
-        ))
+        ));
+    };
+
+    if !deleted_comment.attachment_files.is_empty() {
+        let board_attachments = Arc::clone(&context.board_attachments);
+        let project_id = deleted_comment.project_id;
+        let files = deleted_comment.attachment_files;
+        let cleanup = task::spawn_blocking(move || {
+            board_attachments.remove_committed_files(&project_id, &files);
+        })
+        .await;
+        if let Err(err) = cleanup {
+            warn!(%err, comment_id = id, "board comment attachment cleanup task failed");
+        }
     }
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) fn task_comment_to_record(comment: TaskComment) -> TaskCommentRecord {
+    let blocks = comment
+        .blocks
+        .into_iter()
+        .map(|block| match block {
+            CommentBlock::Text { content } => CommentBlockRecord::Text { content },
+            CommentBlock::Attachment {
+                attachment_id,
+                attachment,
+            } => {
+                let is_image = is_safe_inline_image(&attachment.media_type);
+                CommentBlockRecord::Attachment {
+                    id: attachment_id.into_inner(),
+                    attachment: AttachmentBlockDto {
+                        storage_name: attachment.storage_name,
+                        display_name: attachment.display_name,
+                        media_type: attachment.media_type,
+                        size_bytes: attachment.size_bytes,
+                        is_image,
+                    },
+                }
+            }
+        })
+        .collect();
     TaskCommentRecord {
         id: comment.id.as_i64(),
         task_id: comment.task_id.as_i64(),
         parent_comment_id: comment.parent_comment_id.map(TaskCommentId::as_i64),
         author_kind: author_kind_to_wire(comment.author.kind()),
         author_label: comment.author.label().to_owned(),
-        body: comment.body,
+        blocks,
         created_at: comment.created_at,
         updated_at: comment.updated_at,
     }
@@ -77,4 +174,291 @@ fn rejected_comment(rejection: TaskCommentRejection) -> BoardApiError {
         TaskCommentRejection::BodyTooLong => "comment_body_too_long",
     };
     BoardApiError::bad_request(code, rejection.to_string())
+}
+
+fn from_attachment_resolve(err: BoardAttachmentResolveError) -> BoardApiError {
+    match err {
+        BoardAttachmentResolveError::InvalidProjectId
+        | BoardAttachmentResolveError::InvalidAttachmentId { .. }
+        | BoardAttachmentResolveError::DuplicateAttachmentId { .. } => {
+            BoardApiError::bad_request("invalid_attachment_id", err.to_string())
+        }
+        BoardAttachmentResolveError::AttachmentNotFound { .. } => {
+            BoardApiError::bad_request("attachment_not_found", err.to_string())
+        }
+        other => {
+            error!(%other, "failed to resolve board comment attachment");
+            BoardApiError::internal("Failed to resolve uploaded attachment.")
+        }
+    }
+}
+
+fn from_attachment_materialize(err: &BoardAttachmentMaterializeError) -> BoardApiError {
+    error!(%err, "failed to materialize board comment attachment");
+    BoardApiError::internal("Failed to store uploaded attachment.")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use axum::body::Body;
+    use beamshift_contracts::CreateTaskCommentRequest;
+    use beamshift_core::board::{BoardStore, NewTask, TaskStatus, TaskTrack};
+    use beamshift_core::board_comment::CommentBlock;
+    use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+    use beamshift_store::SqliteStore;
+    use uuid::Uuid;
+
+    use crate::attachment_name::AttachmentFileName;
+    use crate::board_attachments::{BoardAttachmentStore, open_project_attachments_dir_under};
+
+    use super::commit_create_task_comment;
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Result<Self, std::io::Error> {
+            let path = std::env::temp_dir().join(format!(
+                "beamshift-board-comments-api-{label}-{}",
+                Uuid::new_v4()
+            ));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed for {}: {err}", self.path.display());
+            }
+        }
+    }
+
+    struct CleanupFixture {
+        temp: TempDirGuard,
+        store: SqliteStore,
+        board_attachments: BoardAttachmentStore,
+        project_id: ProjectId,
+        parent_task: beamshift_core::board::TaskId,
+        sub_task: beamshift_core::board::TaskId,
+        second_task: beamshift_core::board::TaskId,
+    }
+
+    impl CleanupFixture {
+        fn open() -> Result<Self, String> {
+            let temp = TempDirGuard::new("disk-cleanup").map_err(|err| err.to_string())?;
+            let store = SqliteStore::open(&temp.path).map_err(|err| err.to_string())?;
+            let board_attachments = BoardAttachmentStore::open_under_data_dir(&temp.path)
+                .map_err(|err| err.to_string())?;
+            let project_id = ProjectId::new(Uuid::new_v4().to_string());
+            drop(
+                store
+                    .create_project(&NewProject {
+                        id: project_id.clone(),
+                        name: String::from("Cleanup"),
+                        root_path: temp.path.join("repo").to_string_lossy().into_owned(),
+                        source_kind: ProjectSourceKind::Local,
+                        remote_url: None,
+                    })
+                    .map_err(|err| err.to_string())?,
+            );
+            let parent_task = store
+                .create_task(
+                    &NewTask {
+                        project_id: project_id.clone(),
+                        parent_task_id: None,
+                        milestone_id: None,
+                        title: String::from("Parent"),
+                        description: String::new(),
+                        status: Some(TaskStatus::InProgress),
+                        track: Some(TaskTrack::Manual),
+                    },
+                    None,
+                )
+                .map_err(|err| err.to_string())?
+                .id;
+            let sub_task = store
+                .create_task(
+                    &NewTask {
+                        project_id: project_id.clone(),
+                        parent_task_id: Some(parent_task),
+                        milestone_id: None,
+                        title: String::from("Subtask"),
+                        description: String::new(),
+                        status: None,
+                        track: None,
+                    },
+                    None,
+                )
+                .map_err(|err| err.to_string())?
+                .id;
+            let second_task = store
+                .create_task(
+                    &NewTask {
+                        project_id: project_id.clone(),
+                        parent_task_id: None,
+                        milestone_id: None,
+                        title: String::from("Second"),
+                        description: String::new(),
+                        status: Some(TaskStatus::Ready),
+                        track: Some(TaskTrack::Manual),
+                    },
+                    None,
+                )
+                .map_err(|err| err.to_string())?
+                .id;
+            Ok(Self {
+                temp,
+                store,
+                board_attachments,
+                project_id,
+                parent_task,
+                sub_task,
+                second_task,
+            })
+        }
+
+        async fn post_attachment_comment(
+            &self,
+            task_id: beamshift_core::board::TaskId,
+            parent_comment_id: Option<i64>,
+            name: &str,
+            bytes: &[u8],
+        ) -> Result<(beamshift_core::board_comment::TaskCommentId, PathBuf), String> {
+            let file_name = AttachmentFileName::sanitized_from_client_name(name);
+            let staged = self
+                .board_attachments
+                .store(&self.project_id, &file_name, Body::from(bytes.to_vec()))
+                .await
+                .map_err(|err| err.to_string())?;
+            let comment = commit_create_task_comment(
+                &self.store,
+                &self.board_attachments,
+                task_id,
+                CreateTaskCommentRequest {
+                    parent_comment_id,
+                    body: None,
+                    attachment_ids: vec![staged.id],
+                },
+            )
+            .map_err(|_| String::from("comment creation failed"))?;
+            let att_dir = open_project_attachments_dir_under(&self.temp.path, &self.project_id)
+                .map_err(|err| err.to_string())?;
+            let file_path = match &comment.blocks[0] {
+                CommentBlock::Attachment { attachment, .. } => {
+                    att_dir.as_path().join(&attachment.storage_name)
+                }
+                CommentBlock::Text { .. } => {
+                    return Err(String::from("expected attachment block"));
+                }
+            };
+            Ok((comment.id, file_path))
+        }
+    }
+
+    #[tokio::test]
+    async fn cleans_up_disk_files_on_comment_subtree_task_and_project_delete() -> Result<(), String>
+    {
+        let fx = CleanupFixture::open()?;
+
+        let (root_id, root_file) = fx
+            .post_attachment_comment(fx.parent_task, None, "root.png", b"\x89PNG\r\n\x1a\nroot")
+            .await?;
+        let (_, reply_file) = fx
+            .post_attachment_comment(
+                fx.parent_task,
+                Some(root_id.as_i64()),
+                "reply.png",
+                b"\x89PNG\r\n\x1a\nreply",
+            )
+            .await?;
+        assert!(root_file.exists());
+        assert!(reply_file.exists());
+
+        let deleted_comment = fx
+            .store
+            .delete_task_comment(root_id)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| String::from("missing deleted comment"))?;
+        fx.board_attachments.remove_committed_files(
+            &deleted_comment.project_id,
+            &deleted_comment.attachment_files,
+        );
+        assert!(!root_file.exists());
+        assert!(!reply_file.exists());
+
+        let (_, parent_file) = fx
+            .post_attachment_comment(fx.parent_task, None, "parent.png", b"\x89PNG\r\n\x1a\np")
+            .await?;
+        let (_, sub_file) = fx
+            .post_attachment_comment(fx.sub_task, None, "sub.png", b"\x89PNG\r\n\x1a\ns")
+            .await?;
+        assert!(parent_file.exists());
+        assert!(sub_file.exists());
+
+        let deleted_task = fx
+            .store
+            .delete_task(fx.parent_task)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| String::from("missing deleted task"))?;
+        fx.board_attachments.remove_committed_files(
+            &deleted_task.project_id,
+            &deleted_task.comment_attachment_files,
+        );
+        assert!(!parent_file.exists());
+        assert!(!sub_file.exists());
+
+        let (_, proj_file) = fx
+            .post_attachment_comment(fx.second_task, None, "proj.png", b"\x89PNG\r\n\x1a\nproj")
+            .await?;
+        assert!(proj_file.exists());
+        let att_dir = open_project_attachments_dir_under(&fx.temp.path, &fx.project_id)
+            .map_err(|err| err.to_string())?;
+
+        assert!(
+            fx.store
+                .delete_project(&fx.project_id)
+                .map_err(|err| err.to_string())?
+        );
+        fx.board_attachments.delete_project(&fx.project_id).await;
+        assert!(!proj_file.exists());
+        assert!(!att_dir.as_path().exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allows_whitespace_only_body_with_attachment_identically_to_core() -> Result<(), String>
+    {
+        let fx = CleanupFixture::open()?;
+        let staged = fx
+            .board_attachments
+            .store(
+                &fx.project_id,
+                &AttachmentFileName::sanitized_from_client_name("shot.png"),
+                Body::from(b"\x89PNG\r\n\x1a\nimg".to_vec()),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        let comment = commit_create_task_comment(
+            &fx.store,
+            &fx.board_attachments,
+            fx.parent_task,
+            CreateTaskCommentRequest {
+                parent_comment_id: None,
+                body: Some(" ".repeat(beamshift_core::board_comment::MAX_COMMENT_BODY_CHARS + 10)),
+                attachment_ids: vec![staged.id],
+            },
+        )
+        .map_err(|_| String::from("expected whitespace-only body with attachment to succeed"))?;
+        assert_eq!(comment.blocks.len(), 1);
+        assert!(matches!(comment.blocks[0], CommentBlock::Attachment { .. }));
+        Ok(())
+    }
 }

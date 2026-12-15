@@ -10,6 +10,8 @@ mod attachment_serving;
 mod attachments_api;
 mod auth;
 mod board_api;
+mod board_attachments;
+mod board_attachments_api;
 mod board_comments_api;
 mod board_drafts_api;
 mod board_events_api;
@@ -48,6 +50,7 @@ mod private_files;
 mod routes;
 mod scratch;
 mod scratch_cleanup;
+mod staged_attachment_store;
 mod tab_launch;
 mod tcp_listener;
 mod term_ws;
@@ -92,6 +95,7 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 use agentd_bridge::AgentdBroker;
+use board_attachments::BoardAttachmentStore;
 use bus::ChangeHub;
 use clipboard::ClipboardBroker;
 use daemon_events::DaemonEventHandler;
@@ -290,6 +294,7 @@ async fn initialize_runtime(
         dashboard,
         local_attachments: connected.local_attachments,
         manager_attachments: connected.manager_attachments,
+        board_attachments: connected.board_attachments,
         opening_tabs: connected.opening_tabs,
         voice,
         fonts_dir: paths.fonts_dir,
@@ -318,6 +323,7 @@ struct ConnectedRuntimeDaemon {
     scratch_cleanup: Arc<ScratchCleanup>,
     local_attachments: Arc<LocalAttachmentStore>,
     manager_attachments: Arc<ManagerAttachmentStore>,
+    board_attachments: Arc<BoardAttachmentStore>,
     opening_tabs: Arc<OpeningTabs>,
     host_command_conclusions: Arc<Mutex<()>>,
 }
@@ -332,14 +338,16 @@ async fn connect_runtime_daemon(
     shutdown_watcher: task::JoinHandle<()>,
 ) -> Result<ConnectedRuntimeDaemon, ServerError> {
     let scratch_cleanup = Arc::new(ScratchCleanup::new(Arc::clone(store)));
-    let (local_attachments, manager_attachments, shutdown_watcher) = open_attachments_or_cancel(
-        &paths.data_dir,
-        &brokers.guest_credentials,
-        shutdown,
-        shutdown_watcher,
-    )
-    .await?;
+    let (local_attachments, manager_attachments, board_attachments, shutdown_watcher) =
+        open_attachments_or_cancel(
+            &paths.data_dir,
+            &brokers.guest_credentials,
+            shutdown,
+            shutdown_watcher,
+        )
+        .await?;
     manager_attachments.clear_all().await;
+    board_attachments.clear_pending().await;
     let opening_tabs = Arc::new(OpeningTabs::default());
     let host_command_conclusions = Arc::new(Mutex::new(()));
     let daemon_handler = DaemonEventHandler {
@@ -371,6 +379,7 @@ async fn connect_runtime_daemon(
         scratch_cleanup,
         local_attachments,
         manager_attachments,
+        board_attachments,
         opening_tabs,
         host_command_conclusions,
     })
@@ -391,6 +400,7 @@ async fn open_attachments_or_cancel(
     (
         Arc<LocalAttachmentStore>,
         Arc<ManagerAttachmentStore>,
+        Arc<BoardAttachmentStore>,
         task::JoinHandle<()>,
     ),
     ServerError,
@@ -400,10 +410,14 @@ async fn open_attachments_or_cancel(
         .and_then(|local| {
             ManagerAttachmentStore::open_under_data_dir(data_dir)
                 .map_err(ServerError::ManagerAttachments)
-                .map(|manager| (Arc::new(local), Arc::new(manager)))
+                .and_then(|manager| {
+                    BoardAttachmentStore::open_under_data_dir(data_dir)
+                        .map_err(ServerError::BoardAttachments)
+                        .map(|board| (Arc::new(local), Arc::new(manager), Arc::new(board)))
+                })
         });
     match opened {
-        Ok((local, manager)) => Ok((local, manager, shutdown_watcher)),
+        Ok((local, manager, board)) => Ok((local, manager, board, shutdown_watcher)),
         Err(err) => {
             shutdown.cancel();
             guest_credentials.shutdown().await;

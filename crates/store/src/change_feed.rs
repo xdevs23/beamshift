@@ -37,6 +37,9 @@ impl TableChange {
             | "task_snippets"
             | "board_drafts"
             | "task_comments"
+            | "task_comment_blocks"
+            | "task_comment_block_text"
+            | "task_comment_block_attachment"
             | "task_evidence"
             | "task_requests"
             | "board_events" => Some(ChangeTopic::Board),

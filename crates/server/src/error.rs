@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use beamshift_daemon_protocol::client::DaemonClientError;
 use beamshift_store::StoreError;
 
+use crate::board_attachments::BoardAttachmentOpenError;
 use crate::guest_credentials::GuestCredentialsError;
 use crate::local_attachments::LocalAttachmentError;
 use crate::manager_attachments::ManagerAttachmentOpenError;
@@ -24,6 +25,7 @@ pub enum ServerError {
     ManagerVm(ManagerVmError),
     Attachments(LocalAttachmentError),
     ManagerAttachments(ManagerAttachmentOpenError),
+    BoardAttachments(BoardAttachmentOpenError),
     Daemon(DaemonClientError),
     Bind {
         address: SocketAddr,
@@ -59,6 +61,12 @@ impl fmt::Display for ServerError {
                     "manager attachment directory setup failed: {error}"
                 )
             }
+            Self::BoardAttachments(error) => {
+                write!(
+                    formatter,
+                    "board attachment directory setup failed: {error}"
+                )
+            }
             Self::Daemon(error) => write!(formatter, "terminal daemon unavailable: {error}"),
             Self::Bind { address, .. } => {
                 write!(formatter, "failed to bind HTTP listener on {address}")
@@ -80,7 +88,7 @@ impl Error for ServerError {
             Self::McpAuth(source) => Some(source),
             Self::ManagerVm(source) => Some(source),
             Self::Attachments(source) => Some(source),
-            Self::ManagerAttachments(source) => Some(source),
+            Self::ManagerAttachments(source) | Self::BoardAttachments(source) => Some(source),
             Self::Daemon(source) => Some(source),
             Self::Bind { source, .. } | Self::Serve { source } | Self::SignalHandler { source } => {
                 Some(source)

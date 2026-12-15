@@ -14,6 +14,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use beamshift_confined_fs::ConfinedDir;
 use beamshift_contracts::is_safe_inline_image;
+use serde::Deserialize;
 use tokio::fs::File as TokioFile;
 use tokio::task;
 use tokio_util::io::ReaderStream;
@@ -25,6 +26,25 @@ use crate::http_ranges::set_header;
 const ATTACHMENT_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const SANDBOX_CSP: &str = "default-src 'none'; sandbox";
 const PRIVATE_NO_STORE: &str = "private, no-store";
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AttachmentDownloadQuery {
+    #[serde(default)]
+    pub download: Option<String>,
+}
+
+impl AttachmentDownloadQuery {
+    #[must_use]
+    pub fn force_download(&self) -> bool {
+        self.download.as_deref().is_some_and(parse_download_flag)
+    }
+}
+
+#[must_use]
+pub fn parse_download_flag(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+}
 
 #[derive(Debug)]
 pub enum ServeConfinedAttachmentError {
@@ -166,7 +186,33 @@ mod tests {
     use beamshift_confined_fs::ConfinedDir;
     use uuid::Uuid;
 
-    use super::{ServeConfinedAttachmentError, serve_confined_attachment};
+    use super::{
+        AttachmentDownloadQuery, ServeConfinedAttachmentError, parse_download_flag,
+        serve_confined_attachment,
+    };
+
+    #[test]
+    fn parses_download_query_flag_consistently() {
+        for truthy in ["1", "true", "TRUE", "True", " 1 ", " true "] {
+            assert!(parse_download_flag(truthy), "expected {truthy} truthy");
+            assert!(
+                AttachmentDownloadQuery {
+                    download: Some(truthy.to_owned()),
+                }
+                .force_download()
+            );
+        }
+        for falsy in ["", "0", "false", "FALSE", "2", "yes", "no"] {
+            assert!(!parse_download_flag(falsy), "expected {falsy} falsy");
+            assert!(
+                !AttachmentDownloadQuery {
+                    download: Some(falsy.to_owned()),
+                }
+                .force_download()
+            );
+        }
+        assert!(!AttachmentDownloadQuery::default().force_download());
+    }
 
     #[tokio::test]
     async fn serves_safe_raster_inline_and_forces_attachment_for_svg_and_download_flag()

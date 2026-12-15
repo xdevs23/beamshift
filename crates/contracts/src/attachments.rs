@@ -4,7 +4,14 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-pub const SAFE_INLINE_IMAGE_MEDIA_TYPES: [&str; 4] =
+pub const SAFE_INLINE_IMAGE_MEDIA_TYPES: [&str; 5] = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/avif",
+];
+pub const MODEL_INLINE_IMAGE_MEDIA_TYPES: [&str; 4] =
     ["image/png", "image/jpeg", "image/webp", "image/gif"];
 pub const SNIFF_HEADER_BYTES: usize = 64;
 
@@ -33,6 +40,14 @@ pub fn is_safe_inline_image(media_type: &str) -> bool {
 }
 
 #[must_use]
+pub fn is_model_inline_image(media_type: &str) -> bool {
+    let trimmed = media_type.trim();
+    MODEL_INLINE_IMAGE_MEDIA_TYPES
+        .iter()
+        .any(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+}
+
+#[must_use]
 pub fn sniff_attachment_media_type(file_name: &str, header: &[u8]) -> &'static str {
     if header.starts_with(&PNG_MAGIC) {
         return "image/png";
@@ -46,10 +61,63 @@ pub fn sniff_attachment_media_type(file_name: &str, header: &[u8]) -> &'static s
     if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP" {
         return "image/webp";
     }
+    if is_avif_header(header) {
+        return "image/avif";
+    }
     if header.starts_with(PDF_MAGIC) {
         return "application/pdf";
     }
     fallback_non_image_media_type(file_name)
+}
+
+fn is_avif_header(header: &[u8]) -> bool {
+    if header.len() < 16 || &header[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let (major_offset, ftyp_end) = if box_size == 1 {
+        if header.len() < 24 {
+            return false;
+        }
+        let large_size = u64::from_be_bytes([
+            header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+            header[15],
+        ]);
+        if large_size < 24 {
+            return false;
+        }
+        let end = usize::try_from(large_size)
+            .unwrap_or(header.len())
+            .min(header.len());
+        (16, end)
+    } else {
+        if box_size != 0 && box_size < 16 {
+            return false;
+        }
+        let end = if box_size == 0 {
+            header.len()
+        } else {
+            usize::try_from(box_size)
+                .unwrap_or(header.len())
+                .min(header.len())
+        };
+        (8, end)
+    };
+    if is_avif_brand(&header[major_offset..major_offset + 4]) {
+        return true;
+    }
+    let mut offset = major_offset + 8;
+    while offset + 4 <= ftyp_end {
+        if is_avif_brand(&header[offset..offset + 4]) {
+            return true;
+        }
+        offset += 4;
+    }
+    false
+}
+
+fn is_avif_brand(brand: &[u8]) -> bool {
+    brand == b"avif" || brand == b"avis"
 }
 
 fn fallback_non_image_media_type(file_name: &str) -> &'static str {
@@ -71,7 +139,34 @@ fn fallback_non_image_media_type(file_name: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_safe_inline_image, sniff_attachment_media_type};
+    use super::{is_model_inline_image, is_safe_inline_image, sniff_attachment_media_type};
+
+    #[test]
+    fn model_inline_image_excludes_avif_while_browser_safe_allows_it() {
+        for allowed in [
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/gif",
+            "IMAGE/WEBP",
+            " image/png ",
+        ] {
+            assert!(is_model_inline_image(allowed), "expected {allowed} allowed");
+        }
+        for rejected in [
+            "image/avif",
+            "IMAGE/AVIF",
+            "image/svg+xml",
+            "application/pdf",
+            "text/plain",
+            "",
+        ] {
+            assert!(
+                !is_model_inline_image(rejected),
+                "expected {rejected} rejected"
+            );
+        }
+    }
 
     #[test]
     fn safe_inline_image_accepts_only_verified_raster_types() {
@@ -80,7 +175,9 @@ mod tests {
             "image/jpeg",
             "image/webp",
             "image/gif",
+            "image/avif",
             "IMAGE/PNG",
+            "IMAGE/AVIF",
             " image/jpeg ",
         ] {
             assert!(is_safe_inline_image(allowed), "expected {allowed} allowed");
@@ -121,6 +218,62 @@ mod tests {
             "image/webp"
         );
         assert_eq!(
+            sniff_attachment_media_type(
+                "pic.avif",
+                b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00mif1"
+            ),
+            "image/avif"
+        );
+        assert_eq!(
+            sniff_attachment_media_type(
+                "seq.avif",
+                b"\x00\x00\x00\x18ftypavis\x00\x00\x00\x00msf1avif"
+            ),
+            "image/avif"
+        );
+        assert_eq!(
+            sniff_attachment_media_type(
+                "compat.bin",
+                b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00miafavif"
+            ),
+            "image/avif"
+        );
+        assert_eq!(
+            sniff_attachment_media_type(
+                "wide64.avif",
+                b"\x00\x00\x00\x01ftyp\x00\x00\x00\x00\x00\x00\x00\x20avif\x00\x00\x00\x00mif1miaf"
+            ),
+            "image/avif"
+        );
+        assert_eq!(
+            sniff_attachment_media_type(
+                "wide64-compat.bin",
+                b"\x00\x00\x00\x01ftyp\x00\x00\x00\x00\x00\x00\x00\x20mif1\x00\x00\x00\x00miafavif"
+            ),
+            "image/avif"
+        );
+        assert_eq!(
+            sniff_attachment_media_type(
+                "wide64-mp4.mp4",
+                b"\x00\x00\x00\x01ftyp\x00\x00\x00\x00\x00\x00\x00\x20isom\x00\x00\x02\x00isommp41"
+            ),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sniff_attachment_media_type(
+                "wide64-short.bin",
+                b"\x00\x00\x00\x01ftyp\x00\x00\x00\x00\x00\x00\x00\x10avif\x00\x00\x00\x00"
+            ),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sniff_attachment_media_type(
+                "movie.mp4",
+                b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41"
+            ),
+            "application/octet-stream"
+        );
+        assert_eq!(
             sniff_attachment_media_type("doc.pdf", b"%PDF-1.7\n"),
             "application/pdf"
         );
@@ -128,6 +281,9 @@ mod tests {
         let spoofed_svg =
             sniff_attachment_media_type("fake.png", b"\x3csvg onload=alert(1)\x3e\x3c/svg\x3e");
         assert!(!is_safe_inline_image(spoofed_svg));
+        let spoofed_avif =
+            sniff_attachment_media_type("fake.avif", b"\x3csvg onload=alert(1)\x3e\x3c/svg\x3e");
+        assert!(!is_safe_inline_image(spoofed_avif));
         let spoofed_html = sniff_attachment_media_type("fake.jpg", b"<html><script></script>");
         assert!(!is_safe_inline_image(spoofed_html));
         let real_svg = sniff_attachment_media_type("vector.svg", b"\x3csvg\x3e\x3c/svg\x3e");

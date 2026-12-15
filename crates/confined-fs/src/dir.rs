@@ -237,6 +237,19 @@ impl ConfinedDir {
         Ok(())
     }
 
+    pub fn remove_file_nofollow(&self, name: &OsStr) -> Result<(), io::Error> {
+        if !is_single_normal_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file name is not a single path segment",
+            ));
+        }
+        match unlinkat(Some(self.fd.raw()), name, UnlinkatFlags::NoRemoveDir) {
+            Ok(()) | Err(Errno::ENOENT) => Ok(()),
+            Err(errno) => Err(io::Error::from(errno)),
+        }
+    }
+
     pub fn move_regular_file_non_overwriting(
         &self,
         src_name: &OsStr,

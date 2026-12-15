@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::write::EncoderStringWriter;
 use beamshift_agent_protocol::TurnAttachment;
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
-use beamshift_contracts::{SNIFF_HEADER_BYTES, is_safe_inline_image, sniff_attachment_media_type};
+use beamshift_contracts::{SNIFF_HEADER_BYTES, is_model_inline_image, sniff_attachment_media_type};
 use tokio::task;
 use tracing::warn;
 
@@ -45,7 +45,7 @@ pub async fn prepare_turn_attachments(
 ) -> PreparedTurnAttachments {
     let mut prepared = PreparedTurnAttachments::default();
     for attachment in attachments {
-        if allow_inline_images && is_safe_inline_image(&attachment.media_type) {
+        if allow_inline_images && is_model_inline_image(&attachment.media_type) {
             let cwd_buf = cwd.to_path_buf();
             let raw_path = attachment.path.clone();
             match read_confined_inline_image(cwd_buf, raw_path).await {
@@ -226,7 +226,7 @@ fn read_confined_inline_image_sync(cwd: &Path, file_name: &OsStr) -> InlineImage
 
     let name_str = file_name.to_str().unwrap_or("");
     let sniffed = sniff_attachment_media_type(name_str, &header[..header_len]);
-    if !is_safe_inline_image(sniffed) {
+    if !is_model_inline_image(sniffed) {
         return InlineImageRead::NotSafeImage { sniffed };
     }
 
@@ -271,6 +271,8 @@ mod tests {
     struct AttachmentTestWorkspace {
         cwd: PathBuf,
         png_att: TurnAttachment,
+        avif_att: TurnAttachment,
+        spoofed_avif_att: TurnAttachment,
         pdf_att: TurnAttachment,
         symlink_att: TurnAttachment,
         huge_att: TurnAttachment,
@@ -289,6 +291,11 @@ mod tests {
             let png_bytes = b"\x89PNG\r\n\x1a\npayload".to_vec();
             let png_path = att_dir.join("shot.png");
             fs::write(&png_path, &png_bytes)?;
+            let avif_bytes = b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00mif1avif";
+            let avif_path = att_dir.join("hero.avif");
+            fs::write(&avif_path, avif_bytes)?;
+            let spoofed_avif_path = att_dir.join("spoofed-avif.png");
+            fs::write(&spoofed_avif_path, avif_bytes)?;
             let pdf_path = att_dir.join("spec.pdf");
             fs::write(&pdf_path, b"%PDF-1.7\n")?;
             let svg_path = att_dir.join("vector.svg");
@@ -310,8 +317,16 @@ mod tests {
             drop(huge_file);
 
             let png_len = u64::try_from(png_bytes.len()).unwrap_or(0);
+            let avif_len = u64::try_from(avif_bytes.len()).unwrap_or(0);
             Ok(Self {
                 png_att: make_att(&png_path, "shot.png", "image/png", png_len),
+                avif_att: make_att(&avif_path, "hero.avif", "image/avif", avif_len),
+                spoofed_avif_att: make_att(
+                    &spoofed_avif_path,
+                    "spoofed-avif.png",
+                    "image/png",
+                    avif_len,
+                ),
                 pdf_att: make_att(&pdf_path, "spec.pdf", "application/pdf", 9),
                 symlink_att: make_att(&link_path, "link.png", "image/png", png_len),
                 huge_att: make_att(
@@ -376,6 +391,8 @@ mod tests {
 
         let mixed = vec![
             ws.png_att.clone(),
+            ws.avif_att.clone(),
+            ws.spoofed_avif_att.clone(),
             ws.pdf_att.clone(),
             ws.missing_att.clone(),
             ws.svg_att.clone(),
@@ -388,11 +405,13 @@ mod tests {
         assert_eq!(prepared.images.len(), 1);
         assert_eq!(prepared.images[0].media_type, "image/png");
         assert!(!prepared.images[0].data_base64.is_empty());
-        assert_eq!(prepared.file_references.len(), 7);
+        assert_eq!(prepared.file_references.len(), 9);
 
         let text = compose_turn_text("Look at these", &prepared);
         assert!(!text.contains("shot.png"));
         for expected in [
+            "hero.avif",
+            "spoofed-avif.png",
             "spec.pdf",
             "missing.png",
             "vector.svg",

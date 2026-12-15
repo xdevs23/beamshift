@@ -679,4 +679,78 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX idx_block_queued_attachment_storage_name ON block_queued_attachment(storage_name);",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(23),
+        name: "create_task_comment_block_tables",
+        sql: "CREATE TEMP TABLE _task_comments_body_backup (
+            comment_id INTEGER PRIMARY KEY,
+            body TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO _task_comments_body_backup (comment_id, body)
+        SELECT id, body
+        FROM task_comments
+        WHERE length(trim(body)) > 0;
+        CREATE TEMP TABLE _task_comments_seq_backup (
+            seq INTEGER NOT NULL
+        ) STRICT;
+        INSERT INTO _task_comments_seq_backup (seq)
+        SELECT MAX(seq) FROM (
+            SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'task_comments'), 0) AS seq
+            UNION ALL
+            SELECT COALESCE((SELECT MAX(id) FROM task_comments), 0) AS seq
+        );
+        CREATE TABLE task_comments_next (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            parent_comment_id INTEGER REFERENCES task_comments(id) ON DELETE CASCADE,
+            author_kind TEXT NOT NULL CHECK (author_kind IN ('user', 'agent')),
+            author_label TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            CHECK (parent_comment_id IS NULL OR parent_comment_id <> id)
+        ) STRICT;
+        INSERT INTO task_comments_next (
+            id, task_id, parent_comment_id, author_kind, author_label, created_at, updated_at
+        )
+        SELECT id, task_id, parent_comment_id, author_kind, author_label, created_at, updated_at
+        FROM task_comments;
+        DROP TABLE task_comments;
+        ALTER TABLE task_comments_next RENAME TO task_comments;
+        DELETE FROM sqlite_sequence WHERE name = 'task_comments';
+        INSERT INTO sqlite_sequence (name, seq)
+        SELECT 'task_comments', seq FROM _task_comments_seq_backup WHERE seq > 0;
+        DROP TABLE _task_comments_seq_backup;
+        CREATE INDEX idx_task_comments_task ON task_comments(task_id, id);
+        CREATE INDEX idx_task_comments_parent ON task_comments(parent_comment_id);
+        CREATE TABLE task_comment_blocks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            comment_id INTEGER NOT NULL REFERENCES task_comments(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK (position >= 0),
+            kind TEXT NOT NULL CHECK (kind IN ('text', 'attachment')),
+            UNIQUE(comment_id, position)
+        ) STRICT;
+        CREATE TABLE task_comment_block_text (
+            block_id INTEGER PRIMARY KEY REFERENCES task_comment_blocks(id) ON DELETE CASCADE,
+            content TEXT NOT NULL CHECK (length(trim(content)) > 0)
+        ) STRICT;
+        CREATE TABLE task_comment_block_attachment (
+            block_id INTEGER PRIMARY KEY REFERENCES task_comment_blocks(id) ON DELETE CASCADE,
+            attachment_id TEXT NOT NULL UNIQUE CHECK (length(trim(attachment_id)) > 0),
+            storage_name TEXT NOT NULL CHECK (storage_name <> '' AND instr(storage_name, '/') = 0 AND instr(storage_name, char(92)) = 0 AND storage_name NOT IN ('.', '..')),
+            display_name TEXT NOT NULL CHECK (length(trim(display_name)) > 0),
+            media_type TEXT NOT NULL CHECK (length(trim(media_type)) > 0),
+            size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0)
+        ) STRICT;
+        INSERT INTO task_comment_blocks (comment_id, position, kind)
+        SELECT comment_id, 0, 'text'
+        FROM _task_comments_body_backup
+        ORDER BY comment_id ASC;
+        INSERT INTO task_comment_block_text (block_id, content)
+        SELECT b.id, backup.body
+        FROM task_comment_blocks b
+        JOIN _task_comments_body_backup backup ON backup.comment_id = b.comment_id
+        WHERE b.position = 0 AND b.kind = 'text';
+        DROP TABLE _task_comments_body_backup;",
+        disables_foreign_keys: true,
+    },
 ];

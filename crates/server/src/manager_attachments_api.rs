@@ -13,12 +13,13 @@ use beamshift_contracts::{ApiErrorResponse, ManagerAttachmentUploadResponse};
 use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_store::SqliteStore;
-use serde::Deserialize;
 use tokio::task;
 use tracing::{error, warn};
 
 use crate::attachment_name::{AttachmentFileName, AttachmentNameHeaderError};
-use crate::attachment_serving::{ServeConfinedAttachmentError, serve_confined_attachment};
+use crate::attachment_serving::{
+    AttachmentDownloadQuery, ServeConfinedAttachmentError, serve_confined_attachment,
+};
 use crate::manager_attachments::{
     ManagerAttachmentDeleteError, ManagerAttachmentStoreError, WORKSPACE_ATTACHMENTS_DIR,
 };
@@ -38,11 +39,6 @@ impl FromRef<Arc<ServerContext>> for ManagerAttachmentServeState {
             data_dir: context.data_dir.clone(),
         }
     }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ServeAttachmentQuery {
-    pub download: Option<u8>,
 }
 
 pub enum ManagerAttachmentApiError {
@@ -182,7 +178,7 @@ pub async fn delete_attachment(
 pub async fn serve_conversation_attachment(
     State(state): State<ManagerAttachmentServeState>,
     AxumPath((project_id, raw_conv_id, name)): AxumPath<(String, i64, String)>,
-    Query(query): Query<ServeAttachmentQuery>,
+    Query(query): Query<AttachmentDownloadQuery>,
 ) -> Result<Response, ManagerAttachmentApiError> {
     let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
@@ -223,7 +219,7 @@ pub async fn serve_conversation_attachment(
         }
     })?;
 
-    let force_download = query.download.is_some_and(|flag| flag != 0);
+    let force_download = query.force_download();
     serve_confined_attachment(attachments_dir, name, Some(display_name), force_download)
         .await
         .map_err(|err| match err {
@@ -316,10 +312,11 @@ mod tests {
     use beamshift_store::SqliteStore;
     use uuid::Uuid;
 
+    use crate::attachment_serving::AttachmentDownloadQuery;
     use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
     use crate::manager_vm::workspace_dir_for;
 
-    use super::{ManagerAttachmentServeState, ServeAttachmentQuery, serve_conversation_attachment};
+    use super::{ManagerAttachmentServeState, serve_conversation_attachment};
 
     struct TempDirGuard {
         path: PathBuf,
@@ -351,12 +348,14 @@ mod tests {
         project_id: &ProjectId,
         conv_id: i64,
         name: &str,
-        download: Option<u8>,
+        download: Option<&str>,
     ) -> Response {
         serve_conversation_attachment(
             State(state),
             AxumPath((project_id.as_str().to_owned(), conv_id, name.to_owned())),
-            Query(ServeAttachmentQuery { download }),
+            Query(AttachmentDownloadQuery {
+                download: download.map(str::to_owned),
+            }),
         )
         .await
         .into_response()
@@ -539,22 +538,6 @@ mod tests {
             .map_err(std::io::Error::other)?;
         assert_eq!(&inline_body[..], b"\x89PNG\r\n\x1a\npayload");
 
-        let dl_png = call_serve(
-            fx.state.clone(),
-            &fx.project_a,
-            fx.conv_id,
-            "shot-1111.png",
-            Some(1),
-        )
-        .await;
-        assert_eq!(dl_png.status(), StatusCode::OK);
-        assert!(
-            dl_png.headers()[CONTENT_DISPOSITION]
-                .to_str()
-                .map_err(std::io::Error::other)?
-                .starts_with("attachment; ")
-        );
-
         let svg_resp = call_serve(fx.state, &fx.project_a, fx.conv_id, "icon.svg", None).await;
         assert_eq!(svg_resp.status(), StatusCode::OK);
         assert_eq!(svg_resp.headers()[CONTENT_TYPE], "application/octet-stream");
@@ -564,6 +547,30 @@ mod tests {
                 .map_err(std::io::Error::other)?
                 .starts_with("attachment; ")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn serve_conversation_attachment_honors_download_query_flags()
+    -> Result<(), std::io::Error> {
+        let fx = seed_serve_fixture()?;
+        for flag in ["1", "true"] {
+            let dl_png = call_serve(
+                fx.state.clone(),
+                &fx.project_a,
+                fx.conv_id,
+                "shot-1111.png",
+                Some(flag),
+            )
+            .await;
+            assert_eq!(dl_png.status(), StatusCode::OK);
+            assert!(
+                dl_png.headers()[CONTENT_DISPOSITION]
+                    .to_str()
+                    .map_err(std::io::Error::other)?
+                    .starts_with("attachment; ")
+            );
+        }
         Ok(())
     }
 }

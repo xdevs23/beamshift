@@ -4,7 +4,7 @@ use beamshift_core::board::{
     FieldPatch, Milestone, MilestoneId, Task, TaskId, TaskRelation, TaskRelationKind, TaskStatus,
     TaskTrack,
 };
-use beamshift_core::board_comment::{TaskComment, TaskCommentId};
+use beamshift_core::board_comment::{CommentBlock, TaskComment, TaskCommentId};
 use beamshift_core::board_draft::{BoardDraft, DraftKind};
 use beamshift_core::board_event::BoardChangesPage;
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
@@ -28,7 +28,14 @@ pub struct ToolDefinition {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolContent {
-    Text { text: String },
+    Text {
+        text: String,
+    },
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -113,6 +120,12 @@ pub(crate) struct GetChangesArgs {
 #[serde(deny_unknown_fields)]
 pub(crate) struct GetTaskArgs {
     pub task_id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GetAttachmentArgs {
+    pub attachment_id: String,
 }
 
 #[derive(Deserialize)]
@@ -376,25 +389,57 @@ impl From<&BoardDraft> for DraftOutput {
 }
 
 #[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum CommentBlockOutput {
+    Text {
+        content: String,
+    },
+    Attachment {
+        id: String,
+        filename: String,
+        media_type: String,
+        size_bytes: u64,
+    },
+}
+
+#[derive(Serialize)]
 pub(crate) struct CommentOutput {
     pub id: i64,
     pub task_id: i64,
     pub parent_comment_id: Option<i64>,
     pub author_kind: &'static str,
     pub author_label: String,
-    pub body: String,
+    pub blocks: Vec<CommentBlockOutput>,
     pub created_at: i64,
 }
 
 impl From<&TaskComment> for CommentOutput {
     fn from(comment: &TaskComment) -> Self {
+        let blocks = comment
+            .blocks
+            .iter()
+            .map(|block| match block {
+                CommentBlock::Text { content } => CommentBlockOutput::Text {
+                    content: content.clone(),
+                },
+                CommentBlock::Attachment {
+                    attachment_id,
+                    attachment,
+                } => CommentBlockOutput::Attachment {
+                    id: attachment_id.as_str().to_owned(),
+                    filename: attachment.display_name.clone(),
+                    media_type: attachment.media_type.clone(),
+                    size_bytes: attachment.size_bytes,
+                },
+            })
+            .collect();
         Self {
             id: comment.id.as_i64(),
             task_id: comment.task_id.as_i64(),
             parent_comment_id: comment.parent_comment_id.map(TaskCommentId::as_i64),
             author_kind: comment.author.kind().as_str(),
             author_label: comment.author.label().to_owned(),
-            body: comment.body.clone(),
+            blocks,
             created_at: comment.created_at,
         }
     }
@@ -607,6 +652,17 @@ pub(crate) fn schema_get_task() -> Value {
             "task_id": { "type": "integer" }
         },
         "required": ["task_id"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_get_attachment() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "attachment_id": { "type": "string" }
+        },
+        "required": ["attachment_id"],
         "additionalProperties": false
     })
 }

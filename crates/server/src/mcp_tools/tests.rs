@@ -8,10 +8,14 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::board::{
-    BoardStore, NewTask, NewTaskRelation, TaskId, TaskPatch, TaskRelationKind, TaskStatus,
-    TaskTrack,
+    BoardAuthor, BoardStore, NewTask, NewTaskRelation, TaskId, TaskPatch, TaskRelationKind,
+    TaskStatus, TaskTrack,
 };
+use beamshift_core::board_comment::{CommentAttachmentId, NewTaskComment};
 use beamshift_core::board_draft::{BoardDraftRejection, DraftKind, DraftStatus};
 use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::ledger::ConversationId;
@@ -27,6 +31,7 @@ use crate::draft_storage::open_managed_draft_file;
 use crate::manager_vm::workspace_dir_for;
 
 use super::attach_draft::{DraftFileError, handle_attach_draft};
+use super::get_attachment::handle_get_attachment;
 use super::types::{CallToolResult, ToolContent};
 use super::{
     BoardTool, ToolCallError, ToolInvocation, call_tool, handle_create_task, handle_get_changes,
@@ -2013,5 +2018,437 @@ async fn task_relation_tools_refuse_cross_track_endpoints_for_restricted_princip
     .await?;
     assert!(delete_refused.contains("orchestrated"));
 
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct TaskCommentDetailPayload {
+    id: i64,
+    blocks: Vec<CommentBlockDetailPayload>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum CommentBlockDetailPayload {
+    Text {
+        content: String,
+    },
+    Attachment {
+        id: String,
+        filename: String,
+        media_type: String,
+        size_bytes: u64,
+    },
+}
+
+#[derive(Deserialize)]
+struct TaskDetailWithCommentsPayload {
+    comments: Option<Vec<TaskCommentDetailPayload>>,
+}
+
+#[derive(Deserialize)]
+struct AttachmentTextPayload {
+    id: String,
+    filename: String,
+    media_type: String,
+    size_bytes: u64,
+    truncated: bool,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct AttachmentMetaPayload {
+    id: String,
+    filename: String,
+    media_type: String,
+    size_bytes: u64,
+    reason: String,
+}
+
+struct McpAttachmentFixture {
+    dir: TempDirGuard,
+    store: Arc<SqliteStore>,
+    project_id: ProjectId,
+    other_project_id: ProjectId,
+    orch_parent_id: TaskId,
+    sub_task_id: TaskId,
+    comment_id: i64,
+    png_id: String,
+    png_bytes: &'static [u8],
+    avif_id: String,
+    txt_id: String,
+    txt_len: u64,
+    pdf_id: String,
+    big_png_id: String,
+    other_task_att_id: String,
+}
+
+fn write_mcp_attachment_files(
+    dir: &std::path::Path,
+    project_id: &ProjectId,
+    png_bytes: &[u8],
+) -> Result<u64, std::io::Error> {
+    let att_dir = dir.join("board/attachments").join(project_id.as_str());
+    fs::create_dir_all(&att_dir)?;
+    fs::write(att_dir.join("shot.png"), png_bytes)?;
+    fs::write(
+        att_dir.join("hero.avif"),
+        b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00mif1avif",
+    )?;
+    let long_text = format!("header\n{}", "a".repeat(300 * 1024));
+    let txt_len = u64::try_from(long_text.len()).unwrap_or(0);
+    fs::write(att_dir.join("log.txt"), long_text.as_bytes())?;
+    fs::write(att_dir.join("spec.pdf"), b"%PDF-1.7\n%binary\n")?;
+    let mut big = fs::File::create(att_dir.join("huge.png"))?;
+    std::io::Write::write_all(&mut big, b"\x89PNG\r\n\x1a\n")?;
+    big.set_len(12 * 1024 * 1024)?;
+    fs::write(att_dir.join("manual.png"), png_bytes)?;
+    Ok(txt_len)
+}
+
+fn seed_mcp_attachment_tasks(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+) -> Result<(TaskId, TaskId, TaskId), StoreError> {
+    let orch_parent_id = store
+        .create_task(
+            &NewTask {
+                project_id: project_id.clone(),
+                parent_task_id: None,
+                milestone_id: None,
+                title: String::from("Orch Parent"),
+                description: String::new(),
+                status: Some(TaskStatus::InProgress),
+                track: Some(TaskTrack::Orchestrated),
+            },
+            None,
+        )?
+        .id;
+    let manual_parent_id = store
+        .create_task(
+            &NewTask {
+                project_id: project_id.clone(),
+                parent_task_id: None,
+                milestone_id: None,
+                title: String::from("Manual Parent"),
+                description: String::new(),
+                status: Some(TaskStatus::InProgress),
+                track: Some(TaskTrack::Manual),
+            },
+            None,
+        )?
+        .id;
+    let sub_task_id = store
+        .create_task(
+            &NewTask {
+                project_id: project_id.clone(),
+                parent_task_id: Some(orch_parent_id),
+                milestone_id: None,
+                title: String::from("Orch Sub"),
+                description: String::new(),
+                status: None,
+                track: None,
+            },
+            None,
+        )?
+        .id;
+    Ok((orch_parent_id, manual_parent_id, sub_task_id))
+}
+
+fn seed_mcp_attachment_fixture() -> Result<McpAttachmentFixture, TrackMcpTestError> {
+    let dir = TempDirGuard::new("beamshift-mcp-attachments")?;
+    let store = Arc::new(SqliteStore::open(&dir.path)?);
+    let project_id = ProjectId::new(Uuid::new_v4().to_string());
+    let other_project_id = ProjectId::new(Uuid::new_v4().to_string());
+    for (pid, name) in [(&project_id, "Main"), (&other_project_id, "Other")] {
+        drop(store.create_project(&NewProject {
+            id: pid.clone(),
+            name: name.to_owned(),
+            root_path: dir.path.join(name).to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?);
+    }
+    let (orch_parent_id, manual_parent_id, sub_task_id) =
+        seed_mcp_attachment_tasks(&store, &project_id)?;
+
+    let png_id = Uuid::new_v4().to_string();
+    let avif_id = Uuid::new_v4().to_string();
+    let txt_id = Uuid::new_v4().to_string();
+    let pdf_id = Uuid::new_v4().to_string();
+    let big_png_id = Uuid::new_v4().to_string();
+    let other_task_att_id = Uuid::new_v4().to_string();
+    let png_bytes: &'static [u8] = b"\x89PNG\r\n\x1a\nmcp-image-data";
+    let txt_len = write_mcp_attachment_files(&dir.path, &project_id, png_bytes)?;
+
+    let comment_input = NewTaskComment::from_parts(
+        None,
+        BoardAuthor::user(),
+        Some(String::from("Check these files")),
+        vec![
+            stored_att_entry(&png_id, "shot.png", "image/png", png_bytes.len()),
+            stored_att_entry(&avif_id, "hero.avif", "image/avif", 24),
+            stored_att_entry(
+                &txt_id,
+                "log.txt",
+                "text/plain",
+                usize::try_from(txt_len).unwrap_or(0),
+            ),
+            stored_att_entry(&pdf_id, "spec.pdf", "application/pdf", 17),
+            stored_att_entry(&big_png_id, "huge.png", "image/png", 12 * 1024 * 1024),
+        ],
+    )
+    .map_err(ToolCallError::Comment)?;
+    let created = store.create_task_comment(sub_task_id, &comment_input, None)?;
+
+    let manual_comment = NewTaskComment::from_parts(
+        None,
+        BoardAuthor::user(),
+        None,
+        vec![stored_att_entry(
+            &other_task_att_id,
+            "manual.png",
+            "image/png",
+            png_bytes.len(),
+        )],
+    )
+    .map_err(ToolCallError::Comment)?;
+    drop(store.create_task_comment(manual_parent_id, &manual_comment, None)?);
+
+    Ok(McpAttachmentFixture {
+        dir,
+        store,
+        project_id,
+        other_project_id,
+        orch_parent_id,
+        sub_task_id,
+        comment_id: created.id.as_i64(),
+        png_id,
+        png_bytes,
+        avif_id,
+        txt_id,
+        txt_len,
+        pdf_id,
+        big_png_id,
+        other_task_att_id,
+    })
+}
+
+fn stored_att_entry(
+    id: &str,
+    name: &str,
+    media_type: &str,
+    size_bytes: usize,
+) -> (CommentAttachmentId, StoredAttachment) {
+    (
+        CommentAttachmentId::new(id),
+        StoredAttachment {
+            storage_name: name.to_owned(),
+            display_name: name.to_owned(),
+            media_type: media_type.to_owned(),
+            size_bytes: u64::try_from(size_bytes).unwrap_or(0),
+        },
+    )
+}
+
+#[tokio::test]
+async fn board_get_task_returns_ordered_blocks_and_get_attachment_returns_typed_content()
+-> Result<(), TrackMcpTestError> {
+    let fx = seed_mcp_attachment_fixture()?;
+    let pm = principal(&fx.project_id, McpRole::ProjectManager);
+
+    let detail: TaskDetailWithCommentsPayload = call_board_tool_ok(
+        &fx.store,
+        &fx.dir,
+        &pm,
+        BoardTool::GetTask.as_str(),
+        json!({ "task_id": fx.sub_task_id.as_i64() }),
+    )
+    .await?;
+    let comments = detail
+        .comments
+        .ok_or(TrackMcpTestError::MissingTextContent)?;
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].id, fx.comment_id);
+    assert_eq!(comments[0].blocks.len(), 6);
+    assert!(matches!(
+        &comments[0].blocks[0],
+        CommentBlockDetailPayload::Attachment { id, filename, media_type, size_bytes }
+            if *id == fx.png_id
+                && filename == "shot.png"
+                && media_type == "image/png"
+                && *size_bytes == u64::try_from(fx.png_bytes.len()).unwrap_or(0)
+    ));
+    assert!(matches!(
+        &comments[0].blocks[5],
+        CommentBlockDetailPayload::Text { content } if content == "Check these files"
+    ));
+
+    let ToolInvocation::Result(img_result) = call_tool(
+        &fx.store,
+        &fx.dir.path,
+        &pm,
+        BoardTool::GetAttachment.as_str(),
+        Some(json!({ "attachment_id": fx.png_id })),
+    )
+    .await
+    else {
+        return Err(TrackMcpTestError::MissingTextContent);
+    };
+    assert_eq!(img_result.is_error, None);
+    assert_eq!(img_result.content.len(), 2);
+    assert!(matches!(
+        &img_result.content[1],
+        ToolContent::Image { data, mime_type }
+            if mime_type == "image/png" && *data == BASE64_STANDARD.encode(fx.png_bytes)
+    ));
+
+    let txt_payload: AttachmentTextPayload = call_board_tool_ok(
+        &fx.store,
+        &fx.dir,
+        &pm,
+        BoardTool::GetAttachment.as_str(),
+        json!({ "attachment_id": fx.txt_id }),
+    )
+    .await?;
+    assert_eq!(txt_payload.id, fx.txt_id);
+    assert_eq!(txt_payload.filename, "log.txt");
+    assert_eq!(txt_payload.media_type, "text/plain");
+    assert_eq!(txt_payload.size_bytes, fx.txt_len);
+    assert!(txt_payload.truncated);
+    assert!(txt_payload.content.starts_with("header\n"));
+    assert_eq!(txt_payload.content.len(), 256 * 1024);
+
+    let pdf_payload: AttachmentMetaPayload = call_board_tool_ok(
+        &fx.store,
+        &fx.dir,
+        &pm,
+        BoardTool::GetAttachment.as_str(),
+        json!({ "attachment_id": fx.pdf_id }),
+    )
+    .await?;
+    assert_eq!(pdf_payload.id, fx.pdf_id);
+    assert_eq!(pdf_payload.filename, "spec.pdf");
+    assert_eq!(pdf_payload.media_type, "application/pdf");
+    assert_eq!(pdf_payload.size_bytes, 17);
+    assert_eq!(pdf_payload.reason, "binary_not_inlineable");
+
+    let oversized_payload: AttachmentMetaPayload = call_board_tool_ok(
+        &fx.store,
+        &fx.dir,
+        &pm,
+        BoardTool::GetAttachment.as_str(),
+        json!({ "attachment_id": fx.big_png_id }),
+    )
+    .await?;
+    assert_eq!(oversized_payload.id, fx.big_png_id);
+    assert_eq!(oversized_payload.filename, "huge.png");
+    assert_eq!(oversized_payload.media_type, "image/png");
+    assert_eq!(oversized_payload.size_bytes, 12 * 1024 * 1024);
+    assert_eq!(oversized_payload.reason, "oversized");
+    Ok(())
+}
+
+#[tokio::test]
+async fn board_get_attachment_returns_metadata_for_avif_images() -> Result<(), TrackMcpTestError> {
+    let fx = seed_mcp_attachment_fixture()?;
+    let pm = principal(&fx.project_id, McpRole::ProjectManager);
+    let avif_payload: AttachmentMetaPayload = call_board_tool_ok(
+        &fx.store,
+        &fx.dir,
+        &pm,
+        BoardTool::GetAttachment.as_str(),
+        json!({ "attachment_id": fx.avif_id }),
+    )
+    .await?;
+    assert_eq!(avif_payload.id, fx.avif_id);
+    assert_eq!(avif_payload.filename, "hero.avif");
+    assert_eq!(avif_payload.media_type, "image/avif");
+    assert_eq!(avif_payload.size_bytes, 24);
+    assert_eq!(avif_payload.reason, "binary_not_inlineable");
+    Ok(())
+}
+
+#[tokio::test]
+async fn board_get_attachment_requires_comments_read_permission() -> Result<(), TrackMcpTestError> {
+    let fx = seed_mcp_attachment_fixture()?;
+    let mut no_comments = principal(&fx.project_id, McpRole::ProjectManager);
+    assert!(
+        no_comments
+            .permissions
+            .remove(&McpPermission::BoardCommentsRead)
+    );
+    assert!(no_comments.has_permission(McpPermission::BoardTasksRead));
+    assert!(!BoardTool::GetAttachment.is_visible_to(&no_comments));
+    assert!(
+        !list_tools(&no_comments)
+            .iter()
+            .any(|tool| tool.name == BoardTool::GetAttachment.as_str())
+    );
+
+    let denied = call_board_tool_error(
+        &fx.store,
+        &fx.dir,
+        &no_comments,
+        BoardTool::GetAttachment.as_str(),
+        json!({ "attachment_id": fx.png_id }),
+    )
+    .await?;
+    assert!(denied.contains("Permission denied"));
+
+    let direct = handle_get_attachment(
+        &fx.store,
+        &fx.dir.path,
+        &no_comments,
+        Some(json!({ "attachment_id": fx.png_id })),
+    )
+    .await;
+    assert!(matches!(
+        direct,
+        Err(ToolCallError::MissingPermission(
+            McpPermission::BoardCommentsRead
+        ))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn board_get_attachment_enforces_project_and_task_scope() -> Result<(), TrackMcpTestError> {
+    let fx = seed_mcp_attachment_fixture()?;
+    let other_pm = principal(&fx.other_project_id, McpRole::ProjectManager);
+    let cross_project_err = call_board_tool_error(
+        &fx.store,
+        &fx.dir,
+        &other_pm,
+        BoardTool::GetAttachment.as_str(),
+        json!({ "attachment_id": fx.png_id }),
+    )
+    .await?;
+    assert!(cross_project_err.contains("Attachment not found"));
+
+    let scoped_agent =
+        principal(&fx.project_id, McpRole::OrchestratedAgent).with_scoped_task(fx.orch_parent_id);
+    let scoped_ok = call_tool(
+        &fx.store,
+        &fx.dir.path,
+        &scoped_agent,
+        BoardTool::GetAttachment.as_str(),
+        Some(json!({ "attachment_id": fx.png_id })),
+    )
+    .await;
+    assert!(matches!(
+        scoped_ok,
+        ToolInvocation::Result(CallToolResult { is_error: None, .. })
+    ));
+
+    let scoped_blocked = call_board_tool_error(
+        &fx.store,
+        &fx.dir,
+        &scoped_agent,
+        BoardTool::GetAttachment.as_str(),
+        json!({ "attachment_id": fx.other_task_att_id }),
+    )
+    .await?;
+    assert!(scoped_blocked.contains("Attachment not found"));
     Ok(())
 }

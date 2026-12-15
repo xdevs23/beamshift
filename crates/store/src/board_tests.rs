@@ -7,11 +7,14 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::board::{
     AuthorKind, BoardAuthor, BoardStore, FieldPatch, NewTask, NewTaskRelation, Task, TaskId,
     TaskPatch, TaskRelationKind, TaskStatus, TaskTrack, TaskWriteGuard,
 };
-use beamshift_core::board_comment::NewTaskComment;
+use beamshift_core::board_comment::{
+    CommentAttachmentId, CommentBlock, NewTaskComment, TaskCommentRejection,
+};
 use beamshift_core::board_draft::{DraftKind, NewBoardDraft};
 use beamshift_core::board_event::{BoardEventActor, BoardEventKind};
 use beamshift_core::ledger::ConversationId;
@@ -31,6 +34,7 @@ enum TrackTestError {
     Fmt(fmt::Error),
     Store(StoreError),
     Sqlite(rusqlite::Error),
+    Comment(TaskCommentRejection),
     MissingTask(TaskId),
 }
 
@@ -41,6 +45,7 @@ impl fmt::Display for TrackTestError {
             Self::Fmt(err) => err.fmt(formatter),
             Self::Store(err) => err.fmt(formatter),
             Self::Sqlite(err) => err.fmt(formatter),
+            Self::Comment(err) => err.fmt(formatter),
             Self::MissingTask(id) => write!(formatter, "missing task #{id}"),
         }
     }
@@ -53,6 +58,7 @@ impl Error for TrackTestError {
             Self::Fmt(err) => Some(err),
             Self::Store(err) => Some(err),
             Self::Sqlite(err) => Some(err),
+            Self::Comment(err) => Some(err),
             Self::MissingTask(_) => None,
         }
     }
@@ -79,6 +85,12 @@ impl From<StoreError> for TrackTestError {
 impl From<rusqlite::Error> for TrackTestError {
     fn from(err: rusqlite::Error) -> Self {
         Self::Sqlite(err)
+    }
+}
+
+impl From<TaskCommentRejection> for TrackTestError {
+    fn from(err: TaskCommentRejection) -> Self {
+        Self::Comment(err)
     }
 }
 
@@ -268,7 +280,7 @@ fn migration_20_upgrades_pre_v20_subtasks_and_enforces_constraints() -> Result<(
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(22));
+    assert_eq!(status.schema_version, SchemaVersion::new(23));
     assert!(status.foreign_keys_enabled);
 
     let board = store.load_board(&ProjectId::new("proj-m20"))?;
@@ -1350,6 +1362,291 @@ fn guarded_task_relations_refuse_disallowed_track_endpoints_including_subtasks()
             .task_relations
             .iter()
             .any(|rel| rel.id == cross_track_rel.id)
+    );
+
+    Ok(())
+}
+
+fn seed_v22_comments_db(db_path: &Path) -> Result<(), TrackTestError> {
+    let mut conn = Connection::open(db_path)?;
+    configure_connection(&conn)?;
+    let pre_v23: Vec<_> = MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version < SchemaVersion::new(23))
+        .copied()
+        .collect();
+    apply_migrations(&mut conn, &pre_v23)?;
+
+    let statements = [
+        "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+         VALUES ('proj-v22', 'Legacy Comments', '/tmp/v22-comments', 1, 1);",
+        "INSERT INTO tasks (id, project_id, title, description, status, track, created_at, updated_at)
+         VALUES (10, 'proj-v22', 'Task', '', 'ready', 'manual', 1, 1);",
+        "INSERT INTO task_comments (id, task_id, parent_comment_id, author_kind, author_label, body, created_at, updated_at)
+         VALUES (100, 10, NULL, 'user', 'User', 'First legacy comment', 10, 10);",
+        "INSERT INTO task_comments (id, task_id, parent_comment_id, author_kind, author_label, body, created_at, updated_at)
+         VALUES (101, 10, 100, 'agent', 'PM', 'Legacy reply body', 20, 20);",
+    ];
+    for sql in statements {
+        assert_eq!(conn.execute(sql, [])?, 1);
+    }
+    Ok(())
+}
+
+struct TestAttachmentSpec<'a> {
+    id: &'a str,
+    name: &'a str,
+    media_type: &'a str,
+    size_bytes: u64,
+}
+
+fn create_attachment_comment(
+    store: &SqliteStore,
+    task_id: TaskId,
+    parent_comment_id: Option<beamshift_core::board_comment::TaskCommentId>,
+    body: Option<&str>,
+    spec: &TestAttachmentSpec<'_>,
+) -> Result<beamshift_core::board_comment::TaskComment, TrackTestError> {
+    let comment = store.create_task_comment(
+        task_id,
+        &NewTaskComment::from_parts(
+            parent_comment_id,
+            BoardAuthor::user(),
+            body.map(str::to_owned),
+            vec![(
+                CommentAttachmentId::new(spec.id),
+                StoredAttachment {
+                    storage_name: spec.name.to_owned(),
+                    display_name: spec.name.to_owned(),
+                    media_type: spec.media_type.to_owned(),
+                    size_bytes: spec.size_bytes,
+                },
+            )],
+        )?,
+        None,
+    )?;
+    Ok(comment)
+}
+
+#[test]
+fn migration_23_migrates_comment_bodies_and_enforces_attachment_constraints()
+-> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-m23-upgrade")?;
+    let db_path = dir.path.join("state.db");
+    seed_v22_comments_db(&db_path)?;
+
+    let store = SqliteStore::open(&dir.path)?;
+    let status = store.status()?;
+    assert_eq!(status.schema_version, SchemaVersion::new(23));
+    assert!(status.foreign_keys_enabled);
+
+    let project_id = ProjectId::new("proj-v22");
+    let board = store.load_board(&project_id)?;
+    assert_eq!(board.comments.len(), 2);
+    assert_eq!(board.comments[0].id.as_i64(), 100);
+    assert_eq!(
+        board.comments[0].blocks,
+        vec![CommentBlock::Text {
+            content: String::from("First legacy comment"),
+        }]
+    );
+    assert_eq!(board.comments[1].id.as_i64(), 101);
+    assert_eq!(
+        board.comments[1]
+            .parent_comment_id
+            .map(beamshift_core::board_comment::TaskCommentId::as_i64),
+        Some(100)
+    );
+    assert_eq!(
+        board.comments[1].blocks,
+        vec![CommentBlock::Text {
+            content: String::from("Legacy reply body"),
+        }]
+    );
+
+    let attachment_only = create_attachment_comment(
+        &store,
+        TaskId::new(10),
+        None,
+        None,
+        &TestAttachmentSpec {
+            id: "att-uuid-1",
+            name: "shot.png",
+            media_type: "image/png",
+            size_bytes: 2048,
+        },
+    )?;
+    assert!(attachment_only.id.as_i64() > 101);
+    assert_eq!(attachment_only.blocks.len(), 1);
+    assert!(attachment_only.text_content().is_none());
+
+    assert!(
+        store
+            .find_comment_attachment(&project_id, &CommentAttachmentId::new("att-uuid-1"))?
+            .is_some()
+    );
+    assert!(
+        store
+            .find_comment_attachment(
+                &ProjectId::new("other-project"),
+                &CommentAttachmentId::new("att-uuid-1"),
+            )?
+            .is_none()
+    );
+
+    assert_v23_schema_constraints(&db_path)?;
+    Ok(())
+}
+
+fn assert_v23_schema_constraints(db_path: &Path) -> Result<(), TrackTestError> {
+    let conn = Connection::open(db_path)?;
+    configure_connection(&conn)?;
+    let has_body_col: bool = conn
+        .prepare("PRAGMA table_info(task_comments);")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name == "body");
+    assert!(!has_body_col);
+
+    assert!(
+        conn.execute(
+            "INSERT INTO task_comment_blocks (comment_id, position, kind) VALUES (100, 1, 'bogus');",
+            [],
+        )
+        .is_err()
+    );
+    assert_eq!(
+        conn.execute(
+            "INSERT INTO task_comment_blocks (comment_id, position, kind) VALUES (100, 1, 'attachment');",
+            [],
+        )?,
+        1
+    );
+    let test_block_id = conn.last_insert_rowid();
+    for bad_name in ["", ".", "..", "a/b.png", "a\\b.png"] {
+        assert!(
+            conn.execute(
+                "INSERT INTO task_comment_block_attachment
+                    (block_id, attachment_id, storage_name, display_name, media_type, size_bytes)
+                 VALUES (?1, 'bad-att', ?2, 'ok.png', 'image/png', 10);",
+                params![test_block_id, bad_name],
+            )
+            .is_err(),
+            "expected storage_name {bad_name:?} to fail CHECK constraint"
+        );
+    }
+    assert!(
+        conn.execute(
+            "INSERT INTO task_comment_block_attachment
+                (block_id, attachment_id, storage_name, display_name, media_type, size_bytes)
+             VALUES (?1, 'bad-neg', 'ok.png', 'ok.png', 'image/png', -1);",
+            params![test_block_id],
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn deleting_comments_subtrees_and_tasks_returns_attachment_storage_names_and_cascades()
+-> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-comment-cascade")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-cascade")?;
+
+    let parent = store.create_task(
+        &new_top_task(&project_id, "Parent", Some(TaskStatus::InProgress)),
+        None,
+    )?;
+    let child = store.create_task(&new_subtask(&project_id, parent.id, "Child"), None)?;
+
+    let root_comment = create_attachment_comment(
+        &store,
+        parent.id,
+        None,
+        Some("Root"),
+        &TestAttachmentSpec {
+            id: "att-root",
+            name: "root.png",
+            media_type: "image/png",
+            size_bytes: 100,
+        },
+    )?;
+    let reply_comment = create_attachment_comment(
+        &store,
+        parent.id,
+        Some(root_comment.id),
+        None,
+        &TestAttachmentSpec {
+            id: "att-reply",
+            name: "reply.pdf",
+            media_type: "application/pdf",
+            size_bytes: 200,
+        },
+    )?;
+    assert_eq!(reply_comment.parent_comment_id, Some(root_comment.id));
+
+    let deleted_comment = store
+        .delete_task_comment(root_comment.id)?
+        .ok_or(TrackTestError::MissingTask(parent.id))?;
+    assert_eq!(deleted_comment.project_id, project_id);
+    assert_eq!(
+        deleted_comment.attachment_files,
+        vec![String::from("root.png"), String::from("reply.pdf")]
+    );
+    assert!(
+        store
+            .find_comment_attachment(&project_id, &CommentAttachmentId::new("att-root"))?
+            .is_none()
+    );
+    assert!(
+        store
+            .find_comment_attachment(&project_id, &CommentAttachmentId::new("att-reply"))?
+            .is_none()
+    );
+
+    let parent_c = create_attachment_comment(
+        &store,
+        parent.id,
+        None,
+        None,
+        &TestAttachmentSpec {
+            id: "att-parent-task",
+            name: "parent-task.png",
+            media_type: "image/png",
+            size_bytes: 300,
+        },
+    )?;
+    assert!(parent_c.id.as_i64() > 0);
+    let child_c = create_attachment_comment(
+        &store,
+        child.id,
+        None,
+        None,
+        &TestAttachmentSpec {
+            id: "att-child-task",
+            name: "child-task.txt",
+            media_type: "text/plain",
+            size_bytes: 400,
+        },
+    )?;
+    assert!(child_c.id.as_i64() > 0);
+
+    let deleted_task = store
+        .delete_task(parent.id)?
+        .ok_or(TrackTestError::MissingTask(parent.id))?;
+    assert_eq!(deleted_task.project_id, project_id);
+    assert_eq!(
+        deleted_task.comment_attachment_files,
+        vec![
+            String::from("parent-task.png"),
+            String::from("child-task.txt"),
+        ]
+    );
+    assert!(
+        store
+            .find_comment_attachment(&project_id, &CommentAttachmentId::new("att-child-task"))?
+            .is_none()
     );
 
     Ok(())

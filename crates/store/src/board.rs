@@ -8,7 +8,10 @@ use beamshift_core::board::{
     ProjectBoard, Task, TaskId, TaskPatch, TaskRelation, TaskRelationId, TaskStatus, TaskTrack,
     TaskWriteGuard, derive_effective_status, is_paused_by_parent,
 };
-use beamshift_core::board_comment::{NewTaskComment, TaskComment, TaskCommentId};
+use beamshift_core::board_comment::{
+    CommentAttachmentId, CommentAttachmentRecord, DeletedTaskComment, NewTaskComment, TaskComment,
+    TaskCommentId,
+};
 use beamshift_core::board_draft::{BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft};
 use beamshift_core::board_event::{BoardEvent, BoardEventActor, BoardEventKind};
 use beamshift_core::board_evidence::{NewTaskEvidence, TaskEvidence};
@@ -21,7 +24,10 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
 use tracing::debug;
 
-use crate::board_comments::{insert_task_comment, query_task_comments, remove_task_comment};
+use crate::board_comments::{
+    insert_task_comment, query_comment_attachment, query_task_comments,
+    query_task_tree_comment_attachment_files, remove_task_comment,
+};
 use crate::board_drafts::{
     insert_board_draft, insert_board_draft_guarded, query_board_draft, query_board_drafts,
     remove_board_draft, update_board_draft_decision,
@@ -269,6 +275,8 @@ impl BoardStore for SqliteStore {
                 return Ok(None);
             };
             let stored_draft_files = query_task_tree_stored_draft_files(transaction, id)?;
+            let comment_attachment_files =
+                query_task_tree_comment_attachment_files(transaction, id)?;
             let deleted = transaction
                 .execute("DELETE FROM tasks WHERE id = ?1;", params![id.as_i64()])
                 .map_err(|source| StoreError::Query {
@@ -296,6 +304,7 @@ impl BoardStore for SqliteStore {
             Ok((deleted > 0).then_some(DeletedTask {
                 project_id: meta.project_id,
                 stored_draft_files,
+                comment_attachment_files,
             }))
         })
     }
@@ -437,9 +446,24 @@ impl BoardStore for SqliteStore {
         })
     }
 
-    fn delete_task_comment(&self, id: TaskCommentId) -> Result<bool, Self::Error> {
+    fn delete_task_comment(
+        &self,
+        id: TaskCommentId,
+    ) -> Result<Option<DeletedTaskComment>, Self::Error> {
         let now = unix_millis_now()?;
         self.transact(move |transaction| remove_task_comment(transaction, id, now))
+    }
+
+    fn find_comment_attachment(
+        &self,
+        project_id: &ProjectId,
+        attachment_id: &CommentAttachmentId,
+    ) -> Result<Option<CommentAttachmentRecord>, Self::Error> {
+        let project_id = project_id.clone();
+        let attachment_id = attachment_id.clone();
+        self.with_connection(move |connection| {
+            query_comment_attachment(connection, &project_id, &attachment_id)
+        })
     }
 
     fn create_task_evidence(

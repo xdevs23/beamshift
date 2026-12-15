@@ -111,6 +111,9 @@ pub enum StoredValueError {
     DraftStatus { raw: String },
     DraftTarget { id: i64 },
     BoardEventKind { raw: String },
+    CommentBlockKind { raw: String },
+    CommentBlockPayload { id: i64 },
+    CommentAttachmentSize { raw: i64 },
     ProjectSourceKind(UnknownProjectSourceKind),
     CatalogHarness(ParseCatalogHarnessError),
 }
@@ -154,6 +157,21 @@ impl fmt::Display for StoredValueError {
             Self::BoardEventKind { raw } => {
                 write!(formatter, "stored board event kind is invalid: {raw}")
             }
+            Self::CommentBlockKind { raw } => {
+                write!(formatter, "stored comment block kind is invalid: {raw}")
+            }
+            Self::CommentBlockPayload { id } => {
+                write!(
+                    formatter,
+                    "stored comment block {id} is missing its payload"
+                )
+            }
+            Self::CommentAttachmentSize { raw } => {
+                write!(
+                    formatter,
+                    "stored comment attachment size is negative: {raw}"
+                )
+            }
             Self::ProjectSourceKind(err) => {
                 write!(formatter, "stored {err}")
             }
@@ -179,7 +197,10 @@ impl Error for StoredValueError {
             | Self::DraftKind { .. }
             | Self::DraftStatus { .. }
             | Self::DraftTarget { .. }
-            | Self::BoardEventKind { .. } => None,
+            | Self::BoardEventKind { .. }
+            | Self::CommentBlockKind { .. }
+            | Self::CommentBlockPayload { .. }
+            | Self::CommentAttachmentSize { .. } => None,
         }
     }
 }
@@ -363,6 +384,12 @@ pub enum StoreError {
         id: i64,
     },
     InvalidStoredValue(StoredValueError),
+    CommentBlockPositionOverflow {
+        raw: usize,
+    },
+    CommentAttachmentSizeOverflow {
+        raw: u64,
+    },
     BoardLink(BoardLinkError),
     BoardTransition(BoardTransitionError),
     HostCommand(HostCommandStoreError),
@@ -446,6 +473,18 @@ impl fmt::Display for StoreError {
                 fmt_nesting_refusal(NestingRefusal::HasChildren(*id), f)
             }
             Self::InvalidStoredValue(err) => err.fmt(f),
+            Self::CommentBlockPositionOverflow { raw } => {
+                write!(
+                    f,
+                    "comment block position {raw} exceeds SQLite integer range"
+                )
+            }
+            Self::CommentAttachmentSizeOverflow { raw } => {
+                write!(
+                    f,
+                    "comment attachment size {raw} bytes exceeds SQLite integer range"
+                )
+            }
             Self::BoardLink(err) => err.fmt(f),
             Self::BoardTransition(err) => err.fmt(f),
             Self::HostCommand(err) => err.fmt(f),
@@ -547,6 +586,8 @@ impl Error for StoreError {
             | Self::CannotNestUnderSubtask { .. }
             | Self::CannotNestTaskWithChildren { .. }
             | Self::RandomSource { .. }
+            | Self::CommentBlockPositionOverflow { .. }
+            | Self::CommentAttachmentSizeOverflow { .. }
             | Self::HarnessCannotBeDisabled { .. } => None,
         }
     }

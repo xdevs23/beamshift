@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod attach_draft;
+mod get_attachment;
 #[cfg(test)]
 mod tests;
 mod types;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -43,9 +45,9 @@ use types::{
     SnippetOutput, SubtaskOutput, TaskDetailOutput, TaskMutationOutput, UpdateMilestoneArgs,
     UpdateTaskArgs, schema_add_comment, schema_add_evidence, schema_attach_draft,
     schema_create_milestone, schema_create_request, schema_create_task,
-    schema_create_task_relation, schema_delete_task_relation, schema_get_changes,
-    schema_get_overview, schema_get_task, schema_move_task_status, schema_update_milestone,
-    schema_update_task,
+    schema_create_task_relation, schema_delete_task_relation, schema_get_attachment,
+    schema_get_changes, schema_get_overview, schema_get_task, schema_move_task_status,
+    schema_update_milestone, schema_update_task,
 };
 pub use types::{CallToolResult, ToolDefinition};
 
@@ -59,6 +61,7 @@ pub(crate) enum BoardTool {
     GetOverview,
     GetChanges,
     GetTask,
+    GetAttachment,
     CreateTask,
     UpdateTask,
     MoveTaskStatus,
@@ -97,6 +100,12 @@ impl BoardTool {
             tool: Self::GetTask,
             name: "board_get_task",
             description: "Get full details for one task in this project, including subtasks, relations, snippets, drafts, comments, evidence, and requests.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::GetAttachment,
+            name: "board_get_attachment",
+            description: "Fetch a board comment attachment by its attachment_id (returns inline image, bounded UTF-8 text, or metadata).",
             reply_only_description: None,
         },
         BoardToolSpec {
@@ -174,17 +183,18 @@ impl BoardTool {
             Self::GetOverview => &Self::SPECS[0],
             Self::GetChanges => &Self::SPECS[1],
             Self::GetTask => &Self::SPECS[2],
-            Self::CreateTask => &Self::SPECS[3],
-            Self::UpdateTask => &Self::SPECS[4],
-            Self::MoveTaskStatus => &Self::SPECS[5],
-            Self::AddComment => &Self::SPECS[6],
-            Self::AddEvidence => &Self::SPECS[7],
-            Self::CreateRequest => &Self::SPECS[8],
-            Self::AttachDraft => &Self::SPECS[9],
-            Self::CreateMilestone => &Self::SPECS[10],
-            Self::UpdateMilestone => &Self::SPECS[11],
-            Self::CreateTaskRelation => &Self::SPECS[12],
-            Self::DeleteTaskRelation => &Self::SPECS[13],
+            Self::GetAttachment => &Self::SPECS[3],
+            Self::CreateTask => &Self::SPECS[4],
+            Self::UpdateTask => &Self::SPECS[5],
+            Self::MoveTaskStatus => &Self::SPECS[6],
+            Self::AddComment => &Self::SPECS[7],
+            Self::AddEvidence => &Self::SPECS[8],
+            Self::CreateRequest => &Self::SPECS[9],
+            Self::AttachDraft => &Self::SPECS[10],
+            Self::CreateMilestone => &Self::SPECS[11],
+            Self::UpdateMilestone => &Self::SPECS[12],
+            Self::CreateTaskRelation => &Self::SPECS[13],
+            Self::DeleteTaskRelation => &Self::SPECS[14],
         }
     }
 
@@ -200,6 +210,10 @@ impl BoardTool {
             }
             Self::GetChanges | Self::GetTask => {
                 principal.has_permission(McpPermission::BoardTasksRead)
+            }
+            Self::GetAttachment => {
+                principal.has_permission(McpPermission::BoardTasksRead)
+                    && principal.has_permission(McpPermission::BoardCommentsRead)
             }
             Self::CreateTask => principal.has_permission(McpPermission::BoardTasksCreate),
             Self::UpdateTask => {
@@ -238,6 +252,7 @@ impl BoardTool {
             Self::GetOverview => schema_get_overview(),
             Self::GetChanges => schema_get_changes(),
             Self::GetTask => schema_get_task(),
+            Self::GetAttachment => schema_get_attachment(),
             Self::CreateTask => schema_create_task(principal),
             Self::UpdateTask => schema_update_task(principal),
             Self::MoveTaskStatus => schema_move_task_status(principal),
@@ -295,6 +310,8 @@ enum ToolCallError {
     CreateStatusNotAllowed(TaskStatus),
     TargetStatusNotAllowed(TaskStatus),
     TaskNotFound,
+    AttachmentNotFound,
+    AttachmentIo(io::Error),
     RelationNotFound,
     Store(StoreError),
     StorageJoin(task::JoinError),
@@ -315,6 +332,9 @@ impl ToolCallError {
             }
             Self::DraftFile(attach_draft::DraftFileError::WriteIo(err)) => {
                 error!(%err, "failed to write managed draft file");
+            }
+            Self::AttachmentIo(err) => {
+                error!(%err, "failed to read board comment attachment");
             }
             Self::Store(err) if is_unexpected_store_error(err) => {
                 error!(%err, "MCP board storage operation failed");
@@ -419,6 +439,8 @@ impl fmt::Display for ToolCallError {
                 "Your session is not allowed to move tasks to status '{status}'."
             ),
             Self::TaskNotFound => formatter.write_str("Task not found."),
+            Self::AttachmentNotFound => formatter.write_str("Attachment not found."),
+            Self::AttachmentIo(_) => formatter.write_str("Failed to read comment attachment."),
             Self::RelationNotFound => formatter.write_str("Task relation not found."),
             Self::Store(err) => format_store_error(err, formatter),
             Self::StorageJoin(_) => formatter.write_str("Storage task failed."),
@@ -504,6 +526,9 @@ pub async fn call_tool(
         BoardTool::GetOverview => handle_get_overview(store, principal, arguments).await,
         BoardTool::GetChanges => handle_get_changes(store, principal, arguments).await,
         BoardTool::GetTask => handle_get_task(store, principal, arguments).await,
+        BoardTool::GetAttachment => {
+            get_attachment::handle_get_attachment(store, data_dir, principal, arguments).await
+        }
         BoardTool::CreateTask => handle_create_task(store, principal, arguments).await,
         BoardTool::UpdateTask => handle_update_task(store, principal, arguments).await,
         BoardTool::MoveTaskStatus => handle_move_task_status(store, principal, arguments).await,

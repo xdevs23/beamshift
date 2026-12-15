@@ -5,7 +5,10 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
-use crate::board_comment::{NewTaskComment, TaskComment, TaskCommentId};
+use crate::board_comment::{
+    CommentAttachmentId, CommentAttachmentRecord, DeletedTaskComment, NewTaskComment, TaskComment,
+    TaskCommentId,
+};
 use crate::board_draft::{BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft};
 use crate::board_event::{BoardEvent, BoardEventActor};
 use crate::board_evidence::{NewTaskEvidence, TaskEvidence};
@@ -482,6 +485,7 @@ pub struct TaskWriteGuard {
 pub struct DeletedTask {
     pub project_id: ProjectId,
     pub stored_draft_files: Vec<String>,
+    pub comment_attachment_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -791,7 +795,16 @@ pub trait BoardStore: Send + Sync {
         guard: Option<&TaskWriteGuard>,
     ) -> Result<TaskComment, Self::Error>;
 
-    fn delete_task_comment(&self, id: TaskCommentId) -> Result<bool, Self::Error>;
+    fn delete_task_comment(
+        &self,
+        id: TaskCommentId,
+    ) -> Result<Option<DeletedTaskComment>, Self::Error>;
+
+    fn find_comment_attachment(
+        &self,
+        project_id: &ProjectId,
+        attachment_id: &CommentAttachmentId,
+    ) -> Result<Option<CommentAttachmentRecord>, Self::Error>;
 
     fn create_task_evidence(
         &self,

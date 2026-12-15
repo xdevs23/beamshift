@@ -7,15 +7,12 @@ use leptos::html::{Button, Div, Input, Textarea};
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{
-    ClipboardEvent, EventTarget, FocusEvent, HtmlElement, HtmlTextAreaElement, KeyboardEvent, Node,
-};
+use web_sys::{EventTarget, FocusEvent, HtmlElement, HtmlTextAreaElement, KeyboardEvent, Node};
 
 use super::new_chat::ComposerFocusTransition;
 use super::{cancel_animation_frame, schedule_animation_frame};
 
 use crate::attachment_drop::DragDropState;
-use crate::attachments_ui::file_list_items;
 use crate::client_state::ManagerModelPrefs;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
@@ -27,7 +24,8 @@ use crate::manager::pickers::{
     EffortMeter, EffortPickerPopover, ModelPickerPopover, effort_label, effort_short_label,
 };
 use crate::staged_attachments::{
-    StagedAttachmentController, read_clipboard_files, send_block_reason, should_intercept_paste,
+    StagedAttachmentController, attach_picked_files, handle_staged_drop, handle_staged_paste,
+    send_block_reason,
 };
 use crate::staged_attachments_ui::{ComposerDropOverlay, StagedAttachmentStrip};
 
@@ -291,7 +289,7 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
             }
             on:dragleave=move |event| drop_state.handle_drag_leave(&event)
             on:drop=move |event| {
-                handle_composer_drop(
+                handle_staged_drop(
                     drop_state,
                     signals.attachments,
                     signals.deleting_active,
@@ -372,7 +370,7 @@ fn ComposerTextarea(
                     draft_text.set(event_target_value(&event));
                     sync_insert_offset_from_textarea(&textarea_ref, dictation, true);
                 }
-                on:paste=move |event| handle_composer_paste(attachments, deleting_active, &event)
+                on:paste=move |event| handle_staged_paste(attachments, deleting_active, &event)
                 on:select=move |_| {
                     sync_insert_offset_from_textarea(&textarea_ref, dictation, false);
                 }
@@ -386,44 +384,6 @@ fn ComposerTextarea(
             ></textarea>
         </div>
     }
-}
-
-fn handle_composer_paste(
-    attachments: StagedAttachmentController,
-    deleting_active: Memo<bool>,
-    event: &ClipboardEvent,
-) {
-    if deleting_active.get_untracked() {
-        event.prevent_default();
-        return;
-    }
-    let Some(transfer) = event.clipboard_data() else {
-        return;
-    };
-    let plain_text = transfer.get_data("text/plain").ok();
-    let files = read_clipboard_files(&transfer);
-    if should_intercept_paste(!files.is_empty(), plain_text.as_deref()) {
-        event.prevent_default();
-        attachments.attach_files(files);
-    }
-}
-
-fn handle_composer_drop(
-    drop_state: DragDropState,
-    attachments: StagedAttachmentController,
-    deleting_active: Memo<bool>,
-    event: &web_sys::DragEvent,
-) {
-    let Some(dropped) = drop_state.handle_drop(event) else {
-        return;
-    };
-    if deleting_active.get_untracked() {
-        return;
-    }
-    if dropped.has_folders {
-        attachments.report_folders_skipped();
-    }
-    attachments.attach_files(dropped.files);
 }
 
 fn install_textarea_sync(
@@ -759,20 +719,12 @@ fn ComposerLeftBar(
         });
     };
 
-    let attach_picked_files = move || {
-        let Some(picker) = file_picker_ref.get_untracked() else {
-            return;
-        };
-        let files = picker
-            .files()
-            .map(|list| file_list_items(&list))
-            .unwrap_or_default();
-        picker.set_value("");
-        if signals.deleting_active.get_untracked() {
-            return;
+    let on_pick_files = move || {
+        let disabled = signals.deleting_active.get_untracked();
+        attach_picked_files(&file_picker_ref, signals.attachments, disabled);
+        if !disabled {
+            focus_textarea_ref(&textarea_ref);
         }
-        signals.attachments.attach_files(files);
-        focus_textarea_ref(&textarea_ref);
     };
 
     let has_efforts = Memo::new(move |_| {
@@ -792,7 +744,7 @@ fn ComposerLeftBar(
                 class="hidden"
                 tabindex="-1"
                 aria-hidden="true"
-                on:change=move |_| attach_picked_files()
+                on:change=move |_| on_pick_files()
             />
             <button
                 type="button"

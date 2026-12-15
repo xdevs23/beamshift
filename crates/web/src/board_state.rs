@@ -3,9 +3,10 @@
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    BoardDraftRecord, BoardSnapshot, MilestoneRecord, PatchField, StatusBuckets, SubTaskRecord,
-    TaskCommentRecord, TaskEvidenceRecord, TaskRecord, TaskRequestRecord, TaskRequestStatusWire,
-    TaskSnippetRecord, TaskStatusWire, TaskTrackWire, UpdateTaskRequest,
+    BoardDraftRecord, BoardSnapshot, CommentBlockRecord, MilestoneRecord, PatchField,
+    StatusBuckets, SubTaskRecord, TaskCommentRecord, TaskEvidenceRecord, TaskRecord,
+    TaskRequestRecord, TaskRequestStatusWire, TaskSnippetRecord, TaskStatusWire, TaskTrackWire,
+    UpdateTaskRequest,
 };
 use leptos::prelude::*;
 
@@ -226,11 +227,15 @@ impl TaskQuery {
                 .drafts
                 .for_card(task)
                 .any(|draft| found(&draft.title) || found(&draft.file_path))
-            || indices
-                .comments
-                .for_task(task.id)
-                .iter()
-                .any(|comment| found(&comment.body))
+            || indices.comments.for_task(task.id).iter().any(|comment| {
+                comment.blocks.iter().any(|block| match block {
+                    CommentBlockRecord::Text { content } => found(content),
+                    CommentBlockRecord::Attachment { attachment, .. } => {
+                        found(&attachment.display_name)
+                    }
+                    CommentBlockRecord::Unknown => false,
+                })
+            })
             || indices
                 .evidence
                 .for_task(task.id)

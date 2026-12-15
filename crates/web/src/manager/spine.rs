@@ -15,7 +15,7 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
-use crate::attachment_blocks::AttachmentBlockList;
+use crate::attachment_blocks::{AttachmentBlockItem, AttachmentBlockList};
 use crate::clipboard::write_text_to_clipboard;
 use crate::icons::{
     IconAlertCircle, IconArrowRight, IconBrain, IconCheck, IconChevronRight, IconCopy, IconGitFork,
@@ -566,6 +566,9 @@ fn UserBubbleDisplay(
         {has_attachments.then(|| view! {
             <AttachmentBlockList
                 attachments=attachment_list
+                    .into_iter()
+                    .map(AttachmentBlockItem::from_storage_dto)
+                    .collect()
                 base_url=attachment_base_url
                 align_end=true
             />

@@ -334,18 +334,23 @@ pub async fn delete_task(
         ));
     };
 
-    if !deleted_task.stored_draft_files.is_empty() {
+    if !deleted_task.stored_draft_files.is_empty()
+        || !deleted_task.comment_attachment_files.is_empty()
+    {
         let data_dir = context.data_dir.clone();
+        let board_attachments = Arc::clone(&context.board_attachments);
         let project_id = deleted_task.project_id;
         let stored_files = deleted_task.stored_draft_files;
+        let comment_files = deleted_task.comment_attachment_files;
         let cleanup = task::spawn_blocking(move || {
             for stored_file in &stored_files {
                 remove_managed_draft_file(&data_dir, &project_id, stored_file);
             }
+            board_attachments.remove_committed_files(&project_id, &comment_files);
         })
         .await;
         if let Err(err) = cleanup {
-            warn!(%err, task_id = id, "managed draft file cleanup task failed");
+            warn!(%err, task_id = id, "task file cleanup task failed");
         }
     }
 

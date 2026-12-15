@@ -12,8 +12,8 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 pub use attachments::{
-    AttachmentBlockDto, SAFE_INLINE_IMAGE_MEDIA_TYPES, SNIFF_HEADER_BYTES, is_safe_inline_image,
-    sniff_attachment_media_type,
+    AttachmentBlockDto, MODEL_INLINE_IMAGE_MEDIA_TYPES, SAFE_INLINE_IMAGE_MEDIA_TYPES,
+    SNIFF_HEADER_BYTES, is_model_inline_image, is_safe_inline_image, sniff_attachment_media_type,
 };
 pub use dashboard::{
     DashboardSnapshot, HostCpuVitals, HostDiskVitals, HostMemoryVitals, HostNetworkVitals,
@@ -898,6 +898,22 @@ pub enum AuthorKindWire {
     Unknown,
 }
 
+pub type BoardAttachmentUploadResponse = ManagerAttachmentUploadResponse;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CommentBlockRecord {
+    Text {
+        content: String,
+    },
+    Attachment {
+        id: String,
+        attachment: AttachmentBlockDto,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskCommentRecord {
     pub id: i64,
@@ -905,7 +921,7 @@ pub struct TaskCommentRecord {
     pub parent_comment_id: Option<i64>,
     pub author_kind: AuthorKindWire,
     pub author_label: String,
-    pub body: String,
+    pub blocks: Vec<CommentBlockRecord>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -914,7 +930,10 @@ pub struct TaskCommentRecord {
 pub struct CreateTaskCommentRequest {
     #[serde(default)]
     pub parent_comment_id: Option<i64>,
-    pub body: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -3,12 +3,13 @@
 use std::collections::HashMap;
 
 use beamshift_contracts::{ManagerAttachmentUploadResponse, is_safe_inline_image};
+use leptos::html::Input;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{DataTransfer, File, Url};
+use web_sys::{ClipboardEvent, DataTransfer, DragEvent, File, Url};
 
 use crate::api::{self, ClientApiError};
-use crate::attachment_drop::DroppedItems;
+use crate::attachment_drop::{DragDropState, DroppedItems};
 use crate::attachments::{StreamingFileUpload, whole_percent};
 use crate::attachments_ui::file_list_items;
 use crate::float_convert::float_to_u64;
@@ -581,8 +582,179 @@ pub fn prepend_restored_attachments(
 }
 
 #[must_use]
-pub fn should_intercept_paste(has_files: bool, plain_text: Option<&str>) -> bool {
-    has_files && plain_text.is_none_or(str::is_empty)
+pub fn should_intercept_paste(file_names: &[&str], plain_text: Option<&str>) -> bool {
+    if file_names.is_empty() {
+        return false;
+    }
+    let Some(text) = plain_text else {
+        return true;
+    };
+    if text.is_empty() {
+        return true;
+    }
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return false;
+    }
+    lines
+        .iter()
+        .all(|line| is_file_reference_line(line, file_names))
+}
+
+fn is_file_reference_line(raw: &str, file_names: &[&str]) -> bool {
+    let trimmed = raw
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(raw)
+        .trim();
+    if trimmed.is_empty() || trimmed.contains('\t') {
+        return false;
+    }
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        return trimmed
+            .get(7..)
+            .is_some_and(|rest| file_uri_matches_pasted_file(rest, file_names));
+    }
+    if matches_pasted_name(trimmed, file_names) {
+        return true;
+    }
+    if is_absolute_file_path(trimmed)
+        && let Some(basename) = path_basename(trimmed)
+    {
+        return matches_pasted_name(basename, file_names);
+    }
+    false
+}
+
+fn matches_pasted_name(candidate: &str, file_names: &[&str]) -> bool {
+    !candidate.is_empty()
+        && file_names
+            .iter()
+            .any(|name| !name.is_empty() && *name == candidate)
+}
+
+fn file_uri_matches_pasted_file(uri_body: &str, file_names: &[&str]) -> bool {
+    let path_part = uri_body.split(['?', '#']).next().unwrap_or("");
+    let Some(raw_basename) = path_basename(path_part) else {
+        return false;
+    };
+    if matches_pasted_name(raw_basename, file_names) {
+        return true;
+    }
+    percent_decode_utf8(raw_basename)
+        .is_some_and(|decoded| matches_pasted_name(&decoded, file_names))
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            let hi = decode_hex_nibble(*bytes.get(idx + 1)?)?;
+            let lo = decode_hex_nibble(*bytes.get(idx + 2)?)?;
+            out.push((hi << 4) | lo);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+const fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_absolute_file_path(candidate: &str) -> bool {
+    if candidate.starts_with('/') && candidate.len() > 1 {
+        return true;
+    }
+    if candidate.starts_with("\\\\") && candidate.len() > 2 {
+        return true;
+    }
+    let bytes = candidate.as_bytes();
+    bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn path_basename(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let last = trimmed.rsplit(['/', '\\']).next()?;
+    (!last.is_empty()).then_some(last)
+}
+
+pub fn attach_picked_files(
+    file_picker_ref: &NodeRef<Input>,
+    attachments: StagedAttachmentController,
+    disabled: bool,
+) {
+    let Some(picker) = file_picker_ref.get_untracked() else {
+        return;
+    };
+    let files = picker
+        .files()
+        .map(|list| file_list_items(&list))
+        .unwrap_or_default();
+    picker.set_value("");
+    if !disabled {
+        attachments.attach_files(files);
+    }
+}
+
+pub fn handle_staged_paste(
+    attachments: StagedAttachmentController,
+    disabled: Memo<bool>,
+    event: &ClipboardEvent,
+) {
+    if disabled.get_untracked() {
+        event.prevent_default();
+        return;
+    }
+    let Some(transfer) = event.clipboard_data() else {
+        return;
+    };
+    let plain_text = transfer.get_data("text/plain").ok();
+    let files = read_clipboard_files(&transfer);
+    let names: Vec<String> = files.iter().map(File::name).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    if should_intercept_paste(&name_refs, plain_text.as_deref()) {
+        event.prevent_default();
+        attachments.attach_files(files);
+    }
+}
+
+pub fn handle_staged_drop(
+    drop_state: DragDropState,
+    attachments: StagedAttachmentController,
+    disabled: Memo<bool>,
+    event: &DragEvent,
+) {
+    let Some(dropped) = drop_state.handle_drop(event) else {
+        return;
+    };
+    if disabled.get_untracked() {
+        return;
+    }
+    if dropped.has_folders {
+        attachments.report_folders_skipped();
+    }
+    attachments.attach_files(dropped.files);
 }
 
 pub fn read_clipboard_files(transfer: &DataTransfer) -> Vec<File> {
@@ -638,7 +810,7 @@ pub fn is_image_file(mime: &str, file_name: &str) -> bool {
     }
     matches!(
         file_extension_lower(file_name).as_deref(),
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp")
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "avif")
     )
 }
 
@@ -654,6 +826,7 @@ pub fn resolve_display_name(raw_name: &str, mime: &str) -> String {
         "image/jpeg" => Some("jpg"),
         "image/webp" => Some("webp"),
         "image/gif" => Some("gif"),
+        "image/avif" => Some("avif"),
         "image/svg+xml" => Some("svg"),
         "text/plain" => Some("txt"),
         "application/pdf" => Some("pdf"),
@@ -803,14 +976,51 @@ mod tests {
     }
 
     #[test]
-    fn paste_gating_intercepts_files_only_without_plain_text() {
-        assert!(should_intercept_paste(true, None));
-        assert!(should_intercept_paste(true, Some("")));
-        assert!(!should_intercept_paste(true, Some("A1\tB1")));
-        assert!(!should_intercept_paste(true, Some(" ")));
-        assert!(!should_intercept_paste(false, None));
-        assert!(!should_intercept_paste(false, Some("")));
-        assert!(!should_intercept_paste(false, Some("hello")));
+    fn paste_gating_intercepts_screenshots_and_file_manager_copies_but_preserves_text() {
+        assert!(should_intercept_paste(&[""], None));
+        assert!(should_intercept_paste(&["image.png"], Some("")));
+        assert!(should_intercept_paste(&["report.pdf"], Some("report.pdf")));
+        assert!(should_intercept_paste(
+            &["a.png", "b.pdf"],
+            Some("a.png\nb.pdf")
+        ));
+        assert!(should_intercept_paste(
+            &["my doc.pdf"],
+            Some("/home/alice/Downloads/my doc.pdf")
+        ));
+        assert!(should_intercept_paste(
+            &["my doc.pdf"],
+            Some("file:///home/alice/Downloads/my%20doc.pdf\n")
+        ));
+        assert!(should_intercept_paste(
+            &["日本語.png"],
+            Some("file:///home/alice/%E6%97%A5%E6%9C%AC%E8%AA%9E.png")
+        ));
+        assert!(should_intercept_paste(
+            &["shot.png"],
+            Some("\"C:\\Users\\alice\\shot.png\"")
+        ));
+        assert!(!should_intercept_paste(
+            &["shot.png"],
+            Some("file:///home/alice/other.txt")
+        ));
+        assert!(!should_intercept_paste(
+            &[""],
+            Some("file:///home/alice/other.txt")
+        ));
+        assert!(!should_intercept_paste(&["shot.png"], Some("éééééééé")));
+        assert!(!should_intercept_paste(&["shot.png"], Some("日本語テスト")));
+        assert!(!should_intercept_paste(&["shot.png"], Some("🚀🎉✨🔥💡")));
+        assert!(!should_intercept_paste(&["image.png"], Some("A1\tB1")));
+        assert!(!should_intercept_paste(
+            &["image.png"],
+            Some("/api/v1/users")
+        ));
+        assert!(!should_intercept_paste(&["image.png"], Some(" ")));
+        assert!(!should_intercept_paste(&[], None));
+        assert!(!should_intercept_paste(&[], Some("")));
+        assert!(!should_intercept_paste(&[], Some("hello")));
+        assert!(!should_intercept_paste(&[], Some("/home/alice/report.pdf")));
     }
 
     #[test]
@@ -828,7 +1038,9 @@ mod tests {
     #[test]
     fn detects_images_and_file_kinds() {
         assert!(is_image_file("image/png", "clipboard"));
+        assert!(is_image_file("image/avif", "clipboard"));
         assert!(is_image_file("", "photo.JPG"));
+        assert!(is_image_file("", "hero.avif"));
         assert!(is_image_file("application/octet-stream", "banner.webp"));
         assert!(!is_image_file("image/svg+xml", "icon.svg"));
         assert!(!is_image_file("application/pdf", "spec.pdf"));
@@ -849,6 +1061,7 @@ mod tests {
         assert_eq!(resolve_display_name("shot.png", "image/png"), "shot.png");
         assert_eq!(resolve_display_name("   ", "image/png"), "pasted-image.png");
         assert_eq!(resolve_display_name("", "image/jpeg"), "pasted-image.jpg");
+        assert_eq!(resolve_display_name("", "image/avif"), "pasted-image.avif");
         assert_eq!(
             resolve_display_name("", "application/pdf"),
             "pasted-file.pdf"

@@ -15,6 +15,36 @@ use crate::staged_attachments_ui::render_file_kind_icon;
 const LIGHTBOX_TABBABLE_SELECTOR: &str = "a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentBlockItem {
+    pub url_segment: String,
+    pub display_name: String,
+    pub size_bytes: u64,
+    pub is_image: bool,
+}
+
+impl AttachmentBlockItem {
+    #[must_use]
+    pub fn from_storage_dto(dto: AttachmentBlockDto) -> Self {
+        Self {
+            url_segment: dto.storage_name,
+            display_name: dto.display_name,
+            size_bytes: dto.size_bytes,
+            is_image: dto.is_image,
+        }
+    }
+
+    #[must_use]
+    pub fn from_id_and_dto(id: String, dto: AttachmentBlockDto) -> Self {
+        Self {
+            url_segment: id,
+            display_name: dto.display_name,
+            size_bytes: dto.size_bytes,
+            is_image: dto.is_image,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct LightboxTarget {
     inline_url: String,
     download_url: String,
@@ -37,7 +67,7 @@ pub fn attachment_download_url(base_url: &str, storage_name: &str) -> String {
 
 #[component]
 pub fn AttachmentBlockList(
-    attachments: Vec<AttachmentBlockDto>,
+    attachments: Vec<AttachmentBlockItem>,
     base_url: Memo<Option<String>>,
     #[prop(optional)] align_end: bool,
 ) -> impl IntoView {
@@ -80,23 +110,23 @@ pub fn AttachmentBlockList(
 
 #[component]
 fn ImageAttachmentBlockCard(
-    attachment: AttachmentBlockDto,
+    attachment: AttachmentBlockItem,
     base_url: Memo<Option<String>>,
     lightbox: RwSignal<Option<LightboxTarget>>,
 ) -> impl IntoView {
-    let storage_name = StoredValue::new(attachment.storage_name);
+    let url_segment = StoredValue::new(attachment.url_segment);
     let display_name = StoredValue::new(attachment.display_name);
     let size_label = StoredValue::new(format_file_size(attachment.size_bytes));
     let inline_url = Memo::new(move |_| {
         base_url.with(|base| {
             base.as_deref()
-                .map(|prefix| storage_name.with_value(|name| attachment_inline_url(prefix, name)))
+                .map(|prefix| url_segment.with_value(|name| attachment_inline_url(prefix, name)))
         })
     });
     let download_url = Memo::new(move |_| {
         base_url.with(|base| {
             base.as_deref()
-                .map(|prefix| storage_name.with_value(|name| attachment_download_url(prefix, name)))
+                .map(|prefix| url_segment.with_value(|name| attachment_download_url(prefix, name)))
         })
     });
 
@@ -150,17 +180,17 @@ fn ImageAttachmentBlockCard(
 
 #[component]
 fn FileAttachmentBlockCard(
-    attachment: AttachmentBlockDto,
+    attachment: AttachmentBlockItem,
     base_url: Memo<Option<String>>,
 ) -> impl IntoView {
     let visual_kind = classify_file_kind(&attachment.display_name);
-    let storage_name = StoredValue::new(attachment.storage_name);
+    let url_segment = StoredValue::new(attachment.url_segment);
     let display_name = StoredValue::new(attachment.display_name);
     let size_label = format_file_size(attachment.size_bytes);
     let download_url = Memo::new(move |_| {
         base_url.with(|base| {
             base.as_deref()
-                .map(|prefix| storage_name.with_value(|name| attachment_download_url(prefix, name)))
+                .map(|prefix| url_segment.with_value(|name| attachment_download_url(prefix, name)))
         })
     });
 

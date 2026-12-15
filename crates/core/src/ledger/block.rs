@@ -4,6 +4,7 @@ use std::fmt;
 
 use crate::HarnessId;
 use crate::attachment::StoredAttachment;
+use crate::schedule::ScheduleId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockId(i64);
@@ -134,6 +135,7 @@ pub enum BlockKind {
     TurnError,
     TurnRetry,
     ConversationConfig,
+    ScheduledWake,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -170,7 +172,8 @@ impl StreamableBlockKind {
             | BlockKind::Status
             | BlockKind::TurnError
             | BlockKind::TurnRetry
-            | BlockKind::ConversationConfig => None,
+            | BlockKind::ConversationConfig
+            | BlockKind::ScheduledWake => None,
         }
     }
 }
@@ -245,6 +248,12 @@ pub enum BlockPayload<R = BlockId> {
         model: String,
         reasoning_effort: ReasoningEffort,
     },
+    ScheduledWake {
+        schedule_id: Option<ScheduleId>,
+        label: Option<String>,
+        prompt: String,
+        fired_at: i64,
+    },
 }
 
 impl<R> BlockPayload<R> {
@@ -266,6 +275,7 @@ impl<R> BlockPayload<R> {
             Self::TurnError { .. } => BlockKind::TurnError,
             Self::TurnRetry { .. } => BlockKind::TurnRetry,
             Self::ConversationConfig { .. } => BlockKind::ConversationConfig,
+            Self::ScheduledWake { .. } => BlockKind::ScheduledWake,
         }
     }
 
@@ -327,6 +337,17 @@ impl<R> BlockPayload<R> {
                 harness,
                 model,
                 reasoning_effort,
+            },
+            Self::ScheduledWake {
+                schedule_id,
+                label,
+                prompt,
+                fired_at,
+            } => BlockPayload::ScheduledWake {
+                schedule_id,
+                label,
+                prompt,
+                fired_at,
             },
             other => try_map_tool_and_approval_refs(other, resolve)?,
         })

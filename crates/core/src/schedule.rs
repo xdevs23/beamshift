@@ -24,6 +24,6 @@ pub use model::{
     MAX_ACTIVE_SCHEDULES_PER_CONVERSATION, MIN_RECURRING_INTERVAL_SECS, NewSchedule,
     NextFireResolution, RecordOutcomeResult, Schedule, ScheduleAction, ScheduleFilter, ScheduleId,
     ScheduleOutcome, ScheduleOwner, SchedulePatch, ScheduleRunId, ScheduleStatusChange,
-    ScheduleTrigger,
+    ScheduleTrigger, ScheduleUpdate,
 };
 pub use store::ScheduleStore;

@@ -34,9 +34,30 @@ use super::attach_draft::{DraftFileError, handle_attach_draft};
 use super::get_attachment::handle_get_attachment;
 use super::types::{CallToolResult, ToolContent};
 use super::{
-    BoardTool, ToolCallError, ToolInvocation, call_tool, handle_create_task, handle_get_changes,
-    handle_get_overview, handle_get_task, handle_move_task_status, handle_update_task, list_tools,
+    BoardTool, McpToolContext, ToolCallError, ToolInvocation, call_tool, handle_create_task,
+    handle_get_changes, handle_get_overview, handle_get_task, handle_move_task_status,
+    handle_update_task, list_tools,
 };
+use crate::bus::ChangeHub;
+
+async fn call_tool_with_test_ctx(
+    store: &Arc<SqliteStore>,
+    data_dir: &std::path::Path,
+    actor: &McpPrincipal,
+    name: &str,
+    arguments: Option<serde_json::Value>,
+) -> ToolInvocation {
+    let (bus, tabs_signal) = ChangeHub::new();
+    drop(tabs_signal);
+    let schedule_notify = tokio::sync::Notify::new();
+    let ctx = McpToolContext {
+        store,
+        data_dir,
+        bus: &bus,
+        schedule_notify: &schedule_notify,
+    };
+    call_tool(&ctx, actor, name, arguments).await
+}
 
 struct TempDirGuard {
     path: PathBuf,
@@ -693,7 +714,7 @@ async fn attach_draft_rejects_manual_session_and_non_manager_subjects() -> Resul
         String::from("Manual Agent"),
     );
 
-    let invocation = call_tool(
+    let invocation = call_tool_with_test_ctx(
         &store,
         &dir.path,
         &manual,
@@ -784,7 +805,7 @@ async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), S
     let expected_body = "<h1>Landing Draft</h1>";
     fs::write(&draft_source, expected_body).map_err(|err| err.to_string())?;
 
-    let invocation = call_tool(
+    let invocation = call_tool_with_test_ctx(
         &store,
         &dir.path,
         &pm,
@@ -1541,7 +1562,7 @@ async fn call_board_tool_ok<T: serde::de::DeserializeOwned>(
     arguments: serde_json::Value,
 ) -> Result<T, TrackMcpTestError> {
     let ToolInvocation::Result(result) =
-        call_tool(store, &dir.path, actor, name, Some(arguments)).await
+        call_tool_with_test_ctx(store, &dir.path, actor, name, Some(arguments)).await
     else {
         return Err(TrackMcpTestError::MissingTextContent);
     };
@@ -1556,7 +1577,7 @@ async fn call_board_tool_error(
     arguments: serde_json::Value,
 ) -> Result<String, TrackMcpTestError> {
     let ToolInvocation::Result(result) =
-        call_tool(store, &dir.path, actor, name, Some(arguments)).await
+        call_tool_with_test_ctx(store, &dir.path, actor, name, Some(arguments)).await
     else {
         return Err(TrackMcpTestError::MissingTextContent);
     };
@@ -2284,7 +2305,7 @@ async fn board_get_task_returns_ordered_blocks_and_get_attachment_returns_typed_
         CommentBlockDetailPayload::Text { content } if content == "Check these files"
     ));
 
-    let ToolInvocation::Result(img_result) = call_tool(
+    let ToolInvocation::Result(img_result) = call_tool_with_test_ctx(
         &fx.store,
         &fx.dir.path,
         &pm,
@@ -2428,7 +2449,7 @@ async fn board_get_attachment_enforces_project_and_task_scope() -> Result<(), Tr
 
     let scoped_agent =
         principal(&fx.project_id, McpRole::OrchestratedAgent).with_scoped_task(fx.orch_parent_id);
-    let scoped_ok = call_tool(
+    let scoped_ok = call_tool_with_test_ctx(
         &fx.store,
         &fx.dir.path,
         &scoped_agent,

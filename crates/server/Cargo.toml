@@ -44,7 +44,7 @@ rustls = { workspace = true, features = ["ring", "std", "tls12", "logging"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
-time.workspace = true
+time = { workspace = true, features = ["formatting"] }
 tokio = { workspace = true, features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { workspace = true, features = ["ring", "tls12", "logging"] }
 tokio-util = { workspace = true, features = ["io", "rt"] }

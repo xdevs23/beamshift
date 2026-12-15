@@ -78,7 +78,7 @@ pub fn evaluate(conversation: &Conversation, blocks: &[Block]) -> RatchetPlan {
         }
     }
     let position = halted_at.unwrap_or_else(|| CursorPosition::AtTail {
-        frontier: frontier_awaiting(blocks),
+        frontier: frontier_awaiting(conversation, blocks),
     });
     RatchetPlan {
         observed,
@@ -99,7 +99,7 @@ fn read_frontier(conversation: &Conversation, blocks: &[Block]) -> FrontierReadi
     let pending_system = redispatch_from_tail(blocks).is_some();
     FrontierReading {
         settled: conversation.last_processed_block_id == tail_id && !pending_system,
-        awaiting: frontier_awaiting(blocks),
+        awaiting: frontier_awaiting(conversation, blocks),
     }
 }
 
@@ -141,8 +141,14 @@ fn frontier_block(blocks: &[Block]) -> Option<&Block> {
         .find(|block| !block.frontier_transparent() && !fulfilled.contains(&block.id))
 }
 
-fn frontier_awaiting(blocks: &[Block]) -> Option<Awaiting> {
-    frontier_block(blocks).and_then(|block| block.awaiting(blocks))
+fn frontier_awaiting(conversation: &Conversation, blocks: &[Block]) -> Option<Awaiting> {
+    let block = frontier_block(blocks)?;
+    if matches!(block.payload, BlockPayload::ScheduledWake { .. })
+        && unresumed_interrupt(conversation, blocks).is_some()
+    {
+        return Some(Awaiting::User);
+    }
+    block.awaiting(blocks)
 }
 
 fn redispatch_from_tail(blocks: &[Block]) -> Option<BlockId> {

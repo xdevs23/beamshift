@@ -297,6 +297,7 @@ async fn initialize_runtime(
         host_command_tasks: host_command_tasks.clone(),
         scratch_cleanup: connected.scratch_cleanup,
         bus,
+        schedule_notify: Arc::new(tokio::sync::Notify::new()),
         guest_credentials: brokers.guest_credentials,
         clipboard: brokers.clipboard,
         mcp_auth: brokers.mcp_auth,

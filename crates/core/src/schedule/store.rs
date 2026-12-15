@@ -4,7 +4,7 @@ use std::error::Error;
 
 use crate::schedule::model::{
     ClaimedSchedule, NewSchedule, RecordOutcomeResult, Schedule, ScheduleFilter, ScheduleId,
-    ScheduleOutcome, SchedulePatch, ScheduleRunId,
+    ScheduleOutcome, ScheduleOwner, SchedulePatch, ScheduleRunId, ScheduleUpdate,
 };
 
 pub trait ScheduleStore: Send + Sync {
@@ -20,9 +20,22 @@ pub trait ScheduleStore: Send + Sync {
         &self,
         id: ScheduleId,
         patch: &SchedulePatch,
-    ) -> Result<Option<Schedule>, Self::Error>;
+    ) -> Result<Option<ScheduleUpdate>, Self::Error>;
+
+    fn update_owned_schedule(
+        &self,
+        id: ScheduleId,
+        expected_owner: &ScheduleOwner,
+        patch: &SchedulePatch,
+    ) -> Result<Option<ScheduleUpdate>, Self::Error>;
 
     fn delete_schedule(&self, id: ScheduleId) -> Result<bool, Self::Error>;
+
+    fn delete_owned_schedule(
+        &self,
+        id: ScheduleId,
+        expected_owner: &ScheduleOwner,
+    ) -> Result<Option<Schedule>, Self::Error>;
 
     fn next_due_timestamp(&self) -> Result<Option<i64>, Self::Error>;
 

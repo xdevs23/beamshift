@@ -11,15 +11,16 @@ use beamshift_core::ledger::ConversationId;
 use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::{
     ClaimedSchedule, NewSchedule, RecordOutcomeResult, Schedule, ScheduleFilter, ScheduleId,
-    ScheduleOutcome, ScheduleOwnerKind, SchedulePatch, ScheduleRunId, ScheduleStatus,
-    ScheduleStore, validate_new_schedule,
+    ScheduleOutcome, ScheduleOwner, ScheduleOwnerKind, SchedulePatch, ScheduleRunId,
+    ScheduleStatus, ScheduleStore, ScheduleUpdate, validate_new_schedule,
 };
 use rusqlite::{Transaction, params};
 
 pub use error::{ScheduleColumnParseError, ScheduleStoreError};
 
 use crate::schedule::crud::{
-    apply_schedule_patch, insert_schedule, query_schedule_record, query_schedules,
+    apply_schedule_patch, delete_owned_schedule_in_tx, insert_schedule, query_schedule_record,
+    query_schedules,
 };
 use crate::schedule::execution::{apply_schedule_outcome, claim_due_in_tx};
 use crate::{SqliteStore, StoreError, unix_millis_now};
@@ -49,10 +50,22 @@ impl ScheduleStore for SqliteStore {
         &self,
         id: ScheduleId,
         patch: &SchedulePatch,
-    ) -> Result<Option<Schedule>, Self::Error> {
+    ) -> Result<Option<ScheduleUpdate>, Self::Error> {
         let now = unix_millis_now()?;
         let patch = patch.clone();
-        self.transact(move |tx| apply_schedule_patch(tx, id, &patch, now))
+        self.transact(move |tx| apply_schedule_patch(tx, id, None, &patch, now))
+    }
+
+    fn update_owned_schedule(
+        &self,
+        id: ScheduleId,
+        expected_owner: &ScheduleOwner,
+        patch: &SchedulePatch,
+    ) -> Result<Option<ScheduleUpdate>, Self::Error> {
+        let now = unix_millis_now()?;
+        let expected_owner = expected_owner.clone();
+        let patch = patch.clone();
+        self.transact(move |tx| apply_schedule_patch(tx, id, Some(&expected_owner), &patch, now))
     }
 
     fn delete_schedule(&self, id: ScheduleId) -> Result<bool, Self::Error> {
@@ -65,6 +78,15 @@ impl ScheduleStore for SqliteStore {
                 })?;
             Ok(deleted > 0)
         })
+    }
+
+    fn delete_owned_schedule(
+        &self,
+        id: ScheduleId,
+        expected_owner: &ScheduleOwner,
+    ) -> Result<Option<Schedule>, Self::Error> {
+        let expected_owner = expected_owner.clone();
+        self.transact(move |tx| delete_owned_schedule_in_tx(tx, id, &expected_owner))
     }
 
     fn next_due_timestamp(&self) -> Result<Option<i64>, Self::Error> {

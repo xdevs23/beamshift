@@ -17,6 +17,7 @@ use beamshift_core::ledger::{
     ConversationId, Role, StatusKind, StreamingKind, StreamingTail,
 };
 use beamshift_core::manager_catalog::CatalogModel;
+use beamshift_core::schedule::ScheduleId;
 use beamshift_ledger::agency::QueuedRecord;
 
 use crate::manager_catalog::{ConversationConfig, effort_to_wire};
@@ -29,6 +30,13 @@ use tool_presentation::{
 struct ParsedToolResult {
     cleaned_content: String,
     extracted: ExtractedResultFields,
+}
+
+struct BlockDtoContext<'a> {
+    tool_names: &'a HashMap<BlockId, String>,
+    result_enrichments: &'a HashMap<BlockId, ToolResultEnrichment>,
+    parsed_results: HashMap<BlockId, ParsedToolResult>,
+    mcp_schema_prefixes: &'a [&'a str],
 }
 
 fn config_from_block(block: &Block) -> Option<ConversationConfig> {
@@ -149,6 +157,12 @@ pub fn blocks_to_dtos(
         }
     }
 
+    let mut ctx = BlockDtoContext {
+        tool_names: &tool_names,
+        result_enrichments: &result_enrichments,
+        parsed_results,
+        mcp_schema_prefixes,
+    };
     let mut dtos = Vec::with_capacity(blocks.len());
     let mut switches = ModelSwitchTracker::default();
     for block in blocks {
@@ -156,13 +170,8 @@ pub fn blocks_to_dtos(
             switches.observe_config(block.id, block.created_at, config);
             continue;
         }
-        if let Some(dto) = block_to_dto(
-            block,
-            &tool_names,
-            &result_enrichments,
-            &mut parsed_results,
-            mcp_schema_prefixes,
-        ) && !switches.before_visible_dto(&dto.payload, catalog_models, &mut dtos)
+        if let Some(dto) = block_to_dto(block, &mut ctx)
+            && !switches.before_visible_dto(&dto.payload, catalog_models, &mut dtos)
         {
             dtos.push(dto);
         }
@@ -185,25 +194,12 @@ pub fn streaming_tail_to_dto(
     }
 }
 
-fn block_to_dto(
-    block: Block,
-    tool_names: &HashMap<BlockId, String>,
-    result_enrichments: &HashMap<BlockId, ToolResultEnrichment>,
-    parsed_results: &mut HashMap<BlockId, ParsedToolResult>,
-    mcp_schema_prefixes: &[&str],
-) -> Option<ManagerBlockDto> {
+fn block_to_dto(block: Block, ctx: &mut BlockDtoContext<'_>) -> Option<ManagerBlockDto> {
     if !block.frontend_visible {
         return None;
     }
     let id = block.id;
-    let payload = payload_to_dto(
-        id,
-        block.payload,
-        tool_names,
-        result_enrichments,
-        parsed_results,
-        mcp_schema_prefixes,
-    )?;
+    let payload = payload_to_dto(id, block.payload, ctx)?;
     Some(ManagerBlockDto {
         id: id.as_i64(),
         created_at: block.created_at,
@@ -214,10 +210,7 @@ fn block_to_dto(
 fn payload_to_dto(
     block_id: BlockId,
     payload: BlockPayload,
-    tool_names: &HashMap<BlockId, String>,
-    result_enrichments: &HashMap<BlockId, ToolResultEnrichment>,
-    parsed_results: &mut HashMap<BlockId, ParsedToolResult>,
-    mcp_schema_prefixes: &[&str],
+    ctx: &mut BlockDtoContext<'_>,
 ) -> Option<ManagerBlockPayloadDto> {
     Some(match payload {
         BlockPayload::Text {
@@ -244,19 +237,7 @@ fn payload_to_dto(
             name,
             input,
             interactive,
-        } => {
-            let enrichment = result_enrichments.get(&block_id);
-            let presentation =
-                build_tool_presentation(&name, &input, enrichment, mcp_schema_prefixes);
-            let canonical_name = tool_names.get(&block_id).cloned().unwrap_or(name);
-            ManagerBlockPayloadDto::ToolCall {
-                call_id,
-                name: canonical_name,
-                input,
-                interactive,
-                presentation,
-            }
-        }
+        } => tool_call_to_dto(block_id, call_id, name, input, interactive, ctx),
         BlockPayload::ToolResult {
             call_id,
             source_block_id,
@@ -268,8 +249,7 @@ fn payload_to_dto(
             source_block_id,
             &content,
             render_version,
-            tool_names,
-            parsed_results,
+            ctx,
         ),
         BlockPayload::ToolError {
             call_id,
@@ -307,11 +287,42 @@ fn payload_to_dto(
         BlockPayload::TurnRetry { for_error_block_id } => ManagerBlockPayloadDto::TurnRetry {
             for_error_block_id: for_error_block_id.as_i64(),
         },
+        BlockPayload::ScheduledWake {
+            schedule_id,
+            label,
+            prompt,
+            fired_at,
+        } => ManagerBlockPayloadDto::ScheduledWake {
+            schedule_id: schedule_id.map(ScheduleId::as_i64),
+            label,
+            prompt,
+            fired_at,
+        },
         BlockPayload::GateResponse { .. }
         | BlockPayload::QueuedUserMessage { .. }
         | BlockPayload::QueuedRemoved { .. }
         | BlockPayload::ConversationConfig { .. } => return None,
     })
+}
+
+fn tool_call_to_dto(
+    block_id: BlockId,
+    call_id: String,
+    name: String,
+    input: String,
+    interactive: bool,
+    ctx: &BlockDtoContext<'_>,
+) -> ManagerBlockPayloadDto {
+    let enrichment = ctx.result_enrichments.get(&block_id);
+    let presentation = build_tool_presentation(&name, &input, enrichment, ctx.mcp_schema_prefixes);
+    let canonical_name = ctx.tool_names.get(&block_id).cloned().unwrap_or(name);
+    ManagerBlockPayloadDto::ToolCall {
+        call_id,
+        name: canonical_name,
+        input,
+        interactive,
+        presentation,
+    }
 }
 
 fn tool_result_to_dto(
@@ -320,11 +331,10 @@ fn tool_result_to_dto(
     source_block_id: BlockId,
     content: &str,
     render_version: beamshift_core::ledger::RenderVersion,
-    tool_names: &HashMap<BlockId, String>,
-    parsed_results: &mut HashMap<BlockId, ParsedToolResult>,
+    ctx: &mut BlockDtoContext<'_>,
 ) -> ManagerBlockPayloadDto {
-    let parsed = parsed_results.remove(&block_id).unwrap_or_else(|| {
-        let tool_name = tool_names.get(&source_block_id).map(String::as_str);
+    let parsed = ctx.parsed_results.remove(&block_id).unwrap_or_else(|| {
+        let tool_name = ctx.tool_names.get(&source_block_id).map(String::as_str);
         let cleaned_content = unwrap_legacy_acp_text(content).into_owned();
         let extracted = extract_result_fields(tool_name, &cleaned_content);
         ParsedToolResult {

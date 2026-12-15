@@ -192,6 +192,14 @@ fn assert_invalid_schedule_row(
     assert!(result.is_err());
 }
 
+fn expect_changed_update(
+    update: Option<beamshift_core::schedule::ScheduleUpdate>,
+) -> Result<beamshift_core::schedule::Schedule, ScheduleTestError> {
+    let update = update.ok_or(ScheduleTestError::MissingSchedule)?;
+    assert!(update.changed);
+    Ok(update.schedule)
+}
+
 fn expect_applied(
     result: RecordOutcomeResult,
 ) -> Result<beamshift_core::schedule::Schedule, ScheduleTestError> {
@@ -222,7 +230,7 @@ fn migration_v25_upgrades_v24_db_and_enforces_check_constraints() -> Result<(), 
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(25));
+    assert_eq!(status.schema_version, SchemaVersion::new(26));
     assert!(status.foreign_keys_enabled);
     let project = store
         .get_project(&ProjectId::new("proj-v24"))?
@@ -442,16 +450,14 @@ fn crud_filtering_pause_resume_and_delete() -> Result<(), ScheduleTestError> {
         vec![conv_sched.clone()]
     );
 
-    let paused = store
-        .update_schedule(
-            conv_sched.id,
-            &SchedulePatch {
-                label: FieldPatch::Clear,
-                status: Some(ScheduleStatusChange::Pause),
-                ..SchedulePatch::default()
-            },
-        )?
-        .ok_or(ScheduleTestError::MissingSchedule)?;
+    let paused = expect_changed_update(store.update_schedule(
+        conv_sched.id,
+        &SchedulePatch {
+            label: FieldPatch::Clear,
+            status: Some(ScheduleStatusChange::Pause),
+            ..SchedulePatch::default()
+        },
+    )?)?;
     assert_eq!(paused.status, ScheduleStatus::Paused);
     assert_eq!(paused.next_fire_at, None);
     assert_eq!(paused.label, None);
@@ -463,16 +469,14 @@ fn crud_filtering_pause_resume_and_delete() -> Result<(), ScheduleTestError> {
     assert_eq!(paused_only.len(), 1);
     assert_eq!(paused_only[0].id, conv_sched.id);
 
-    let resumed = store
-        .update_schedule(
-            conv_sched.id,
-            &SchedulePatch {
-                trigger: Some(ScheduleTrigger::Interval { every_secs: 300 }),
-                status: Some(ScheduleStatusChange::Resume),
-                ..SchedulePatch::default()
-            },
-        )?
-        .ok_or(ScheduleTestError::MissingSchedule)?;
+    let resumed = expect_changed_update(store.update_schedule(
+        conv_sched.id,
+        &SchedulePatch {
+            trigger: Some(ScheduleTrigger::Interval { every_secs: 300 }),
+            status: Some(ScheduleStatusChange::Resume),
+            ..SchedulePatch::default()
+        },
+    )?)?;
     assert_eq!(resumed.status, ScheduleStatus::Active);
     let resumed_next = resumed
         .next_fire_at
@@ -530,7 +534,8 @@ fn active_schedule_cap_enforced_on_create_and_resume() -> Result<(), ScheduleTes
             },
         )?
         .ok_or(ScheduleTestError::MissingSchedule)?;
-    assert_eq!(paused.status, ScheduleStatus::Paused);
+    assert!(paused.changed);
+    assert_eq!(paused.schedule.status, ScheduleStatus::Paused);
 
     let replacement = store.create_schedule(&overflow_input)?;
     assert_eq!(replacement.status, ScheduleStatus::Active);
@@ -700,7 +705,7 @@ fn record_outcome_is_idempotent_and_auto_pauses_on_consecutive_failures()
         }
     }
 
-    let resumed = store
+    let resumed_update = store
         .update_schedule(
             schedule.id,
             &SchedulePatch {
@@ -709,6 +714,8 @@ fn record_outcome_is_idempotent_and_auto_pauses_on_consecutive_failures()
             },
         )?
         .ok_or(ScheduleTestError::MissingSchedule)?;
+    assert!(resumed_update.changed);
+    let resumed = resumed_update.schedule;
     assert_eq!(resumed.status, ScheduleStatus::Active);
     assert_eq!(resumed.consecutive_failures, 0);
     let resumed_due = resumed
@@ -959,5 +966,149 @@ fn move_conversation_updates_schedule_project_and_forks_do_not_copy_schedules()
             reasoning_effort: None,
         }
     );
+    Ok(())
+}
+
+#[test]
+fn owned_schedule_mutations_enforce_owner_atomically() -> Result<(), ScheduleTestError> {
+    let dir = TempDirGuard::new("beamshift-schedule-owned")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_a = create_project(&store, "proj-owned-a")?;
+    let project_b = create_project(&store, "proj-owned-b")?;
+    let conv_a = store.create_conversation(&project_a)?;
+    let conv_b = store.create_conversation(&project_a)?;
+
+    let owner_a = ScheduleOwner::Conversation {
+        project_id: project_a.clone(),
+        conversation_id: conv_a.id,
+    };
+    let wrong_conv_owner = ScheduleOwner::Conversation {
+        project_id: project_a.clone(),
+        conversation_id: conv_b.id,
+    };
+    let wrong_project_owner = ScheduleOwner::Conversation {
+        project_id: project_b,
+        conversation_id: conv_a.id,
+    };
+    let project_owner = ScheduleOwner::Project(project_a);
+
+    let created = store.create_schedule(&wake_schedule_input(
+        owner_a.project_id(),
+        conv_a.id,
+        ScheduleTrigger::Interval { every_secs: 120 },
+        MisfirePolicy::FireOnce,
+    ))?;
+
+    for foreign_owner in [&wrong_conv_owner, &wrong_project_owner, &project_owner] {
+        assert_eq!(
+            store.update_owned_schedule(
+                created.id,
+                foreign_owner,
+                &SchedulePatch {
+                    status: Some(ScheduleStatusChange::Pause),
+                    ..SchedulePatch::default()
+                },
+            )?,
+            None
+        );
+        assert_eq!(
+            store.delete_owned_schedule(created.id, foreign_owner)?,
+            None
+        );
+    }
+
+    let deleted = store
+        .delete_owned_schedule(created.id, &owner_a)?
+        .ok_or(ScheduleTestError::MissingSchedule)?;
+    assert_eq!(deleted.id, created.id);
+    assert_eq!(store.get_schedule(created.id)?, None);
+    Ok(())
+}
+
+#[test]
+fn schedule_noop_updates_skip_write_and_preserve_updated_at() -> Result<(), ScheduleTestError> {
+    let dir = TempDirGuard::new("beamshift-schedule-noop")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_a = create_project(&store, "proj-noop-a")?;
+    let conv_a = store.create_conversation(&project_a)?;
+    let owner_a = ScheduleOwner::Conversation {
+        project_id: project_a,
+        conversation_id: conv_a.id,
+    };
+    let created = store.create_schedule(&wake_schedule_input(
+        owner_a.project_id(),
+        conv_a.id,
+        ScheduleTrigger::Interval { every_secs: 120 },
+        MisfirePolicy::FireOnce,
+    ))?;
+
+    let db_path = dir.path.join("state.db");
+    let conn = Connection::open(&db_path)?;
+    configure_connection(&conn)?;
+    let pinned_updated_at = 1_000_i64;
+    let rewound = conn.execute(
+        "UPDATE schedules SET updated_at = ?1 WHERE id = ?2;",
+        params![pinned_updated_at, created.id.as_i64()],
+    )?;
+    assert_eq!(rewound, 1);
+
+    let noop_label = store
+        .update_owned_schedule(
+            created.id,
+            &owner_a,
+            &SchedulePatch {
+                label: FieldPatch::Set(String::from("  Check status  ")),
+                ..SchedulePatch::default()
+            },
+        )?
+        .ok_or(ScheduleTestError::MissingSchedule)?;
+    assert!(!noop_label.changed);
+    assert_eq!(noop_label.schedule.updated_at, pinned_updated_at);
+
+    let noop_resume = store
+        .update_owned_schedule(
+            created.id,
+            &owner_a,
+            &SchedulePatch {
+                status: Some(ScheduleStatusChange::Resume),
+                ..SchedulePatch::default()
+            },
+        )?
+        .ok_or(ScheduleTestError::MissingSchedule)?;
+    assert!(!noop_resume.changed);
+    assert_eq!(noop_resume.schedule.updated_at, pinned_updated_at);
+
+    let paused = store
+        .update_owned_schedule(
+            created.id,
+            &owner_a,
+            &SchedulePatch {
+                status: Some(ScheduleStatusChange::Pause),
+                ..SchedulePatch::default()
+            },
+        )?
+        .ok_or(ScheduleTestError::MissingSchedule)?;
+    assert!(paused.changed);
+    assert_eq!(paused.schedule.status, ScheduleStatus::Paused);
+    assert!(paused.schedule.updated_at > pinned_updated_at);
+
+    let rewound_paused = conn.execute(
+        "UPDATE schedules SET updated_at = ?1 WHERE id = ?2;",
+        params![pinned_updated_at, created.id.as_i64()],
+    )?;
+    assert_eq!(rewound_paused, 1);
+
+    let noop_pause = store
+        .update_owned_schedule(
+            created.id,
+            &owner_a,
+            &SchedulePatch {
+                status: Some(ScheduleStatusChange::Pause),
+                ..SchedulePatch::default()
+            },
+        )?
+        .ok_or(ScheduleTestError::MissingSchedule)?;
+    assert!(!noop_pause.changed);
+    assert_eq!(noop_pause.schedule.updated_at, pinned_updated_at);
     Ok(())
 }

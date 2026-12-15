@@ -6,10 +6,13 @@ use std::path::{Component, Path, PathBuf};
 use beamshift_agent_protocol::TurnAttachment;
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::attachment::StoredAttachment;
-use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role};
+use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role, StatusKind};
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::project::{Project, ProjectSourceKind};
+use beamshift_core::schedule::{DEFAULT_VM_TIMEZONE, MIN_RECURRING_INTERVAL_SECS, ScheduleId};
 use beamshift_ledger::agency::Agency;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tracing::{debug, warn};
 
 use crate::harness_policy::HarnessPolicy;
@@ -38,6 +41,7 @@ pub(super) struct TrailingUserPrompt {
     split_idx: usize,
     latest_prompt: String,
     attachments: Vec<StoredAttachment>,
+    has_user_message: bool,
 }
 
 fn ensure_turn_harness_usable(
@@ -181,8 +185,8 @@ pub(super) fn resolve_project_dir(project: &Project) -> Option<PathBuf> {
 }
 
 pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -> String {
-    let mut prompt = String::from(
-        "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. You may mark subtasks done after review; top-level tasks remain user-confirmed. Do not run host commands or launch subagents.",
+    let mut prompt = format!(
+        "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. You may mark subtasks done after review; top-level tasks remain user-confirmed. You can also schedule future wakes for this conversation with schedule_create, schedule_list, schedule_update, and schedule_cancel (cron expressions default to {DEFAULT_VM_TIMEZONE} matching the VM, recurring intervals require at least {MIN_RECURRING_INTERVAL_SECS} seconds, and due schedules wake this conversation automatically). Do not run host commands or launch subagents.",
     );
     if has_project_dir {
         prompt.push_str(" A read-only view of the project's local working tree is mounted at ");
@@ -198,16 +202,17 @@ pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -
 }
 
 pub(super) fn first_trailing_user_block_id(blocks: &[Block]) -> Option<BlockId> {
-    let (split_idx, _, _) = trailing_user_segments(blocks)?;
-    blocks.get(split_idx).map(|block| block.id)
+    let trailing = trailing_trigger_segments(blocks)?;
+    blocks.get(trailing.split_idx).map(|block| block.id)
 }
 
 pub(super) fn extract_trailing_user_prompt(blocks: &[Block]) -> Option<TrailingUserPrompt> {
-    let (split_idx, user_segments, attachments) = trailing_user_segments(blocks)?;
+    let trailing = trailing_trigger_segments(blocks)?;
     Some(TrailingUserPrompt {
-        split_idx,
-        latest_prompt: user_segments.join("\n\n"),
-        attachments,
+        split_idx: trailing.split_idx,
+        latest_prompt: trailing.segments.join("\n\n"),
+        attachments: trailing.attachments,
+        has_user_message: trailing.has_user_message,
     })
 }
 
@@ -269,9 +274,14 @@ pub(super) fn build_turn_prompt(
             }
             if trailing.latest_prompt.trim().is_empty() {
                 format!("Here is the prior conversation history for context:\n\n{transcript}")
-            } else {
+            } else if trailing.has_user_message {
                 format!(
                     "Here is the prior conversation history for context:\n\n{transcript}\n\nContinue the conversation and respond to the latest user message:\n\n{}",
+                    trailing.latest_prompt
+                )
+            } else {
+                format!(
+                    "Here is the prior conversation history for context:\n\n{transcript}\n\nContinue the conversation and handle the latest scheduled wake:\n\n{}",
                     trailing.latest_prompt
                 )
             }
@@ -281,9 +291,14 @@ pub(super) fn build_turn_prompt(
                 format!(
                     "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}"
                 )
-            } else {
+            } else if trailing.has_user_message {
                 format!(
                     "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}\n\nContinue the conversation directly and respond to the latest user message:\n\n{}",
+                    trailing.latest_prompt
+                )
+            } else {
+                format!(
+                    "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}\n\nContinue the conversation directly and handle the latest scheduled wake:\n\n{}",
                     trailing.latest_prompt
                 )
             }
@@ -291,10 +306,41 @@ pub(super) fn build_turn_prompt(
     }
 }
 
-fn trailing_user_segments(blocks: &[Block]) -> Option<(usize, Vec<&str>, Vec<StoredAttachment>)> {
-    let mut user_segments = Vec::new();
-    let mut attachments = Vec::new();
-    let mut split_idx = blocks.len();
+struct TrailingTriggerSegments {
+    split_idx: usize,
+    segments: Vec<String>,
+    attachments: Vec<StoredAttachment>,
+    has_user_message: bool,
+}
+
+enum TrailingTriggerItem {
+    UserText {
+        index: usize,
+        content: String,
+    },
+    UserAttachment {
+        index: usize,
+        attachment: StoredAttachment,
+    },
+    ScheduledWake {
+        index: usize,
+        formatted: String,
+    },
+}
+
+impl TrailingTriggerItem {
+    const fn index(&self) -> usize {
+        match self {
+            Self::UserText { index, .. }
+            | Self::UserAttachment { index, .. }
+            | Self::ScheduledWake { index, .. } => *index,
+        }
+    }
+}
+
+fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments> {
+    let mut items = Vec::new();
+    let mut preceded_by_interrupt = false;
     for (index, block) in blocks.iter().enumerate().rev() {
         if block.frontier_transparent() {
             continue;
@@ -304,27 +350,104 @@ fn trailing_user_segments(blocks: &[Block]) -> Option<(usize, Vec<&str>, Vec<Sto
                 role: Role::User,
                 content,
                 ..
-            } => {
-                user_segments.push(content.as_str());
-                split_idx = index;
-            }
+            } => items.push(TrailingTriggerItem::UserText {
+                index,
+                content: content.clone(),
+            }),
             BlockPayload::Attachment {
                 role: Role::User,
                 attachment,
                 ..
+            } => items.push(TrailingTriggerItem::UserAttachment {
+                index,
+                attachment: attachment.clone(),
+            }),
+            BlockPayload::ScheduledWake {
+                schedule_id,
+                label,
+                prompt,
+                fired_at,
+            } => items.push(TrailingTriggerItem::ScheduledWake {
+                index,
+                formatted: format_scheduled_wake(*schedule_id, label.as_deref(), prompt, *fired_at),
+            }),
+            BlockPayload::Status {
+                kind: StatusKind::Interrupted { .. },
             } => {
-                attachments.push(attachment.clone());
-                split_idx = index;
+                preceded_by_interrupt = true;
+                break;
             }
             _ => break,
         }
     }
-    if user_segments.is_empty() && attachments.is_empty() {
-        return None;
+    items.reverse();
+    let start = if preceded_by_interrupt {
+        items
+            .iter()
+            .position(|item| !matches!(item, TrailingTriggerItem::ScheduledWake { .. }))?
+    } else {
+        0
+    };
+    let mut iter = items.into_iter().skip(start).peekable();
+    let split_idx = iter.peek()?.index();
+    let mut segments = Vec::new();
+    let mut attachments = Vec::new();
+    let mut has_user_message = false;
+    for item in iter {
+        match item {
+            TrailingTriggerItem::UserText { content, .. } => {
+                segments.push(content);
+                has_user_message = true;
+            }
+            TrailingTriggerItem::UserAttachment { attachment, .. } => {
+                attachments.push(attachment);
+                has_user_message = true;
+            }
+            TrailingTriggerItem::ScheduledWake { formatted, .. } => {
+                segments.push(formatted);
+            }
+        }
     }
-    user_segments.reverse();
-    attachments.reverse();
-    Some((split_idx, user_segments, attachments))
+    Some(TrailingTriggerSegments {
+        split_idx,
+        segments,
+        attachments,
+        has_user_message,
+    })
+}
+
+fn format_utc_timestamp(fired_at_ms: i64) -> String {
+    OffsetDateTime::from_unix_timestamp(fired_at_ms.div_euclid(1_000))
+        .ok()
+        .and_then(|dt| dt.format(&Rfc3339).ok())
+        .unwrap_or_else(|| format!("{fired_at_ms}ms"))
+}
+
+fn format_scheduled_wake(
+    schedule_id: Option<ScheduleId>,
+    label: Option<&str>,
+    prompt: &str,
+    fired_at: i64,
+) -> String {
+    let mut header = String::from("[Scheduled wake");
+    if let Some(id) = schedule_id {
+        header.push_str(" #");
+        header.push_str(&id.to_string());
+    }
+    if let Some(name) = label.map(str::trim).filter(|value| !value.is_empty()) {
+        header.push_str(" (");
+        header.push_str(name);
+        header.push(')');
+    }
+    header.push_str(" at ");
+    header.push_str(&format_utc_timestamp(fired_at));
+    header.push(']');
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        header
+    } else {
+        format!("{header}\n{trimmed}")
+    }
 }
 
 fn format_prior_transcript(blocks: &[Block]) -> String {
@@ -361,6 +484,19 @@ fn format_prior_transcript(blocks: &[Block]) -> String {
                 ..
             } if !content.trim().is_empty() => {
                 parts.push(format!("Assistant:\n{}", content.trim()));
+            }
+            BlockPayload::ScheduledWake {
+                schedule_id,
+                label,
+                prompt,
+                fired_at,
+            } => {
+                parts.push(format_scheduled_wake(
+                    *schedule_id,
+                    label.as_deref(),
+                    prompt,
+                    *fired_at,
+                ));
             }
             _ => {}
         }
@@ -850,6 +986,7 @@ mod tests {
                 media_type: String::from("image/png"),
                 size_bytes: 12,
             }],
+            has_user_message: true,
         };
 
         for bad in [
@@ -875,5 +1012,252 @@ mod tests {
             err,
             Err(ManagerRunnerError::InvalidPathEncoding { kind: "workspace" })
         ));
+    }
+
+    #[test]
+    fn scheduled_wake_builds_framed_trailing_prompt_and_distinct_prior_transcript()
+    -> Result<(), PromptTestError> {
+        use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role};
+        use beamshift_core::schedule::ScheduleId;
+
+        use super::{
+            SessionSeed, build_turn_prompt, extract_trailing_user_prompt,
+            first_trailing_user_block_id,
+        };
+
+        let earlier_fired_at = 1_765_827_758_000;
+        let latest_fired_at = 1_765_831_358_000;
+        let blocks = vec![
+            Block {
+                id: BlockId::new(1),
+                created_at: 1,
+                frontend_visible: true,
+                payload: BlockPayload::ScheduledWake {
+                    schedule_id: Some(ScheduleId::new(4)),
+                    label: Some(String::from("Nightly triage")),
+                    prompt: String::from("Audit failing jobs"),
+                    fired_at: earlier_fired_at,
+                },
+            },
+            Block {
+                id: BlockId::new(2),
+                created_at: 2,
+                frontend_visible: true,
+                payload: BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("All jobs green."),
+                    queued_from: None,
+                },
+            },
+            Block {
+                id: BlockId::new(3),
+                created_at: 3,
+                frontend_visible: true,
+                payload: BlockPayload::ScheduledWake {
+                    schedule_id: Some(ScheduleId::new(7)),
+                    label: Some(String::from("Deploy watch")),
+                    prompt: String::from("Verify rollout metrics"),
+                    fired_at: latest_fired_at,
+                },
+            },
+        ];
+
+        assert_eq!(first_trailing_user_block_id(&blocks), Some(BlockId::new(3)));
+        let trailing =
+            extract_trailing_user_prompt(&blocks).ok_or(PromptTestError::MissingTrailingPrompt)?;
+        let native = build_turn_prompt(&blocks, &trailing, &SessionSeed::ContinueNative);
+        assert_eq!(
+            native,
+            "[Scheduled wake #7 (Deploy watch) at 2025-12-15T20:42:38Z]\nVerify rollout metrics"
+        );
+        assert!(!native.starts_with("User:"));
+
+        let prior = build_turn_prompt(&blocks, &trailing, &SessionSeed::PriorTranscript);
+        assert!(prior.contains(
+            "[Scheduled wake #4 (Nightly triage) at 2025-12-15T19:42:38Z]\nAudit failing jobs"
+        ));
+        assert!(prior.contains("Assistant:\nAll jobs green."));
+        assert!(prior.contains("handle the latest scheduled wake"));
+        assert!(!prior.contains("User:\nAudit failing jobs"));
+        assert!(!prior.contains("latest user message"));
+
+        let handoff = build_turn_prompt(
+            &blocks,
+            &trailing,
+            &SessionSeed::HandoffSummary(String::from("Earlier work summary")),
+        );
+        assert!(handoff.contains("handle the latest scheduled wake"));
+        assert!(handoff.contains("[Scheduled wake #7 (Deploy watch) at 2025-12-15T20:42:38Z]"));
+        assert!(!handoff.contains("latest user message"));
+        Ok(())
+    }
+
+    fn make_visible_block(
+        id: i64,
+        payload: beamshift_core::ledger::BlockPayload,
+    ) -> beamshift_core::ledger::Block {
+        beamshift_core::ledger::Block {
+            id: beamshift_core::ledger::BlockId::new(id),
+            created_at: id,
+            frontend_visible: true,
+            payload,
+        }
+    }
+
+    fn make_wake_block(id: i64, schedule_id: i64, prompt: &str) -> beamshift_core::ledger::Block {
+        make_visible_block(
+            id,
+            beamshift_core::ledger::BlockPayload::ScheduledWake {
+                schedule_id: Some(beamshift_core::schedule::ScheduleId::new(schedule_id)),
+                label: None,
+                prompt: prompt.to_owned(),
+                fired_at: 1_765_831_358_000,
+            },
+        )
+    }
+
+    fn make_text_block(
+        id: i64,
+        role: beamshift_core::ledger::Role,
+        content: &str,
+    ) -> beamshift_core::ledger::Block {
+        make_visible_block(
+            id,
+            beamshift_core::ledger::BlockPayload::Text {
+                role,
+                content: content.to_owned(),
+                queued_from: None,
+            },
+        )
+    }
+
+    #[test]
+    fn interrupted_drops_held_back_scheduled_wakes_until_user_resumes()
+    -> Result<(), PromptTestError> {
+        use beamshift_core::ledger::{BlockId, BlockPayload, Role, StatusKind};
+
+        use super::{
+            SessionSeed, build_turn_prompt, extract_trailing_user_prompt,
+            first_trailing_user_block_id,
+        };
+
+        let interrupted = make_visible_block(
+            2,
+            BlockPayload::Status {
+                kind: StatusKind::Interrupted { detail: None },
+            },
+        );
+        let wake_only_after_stop = vec![
+            make_text_block(1, Role::User, "initial"),
+            interrupted.clone(),
+            make_wake_block(3, 1, "suppressed wake"),
+        ];
+        assert!(extract_trailing_user_prompt(&wake_only_after_stop).is_none());
+        assert_eq!(first_trailing_user_block_id(&wake_only_after_stop), None);
+
+        let resumed_after_suppressed_wake = vec![
+            wake_only_after_stop[0].clone(),
+            interrupted,
+            wake_only_after_stop[2].clone(),
+            make_text_block(4, Role::User, "resume"),
+        ];
+        assert_eq!(
+            first_trailing_user_block_id(&resumed_after_suppressed_wake),
+            Some(BlockId::new(4))
+        );
+        let trailing_resumed = extract_trailing_user_prompt(&resumed_after_suppressed_wake)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        assert_eq!(trailing_resumed.split_idx, 3);
+        assert!(trailing_resumed.has_user_message);
+        assert_eq!(
+            build_turn_prompt(
+                &resumed_after_suppressed_wake,
+                &trailing_resumed,
+                &SessionSeed::ContinueNative
+            ),
+            "resume"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn post_resume_and_uninterrupted_scheduled_wakes_remain_in_trailing_prompt()
+    -> Result<(), PromptTestError> {
+        use beamshift_core::ledger::{BlockId, BlockPayload, Role, StatusKind};
+
+        use super::{
+            SessionSeed, build_turn_prompt, extract_trailing_user_prompt,
+            first_trailing_user_block_id,
+        };
+
+        let post_resume_wake = vec![
+            make_text_block(1, Role::User, "initial"),
+            make_visible_block(
+                2,
+                BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                },
+            ),
+            make_text_block(3, Role::User, "resume"),
+            make_wake_block(4, 2, "post-resume wake"),
+        ];
+        assert_eq!(
+            first_trailing_user_block_id(&post_resume_wake),
+            Some(BlockId::new(3))
+        );
+        let trailing_post_resume = extract_trailing_user_prompt(&post_resume_wake)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        assert_eq!(trailing_post_resume.split_idx, 2);
+        assert!(trailing_post_resume.has_user_message);
+        let post_resume_prompt = build_turn_prompt(
+            &post_resume_wake,
+            &trailing_post_resume,
+            &SessionSeed::ContinueNative,
+        );
+        assert!(post_resume_prompt.contains("resume"));
+        assert!(post_resume_prompt.contains("post-resume wake"));
+
+        let wake_then_user_after_assistant = vec![
+            make_text_block(1, Role::User, "initial"),
+            make_text_block(2, Role::Assistant, "done"),
+            make_wake_block(3, 3, "active wake"),
+            make_text_block(4, Role::User, "follow up"),
+        ];
+        assert_eq!(
+            first_trailing_user_block_id(&wake_then_user_after_assistant),
+            Some(BlockId::new(3))
+        );
+        let trailing_both = extract_trailing_user_prompt(&wake_then_user_after_assistant)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        assert_eq!(trailing_both.split_idx, 2);
+        assert!(trailing_both.has_user_message);
+        let both_prompt = build_turn_prompt(
+            &wake_then_user_after_assistant,
+            &trailing_both,
+            &SessionSeed::ContinueNative,
+        );
+        assert!(both_prompt.contains("active wake"));
+        assert!(both_prompt.contains("follow up"));
+        Ok(())
+    }
+
+    #[test]
+    fn format_utc_timestamp_uses_rfc3339_and_falls_back_on_out_of_range_years() {
+        use super::format_utc_timestamp;
+
+        assert_eq!(
+            format_utc_timestamp(1_765_831_358_789),
+            "2025-12-15T20:42:38Z"
+        );
+        assert_eq!(format_utc_timestamp(-1_000), "1969-12-31T23:59:59Z");
+        assert_eq!(
+            format_utc_timestamp(5_000_000_000_000),
+            "2128-06-11T08:53:20Z"
+        );
+        assert_eq!(
+            format_utc_timestamp(-70_000_000_000_000),
+            "-70000000000000ms"
+        );
+        assert_eq!(format_utc_timestamp(i64::MAX), format!("{}ms", i64::MAX));
     }
 }

@@ -7,6 +7,7 @@ use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockKind, BlockPayload, ConversationId, GateOutcome,
     ReasoningEffort, RenderVersion, Role,
 };
+use beamshift_core::schedule::ScheduleId;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::StoreError;
@@ -17,7 +18,7 @@ use crate::ledger::spelling::{StoredSpelling, decode_status};
 type StoredContent = (i64, BlockPayload);
 type ContentReader = fn(&Connection, ConversationId) -> Result<Vec<StoredContent>, StoreError>;
 
-const CONTENT_READERS: [ContentReader; 15] = [
+const CONTENT_READERS: [ContentReader; 16] = [
     read_text,
     read_attachments,
     read_thinking,
@@ -33,6 +34,7 @@ const CONTENT_READERS: [ContentReader; 15] = [
     read_turn_errors,
     read_turn_retries,
     read_conversation_configs,
+    read_scheduled_wakes,
 ];
 
 pub fn find_attachment_display_name(
@@ -619,4 +621,30 @@ fn read_conversation_configs(
         ))
     })
     .collect()
+}
+
+fn read_scheduled_wakes(
+    connection: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Vec<StoredContent>, StoreError> {
+    query_rows(
+        connection,
+        "read scheduled wake blocks",
+        "SELECT c.block_id, c.schedule_id, c.label, c.prompt, c.fired_at
+         FROM block_scheduled_wake AS c
+         JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
+         WHERE cb.conversation_id = ?1;",
+        params![conversation_id.as_i64()],
+        |row| {
+            Ok((
+                row.get(0)?,
+                BlockPayload::ScheduledWake {
+                    schedule_id: row.get::<_, Option<i64>>(1)?.map(ScheduleId::new),
+                    label: row.get(2)?,
+                    prompt: row.get(3)?,
+                    fired_at: row.get(4)?,
+                },
+            ))
+        },
+    )
 }

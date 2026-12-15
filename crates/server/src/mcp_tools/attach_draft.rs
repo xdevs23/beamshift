@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::error::Error;
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -68,6 +69,22 @@ impl fmt::Display for DraftFileError {
             ),
             Self::ReadIo(_) => formatter.write_str("Failed to read draft file."),
             Self::WriteIo(_) => formatter.write_str("Failed to store draft file."),
+        }
+    }
+}
+
+impl Error for DraftFileError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ReadIo(err) | Self::WriteIo(err) => Some(err),
+            Self::UnsupportedExtension
+            | Self::InvalidPath
+            | Self::WorkspaceUnavailable
+            | Self::NotFound
+            | Self::Symlink
+            | Self::OutsideWorkspace
+            | Self::NotRegular
+            | Self::TooLarge => None,
         }
     }
 }

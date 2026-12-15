@@ -19,7 +19,7 @@ use beamshift_guest_wire::{
 };
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::error;
@@ -75,6 +75,7 @@ pub struct ServerContext {
     pub host_command_tasks: TaskTracker,
     pub scratch_cleanup: Arc<ScratchCleanup>,
     pub bus: Arc<ChangeHub>,
+    pub schedule_notify: Arc<Notify>,
     pub guest_credentials: Arc<GuestCredentials>,
     pub clipboard: Arc<ClipboardBroker>,
     pub mcp_auth: Arc<McpTokenBroker>,

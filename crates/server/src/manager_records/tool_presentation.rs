@@ -126,6 +126,12 @@ struct ToolCallInputFields {
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     relation_id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    schedule_id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    label: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    prompt: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     kind: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     id: Option<i64>,
@@ -220,6 +226,10 @@ struct ToolResultFields {
     kind: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    label: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    prompt: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     filename: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
@@ -322,6 +332,7 @@ struct PresentationContext<'a> {
     input: &'a str,
     task_id: Option<i64>,
     task_key: Option<&'a str>,
+    schedule_id: Option<i64>,
     relation: RelationFields<'a>,
     path: Option<&'a str>,
     query: Option<&'a str>,
@@ -575,7 +586,8 @@ fn classify_tool(
             BoardTool::GetOverview
             | BoardTool::GetChanges
             | BoardTool::GetTask
-            | BoardTool::GetAttachment => ManagerToolKind::BoardRead,
+            | BoardTool::GetAttachment
+            | BoardTool::ScheduleList => ManagerToolKind::BoardRead,
             BoardTool::CreateTask
             | BoardTool::UpdateTask
             | BoardTool::MoveTaskStatus
@@ -586,7 +598,10 @@ fn classify_tool(
             | BoardTool::CreateMilestone
             | BoardTool::UpdateMilestone
             | BoardTool::CreateTaskRelation
-            | BoardTool::DeleteTaskRelation => ManagerToolKind::BoardWrite,
+            | BoardTool::DeleteTaskRelation
+            | BoardTool::ScheduleCreate
+            | BoardTool::ScheduleUpdate
+            | BoardTool::ScheduleCancel => ManagerToolKind::BoardWrite,
         };
     }
 
@@ -734,6 +749,7 @@ pub(super) fn build_tool_presentation(
         fields.question.as_deref(),
         fields.thought.as_deref(),
         fields.summary.as_deref(),
+        fields.prompt.as_deref(),
     ])
     .map(str::to_owned);
 
@@ -746,6 +762,7 @@ pub(super) fn build_tool_presentation(
     let url = fields.url.as_deref().and_then(non_empty_trimmed);
     let title = first_non_empty([
         fields.title.as_deref(),
+        fields.label.as_deref(),
         fields.name.as_deref(),
         enrichment.and_then(|item| item.title.as_deref()),
     ]);
@@ -761,6 +778,7 @@ pub(super) fn build_tool_presentation(
         input,
         task_id,
         task_key,
+        schedule_id: fields.schedule_id,
         relation,
         path: cleaned_path.as_deref(),
         query,
@@ -842,6 +860,7 @@ pub(super) fn extract_result_fields(
     };
     let title = first_non_empty([
         fields.title.as_deref(),
+        fields.label.as_deref(),
         (board_tool == Some(BoardTool::GetAttachment))
             .then_some(fields.filename.as_deref())
             .flatten(),
@@ -873,6 +892,7 @@ pub(super) fn extract_result_fields(
         fields.body.as_deref(),
         fields.question.as_deref(),
         fields.summary.as_deref(),
+        fields.prompt.as_deref(),
     ])
     .map(str::to_owned);
     let quotes = clean_quotes(fields.quotes);
@@ -925,6 +945,7 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
                     Some(filename) => format!("Attachment {filename}"),
                     None => String::from("Board attachment"),
                 },
+                (Some(BoardTool::ScheduleList), _) => String::from("Schedules"),
                 _ => String::from("Board overview"),
             }
         }
@@ -1009,12 +1030,16 @@ fn build_milestone_label(ctx: &PresentationContext<'_>) -> String {
             Some((from, to)) => format!("Unlinked {from} → {to}"),
             None => String::from("Unlink relation"),
         },
+        (Some(BoardTool::ScheduleCreate), _) => String::from("Scheduled wake"),
+        (Some(BoardTool::ScheduleUpdate), _) => String::from("Updated schedule"),
+        (Some(BoardTool::ScheduleCancel), _) => String::from("Canceled schedule"),
         (
             Some(
                 BoardTool::GetOverview
                 | BoardTool::GetChanges
                 | BoardTool::GetTask
-                | BoardTool::GetAttachment,
+                | BoardTool::GetAttachment
+                | BoardTool::ScheduleList,
             )
             | None,
             _,
@@ -1047,6 +1072,10 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
                 },
                 (Some(BoardTool::GetChanges), Some(key)) => format!("Board changes · {key}"),
                 (Some(BoardTool::GetChanges), None) => String::from("Board changes"),
+                (Some(BoardTool::ScheduleList), _) => match ctx.status_label {
+                    Some(status) => format!("Schedules · {status}"),
+                    None => String::from("Schedules"),
+                },
                 _ => match ctx.status_label {
                     Some(status) => format!("Board overview · {status}"),
                     None => String::from("Board overview"),
@@ -1111,6 +1140,13 @@ fn build_milestone_summary(ctx: &PresentationContext<'_>) -> String {
     }
     if let Some(path) = ctx.path {
         return path.to_owned();
+    }
+    if matches!(
+        ctx.board_tool,
+        Some(BoardTool::ScheduleCreate | BoardTool::ScheduleUpdate | BoardTool::ScheduleCancel)
+    ) && let Some(id) = ctx.schedule_id
+    {
+        return format!("Schedule #{id}");
     }
     String::new()
 }
@@ -1836,5 +1872,62 @@ mod tests {
         );
         assert_eq!(relation.draft_id, None);
         assert_eq!(relation.draft_kind, None);
+    }
+
+    #[test]
+    fn classifies_schedule_mcp_tools_with_concise_labels_and_summaries() {
+        let create = build_tool_presentation(
+            "mcp__beamshift__schedule_create",
+            &json!({
+                "label": "Nightly triage",
+                "prompt": "Review open tasks",
+                "trigger": { "kind": "cron", "expr": "0 9 * * *" }
+            })
+            .to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(create.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(create.kind.category(), ManagerToolCategory::Milestone);
+        assert_eq!(create.label, "Scheduled wake");
+        assert_eq!(create.summary, "Nightly triage");
+
+        let list = build_tool_presentation(
+            "mcp__beamshift__schedule_list",
+            &json!({ "status": "active" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(list.kind, ManagerToolKind::BoardRead);
+        assert_eq!(list.kind.category(), ManagerToolCategory::Explore);
+        assert_eq!(list.label, "Schedules");
+        assert_eq!(list.summary, "Schedules · active");
+
+        let update = build_tool_presentation(
+            "call_mcp_tool",
+            &json!({
+                "ServerName": "beamshift_beamshift",
+                "ToolName": "schedule_update",
+                "Arguments": {
+                    "schedule_id": 7,
+                    "status": "pause"
+                }
+            })
+            .to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(update.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(update.label, "Updated schedule");
+
+        let cancel = build_tool_presentation(
+            "mcp__beamshift__schedule_cancel",
+            &json!({ "schedule_id": 7 }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(cancel.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(cancel.label, "Canceled schedule");
+        assert_eq!(cancel.summary, "Schedule #7");
     }
 }

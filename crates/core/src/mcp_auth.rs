@@ -80,6 +80,7 @@ pub enum McpPermission {
     BoardRequestsRead,
     BoardRequestsCreate,
     BoardDraftsWrite,
+    SchedulesManageOwn,
 }
 
 impl McpPermission {
@@ -101,6 +102,7 @@ impl McpPermission {
             Self::BoardRequestsRead => "board:requests:read",
             Self::BoardRequestsCreate => "board:requests:create",
             Self::BoardDraftsWrite => "board:drafts:write",
+            Self::SchedulesManageOwn => "schedules:manage_own",
         }
     }
 }
@@ -156,6 +158,7 @@ impl FromStr for McpPermission {
             "board:requests:read" => Ok(Self::BoardRequestsRead),
             "board:requests:create" => Ok(Self::BoardRequestsCreate),
             "board:drafts:write" => Ok(Self::BoardDraftsWrite),
+            "schedules:manage_own" => Ok(Self::SchedulesManageOwn),
             other => Err(McpPermissionParseError {
                 raw: other.to_owned(),
             }),
@@ -195,6 +198,7 @@ const PROJECT_MANAGER_PERMISSIONS: &[McpPermission] = &[
     McpPermission::BoardRequestsRead,
     McpPermission::BoardRequestsCreate,
     McpPermission::BoardDraftsWrite,
+    McpPermission::SchedulesManageOwn,
 ];
 
 const ORCHESTRATED_AGENT_PERMISSIONS: &[McpPermission] = &[
@@ -611,5 +615,21 @@ mod tests {
             let principal = principal_for(role);
             assert!(!principal.has_permission(McpPermission::BoardDraftsWrite));
         }
+    }
+
+    #[test]
+    fn schedules_manage_own_is_exclusive_to_project_manager_and_round_trips()
+    -> Result<(), super::McpPermissionParseError> {
+        let parsed: McpPermission = McpPermission::SchedulesManageOwn.as_str().parse()?;
+        assert_eq!(parsed, McpPermission::SchedulesManageOwn);
+
+        let pm = principal_for(McpRole::ProjectManager);
+        assert!(pm.has_permission(McpPermission::SchedulesManageOwn));
+
+        for role in [McpRole::ManualSession, McpRole::OrchestratedAgent] {
+            let principal = principal_for(role);
+            assert!(!principal.has_permission(McpPermission::SchedulesManageOwn));
+        }
+        Ok(())
     }
 }

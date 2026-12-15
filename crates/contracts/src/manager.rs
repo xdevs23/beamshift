@@ -232,6 +232,12 @@ pub enum ManagerBlockPayloadDto {
         #[serde(default)]
         reason: ManagerCompactionReason,
     },
+    ScheduledWake {
+        schedule_id: Option<i64>,
+        label: Option<String>,
+        prompt: String,
+        fired_at: i64,
+    },
     #[serde(other)]
     Unknown,
 }

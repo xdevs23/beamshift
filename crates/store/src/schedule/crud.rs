@@ -6,8 +6,8 @@ use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::{
     MAX_ACTIVE_SCHEDULES_PER_CONVERSATION, NewSchedule, Schedule, ScheduleFilter, ScheduleId,
     ScheduleOwner, ScheduleOwnerKind, SchedulePatch, ScheduleStatus, ScheduleStatusChange,
-    ScheduleTrigger, ScheduleValidationError, compute_initial_next_fire, validate_schedule_action,
-    validate_trigger,
+    ScheduleTrigger, ScheduleUpdate, ScheduleValidationError, compute_initial_next_fire,
+    validate_schedule_action, validate_trigger,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -99,13 +99,19 @@ pub(crate) fn insert_schedule(
 pub(crate) fn apply_schedule_patch(
     tx: &Transaction<'_>,
     id: ScheduleId,
+    expected_owner: Option<&ScheduleOwner>,
     patch: &SchedulePatch,
     now: i64,
-) -> Result<Option<Schedule>, StoreError> {
+) -> Result<Option<ScheduleUpdate>, StoreError> {
     let Some(stored) = query_schedule_record(tx, id)? else {
         return Ok(None);
     };
     let current = stored.schedule;
+    if let Some(owner) = expected_owner
+        && current.owner != *owner
+    {
+        return Ok(None);
+    }
 
     let label = match &patch.label {
         FieldPatch::Unchanged => current.label.clone(),
@@ -116,6 +122,7 @@ pub(crate) fn apply_schedule_patch(
         .trigger
         .clone()
         .unwrap_or_else(|| current.trigger.clone());
+    let trigger_changed = trigger != current.trigger;
     let action = patch
         .action
         .clone()
@@ -145,14 +152,14 @@ pub(crate) fn apply_schedule_patch(
         &PatchStateInput {
             current: &current,
             trigger: &trigger,
-            trigger_changed: patch.trigger.is_some(),
+            trigger_changed,
             max_fires,
             requested_status,
             now,
         },
     )?;
 
-    let updated = Schedule {
+    let mut updated = Schedule {
         label,
         trigger,
         action,
@@ -162,11 +169,47 @@ pub(crate) fn apply_schedule_patch(
         max_fires,
         consecutive_failures,
         next_fire_at,
-        updated_at: now,
-        ..current
+        ..current.clone()
     };
+    if updated == current {
+        return Ok(Some(ScheduleUpdate {
+            schedule: current,
+            changed: false,
+        }));
+    }
+    updated.updated_at = now;
     persist_patched_schedule(tx, &updated)?;
-    Ok(Some(updated))
+    Ok(Some(ScheduleUpdate {
+        schedule: updated,
+        changed: true,
+    }))
+}
+
+pub(crate) fn delete_owned_schedule_in_tx(
+    tx: &Transaction<'_>,
+    id: ScheduleId,
+    expected_owner: &ScheduleOwner,
+) -> Result<Option<Schedule>, StoreError> {
+    let Some(stored) = query_schedule_record(tx, id)? else {
+        return Ok(None);
+    };
+    if stored.schedule.owner != *expected_owner {
+        return Ok(None);
+    }
+    let deleted = tx
+        .execute("DELETE FROM schedules WHERE id = ?1;", params![id.as_i64()])
+        .map_err(|source| StoreError::Query {
+            operation: "delete_owned_schedule",
+            source,
+        })?;
+    if deleted != 1 {
+        return Err(StoreError::UnexpectedRowCount {
+            operation: "delete_owned_schedule",
+            expected: 1,
+            actual: deleted,
+        });
+    }
+    Ok(Some(stored.schedule))
 }
 
 fn persist_patched_schedule(tx: &Transaction<'_>, schedule: &Schedule) -> Result<(), StoreError> {

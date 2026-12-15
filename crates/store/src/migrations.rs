@@ -848,4 +848,19 @@ pub const MIGRATIONS: &[Migration] = &[
             WHERE conversation_id IS NOT NULL;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(26),
+        name: "create_block_scheduled_wake",
+        sql: "CREATE TABLE block_scheduled_wake (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            schedule_id INTEGER REFERENCES schedules(id) ON DELETE SET NULL,
+            label TEXT,
+            prompt TEXT NOT NULL,
+            fired_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_block_scheduled_wake_schedule
+            ON block_scheduled_wake(schedule_id)
+            WHERE schedule_id IS NOT NULL;",
+        disables_foreign_keys: false,
+    },
 ];

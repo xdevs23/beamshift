@@ -2,11 +2,13 @@
 
 mod attach_draft;
 mod get_attachment;
+mod schedule;
 #[cfg(test)]
 mod tests;
 mod types;
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -27,15 +29,17 @@ use beamshift_core::board_evidence::{
 };
 use beamshift_core::board_request::{NewTaskRequest, TaskRequestRejection, TaskRequestStatus};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpSubject};
-use beamshift_store::{SqliteStore, StoreError, TaskWriteRefusal};
+use beamshift_store::{LedgerError, ScheduleStoreError, SqliteStore, StoreError, TaskWriteRefusal};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
+use tokio::sync::Notify;
 use tokio::task;
 use tracing::error;
 
 use crate::board_events_api::{
     ChangesQuery, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT, query_board_changes_page,
 };
+use crate::bus::ChangeHub;
 
 use types::{
     AddCommentArgs, AddEvidenceArgs, BoardChangesOutput, CommentOutput, CreateMilestoneArgs,
@@ -50,6 +54,13 @@ use types::{
     schema_update_milestone, schema_update_task,
 };
 pub use types::{CallToolResult, ToolDefinition};
+
+pub struct McpToolContext<'a> {
+    pub store: &'a Arc<SqliteStore>,
+    pub data_dir: &'a Path,
+    pub bus: &'a ChangeHub,
+    pub schedule_notify: &'a Notify,
+}
 
 pub enum ToolInvocation {
     Result(CallToolResult),
@@ -73,6 +84,10 @@ pub(crate) enum BoardTool {
     UpdateMilestone,
     CreateTaskRelation,
     DeleteTaskRelation,
+    ScheduleCreate,
+    ScheduleList,
+    ScheduleUpdate,
+    ScheduleCancel,
 }
 
 struct BoardToolSpec {
@@ -176,6 +191,30 @@ impl BoardTool {
             description: "Remove a task relation from this project board.",
             reply_only_description: None,
         },
+        BoardToolSpec {
+            tool: Self::ScheduleCreate,
+            name: "schedule_create",
+            description: "Schedule a one-shot, interval, or cron wake for this Project Manager conversation.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::ScheduleList,
+            name: "schedule_list",
+            description: "List scheduled wakes owned by this Project Manager conversation.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::ScheduleUpdate,
+            name: "schedule_update",
+            description: "Update, pause, or resume a scheduled wake owned by this Project Manager conversation.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::ScheduleCancel,
+            name: "schedule_cancel",
+            description: "Cancel and delete a scheduled wake owned by this Project Manager conversation.",
+            reply_only_description: None,
+        },
     ];
 
     fn spec(self) -> &'static BoardToolSpec {
@@ -195,6 +234,10 @@ impl BoardTool {
             Self::UpdateMilestone => &Self::SPECS[12],
             Self::CreateTaskRelation => &Self::SPECS[13],
             Self::DeleteTaskRelation => &Self::SPECS[14],
+            Self::ScheduleCreate => &Self::SPECS[15],
+            Self::ScheduleList => &Self::SPECS[16],
+            Self::ScheduleUpdate => &Self::SPECS[17],
+            Self::ScheduleCancel => &Self::SPECS[18],
         }
     }
 
@@ -237,6 +280,13 @@ impl BoardTool {
             Self::CreateTaskRelation | Self::DeleteTaskRelation => {
                 principal.has_permission(McpPermission::BoardTasksEditFields)
             }
+            Self::ScheduleCreate
+            | Self::ScheduleList
+            | Self::ScheduleUpdate
+            | Self::ScheduleCancel => {
+                principal.has_permission(McpPermission::SchedulesManageOwn)
+                    && matches!(principal.sub, McpSubject::ManagerConversation(_))
+            }
         }
     }
 
@@ -264,6 +314,10 @@ impl BoardTool {
             Self::UpdateMilestone => schema_update_milestone(),
             Self::CreateTaskRelation => schema_create_task_relation(),
             Self::DeleteTaskRelation => schema_delete_task_relation(),
+            Self::ScheduleCreate => schedule::schema_schedule_create(),
+            Self::ScheduleList => schedule::schema_schedule_list(),
+            Self::ScheduleUpdate => schedule::schema_schedule_update(),
+            Self::ScheduleCancel => schedule::schema_schedule_cancel(),
         };
         ToolDefinition {
             name: spec.name,
@@ -304,6 +358,7 @@ enum ToolCallError {
     Draft(BoardDraftRejection),
     DraftFile(attach_draft::DraftFileError),
     DraftRequiresManagerSession,
+    Schedule(schedule::ScheduleToolError),
     NoFieldsToUpdate,
     ReplyRequiresParentComment,
     TrackNotAllowedForCreate(TaskTrack),
@@ -359,6 +414,10 @@ fn is_unexpected_store_error(err: &StoreError) -> bool {
             | StoreError::CannotNestSelf { .. }
             | StoreError::CannotNestUnderSubtask { .. }
             | StoreError::CannotNestTaskWithChildren { .. }
+            | StoreError::Ledger(LedgerError::ConversationNotFound { .. })
+            | StoreError::Schedule(
+                ScheduleStoreError::Validation(_) | ScheduleStoreError::ActiveLimitReached { .. }
+            )
     )
 }
 
@@ -422,6 +481,7 @@ impl fmt::Display for ToolCallError {
             Self::DraftRequiresManagerSession => formatter.write_str(
                 "Permission denied: draft attachment is only available in Project Manager sessions.",
             ),
+            Self::Schedule(err) => err.fmt(formatter),
             Self::NoFieldsToUpdate => formatter.write_str("No fields specified to update."),
             Self::ReplyRequiresParentComment => formatter.write_str(
                 "Your session may only reply to existing comments (provide parent_comment_id).",
@@ -445,6 +505,42 @@ impl fmt::Display for ToolCallError {
             Self::Store(err) => format_store_error(err, formatter),
             Self::StorageJoin(_) => formatter.write_str("Storage task failed."),
             Self::SerializeOutput(_) => formatter.write_str("Failed to format tool output."),
+        }
+    }
+}
+
+impl Error for ToolCallError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidArgs(err) | Self::SerializeOutput(err) => Some(err),
+            Self::InvalidStatus(err) => Some(err),
+            Self::InvalidTrack(err) => Some(err),
+            Self::InvalidEvidenceKind(err) => Some(err),
+            Self::InvalidDraftKind(err) => Some(err),
+            Self::InvalidRelationKind(err) => Some(err),
+            Self::Author(err) => Some(err),
+            Self::Comment(err) => Some(err),
+            Self::Evidence(err) => Some(err),
+            Self::Request(err) => Some(err),
+            Self::Draft(err) => Some(err),
+            Self::DraftFile(err) => Some(err),
+            Self::Schedule(err) => Some(err),
+            Self::AttachmentIo(err) => Some(err),
+            Self::Store(err) => Some(err),
+            Self::StorageJoin(err) => Some(err),
+            Self::ToolNotAllowed(_)
+            | Self::MissingPermission(_)
+            | Self::Title(_)
+            | Self::Description(_)
+            | Self::DraftRequiresManagerSession
+            | Self::NoFieldsToUpdate
+            | Self::ReplyRequiresParentComment
+            | Self::TrackNotAllowedForCreate(_)
+            | Self::CreateStatusNotAllowed(_)
+            | Self::TargetStatusNotAllowed(_)
+            | Self::TaskNotFound
+            | Self::AttachmentNotFound
+            | Self::RelationNotFound => None,
         }
     }
 }
@@ -495,6 +591,13 @@ fn format_store_error(err: &StoreError, formatter: &mut fmt::Formatter<'_>) -> f
         }
         StoreError::BoardLink(err) => fmt::Display::fmt(err, formatter),
         StoreError::BoardTransition(refusal) => fmt::Display::fmt(refusal, formatter),
+        StoreError::Ledger(LedgerError::ConversationNotFound { .. }) => {
+            formatter.write_str("Conversation not found.")
+        }
+        StoreError::Schedule(
+            err @ (ScheduleStoreError::Validation(_)
+            | ScheduleStoreError::ActiveLimitReached { .. }),
+        ) => fmt::Display::fmt(err, formatter),
         _ => formatter.write_str("Board storage operation failed."),
     }
 }
@@ -510,8 +613,7 @@ pub fn list_tools(principal: &McpPrincipal) -> Vec<ToolDefinition> {
 }
 
 pub async fn call_tool(
-    store: &Arc<SqliteStore>,
-    data_dir: &Path,
+    ctx: &McpToolContext<'_>,
     principal: &McpPrincipal,
     name: &str,
     arguments: Option<Value>,
@@ -523,28 +625,43 @@ pub async fn call_tool(
         return ToolInvocation::Result(ToolCallError::ToolNotAllowed(tool).into_tool_result());
     }
     let outcome = match tool {
-        BoardTool::GetOverview => handle_get_overview(store, principal, arguments).await,
-        BoardTool::GetChanges => handle_get_changes(store, principal, arguments).await,
-        BoardTool::GetTask => handle_get_task(store, principal, arguments).await,
+        BoardTool::GetOverview => handle_get_overview(ctx.store, principal, arguments).await,
+        BoardTool::GetChanges => handle_get_changes(ctx.store, principal, arguments).await,
+        BoardTool::GetTask => handle_get_task(ctx.store, principal, arguments).await,
         BoardTool::GetAttachment => {
-            get_attachment::handle_get_attachment(store, data_dir, principal, arguments).await
+            get_attachment::handle_get_attachment(ctx.store, ctx.data_dir, principal, arguments)
+                .await
         }
-        BoardTool::CreateTask => handle_create_task(store, principal, arguments).await,
-        BoardTool::UpdateTask => handle_update_task(store, principal, arguments).await,
-        BoardTool::MoveTaskStatus => handle_move_task_status(store, principal, arguments).await,
-        BoardTool::AddComment => handle_add_comment(store, principal, arguments).await,
-        BoardTool::AddEvidence => handle_add_evidence(store, principal, arguments).await,
-        BoardTool::CreateRequest => handle_create_request(store, principal, arguments).await,
+        BoardTool::CreateTask => handle_create_task(ctx.store, principal, arguments).await,
+        BoardTool::UpdateTask => handle_update_task(ctx.store, principal, arguments).await,
+        BoardTool::MoveTaskStatus => handle_move_task_status(ctx.store, principal, arguments).await,
+        BoardTool::AddComment => handle_add_comment(ctx.store, principal, arguments).await,
+        BoardTool::AddEvidence => handle_add_evidence(ctx.store, principal, arguments).await,
+        BoardTool::CreateRequest => handle_create_request(ctx.store, principal, arguments).await,
         BoardTool::AttachDraft => {
-            attach_draft::handle_attach_draft(store, data_dir, principal, arguments).await
+            attach_draft::handle_attach_draft(ctx.store, ctx.data_dir, principal, arguments).await
         }
-        BoardTool::CreateMilestone => handle_create_milestone(store, principal, arguments).await,
-        BoardTool::UpdateMilestone => handle_update_milestone(store, principal, arguments).await,
+        BoardTool::CreateMilestone => {
+            handle_create_milestone(ctx.store, principal, arguments).await
+        }
+        BoardTool::UpdateMilestone => {
+            handle_update_milestone(ctx.store, principal, arguments).await
+        }
         BoardTool::CreateTaskRelation => {
-            handle_create_task_relation(store, principal, arguments).await
+            handle_create_task_relation(ctx.store, principal, arguments).await
         }
         BoardTool::DeleteTaskRelation => {
-            handle_delete_task_relation(store, principal, arguments).await
+            handle_delete_task_relation(ctx.store, principal, arguments).await
+        }
+        BoardTool::ScheduleCreate => {
+            schedule::handle_schedule_create(ctx, principal, arguments).await
+        }
+        BoardTool::ScheduleList => schedule::handle_schedule_list(ctx, principal, arguments).await,
+        BoardTool::ScheduleUpdate => {
+            schedule::handle_schedule_update(ctx, principal, arguments).await
+        }
+        BoardTool::ScheduleCancel => {
+            schedule::handle_schedule_cancel(ctx, principal, arguments).await
         }
     };
     ToolInvocation::Result(match outcome {

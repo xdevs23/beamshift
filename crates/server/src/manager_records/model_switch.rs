@@ -55,7 +55,8 @@ impl ModelSwitchTracker {
             | ManagerBlockPayloadDto::Attachment {
                 role: ManagerRole::User,
                 ..
-            } => {
+            }
+            | ManagerBlockPayloadDto::ScheduledWake { .. } => {
                 self.flush_pending(catalog_models, out);
                 false
             }
@@ -410,5 +411,59 @@ mod tests {
         assert_eq!(dtos.len(), 2);
         assert_eq!(dtos[0].id, 3);
         assert_eq!(dtos[1].id, 6);
+    }
+
+    #[test]
+    fn blocks_to_dtos_flushes_pending_model_switch_before_scheduled_wake()
+    -> Result<(), InvalidHarnessId> {
+        use beamshift_core::schedule::ScheduleId;
+
+        let cc = HarnessId::parse("cc")?;
+        let agy = HarnessId::parse("agy")?;
+        let catalog = vec![
+            make_catalog_model(&cc, "alpha-model", "Alpha Pro"),
+            make_catalog_model(&agy, "beta-model", "Beta Fast"),
+        ];
+        let blocks = vec![
+            make_hidden_config(1, "cc", "alpha-model", ReasoningEffort::High),
+            make_text(2, Role::User, "start"),
+            make_text(3, Role::Assistant, "ok"),
+            make_hidden_config(4, "agy", "beta-model", ReasoningEffort::High),
+            make_block(
+                5,
+                BlockPayload::ScheduledWake {
+                    schedule_id: Some(ScheduleId::new(12)),
+                    label: Some(String::from("Check build")),
+                    prompt: String::from("Inspect CI status"),
+                    fired_at: 1_765_827_758_000,
+                },
+            ),
+        ];
+
+        let dtos = blocks_to_dtos(blocks, &catalog, &[], true);
+        assert_eq!(
+            dtos.iter().map(|dto| dto.id).collect::<Vec<_>>(),
+            vec![2, 3, 4, 5]
+        );
+        assert_eq!(
+            dtos[2].payload,
+            ManagerBlockPayloadDto::ModelSwitch {
+                from_harness: Some(cc),
+                from_model: Some(String::from("Alpha Pro")),
+                to_harness: agy,
+                to_model: String::from("Beta Fast"),
+                compacted: false,
+            }
+        );
+        assert_eq!(
+            dtos[3].payload,
+            ManagerBlockPayloadDto::ScheduledWake {
+                schedule_id: Some(12),
+                label: Some(String::from("Check build")),
+                prompt: String::from("Inspect CI status"),
+                fired_at: 1_765_827_758_000,
+            }
+        );
+        Ok(())
     }
 }

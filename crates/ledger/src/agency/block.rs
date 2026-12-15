@@ -19,7 +19,8 @@ impl Agency for Block {
                 ..
             }
             | BlockPayload::ToolResult { .. }
-            | BlockPayload::ToolError { .. } => Some(Awaiting::Model),
+            | BlockPayload::ToolError { .. }
+            | BlockPayload::ScheduledWake { .. } => Some(Awaiting::Model),
             BlockPayload::Text {
                 role: Role::Assistant,
                 ..
@@ -361,5 +362,202 @@ mod tests {
                 attachments: vec![attachment],
             }]
         );
+    }
+
+    #[test]
+    fn scheduled_wake_triggers_model_turn_but_never_resumes_unresumed_interrupt() {
+        use beamshift_core::schedule::ScheduleId;
+
+        let wake = make_block(
+            2,
+            BlockPayload::ScheduledWake {
+                schedule_id: Some(ScheduleId::new(9)),
+                label: Some(String::from("Morning check")),
+                prompt: String::from("Review overnight CI"),
+                fired_at: 1_765_827_758_000,
+            },
+        );
+        let active_blocks = vec![
+            make_block(
+                1,
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("All clear."),
+                    queued_from: None,
+                },
+            ),
+            wake.clone(),
+        ];
+        let active_conv = make_conversation(2);
+
+        assert!(!wake.frontier_transparent());
+        assert_eq!(wake.awaiting(&active_blocks), Some(Awaiting::Model));
+        assert_eq!(unresumed_interrupt(&active_conv, &active_blocks), None);
+        assert!(!send_admissible(&active_conv, &active_blocks));
+        let active_plan = ratchet::evaluate(&active_conv, &active_blocks);
+        assert_eq!(
+            active_plan.position,
+            CursorPosition::AtTail {
+                frontier: Some(Awaiting::Model)
+            }
+        );
+        assert!(active_plan.fires_model_turn());
+
+        let stopped_with_wake = vec![
+            make_block(
+                1,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("work"),
+                    queued_from: None,
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::ScheduledWake {
+                    schedule_id: Some(ScheduleId::new(9)),
+                    label: None,
+                    prompt: String::from("Check status"),
+                    fired_at: 1_765_827_800_000,
+                },
+            ),
+        ];
+        let stopped_conv = make_conversation(3);
+
+        assert_eq!(
+            unresumed_interrupt(&stopped_conv, &stopped_with_wake),
+            Some(BlockId::new(2))
+        );
+        assert!(queued_state(&stopped_conv, &stopped_with_wake).is_parked_by_stop());
+        assert!(!send_admissible(&stopped_conv, &stopped_with_wake));
+        let stopped_plan = ratchet::evaluate(&stopped_conv, &stopped_with_wake);
+        assert_eq!(
+            stopped_plan.position,
+            CursorPosition::AtTail {
+                frontier: Some(Awaiting::User)
+            }
+        );
+        assert!(!stopped_plan.fires_model_turn());
+
+        let mut resumed_by_user = stopped_with_wake;
+        resumed_by_user.push(make_block(
+            4,
+            BlockPayload::Text {
+                role: Role::User,
+                content: String::from("resume now"),
+                queued_from: None,
+            },
+        ));
+        let resumed_conv = make_conversation(4);
+
+        assert_eq!(unresumed_interrupt(&resumed_conv, &resumed_by_user), None);
+        assert!(!queued_state(&resumed_conv, &resumed_by_user).is_parked_by_stop());
+        assert!(!send_admissible(&resumed_conv, &resumed_by_user));
+        let resumed_plan = ratchet::evaluate(&resumed_conv, &resumed_by_user);
+        assert_eq!(
+            resumed_plan.position,
+            CursorPosition::AtTail {
+                frontier: Some(Awaiting::Model)
+            }
+        );
+        assert!(resumed_plan.fires_model_turn());
+    }
+
+    #[test]
+    fn post_stop_tool_result_still_fires_model_turn_while_scheduled_wake_holds_for_user() {
+        use beamshift_core::ledger::{ApprovalDecisionKind, RenderVersion};
+        use beamshift_core::schedule::ScheduleId;
+
+        let post_stop_tool_blocks = vec![
+            make_block(
+                1,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("run command"),
+                    queued_from: None,
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::ToolCall {
+                    call_id: String::from("call-1"),
+                    name: String::from("shell"),
+                    input: String::from("{}"),
+                    interactive: true,
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::ApprovalRequest {
+                    call_block_id: BlockId::new(2),
+                    target: String::from("shell"),
+                    reason: String::from("confirm"),
+                },
+            ),
+            make_block(
+                4,
+                BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                },
+            ),
+            make_block(
+                5,
+                BlockPayload::ApprovalDecision {
+                    for_block_id: BlockId::new(3),
+                    decision: ApprovalDecisionKind::Approved,
+                    user_reason: None,
+                    system_reason: None,
+                    auto: false,
+                },
+            ),
+            make_block(
+                6,
+                BlockPayload::ToolResult {
+                    call_id: String::from("call-1"),
+                    source_block_id: BlockId::new(2),
+                    content: String::from("ok"),
+                    render_version: RenderVersion::new(1),
+                },
+            ),
+        ];
+        let tool_conv = make_conversation(6);
+        assert_eq!(
+            unresumed_interrupt(&tool_conv, &post_stop_tool_blocks),
+            Some(BlockId::new(4))
+        );
+        let tool_plan = ratchet::evaluate(&tool_conv, &post_stop_tool_blocks);
+        assert_eq!(
+            tool_plan.position,
+            CursorPosition::AtTail {
+                frontier: Some(Awaiting::Model)
+            }
+        );
+        assert!(tool_plan.fires_model_turn());
+
+        let mut with_trailing_wake = post_stop_tool_blocks;
+        with_trailing_wake.push(make_block(
+            7,
+            BlockPayload::ScheduledWake {
+                schedule_id: Some(ScheduleId::new(3)),
+                label: None,
+                prompt: String::from("periodic check"),
+                fired_at: 1_765_827_900_000,
+            },
+        ));
+        let wake_conv = make_conversation(7);
+        let wake_plan = ratchet::evaluate(&wake_conv, &with_trailing_wake);
+        assert_eq!(
+            wake_plan.position,
+            CursorPosition::AtTail {
+                frontier: Some(Awaiting::User)
+            }
+        );
+        assert!(!wake_plan.fires_model_turn());
     }
 }

@@ -3359,4 +3359,37 @@ mod create_conversation_tests {
         fixture.finish().await;
         Ok(())
     }
+
+    #[test]
+    fn rerun_fork_rejects_scheduled_wake_as_target() {
+        use beamshift_core::ledger::{Block, BlockId};
+
+        use super::{ParsedForkPlan, validate_fork_target};
+
+        let wake_id = BlockId::new(2);
+        let blocks = vec![Block {
+            id: wake_id,
+            created_at: 2,
+            frontend_visible: true,
+            payload: BlockPayload::ScheduledWake {
+                schedule_id: None,
+                label: Some(String::from("Reminder")),
+                prompt: String::from("Check build"),
+                fired_at: 1_765_827_758_000,
+            },
+        }];
+
+        let rerun_err = validate_fork_target(
+            ConversationId::new(1),
+            &blocks,
+            &ParsedForkPlan::Rerun {
+                up_to_block_id: wake_id,
+            },
+            wake_id,
+        );
+        assert!(matches!(
+            rerun_err,
+            Err(ManagerApiError::InvalidForkTarget { block_id }) if block_id == wake_id.as_i64()
+        ));
+    }
 }

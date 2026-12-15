@@ -244,6 +244,12 @@ pub struct NextFireResolution {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleUpdate {
+    pub schedule: Schedule,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordOutcomeResult {
     Applied(Schedule),
     StaleOrDuplicate(Schedule),

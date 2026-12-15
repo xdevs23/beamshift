@@ -2,6 +2,7 @@
 
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{BlockId, BlockPayload, BlockRef, ConversationId, NewBlock};
+use beamshift_core::schedule::ScheduleId;
 use rusqlite::{Connection, ErrorCode, ToSql, params};
 
 use crate::StoreError;
@@ -139,6 +140,8 @@ const INSERT_TURN_RETRY: &str = "INSERT INTO block_turn_retry (block_id, for_err
     VALUES (?1, ?2);";
 const INSERT_CONVERSATION_CONFIG: &str = "INSERT INTO block_conversation_config
     (block_id, harness, model, reasoning_effort) VALUES (?1, ?2, ?3, ?4);";
+const INSERT_SCHEDULED_WAKE: &str = "INSERT INTO block_scheduled_wake
+    (block_id, schedule_id, label, prompt, fired_at) VALUES (?1, ?2, ?3, ?4, ?5);";
 
 fn insert_content(
     conn: &Connection,
@@ -183,6 +186,22 @@ fn insert_content(
             conn,
             INSERT_CONVERSATION_CONFIG,
             &[&id, harness, model, &reasoning_effort.spelling()],
+        ),
+        BlockPayload::ScheduledWake {
+            schedule_id,
+            label,
+            prompt,
+            fired_at,
+        } => insert_row(
+            conn,
+            INSERT_SCHEDULED_WAKE,
+            &[
+                &id,
+                &schedule_id.map(ScheduleId::as_i64),
+                label,
+                prompt,
+                fired_at,
+            ],
         ),
     }?;
     if inserted != 1 {

@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::mcp_tools::{self, ToolDefinition, ToolInvocation};
+use crate::mcp_tools::{self, McpToolContext, ToolDefinition, ToolInvocation};
 use crate::routes::ServerContext;
 
 const JSONRPC_VERSION: &str = "2.0";
@@ -217,14 +217,13 @@ pub async fn handle_post(
             let Ok(params) = serde_json::from_value::<CallToolParams>(raw_params) else {
                 return rpc_error(id, JSONRPC_INVALID_PARAMS, "Invalid tools/call params");
             };
-            match mcp_tools::call_tool(
-                &context.store,
-                &context.data_dir,
-                &principal,
-                &params.name,
-                params.arguments,
-            )
-            .await
+            let tool_ctx = McpToolContext {
+                store: &context.store,
+                data_dir: &context.data_dir,
+                bus: &context.bus,
+                schedule_notify: &context.schedule_notify,
+            };
+            match mcp_tools::call_tool(&tool_ctx, &principal, &params.name, params.arguments).await
             {
                 ToolInvocation::Result(result) => rpc_ok(id, result),
                 ToolInvocation::UnknownTool(name) => {

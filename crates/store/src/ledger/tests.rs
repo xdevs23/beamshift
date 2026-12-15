@@ -1068,7 +1068,7 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(25));
+    assert_eq!(status.schema_version, SchemaVersion::new(26));
     assert!(status.foreign_keys_enabled);
 
     let conv_id = ConversationId::new(7);
@@ -1149,5 +1149,135 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
     )?;
     assert_eq!(appended.len(), 2);
     assert_eq!(store.list_blocks(conv_id)?.len(), 3);
+    Ok(())
+}
+
+fn seed_v25_ledger_db(db_path: &std::path::Path) -> Result<(), LedgerTestError> {
+    use beamshift_core::store::SchemaVersion;
+
+    let mut conn = Connection::open(db_path)?;
+    crate::configure_connection(&conn)?;
+    let pre_v26: Vec<_> = crate::migrations::MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version < SchemaVersion::new(26))
+        .copied()
+        .collect();
+    crate::apply_migrations(&mut conn, &pre_v26)?;
+
+    let statements = [
+        "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+         VALUES ('proj-v25', 'Legacy', '/tmp/v25', 1, 1);",
+        "INSERT INTO conversations
+            (id, project_id, parent_id, inherited_block_count, last_processed_block_id, created_at)
+         VALUES (11, 'proj-v25', NULL, 0, 0, 1);",
+    ];
+    for sql in statements {
+        assert_eq!(conn.execute(sql, [])?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_26_upgrades_v25_db_and_scheduled_wake_preserves_history_on_schedule_delete()
+-> Result<(), LedgerTestError> {
+    use beamshift_core::schedule::{
+        MisfirePolicy, NewSchedule, OverlapPolicy, ScheduleAction, ScheduleOwner, ScheduleStore,
+        ScheduleTrigger,
+    };
+    use beamshift_core::store::{Database, SchemaVersion};
+
+    let temp = TempDirGuard::new("beamshift-m26-upgrade")?;
+    let db_path = temp.path.join("state.db");
+    seed_v25_ledger_db(&db_path)?;
+
+    let store = SqliteStore::open(&temp.path)?;
+    let status = store.status()?;
+    assert_eq!(status.schema_version, SchemaVersion::new(26));
+    assert!(status.foreign_keys_enabled);
+
+    let project_id = ProjectId::new("proj-v25");
+    let conv_id = ConversationId::new(11);
+    let schedule = store.create_schedule(&NewSchedule {
+        owner: ScheduleOwner::Conversation {
+            project_id: project_id.clone(),
+            conversation_id: conv_id,
+        },
+        label: Some(String::from("Daily triage")),
+        trigger: ScheduleTrigger::Interval { every_secs: 300 },
+        action: ScheduleAction::WakeManagerConversation {
+            conversation_id: conv_id,
+            prompt: String::from("Check open tasks"),
+        },
+        misfire_policy: MisfirePolicy::FireOnce,
+        overlap_policy: OverlapPolicy::Coalesce,
+        max_fires: None,
+    })?;
+
+    let fired_at = 1_765_827_758_000;
+    let appended = store.append_blocks(
+        conv_id,
+        &[
+            NewBlock::visible(BlockPayload::ScheduledWake {
+                schedule_id: Some(schedule.id),
+                label: Some(String::from("Daily triage")),
+                prompt: String::from("Check open tasks"),
+                fired_at,
+            }),
+            NewBlock::visible(BlockPayload::ScheduledWake {
+                schedule_id: None,
+                label: None,
+                prompt: String::from("One-off reminder"),
+                fired_at: fired_at + 60_000,
+            }),
+        ],
+    )?;
+    assert_eq!(appended.len(), 2);
+
+    let initial_blocks = store.list_blocks(conv_id)?;
+    assert_eq!(initial_blocks.len(), 2);
+    assert_eq!(
+        initial_blocks[0].payload,
+        BlockPayload::ScheduledWake {
+            schedule_id: Some(schedule.id),
+            label: Some(String::from("Daily triage")),
+            prompt: String::from("Check open tasks"),
+            fired_at,
+        }
+    );
+    assert_eq!(
+        initial_blocks[1].payload,
+        BlockPayload::ScheduledWake {
+            schedule_id: None,
+            label: None,
+            prompt: String::from("One-off reminder"),
+            fired_at: fired_at + 60_000,
+        }
+    );
+
+    let forked = store.fork_conversation(conv_id)?;
+    assert_eq!(store.list_blocks(forked.id)?, initial_blocks);
+
+    assert!(store.delete_schedule(schedule.id)?);
+
+    let after_schedule_delete = store.list_blocks(conv_id)?;
+    assert_eq!(after_schedule_delete.len(), 2);
+    assert_eq!(
+        after_schedule_delete[0].payload,
+        BlockPayload::ScheduledWake {
+            schedule_id: None,
+            label: Some(String::from("Daily triage")),
+            prompt: String::from("Check open tasks"),
+            fired_at,
+        }
+    );
+    assert_eq!(store.list_blocks(forked.id)?, after_schedule_delete);
+
+    assert!(store.delete_conversation(&project_id, conv_id)?);
+    assert_eq!(store.list_blocks(forked.id)?, after_schedule_delete);
+    assert!(store.delete_conversation(&project_id, forked.id)?);
+
+    let db = Connection::open(&db_path)?;
+    assert_eq!(count_rows(&db, "block_scheduled_wake")?, 0);
+    assert_eq!(count_rows(&db, "blocks")?, 0);
     Ok(())
 }

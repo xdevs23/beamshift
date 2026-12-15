@@ -18,6 +18,13 @@ pub fn format_stage_label(status: Option<&ManagerRunStatusDto>) -> String {
         ManagerRunStage::BuildingVm => String::from("Building virtual machine\u{2026}"),
         ManagerRunStage::LaunchingVm => String::from("Launching virtual machine\u{2026}"),
         ManagerRunStage::WaitingForAgent => String::from("Waiting for agent\u{2026}"),
+        ManagerRunStage::ResumingHarness => match status.harness {
+            Some(harness) if harness != ManagerHarnessId::Unknown => {
+                format!("Resuming {}\u{2026}", harness.display_name())
+            }
+            _ => String::from("Resuming session\u{2026}"),
+        },
+        ManagerRunStage::CompactingHistory => String::from("Compacting conversation\u{2026}"),
         ManagerRunStage::StartingHarness => match status.harness {
             Some(harness) if harness != ManagerHarnessId::Unknown => {
                 format!("Starting {}\u{2026}", harness.display_name())
@@ -30,7 +37,18 @@ pub fn format_stage_label(status: Option<&ManagerRunStatusDto>) -> String {
 
 #[must_use]
 pub fn format_run_detail(status: Option<&ManagerRunStatusDto>) -> Option<String> {
-    status?.nix.as_ref().map(format_nix_summary)
+    let status = status?;
+    if let Some(nix) = status.nix.as_ref() {
+        return Some(format_nix_summary(nix));
+    }
+    if status.stage == ManagerRunStage::CompactingHistory
+        && let Some(harness) = status
+            .harness
+            .filter(|&harness| harness != ManagerHarnessId::Unknown)
+    {
+        return Some(format!("summarizing {} session", harness.display_name()));
+    }
+    None
 }
 
 #[must_use]
@@ -196,6 +214,35 @@ mod tests {
         assert_eq!(
             format_stage_label(Some(&status(ManagerRunStage::WaitingForAgent, None))),
             "Waiting for agent\u{2026}"
+        );
+        assert_eq!(
+            format_stage_label(Some(&status(
+                ManagerRunStage::ResumingHarness,
+                Some(ManagerHarnessId::Cc),
+            ))),
+            "Resuming Claude Code\u{2026}"
+        );
+        assert_eq!(
+            format_stage_label(Some(&status(ManagerRunStage::ResumingHarness, None))),
+            "Resuming session\u{2026}"
+        );
+        assert_eq!(
+            format_stage_label(Some(&status(
+                ManagerRunStage::CompactingHistory,
+                Some(ManagerHarnessId::Cc),
+            ))),
+            "Compacting conversation\u{2026}"
+        );
+        assert_eq!(
+            format_run_detail(Some(&status(
+                ManagerRunStage::CompactingHistory,
+                Some(ManagerHarnessId::Cc),
+            ))),
+            Some(String::from("summarizing Claude Code session"))
+        );
+        assert_eq!(
+            format_run_detail(Some(&status(ManagerRunStage::CompactingHistory, None))),
+            None
         );
         assert_eq!(
             format_stage_label(Some(&status(

@@ -904,9 +904,15 @@ impl ManagerRunner {
         self.verify_harness_allowed(config.harness, config.catalog_harness)
             .await?;
 
-        self.set_run_status(conv_id, turn_id, starting_harness_status(config.harness));
         let prepared = match self
-            .ensure_peer_session(&ctx, &config, &lease, copied_fork_session, turn_cancel)
+            .ensure_peer_session(
+                &ctx,
+                turn_id,
+                &config,
+                &lease,
+                copied_fork_session,
+                turn_cancel,
+            )
             .await
         {
             Ok(prepared) => prepared,
@@ -1330,7 +1336,25 @@ fn preparing_session_status() -> ManagerRunStatusDto {
     }
 }
 
-fn starting_harness_status(harness: ManagerHarnessId) -> ManagerRunStatusDto {
+pub(super) fn resuming_harness_status(harness: ManagerHarnessId) -> ManagerRunStatusDto {
+    ManagerRunStatusDto {
+        stage: ManagerRunStage::ResumingHarness,
+        harness: Some(harness),
+        nix: None,
+        progress_bps: None,
+    }
+}
+
+pub(super) fn compacting_history_status(harness: ManagerHarnessId) -> ManagerRunStatusDto {
+    ManagerRunStatusDto {
+        stage: ManagerRunStage::CompactingHistory,
+        harness: Some(harness),
+        nix: None,
+        progress_bps: None,
+    }
+}
+
+pub(super) fn starting_harness_status(harness: ManagerHarnessId) -> ManagerRunStatusDto {
     ManagerRunStatusDto {
         stage: ManagerRunStage::StartingHarness,
         harness: Some(harness),

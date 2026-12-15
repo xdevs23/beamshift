@@ -327,6 +327,8 @@ pub enum ManagerRunStage {
     BuildingVm,
     LaunchingVm,
     WaitingForAgent,
+    ResumingHarness,
+    CompactingHistory,
     StartingHarness,
     Working,
     #[serde(other)]
@@ -342,8 +344,10 @@ impl ManagerRunStage {
             Self::BuildingVm => 2,
             Self::LaunchingVm => 3,
             Self::WaitingForAgent => 4,
-            Self::StartingHarness => 5,
-            Self::Working => 6,
+            Self::ResumingHarness => 5,
+            Self::CompactingHistory => 6,
+            Self::StartingHarness => 7,
+            Self::Working => 8,
         }
     }
 
@@ -355,6 +359,8 @@ impl ManagerRunStage {
             Self::BuildingVm => Some(1_400),
             Self::LaunchingVm => Some(7_400),
             Self::WaitingForAgent => Some(8_600),
+            Self::ResumingHarness => Some(8_800),
+            Self::CompactingHistory => Some(9_100),
             Self::StartingHarness => Some(9_400),
             Self::Working => Some(ManagerRunStatusDto::MAX_PROGRESS_BPS),
         }

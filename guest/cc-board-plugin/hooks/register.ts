@@ -3,7 +3,6 @@
 import type { EngineInterface, PromptOrigin, Register, Timer } from "claude-code";
 
 const DEFAULT_EVENTS_DIR = "/run/beamshift-board-events";
-const EVENTS_DIR_ENV_VAR = "BEAMSHIFT_BOARD_EVENTS_DIR";
 const HEAD_FILE_NAME = "head.json";
 const EVENTS_FILE_NAME = "events.ndjson";
 const POLL_INTERVAL_MS = 1500;
@@ -92,7 +91,7 @@ function parseBatchLine(line: string): BoardBatch | undefined {
 async function resolveEventsPaths($: EngineInterface): Promise<EventsPaths> {
   let dir = DEFAULT_EVENTS_DIR;
   try {
-    const envDir = await $.env.get(EVENTS_DIR_ENV_VAR);
+    const envDir = await $.env.get("BEAMSHIFT_BOARD_EVENTS_DIR");
     if (typeof envDir === "string" && envDir.trim().length > 0) {
       dir = envDir.trim().replace(/\/+$/u, "");
     }

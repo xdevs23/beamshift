@@ -51,5 +51,8 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid = { workspace = true, features = ["v4"] }
 x509-parser.workspace = true
 
+[dev-dependencies]
+tokio-tungstenite = { workspace = true, features = ["connect", "handshake"] }
+
 [lints]
 workspace = true

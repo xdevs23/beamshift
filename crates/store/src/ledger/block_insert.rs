@@ -6,7 +6,7 @@ use rusqlite::{Connection, ErrorCode, ToSql, params};
 use crate::StoreError;
 use crate::ledger::LedgerError;
 use crate::ledger::rows::execute;
-use crate::ledger::spelling::StoredSpelling;
+use crate::ledger::spelling::{StoredSpelling, encode_status};
 
 pub fn insert_blocks(
     connection: &Connection,
@@ -156,8 +156,9 @@ fn insert_content(
             INSERT_QUEUED_REMOVED,
             &[&id, &queued_block_id.as_i64()],
         ),
-        BlockPayload::Status { kind, detail } => {
-            insert_row(conn, INSERT_STATUS, &[&id, &kind.spelling(), detail])
+        BlockPayload::Status { kind } => {
+            let (kind_spelling, detail) = encode_status(kind);
+            insert_row(conn, INSERT_STATUS, &[&id, &kind_spelling, &detail])
         }
         BlockPayload::TurnError { message } => insert_row(conn, INSERT_TURN_ERROR, &[&id, message]),
         BlockPayload::TurnRetry { for_error_block_id } => insert_row(

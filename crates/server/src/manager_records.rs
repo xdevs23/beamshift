@@ -1,21 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod model_switch;
 mod tool_presentation;
 
 use std::collections::HashMap;
 
 use beamshift_contracts::{
-    ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerConversationDto,
-    ManagerConversationSettingsDto, ManagerHarnessId, ManagerQueuedMessageDto, ManagerRole,
-    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto,
+    ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason,
+    ManagerConversationDto, ManagerConversationSettingsDto, ManagerHarnessId,
+    ManagerQueuedMessageDto, ManagerRole, ManagerStatusKind, ManagerStreamKind,
+    ManagerStreamingTailDto,
 };
 use beamshift_core::ledger::{
-    ApprovalDecisionKind, Block, BlockId, BlockPayload, Conversation, ConversationId, Role,
-    StatusKind, StreamingKind, StreamingTail,
+    ApprovalDecisionKind, Block, BlockId, BlockPayload, CompactionCause, Conversation,
+    ConversationId, Role, StatusKind, StreamingKind, StreamingTail,
 };
+use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_ledger::agency::QueuedRecord;
 
-use crate::manager_catalog::{ConversationConfig, effort_to_wire, harness_from_stored};
+use crate::manager_catalog::{
+    ConversationConfig, catalog_to_harness, effort_to_wire, harness_from_stored,
+};
+use model_switch::ModelSwitchTracker;
 use tool_presentation::{
     ExtractedResultFields, ToolResultEnrichment, build_tool_presentation, extract_result_fields,
     resolve_effective_tool_name, unwrap_legacy_acp_text,
@@ -88,7 +94,11 @@ pub fn queued_record_to_dto(record: &QueuedRecord) -> ManagerQueuedMessageDto {
 }
 
 #[must_use]
-pub fn blocks_to_dtos(blocks: Vec<Block>) -> Vec<ManagerBlockDto> {
+pub fn blocks_to_dtos(
+    blocks: Vec<Block>,
+    catalog_models: &[CatalogModel],
+    is_running: bool,
+) -> Vec<ManagerBlockDto> {
     let tool_names: HashMap<BlockId, String> = blocks
         .iter()
         .filter_map(|block| match &block.payload {
@@ -134,12 +144,22 @@ pub fn blocks_to_dtos(blocks: Vec<Block>) -> Vec<ManagerBlockDto> {
         }
     }
 
-    blocks
-        .into_iter()
-        .filter_map(|block| {
+    let mut dtos = Vec::with_capacity(blocks.len());
+    let mut switches = ModelSwitchTracker::default();
+    for block in blocks {
+        if let Some(config) = config_from_block(&block) {
+            switches.observe_config(block.id, block.created_at, config);
+            continue;
+        }
+        if let Some(dto) =
             block_to_dto(block, &tool_names, &result_enrichments, &mut parsed_results)
-        })
-        .collect()
+            && !switches.before_visible_dto(&dto.payload, catalog_models, &mut dtos)
+        {
+            dtos.push(dto);
+        }
+    }
+    switches.finish(is_running, catalog_models, &mut dtos);
+    dtos
 }
 
 #[must_use]
@@ -270,10 +290,7 @@ fn payload_to_dto(
             system_reason,
             auto,
         },
-        BlockPayload::Status { kind, detail } => ManagerBlockPayloadDto::Status {
-            kind: status_kind_to_dto(kind),
-            detail,
-        },
+        BlockPayload::Status { kind } => status_to_dto(kind),
         BlockPayload::TurnError { message } => ManagerBlockPayloadDto::TurnError { message },
         BlockPayload::TurnRetry { for_error_block_id } => ManagerBlockPayloadDto::TurnRetry {
             for_error_block_id: for_error_block_id.as_i64(),
@@ -301,9 +318,26 @@ const fn approval_decision_to_dto(decision: ApprovalDecisionKind) -> ManagerAppr
     }
 }
 
-const fn status_kind_to_dto(kind: StatusKind) -> ManagerStatusKind {
+fn status_to_dto(kind: StatusKind) -> ManagerBlockPayloadDto {
     match kind {
-        StatusKind::Interrupted => ManagerStatusKind::Interrupted,
+        StatusKind::Interrupted { detail } => ManagerBlockPayloadDto::Status {
+            kind: ManagerStatusKind::Interrupted,
+            detail,
+        },
+        StatusKind::Compacted { cause } => ManagerBlockPayloadDto::Compacted {
+            reason: compaction_cause_to_dto(cause),
+        },
+    }
+}
+
+const fn compaction_cause_to_dto(cause: CompactionCause) -> ManagerCompactionReason {
+    match cause {
+        CompactionCause::Automatic => ManagerCompactionReason::Automatic,
+        CompactionCause::Manual => ManagerCompactionReason::Manual,
+        CompactionCause::Handoff { from_harness } => ManagerCompactionReason::Handoff {
+            from_harness: catalog_to_harness(from_harness),
+        },
+        CompactionCause::Unknown => ManagerCompactionReason::Unknown,
     }
 }
 
@@ -377,7 +411,7 @@ mod tests {
             ),
         ];
 
-        let dtos = blocks_to_dtos(blocks);
+        let dtos = blocks_to_dtos(blocks, &[], false);
         assert_eq!(dtos.len(), 2);
 
         let ManagerBlockPayloadDto::ToolCall {
@@ -461,7 +495,7 @@ mod tests {
             ),
         ];
 
-        let dtos = blocks_to_dtos(blocks);
+        let dtos = blocks_to_dtos(blocks, &[], false);
         assert_eq!(dtos.len(), 3);
 
         let ManagerBlockPayloadDto::ToolCall {

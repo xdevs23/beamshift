@@ -4,14 +4,14 @@ use std::collections::HashMap;
 
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockKind, BlockPayload, ConversationId, GateOutcome,
-    ReasoningEffort, RenderVersion, Role, StatusKind,
+    ReasoningEffort, RenderVersion, Role,
 };
 use rusqlite::{Connection, params};
 
 use crate::StoreError;
 use crate::ledger::LedgerError;
 use crate::ledger::rows::query_rows;
-use crate::ledger::spelling::StoredSpelling;
+use crate::ledger::spelling::{StoredSpelling, decode_status};
 
 type StoredContent = (i64, BlockPayload);
 type ContentReader = fn(&Connection, ConversationId) -> Result<Vec<StoredContent>, StoreError>;
@@ -404,8 +404,7 @@ fn read_statuses(
         Ok((
             id,
             BlockPayload::Status {
-                kind: StatusKind::parse_stored(&kind)?,
-                detail,
+                kind: decode_status(&kind, detail)?,
             },
         ))
     })

@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::manager_catalog::CatalogHarness;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockId(i64);
 
@@ -78,8 +80,17 @@ pub enum ApprovalDecisionKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompactionCause {
+    Automatic,
+    Manual,
+    Handoff { from_harness: CatalogHarness },
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StatusKind {
-    Interrupted,
+    Interrupted { detail: Option<String> },
+    Compacted { cause: CompactionCause },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -213,7 +224,6 @@ pub enum BlockPayload<R = BlockId> {
     },
     Status {
         kind: StatusKind,
-        detail: Option<String>,
     },
     TurnError {
         message: String,
@@ -330,7 +340,7 @@ impl<R> BlockPayload<R> {
             Self::QueuedRemoved { queued_block_id } => BlockPayload::QueuedRemoved {
                 queued_block_id: resolve(queued_block_id)?,
             },
-            Self::Status { kind, detail } => BlockPayload::Status { kind, detail },
+            Self::Status { kind } => BlockPayload::Status { kind },
             Self::TurnError { message } => BlockPayload::TurnError { message },
             Self::TurnRetry { for_error_block_id } => BlockPayload::TurnRetry {
                 for_error_block_id: resolve(for_error_block_id)?,

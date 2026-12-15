@@ -47,8 +47,7 @@ pub fn interrupted_recovery_batch(
     let mut batch = unresolved_tool_error_batch(blocks, unresolved_tool_message);
     if !batch.is_empty() || plan.fires_model_turn() {
         batch.push(NewBlock::visible(BlockPayload::Status {
-            kind: StatusKind::Interrupted,
-            detail: None,
+            kind: StatusKind::Interrupted { detail: None },
         }));
     }
     batch

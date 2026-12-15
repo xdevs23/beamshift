@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 
-use beamshift_agent_protocol::HarnessTurnEvent;
+use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
+use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
-    BlockId, BlockPayload, BlockRef, ConversationId, NewBlock, RenderVersion, Role, StatusKind,
-    StreamId, StreamableBlockKind, StreamingDelta, StreamingKind,
+    BlockId, BlockPayload, BlockRef, CompactionCause, ConversationId, NewBlock, RenderVersion,
+    Role, StatusKind, StreamId, StreamableBlockKind, StreamingDelta, StreamingKind,
 };
 use beamshift_core::manager_session::{HarnessSessionId, TurnId};
 use tokio::sync::mpsc;
@@ -253,6 +254,10 @@ impl ManagerRunner {
                 self.record_peer_session(conv_id, config, lease, HarnessSessionId::new(session_id))
                     .await;
             }
+            HarnessTurnEvent::ContextCompacted { reason } => {
+                self.record_context_compacted(conv_id, compaction_reason_to_cause(reason))
+                    .await;
+            }
             HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. } => {}
         }
     }
@@ -483,8 +488,7 @@ impl ManagerRunner {
             let mut batch =
                 unresolved_tool_error_blocks(state.unresolved_tool_calls, CANCELLED_TOOL_ERROR);
             batch.push(NewBlock::visible(BlockPayload::Status {
-                kind: StatusKind::Interrupted,
-                detail: None,
+                kind: StatusKind::Interrupted { detail: None },
             }));
             self.append_blocks_logged(conv_id, batch, "harness cancellation finalization")
                 .await;
@@ -513,13 +517,40 @@ impl ManagerRunner {
             && (!batch.is_empty() || self.conversation_fires_model_turn(conv_id).await)
         {
             batch.push(NewBlock::visible(BlockPayload::Status {
-                kind: StatusKind::Interrupted,
-                detail: None,
+                kind: StatusKind::Interrupted { detail: None },
             }));
         }
         if !batch.is_empty() {
             self.append_blocks_logged(conv_id, batch, "cancelled turn cleanup")
                 .await;
+        }
+    }
+
+    pub(super) async fn record_context_compacted(
+        &self,
+        conv_id: ConversationId,
+        cause: CompactionCause,
+    ) {
+        let block = NewBlock::visible(BlockPayload::Status {
+            kind: StatusKind::Compacted { cause },
+        });
+        match self.append_blocks(conv_id, vec![block]).await {
+            Ok(ids) if !ids.is_empty() => {
+                self.bus.push(ChangeTopic::Ledger);
+            }
+            Ok(_) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    "appending manager context compaction block returned no block ids"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to append manager context compaction block"
+                );
+            }
         }
     }
 
@@ -547,6 +578,14 @@ impl ManagerRunner {
                 );
             }
         }
+    }
+}
+
+const fn compaction_reason_to_cause(reason: CompactionReason) -> CompactionCause {
+    match reason {
+        CompactionReason::Automatic => CompactionCause::Automatic,
+        CompactionReason::Manual => CompactionCause::Manual,
+        CompactionReason::Unknown => CompactionCause::Unknown,
     }
 }
 

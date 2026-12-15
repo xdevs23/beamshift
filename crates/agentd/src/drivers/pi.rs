@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
-use beamshift_agent_protocol::{AgentdToHost, DiscoveredModel, HarnessTurnEvent, StartSessionSpec};
+use beamshift_agent_protocol::{
+    AgentdToHost, CompactionReason, DiscoveredModel, HarnessTurnEvent, StartSessionSpec,
+};
 use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -135,6 +137,10 @@ struct PiIncoming {
     is_error: Option<bool>,
     #[serde(default)]
     aborted: Option<bool>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    error_message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -758,6 +764,9 @@ impl PiSessionActor {
                     incoming.is_error,
                 );
             }
+            "compaction_end" => {
+                emit_pi_compaction_event(&incoming, self.active_turn.as_ref(), &self.events);
+            }
             "agent_settled" => {
                 if let Some(turn) = self.active_turn.take() {
                     let cancelled = turn.cancel_requested || incoming.aborted == Some(true);
@@ -1075,4 +1084,136 @@ fn extract_pi_tool_result(result: Option<Value>) -> String {
         }
     }
     serde_json::to_string(&value).unwrap_or_default()
+}
+
+fn parse_pi_compaction_reason(incoming: &PiIncoming) -> Option<CompactionReason> {
+    if incoming.kind != "compaction_end" {
+        return None;
+    }
+    let has_result = incoming.result.as_ref().is_some_and(|val| !val.is_null());
+    let aborted = incoming.aborted == Some(true);
+    let has_error_message = incoming
+        .error_message
+        .as_deref()
+        .is_some_and(|msg| !msg.trim().is_empty());
+    let has_error = incoming
+        .error
+        .as_deref()
+        .is_some_and(|msg| !msg.trim().is_empty());
+    if !has_result || aborted || has_error_message || has_error {
+        return None;
+    }
+    Some(match incoming.reason.as_deref() {
+        Some("manual") => CompactionReason::Manual,
+        Some("threshold" | "overflow") => CompactionReason::Automatic,
+        _ => CompactionReason::Unknown,
+    })
+}
+
+fn emit_pi_compaction_event(
+    incoming: &PiIncoming,
+    active_turn: Option<&ActivePiTurn>,
+    events: &mpsc::UnboundedSender<AgentdToHost>,
+) {
+    if let Some(reason) = parse_pi_compaction_reason(incoming)
+        && let Some(turn) = active_turn
+    {
+        emit_event(
+            events,
+            AgentdToHost::TurnEvent {
+                turn_id: turn.turn_id.clone(),
+                event: HarnessTurnEvent::ContextCompacted { reason },
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use beamshift_agent_protocol::{AgentdToHost, CompactionReason, HarnessTurnEvent};
+    use tokio::sync::mpsc;
+
+    use super::{ActivePiTurn, PiIncoming, emit_pi_compaction_event};
+
+    fn new_turn() -> ActivePiTurn {
+        ActivePiTurn {
+            turn_id: String::from("turn-1"),
+            prompt_rpc_id: String::from("prompt-2"),
+            cancel_requested: false,
+            tool_calls: BTreeMap::new(),
+            emitted_tool_ends: Vec::new(),
+        }
+    }
+
+    fn drain_turn_events(rx: &mut mpsc::UnboundedReceiver<AgentdToHost>) -> Vec<HarnessTurnEvent> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let AgentdToHost::TurnEvent { event, .. } = msg {
+                out.push(event);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn compaction_end_replays_real_pi_payloads_and_filters_failures()
+    -> Result<(), serde_json::Error> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let active_turn = Some(new_turn());
+
+        for ignored in [
+            r#"{"type":"compaction_end","reason":"threshold","aborted":true,"willRetry":false}"#,
+            r#"{"type":"compaction_end","reason":"threshold","result":null,"aborted":false,"willRetry":false}"#,
+            r#"{"type":"compaction_end","reason":"overflow","aborted":false,"errorMessage":"token limit","willRetry":false}"#,
+            r#"{"type":"compaction_end","reason":"manual","result":{"summary":"x"},"aborted":false,"error":"failed"}"#,
+            r#"{"type":"auto_compaction_end","aborted":false,"result":{"summary":"legacy"}}"#,
+            r#"{"type":"compaction","result":{"summary":"legacy"}}"#,
+        ] {
+            let incoming: PiIncoming = serde_json::from_str(ignored)?;
+            emit_pi_compaction_event(&incoming, active_turn.as_ref(), &tx);
+        }
+        assert!(drain_turn_events(&mut rx).is_empty());
+
+        for emitted in [
+            r#"{"type":"compaction_end","reason":"threshold","result":{"summary":"Summary of conversation","firstKeptEntryId":"abc123","tokensBefore":150000,"estimatedTokensAfter":32000,"details":{}},"aborted":false,"willRetry":false}"#,
+            r#"{"type":"compaction_end","reason":"overflow","result":{"summary":"Recovered overflow","firstKeptEntryId":"def456","tokensBefore":180000},"aborted":false,"willRetry":true}"#,
+            r#"{"type":"compaction_end","reason":"manual","result":{"summary":"User compacted","firstKeptEntryId":"ghi789"},"aborted":false,"willRetry":false}"#,
+            r#"{"type":"compaction_end","result":{"summary":"No reason field"},"aborted":false,"willRetry":false}"#,
+        ] {
+            let incoming: PiIncoming = serde_json::from_str(emitted)?;
+            emit_pi_compaction_event(&incoming, active_turn.as_ref(), &tx);
+        }
+
+        assert_eq!(
+            drain_turn_events(&mut rx),
+            vec![
+                HarnessTurnEvent::ContextCompacted {
+                    reason: CompactionReason::Automatic,
+                },
+                HarnessTurnEvent::ContextCompacted {
+                    reason: CompactionReason::Automatic,
+                },
+                HarnessTurnEvent::ContextCompacted {
+                    reason: CompactionReason::Manual,
+                },
+                HarnessTurnEvent::ContextCompacted {
+                    reason: CompactionReason::Unknown,
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_end_without_active_turn_emits_nothing() -> Result<(), serde_json::Error> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let incoming: PiIncoming = serde_json::from_str(
+            r#"{"type":"compaction_end","reason":"threshold","result":{"summary":"condensed"},"aborted":false,"willRetry":false}"#,
+        )?;
+        emit_pi_compaction_event(&incoming, None, &tx);
+        assert!(drain_turn_events(&mut rx).is_empty());
+        Ok(())
+    }
 }

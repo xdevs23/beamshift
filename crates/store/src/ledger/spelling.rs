@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_core::ledger::{
-    ApprovalDecisionKind, BlockKind, GateOutcome, ReasoningEffort, Role, StandingMode, StatusKind,
+    ApprovalDecisionKind, BlockKind, CompactionCause, GateOutcome, ReasoningEffort, Role,
+    StandingMode, StatusKind,
 };
+use beamshift_core::manager_catalog::CatalogHarness;
 
 use crate::ledger::LedgerError;
 
@@ -119,14 +121,59 @@ impl StoredSpelling for ApprovalDecisionKind {
     }
 }
 
-impl StoredSpelling for StatusKind {
-    const COLUMN: &'static str = "block_status.kind";
-    const ALL: &'static [Self] = &[Self::Interrupted];
+const STATUS_KIND_COLUMN: &str = "block_status.kind";
+const STATUS_INTERRUPTED: &str = "interrupted";
+const STATUS_COMPACTED: &str = "compacted";
+const COMPACTION_AUTOMATIC: &str = "automatic";
+const COMPACTION_MANUAL: &str = "manual";
+const COMPACTION_HANDOFF_PREFIX: &str = "handoff:";
 
-    fn spelling(self) -> &'static str {
-        match self {
-            Self::Interrupted => "interrupted",
-        }
+pub(crate) fn encode_status(kind: &StatusKind) -> (&'static str, Option<String>) {
+    match kind {
+        StatusKind::Interrupted { detail } => (STATUS_INTERRUPTED, detail.clone()),
+        StatusKind::Compacted { cause } => (STATUS_COMPACTED, encode_compaction_cause(*cause)),
+    }
+}
+
+pub(crate) fn decode_status(
+    raw_kind: &str,
+    detail: Option<String>,
+) -> Result<StatusKind, LedgerError> {
+    match raw_kind {
+        STATUS_INTERRUPTED => Ok(StatusKind::Interrupted { detail }),
+        STATUS_COMPACTED => Ok(StatusKind::Compacted {
+            cause: decode_compaction_cause(detail.as_deref()),
+        }),
+        other => Err(LedgerError::InvalidStoredValue {
+            column: STATUS_KIND_COLUMN,
+            raw: other.to_owned(),
+        }),
+    }
+}
+
+fn encode_compaction_cause(cause: CompactionCause) -> Option<String> {
+    match cause {
+        CompactionCause::Automatic => Some(String::from(COMPACTION_AUTOMATIC)),
+        CompactionCause::Manual => Some(String::from(COMPACTION_MANUAL)),
+        CompactionCause::Handoff { from_harness } => Some(format!(
+            "{COMPACTION_HANDOFF_PREFIX}{}",
+            from_harness.as_str()
+        )),
+        CompactionCause::Unknown => None,
+    }
+}
+
+fn decode_compaction_cause(raw: Option<&str>) -> CompactionCause {
+    match raw {
+        Some(COMPACTION_AUTOMATIC) => CompactionCause::Automatic,
+        Some(COMPACTION_MANUAL) => CompactionCause::Manual,
+        Some(value) => value
+            .strip_prefix(COMPACTION_HANDOFF_PREFIX)
+            .and_then(|harness| harness.parse::<CatalogHarness>().ok())
+            .map_or(CompactionCause::Unknown, |from_harness| {
+                CompactionCause::Handoff { from_harness }
+            }),
+        None => CompactionCause::Unknown,
     }
 }
 

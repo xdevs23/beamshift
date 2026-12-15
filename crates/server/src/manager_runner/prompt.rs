@@ -463,4 +463,80 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn compacted_status_is_transparent_to_trailing_prompt_and_ignored_in_transcript()
+    -> Result<(), &'static str> {
+        use beamshift_core::ledger::{
+            Block, BlockId, BlockPayload, CompactionCause, Role, StatusKind,
+        };
+        use beamshift_core::manager_catalog::CatalogHarness;
+
+        use super::{SessionSeed, build_turn_prompt, extract_trailing_user_prompt};
+
+        let blocks = vec![
+            Block {
+                id: BlockId::new(1),
+                created_at: 1,
+                frontend_visible: true,
+                payload: BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("earlier question"),
+                    queued_from: None,
+                },
+            },
+            Block {
+                id: BlockId::new(2),
+                created_at: 2,
+                frontend_visible: true,
+                payload: BlockPayload::Status {
+                    kind: StatusKind::Compacted {
+                        cause: CompactionCause::Automatic,
+                    },
+                },
+            },
+            Block {
+                id: BlockId::new(3),
+                created_at: 3,
+                frontend_visible: true,
+                payload: BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("earlier answer"),
+                    queued_from: None,
+                },
+            },
+            Block {
+                id: BlockId::new(4),
+                created_at: 4,
+                frontend_visible: true,
+                payload: BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("latest prompt"),
+                    queued_from: None,
+                },
+            },
+            Block {
+                id: BlockId::new(5),
+                created_at: 5,
+                frontend_visible: true,
+                payload: BlockPayload::Status {
+                    kind: StatusKind::Compacted {
+                        cause: CompactionCause::Handoff {
+                            from_harness: CatalogHarness::Pi,
+                        },
+                    },
+                },
+            },
+        ];
+
+        let trailing =
+            extract_trailing_user_prompt(&blocks).ok_or("expected trailing user prompt")?;
+        let prompt = build_turn_prompt(&blocks, &trailing, &SessionSeed::PriorTranscript);
+        assert!(prompt.contains("earlier question"));
+        assert!(prompt.contains("earlier answer"));
+        assert!(prompt.contains("latest prompt"));
+        assert!(!prompt.contains("automatic"));
+        assert!(!prompt.contains("handoff"));
+        Ok(())
+    }
 }

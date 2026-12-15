@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole,
-    ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto,
-    ManagerToolCategory, ManagerToolKind, first_non_empty_line,
+    ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason,
+    ManagerHarnessId, ManagerRole, ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind,
+    ManagerStreamingTailDto, ManagerToolCategory, ManagerToolKind, first_non_empty_line,
 };
 use leptos::html::Textarea;
 use leptos::prelude::*;
@@ -16,8 +16,8 @@ use web_sys::KeyboardEvent;
 
 use crate::clipboard::write_text_to_clipboard;
 use crate::icons::{
-    IconAlertCircle, IconBrain, IconCheck, IconChevronRight, IconCopy, IconGitFork,
-    IconMessageSquare, IconPencil, IconShield, IconStop,
+    IconAlertCircle, IconArrowRight, IconBrain, IconCheck, IconChevronRight, IconCopy, IconGitFork,
+    IconLayers, IconMessageSquare, IconPencil, IconShield, IconStop,
 };
 use crate::manager::COPY_FEEDBACK_MS;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
@@ -76,12 +76,27 @@ enum TurnItem {
         segments: Vec<AssistantSegment>,
         copy_text: String,
     },
+    ModelSwitch {
+        key: String,
+        from_harness: Option<ManagerHarnessId>,
+        from_model: Option<String>,
+        to_harness: ManagerHarnessId,
+        to_model: String,
+        compacted: bool,
+    },
+    Compacted {
+        key: String,
+        reason: ManagerCompactionReason,
+    },
 }
 
 impl TurnItem {
     fn key(&self) -> &str {
         match self {
-            Self::User { key, .. } | Self::Assistant { key, .. } => key,
+            Self::User { key, .. }
+            | Self::Assistant { key, .. }
+            | Self::ModelSwitch { key, .. }
+            | Self::Compacted { key, .. } => key,
         }
     }
 }
@@ -290,8 +305,176 @@ fn KeyedTurnSlot(
                     />
                 }
                 .into_any(),
+                TurnItem::ModelSwitch {
+                    from_harness,
+                    from_model,
+                    to_harness,
+                    to_model,
+                    compacted,
+                    ..
+                } => view! {
+                    <ModelSwitchDivider
+                        from_harness=from_harness
+                        from_model=from_model
+                        to_harness=to_harness
+                        to_model=to_model
+                        compacted=compacted
+                    />
+                }
+                .into_any(),
+                TurnItem::Compacted { reason, .. } => view! {
+                    <CompactedDivider reason=reason />
+                }
+                .into_any(),
             })
         }}
+    }
+}
+
+#[component]
+fn ModelSwitchDivider(
+    from_harness: Option<ManagerHarnessId>,
+    from_model: Option<String>,
+    to_harness: ManagerHarnessId,
+    to_model: String,
+    compacted: bool,
+) -> impl IntoView {
+    let (from_label, to_label) =
+        format_model_switch_labels(from_harness, from_model.as_deref(), to_harness, &to_model);
+    let aria_label = match (&from_label, compacted) {
+        (Some(from), true) => {
+            format!("Switched model from {from} to {to_label}, context compacted")
+        }
+        (Some(from), false) => format!("Switched model from {from} to {to_label}"),
+        (None, true) => format!("Switched model to {to_label}, context compacted"),
+        (None, false) => format!("Switched model to {to_label}"),
+    };
+    let to_title = to_label.clone();
+
+    view! {
+        <div
+            class="w-full flex items-center gap-3 min-w-0 py-0.5 select-none"
+            role="separator"
+            aria-label=aria_label
+        >
+            <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
+            <span class="inline-flex items-center gap-1.5 max-w-full min-w-0 px-2.5 py-1 rounded-full bg-well/80 shadow-[inset_0_0_0_1px_var(--border)] text-[11.5px] leading-[1.3] text-text-muted">
+                {match from_label {
+                    Some(from) => {
+                        let from_title = from.clone();
+                        view! {
+                            <span
+                                class="truncate max-w-[180px] max-sm:max-w-[110px]"
+                                title=from_title
+                            >
+                                {from}
+                            </span>
+                            <IconArrowRight class="!w-3 !h-3 text-text-muted/80 flex-none" />
+                            <span
+                                class="font-medium text-text truncate max-w-[180px] max-sm:max-w-[110px]"
+                                title=to_title
+                            >
+                                {to_label}
+                            </span>
+                        }
+                        .into_any()
+                    }
+                    None => view! {
+                        <IconArrowRight class="!w-3 !h-3 text-text-muted/80 flex-none" />
+                        <span class="whitespace-nowrap flex-none">"Switched to"</span>
+                        <span
+                            class="font-medium text-text truncate max-w-[220px] max-sm:max-w-[150px]"
+                            title=to_title
+                        >
+                            {to_label}
+                        </span>
+                    }
+                    .into_any(),
+                }}
+                {compacted.then(|| view! {
+                    <span class="text-text-muted/60 flex-none" aria-hidden="true">"·"</span>
+                    <span class="whitespace-nowrap flex-none">"Compacted"</span>
+                })}
+            </span>
+            <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
+        </div>
+    }
+}
+
+#[component]
+fn CompactedDivider(reason: ManagerCompactionReason) -> impl IntoView {
+    let reason_label = format_compaction_reason(reason);
+    let aria_label = match &reason_label {
+        Some(label) => format!("Context compacted ({label})"),
+        None => String::from("Context compacted"),
+    };
+
+    view! {
+        <div
+            class="w-full flex items-center gap-3 min-w-0 py-0.5 select-none"
+            role="separator"
+            aria-label=aria_label
+        >
+            <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
+            <span class="inline-flex items-center gap-1.5 max-w-full min-w-0 px-2.5 py-1 rounded-full bg-well/80 shadow-[inset_0_0_0_1px_var(--border)] text-[11.5px] leading-[1.3] text-text-muted">
+                <IconLayers class="!w-3 !h-3 text-text-muted/80 flex-none" />
+                <span class="font-medium text-text whitespace-nowrap flex-none">
+                    "Context compacted"
+                </span>
+                {reason_label.map(|label| {
+                    let detail_title = label.clone();
+                    view! {
+                        <span class="truncate min-w-0" title=detail_title>
+                            {format!("({label})")}
+                        </span>
+                    }
+                })}
+            </span>
+            <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
+        </div>
+    }
+}
+
+fn format_compaction_reason(reason: ManagerCompactionReason) -> Option<String> {
+    match reason {
+        ManagerCompactionReason::Automatic => Some(String::from("Automatic")),
+        ManagerCompactionReason::Manual => Some(String::from("Manual")),
+        ManagerCompactionReason::Handoff { from_harness } => (from_harness
+            != ManagerHarnessId::Unknown)
+            .then(|| format!("Handed off from {}", from_harness.display_name())),
+        ManagerCompactionReason::Unknown => None,
+    }
+}
+
+fn format_model_switch_labels(
+    from_harness: Option<ManagerHarnessId>,
+    from_model: Option<&str>,
+    to_harness: ManagerHarnessId,
+    to_model: &str,
+) -> (Option<String>, String) {
+    let cleaned_from = from_model.map(str::trim).filter(|text| !text.is_empty());
+    let cleaned_to = to_model.trim();
+    let to_base = if cleaned_to.is_empty() {
+        to_harness.display_name()
+    } else {
+        cleaned_to
+    };
+    let Some(from_base) = cleaned_from else {
+        return (None, to_base.to_owned());
+    };
+    let same_name_cross_harness = from_base == to_base
+        && from_harness.is_some_and(|harness| {
+            harness != ManagerHarnessId::Unknown
+                && to_harness != ManagerHarnessId::Unknown
+                && harness != to_harness
+        });
+    if same_name_cross_harness && let Some(prev_harness) = from_harness {
+        (
+            Some(format!("{from_base} ({})", prev_harness.display_name())),
+            format!("{to_base} ({})", to_harness.display_name()),
+        )
+    } else {
+        (Some(from_base.to_owned()), to_base.to_owned())
     }
 }
 
@@ -1061,6 +1244,11 @@ impl TurnBuilder {
         }
     }
 
+    fn push_boundary(&mut self, item: TurnItem) {
+        self.flush_assistant();
+        self.turns.push(item);
+    }
+
     fn push_block(
         &mut self,
         block: &ManagerBlockDto,
@@ -1072,15 +1260,38 @@ impl TurnBuilder {
                 role: ManagerRole::User,
                 content,
                 ..
-            } => {
-                self.flush_assistant();
-                self.turns.push(TurnItem::User {
-                    key: format!("u-{}", block.id),
-                    block_id: block.id,
-                    prev_block_id,
-                    content: content.clone(),
+            } => self.push_boundary(TurnItem::User {
+                key: format!("u-{}", block.id),
+                block_id: block.id,
+                prev_block_id,
+                content: content.clone(),
+            }),
+            ManagerBlockPayloadDto::Compacted { reason } => {
+                self.push_boundary(TurnItem::Compacted {
+                    key: format!("cp-{}", block.id),
+                    reason: *reason,
                 });
             }
+            ManagerBlockPayloadDto::ModelSwitch {
+                from_harness,
+                from_model,
+                to_harness,
+                to_model,
+                compacted,
+            } => self.push_boundary(TurnItem::ModelSwitch {
+                key: format!("ms-{}", block.id),
+                from_harness: *from_harness,
+                from_model: from_model.clone(),
+                to_harness: *to_harness,
+                to_model: to_model.clone(),
+                compacted: *compacted,
+            }),
+            _ => self.push_assistant_block(block, index),
+        }
+    }
+
+    fn push_assistant_block(&mut self, block: &ManagerBlockDto, index: &BlockOutcomeIndex) {
+        match &block.payload {
             ManagerBlockPayloadDto::Text {
                 role: ManagerRole::Assistant,
                 content,
@@ -1152,6 +1363,8 @@ impl TurnBuilder {
             | ManagerBlockPayloadDto::ApprovalDecision { .. }
             | ManagerBlockPayloadDto::TurnRetry { .. }
             | ManagerBlockPayloadDto::Status { .. }
+            | ManagerBlockPayloadDto::ModelSwitch { .. }
+            | ManagerBlockPayloadDto::Compacted { .. }
             | ManagerBlockPayloadDto::Unknown => {}
         }
     }
@@ -1284,12 +1497,12 @@ fn build_turns(
 ) -> Vec<TurnItem> {
     let index = BlockOutcomeIndex::from_blocks(blocks);
     let mut builder = TurnBuilder::default();
-    for (idx, block) in blocks.iter().enumerate() {
-        let prev_block_id = idx
-            .checked_sub(1)
-            .and_then(|prev| blocks.get(prev))
-            .map(|b| b.id);
-        builder.push_block(block, prev_block_id, &index);
+    let mut prev_visible_block_id: Option<i64> = None;
+    for block in blocks {
+        builder.push_block(block, prev_visible_block_id, &index);
+        if !matches!(block.payload, ManagerBlockPayloadDto::ModelSwitch { .. }) {
+            prev_visible_block_id = Some(block.id);
+        }
     }
     for tail in streaming_tails {
         builder.push_streaming_tail(tail);
@@ -1376,11 +1589,15 @@ fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode> {
 #[cfg(test)]
 mod tests {
     use beamshift_contracts::{
-        ManagerBlockDto, ManagerBlockPayloadDto, ManagerStreamKind, ManagerStreamingTailDto,
+        ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason, ManagerHarnessId,
+        ManagerRole, ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto,
         ManagerToolKind, ManagerToolPresentationDto,
     };
 
-    use super::{AssistantSegment, SpineNode, TurnItem, build_turns};
+    use super::{
+        AssistantSegment, SpineNode, TurnItem, build_turns, format_compaction_reason,
+        format_model_switch_labels,
+    };
     use crate::manager::tool_view::{ToolRunStatus, ToolStableId};
 
     fn presentation(
@@ -1622,5 +1839,220 @@ mod tests {
             ] if content == "Check git log next"
         ));
         Ok(())
+    }
+
+    #[test]
+    fn model_switch_and_compacted_split_turns_while_interrupted_stays_on_spine()
+    -> Result<(), &'static str> {
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 1,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c1"),
+                    name: String::from("read_file"),
+                    input: String::new(),
+                    interactive: false,
+                    presentation: presentation(ManagerToolKind::FileRead, "a.rs", "a.rs"),
+                },
+            },
+            ManagerBlockDto {
+                id: 2,
+                created_at: 2,
+                payload: ManagerBlockPayloadDto::Compacted {
+                    reason: ManagerCompactionReason::Automatic,
+                },
+            },
+            ManagerBlockDto {
+                id: 3,
+                created_at: 3,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c2"),
+                    name: String::from("read_file"),
+                    input: String::new(),
+                    interactive: false,
+                    presentation: presentation(ManagerToolKind::FileRead, "b.rs", "b.rs"),
+                },
+            },
+            ManagerBlockDto {
+                id: 4,
+                created_at: 4,
+                payload: ManagerBlockPayloadDto::Status {
+                    kind: ManagerStatusKind::Interrupted,
+                    detail: None,
+                },
+            },
+            ManagerBlockDto {
+                id: 5,
+                created_at: 5,
+                payload: ManagerBlockPayloadDto::ModelSwitch {
+                    from_harness: Some(ManagerHarnessId::Cc),
+                    from_model: Some(String::from("Alpha Pro")),
+                    to_harness: ManagerHarnessId::Agy,
+                    to_model: String::from("Beta Fast"),
+                    compacted: true,
+                },
+            },
+        ];
+
+        let turns = build_turns(&blocks, &[]);
+        assert_eq!(turns.len(), 4);
+        assert!(matches!(turns[0], TurnItem::Assistant { .. }));
+        assert_eq!(
+            turns[1],
+            TurnItem::Compacted {
+                key: String::from("cp-2"),
+                reason: ManagerCompactionReason::Automatic,
+            }
+        );
+        let TurnItem::Assistant { segments, .. } = &turns[2] else {
+            return Err("expected second assistant turn after compaction");
+        };
+        let [AssistantSegment::Spine(nodes)] = segments.as_slice() else {
+            return Err("expected spine segment");
+        };
+        assert!(matches!(
+            nodes.as_slice(),
+            [
+                SpineNode::ExplorationGroup { .. },
+                SpineNode::Stopped { detail: None }
+            ]
+        ));
+        assert_eq!(
+            turns[3],
+            TurnItem::ModelSwitch {
+                key: String::from("ms-5"),
+                from_harness: Some(ManagerHarnessId::Cc),
+                from_model: Some(String::from("Alpha Pro")),
+                to_harness: ManagerHarnessId::Agy,
+                to_model: String::from("Beta Fast"),
+                compacted: true,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn user_after_model_switch_uses_preceding_visible_block_id_for_edit_fork()
+    -> Result<(), &'static str> {
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 10,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::User,
+                    content: String::from("first"),
+                    queued_from: None,
+                },
+            },
+            ManagerBlockDto {
+                id: 11,
+                created_at: 2,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::Assistant,
+                    content: String::from("reply"),
+                    queued_from: None,
+                },
+            },
+            ManagerBlockDto {
+                id: 12,
+                created_at: 3,
+                payload: ManagerBlockPayloadDto::ModelSwitch {
+                    from_harness: Some(ManagerHarnessId::Cc),
+                    from_model: Some(String::from("Alpha Pro")),
+                    to_harness: ManagerHarnessId::Agy,
+                    to_model: String::from("Beta Fast"),
+                    compacted: false,
+                },
+            },
+            ManagerBlockDto {
+                id: 13,
+                created_at: 4,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::User,
+                    content: String::from("second"),
+                    queued_from: None,
+                },
+            },
+        ];
+
+        let turns = build_turns(&blocks, &[]);
+        let Some(TurnItem::User {
+            block_id,
+            prev_block_id,
+            ..
+        }) = turns.get(3)
+        else {
+            return Err("expected user turn after model switch");
+        };
+        assert_eq!(*block_id, 13);
+        assert_eq!(*prev_block_id, Some(11));
+
+        let leading_switch = build_turns(&blocks[2..], &[]);
+        let Some(TurnItem::User { prev_block_id, .. }) = leading_switch.get(1) else {
+            return Err("expected user turn after leading model switch");
+        };
+        assert_eq!(*prev_block_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn format_compaction_reason_formats_typed_variants() {
+        assert_eq!(
+            format_compaction_reason(ManagerCompactionReason::Automatic),
+            Some(String::from("Automatic"))
+        );
+        assert_eq!(
+            format_compaction_reason(ManagerCompactionReason::Manual),
+            Some(String::from("Manual"))
+        );
+        assert_eq!(
+            format_compaction_reason(ManagerCompactionReason::Handoff {
+                from_harness: ManagerHarnessId::Pi,
+            }),
+            Some(String::from("Handed off from Pi"))
+        );
+        assert_eq!(
+            format_compaction_reason(ManagerCompactionReason::Handoff {
+                from_harness: ManagerHarnessId::Unknown,
+            }),
+            None
+        );
+        assert_eq!(
+            format_compaction_reason(ManagerCompactionReason::Unknown),
+            None
+        );
+    }
+
+    #[test]
+    fn format_model_switch_labels_disambiguates_same_model_name_across_harnesses() {
+        assert_eq!(
+            format_model_switch_labels(
+                Some(ManagerHarnessId::Cc),
+                Some("Alpha Pro"),
+                ManagerHarnessId::Agy,
+                "Beta Fast"
+            ),
+            (Some(String::from("Alpha Pro")), String::from("Beta Fast"))
+        );
+        assert_eq!(
+            format_model_switch_labels(None, None, ManagerHarnessId::Pi, "Gamma Coder"),
+            (None, String::from("Gamma Coder"))
+        );
+        assert_eq!(
+            format_model_switch_labels(
+                Some(ManagerHarnessId::Pi),
+                Some("Shared Model"),
+                ManagerHarnessId::Cc,
+                "Shared Model"
+            ),
+            (
+                Some(format!(
+                    "Shared Model ({})",
+                    ManagerHarnessId::Pi.display_name()
+                )),
+                format!("Shared Model ({})", ManagerHarnessId::Cc.display_name()),
+            )
+        );
     }
 }

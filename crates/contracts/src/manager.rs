@@ -99,6 +99,19 @@ pub enum ManagerStatusKind {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ManagerCompactionReason {
+    Automatic,
+    Manual,
+    Handoff {
+        from_harness: ManagerHarnessId,
+    },
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagerApprovalDecisionKind {
@@ -270,6 +283,18 @@ pub enum ManagerBlockPayloadDto {
     },
     TurnRetry {
         for_error_block_id: i64,
+    },
+    ModelSwitch {
+        from_harness: Option<ManagerHarnessId>,
+        from_model: Option<String>,
+        to_harness: ManagerHarnessId,
+        to_model: String,
+        #[serde(default)]
+        compacted: bool,
+    },
+    Compacted {
+        #[serde(default)]
+        reason: ManagerCompactionReason,
     },
     #[serde(other)]
     Unknown,

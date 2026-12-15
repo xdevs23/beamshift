@@ -71,8 +71,7 @@ impl QueuedState {
             demoted_messages.push(record.content.clone());
         }
         batch.push(NewBlock::visible(BlockPayload::Status {
-            kind: StatusKind::Interrupted,
-            detail: None,
+            kind: StatusKind::Interrupted { detail: None },
         }));
         (batch, demoted_messages)
     }
@@ -133,8 +132,7 @@ fn unresumed_interrupt_in_own(own: &[&Block], active: &[QueuedRecord]) -> Option
         matches!(
             block.payload,
             BlockPayload::Status {
-                kind: StatusKind::Interrupted,
-                ..
+                kind: StatusKind::Interrupted { .. },
             }
         )
     })?;

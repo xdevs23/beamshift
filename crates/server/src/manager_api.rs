@@ -399,7 +399,10 @@ pub async fn get_conversation(
                 let queued = queued_state(conv, &raw_blocks);
                 let queued_messages = queued.records().iter().map(queued_record_to_dto).collect();
                 let queued_parked_by_stop = queued.is_parked_by_stop();
-                let visible_blocks = blocks_to_dtos(raw_blocks);
+                let catalog_models = store
+                    .list_catalog_models()
+                    .map_err(|err| ManagerApiError::from_store(&err))?;
+                let visible_blocks = blocks_to_dtos(raw_blocks, &catalog_models, running);
                 let tails = raw_tails.into_iter().map(streaming_tail_to_dto).collect();
                 (
                     visible_blocks,
@@ -1384,6 +1387,162 @@ mod harness_consent_tests {
                 harness: ManagerHarnessId::Cc
             })
         ));
+    }
+
+    fn sample_pi_models() -> Vec<CatalogModel> {
+        vec![
+            CatalogModel {
+                harness: CatalogHarness::Pi,
+                id: String::from("alpha-model"),
+                name: String::from("Alpha Model"),
+                context: None,
+                default_effort: ReasoningEffort::Medium,
+                supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
+            },
+            CatalogModel {
+                harness: CatalogHarness::Pi,
+                id: String::from("beta-model"),
+                name: String::from("Beta Model"),
+                context: None,
+                default_effort: ReasoningEffort::High,
+                supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
+            },
+        ]
+    }
+
+    fn seed_switched_conversation(
+        store: &beamshift_store::SqliteStore,
+        dir: &std::path::Path,
+        models: &[CatalogModel],
+    ) -> Result<
+        (
+            beamshift_core::ledger::Conversation,
+            Vec<beamshift_core::ledger::BlockId>,
+        ),
+        beamshift_store::StoreError,
+    > {
+        use beamshift_core::ledger::{BlockPayload, LedgerStore, NewBlock, Role};
+        use beamshift_core::manager_catalog::ManagerCatalogStore;
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+
+        let project_id = ProjectId::new("proj-edit-switch");
+        let project = store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Edit Switch"),
+            root_path: dir.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(project.id, project_id);
+        assert!(store.replace_harness_models_if_allowed(CatalogHarness::Pi, models)?);
+        store.create_conversation_with_blocks(
+            &project_id,
+            &[
+                NewBlock::hidden(BlockPayload::ConversationConfig {
+                    harness: String::from("pi"),
+                    model: String::from("alpha-model"),
+                    reasoning_effort: ReasoningEffort::Medium,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("first prompt"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("first reply"),
+                    queued_from: None,
+                }),
+                NewBlock::hidden(BlockPayload::ConversationConfig {
+                    harness: String::from("pi"),
+                    model: String::from("beta-model"),
+                    reasoning_effort: ReasoningEffort::High,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("second prompt"),
+                    queued_from: None,
+                }),
+            ],
+        )
+    }
+
+    #[test]
+    fn edit_fork_after_model_switch_succeeds_with_preceding_visible_block_and_rejects_config_id()
+    -> Result<(), beamshift_store::StoreError> {
+        use std::fs;
+
+        use beamshift_contracts::{ManagerBlockPayloadDto, ReasoningEffortLevel};
+        use beamshift_core::ledger::LedgerStore;
+        use beamshift_store::SqliteStore;
+        use uuid::Uuid;
+
+        use crate::manager_records::blocks_to_dtos;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-edit-switch-{}", Uuid::new_v4()));
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let store = SqliteStore::open(&dir)?;
+        let models = sample_pi_models();
+        let (parent, ids) = seed_switched_conversation(&store, &dir, &models)?;
+        let (first_reply_id, switch_config_id) = (ids[2], ids[3]);
+        let parent_blocks = store.list_blocks(parent.id)?;
+        let dtos = blocks_to_dtos(parent_blocks.clone(), &models, false);
+        assert!(matches!(
+            dtos[2].payload,
+            ManagerBlockPayloadDto::ModelSwitch { .. }
+        ));
+        assert_eq!(dtos[2].id, switch_config_id.as_i64());
+
+        let allowed = vec![CatalogHarness::Pi];
+        let catalog = AllowedCatalog {
+            allowed: &allowed,
+            models: &models,
+        };
+        let selection = SelectionOverride {
+            harness: Some(ManagerHarnessId::Pi),
+            model: Some(String::from("beta-model")),
+            reasoning_effort: Some(ReasoningEffortLevel::High),
+        };
+        let invalid = build_fork_continuation(
+            &catalog,
+            parent.id,
+            &parent_blocks,
+            None,
+            ParsedForkPlan::Edit {
+                up_to_block_id: Some(switch_config_id),
+                content: String::from("edited second prompt"),
+            },
+            &selection,
+        );
+        assert!(matches!(
+            invalid,
+            Err(ManagerApiError::InvalidForkTarget { block_id })
+                if block_id == switch_config_id.as_i64()
+        ));
+
+        let continuation = build_fork_continuation(
+            &catalog,
+            parent.id,
+            &parent_blocks,
+            None,
+            ParsedForkPlan::Edit {
+                up_to_block_id: Some(first_reply_id),
+                content: String::from("edited second prompt"),
+            },
+            &selection,
+        );
+        assert!(continuation.is_ok());
+        if let Ok(plan) = continuation {
+            let (forked, appended) = store.fork_continuation(parent.id, plan)?;
+            assert_eq!(forked.parent_id, Some(parent.id));
+            assert_eq!(appended.len(), 2);
+            let forked_blocks = store.list_blocks(forked.id)?;
+            assert_eq!(forked_blocks.len(), 5);
+            assert_eq!(forked_blocks[2].id, first_reply_id);
+        }
+        drop(store);
+        assert!(fs::remove_dir_all(&dir).is_ok());
+        Ok(())
     }
 }
 

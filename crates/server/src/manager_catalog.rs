@@ -238,7 +238,7 @@ pub fn config_block(config: ConversationConfig) -> Result<NewBlock, CatalogSelec
     }))
 }
 
-fn find_model<'a>(
+pub(crate) fn find_model<'a>(
     models: &'a [CatalogModel],
     harness: Option<ManagerHarnessId>,
     id: &str,

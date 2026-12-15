@@ -228,8 +228,7 @@ async fn move_conversation_stops_active_turn_demotes_queue_keeps_attachments_and
     assert!(matches!(
         last_block.payload,
         BlockPayload::Status {
-            kind: StatusKind::Interrupted,
-            ..
+            kind: StatusKind::Interrupted { .. },
         }
     ));
     assert_eq!(

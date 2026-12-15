@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use beamshift_contracts::{
+    ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason, ManagerHarnessId, ManagerRole,
+};
+use beamshift_core::ledger::BlockId;
+use beamshift_core::manager_catalog::CatalogModel;
+
+use crate::manager_catalog::{ConversationConfig, find_model};
+
+struct PendingModelSwitch {
+    block_id: BlockId,
+    created_at: i64,
+    config: ConversationConfig,
+}
+
+#[derive(Default)]
+pub(super) struct ModelSwitchTracker {
+    committed: Option<ConversationConfig>,
+    pending: Option<PendingModelSwitch>,
+    saw_visible_block: bool,
+    handoff_fold_index: Option<usize>,
+}
+
+impl ModelSwitchTracker {
+    pub(super) fn observe_config(
+        &mut self,
+        block_id: BlockId,
+        created_at: i64,
+        config: ConversationConfig,
+    ) {
+        if !self.saw_visible_block {
+            self.committed = Some(config);
+            return;
+        }
+        self.pending = Some(PendingModelSwitch {
+            block_id,
+            created_at,
+            config,
+        });
+    }
+
+    pub(super) fn before_visible_dto(
+        &mut self,
+        payload: &ManagerBlockPayloadDto,
+        catalog_models: &[CatalogModel],
+        out: &mut Vec<ManagerBlockDto>,
+    ) -> bool {
+        self.saw_visible_block = true;
+        match payload {
+            ManagerBlockPayloadDto::Text {
+                role: ManagerRole::User,
+                ..
+            } => {
+                self.flush_pending(catalog_models, out);
+                false
+            }
+            ManagerBlockPayloadDto::Compacted {
+                reason: ManagerCompactionReason::Handoff { .. },
+            } => {
+                let fold_target = self.handoff_fold_index.take();
+                if let Some(index) = fold_target
+                    && let Some(ManagerBlockDto {
+                        payload: ManagerBlockPayloadDto::ModelSwitch { compacted, .. },
+                        ..
+                    }) = out.get_mut(index)
+                {
+                    *compacted = true;
+                    return true;
+                }
+                false
+            }
+            _ => {
+                self.handoff_fold_index = None;
+                false
+            }
+        }
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        is_running: bool,
+        catalog_models: &[CatalogModel],
+        out: &mut Vec<ManagerBlockDto>,
+    ) {
+        if !is_running {
+            self.flush_pending(catalog_models, out);
+        }
+        self.handoff_fold_index = None;
+    }
+
+    fn flush_pending(&mut self, catalog_models: &[CatalogModel], out: &mut Vec<ManagerBlockDto>) {
+        let Some(next) = self.pending.take() else {
+            self.handoff_fold_index = None;
+            return;
+        };
+        let changed = match &self.committed {
+            Some(prev) => prev.harness != next.config.harness || prev.model != next.config.model,
+            None => true,
+        };
+        self.handoff_fold_index = if changed {
+            let (from_harness, from_model) = match &self.committed {
+                Some(prev) => (
+                    Some(prev.harness),
+                    Some(resolve_model_display_name(
+                        catalog_models,
+                        prev.harness,
+                        &prev.model,
+                    )),
+                ),
+                None => (None, None),
+            };
+            let to_model =
+                resolve_model_display_name(catalog_models, next.config.harness, &next.config.model);
+            let index = out.len();
+            out.push(ManagerBlockDto {
+                id: next.block_id.as_i64(),
+                created_at: next.created_at,
+                payload: ManagerBlockPayloadDto::ModelSwitch {
+                    from_harness,
+                    from_model,
+                    to_harness: next.config.harness,
+                    to_model,
+                    compacted: false,
+                },
+            });
+            Some(index)
+        } else {
+            None
+        };
+        self.committed = Some(next.config);
+    }
+}
+
+fn resolve_model_display_name(
+    catalog_models: &[CatalogModel],
+    harness: ManagerHarnessId,
+    model_id: &str,
+) -> String {
+    find_model(catalog_models, Some(harness), model_id)
+        .ok()
+        .map(|entry| entry.name.as_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(model_id)
+        .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::{ManagerBlockPayloadDto, ManagerCompactionReason, ManagerHarnessId};
+    use beamshift_core::ledger::{
+        Block, BlockId, BlockPayload, CompactionCause, ReasoningEffort, RenderVersion, Role,
+        StatusKind,
+    };
+    use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel};
+
+    use crate::manager_records::blocks_to_dtos;
+
+    fn make_block(id: i64, payload: BlockPayload) -> Block {
+        Block {
+            id: BlockId::new(id),
+            payload,
+            frontend_visible: true,
+            created_at: id,
+        }
+    }
+
+    fn make_hidden_config(
+        id: i64,
+        harness: &str,
+        model: &str,
+        reasoning_effort: ReasoningEffort,
+    ) -> Block {
+        Block {
+            id: BlockId::new(id),
+            payload: BlockPayload::ConversationConfig {
+                harness: harness.to_owned(),
+                model: model.to_owned(),
+                reasoning_effort,
+            },
+            frontend_visible: false,
+            created_at: id,
+        }
+    }
+
+    fn make_catalog_model(harness: CatalogHarness, id: &str, name: &str) -> CatalogModel {
+        CatalogModel {
+            harness,
+            id: id.to_owned(),
+            name: name.to_owned(),
+            context: None,
+            default_effort: ReasoningEffort::High,
+            supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
+        }
+    }
+
+    fn make_text(id: i64, role: Role, content: &str) -> Block {
+        make_block(
+            id,
+            BlockPayload::Text {
+                role,
+                content: content.to_owned(),
+                queued_from: None,
+            },
+        )
+    }
+
+    fn make_compacted(id: i64, cause: CompactionCause) -> Block {
+        make_block(
+            id,
+            BlockPayload::Status {
+                kind: StatusKind::Compacted { cause },
+            },
+        )
+    }
+
+    #[test]
+    fn blocks_to_dtos_projects_model_switches_folds_handoff_and_keeps_standalone_compactions() {
+        let catalog = vec![
+            make_catalog_model(CatalogHarness::Cc, "alpha-model", "Alpha Pro"),
+            make_catalog_model(CatalogHarness::Agy, "beta-model", "Beta Fast"),
+            make_catalog_model(CatalogHarness::Pi, "provider/gamma-model", "Gamma Coder"),
+        ];
+        let blocks = vec![
+            make_hidden_config(1, "cc", "alpha-model", ReasoningEffort::Medium),
+            make_hidden_config(2, "cc", "alpha-model", ReasoningEffort::High),
+            make_text(3, Role::User, "hello"),
+            make_text(4, Role::Assistant, "hi"),
+            make_hidden_config(5, "cc", "alpha-model", ReasoningEffort::Medium),
+            make_text(6, Role::User, "effort only"),
+            make_hidden_config(7, "agy", "beta-model", ReasoningEffort::High),
+            make_hidden_config(8, "pi", "provider/gamma-model", ReasoningEffort::Medium),
+            make_text(9, Role::User, "continue on gamma"),
+            make_compacted(
+                10,
+                CompactionCause::Handoff {
+                    from_harness: CatalogHarness::Cc,
+                },
+            ),
+            make_text(11, Role::Assistant, "continued"),
+            make_compacted(12, CompactionCause::Automatic),
+            make_compacted(13, CompactionCause::Manual),
+            make_hidden_config(14, "agy", "unlisted-model", ReasoningEffort::High),
+        ];
+
+        let dtos = blocks_to_dtos(blocks, &catalog, false);
+        assert_eq!(dtos.len(), 9);
+        assert_eq!(
+            dtos.iter().map(|dto| dto.id).collect::<Vec<_>>(),
+            vec![3, 4, 6, 8, 9, 11, 12, 13, 14]
+        );
+        assert_eq!(
+            dtos[3].payload,
+            ManagerBlockPayloadDto::ModelSwitch {
+                from_harness: Some(ManagerHarnessId::Cc),
+                from_model: Some(String::from("Alpha Pro")),
+                to_harness: ManagerHarnessId::Pi,
+                to_model: String::from("Gamma Coder"),
+                compacted: true,
+            }
+        );
+        assert_eq!(
+            dtos[6].payload,
+            ManagerBlockPayloadDto::Compacted {
+                reason: ManagerCompactionReason::Automatic,
+            }
+        );
+        assert_eq!(
+            dtos[7].payload,
+            ManagerBlockPayloadDto::Compacted {
+                reason: ManagerCompactionReason::Manual,
+            }
+        );
+        assert_eq!(
+            dtos[8].payload,
+            ManagerBlockPayloadDto::ModelSwitch {
+                from_harness: Some(ManagerHarnessId::Pi),
+                from_model: Some(String::from("Gamma Coder")),
+                to_harness: ManagerHarnessId::Agy,
+                to_model: String::from("unlisted-model"),
+                compacted: false,
+            }
+        );
+    }
+
+    #[test]
+    fn mid_turn_config_change_does_not_split_in_flight_assistant_reply() {
+        let catalog = vec![
+            make_catalog_model(CatalogHarness::Cc, "alpha-model", "Alpha Pro"),
+            make_catalog_model(CatalogHarness::Agy, "beta-model", "Beta Fast"),
+        ];
+        let in_flight_blocks = vec![
+            make_hidden_config(1, "cc", "alpha-model", ReasoningEffort::High),
+            make_text(2, Role::User, "inspect workspace"),
+            make_block(
+                3,
+                BlockPayload::ToolCall {
+                    call_id: String::from("call-1"),
+                    name: String::from("read_file"),
+                    input: String::from("{}"),
+                    interactive: false,
+                },
+            ),
+            make_hidden_config(4, "agy", "beta-model", ReasoningEffort::High),
+            make_block(
+                5,
+                BlockPayload::ToolResult {
+                    call_id: String::from("call-1"),
+                    source_block_id: BlockId::new(3),
+                    content: String::from("ok"),
+                    render_version: RenderVersion::new(1),
+                },
+            ),
+            make_text(6, Role::Assistant, "done reading"),
+        ];
+
+        let running_dtos = blocks_to_dtos(in_flight_blocks.clone(), &catalog, true);
+        assert_eq!(
+            running_dtos.iter().map(|dto| dto.id).collect::<Vec<_>>(),
+            vec![2, 3, 5, 6]
+        );
+
+        let settled_dtos = blocks_to_dtos(in_flight_blocks.clone(), &catalog, false);
+        assert_eq!(
+            settled_dtos.iter().map(|dto| dto.id).collect::<Vec<_>>(),
+            vec![2, 3, 5, 6, 4]
+        );
+        assert_eq!(
+            settled_dtos[4].payload,
+            ManagerBlockPayloadDto::ModelSwitch {
+                from_harness: Some(ManagerHarnessId::Cc),
+                from_model: Some(String::from("Alpha Pro")),
+                to_harness: ManagerHarnessId::Agy,
+                to_model: String::from("Beta Fast"),
+                compacted: false,
+            }
+        );
+
+        let mut next_turn_blocks = in_flight_blocks;
+        next_turn_blocks.push(make_text(7, Role::User, "next question on beta"));
+        next_turn_blocks.push(make_compacted(
+            8,
+            CompactionCause::Handoff {
+                from_harness: CatalogHarness::Cc,
+            },
+        ));
+        next_turn_blocks.push(make_text(9, Role::Assistant, "beta answer"));
+
+        let full_dtos = blocks_to_dtos(next_turn_blocks, &catalog, false);
+        assert_eq!(
+            full_dtos.iter().map(|dto| dto.id).collect::<Vec<_>>(),
+            vec![2, 3, 5, 6, 4, 7, 9]
+        );
+        assert_eq!(
+            full_dtos[4].payload,
+            ManagerBlockPayloadDto::ModelSwitch {
+                from_harness: Some(ManagerHarnessId::Cc),
+                from_model: Some(String::from("Alpha Pro")),
+                to_harness: ManagerHarnessId::Agy,
+                to_model: String::from("Beta Fast"),
+                compacted: true,
+            }
+        );
+    }
+
+    #[test]
+    fn blocks_to_dtos_omits_model_switch_when_round_tripped_back_or_before_first_message() {
+        let blocks = vec![
+            make_hidden_config(1, "cc", "alpha-model", ReasoningEffort::High),
+            make_hidden_config(2, "agy", "beta-model", ReasoningEffort::High),
+            make_block(
+                3,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("first"),
+                    queued_from: None,
+                },
+            ),
+            make_hidden_config(4, "cc", "alpha-model", ReasoningEffort::High),
+            make_hidden_config(5, "agy", "beta-model", ReasoningEffort::Medium),
+            make_block(
+                6,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("second"),
+                    queued_from: None,
+                },
+            ),
+        ];
+
+        let dtos = blocks_to_dtos(blocks, &[], false);
+        assert_eq!(dtos.len(), 2);
+        assert_eq!(dtos[0].id, 3);
+        assert_eq!(dtos[1].id, 6);
+    }
+}

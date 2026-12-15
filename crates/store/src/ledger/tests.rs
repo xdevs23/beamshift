@@ -6,8 +6,9 @@ use std::io;
 use std::path::PathBuf;
 
 use beamshift_core::ledger::{
-    BlockPayload, BlockRef, ConversationId, CursorAdvance, ForkContinuation, LedgerStore, NewBlock,
-    ReasoningEffort, RenderVersion, Role, StatusKind, StreamId, StreamingDelta, StreamingKind,
+    BlockPayload, BlockRef, CompactionCause, ConversationId, CursorAdvance, ForkContinuation,
+    LedgerStore, NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind, StreamId,
+    StreamingDelta, StreamingKind,
 };
 use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
@@ -479,8 +480,7 @@ fn move_conversation_updates_project_detaches_lineage_and_clears_runtime_state()
     assert!(matches!(
         interrupt_block.payload,
         BlockPayload::Status {
-            kind: StatusKind::Interrupted,
-            ..
+            kind: StatusKind::Interrupted { .. },
         }
     ));
 
@@ -572,8 +572,7 @@ fn move_conversation_demotes_queued_messages_atomically_and_preserves_source_on_
     assert!(unchanged_blocks.iter().all(|block| !matches!(
         block.payload,
         BlockPayload::Status {
-            kind: StatusKind::Interrupted,
-            ..
+            kind: StatusKind::Interrupted { .. },
         } | BlockPayload::QueuedRemoved { .. }
     )));
     let remaining_queued_state = queued_state(&unchanged, &unchanged_blocks);
@@ -597,8 +596,7 @@ fn move_conversation_demotes_queued_messages_atomically_and_preserves_source_on_
     assert!(matches!(
         last_block.payload,
         BlockPayload::Status {
-            kind: StatusKind::Interrupted,
-            ..
+            kind: StatusKind::Interrupted { .. },
         }
     ));
     assert_eq!(
@@ -781,5 +779,78 @@ fn fork_conversation_to_project_rejects_busy_queued_and_streaming_conversations(
     ));
 
     assert!(store.list_conversations(&target)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn compacted_status_round_trips_through_sqlite_spelling() -> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-ledger-compacted")?;
+    let store = SqliteStore::open(&temp.path)?;
+    let project_id = create_project(&store, "proj-compacted")?;
+
+    let causes = [
+        CompactionCause::Automatic,
+        CompactionCause::Manual,
+        CompactionCause::Handoff {
+            from_harness: CatalogHarness::Cc,
+        },
+        CompactionCause::Unknown,
+    ];
+    let new_blocks: Vec<NewBlock> = causes
+        .iter()
+        .map(|&cause| {
+            NewBlock::visible(BlockPayload::Status {
+                kind: StatusKind::Compacted { cause },
+            })
+        })
+        .collect();
+    let (conversation, ids) = store.create_conversation_with_blocks(&project_id, &new_blocks)?;
+    assert_eq!(ids.len(), causes.len());
+
+    let db = Connection::open(store.path())?;
+    let mut stored_rows = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let row: (String, Option<String>) = db.query_row(
+            "SELECT kind, detail FROM block_status WHERE block_id = ?1;",
+            [id.as_i64()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        stored_rows.push(row);
+    }
+    assert_eq!(
+        stored_rows,
+        vec![
+            (String::from("compacted"), Some(String::from("automatic"))),
+            (String::from("compacted"), Some(String::from("manual"))),
+            (String::from("compacted"), Some(String::from("handoff:cc"))),
+            (String::from("compacted"), None),
+        ]
+    );
+
+    let blocks = store.list_blocks(conversation.id)?;
+    let decoded_payloads: Vec<BlockPayload> =
+        blocks.into_iter().map(|block| block.payload).collect();
+    let expected_payloads: Vec<BlockPayload> = causes
+        .into_iter()
+        .map(|cause| BlockPayload::Status {
+            kind: StatusKind::Compacted { cause },
+        })
+        .collect();
+    assert_eq!(decoded_payloads, expected_payloads);
+
+    let updated = db.execute(
+        "UPDATE block_status SET detail = 'future-token' WHERE block_id = ?1;",
+        [ids[0].as_i64()],
+    )?;
+    assert_eq!(updated, 1);
+    let reloaded = store.list_blocks(conversation.id)?;
+    assert_eq!(
+        reloaded[0].payload,
+        BlockPayload::Status {
+            kind: StatusKind::Compacted {
+                cause: CompactionCause::Unknown,
+            },
+        }
+    );
     Ok(())
 }

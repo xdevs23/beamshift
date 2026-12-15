@@ -1208,20 +1208,34 @@ pub async fn connect_ws(
     ws: WebSocketUpgrade,
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
-    let Some(verified) = context.agentd.verify_bearer(&headers) else {
+    handle_agentd_ws(
+        &headers,
+        ws,
+        Arc::clone(&context.agentd),
+        context.shutdown.clone(),
+    )
+}
+
+pub(crate) fn handle_agentd_ws(
+    headers: &HeaderMap,
+    ws: WebSocketUpgrade,
+    agentd: Arc<AgentdBroker>,
+    shutdown: CancellationToken,
+) -> Response {
+    let Some(verified) = agentd.verify_bearer(headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    ws.on_upgrade(move |socket| serve_agentd_socket(socket, verified, context))
+    ws.on_upgrade(move |socket| serve_agentd_socket(socket, verified, agentd, shutdown))
 }
 
 async fn serve_agentd_socket(
     socket: WebSocket,
     verified: VerifiedPeer,
-    context: Arc<ServerContext>,
+    agentd: Arc<AgentdBroker>,
+    shutdown: CancellationToken,
 ) {
     let peer_label = verified.identity.to_string();
     let (mut sink, mut stream) = socket.split();
-    let shutdown = context.shutdown.clone();
 
     let hello_ok = tokio::select! {
         () = shutdown.cancelled() => false,
@@ -1236,10 +1250,7 @@ async fn serve_agentd_socket(
 
     let conn_id = Uuid::new_v4();
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<HostToAgentd>();
-    if !context
-        .agentd
-        .register_connection(&verified, conn_id, outbound_tx)
-    {
+    if !agentd.register_connection(&verified, conn_id, outbound_tx) {
         debug!(
             peer = %peer_label,
             "rejecting agentd connection whose token was revoked during handshake"
@@ -1271,14 +1282,14 @@ async fn serve_agentd_socket(
                 let Some(frame_result) = incoming else {
                     break;
                 };
-                if !handle_socket_frame(&context, &mut sink, &peer_label, conn_id, frame_result, &shutdown).await {
+                if !handle_socket_frame(&agentd, &mut sink, &peer_label, conn_id, frame_result, &shutdown).await {
                     break;
                 }
             }
         }
     }
 
-    context.agentd.unregister_connection(&peer_label, conn_id);
+    agentd.unregister_connection(&peer_label, conn_id);
     info!(peer = %peer_label, %conn_id, "agentd disconnected");
 }
 
@@ -1332,7 +1343,7 @@ async fn send_host_command(
 }
 
 async fn handle_socket_frame(
-    context: &ServerContext,
+    agentd: &AgentdBroker,
     sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     peer_label: &str,
     conn_id: Uuid,
@@ -1343,8 +1354,7 @@ async fn handle_socket_frame(
         Ok(Message::Text(text)) => {
             match serde_json::from_str::<AgentdToHost>(text.as_str()) {
                 Ok(message) => {
-                    context
-                        .agentd
+                    agentd
                         .handle_incoming(peer_label, conn_id, message, shutdown)
                         .await;
                 }

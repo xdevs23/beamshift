@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
-use beamshift_agent_protocol::{AgentdToHost, DiscoveredModel, HarnessTurnEvent, StartSessionSpec};
+use beamshift_agent_protocol::{
+    AgentdToHost, CompactionReason, DiscoveredModel, HarnessTurnEvent, StartSessionSpec,
+};
 use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -118,6 +120,14 @@ struct ClaudeIncoming {
     result: Option<String>,
     #[serde(default)]
     errors: Vec<String>,
+    #[serde(default)]
+    compact_metadata: Option<ClaudeCompactMetadata>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeCompactMetadata {
+    #[serde(default)]
+    trigger: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1095,7 +1105,7 @@ impl ClaudeSessionActor {
     }
 
     fn handle_stdout_line(&mut self, line: &str) {
-        let incoming: ClaudeIncoming = match serde_json::from_str(line) {
+        let mut incoming: ClaudeIncoming = match serde_json::from_str(line) {
             Ok(msg) => msg,
             Err(err) => {
                 warn!(error = %err, "failed to parse claude stream-json line");
@@ -1103,12 +1113,15 @@ impl ClaudeSessionActor {
             }
         };
 
-        if let Some(sid) = incoming.session_id {
+        if let Some(sid) = incoming.session_id.take() {
             let active_turn_id = self.active_turn.as_ref().map(|turn| turn.turn_id.clone());
             self.update_session_id(sid, active_turn_id.as_deref());
         }
 
         match incoming.kind.as_str() {
+            "system" => {
+                emit_claude_compaction_event(&incoming, self.active_turn.as_mut(), &self.events);
+            }
             "stream_event" => {
                 if let Some(event) = incoming.event {
                     self.handle_stream_event(event);
@@ -1289,14 +1302,46 @@ fn extract_claude_tool_content(content: Option<Value>) -> String {
     serde_json::to_string(&value).unwrap_or_default()
 }
 
+fn claude_compaction_reason(metadata: Option<&ClaudeCompactMetadata>) -> CompactionReason {
+    match metadata.and_then(|meta| meta.trigger.as_deref()) {
+        Some("auto") => CompactionReason::Automatic,
+        Some("manual") => CompactionReason::Manual,
+        _ => CompactionReason::Unknown,
+    }
+}
+
+fn emit_claude_compaction_event(
+    incoming: &ClaudeIncoming,
+    active_turn: Option<&mut ActiveClaudeTurn>,
+    events: &mpsc::UnboundedSender<AgentdToHost>,
+) {
+    if incoming.kind == "system"
+        && incoming.subtype.as_deref() == Some("compact_boundary")
+        && let Some(turn) = active_turn
+    {
+        turn.flush_all(events);
+        let reason = claude_compaction_reason(incoming.compact_metadata.as_ref());
+        emit_event(
+            events,
+            AgentdToHost::TurnEvent {
+                turn_id: turn.turn_id.clone(),
+                event: HarnessTurnEvent::ContextCompacted { reason },
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
-    use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent};
+    use beamshift_agent_protocol::{AgentdToHost, CompactionReason, HarnessTurnEvent};
     use tokio::sync::mpsc;
 
-    use super::{ActiveClaudeTurn, ClaudeContentBlock, ClaudeDelta, ClaudeStreamEvent};
+    use super::{
+        ActiveClaudeTurn, ClaudeContentBlock, ClaudeDelta, ClaudeIncoming, ClaudeStreamEvent,
+        emit_claude_compaction_event,
+    };
 
     fn new_turn() -> ActiveClaudeTurn {
         ActiveClaudeTurn {
@@ -1424,5 +1469,64 @@ mod tests {
         turn.handle_stream_event(block_stop(1), &tx);
 
         assert!(drain_turn_events(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn compact_boundary_during_active_turn_flushes_and_emits_typed_reason()
+    -> Result<(), serde_json::Error> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut active_turn = Some(new_turn());
+
+        if let Some(turn) = active_turn.as_mut() {
+            turn.handle_stream_event(thinking_start(0, Some("Working")), &tx);
+        }
+
+        for line in [
+            r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto"}}"#,
+            r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual"}}"#,
+            r#"{"type":"system","subtype":"compact_boundary"}"#,
+            r#"{"type":"system","subtype":"init"}"#,
+        ] {
+            let incoming: ClaudeIncoming = serde_json::from_str(line)?;
+            emit_claude_compaction_event(&incoming, active_turn.as_mut(), &tx);
+        }
+
+        assert_eq!(
+            drain_turn_events(&mut rx),
+            vec![
+                HarnessTurnEvent::ThinkingStart {
+                    stream_id: String::from("turn-1-thinking-0"),
+                },
+                HarnessTurnEvent::ThinkingDelta {
+                    stream_id: String::from("turn-1-thinking-0"),
+                    delta: String::from("Working"),
+                },
+                HarnessTurnEvent::ThinkingEnd {
+                    stream_id: String::from("turn-1-thinking-0"),
+                    content: String::from("Working"),
+                },
+                HarnessTurnEvent::ContextCompacted {
+                    reason: CompactionReason::Automatic,
+                },
+                HarnessTurnEvent::ContextCompacted {
+                    reason: CompactionReason::Manual,
+                },
+                HarnessTurnEvent::ContextCompacted {
+                    reason: CompactionReason::Unknown,
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compact_boundary_without_active_turn_emits_nothing() -> Result<(), serde_json::Error> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let incoming: ClaudeIncoming = serde_json::from_str(
+            r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto"}}"#,
+        )?;
+        emit_claude_compaction_event(&incoming, None, &tx);
+        assert!(drain_turn_events(&mut rx).is_empty());
+        Ok(())
     }
 }

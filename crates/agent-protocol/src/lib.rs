@@ -75,6 +75,16 @@ pub struct HarnessDiscoveryError {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionReason {
+    Automatic,
+    Manual,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HarnessTurnEvent {
@@ -125,6 +135,10 @@ pub enum HarnessTurnEvent {
     },
     SessionUpdated {
         session_id: String,
+    },
+    ContextCompacted {
+        #[serde(default)]
+        reason: CompactionReason,
     },
     TurnCompleted {
         cancelled: bool,

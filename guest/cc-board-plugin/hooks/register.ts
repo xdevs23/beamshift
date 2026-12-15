@@ -235,93 +235,116 @@ function logVisibleLines($: EngineInterface, text: string): void {
   }
 }
 
-export const register: Register = (on) => {
-  const cursorsBySession = new Map<string, number>();
-  let activeSessionId: string | undefined;
-  let activeTurnId: string | undefined;
-  let submitting = false;
-  let stoppedByUser = false;
-  let pollTimer: Timer | undefined;
-  let cachedPaths: EventsPaths | undefined;
+interface PluginState {
+  readonly cursorsBySession: Map<string, number>;
+  activeSessionId: string | undefined;
+  activeTurnId: string | undefined;
+  submitting: boolean;
+  stoppedByUser: boolean;
+  pollTimer: Timer | undefined;
+  cachedPaths: EventsPaths | undefined;
+}
 
-  async function getPaths($: EngineInterface): Promise<EventsPaths> {
-    if (cachedPaths === undefined) {
-      cachedPaths = await resolveEventsPaths($);
-    }
-    return cachedPaths;
+async function getPaths(
+  $: EngineInterface,
+  state: PluginState,
+): Promise<EventsPaths> {
+  if (state.cachedPaths === undefined) {
+    state.cachedPaths = await resolveEventsPaths($);
   }
+  return state.cachedPaths;
+}
 
-  async function ensureSessionCursor(
-    $: EngineInterface,
-    sessionId: string,
-  ): Promise<number> {
-    const existing = cursorsBySession.get(sessionId);
-    if (existing !== undefined) {
-      return existing;
-    }
-    const paths = await getPaths($);
-    const initial = await readHeadCursor($, paths);
-    cursorsBySession.set(sessionId, initial);
-    return initial;
+async function ensureSessionCursor(
+  $: EngineInterface,
+  state: PluginState,
+  sessionId: string,
+): Promise<number> {
+  const existing = state.cursorsBySession.get(sessionId);
+  if (existing !== undefined) {
+    return existing;
   }
+  const paths = await getPaths($, state);
+  const initial = await readHeadCursor($, paths);
+  state.cursorsBySession.set(sessionId, initial);
+  return initial;
+}
 
-  async function submitUnseenWhileIdle($: EngineInterface): Promise<void> {
+async function submitUnseenWhileIdle(
+  $: EngineInterface,
+  state: PluginState,
+): Promise<void> {
+  if (
+    state.activeSessionId === undefined ||
+    state.activeTurnId !== undefined ||
+    state.stoppedByUser ||
+    state.submitting
+  ) {
+    return;
+  }
+  state.submitting = true;
+  try {
+    const currentSession = await $.session.id();
+    if (currentSession !== state.activeSessionId) {
+      state.activeSessionId = currentSession;
+    }
+    const seenCursor = await ensureSessionCursor($, state, currentSession);
+    const paths = await getPaths($, state);
+    const { read, resetCursor } = await readUnseenBatches($, paths, seenCursor);
+    if (resetCursor !== undefined) {
+      state.cursorsBySession.set(currentSession, resetCursor);
+      return;
+    }
     if (
-      activeSessionId === undefined ||
-      activeTurnId !== undefined ||
-      stoppedByUser ||
-      submitting
+      read === undefined ||
+      state.activeTurnId !== undefined ||
+      state.stoppedByUser
     ) {
       return;
     }
-    submitting = true;
-    try {
-      const currentSession = await $.session.id();
-      if (currentSession !== activeSessionId) {
-        activeSessionId = currentSession;
-      }
-      const seenCursor = await ensureSessionCursor($, currentSession);
-      const paths = await getPaths($);
-      const { read, resetCursor } = await readUnseenBatches($, paths, seenCursor);
-      if (resetCursor !== undefined) {
-        cursorsBySession.set(currentSession, resetCursor);
-        return;
-      }
-      if (read === undefined || activeTurnId !== undefined || stoppedByUser) {
-        return;
-      }
-      cursorsBySession.set(currentSession, read.nextCursor);
-      const text = formatNotification(read.batches, seenCursor);
-      const entered = await $.prompt.submit({ text });
-      if (entered.drop !== undefined) {
-        cursorsBySession.set(currentSession, seenCursor);
-      }
-    } catch {
-      return;
-    } finally {
-      submitting = false;
+    state.cursorsBySession.set(currentSession, read.nextCursor);
+    const text = formatNotification(read.batches, seenCursor);
+    const entered = await $.prompt.submit({ text });
+    if (entered.drop !== undefined) {
+      state.cursorsBySession.set(currentSession, seenCursor);
     }
+  } catch {
+    return;
+  } finally {
+    state.submitting = false;
   }
+}
 
-  function scheduleIdleCheck($: EngineInterface): void {
-    $.clock.after(0, () => {
-      submitUnseenWhileIdle($).catch(() => undefined);
-    });
-  }
+function scheduleIdleCheck($: EngineInterface, state: PluginState): void {
+  $.clock.after(0, () => {
+    submitUnseenWhileIdle($, state).catch(() => undefined);
+  });
+}
+
+export const register: Register = (on) => {
+  const state: PluginState = {
+    cursorsBySession: new Map<string, number>(),
+    activeSessionId: undefined,
+    activeTurnId: undefined,
+    submitting: false,
+    stoppedByUser: false,
+    pollTimer: undefined,
+    cachedPaths: undefined,
+  };
 
   on("session.start", async ($, e, next) => {
     const started = await next(e);
     try {
-      cachedPaths = await resolveEventsPaths($);
+      state.cachedPaths = await resolveEventsPaths($);
       const sessionId = await $.session.id();
-      activeSessionId = sessionId;
-      stoppedByUser = false;
-      await ensureSessionCursor($, sessionId);
-      if (pollTimer !== undefined) {
-        pollTimer.cancel();
+      state.activeSessionId = sessionId;
+      state.stoppedByUser = false;
+      await ensureSessionCursor($, state, sessionId);
+      if (state.pollTimer !== undefined) {
+        state.pollTimer.cancel();
       }
-      pollTimer = $.clock.every(POLL_INTERVAL_MS, () => {
-        submitUnseenWhileIdle($).catch(() => undefined);
+      state.pollTimer = $.clock.every(POLL_INTERVAL_MS, () => {
+        submitUnseenWhileIdle($, state).catch(() => undefined);
       });
     } catch {
       return started;
@@ -331,43 +354,43 @@ export const register: Register = (on) => {
 
   on("turn.start", async ($, e, next) => {
     if (e.agentId === undefined) {
-      activeTurnId = e.turnId;
+      state.activeTurnId = e.turnId;
     }
     return next(e);
   });
 
   on("turn.complete", async ($, e, next) => {
     const completed = await next(e);
-    if (e.agentId === undefined && activeTurnId === e.turnId) {
-      activeTurnId = undefined;
+    if (e.agentId === undefined && state.activeTurnId === e.turnId) {
+      state.activeTurnId = undefined;
       if (e.isAborted) {
-        stoppedByUser = true;
+        state.stoppedByUser = true;
       } else {
-        scheduleIdleCheck($);
+        scheduleIdleCheck($, state);
       }
     }
     return completed;
   });
 
   on("command.run", async ($, e, next) => {
-    const endedStop = isTypedByUser(e.origin) && stoppedByUser;
+    const endedStop = isTypedByUser(e.origin) && state.stoppedByUser;
     if (endedStop) {
-      stoppedByUser = false;
+      state.stoppedByUser = false;
     }
     try {
       return await next(e);
     } finally {
       if (endedStop) {
-        scheduleIdleCheck($);
+        scheduleIdleCheck($, state);
       }
     }
   });
 
   on("prompt.submit", async ($, e, next) => {
     if (isTypedByUser(e.origin)) {
-      stoppedByUser = false;
+      state.stoppedByUser = false;
     }
-    if (activeSessionId === undefined || submitting) {
+    if (state.activeSessionId === undefined || state.submitting) {
       return next(e);
     }
     let sessionId: string;
@@ -375,12 +398,12 @@ export const register: Register = (on) => {
     let read: UnseenRead | undefined;
     try {
       sessionId = await $.session.id();
-      activeSessionId = sessionId;
-      seenCursor = await ensureSessionCursor($, sessionId);
-      const paths = await getPaths($);
+      state.activeSessionId = sessionId;
+      seenCursor = await ensureSessionCursor($, state, sessionId);
+      const paths = await getPaths($, state);
       const result = await readUnseenBatches($, paths, seenCursor);
       if (result.resetCursor !== undefined) {
-        cursorsBySession.set(sessionId, result.resetCursor);
+        state.cursorsBySession.set(sessionId, result.resetCursor);
         return next(e);
       }
       read = result.read;
@@ -396,7 +419,7 @@ export const register: Register = (on) => {
       context: [...(e.context ?? []), note],
     });
     if (entered.drop === undefined && entered.context?.includes(note) === true) {
-      cursorsBySession.set(sessionId, read.nextCursor);
+      state.cursorsBySession.set(sessionId, read.nextCursor);
       logVisibleLines($, note);
     }
     return entered;
@@ -405,7 +428,7 @@ export const register: Register = (on) => {
   on("tool.call", async ($, e, next) => {
     const called = await next(e);
     if (
-      activeSessionId === undefined ||
+      state.activeSessionId === undefined ||
       e.agentId !== undefined ||
       called.deny !== undefined ||
       next.origin.tier !== "core"
@@ -414,18 +437,18 @@ export const register: Register = (on) => {
     }
     try {
       const sessionId = await $.session.id();
-      activeSessionId = sessionId;
-      const seenCursor = await ensureSessionCursor($, sessionId);
-      const paths = await getPaths($);
+      state.activeSessionId = sessionId;
+      const seenCursor = await ensureSessionCursor($, state, sessionId);
+      const paths = await getPaths($, state);
       const { read, resetCursor } = await readUnseenBatches($, paths, seenCursor);
       if (resetCursor !== undefined) {
-        cursorsBySession.set(sessionId, resetCursor);
+        state.cursorsBySession.set(sessionId, resetCursor);
         return called;
       }
       if (read === undefined) {
         return called;
       }
-      cursorsBySession.set(sessionId, read.nextCursor);
+      state.cursorsBySession.set(sessionId, read.nextCursor);
       const note = formatNotification(read.batches, seenCursor);
       logVisibleLines($, note);
       return {

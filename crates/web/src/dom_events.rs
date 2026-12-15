@@ -9,6 +9,8 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{AddEventListenerOptions, Event, EventTarget, HtmlElement};
 
+use crate::float_convert::float_to_u32;
+
 pub const DARK_SCHEME_QUERY: &str = "(prefers-color-scheme: dark)";
 
 pub struct AttachedEventListener {
@@ -185,35 +187,67 @@ fn arm_dpr_watch(
     *current.borrow_mut() = listener;
 }
 
-const KEYBOARD_OPEN_MIN_INSET_PX: f64 = 120.0;
+const KEYBOARD_OPEN_MIN_INSET_PX: u32 = 120;
 
-pub fn sync_keyboard_inset() {
-    let Some(window) = web_sys::window() else {
-        return;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportMetrics {
+    pub inner_height: f64,
+    pub visual_bottom: f64,
+    pub keyboard_inset_px: u32,
+}
+
+#[must_use]
+pub fn compute_viewport_metrics(
+    inner_height: f64,
+    visual_viewport: Option<(f64, f64)>,
+) -> ViewportMetrics {
+    let inner = (inner_height.is_finite() && inner_height > 0.0).then_some(inner_height);
+    let visual = visual_viewport
+        .filter(|(offset_top, height)| {
+            offset_top.is_finite() && height.is_finite() && *height > 0.0
+        })
+        .map(|(offset_top, height)| (offset_top + height).max(0.0));
+    let visual_bottom = match (inner, visual) {
+        (Some(inner_bottom), Some(visual_edge)) => inner_bottom.min(visual_edge),
+        (Some(bottom), None) | (None, Some(bottom)) => bottom,
+        (None, None) => 0.0,
     };
-    let Some(document) = window.document() else {
-        return;
-    };
-    let inner_h = window
+    let clean_inner = inner.unwrap_or(0.0);
+    let keyboard_inset_px = float_to_u32((clean_inner - visual_bottom).max(0.0).round());
+    ViewportMetrics {
+        inner_height: clean_inner,
+        visual_bottom,
+        keyboard_inset_px,
+    }
+}
+
+fn read_viewport_metrics(window: &web_sys::Window) -> ViewportMetrics {
+    let inner_height = window
         .inner_height()
         .ok()
         .and_then(|val| val.as_f64())
         .unwrap_or(0.0);
-    let inset = window.visual_viewport().map_or(0.0, |viewport| {
-        (inner_h - viewport.height() - viewport.offset_top()).max(0.0)
-    });
+    let visual_viewport = window
+        .visual_viewport()
+        .map(|viewport| (viewport.offset_top(), viewport.height()));
+    compute_viewport_metrics(inner_height, visual_viewport)
+}
 
+fn apply_keyboard_inset(window: &web_sys::Window, metrics: ViewportMetrics) {
+    let Some(document) = window.document() else {
+        return;
+    };
     if let Some(root) = document
         .document_element()
         .and_then(|el| el.dyn_into::<HtmlElement>().ok())
         && let Err(err) = root
             .style()
-            .set_property("--kb-inset", &format!("{inset:.0}px"))
+            .set_property("--kb-inset", &format!("{}px", metrics.keyboard_inset_px))
     {
         leptos::logging::warn!("failed to set --kb-inset: {err:?}");
     }
     if let Some(body) = document.body() {
-        let outcome = if inset > KEYBOARD_OPEN_MIN_INSET_PX {
+        let outcome = if metrics.keyboard_inset_px > KEYBOARD_OPEN_MIN_INSET_PX {
             body.set_attribute("data-kb", "open")
         } else {
             body.remove_attribute("data-kb")
@@ -224,13 +258,52 @@ pub fn sync_keyboard_inset() {
     }
 }
 
-pub fn install_keyboard_inset_observer() {
-    sync_keyboard_inset();
+pub fn sync_keyboard_inset() {
     let Some(window) = web_sys::window() else {
         return;
     };
-    let callback = Rc::new(Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
-        sync_keyboard_inset();
+    let metrics = read_viewport_metrics(&window);
+    apply_keyboard_inset(&window, metrics);
+}
+
+#[derive(Clone, Copy)]
+pub struct ViewportState(ReadSignal<ViewportMetrics>);
+
+impl ViewportState {
+    pub fn track(self) {
+        self.0.track();
+    }
+
+    #[must_use]
+    pub fn try_metrics_untracked(self) -> Option<ViewportMetrics> {
+        self.0.try_get_untracked()
+    }
+}
+
+pub fn install_keyboard_inset_observer() -> ViewportState {
+    let initial = web_sys::window().map_or_else(
+        || compute_viewport_metrics(0.0, None),
+        |window| {
+            let metrics = read_viewport_metrics(&window);
+            apply_keyboard_inset(&window, metrics);
+            metrics
+        },
+    );
+    let (metrics, set_metrics) = signal(initial);
+    let Some(window) = web_sys::window() else {
+        return ViewportState(metrics);
+    };
+    let callback = Rc::new(Closure::<dyn FnMut(Event)>::new(move |_| {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let next = read_viewport_metrics(&window);
+        if let Some(current) = metrics.try_get_untracked()
+            && current != next
+        {
+            apply_keyboard_inset(&window, next);
+            set_metrics.set(next);
+        }
     }));
     let mut listeners = Vec::new();
     let window_target: EventTarget = window.clone().into();
@@ -249,4 +322,133 @@ pub fn install_keyboard_inset_observer() {
     }
     let handle = StoredValue::new_local(listeners);
     on_cleanup(move || handle.update_value(Vec::clear));
+    ViewportState(metrics)
+}
+
+#[derive(Default)]
+pub struct PendingAnimationFrame {
+    handle: Rc<Cell<Option<AnimationFrameRequestHandle>>>,
+}
+
+impl PendingAnimationFrame {
+    pub fn cancel(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.cancel();
+        }
+    }
+
+    pub fn schedule(&mut self, label: &'static str, run: impl FnOnce() + 'static) {
+        self.cancel();
+        let slot = Rc::clone(&self.handle);
+        match request_animation_frame_with_handle(move || {
+            if slot.take().is_none() {
+                return;
+            }
+            run();
+        }) {
+            Ok(handle) => {
+                self.handle.set(Some(handle));
+            }
+            Err(err) => {
+                leptos::logging::warn!("{label} animation frame request failed: {err:?}");
+            }
+        }
+    }
+}
+
+impl Drop for PendingAnimationFrame {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ViewportMetrics, compute_viewport_metrics};
+
+    #[test]
+    fn guards_nan_infinity_zero_and_negative_inputs() {
+        let zeroed = ViewportMetrics {
+            inner_height: 0.0,
+            visual_bottom: 0.0,
+            keyboard_inset_px: 0,
+        };
+        assert_eq!(compute_viewport_metrics(f64::NAN, None), zeroed);
+        assert_eq!(
+            compute_viewport_metrics(f64::INFINITY, Some((0.0, f64::INFINITY))),
+            zeroed
+        );
+        assert_eq!(compute_viewport_metrics(-100.0, Some((0.0, -50.0))), zeroed);
+        assert_eq!(
+            compute_viewport_metrics(0.0, Some((0.0, 500.0))),
+            ViewportMetrics {
+                inner_height: 0.0,
+                visual_bottom: 500.0,
+                keyboard_inset_px: 0,
+            }
+        );
+        assert_eq!(
+            compute_viewport_metrics(844.0, Some((f64::NAN, 500.0))),
+            ViewportMetrics {
+                inner_height: 844.0,
+                visual_bottom: 844.0,
+                keyboard_inset_px: 0,
+            }
+        );
+        assert_eq!(
+            compute_viewport_metrics(844.0, Some((0.0, 0.0))),
+            ViewportMetrics {
+                inner_height: 844.0,
+                visual_bottom: 844.0,
+                keyboard_inset_px: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn computes_keyboard_open_closed_and_scrolled_viewport_metrics() {
+        let closed = compute_viewport_metrics(844.0, Some((0.0, 844.0)));
+        assert_eq!(
+            closed,
+            ViewportMetrics {
+                inner_height: 844.0,
+                visual_bottom: 844.0,
+                keyboard_inset_px: 0,
+            }
+        );
+
+        let open = compute_viewport_metrics(844.0, Some((0.0, 460.0)));
+        assert_eq!(
+            open,
+            ViewportMetrics {
+                inner_height: 844.0,
+                visual_bottom: 460.0,
+                keyboard_inset_px: 384,
+            }
+        );
+        assert_ne!(closed, open);
+
+        let scrolled_open = compute_viewport_metrics(844.0, Some((40.0, 500.0)));
+        assert_eq!(
+            scrolled_open,
+            ViewportMetrics {
+                inner_height: 844.0,
+                visual_bottom: 540.0,
+                keyboard_inset_px: 304,
+            }
+        );
+
+        let overscrolled_closed = compute_viewport_metrics(844.0, Some((400.0, 500.0)));
+        assert_eq!(overscrolled_closed, closed);
+
+        let without_visual_viewport = compute_viewport_metrics(800.0, None);
+        assert_eq!(
+            without_visual_viewport,
+            ViewportMetrics {
+                inner_height: 800.0,
+                visual_bottom: 800.0,
+                keyboard_inset_px: 0,
+            }
+        );
+    }
 }

@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 
 use beamshift_contracts::{ProjectRecord, ProjectWorktreeRecord, VmCatalogResponse};
-use leptos::ev;
 use leptos::html;
 use leptos::prelude::*;
 use web_sys::KeyboardEvent;
 
 use crate::board_draft_modal::focus_element;
+use crate::dom_events::{PendingAnimationFrame, ViewportState};
 use crate::harness_consent::HarnessConsentCtx;
 use crate::sessions::{SessionEntry, SessionOwner, SessionRequest};
 use crate::shell::PopoverKind;
@@ -91,6 +91,7 @@ pub struct SwitcherCtx {
     pub pane: RwSignal<PaneView>,
     pub dialog: RwSignal<Option<SwitcherDialog>>,
     pub budget: RwSignal<RowBudget>,
+    pub viewport: ViewportState,
     pub select_project: Callback<String>,
     pub select_session: Callback<SessionEntry>,
     pub open_session: Callback<SessionRequest>,
@@ -162,35 +163,7 @@ pub fn Switcher(ctx: SwitcherCtx, placement: &'static str) -> impl IntoView {
     let root = NodeRef::<html::Section>::new();
     let consent = use_context::<HarnessConsentCtx>();
 
-    let fit_to_viewport = move || {
-        if let Some(element) = root.try_get_untracked().flatten() {
-            let fits_main = ctx
-                .pane
-                .with_untracked(|view| view.pane == SwitcherPane::Main);
-            budget::fit_switcher(&element, fits_main, ctx);
-        }
-    };
-
-    let _refit = Effect::new(move |_| {
-        ctx.pane.track();
-        ctx.projects.track();
-        ctx.sessions.track();
-        request_animation_frame(fit_to_viewport);
-    });
-
-    let resize = window_event_listener(ev::resize, move |_| fit_to_viewport());
-    on_cleanup(move || resize.remove());
-
-    let _focus = Effect::new(move |_| {
-        ctx.pane.track();
-        request_animation_frame(move || {
-            if let Some(element) = root.try_get_untracked().flatten()
-                && budget::is_rendered(&element)
-            {
-                focus_pane_start(&element);
-            }
-        });
-    });
+    setup_switcher_effects(root, ctx);
 
     let aria_label = move || match ctx.pane.with(|view| view.pane.clone()) {
         SwitcherPane::Main => "Projects and sessions",
@@ -233,6 +206,69 @@ pub fn Switcher(ctx: SwitcherCtx, placement: &'static str) -> impl IntoView {
             }}
         </section>
     }
+}
+
+fn setup_switcher_effects(root: NodeRef<html::Section>, ctx: SwitcherCtx) {
+    let refit_frame = StoredValue::new_local(PendingAnimationFrame::default());
+    let focus_frame = StoredValue::new_local(PendingAnimationFrame::default());
+
+    let schedule_refit = move || {
+        if refit_frame.is_disposed() {
+            return;
+        }
+        refit_frame.update_value(|frame| {
+            frame.schedule("switcher refit", move || {
+                let Some(element) = root.try_get_untracked().flatten() else {
+                    return;
+                };
+                let Some(fits_main) = ctx
+                    .pane
+                    .try_with_untracked(|view| view.pane == SwitcherPane::Main)
+                else {
+                    return;
+                };
+                budget::fit_switcher(&element, fits_main, ctx);
+            });
+        });
+    };
+
+    let floor_observer = StoredValue::new_local(budget::FloorResizeObserver::new(schedule_refit));
+
+    let refit = Effect::new(move |_| {
+        ctx.pane.track();
+        ctx.projects.track();
+        ctx.sessions.track();
+        ctx.viewport.track();
+        if !floor_observer.is_disposed() {
+            floor_observer.with_value(|observer| {
+                if let Some(observer) = observer {
+                    observer.sync_targets();
+                }
+            });
+        }
+        schedule_refit();
+    });
+
+    let focus = Effect::new(move |_| {
+        ctx.pane.track();
+        if focus_frame.is_disposed() {
+            return;
+        }
+        focus_frame.update_value(|frame| {
+            frame.schedule("switcher focus", move || {
+                if let Some(element) = root.try_get_untracked().flatten()
+                    && budget::is_rendered(&element)
+                {
+                    focus_pane_start(&element);
+                }
+            });
+        });
+    });
+
+    on_cleanup(move || {
+        refit.stop();
+        focus.stop();
+    });
 }
 
 fn focus_pane_start(root: &web_sys::HtmlElement) {

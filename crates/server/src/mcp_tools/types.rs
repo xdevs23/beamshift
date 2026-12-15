@@ -5,12 +5,16 @@ use beamshift_core::board::{
 };
 use beamshift_core::board_comment::{TaskComment, TaskCommentId};
 use beamshift_core::board_draft::{BoardDraft, DraftKind};
+use beamshift_core::board_event::BoardChangesPage;
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
 use beamshift_core::board_request::TaskRequest;
 use beamshift_core::mcp_auth::McpPrincipal;
 use beamshift_core::task_snippet::TaskSnippet;
+use beamshift_guest_wire::{BoardChangesStatusWire, BoardNotificationEvent};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+
+use crate::board_events_api::{MAX_CHANGES_LIMIT, board_event_to_wire, changes_status_to_wire};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +97,15 @@ pub(crate) struct GetOverviewArgs {
     pub status: Option<String>,
     pub track: Option<String>,
     pub milestone_id: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GetChangesArgs {
+    pub after_cursor: Option<i64>,
+    pub limit: Option<usize>,
+    pub task_id: Option<i64>,
+    pub exclude_self: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -221,8 +234,40 @@ pub(crate) struct OverviewTaskOutput {
 
 #[derive(Serialize)]
 pub(crate) struct OverviewOutput {
+    pub latest_cursor: i64,
     pub milestones: Vec<MilestoneOutput>,
     pub tasks: Vec<OverviewTaskOutput>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct BoardChangesOutput {
+    pub status: BoardChangesStatusWire,
+    pub from_cursor: Option<i64>,
+    pub next_cursor: i64,
+    pub latest_cursor: i64,
+    pub returned_count: usize,
+    pub has_more: bool,
+    pub remaining_count: usize,
+    pub filtered_out_count: usize,
+    pub summary: String,
+    pub events: Vec<BoardNotificationEvent>,
+}
+
+impl From<&BoardChangesPage> for BoardChangesOutput {
+    fn from(page: &BoardChangesPage) -> Self {
+        Self {
+            status: changes_status_to_wire(page.status),
+            from_cursor: page.from_cursor,
+            next_cursor: page.next_cursor,
+            latest_cursor: page.latest_cursor,
+            returned_count: page.returned_count,
+            has_more: page.has_more,
+            remaining_count: page.remaining_count,
+            filtered_out_count: page.filtered_out_count,
+            summary: page.summary.clone(),
+            events: page.events.iter().map(board_event_to_wire).collect(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -510,6 +555,19 @@ pub(crate) fn schema_get_overview() -> Value {
                 "enum": overview_track_names()
             },
             "milestone_id": { "type": "integer" }
+        },
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_get_changes() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "after_cursor": { "type": "integer" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": MAX_CHANGES_LIMIT },
+            "task_id": { "type": "integer" },
+            "exclude_self": { "type": "boolean" }
         },
         "additionalProperties": false
     })

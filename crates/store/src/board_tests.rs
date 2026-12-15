@@ -11,6 +11,7 @@ use beamshift_core::board::{
 };
 use beamshift_core::board_comment::NewTaskComment;
 use beamshift_core::board_draft::{DraftKind, NewBoardDraft};
+use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
@@ -89,6 +90,10 @@ fn new_subtask(project_id: &ProjectId, parent_id: TaskId, title: &str) -> NewTas
         status: None,
         track: TaskTrack::Manual,
     }
+}
+
+fn create_user_task(store: &SqliteStore, input: &NewTask) -> Result<Task, StoreError> {
+    store.create_task(input, &BoardEventActor::user())
 }
 
 fn set_status(store: &SqliteStore, id: TaskId, status: TaskStatus) -> Result<Task, StoreError> {
@@ -208,7 +213,7 @@ fn migration_20_upgrades_pre_v20_subtasks_and_enforces_constraints() -> Result<(
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(20));
+    assert_eq!(status.schema_version, SchemaVersion::new(21));
     assert!(status.foreign_keys_enabled);
 
     let board = store.load_board(&ProjectId::new("proj-m20"))?;
@@ -236,11 +241,10 @@ fn migration_20_upgrades_pre_v20_subtasks_and_enforces_constraints() -> Result<(
         assert_eq!(task.paused_by_parent, expected_paused);
     }
 
-    let next_task = store.create_task(&new_top_task(
-        &ProjectId::new("proj-m20"),
-        "After upgrade",
-        None,
-    ))?;
+    let next_task = create_user_task(
+        &store,
+        &new_top_task(&ProjectId::new("proj-m20"), "After upgrade", None),
+    )?;
     assert!(next_task.id.as_i64() > 31);
 
     let raw_conn = Connection::open(&db_path)?;
@@ -277,8 +281,8 @@ fn derived_status_pause_resume_and_dashboard_counts() -> Result<(), Box<dyn Erro
     let store = SqliteStore::open(&dir.path)?;
     let project_id = create_project(&store, "proj-derived")?;
 
-    let parent = store.create_task(&new_top_task(&project_id, "Parent", None))?;
-    let sub_a = store.create_task(&new_subtask(&project_id, parent.id, "Sub A"))?;
+    let parent = create_user_task(&store, &new_top_task(&project_id, "Parent", None))?;
+    let sub_a = create_user_task(&store, &new_subtask(&project_id, parent.id, "Sub A"))?;
     assert_eq!(sub_a.status, TaskStatus::Recorded);
     assert_eq!(sub_a.stored_status, None);
 
@@ -299,17 +303,17 @@ fn derived_status_pause_resume_and_dashboard_counts() -> Result<(), Box<dyn Erro
         set_status(&store, sub_a.id, TaskStatus::InProgress)?.status,
         TaskStatus::InProgress
     );
-    let sub_b = store.create_task(&new_subtask(&project_id, parent.id, "Sub B"))?;
+    let sub_b = create_user_task(&store, &new_subtask(&project_id, parent.id, "Sub B"))?;
     assert_eq!(
         set_status(&store, sub_b.id, TaskStatus::InReview)?.status,
         TaskStatus::InReview
     );
-    let sub_c = store.create_task(&new_subtask(&project_id, parent.id, "Sub C"))?;
+    let sub_c = create_user_task(&store, &new_subtask(&project_id, parent.id, "Sub C"))?;
     assert_eq!(
         set_status(&store, sub_c.id, TaskStatus::Done)?.status,
         TaskStatus::Done
     );
-    let sub_d = store.create_task(&new_subtask(&project_id, parent.id, "Sub D"))?;
+    let sub_d = create_user_task(&store, &new_subtask(&project_id, parent.id, "Sub D"))?;
 
     let active_dashboard = store.load_dashboard_data()?;
     assert_eq!(active_dashboard.board_in_progress, 2);
@@ -371,18 +375,20 @@ fn subtask_transition_guards_block_invalid_initial_and_parent_states() -> Result
     let store = SqliteStore::open(&dir.path)?;
     let project_id = create_project(&store, "proj-sub-guards")?;
 
-    let parent = store.create_task(&new_top_task(
-        &project_id,
-        "Parent",
-        Some(TaskStatus::Recorded),
-    ))?;
-    let sub = store.create_task(&new_subtask(&project_id, parent.id, "Sub"))?;
+    let parent = create_user_task(
+        &store,
+        &new_top_task(&project_id, "Parent", Some(TaskStatus::Recorded)),
+    )?;
+    let sub = create_user_task(&store, &new_subtask(&project_id, parent.id, "Sub"))?;
 
     assert!(matches!(
-        store.create_task(&NewTask {
-            status: Some(TaskStatus::InProgress),
-            ..new_subtask(&project_id, parent.id, "Bad initial")
-        }),
+        create_user_task(
+            &store,
+            &NewTask {
+                status: Some(TaskStatus::InProgress),
+                ..new_subtask(&project_id, parent.id, "Bad initial")
+            }
+        ),
         Err(StoreError::BoardTransition(
             BoardTransitionError::SubtaskInitialStatusNotAllowed {
                 status: TaskStatus::InProgress
@@ -435,13 +441,12 @@ fn parent_transition_guards_block_ready_with_work_and_incomplete_completion()
     let store = SqliteStore::open(&dir.path)?;
     let project_id = create_project(&store, "proj-parent-guards")?;
 
-    let parent = store.create_task(&new_top_task(
-        &project_id,
-        "Parent",
-        Some(TaskStatus::InProgress),
-    ))?;
-    let sub1 = store.create_task(&new_subtask(&project_id, parent.id, "Sub 1"))?;
-    let sub2 = store.create_task(&new_subtask(&project_id, parent.id, "Sub 2"))?;
+    let parent = create_user_task(
+        &store,
+        &new_top_task(&project_id, "Parent", Some(TaskStatus::InProgress)),
+    )?;
+    let sub1 = create_user_task(&store, &new_subtask(&project_id, parent.id, "Sub 1"))?;
+    let sub2 = create_user_task(&store, &new_subtask(&project_id, parent.id, "Sub 2"))?;
     assert_eq!(
         set_status(&store, sub1.id, TaskStatus::InProgress)?.status,
         TaskStatus::InProgress
@@ -492,7 +497,7 @@ fn parent_transition_guards_block_ready_with_work_and_incomplete_completion()
         TaskStatus::InReview
     );
     assert!(matches!(
-        store.create_task(&new_subtask(&project_id, parent.id, "Late")),
+        create_user_task(&store, &new_subtask(&project_id, parent.id, "Late")),
         Err(StoreError::BoardTransition(
             BoardTransitionError::CannotCreateSubtaskUnderParentStatus {
                 parent_status: TaskStatus::InReview,
@@ -515,7 +520,7 @@ fn parent_transition_guards_block_ready_with_work_and_incomplete_completion()
         TaskStatus::Done
     );
     assert!(matches!(
-        store.create_task(&new_subtask(&project_id, parent.id, "After done")),
+        create_user_task(&store, &new_subtask(&project_id, parent.id, "After done")),
         Err(StoreError::BoardTransition(
             BoardTransitionError::CannotCreateSubtaskUnderParentStatus {
                 parent_status: TaskStatus::Done,
@@ -534,12 +539,11 @@ fn promote_leaves_stored_status_untouched_for_untouched_and_paused_subtasks()
     let store = SqliteStore::open(&dir.path)?;
     let project_id = create_project(&store, "proj-promote")?;
 
-    let parent = store.create_task(&new_top_task(
-        &project_id,
-        "Active Parent",
-        Some(TaskStatus::InProgress),
-    ))?;
-    let untouched = store.create_task(&new_subtask(&project_id, parent.id, "Untouched"))?;
+    let parent = create_user_task(
+        &store,
+        &new_top_task(&project_id, "Active Parent", Some(TaskStatus::InProgress)),
+    )?;
+    let untouched = create_user_task(&store, &new_subtask(&project_id, parent.id, "Untouched"))?;
     assert_eq!(untouched.status, TaskStatus::Ready);
     assert_eq!(untouched.stored_status, None);
 
@@ -558,7 +562,7 @@ fn promote_leaves_stored_status_untouched_for_untouched_and_paused_subtasks()
     assert_eq!(redemoted.stored_status, None);
     assert_eq!(redemoted.status, TaskStatus::Ready);
 
-    let worked = store.create_task(&new_subtask(&project_id, parent.id, "Worked"))?;
+    let worked = create_user_task(&store, &new_subtask(&project_id, parent.id, "Worked"))?;
     assert_eq!(
         set_status(&store, worked.id, TaskStatus::InProgress)?.status,
         TaskStatus::InProgress
@@ -587,31 +591,26 @@ fn demote_validates_parent_status_and_normalizes_backing_status() -> Result<(), 
     let store = SqliteStore::open(&dir.path)?;
     let project_id = create_project(&store, "proj-demote")?;
 
-    let recorded_parent = store.create_task(&new_top_task(
-        &project_id,
-        "Recorded Parent",
-        Some(TaskStatus::Recorded),
-    ))?;
-    let ready_parent = store.create_task(&new_top_task(
-        &project_id,
-        "Ready Parent",
-        Some(TaskStatus::Ready),
-    ))?;
-    let done_parent = store.create_task(&new_top_task(
-        &project_id,
-        "Done Parent",
-        Some(TaskStatus::Done),
-    ))?;
-    let active_top = store.create_task(&new_top_task(
-        &project_id,
-        "Active Top",
-        Some(TaskStatus::InProgress),
-    ))?;
-    let recorded_top = store.create_task(&new_top_task(
-        &project_id,
-        "Recorded Top",
-        Some(TaskStatus::Recorded),
-    ))?;
+    let recorded_parent = create_user_task(
+        &store,
+        &new_top_task(&project_id, "Recorded Parent", Some(TaskStatus::Recorded)),
+    )?;
+    let ready_parent = create_user_task(
+        &store,
+        &new_top_task(&project_id, "Ready Parent", Some(TaskStatus::Ready)),
+    )?;
+    let done_parent = create_user_task(
+        &store,
+        &new_top_task(&project_id, "Done Parent", Some(TaskStatus::Done)),
+    )?;
+    let active_top = create_user_task(
+        &store,
+        &new_top_task(&project_id, "Active Top", Some(TaskStatus::InProgress)),
+    )?;
+    let recorded_top = create_user_task(
+        &store,
+        &new_top_task(&project_id, "Recorded Top", Some(TaskStatus::Recorded)),
+    )?;
 
     assert!(matches!(
         set_parent(&store, active_top.id, FieldPatch::Set(ready_parent.id)),
@@ -672,17 +671,16 @@ fn guarded_draft_rejects_done_subtask_paused_under_recorded_parent() -> Result<(
     let store = SqliteStore::open(&dir.path)?;
     let project_id = create_project(&store, "proj-paused-draft")?;
 
-    let parent = store.create_task(&new_top_task(
-        &project_id,
-        "Parent",
-        Some(TaskStatus::InProgress),
-    ))?;
-    let done_sub = store.create_task(&new_subtask(&project_id, parent.id, "Done Sub"))?;
+    let parent = create_user_task(
+        &store,
+        &new_top_task(&project_id, "Parent", Some(TaskStatus::InProgress)),
+    )?;
+    let done_sub = create_user_task(&store, &new_subtask(&project_id, parent.id, "Done Sub"))?;
     assert_eq!(
         set_status(&store, done_sub.id, TaskStatus::Done)?.status,
         TaskStatus::Done
     );
-    let active_sub = store.create_task(&new_subtask(&project_id, parent.id, "Active Sub"))?;
+    let active_sub = create_user_task(&store, &new_subtask(&project_id, parent.id, "Active Sub"))?;
     assert_eq!(
         set_status(&store, active_sub.id, TaskStatus::InProgress)?.status,
         TaskStatus::InProgress

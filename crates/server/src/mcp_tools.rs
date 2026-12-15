@@ -30,14 +30,19 @@ use serde_json::{Map, Value};
 use tokio::task;
 use tracing::error;
 
+use crate::board_events_api::{
+    ChangesQuery, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT, query_board_changes_page,
+};
+
 use types::{
-    AddCommentArgs, AddEvidenceArgs, CommentOutput, CreateMilestoneArgs, CreateRequestArgs,
-    CreateTaskArgs, DraftOutput, EvidenceOutput, GetOverviewArgs, GetTaskArgs, MilestoneOutput,
-    MoveTaskStatusArgs, OverviewOutput, OverviewTaskOutput, RelationOutput, RequestOutput,
-    SnippetOutput, SubtaskOutput, TaskDetailOutput, TaskMutationOutput, UpdateMilestoneArgs,
-    UpdateTaskArgs, schema_add_comment, schema_add_evidence, schema_attach_draft,
-    schema_create_milestone, schema_create_request, schema_create_task, schema_get_overview,
-    schema_get_task, schema_move_task_status, schema_update_milestone, schema_update_task,
+    AddCommentArgs, AddEvidenceArgs, BoardChangesOutput, CommentOutput, CreateMilestoneArgs,
+    CreateRequestArgs, CreateTaskArgs, DraftOutput, EvidenceOutput, GetChangesArgs,
+    GetOverviewArgs, GetTaskArgs, MilestoneOutput, MoveTaskStatusArgs, OverviewOutput,
+    OverviewTaskOutput, RelationOutput, RequestOutput, SnippetOutput, SubtaskOutput,
+    TaskDetailOutput, TaskMutationOutput, UpdateMilestoneArgs, UpdateTaskArgs, schema_add_comment,
+    schema_add_evidence, schema_attach_draft, schema_create_milestone, schema_create_request,
+    schema_create_task, schema_get_changes, schema_get_overview, schema_get_task,
+    schema_move_task_status, schema_update_milestone, schema_update_task,
 };
 pub use types::{CallToolResult, ToolDefinition};
 
@@ -49,6 +54,7 @@ pub enum ToolInvocation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BoardTool {
     GetOverview,
+    GetChanges,
     GetTask,
     CreateTask,
     UpdateTask,
@@ -73,7 +79,13 @@ impl BoardTool {
         BoardToolSpec {
             tool: Self::GetOverview,
             name: "board_get_overview",
-            description: "List project milestones and tasks with summary counts.",
+            description: "List project milestones and tasks with summary counts and the latest event cursor.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::GetChanges,
+            name: "board_get_changes",
+            description: "Poll project board changes since a cursor with explicit status (bootstrap, up_to_date, changes_available, filtered_empty).",
             reply_only_description: None,
         },
         BoardToolSpec {
@@ -143,16 +155,17 @@ impl BoardTool {
     fn spec(self) -> &'static BoardToolSpec {
         match self {
             Self::GetOverview => &Self::SPECS[0],
-            Self::GetTask => &Self::SPECS[1],
-            Self::CreateTask => &Self::SPECS[2],
-            Self::UpdateTask => &Self::SPECS[3],
-            Self::MoveTaskStatus => &Self::SPECS[4],
-            Self::AddComment => &Self::SPECS[5],
-            Self::AddEvidence => &Self::SPECS[6],
-            Self::CreateRequest => &Self::SPECS[7],
-            Self::AttachDraft => &Self::SPECS[8],
-            Self::CreateMilestone => &Self::SPECS[9],
-            Self::UpdateMilestone => &Self::SPECS[10],
+            Self::GetChanges => &Self::SPECS[1],
+            Self::GetTask => &Self::SPECS[2],
+            Self::CreateTask => &Self::SPECS[3],
+            Self::UpdateTask => &Self::SPECS[4],
+            Self::MoveTaskStatus => &Self::SPECS[5],
+            Self::AddComment => &Self::SPECS[6],
+            Self::AddEvidence => &Self::SPECS[7],
+            Self::CreateRequest => &Self::SPECS[8],
+            Self::AttachDraft => &Self::SPECS[9],
+            Self::CreateMilestone => &Self::SPECS[10],
+            Self::UpdateMilestone => &Self::SPECS[11],
         }
     }
 
@@ -166,7 +179,9 @@ impl BoardTool {
                 principal.has_permission(McpPermission::BoardTasksRead)
                     && principal.has_permission(McpPermission::BoardMilestonesRead)
             }
-            Self::GetTask => principal.has_permission(McpPermission::BoardTasksRead),
+            Self::GetChanges | Self::GetTask => {
+                principal.has_permission(McpPermission::BoardTasksRead)
+            }
             Self::CreateTask => principal.has_permission(McpPermission::BoardTasksCreate),
             Self::UpdateTask => {
                 principal.has_permission(McpPermission::BoardTasksEditFields)
@@ -199,6 +214,7 @@ impl BoardTool {
         };
         let input_schema = match self {
             Self::GetOverview => schema_get_overview(),
+            Self::GetChanges => schema_get_changes(),
             Self::GetTask => schema_get_task(),
             Self::CreateTask => schema_create_task(principal),
             Self::UpdateTask => schema_update_task(principal),
@@ -443,6 +459,7 @@ pub async fn call_tool(
     }
     let outcome = match tool {
         BoardTool::GetOverview => handle_get_overview(store, principal, arguments).await,
+        BoardTool::GetChanges => handle_get_changes(store, principal, arguments).await,
         BoardTool::GetTask => handle_get_task(store, principal, arguments).await,
         BoardTool::CreateTask => handle_create_task(store, principal, arguments).await,
         BoardTool::UpdateTask => handle_update_task(store, principal, arguments).await,
@@ -481,6 +498,7 @@ async fn handle_get_overview(
     let store = Arc::clone(store);
     let project_id = principal.project_id.clone();
     let board = run_store(move || store.load_board(&project_id)).await?;
+    let latest_cursor = board.latest_cursor;
     let keys = compute_task_keys(&board.tasks);
     let counts = compute_task_counts(&board, principal);
 
@@ -519,7 +537,44 @@ async fn handle_get_overview(
         })
         .collect();
 
-    encode_json_result(&OverviewOutput { milestones, tasks })
+    encode_json_result(&OverviewOutput {
+        latest_cursor,
+        milestones,
+        tasks,
+    })
+}
+
+async fn handle_get_changes(
+    store: &Arc<SqliteStore>,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    require_permission(principal, McpPermission::BoardTasksRead)?;
+    let args: GetChangesArgs = parse_args(arguments)?;
+    let limit = args
+        .limit
+        .unwrap_or(DEFAULT_CHANGES_LIMIT)
+        .clamp(1, MAX_CHANGES_LIMIT);
+    let filter_task_id = args.task_id.map(TaskId::new);
+    let exclude_self = args.exclude_self.unwrap_or(false);
+
+    let store = Arc::clone(store);
+    let principal = principal.clone();
+    let page = run_store(move || {
+        query_board_changes_page(
+            &store,
+            &ChangesQuery {
+                principal: &principal,
+                after_cursor: args.after_cursor,
+                limit,
+                filter_task_id,
+                exclude_self,
+            },
+        )
+    })
+    .await?;
+
+    encode_json_result(&BoardChangesOutput::from(&page))
 }
 
 fn build_subtask_output(child: &Task, keys: &HashMap<TaskId, String>) -> SubtaskOutput {
@@ -688,8 +743,9 @@ async fn handle_create_task(
         track,
     };
     let store = Arc::clone(store);
+    let actor = principal.event_actor();
     let (created, rank) = run_store(move || {
-        let task = store.create_task(&input)?;
+        let task = store.create_task(&input, &actor)?;
         let rank = match task.parent_task_id {
             Some(parent_id) => store.subtask_rank(parent_id, task.id)?,
             None => None,
@@ -902,7 +958,8 @@ async fn handle_create_milestone(
         description,
     };
     let store = Arc::clone(store);
-    let created = run_store(move || store.create_milestone(&input)).await?;
+    let actor = principal.event_actor();
+    let created = run_store(move || store.create_milestone(&input, &actor)).await?;
 
     encode_json_result(&MilestoneOutput::from(&created))
 }
@@ -933,9 +990,11 @@ async fn handle_update_milestone(
     let expected_project = principal.project_id.clone();
     let patch = MilestonePatch { title, description };
     let store = Arc::clone(store);
-    let updated =
-        run_store(move || store.update_milestone(milestone_id, Some(&expected_project), &patch))
-            .await?;
+    let actor = principal.event_actor();
+    let updated = run_store(move || {
+        store.update_milestone(milestone_id, Some(&expected_project), &patch, &actor)
+    })
+    .await?;
 
     encode_json_result(&MilestoneOutput::from(&updated))
 }

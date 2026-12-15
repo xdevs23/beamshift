@@ -20,6 +20,7 @@ use beamshift_core::board_draft::{
     BoardDraft, BoardDraftRejection, DraftDecision, DraftDecisionAction, DraftId, DraftKind,
     DraftStatus, DraftTarget, NewBoardDraft,
 };
+use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::project::{ProjectSourceKind, ProjectStore};
 use beamshift_store::SqliteStore;
 use tokio::task;
@@ -244,10 +245,12 @@ async fn create_draft(
     let input = NewBoardDraft::new(kind, &payload.title, &payload.file_path, &payload.author)
         .map_err(rejected_draft)?;
     let store = Arc::clone(&context.store);
-    let created = task::spawn_blocking(move || store.create_board_draft(target, &input))
-        .await
-        .map_err(|err| storage_task_failed(&err))?
-        .map_err(|err| BoardApiError::from_store(&err))?;
+    let created = task::spawn_blocking(move || {
+        store.create_board_draft(target, &input, &BoardEventActor::user())
+    })
+    .await
+    .map_err(|err| storage_task_failed(&err))?
+    .map_err(|err| BoardApiError::from_store(&err))?;
 
     Ok((StatusCode::CREATED, Json(board_draft_to_record(created))))
 }

@@ -10,6 +10,7 @@ mod auth;
 mod board_api;
 mod board_comments_api;
 mod board_drafts_api;
+mod board_events_api;
 mod board_relations_api;
 mod board_requests_api;
 mod board_snippets_api;

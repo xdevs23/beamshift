@@ -40,7 +40,10 @@ Transition rules:
 
 Role permissions:
 - Top-level tasks move between `ready`, `in_progress`, and `in_review` via MCP; only the user marks top-level tasks `done`.
-- Subtasks can be marked `done` (or reopened while their parent is `in_progress`) by the Project Manager, manual sessions, and the user, so completed parents can move to `in_review`. Orchestrated agents move subtasks up to `in_review`.";
+- Subtasks can be marked `done` (or reopened while their parent is `in_progress`) by the Project Manager, manual sessions, and the user, so completed parents can move to `in_review`. Orchestrated agents move subtasks up to `in_review`.
+
+Change polling:
+- Use `board_get_changes` with `after_cursor` (from `board_get_overview.latest_cursor` or a prior `next_cursor`) to poll updates; check `status` (`bootstrap`, `up_to_date`, `changes_available`, `filtered_empty`) so empty events are never misread.";
 
 const JSONRPC_PARSE_ERROR: i32 = -32700;
 const JSONRPC_INVALID_REQUEST: i32 = -32600;
@@ -236,7 +239,7 @@ pub async fn handle_post(
     }
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(
@@ -263,7 +266,7 @@ fn negotiate_protocol_version(requested: &str) -> &'static str {
         .unwrap_or(DEFAULT_PROTOCOL_VERSION)
 }
 
-fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
     let (scheme, rest) = raw.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {

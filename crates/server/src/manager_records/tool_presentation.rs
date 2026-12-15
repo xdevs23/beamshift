@@ -464,7 +464,9 @@ fn classify_tool(
 ) -> ManagerToolKind {
     if let Some(tool) = board_tool {
         return match tool {
-            BoardTool::GetOverview | BoardTool::GetTask => ManagerToolKind::BoardRead,
+            BoardTool::GetOverview | BoardTool::GetChanges | BoardTool::GetTask => {
+                ManagerToolKind::BoardRead
+            }
             BoardTool::CreateTask
             | BoardTool::UpdateTask
             | BoardTool::MoveTaskStatus
@@ -777,7 +779,7 @@ fn build_milestone_label(
         (Some(BoardTool::AttachDraft), _) => String::from("Attached draft"),
         (Some(BoardTool::CreateMilestone), _) => String::from("Created milestone"),
         (Some(BoardTool::UpdateMilestone), _) => String::from("Updated milestone"),
-        (Some(BoardTool::GetOverview | BoardTool::GetTask) | None, _) => {
+        (Some(BoardTool::GetOverview | BoardTool::GetChanges | BoardTool::GetTask) | None, _) => {
             humanize_tool_name(canonical)
         }
     }
@@ -802,6 +804,8 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
             match (ctx.board_tool, display_task_key(ctx.task_key, ctx.task_id)) {
                 (Some(BoardTool::GetTask), Some(key)) => format!("Task {key}"),
                 (Some(BoardTool::GetTask), None) => String::from("Board task"),
+                (Some(BoardTool::GetChanges), Some(key)) => format!("Board changes · {key}"),
+                (Some(BoardTool::GetChanges), None) => String::from("Board changes"),
                 _ => match ctx.status_label {
                     Some(status) => format!("Board overview · {status}"),
                     None => String::from("Board overview"),

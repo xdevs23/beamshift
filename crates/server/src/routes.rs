@@ -13,8 +13,8 @@ use beamshift_core::store::Database;
 use beamshift_daemon_protocol::client::DaemonClient;
 use beamshift_guest_wire::{
     CLIPBOARD_API_PREFIX, CLIPBOARD_CLEAR_SUBPATH, CLIPBOARD_COPY_SUBPATH, CLIPBOARD_PASTE_SUBPATH,
-    CLIPBOARD_TYPES_SUBPATH, MCP_API_PATH, VM_FILES_API_PREFIX, VM_FILES_DONE_SUBPATH,
-    VM_FILES_POLL_SUBPATH, VM_FILES_RECEIVE_SUBPATH, VM_FILES_STAT_SUBPATH,
+    CLIPBOARD_TYPES_SUBPATH, MCP_API_PATH, MCP_BOARD_EVENTS_API_PATH, VM_FILES_API_PREFIX,
+    VM_FILES_DONE_SUBPATH, VM_FILES_POLL_SUBPATH, VM_FILES_RECEIVE_SUBPATH, VM_FILES_STAT_SUBPATH,
     VM_FILES_STREAM_SUBPATH, VM_FILES_TELEMETRY_SUBPATH,
 };
 use beamshift_store::SqliteStore;
@@ -32,6 +32,7 @@ use crate::auth;
 use crate::board_api;
 use crate::board_comments_api;
 use crate::board_drafts_api;
+use crate::board_events_api;
 use crate::board_relations_api;
 use crate::board_requests_api;
 use crate::board_snippets_api;
@@ -268,6 +269,10 @@ fn vm_bridge_routes() -> Router<Arc<ServerContext>> {
         .route(
             MCP_API_PATH,
             post(mcp_server::handle_post).get(mcp_server::method_not_allowed),
+        )
+        .route(
+            MCP_BOARD_EVENTS_API_PATH,
+            get(board_events_api::get_board_events),
         )
 }
 

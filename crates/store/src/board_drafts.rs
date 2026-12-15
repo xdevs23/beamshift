@@ -6,10 +6,14 @@ use beamshift_core::board::{MilestoneId, TaskId, TaskStatus, TaskWriteGuard};
 use beamshift_core::board_draft::{
     BoardDraft, DraftDecision, DraftId, DraftKind, DraftStatus, DraftTarget, NewBoardDraft,
 };
+use beamshift_core::board_event::{BoardEventActor, BoardEventKind};
 use beamshift_core::project::ProjectId;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use crate::board::fetch_guarded_task;
+use crate::board_events::{
+    NewBoardEvent, query_task_event_meta, record_board_event, truncate_preview,
+};
 use crate::error::StoredValueError;
 use crate::{StoreError, TaskWriteRefusal};
 
@@ -38,10 +42,11 @@ pub(crate) fn insert_board_draft(
     transaction: &Transaction<'_>,
     target: DraftTarget,
     input: &NewBoardDraft,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<BoardDraft, StoreError> {
     let project_id = read_target_project(transaction, target)?;
-    insert_board_draft_for_project(transaction, project_id, target, input, now)
+    insert_board_draft_for_project(transaction, project_id, target, input, actor, now)
 }
 
 pub(crate) fn insert_board_draft_guarded(
@@ -64,6 +69,7 @@ pub(crate) fn insert_board_draft_guarded(
         guard.project_id.clone(),
         DraftTarget::Task(task_id),
         input,
+        &guard.actor,
         now,
     )
 }
@@ -73,6 +79,7 @@ fn insert_board_draft_for_project(
     project_id: ProjectId,
     target: DraftTarget,
     input: &NewBoardDraft,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<BoardDraft, StoreError> {
     let inserted = transaction
@@ -108,8 +115,24 @@ fn insert_board_draft_for_project(
         });
     }
 
+    let draft_id = DraftId::new(transaction.last_insert_rowid());
+    record_draft_event(
+        transaction,
+        &project_id,
+        target,
+        BoardEventKind::DraftAttached,
+        actor,
+        format!(
+            "Attached {} draft \"{}\" to {}",
+            input.kind().as_str(),
+            truncate_preview(input.title(), 100),
+            draft_target_key(target)
+        ),
+        now,
+    )?;
+
     Ok(BoardDraft {
-        id: DraftId::new(transaction.last_insert_rowid()),
+        id: draft_id,
         project_id,
         target,
         kind: input.kind(),
@@ -150,12 +173,35 @@ pub(crate) fn update_board_draft_decision(
     if updated != 1 {
         return Err(StoreError::DraftNotFound { id: id.as_i64() });
     }
-    query_board_draft(transaction, id)?.ok_or(StoreError::DraftNotFound { id: id.as_i64() })
+    let decided =
+        query_board_draft(transaction, id)?.ok_or(StoreError::DraftNotFound { id: id.as_i64() })?;
+    let actor = BoardEventActor::user();
+    let feedback_suffix = if decided.feedback.trim().is_empty() {
+        String::new()
+    } else {
+        format!(": \"{}\"", truncate_preview(&decided.feedback, 100))
+    };
+    record_draft_event(
+        transaction,
+        &decided.project_id,
+        decided.target,
+        BoardEventKind::DraftDecided,
+        &actor,
+        format!(
+            "Marked draft \"{}\" on {} as {}{feedback_suffix}",
+            truncate_preview(&decided.title, 80),
+            draft_target_key(decided.target),
+            decided.status.as_str()
+        ),
+        now,
+    )?;
+    Ok(decided)
 }
 
 pub(crate) fn remove_board_draft(
     transaction: &Transaction<'_>,
     id: DraftId,
+    now: i64,
 ) -> Result<Option<BoardDraft>, StoreError> {
     let Some(existing) = query_board_draft(transaction, id)? else {
         return Ok(None);
@@ -169,7 +215,73 @@ pub(crate) fn remove_board_draft(
             operation: "delete_board_draft",
             source,
         })?;
+    if deleted > 0 {
+        let actor = BoardEventActor::user();
+        record_draft_event(
+            transaction,
+            &existing.project_id,
+            existing.target,
+            BoardEventKind::DraftDeleted,
+            &actor,
+            format!(
+                "Deleted draft \"{}\" on {}",
+                truncate_preview(&existing.title, 80),
+                draft_target_key(existing.target)
+            ),
+            now,
+        )?;
+    }
     Ok((deleted > 0).then_some(existing))
+}
+
+fn draft_target_key(target: DraftTarget) -> String {
+    match target {
+        DraftTarget::Task(task_id) => task_id.display_key(),
+        DraftTarget::Milestone(milestone_id) => milestone_id.display_key(),
+    }
+}
+
+fn record_draft_event(
+    transaction: &Transaction<'_>,
+    project_id: &ProjectId,
+    target: DraftTarget,
+    kind: BoardEventKind,
+    actor: &BoardEventActor,
+    summary: String,
+    now: i64,
+) -> Result<(), StoreError> {
+    let (task_id, parent_task_id, milestone_id, track) = match target {
+        DraftTarget::Task(tid) => {
+            if let Some(meta) = query_task_event_meta(transaction, tid)? {
+                (
+                    Some(tid),
+                    meta.parent_task_id,
+                    meta.milestone_id,
+                    Some(meta.track),
+                )
+            } else {
+                (Some(tid), None, None, None)
+            }
+        }
+        DraftTarget::Milestone(mid) => (None, None, Some(mid), None),
+    };
+    record_board_event(
+        transaction,
+        &NewBoardEvent {
+            project_id,
+            task_id,
+            secondary_task_id: None,
+            parent_task_id,
+            previous_parent_task_id: None,
+            milestone_id,
+            track,
+            previous_track: None,
+            kind,
+            actor,
+            summary,
+            created_at: now,
+        },
+    )
 }
 
 pub(crate) fn query_board_drafts(

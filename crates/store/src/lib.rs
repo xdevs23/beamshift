@@ -5,6 +5,7 @@ mod auth;
 mod board;
 mod board_comments;
 mod board_drafts;
+mod board_events;
 mod board_evidence;
 mod board_link_error;
 mod board_relations;

@@ -631,4 +631,27 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX idx_tasks_parent ON tasks(parent_task_id);",
         disables_foreign_keys: true,
     },
+    Migration {
+        version: SchemaVersion::new(21),
+        name: "board_events",
+        sql: "CREATE TABLE IF NOT EXISTS board_events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            task_id INTEGER,
+            secondary_task_id INTEGER,
+            parent_task_id INTEGER,
+            previous_parent_task_id INTEGER,
+            milestone_id INTEGER,
+            track TEXT CHECK (track IS NULL OR track IN ('manual', 'orchestrated')),
+            previous_track TEXT CHECK (previous_track IS NULL OR previous_track IN ('manual', 'orchestrated')),
+            kind TEXT NOT NULL,
+            actor_kind TEXT NOT NULL CHECK (actor_kind IN ('user', 'agent')),
+            actor_label TEXT NOT NULL,
+            actor_subject TEXT,
+            summary TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS idx_board_events_project_seq ON board_events(project_id, seq);",
+        disables_foreign_keys: false,
+    },
 ];

@@ -6,7 +6,8 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
-use crate::board::{TaskStatus, TaskTrack, TaskWriteGuard};
+use crate::board::{AuthorKind, TaskId, TaskStatus, TaskTrack, TaskWriteGuard};
+use crate::board_event::BoardEventActor;
 use crate::ledger::ConversationId;
 use crate::project::ProjectId;
 use crate::terminal::TabId;
@@ -343,6 +344,30 @@ impl FromStr for McpRole {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum McpTabScope {
+    ManualSession,
+    OrchestratedAgent(TaskId),
+}
+
+impl McpTabScope {
+    #[must_use]
+    pub const fn role(self) -> McpRole {
+        match self {
+            Self::ManualSession => McpRole::ManualSession,
+            Self::OrchestratedAgent(_) => McpRole::OrchestratedAgent,
+        }
+    }
+
+    #[must_use]
+    pub const fn scoped_task_id(self) -> Option<TaskId> {
+        match self {
+            Self::ManualSession => None,
+            Self::OrchestratedAgent(task_id) => Some(task_id),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpPrincipal {
     pub jti: String,
@@ -350,6 +375,7 @@ pub struct McpPrincipal {
     pub project_id: ProjectId,
     pub role: McpRole,
     pub author_label: String,
+    pub scoped_task_id: Option<TaskId>,
     pub permissions: BTreeSet<McpPermission>,
     pub allowed_tracks: BTreeSet<TaskTrack>,
     pub allowed_target_statuses: BTreeSet<TaskStatus>,
@@ -371,6 +397,7 @@ impl McpPrincipal {
             project_id,
             role,
             author_label,
+            scoped_task_id: None,
             permissions: role.default_permissions().iter().copied().collect(),
             allowed_tracks: role.default_allowed_tracks().iter().copied().collect(),
             allowed_target_statuses: role
@@ -383,6 +410,21 @@ impl McpPrincipal {
                 .iter()
                 .copied()
                 .collect(),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_scoped_task(mut self, task_id: TaskId) -> Self {
+        self.scoped_task_id = Some(task_id);
+        self
+    }
+
+    #[must_use]
+    pub fn event_actor(&self) -> BoardEventActor {
+        BoardEventActor {
+            kind: AuthorKind::Agent,
+            label: self.author_label.clone(),
+            subject: Some(self.sub.to_string()),
         }
     }
 
@@ -446,6 +488,7 @@ impl McpPrincipal {
     pub fn task_write_guard(&self, check_status_transition: bool) -> TaskWriteGuard {
         TaskWriteGuard {
             project_id: self.project_id.clone(),
+            actor: self.event_actor(),
             allowed_tracks: self.allowed_tracks.clone(),
             allowed_source_statuses: check_status_transition.then(|| {
                 self.role
@@ -482,6 +525,7 @@ impl McpPrincipal {
     pub fn draft_write_guard(&self) -> TaskWriteGuard {
         TaskWriteGuard {
             project_id: self.project_id.clone(),
+            actor: self.event_actor(),
             allowed_tracks: self.allowed_tracks.clone(),
             allowed_source_statuses: Some(OPEN_DRAFT_STATUSES.iter().copied().collect()),
             allowed_subtask_source_statuses: None,

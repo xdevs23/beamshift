@@ -7,6 +7,7 @@ use std::str::FromStr;
 
 use crate::board_comment::{NewTaskComment, TaskComment, TaskCommentId};
 use crate::board_draft::{BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft};
+use crate::board_event::{BoardEvent, BoardEventActor};
 use crate::board_evidence::{NewTaskEvidence, TaskEvidence};
 use crate::board_request::{NewTaskRequest, TaskRequest, TaskRequestId, TaskRequestResolution};
 use crate::project::ProjectId;
@@ -468,6 +469,7 @@ impl Task {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskWriteGuard {
     pub project_id: ProjectId,
+    pub actor: BoardEventActor,
     pub allowed_tracks: BTreeSet<TaskTrack>,
     pub allowed_source_statuses: Option<BTreeSet<TaskStatus>>,
     pub allowed_subtask_source_statuses: Option<BTreeSet<TaskStatus>>,
@@ -672,6 +674,7 @@ pub struct NewMilestoneDependency {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectBoard {
+    pub latest_cursor: i64,
     pub milestones: Vec<Milestone>,
     pub tasks: Vec<Task>,
     pub task_relations: Vec<TaskRelation>,
@@ -688,20 +691,25 @@ pub trait BoardStore: Send + Sync {
 
     fn load_board(&self, project_id: &ProjectId) -> Result<ProjectBoard, Self::Error>;
 
-    fn create_milestone(&self, input: &NewMilestone) -> Result<Milestone, Self::Error>;
+    fn create_milestone(
+        &self,
+        input: &NewMilestone,
+        actor: &BoardEventActor,
+    ) -> Result<Milestone, Self::Error>;
 
     fn update_milestone(
         &self,
         id: MilestoneId,
         expected_project: Option<&ProjectId>,
         patch: &MilestonePatch,
+        actor: &BoardEventActor,
     ) -> Result<Milestone, Self::Error>;
 
     fn delete_milestone(&self, id: MilestoneId) -> Result<bool, Self::Error>;
 
     fn get_task(&self, id: TaskId) -> Result<Option<Task>, Self::Error>;
 
-    fn create_task(&self, input: &NewTask) -> Result<Task, Self::Error>;
+    fn create_task(&self, input: &NewTask, actor: &BoardEventActor) -> Result<Task, Self::Error>;
 
     fn update_task(
         &self,
@@ -743,6 +751,7 @@ pub trait BoardStore: Send + Sync {
         &self,
         target: DraftTarget,
         input: &NewBoardDraft,
+        actor: &BoardEventActor,
     ) -> Result<BoardDraft, Self::Error>;
 
     fn create_board_draft_guarded(
@@ -790,6 +799,15 @@ pub trait BoardStore: Send + Sync {
     ) -> Result<TaskRequest, Self::Error>;
 
     fn delete_task_request(&self, id: TaskRequestId) -> Result<bool, Self::Error>;
+
+    fn latest_board_event_cursor(&self, project_id: &ProjectId) -> Result<i64, Self::Error>;
+
+    fn list_board_events_since(
+        &self,
+        project_id: &ProjectId,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<BoardEvent>, Self::Error>;
 }
 
 #[cfg(test)]

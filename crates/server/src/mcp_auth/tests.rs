@@ -7,9 +7,9 @@ use std::path::PathBuf;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use beamshift_core::board::TaskStatus;
+use beamshift_core::board::{TaskId, TaskStatus};
 use beamshift_core::ledger::ConversationId;
-use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
+use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject, McpTabScope};
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner, TabState};
 use beamshift_guest_wire::McpBridgeConfig;
@@ -69,6 +69,7 @@ fn sample_claims(iss: &str) -> JwtClaims {
                 .map(|status| status.as_str().to_owned())
                 .collect(),
         ),
+        task_id: None,
         iat: 1_700_000_000,
     }
 }
@@ -79,6 +80,24 @@ fn mint_and_verify_roundtrips_principal() -> Result<(), Box<dyn Error>> {
     let expected = sample_principal();
     let signed = mint_jwt(&key, &expected)?;
     let verified = verify_jwt(&key, signed.as_str())?;
+    assert_eq!(verified, expected);
+    Ok(())
+}
+
+#[test]
+fn mint_and_verify_roundtrips_scoped_task_id() -> Result<(), McpAuthError> {
+    let key = test_signing_key(0x43);
+    let expected = McpPrincipal::for_role(
+        String::from("jti-orch-1"),
+        McpSubject::Tab(TabId::new("tab-orch")),
+        ProjectId::new("proj-1"),
+        McpRole::OrchestratedAgent,
+        String::from("Worker"),
+    )
+    .with_scoped_task(TaskId::new(42));
+    let signed = mint_jwt(&key, &expected)?;
+    let verified = verify_jwt(&key, signed.as_str())?;
+    assert_eq!(verified.scoped_task_id, Some(TaskId::new(42)));
     assert_eq!(verified, expected);
     Ok(())
 }
@@ -305,14 +324,20 @@ async fn broker_provisions_authenticates_and_revokes_tab_and_manager_sessions()
         .provision_tab(
             &tab_id,
             &project_id,
-            McpRole::ManualSession,
-            String::from("claude"),
+            McpTabScope::ManualSession,
+            String::from("manual-agent"),
         )
         .await?;
     let tab_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&tab_file)?)?;
+    assert_eq!(
+        tab_cfg.events_url.as_deref(),
+        Some("http://host.internal:8787/api/mcp/board-events")
+    );
+    assert_eq!(tab_cfg.notify_enabled, Some(true));
     let tab_principal = broker.authenticate(&tab_cfg.token)?;
     assert_eq!(tab_principal.project_id, project_id);
     assert_eq!(tab_principal.sub, McpSubject::Tab(tab_id.clone()));
+    assert_eq!(tab_principal.scoped_task_id, None);
 
     broker.release_tab(&tab_id).await;
     assert!(!tab_file.exists());
@@ -321,11 +346,46 @@ async fn broker_provisions_authenticates_and_revokes_tab_and_manager_sessions()
         Err(McpAuthError::Revoked)
     ));
 
+    let orch_tab_id = TabId::new("tab-orch-1");
+    let orch_task_id = TaskId::new(77);
+    let orch_file = broker
+        .provision_tab(
+            &orch_tab_id,
+            &project_id,
+            McpTabScope::OrchestratedAgent(orch_task_id),
+            String::from("worker"),
+        )
+        .await?;
+    let orch_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&orch_file)?)?;
+    assert_eq!(
+        orch_cfg.events_url.as_deref(),
+        Some("http://host.internal:8787/api/mcp/board-events")
+    );
+    assert_eq!(orch_cfg.notify_enabled, Some(true));
+    let orch_principal = broker.authenticate(&orch_cfg.token)?;
+    assert_eq!(orch_principal.role, McpRole::OrchestratedAgent);
+    assert_eq!(orch_principal.scoped_task_id, Some(orch_task_id));
+
+    broker.bind_vm(&orch_tab_id, "vm-orch-1").await;
+    assert!(broker.has_vm_session("vm-orch-1"));
+    let still_valid = broker.authenticate(&orch_cfg.token)?;
+    assert_eq!(still_valid.scoped_task_id, Some(orch_task_id));
+    broker.revoke_vm("vm-orch-1").await;
+    assert!(matches!(
+        broker.authenticate(&orch_cfg.token),
+        Err(McpAuthError::Revoked)
+    ));
+
     let conv_id = ConversationId::new(17);
     let mgr_file = broker
         .provision_manager_conversation(conv_id, &project_id)
         .await?;
     let mgr_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&mgr_file)?)?;
+    assert_eq!(
+        mgr_cfg.events_url.as_deref(),
+        Some("http://host.internal:8787/api/mcp/board-events")
+    );
+    assert_eq!(mgr_cfg.notify_enabled, Some(false));
     let mgr_principal = broker.authenticate(&mgr_cfg.token)?;
     assert_eq!(mgr_principal.role, McpRole::ProjectManager);
     assert_eq!(mgr_principal.sub, McpSubject::ManagerConversation(conv_id));
@@ -359,8 +419,8 @@ async fn reconcile_live_tabs_then_sweep_stale_manager_files_preserves_kept_tabs(
         .provision_tab(
             &tab_id,
             &project_id,
-            McpRole::ManualSession,
-            String::from("claude"),
+            McpTabScope::ManualSession,
+            String::from("manual-agent"),
         )
         .await?;
     let stale_conv_file = broker
@@ -428,6 +488,7 @@ fn stale_write_seq_does_not_clobber_newer_session_registration() {
             jti: String::from("jti-newer"),
             subject: McpSubject::Vm(vm_id.to_owned()),
             role: McpRole::ManualSession,
+            scoped_task_id: None,
             project_id: project_id.clone(),
             write_seq: 10,
         },
@@ -439,6 +500,7 @@ fn stale_write_seq_does_not_clobber_newer_session_registration() {
             jti: String::from("jti-stale"),
             subject: McpSubject::Vm(vm_id.to_owned()),
             role: McpRole::ManualSession,
+            scoped_task_id: None,
             project_id: project_id.clone(),
             write_seq: 4,
         },
@@ -457,6 +519,7 @@ fn stale_write_seq_does_not_clobber_newer_session_registration() {
             jti: String::from("mgr-newer"),
             subject: McpSubject::ManagerConversation(conv_id),
             role: McpRole::ProjectManager,
+            scoped_task_id: None,
             project_id: project_id.clone(),
             write_seq: 12,
         },
@@ -467,6 +530,7 @@ fn stale_write_seq_does_not_clobber_newer_session_registration() {
             jti: String::from("mgr-stale"),
             subject: McpSubject::ManagerConversation(conv_id),
             role: McpRole::ProjectManager,
+            scoped_task_id: None,
             project_id,
             write_seq: 9,
         },

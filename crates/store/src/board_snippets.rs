@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_core::board::TaskId;
+use beamshift_core::board_event::{BoardEventActor, BoardEventKind};
 use beamshift_core::project::ProjectId;
 use beamshift_core::task_snippet::{NewTaskSnippet, TaskSnippet, TaskSnippetId};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use crate::StoreError;
+use crate::board_events::{NewBoardEvent, query_task_event_meta, record_board_event};
 
 pub(crate) fn insert_task_snippet(
     transaction: &Transaction<'_>,
@@ -13,28 +15,16 @@ pub(crate) fn insert_task_snippet(
     input: &NewTaskSnippet,
     now: i64,
 ) -> Result<TaskSnippet, StoreError> {
-    let project_id = transaction
-        .query_row(
-            "SELECT project_id FROM tasks WHERE id = ?1;",
-            params![task_id.as_i64()],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|source| StoreError::Query {
-            operation: "read task project for snippet",
-            source,
-        })?
-        .map(ProjectId::new)
-        .ok_or(StoreError::TaskNotFound {
-            id: task_id.as_i64(),
-        })?;
+    let meta = query_task_event_meta(transaction, task_id)?.ok_or(StoreError::TaskNotFound {
+        id: task_id.as_i64(),
+    })?;
 
     let inserted = transaction
         .execute(
             "INSERT INTO task_snippets (project_id, task_id, content, source, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
             params![
-                project_id.as_str(),
+                meta.project_id.as_str(),
                 task_id.as_i64(),
                 input.content(),
                 input.source(),
@@ -54,9 +44,23 @@ pub(crate) fn insert_task_snippet(
         });
     }
 
+    let snippet_id = TaskSnippetId::new(transaction.last_insert_rowid());
+    let actor = BoardEventActor::user();
+    record_board_event(
+        transaction,
+        &NewBoardEvent::for_task_meta(
+            task_id,
+            &meta,
+            BoardEventKind::SnippetChanged,
+            &actor,
+            format!("Added snippet to {}", task_id.display_key()),
+            now,
+        ),
+    )?;
+
     Ok(TaskSnippet {
-        id: TaskSnippetId::new(transaction.last_insert_rowid()),
-        project_id,
+        id: snippet_id,
+        project_id: meta.project_id,
         task_id,
         content: input.content().to_owned(),
         source: input.source().to_owned(),
@@ -68,7 +72,19 @@ pub(crate) fn insert_task_snippet(
 pub(crate) fn remove_task_snippet(
     transaction: &Transaction<'_>,
     id: TaskSnippetId,
+    now: i64,
 ) -> Result<bool, StoreError> {
+    let task_id: Option<i64> = transaction
+        .query_row(
+            "SELECT task_id FROM task_snippets WHERE id = ?1;",
+            params![id.as_i64()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "read task_snippet before delete",
+            source,
+        })?;
     let deleted = transaction
         .execute(
             "DELETE FROM task_snippets WHERE id = ?1;",
@@ -78,6 +94,24 @@ pub(crate) fn remove_task_snippet(
             operation: "delete_task_snippet",
             source,
         })?;
+    if deleted > 0
+        && let Some(raw_task_id) = task_id
+        && let Some(meta) = query_task_event_meta(transaction, TaskId::new(raw_task_id))?
+    {
+        let actor = BoardEventActor::user();
+        let tid = TaskId::new(raw_task_id);
+        record_board_event(
+            transaction,
+            &NewBoardEvent::for_task_meta(
+                tid,
+                &meta,
+                BoardEventKind::SnippetChanged,
+                &actor,
+                format!("Removed snippet from {}", tid.display_key()),
+                now,
+            ),
+        )?;
+    }
     Ok(deleted > 0)
 }
 

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use beamshift_core::board::{BoardStore, NewTask, TaskPatch, TaskStatus, TaskTrack};
 use beamshift_core::board_draft::{BoardDraftRejection, DraftKind, DraftStatus};
+use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
@@ -23,8 +24,8 @@ use crate::manager_vm::workspace_dir_for;
 use super::attach_draft::{DraftFileError, handle_attach_draft};
 use super::types::{CallToolResult, ToolContent};
 use super::{
-    BoardTool, ToolCallError, ToolInvocation, call_tool, handle_create_task, handle_get_overview,
-    handle_get_task, handle_move_task_status, handle_update_task, list_tools,
+    BoardTool, ToolCallError, ToolInvocation, call_tool, handle_create_task, handle_get_changes,
+    handle_get_overview, handle_get_task, handle_move_task_status, handle_update_task, list_tools,
 };
 
 struct TempDirGuard {
@@ -77,7 +78,29 @@ struct TaskDetailPayload {
 
 #[derive(Deserialize)]
 struct OverviewPayload {
+    latest_cursor: i64,
     tasks: Vec<TaskPayload>,
+}
+
+#[derive(Deserialize)]
+struct BoardEventPayload {
+    seq: i64,
+    kind: String,
+    actor_label: String,
+}
+
+#[derive(Deserialize)]
+struct BoardChangesPayload {
+    status: String,
+    from_cursor: Option<i64>,
+    next_cursor: i64,
+    latest_cursor: i64,
+    returned_count: usize,
+    has_more: bool,
+    remaining_count: usize,
+    filtered_out_count: usize,
+    summary: String,
+    events: Vec<BoardEventPayload>,
 }
 
 #[derive(Deserialize)]
@@ -167,15 +190,18 @@ async fn project_manager_can_mark_subtask_done_but_not_top_level_task() -> Resul
     let pm = principal(&project_id, McpRole::ProjectManager);
     let manual = principal(&project_id, McpRole::ManualSession);
 
-    let parent = store.create_task(&NewTask {
-        project_id: project_id.clone(),
-        parent_task_id: None,
-        milestone_id: None,
-        title: String::from("Parent"),
-        description: String::new(),
-        status: Some(TaskStatus::InProgress),
-        track: TaskTrack::Manual,
-    })?;
+    let parent = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Parent"),
+            description: String::new(),
+            status: Some(TaskStatus::InProgress),
+            track: TaskTrack::Manual,
+        },
+        &BoardEventActor::user(),
+    )?;
 
     let created: TaskPayload = decode_ok_json(
         handle_create_task(
@@ -260,24 +286,30 @@ async fn orchestrated_agent_and_paused_subtasks_enforce_effective_status()
     let orch = principal(&project_id, McpRole::OrchestratedAgent);
     let pm = principal(&project_id, McpRole::ProjectManager);
 
-    let parent = store.create_task(&NewTask {
-        project_id: project_id.clone(),
-        parent_task_id: None,
-        milestone_id: None,
-        title: String::from("Orch Parent"),
-        description: String::new(),
-        status: Some(TaskStatus::InProgress),
-        track: TaskTrack::Orchestrated,
-    })?;
-    let sub = store.create_task(&NewTask {
-        project_id: project_id.clone(),
-        parent_task_id: Some(parent.id),
-        milestone_id: None,
-        title: String::from("Orch Sub"),
-        description: String::new(),
-        status: None,
-        track: TaskTrack::Orchestrated,
-    })?;
+    let parent = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Orch Parent"),
+            description: String::new(),
+            status: Some(TaskStatus::InProgress),
+            track: TaskTrack::Orchestrated,
+        },
+        &BoardEventActor::user(),
+    )?;
+    let sub = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: Some(parent.id),
+            milestone_id: None,
+            title: String::from("Orch Sub"),
+            description: String::new(),
+            status: None,
+            track: TaskTrack::Orchestrated,
+        },
+        &BoardEventActor::user(),
+    )?;
 
     let started = mcp_move(&store, &orch, sub.id.as_i64(), "in_progress").await?;
     assert_eq!(started.status, "in_progress");
@@ -374,24 +406,30 @@ async fn status_free_promote_of_done_and_paused_subtasks_is_rejected() -> Result
     let pm = principal(&project_id, McpRole::ProjectManager);
     let manual = principal(&project_id, McpRole::ManualSession);
 
-    let parent = store.create_task(&NewTask {
-        project_id: project_id.clone(),
-        parent_task_id: None,
-        milestone_id: None,
-        title: String::from("Active Parent"),
-        description: String::new(),
-        status: Some(TaskStatus::InProgress),
-        track: TaskTrack::Manual,
-    })?;
-    let sub = store.create_task(&NewTask {
-        project_id: project_id.clone(),
-        parent_task_id: Some(parent.id),
-        milestone_id: None,
-        title: String::from("Subtask"),
-        description: String::new(),
-        status: None,
-        track: TaskTrack::Manual,
-    })?;
+    let parent = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Active Parent"),
+            description: String::new(),
+            status: Some(TaskStatus::InProgress),
+            track: TaskTrack::Manual,
+        },
+        &BoardEventActor::user(),
+    )?;
+    let sub = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: Some(parent.id),
+            milestone_id: None,
+            title: String::from("Subtask"),
+            description: String::new(),
+            status: None,
+            track: TaskTrack::Manual,
+        },
+        &BoardEventActor::user(),
+    )?;
     let done_sub = mcp_move(&store, &pm, sub.id.as_i64(), "done").await?;
     assert_eq!(done_sub.status, "done");
 
@@ -450,24 +488,30 @@ async fn two_step_demote_done_then_promote_bypass_is_rejected() -> Result<(), Bo
     assert!(dir.path.is_dir());
     let pm = principal(&project_id, McpRole::ProjectManager);
 
-    let parent = store.create_task(&NewTask {
-        project_id: project_id.clone(),
-        parent_task_id: None,
-        milestone_id: None,
-        title: String::from("Active Parent"),
-        description: String::new(),
-        status: Some(TaskStatus::InProgress),
-        track: TaskTrack::Manual,
-    })?;
-    let top_in_review = store.create_task(&NewTask {
-        project_id: project_id.clone(),
-        parent_task_id: None,
-        milestone_id: None,
-        title: String::from("Top In Review"),
-        description: String::new(),
-        status: Some(TaskStatus::InReview),
-        track: TaskTrack::Manual,
-    })?;
+    let parent = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Active Parent"),
+            description: String::new(),
+            status: Some(TaskStatus::InProgress),
+            track: TaskTrack::Manual,
+        },
+        &BoardEventActor::user(),
+    )?;
+    let top_in_review = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Top In Review"),
+            description: String::new(),
+            status: Some(TaskStatus::InReview),
+            track: TaskTrack::Manual,
+        },
+        &BoardEventActor::user(),
+    )?;
     let demoted: TaskPayload = decode_ok_json(
         handle_update_task(
             &store,
@@ -512,15 +556,18 @@ async fn create_subtask_enforces_create_status_permission() -> Result<(), Box<dy
     assert!(dir.path.is_dir());
     let pm = principal(&project_id, McpRole::ProjectManager);
 
-    let parent = store.create_task(&NewTask {
-        project_id: project_id.clone(),
-        parent_task_id: None,
-        milestone_id: None,
-        title: String::from("Parent"),
-        description: String::new(),
-        status: Some(TaskStatus::InProgress),
-        track: TaskTrack::Manual,
-    })?;
+    let parent = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Parent"),
+            description: String::new(),
+            status: Some(TaskStatus::InProgress),
+            track: TaskTrack::Manual,
+        },
+        &BoardEventActor::user(),
+    )?;
 
     for bad_status in ["ready", "in_progress", "done"] {
         let outcome = handle_create_task(
@@ -585,15 +632,18 @@ async fn attach_draft_rejects_manual_session_and_non_manager_subjects() -> Resul
     let (dir, store, project_id) =
         setup_store("beamshift-mcp-draft-deny").map_err(|err| err.to_string())?;
     let task = store
-        .create_task(&NewTask {
-            project_id: project_id.clone(),
-            parent_task_id: None,
-            milestone_id: None,
-            title: String::from("Design task"),
-            description: String::new(),
-            status: Some(TaskStatus::InProgress),
-            track: TaskTrack::Manual,
-        })
+        .create_task(
+            &NewTask {
+                project_id: project_id.clone(),
+                parent_task_id: None,
+                milestone_id: None,
+                title: String::from("Design task"),
+                description: String::new(),
+                status: Some(TaskStatus::InProgress),
+                track: TaskTrack::Manual,
+            },
+            &BoardEventActor::user(),
+        )
         .map_err(|err| err.to_string())?;
 
     let args = json!({
@@ -680,15 +730,18 @@ async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), S
     );
 
     let task = store
-        .create_task(&NewTask {
-            project_id: project_id.clone(),
-            parent_task_id: None,
-            milestone_id: None,
-            title: String::from("Landing page"),
-            description: String::new(),
-            status: Some(TaskStatus::InProgress),
-            track: TaskTrack::Manual,
-        })
+        .create_task(
+            &NewTask {
+                project_id: project_id.clone(),
+                parent_task_id: None,
+                milestone_id: None,
+                title: String::from("Landing page"),
+                description: String::new(),
+                status: Some(TaskStatus::InProgress),
+                track: TaskTrack::Manual,
+            },
+            &BoardEventActor::user(),
+        )
         .map_err(|err| err.to_string())?;
 
     let workspace = workspace_dir_for(&dir.path, conv_id);
@@ -790,15 +843,18 @@ async fn project_manager_draft_confinement_rejects_missing_escape_and_symlink() 
     );
 
     let task = store
-        .create_task(&NewTask {
-            project_id: project_id.clone(),
-            parent_task_id: None,
-            milestone_id: None,
-            title: String::from("Confinement task"),
-            description: String::new(),
-            status: Some(TaskStatus::InProgress),
-            track: TaskTrack::Manual,
-        })
+        .create_task(
+            &NewTask {
+                project_id: project_id.clone(),
+                parent_task_id: None,
+                milestone_id: None,
+                title: String::from("Confinement task"),
+                description: String::new(),
+                status: Some(TaskStatus::InProgress),
+                track: TaskTrack::Manual,
+            },
+            &BoardEventActor::user(),
+        )
         .map_err(|err| err.to_string())?;
     let task_id = task.id.as_i64();
 
@@ -859,6 +915,233 @@ async fn project_manager_draft_confinement_rejects_missing_escape_and_symlink() 
         symlink_outcome,
         Err(ToolCallError::DraftFile(DraftFileError::Symlink))
     ));
+
+    Ok(())
+}
+
+#[derive(Debug)]
+enum ChangesTestError {
+    Io(std::io::Error),
+    Store(StoreError),
+    Json(serde_json::Error),
+    Tool(String),
+}
+
+impl std::fmt::Display for ChangesTestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => err.fmt(formatter),
+            Self::Store(err) => err.fmt(formatter),
+            Self::Json(err) => err.fmt(formatter),
+            Self::Tool(msg) => formatter.write_str(msg),
+        }
+    }
+}
+
+impl From<std::io::Error> for ChangesTestError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<StoreError> for ChangesTestError {
+    fn from(value: StoreError) -> Self {
+        Self::Store(value)
+    }
+}
+
+impl From<serde_json::Error> for ChangesTestError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Json(value)
+    }
+}
+
+async fn call_changes(
+    store: &Arc<SqliteStore>,
+    actor: &McpPrincipal,
+    args: serde_json::Value,
+) -> Result<BoardChangesPayload, ChangesTestError> {
+    let result = handle_get_changes(store, actor, Some(args))
+        .await
+        .map_err(|err| ChangesTestError::Tool(err.to_string()))?;
+    assert_ne!(result.is_error, Some(true));
+    let Some(ToolContent::Text { text }) = result.content.into_iter().next() else {
+        return Err(ChangesTestError::Tool(String::from("missing text content")));
+    };
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn setup_changes_store(
+    prefix: &str,
+) -> Result<(TempDirGuard, Arc<SqliteStore>, ProjectId), ChangesTestError> {
+    let dir = TempDirGuard::new(prefix)?;
+    let store = Arc::new(SqliteStore::open(&dir.path)?);
+    let project_id = ProjectId::new("proj-changes");
+    let created = store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("Changes Project"),
+        root_path: dir.path.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(created.id, project_id);
+    Ok((dir, store, project_id))
+}
+
+#[tokio::test]
+async fn board_get_changes_covers_bootstrap_up_to_date_pagination_and_filtered_empty()
+-> Result<(), ChangesTestError> {
+    let (dir, store, project_id) = setup_changes_store("beamshift-mcp-changes")?;
+    assert!(dir.path.is_dir());
+    let pm = principal(&project_id, McpRole::ProjectManager);
+    let manual = principal(&project_id, McpRole::ManualSession);
+
+    let t1 = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Initial manual"),
+            description: String::new(),
+            status: Some(TaskStatus::Ready),
+            track: TaskTrack::Manual,
+        },
+        &BoardEventActor::user(),
+    )?;
+    assert!(t1.id.as_i64() > 0);
+
+    let overview_res = handle_get_overview(&store, &pm, None)
+        .await
+        .map_err(|err| ChangesTestError::Tool(err.to_string()))?;
+    let Some(ToolContent::Text { text }) = overview_res.content.into_iter().next() else {
+        return Err(ChangesTestError::Tool(String::from(
+            "missing overview text",
+        )));
+    };
+    let overview: OverviewPayload = serde_json::from_str(&text)?;
+    assert_eq!(overview.latest_cursor, 1);
+
+    let bootstrap = call_changes(&store, &pm, json!({})).await?;
+    assert_eq!(bootstrap.status, "bootstrap");
+    assert_eq!(bootstrap.from_cursor, None);
+    assert_eq!(bootstrap.next_cursor, 1);
+    assert_eq!(bootstrap.latest_cursor, 1);
+    assert!(bootstrap.events.is_empty());
+    assert!(bootstrap.summary.contains("after_cursor: 1"));
+
+    let up_to_date = call_changes(&store, &pm, json!({ "after_cursor": 1 })).await?;
+    assert_eq!(up_to_date.status, "up_to_date");
+    assert_eq!(up_to_date.next_cursor, 1);
+    assert!(up_to_date.events.is_empty());
+
+    for idx in 1..=3 {
+        let task = store.create_task(
+            &NewTask {
+                project_id: project_id.clone(),
+                parent_task_id: None,
+                milestone_id: None,
+                title: format!("Orch {idx}"),
+                description: String::new(),
+                status: Some(TaskStatus::Ready),
+                track: TaskTrack::Orchestrated,
+            },
+            &pm.event_actor(),
+        )?;
+        assert!(task.id.as_i64() > 0);
+    }
+
+    let page1 = call_changes(&store, &pm, json!({ "after_cursor": 1, "limit": 2 })).await?;
+    assert_eq!(page1.status, "changes_available");
+    assert_eq!(page1.returned_count, 2);
+    assert!(page1.has_more);
+    assert_eq!(page1.remaining_count, 1);
+    assert_eq!(page1.next_cursor, page1.events[1].seq);
+    assert_eq!(page1.events[0].kind, "task_created");
+    assert_eq!(page1.events[0].actor_label, "Test Agent");
+
+    let page2 = call_changes(
+        &store,
+        &pm,
+        json!({ "after_cursor": page1.next_cursor, "limit": 2 }),
+    )
+    .await?;
+    assert_eq!(page2.status, "changes_available");
+    assert_eq!(page2.returned_count, 1);
+    assert!(!page2.has_more);
+    assert_eq!(page2.remaining_count, 0);
+    assert_eq!(page2.next_cursor, page2.latest_cursor);
+
+    let pm_excl_self = call_changes(
+        &store,
+        &pm,
+        json!({ "after_cursor": 1, "exclude_self": true }),
+    )
+    .await?;
+    assert_eq!(pm_excl_self.status, "filtered_empty");
+    assert_eq!(pm_excl_self.filtered_out_count, 3);
+    assert_eq!(pm_excl_self.next_cursor, pm_excl_self.latest_cursor);
+    assert!(pm_excl_self.events.is_empty());
+
+    let manual_filtered = call_changes(&store, &manual, json!({ "after_cursor": 1 })).await?;
+    assert_eq!(manual_filtered.status, "filtered_empty");
+    assert_eq!(manual_filtered.filtered_out_count, 3);
+    assert_eq!(manual_filtered.next_cursor, manual_filtered.latest_cursor);
+    assert!(manual_filtered.events.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn board_get_changes_filters_milestones_without_permission_and_honors_exclude_self()
+-> Result<(), ChangesTestError> {
+    let (dir, store, project_id) = setup_changes_store("beamshift-mcp-changes-perms")?;
+    assert!(dir.path.is_dir());
+    let manual = principal(&project_id, McpRole::ManualSession);
+
+    let own_manual = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Manual own"),
+            description: String::new(),
+            status: Some(TaskStatus::Ready),
+            track: TaskTrack::Manual,
+        },
+        &manual.event_actor(),
+    )?;
+    assert!(own_manual.id.as_i64() > 0);
+    let milestone = store.create_milestone(
+        &beamshift_core::board::NewMilestone {
+            project_id: project_id.clone(),
+            title: String::from("M-priv"),
+            description: String::new(),
+        },
+        &BoardEventActor::user(),
+    )?;
+    assert!(milestone.id.as_i64() > 0);
+
+    let manual_includes_self = call_changes(
+        &store,
+        &manual,
+        json!({ "after_cursor": 0, "exclude_self": false }),
+    )
+    .await?;
+    assert_eq!(manual_includes_self.returned_count, 2);
+
+    let mut manual_no_milestones = manual.clone();
+    let removed = manual_no_milestones
+        .permissions
+        .remove(&McpPermission::BoardMilestonesRead);
+    assert!(removed);
+    let manual_no_ms_changes = call_changes(
+        &store,
+        &manual_no_milestones,
+        json!({ "after_cursor": 0, "exclude_self": true }),
+    )
+    .await?;
+    assert_eq!(manual_no_ms_changes.status, "filtered_empty");
+    assert_eq!(manual_no_ms_changes.filtered_out_count, 2);
 
     Ok(())
 }

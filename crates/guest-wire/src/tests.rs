@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::{
-    ClipboardBridgeConfig, McpBridgeConfig, UnknownVmFileStreamStatus, UnknownVmFileWriteStatus,
-    VmFilePollCommand, VmFileStatEntry, VmFileStreamStatus, VmFileWriteStatus, VmTelemetryProcess,
-    VmTelemetryReport,
+    BoardActorKindWire, BoardChangesStatusWire, BoardEventKindWire, BoardNotificationBatch,
+    BoardNotificationEvent, BoardTrackWire, ClipboardBridgeConfig, McpBridgeConfig,
+    UnknownVmFileStreamStatus, UnknownVmFileWriteStatus, VmFilePollCommand, VmFileStatEntry,
+    VmFileStreamStatus, VmFileWriteStatus, VmTelemetryProcess, VmTelemetryReport,
 };
 
 #[test]
@@ -20,8 +21,12 @@ fn clipboard_and_mcp_configs_roundtrip_and_redact_debug() -> Result<(), serde_js
     assert!(clipboard_debug.contains("<redacted>"));
 
     let mcp = McpBridgeConfig {
-        url: String::from("http://host.internal:4242/api/mcp"),
+        url: String::from("http://host.internal:4242/mcp"),
         token: String::from("secret-mcp-jwt"),
+        events_url: Some(String::from(
+            "http://host.internal:4242/api/mcp/board-events",
+        )),
+        notify_enabled: Some(true),
     };
     let mcp_json = serde_json::to_string(&mcp)?;
     let mcp_decoded: McpBridgeConfig = serde_json::from_str(&mcp_json)?;
@@ -29,6 +34,11 @@ fn clipboard_and_mcp_configs_roundtrip_and_redact_debug() -> Result<(), serde_js
     let mcp_debug = format!("{mcp:?}");
     assert!(!mcp_debug.contains("secret-mcp-jwt"));
     assert!(mcp_debug.contains("<redacted>"));
+
+    let legacy_mcp: McpBridgeConfig =
+        serde_json::from_str(r#"{"url":"http://host.internal:4242/mcp","token":"legacy"}"#)?;
+    assert_eq!(legacy_mcp.events_url, None);
+    assert_eq!(legacy_mcp.notify_enabled, None);
     Ok(())
 }
 
@@ -209,4 +219,57 @@ fn stream_and_write_status_roundtrip() {
         "unexpected".parse::<VmFileWriteStatus>(),
         Err(UnknownVmFileWriteStatus)
     );
+}
+
+#[test]
+fn board_notification_wire_enums_roundtrip_and_tolerate_unknown_values()
+-> Result<(), serde_json::Error> {
+    let batch = BoardNotificationBatch {
+        status: BoardChangesStatusWire::ChangesAvailable,
+        from_cursor: Some(1),
+        next_cursor: 2,
+        latest_cursor: 2,
+        has_more: false,
+        events: vec![BoardNotificationEvent {
+            seq: 2,
+            task_id: Some(10),
+            parent_task_id: None,
+            milestone_id: None,
+            track: Some(BoardTrackWire::Manual),
+            kind: BoardEventKindWire::RequestDeleted,
+            actor_kind: BoardActorKindWire::User,
+            actor_label: String::from("User"),
+            summary: String::from("Deleted request on #10"),
+            created_at: 1_700_000_000_000,
+        }],
+        formatted_markdown: String::from("### Board update"),
+        summary: String::from("Returned 1 change"),
+    };
+    let encoded = serde_json::to_string(&batch)?;
+    let decoded: BoardNotificationBatch = serde_json::from_str(&encoded)?;
+    assert_eq!(decoded, batch);
+
+    let future_json = r#"{
+        "status": "future_status",
+        "next_cursor": 3,
+        "latest_cursor": 3,
+        "has_more": false,
+        "events": [{
+            "seq": 3,
+            "track": "future_track",
+            "kind": "future_kind",
+            "actor_kind": "future_actor",
+            "actor_label": "Future",
+            "summary": "Future event",
+            "created_at": 1700000000000
+        }],
+        "formatted_markdown": "",
+        "summary": ""
+    }"#;
+    let future: BoardNotificationBatch = serde_json::from_str(future_json)?;
+    assert_eq!(future.status, BoardChangesStatusWire::Unknown);
+    assert_eq!(future.events[0].track, Some(BoardTrackWire::Unknown));
+    assert_eq!(future.events[0].kind, BoardEventKindWire::Unknown);
+    assert_eq!(future.events[0].actor_kind, BoardActorKindWire::Unknown);
+    Ok(())
 }

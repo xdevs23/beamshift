@@ -10,6 +10,7 @@ use beamshift_core::board::{
 };
 use beamshift_core::board_comment::{NewTaskComment, TaskComment, TaskCommentId};
 use beamshift_core::board_draft::{BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft};
+use beamshift_core::board_event::{BoardEvent, BoardEventActor, BoardEventKind};
 use beamshift_core::board_evidence::{NewTaskEvidence, TaskEvidence};
 use beamshift_core::board_request::{
     NewTaskRequest, TaskRequest, TaskRequestId, TaskRequestResolution,
@@ -24,6 +25,10 @@ use crate::board_comments::{insert_task_comment, query_task_comments, remove_tas
 use crate::board_drafts::{
     insert_board_draft, insert_board_draft_guarded, query_board_draft, query_board_drafts,
     remove_board_draft, update_board_draft_decision,
+};
+use crate::board_events::{
+    NewBoardEvent, query_board_events_since, query_latest_board_event_cursor,
+    query_task_event_meta, record_board_event, truncate_preview,
 };
 use crate::board_evidence::{insert_task_evidence, query_task_evidence};
 use crate::board_relations::{
@@ -46,6 +51,7 @@ impl BoardStore for SqliteStore {
         let project_id = project_id.clone();
         self.transact(move |transaction| {
             ensure_project_exists(transaction, &project_id)?;
+            let latest_cursor = query_latest_board_event_cursor(transaction, &project_id)?;
             let milestones = query_milestones(transaction, &project_id)?;
             let tasks = query_tasks(transaction, &project_id)?;
             let task_relations = query_task_relations(transaction, &project_id)?;
@@ -56,6 +62,7 @@ impl BoardStore for SqliteStore {
             let evidence = query_task_evidence(transaction, &project_id)?;
             let requests = query_task_requests(transaction, &project_id)?;
             Ok(ProjectBoard {
+                latest_cursor,
                 milestones,
                 tasks,
                 task_relations,
@@ -69,9 +76,14 @@ impl BoardStore for SqliteStore {
         })
     }
 
-    fn create_milestone(&self, input: &NewMilestone) -> Result<Milestone, Self::Error> {
+    fn create_milestone(
+        &self,
+        input: &NewMilestone,
+        actor: &BoardEventActor,
+    ) -> Result<Milestone, Self::Error> {
         let now = unix_millis_now()?;
         let input = input.clone();
+        let actor = actor.clone();
         self.transact(move |transaction| {
             ensure_project_exists(transaction, &input.project_id)?;
             let inserted = transaction
@@ -98,6 +110,21 @@ impl BoardStore for SqliteStore {
                 });
             }
             let id = MilestoneId::new(transaction.last_insert_rowid());
+            record_board_event(
+                transaction,
+                &NewBoardEvent::for_milestone(
+                    &input.project_id,
+                    id,
+                    BoardEventKind::MilestoneCreated,
+                    &actor,
+                    format!(
+                        "Created milestone {} \"{}\"",
+                        id.display_key(),
+                        truncate_preview(&input.title, 80)
+                    ),
+                    now,
+                ),
+            )?;
             Ok(Milestone {
                 id,
                 project_id: input.project_id,
@@ -114,10 +141,12 @@ impl BoardStore for SqliteStore {
         id: MilestoneId,
         expected_project: Option<&ProjectId>,
         patch: &MilestonePatch,
+        actor: &BoardEventActor,
     ) -> Result<Milestone, Self::Error> {
         let now = unix_millis_now()?;
         let expected_project = expected_project.cloned();
         let patch = patch.clone();
+        let actor = actor.clone();
         self.transact(move |transaction| {
             let existing = fetch_milestone(transaction, id)?;
             if expected_project
@@ -136,12 +165,41 @@ impl BoardStore for SqliteStore {
             if updated != 1 {
                 return Err(StoreError::MilestoneNotFound { id: id.as_i64() });
             }
+            record_board_event(
+                transaction,
+                &NewBoardEvent::for_milestone(
+                    &next_milestone.project_id,
+                    next_milestone.id,
+                    BoardEventKind::MilestoneUpdated,
+                    &actor,
+                    format!(
+                        "Updated milestone {} \"{}\"",
+                        next_milestone.id.display_key(),
+                        truncate_preview(&next_milestone.title, 80)
+                    ),
+                    now,
+                ),
+            )?;
             Ok(next_milestone)
         })
     }
 
     fn delete_milestone(&self, id: MilestoneId) -> Result<bool, Self::Error> {
+        let now = unix_millis_now()?;
         self.transact(move |transaction| {
+            let existing = transaction
+                .query_row(
+                    "SELECT id, project_id, title, description, created_at, updated_at
+                     FROM milestones
+                     WHERE id = ?1;",
+                    params![id.as_i64()],
+                    map_milestone_row,
+                )
+                .optional()
+                .map_err(|source| StoreError::Query {
+                    operation: "read milestone before delete",
+                    source,
+                })?;
             let deleted = transaction
                 .execute(
                     "DELETE FROM milestones WHERE id = ?1;",
@@ -151,6 +209,26 @@ impl BoardStore for SqliteStore {
                     operation: "delete_milestone",
                     source,
                 })?;
+            if deleted > 0
+                && let Some(milestone) = existing
+            {
+                let actor = BoardEventActor::user();
+                record_board_event(
+                    transaction,
+                    &NewBoardEvent::for_milestone(
+                        &milestone.project_id,
+                        milestone.id,
+                        BoardEventKind::MilestoneDeleted,
+                        &actor,
+                        format!(
+                            "Deleted milestone {} \"{}\"",
+                            milestone.id.display_key(),
+                            truncate_preview(&milestone.title, 80)
+                        ),
+                        now,
+                    ),
+                )?;
+            }
             Ok(deleted > 0)
         })
     }
@@ -159,9 +237,10 @@ impl BoardStore for SqliteStore {
         self.with_connection(move |connection| query_task_opt(connection, id))
     }
 
-    fn create_task(&self, input: &NewTask) -> Result<Task, Self::Error> {
+    fn create_task(&self, input: &NewTask, actor: &BoardEventActor) -> Result<Task, Self::Error> {
         let now = unix_millis_now()?;
         let input = input.clone();
+        let actor = actor.clone();
         self.transact(move |transaction| {
             ensure_project_exists(transaction, &input.project_id)?;
 
@@ -234,7 +313,7 @@ impl BoardStore for SqliteStore {
             }
 
             let id = TaskId::new(transaction.last_insert_rowid());
-            Ok(Task {
+            let created = Task {
                 id,
                 project_id: input.project_id,
                 parent_task_id: input.parent_task_id,
@@ -247,7 +326,9 @@ impl BoardStore for SqliteStore {
                 track: input.track,
                 created_at: now,
                 updated_at: now,
-            })
+            };
+            record_task_created_event(transaction, &created, &actor, now)?;
+            Ok(created)
         })
     }
 
@@ -266,20 +347,9 @@ impl BoardStore for SqliteStore {
     }
 
     fn delete_task(&self, id: TaskId) -> Result<Option<DeletedTask>, Self::Error> {
+        let now = unix_millis_now()?;
         self.transact(move |transaction| {
-            let Some(project_id) = transaction
-                .query_row(
-                    "SELECT project_id FROM tasks WHERE id = ?1;",
-                    params![id.as_i64()],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(|source| StoreError::Query {
-                    operation: "read task project before delete",
-                    source,
-                })?
-                .map(ProjectId::new)
-            else {
+            let Some(meta) = query_task_event_meta(transaction, id)? else {
                 return Ok(None);
             };
             let stored_draft_files = query_task_tree_stored_draft_files(transaction, id)?;
@@ -289,8 +359,26 @@ impl BoardStore for SqliteStore {
                     operation: "delete_task",
                     source,
                 })?;
+            if deleted > 0 {
+                let actor = BoardEventActor::user();
+                record_board_event(
+                    transaction,
+                    &NewBoardEvent::for_task_meta(
+                        id,
+                        &meta,
+                        BoardEventKind::TaskDeleted,
+                        &actor,
+                        format!(
+                            "Deleted {} \"{}\"",
+                            id.display_key(),
+                            truncate_preview(&meta.title, 80)
+                        ),
+                        now,
+                    ),
+                )?;
+            }
             Ok((deleted > 0).then_some(DeletedTask {
-                project_id,
+                project_id: meta.project_id,
                 stored_draft_files,
             }))
         })
@@ -325,7 +413,8 @@ impl BoardStore for SqliteStore {
     }
 
     fn delete_task_relation(&self, id: TaskRelationId) -> Result<bool, Self::Error> {
-        self.transact(move |transaction| remove_task_relation(transaction, id))
+        let now = unix_millis_now()?;
+        self.transact(move |transaction| remove_task_relation(transaction, id, now))
     }
 
     fn create_milestone_dependency(
@@ -338,7 +427,8 @@ impl BoardStore for SqliteStore {
     }
 
     fn delete_milestone_dependency(&self, id: MilestoneDependencyId) -> Result<bool, Self::Error> {
-        self.transact(move |transaction| remove_milestone_dependency(transaction, id))
+        let now = unix_millis_now()?;
+        self.transact(move |transaction| remove_milestone_dependency(transaction, id, now))
     }
 
     fn create_task_snippet(
@@ -352,7 +442,8 @@ impl BoardStore for SqliteStore {
     }
 
     fn delete_task_snippet(&self, id: TaskSnippetId) -> Result<bool, Self::Error> {
-        self.transact(move |transaction| remove_task_snippet(transaction, id))
+        let now = unix_millis_now()?;
+        self.transact(move |transaction| remove_task_snippet(transaction, id, now))
     }
 
     fn get_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error> {
@@ -363,10 +454,14 @@ impl BoardStore for SqliteStore {
         &self,
         target: DraftTarget,
         input: &NewBoardDraft,
+        actor: &BoardEventActor,
     ) -> Result<BoardDraft, Self::Error> {
         let now = unix_millis_now()?;
         let input = input.clone();
-        self.transact(move |transaction| insert_board_draft(transaction, target, &input, now))
+        let actor = actor.clone();
+        self.transact(move |transaction| {
+            insert_board_draft(transaction, target, &input, &actor, now)
+        })
     }
 
     fn create_board_draft_guarded(
@@ -396,7 +491,8 @@ impl BoardStore for SqliteStore {
     }
 
     fn delete_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error> {
-        self.transact(move |transaction| remove_board_draft(transaction, id))
+        let now = unix_millis_now()?;
+        self.transact(move |transaction| remove_board_draft(transaction, id, now))
     }
 
     fn create_task_comment(
@@ -414,7 +510,8 @@ impl BoardStore for SqliteStore {
     }
 
     fn delete_task_comment(&self, id: TaskCommentId) -> Result<bool, Self::Error> {
-        self.transact(move |transaction| remove_task_comment(transaction, id))
+        let now = unix_millis_now()?;
+        self.transact(move |transaction| remove_task_comment(transaction, id, now))
     }
 
     fn create_task_evidence(
@@ -458,7 +555,27 @@ impl BoardStore for SqliteStore {
     }
 
     fn delete_task_request(&self, id: TaskRequestId) -> Result<bool, Self::Error> {
-        self.transact(move |transaction| remove_task_request(transaction, id))
+        let now = unix_millis_now()?;
+        self.transact(move |transaction| remove_task_request(transaction, id, now))
+    }
+
+    fn latest_board_event_cursor(&self, project_id: &ProjectId) -> Result<i64, Self::Error> {
+        let project_id = project_id.clone();
+        self.with_connection(move |connection| {
+            query_latest_board_event_cursor(connection, &project_id)
+        })
+    }
+
+    fn list_board_events_since(
+        &self,
+        project_id: &ProjectId,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<BoardEvent>, Self::Error> {
+        let project_id = project_id.clone();
+        self.with_connection(move |connection| {
+            query_board_events_since(connection, &project_id, after_seq, limit)
+        })
     }
 }
 
@@ -495,6 +612,9 @@ fn apply_task_update(
         enforce_task_write_guard_access(&existing, guard, patch.status)?;
     }
     let previous_milestone = existing.milestone_id;
+    let previous_status = existing.status;
+    let previous_parent = existing.parent_task_id;
+    let previous_track = existing.track;
     let parent_resolution = resolve_parent_patch(transaction, &existing, &patch)?;
     if let Some(guard) = guard
         && let Some(target_status) = patch.status
@@ -573,7 +693,81 @@ fn apply_task_update(
         }
     }
 
+    let actor = guard.map_or_else(BoardEventActor::user, |active| active.actor.clone());
+    let previous_parent_changed = (next_task.parent_task_id != previous_parent)
+        .then_some(previous_parent)
+        .flatten();
+    let previous_track_changed = (next_task.track != previous_track).then_some(previous_track);
+    record_task_updated_event(
+        transaction,
+        &next_task,
+        previous_status,
+        previous_parent_changed,
+        previous_track_changed,
+        &actor,
+        now,
+    )?;
+
     Ok(next_task)
+}
+
+fn record_task_created_event(
+    transaction: &Transaction<'_>,
+    created: &Task,
+    actor: &BoardEventActor,
+    now: i64,
+) -> Result<(), StoreError> {
+    record_board_event(
+        transaction,
+        &NewBoardEvent::for_task(
+            created,
+            BoardEventKind::TaskCreated,
+            actor,
+            format!(
+                "Created {} \"{}\" ({})",
+                created.id.display_key(),
+                truncate_preview(&created.title, 80),
+                created.status.as_str()
+            ),
+            now,
+        ),
+    )
+}
+
+fn record_task_updated_event(
+    transaction: &Transaction<'_>,
+    next_task: &Task,
+    previous_status: TaskStatus,
+    previous_parent_task_id: Option<TaskId>,
+    previous_track: Option<TaskTrack>,
+    actor: &BoardEventActor,
+    now: i64,
+) -> Result<(), StoreError> {
+    let (kind, summary) = if next_task.status == previous_status {
+        (
+            BoardEventKind::TaskUpdated,
+            format!(
+                "Updated {} \"{}\"",
+                next_task.id.display_key(),
+                truncate_preview(&next_task.title, 80)
+            ),
+        )
+    } else {
+        (
+            BoardEventKind::TaskStatusMoved,
+            format!(
+                "Moved {} \"{}\" from {} to {}",
+                next_task.id.display_key(),
+                truncate_preview(&next_task.title, 80),
+                previous_status.as_str(),
+                next_task.status.as_str()
+            ),
+        )
+    };
+    let mut event = NewBoardEvent::for_task(next_task, kind, actor, summary, now);
+    event.previous_parent_task_id = previous_parent_task_id;
+    event.previous_track = previous_track;
+    record_board_event(transaction, &event)
 }
 
 fn resolve_parent_patch(
@@ -1015,12 +1209,12 @@ pub(crate) fn ensure_task_writable(
     transaction: &Transaction<'_>,
     task_id: TaskId,
     guard: Option<&TaskWriteGuard>,
-) -> Result<(), StoreError> {
+) -> Result<Task, StoreError> {
     let task = fetch_task(transaction, task_id)?;
     if let Some(guard) = guard {
         enforce_task_write_guard_access(&task, guard, None)?;
     }
-    Ok(())
+    Ok(task)
 }
 
 pub(crate) fn fetch_guarded_task(

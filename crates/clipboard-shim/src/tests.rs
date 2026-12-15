@@ -730,6 +730,8 @@ fn post_mcp_json_sends_jsonrpc_and_handles_responses() -> Result<(), Box<dyn std
     let config = McpConfig {
         url: format!("http://{addr}/mcp"),
         token: String::from("mcp-tok"),
+        events_url: None,
+        notify_enabled: true,
     };
     let reply = post_mcp_json(&config, request_body)?;
     assert_eq!(

@@ -94,6 +94,7 @@ pub enum StoredValueError {
     DraftKind { raw: String },
     DraftStatus { raw: String },
     DraftTarget { id: i64 },
+    BoardEventKind { raw: String },
     ProjectSourceKind(UnknownProjectSourceKind),
     CatalogHarness(ParseCatalogHarnessError),
 }
@@ -134,6 +135,9 @@ impl fmt::Display for StoredValueError {
                     "stored draft {id} must target exactly one task or milestone"
                 )
             }
+            Self::BoardEventKind { raw } => {
+                write!(formatter, "stored board event kind is invalid: {raw}")
+            }
             Self::ProjectSourceKind(err) => {
                 write!(formatter, "stored {err}")
             }
@@ -158,7 +162,8 @@ impl Error for StoredValueError {
             | Self::TaskRelationKind { .. }
             | Self::DraftKind { .. }
             | Self::DraftStatus { .. }
-            | Self::DraftTarget { .. } => None,
+            | Self::DraftTarget { .. }
+            | Self::BoardEventKind { .. } => None,
         }
     }
 }

@@ -20,12 +20,17 @@ use serde::{Deserialize, Serialize};
 use ureq::http::{Response, Uri};
 use ureq::{Agent, Body, SendBody};
 
+mod board_notify;
 mod mcp_client;
 mod vm_file_read;
 mod vm_file_receive;
 mod vm_file_stat;
 mod vm_telemetry;
 
+pub use board_notify::{
+    BOARD_EVENTS_DIR_ENV_VAR, DEFAULT_BOARD_EVENTS_DIR, default_board_events_dir, run_agy_hook_io,
+    run_board_notify_daemon,
+};
 pub use mcp_client::run_mcp_stdio;
 pub use vm_file_read::{VmFileRequest, VmReadMode, stream_file_to_bridge};
 pub use vm_file_receive::{
@@ -289,20 +294,7 @@ pub(crate) fn read_bridge_config_file<T: DeserializeOwned>(
     serde_json::from_str(&raw).map_err(|source| ShimError::ConfigParse { path, source })
 }
 
-pub(crate) fn validate_bridge_credentials(
-    raw_url: &str,
-    raw_token: &str,
-) -> Result<(String, String), ShimError> {
-    if raw_token.is_empty() {
-        return Err(ShimError::ConfigInvalid {
-            detail: String::from("empty \"token\" field"),
-        });
-    }
-    if raw_token.chars().any(|ch| matches!(ch, '\r' | '\n')) {
-        return Err(ShimError::ConfigInvalid {
-            detail: String::from("token contains invalid header characters"),
-        });
-    }
+pub(crate) fn validate_bridge_url(raw_url: &str) -> Result<String, ShimError> {
     let uri = raw_url
         .parse::<Uri>()
         .map_err(|_| ShimError::ConfigInvalid {
@@ -318,10 +310,25 @@ pub(crate) fn validate_bridge_credentials(
             detail: String::from("empty host in bridge URL"),
         });
     }
-    Ok((
-        raw_url.trim_end_matches('/').to_owned(),
-        raw_token.to_owned(),
-    ))
+    Ok(raw_url.trim_end_matches('/').to_owned())
+}
+
+pub(crate) fn validate_bridge_credentials(
+    raw_url: &str,
+    raw_token: &str,
+) -> Result<(String, String), ShimError> {
+    if raw_token.is_empty() {
+        return Err(ShimError::ConfigInvalid {
+            detail: String::from("empty \"token\" field"),
+        });
+    }
+    if raw_token.chars().any(|ch| matches!(ch, '\r' | '\n')) {
+        return Err(ShimError::ConfigInvalid {
+            detail: String::from("token contains invalid header characters"),
+        });
+    }
+    let url = validate_bridge_url(raw_url)?;
+    Ok((url, raw_token.to_owned()))
 }
 
 pub(crate) fn bearer_header(token: &str) -> String {

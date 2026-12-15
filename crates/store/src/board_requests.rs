@@ -3,6 +3,7 @@
 use std::str::FromStr;
 
 use beamshift_core::board::{AuthorKind, BoardAuthor, TaskId, TaskWriteGuard};
+use beamshift_core::board_event::{BoardEventActor, BoardEventKind};
 use beamshift_core::board_request::{
     NewTaskRequest, TaskRequest, TaskRequestId, TaskRequestResolution, TaskRequestStatus,
 };
@@ -10,6 +11,9 @@ use beamshift_core::project::ProjectId;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use crate::board::ensure_task_writable;
+use crate::board_events::{
+    NewBoardEvent, query_task_event_meta, record_board_event, truncate_preview,
+};
 use crate::{StoreError, StoredValueError};
 
 pub(crate) fn insert_task_request(
@@ -19,7 +23,7 @@ pub(crate) fn insert_task_request(
     guard: Option<&TaskWriteGuard>,
     now: i64,
 ) -> Result<TaskRequest, StoreError> {
-    ensure_task_writable(transaction, task_id, guard)?;
+    let task = ensure_task_writable(transaction, task_id, guard)?;
     let author = input.author();
     let inserted = transaction
         .execute(
@@ -50,8 +54,25 @@ pub(crate) fn insert_task_request(
         });
     }
 
+    let request_id = TaskRequestId::new(transaction.last_insert_rowid());
+    let actor = match guard {
+        Some(active_guard) => active_guard.actor.clone(),
+        None => BoardEventActor::from_author(author, None),
+    };
+    let preview = truncate_preview(input.question(), 100);
+    record_board_event(
+        transaction,
+        &NewBoardEvent::for_task(
+            &task,
+            BoardEventKind::RequestCreated,
+            &actor,
+            format!("Opened request on {}: \"{preview}\"", task.id.display_key()),
+            now,
+        ),
+    )?;
+
     Ok(TaskRequest {
-        id: TaskRequestId::new(transaction.last_insert_rowid()),
+        id: request_id,
         task_id,
         question: input.question().to_owned(),
         status: TaskRequestStatus::Open,
@@ -120,13 +141,49 @@ pub(crate) fn update_task_request_resolution(
             source,
         })?
         .ok_or(StoreError::TaskRequestNotFound { id: id.as_i64() })?;
-    parse_raw_request(raw)
+    let resolved = parse_raw_request(raw)?;
+    if let Some(meta) = query_task_event_meta(transaction, resolved.task_id)? {
+        let actor = BoardEventActor::user();
+        let (kind, summary) = match resolved.status {
+            TaskRequestStatus::Answered => {
+                let preview = truncate_preview(&resolved.answer, 100);
+                (
+                    BoardEventKind::RequestAnswered,
+                    format!(
+                        "Answered request on {}: \"{preview}\"",
+                        resolved.task_id.display_key()
+                    ),
+                )
+            }
+            TaskRequestStatus::Dismissed | TaskRequestStatus::Open => (
+                BoardEventKind::RequestClosed,
+                format!("Closed request on {}", resolved.task_id.display_key()),
+            ),
+        };
+        record_board_event(
+            transaction,
+            &NewBoardEvent::for_task_meta(resolved.task_id, &meta, kind, &actor, summary, now),
+        )?;
+    }
+    Ok(resolved)
 }
 
 pub(crate) fn remove_task_request(
     transaction: &Transaction<'_>,
     id: TaskRequestId,
+    now: i64,
 ) -> Result<bool, StoreError> {
+    let task_id: Option<i64> = transaction
+        .query_row(
+            "SELECT task_id FROM task_requests WHERE id = ?1;",
+            params![id.as_i64()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "read task_request before delete",
+            source,
+        })?;
     let deleted = transaction
         .execute(
             "DELETE FROM task_requests WHERE id = ?1;",
@@ -136,6 +193,24 @@ pub(crate) fn remove_task_request(
             operation: "delete_task_request",
             source,
         })?;
+    if deleted > 0
+        && let Some(raw_task_id) = task_id
+        && let Some(meta) = query_task_event_meta(transaction, TaskId::new(raw_task_id))?
+    {
+        let actor = BoardEventActor::user();
+        let tid = TaskId::new(raw_task_id);
+        record_board_event(
+            transaction,
+            &NewBoardEvent::for_task_meta(
+                tid,
+                &meta,
+                BoardEventKind::RequestDeleted,
+                &actor,
+                format!("Deleted request on {}", tid.display_key()),
+                now,
+            ),
+        )?;
+    }
     Ok(deleted > 0)
 }
 

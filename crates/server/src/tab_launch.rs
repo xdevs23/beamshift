@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use beamshift_core::mcp_auth::McpRole;
+use beamshift_core::mcp_auth::McpTabScope;
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{
     LaunchSpec, ScratchSession, TabId, TabMeta, TabOwner, TerminalSize,
@@ -192,7 +192,7 @@ async fn provision_tab_host_files(
             let author_label = entrypoint.clone().unwrap_or_else(|| label.clone());
             match context
                 .mcp_auth
-                .provision_tab(tab_id, project_id, McpRole::ManualSession, author_label)
+                .provision_tab(tab_id, project_id, McpTabScope::ManualSession, author_label)
                 .await
             {
                 Ok(path) => Some(path),
@@ -226,7 +226,7 @@ async fn bind_attached_vm_credentials(
                 tab_id,
                 &credentials.vm_id,
                 &project_id,
-                McpRole::ManualSession,
+                McpTabScope::ManualSession,
                 author_label,
             )
             .await

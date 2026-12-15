@@ -18,6 +18,7 @@ use beamshift_core::board::{
     NewMilestone, NewTask, ProjectBoard, Task, TaskId, TaskPatch, TaskStatus, TaskTrack,
     validate_board_description, validate_board_title,
 };
+use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
 use beamshift_core::project::ProjectId;
 use beamshift_store::{BoardTransitionError, StoreError};
@@ -188,10 +189,11 @@ pub async fn create_milestone(
         description,
     };
     let store = Arc::clone(&context.store);
-    let created = task::spawn_blocking(move || store.create_milestone(&input))
-        .await
-        .map_err(|_| BoardApiError::internal("Storage task failed."))?
-        .map_err(|err| BoardApiError::from_store(&err))?;
+    let created =
+        task::spawn_blocking(move || store.create_milestone(&input, &BoardEventActor::user()))
+            .await
+            .map_err(|_| BoardApiError::internal("Storage task failed."))?
+            .map_err(|err| BoardApiError::from_store(&err))?;
 
     Ok((StatusCode::CREATED, Json(milestone_to_record(created))))
 }
@@ -210,10 +212,12 @@ pub async fn update_milestone(
     let patch = MilestonePatch { title, description };
     let store = Arc::clone(&context.store);
     let milestone_id = MilestoneId::new(id);
-    let updated = task::spawn_blocking(move || store.update_milestone(milestone_id, None, &patch))
-        .await
-        .map_err(|_| BoardApiError::internal("Storage task failed."))?
-        .map_err(|err| BoardApiError::from_store(&err))?;
+    let updated = task::spawn_blocking(move || {
+        store.update_milestone(milestone_id, None, &patch, &BoardEventActor::user())
+    })
+    .await
+    .map_err(|_| BoardApiError::internal("Storage task failed."))?
+    .map_err(|err| BoardApiError::from_store(&err))?;
 
     Ok(Json(milestone_to_record(updated)))
 }
@@ -262,7 +266,7 @@ pub async fn create_task(
     };
     let store = Arc::clone(&context.store);
     let (created, rank) = task::spawn_blocking(move || {
-        let task = store.create_task(&input)?;
+        let task = store.create_task(&input, &BoardEventActor::user())?;
         let rank = match task.parent_task_id {
             Some(parent_id) => store.subtask_rank(parent_id, task.id)?,
             None => None,
@@ -696,6 +700,7 @@ mod tests {
     fn board_snapshot_exposes_effective_stored_and_paused_status() {
         let project_id = ProjectId::new("proj-snap");
         let board = ProjectBoard {
+            latest_cursor: 0,
             milestones: Vec::new(),
             tasks: vec![
                 Task {

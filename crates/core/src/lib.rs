@@ -5,6 +5,7 @@ pub mod auth;
 pub mod board;
 pub mod board_comment;
 pub mod board_draft;
+pub mod board_event;
 pub mod board_evidence;
 pub mod board_request;
 pub mod change;

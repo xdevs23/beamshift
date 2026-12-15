@@ -69,6 +69,7 @@
           beamshift_authorize beamshift-authorize \
           beamshift_vm_filesd beamshift-vm-filesd \
           beamshift_mcp_stdio beamshift-mcp-stdio \
+          beamshift_board_notify beamshift-board-notify \
           wl_copy wl-copy wl_paste wl-paste; do
           find /build/target -maxdepth 5 \
             \( -name "''${pkg}-*" -o -name "lib''${pkg}-*" -o -name "''${pkg}" -o -name "''${pkg}.*" \) \
@@ -94,6 +95,7 @@
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/wl_copy.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_vm_filesd.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_mcp_stdio.rs"
+          printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_board_notify.rs"
         '' else if name == "agentd" then ''
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
         '' else if name == "icon-tools" then ''
@@ -400,6 +402,7 @@
             install -m 755 /build/target/release/wl-copy "$out/bin/wl-copy"
             install -m 755 /build/target/release/beamshift-vm-filesd "$out/bin/beamshift-vm-filesd"
             install -m 755 /build/target/release/beamshift-mcp-stdio "$out/bin/beamshift-mcp-stdio"
+            install -m 755 /build/target/release/beamshift-board-notify "$out/bin/beamshift-board-notify"
             runHook postInstall
           '';
         };
@@ -701,11 +704,54 @@
           beamshiftAgyMcpConfigJson = jsonFormat.generate "beamshift-agy-mcp-config.json" {
             mcpServers.beamshift.command = "beamshift-mcp-stdio";
           };
+          beamshiftAgyHooksJson = jsonFormat.generate "beamshift-agy-hooks.json" {
+            board-notifications = {
+              SessionStart = [
+                {
+                  type = "command";
+                  command = "beamshift-board-notify agy-hook";
+                  timeout = 5;
+                }
+              ];
+              PreInvocation = [
+                {
+                  type = "command";
+                  command = "beamshift-board-notify agy-hook";
+                  timeout = 5;
+                }
+              ];
+              Stop = [
+                {
+                  type = "command";
+                  command = "beamshift-board-notify agy-hook";
+                  timeout = 5;
+                }
+              ];
+            };
+          };
           beamshiftAgyMcpPlugin = pkgs.runCommand "beamshift-agy-mcp-plugin" { } ''
             mkdir -p "$out"
             cp "${beamshiftAgyPluginJson}" "$out/plugin.json"
             cp "${beamshiftAgyMcpConfigJson}" "$out/mcp_config.json"
+            cp "${beamshiftAgyHooksJson}" "$out/hooks.json"
           '';
+          beamshiftCcBoardPluginJson = jsonFormat.generate "beamshift-cc-board-plugin.json" {
+            name = "beamshift-board";
+            version = "0.1.0";
+            description = "Delivers debounced Beamshift project board updates into the session chat history.";
+            author.name = "beamshift";
+          };
+          beamshiftCcBoardHooksJson = jsonFormat.generate "beamshift-cc-board-hooks.json" {
+            description = "Watches debounced Beamshift board events and delivers relevant updates to the session.";
+            modules = [ "./register.ts" ];
+          };
+          beamshiftCcBoardPlugin = pkgs.runCommand "beamshift-cc-board-plugin" { } ''
+            mkdir -p "$out/.claude-plugin" "$out/hooks"
+            cp "${beamshiftCcBoardPluginJson}" "$out/.claude-plugin/plugin.json"
+            cp "${beamshiftCcBoardHooksJson}" "$out/hooks/hooks.json"
+            cp "${./guest/cc-board-plugin/hooks/register.ts}" "$out/hooks/register.ts"
+          '';
+          beamshiftPiBoardExtension = ./guest/pi-board/beamshift-board.ts;
           guestHostFiles = {
             clipboard = {
               envVar = "BEAMSHIFT_CLIPBOARD_HOST_FILE";
@@ -762,6 +808,7 @@
                 fi
                 chmod 600 "$PI_MERGED_MCP"
                 emit rule ro "$PI_AGENT_DIR/mcp.json" "$PI_MERGED_MCP"
+                emit rule ro "$PI_AGENT_DIR/extensions/beamshift-board.ts" "${beamshiftPiBoardExtension}"
               fi
             '';
           };
@@ -810,7 +857,6 @@
             let
               runtimeDir = config.isolatedVm.runtimeDir;
               clipboardConfigPath = "${runtimeDir}/${clipboardConfigFile}";
-              mcpConfigPath = "${runtimeDir}/${mcpConfigFile}";
             in
             {
               environment.systemPackages = [ shim ];
@@ -818,7 +864,6 @@
                 WAYLAND_DISPLAY = lib.mkForce "beamshift";
                 CLAUDE_CODE_NO_FLICKER = "1";
                 BEAMSHIFT_CLIPBOARD_CONFIG = clipboardConfigPath;
-                BEAMSHIFT_MCP_CONFIG = mcpConfigPath;
               };
               systemd.services.beamshift-vm-filesd = {
                 description = "Beamshift VM file streaming daemon";
@@ -866,6 +911,7 @@
                 }
                 // lib.optionalAttrs hasCc {
                   BEAMSHIFT_CC_BIN = lib.getExe config.agenticVm.cc.package;
+                  CLAUDE_CODE_PLUGIN_DIRS = "${beamshiftCcBoardPlugin}";
                 }
                 // lib.optionalAttrs hasAgy {
                   BEAMSHIFT_AGY_BIN = lib.getExe harnessPkgs.antigravity-cli;
@@ -924,16 +970,41 @@
                 text = builtins.readFile "${agentic-vm}/harnesses/cc/entrypoint.sh";
               };
               ccStart = pkgs.writeShellScript "beamshift-cc" ''
-                export CLAUDE_CODE_PLUGIN_DIRS="${ccVmHostPlugin}''${CLAUDE_CODE_PLUGIN_DIRS:+:$CLAUDE_CODE_PLUGIN_DIRS}"
+                plugin_dirs="${ccVmHostPlugin}"
                 mcp_args=()
                 if [ -r "${mcpConfigPath}" ]; then
+                  plugin_dirs="${ccVmHostPlugin}:${beamshiftCcBoardPlugin}"
                   mcp_args=(--mcp-config "${beamshiftCcMcpConfig}")
                 fi
+                export CLAUDE_CODE_PLUGIN_DIRS="$plugin_dirs''${CLAUDE_CODE_PLUGIN_DIRS:+:$CLAUDE_CODE_PLUGIN_DIRS}"
                 exec ${lib.getExe ccEntrypoint} ${lib.getExe ccCfg.package} ${config.agenticVm.promptFile} \
                   --dangerously-skip-permissions "''${mcp_args[@]}" "$@"
               '';
             in
-            lib.optionalAttrs hasCc {
+            {
+              environment.variables = {
+                BEAMSHIFT_MCP_CONFIG = mcpConfigPath;
+              };
+              systemd.services.beamshift-board-notifyd = {
+                description = "Beamshift board notification daemon";
+                wantedBy = [ "multi-user.target" ];
+                after = [ "isolated-vm-setup.service" "isolated-vm-voidport.service" "network.target" ];
+                requires = [ "isolated-vm-voidport.service" ];
+                unitConfig.ConditionPathExists = mcpConfigPath;
+                environment = {
+                  HOME = "/root";
+                  BEAMSHIFT_MCP_CONFIG = mcpConfigPath;
+                };
+                serviceConfig = {
+                  ExecStart = "${shim}/bin/beamshift-board-notify daemon --out-dir /run/beamshift-board-events";
+                  RuntimeDirectory = "beamshift-board-events";
+                  RuntimeDirectoryMode = "0755";
+                  Restart = "on-failure";
+                  RestartSec = "2s";
+                };
+              };
+            }
+            // lib.optionalAttrs hasCc {
               agenticVm.harnesses.cc.command = lib.mkForce ccStart;
             };
           cc10xGuestModule = { config, lib, pkgs, ... }:
@@ -954,11 +1025,13 @@
                 text = builtins.readFile "${agentic-vm}/harnesses/cc/entrypoint.sh";
               };
               start = pkgs.writeShellScript "beamshift-10x" ''
-                export CLAUDE_CODE_PLUGIN_DIRS="${vmHostPlugin}''${CLAUDE_CODE_PLUGIN_DIRS:+:$CLAUDE_CODE_PLUGIN_DIRS}"
+                plugin_dirs="${vmHostPlugin}"
                 mcp_args=()
                 if [ -r "${config.isolatedVm.runtimeDir}/${mcpConfigFile}" ]; then
+                  plugin_dirs="${vmHostPlugin}:${beamshiftCcBoardPlugin}"
                   mcp_args=(--mcp-config "${beamshiftCcMcpConfig}")
                 fi
+                export CLAUDE_CODE_PLUGIN_DIRS="$plugin_dirs''${CLAUDE_CODE_PLUGIN_DIRS:+:$CLAUDE_CODE_PLUGIN_DIRS}"
                 exec ${lib.getExe entrypoint} ${lib.getExe cc10xPkg} ${config.agenticVm.promptFile} \
                   --dangerously-skip-permissions "''${mcp_args[@]}" "$@"
               '';

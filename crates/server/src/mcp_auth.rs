@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use beamshift_actor::lock_unpoison;
-use beamshift_core::board::{TaskStatus, TaskTrack};
+use beamshift_core::board::{TaskId, TaskStatus, TaskTrack};
 use beamshift_core::ledger::ConversationId;
-use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
+use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject, McpTabScope};
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner, TabState};
-use beamshift_guest_wire::McpBridgeConfig;
+use beamshift_guest_wire::{MCP_API_PATH, MCP_BOARD_EVENTS_API_PATH, McpBridgeConfig};
 use jsonwebtoken::errors::ErrorKind as JwtErrorKind;
 use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
@@ -177,6 +177,8 @@ struct JwtClaims {
     target_statuses: Vec<String>,
     #[serde(default)]
     subtask_target_statuses: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_id: Option<i64>,
     iat: i64,
 }
 
@@ -184,6 +186,7 @@ struct ActiveSession {
     project_id: ProjectId,
     subject: McpSubject,
     role: McpRole,
+    scoped_task_id: Option<TaskId>,
     active_tab: Option<TabId>,
     vm_id: Option<String>,
     write_seq: u64,
@@ -193,6 +196,7 @@ struct SessionRegistration {
     jti: String,
     subject: McpSubject,
     role: McpRole,
+    scoped_task_id: Option<TaskId>,
     project_id: ProjectId,
     write_seq: u64,
 }
@@ -238,6 +242,7 @@ impl SessionRegistry {
             project_id: reg.project_id,
             subject: reg.subject,
             role: reg.role,
+            scoped_task_id: reg.scoped_task_id,
             active_tab: Some(tab_id.clone()),
             vm_id: None,
             write_seq: reg.write_seq,
@@ -278,6 +283,7 @@ impl SessionRegistry {
             project_id: reg.project_id,
             subject: reg.subject,
             role: reg.role,
+            scoped_task_id: reg.scoped_task_id,
             active_tab: Some(tab_id.clone()),
             vm_id: Some(vm_id.to_owned()),
             write_seq: reg.write_seq,
@@ -319,6 +325,7 @@ impl SessionRegistry {
             project_id: reg.project_id,
             subject: reg.subject,
             role: reg.role,
+            scoped_task_id: reg.scoped_task_id,
             active_tab: None,
             vm_id: None,
             write_seq: reg.write_seq,
@@ -440,20 +447,25 @@ impl McpTokenBroker {
         &self,
         tab_id: &TabId,
         project_id: &ProjectId,
-        role: McpRole,
+        scope: McpTabScope,
         author_label: String,
     ) -> Result<PathBuf, McpAuthError> {
         let jti = Uuid::new_v4().to_string();
         let subject = McpSubject::Tab(tab_id.clone());
-        let principal = McpPrincipal::for_role(
+        let role = scope.role();
+        let scoped_task_id = scope.scoped_task_id();
+        let mut principal = McpPrincipal::for_role(
             jti.clone(),
             subject.clone(),
             project_id.clone(),
             role,
             author_label,
         );
+        if let Some(task_id) = scoped_task_id {
+            principal = principal.with_scoped_task(task_id);
+        }
         let token = mint_jwt(&self.signing_key, &principal)?;
-        let payload = encode_config_json(&self.mcp_url, &token)?;
+        let payload = encode_config_json(&self.mcp_url, role, &token)?;
         let provisioned = self
             .credentials
             .provision_host_file(
@@ -469,6 +481,7 @@ impl McpTokenBroker {
                 jti,
                 subject,
                 role,
+                scoped_task_id,
                 project_id: project_id.clone(),
                 write_seq: provisioned.write_seq,
             },
@@ -492,7 +505,7 @@ impl McpTokenBroker {
             String::from("Project Manager"),
         );
         let token = mint_jwt(&self.signing_key, &principal)?;
-        let payload = encode_config_json(&self.mcp_url, &token)?;
+        let payload = encode_config_json(&self.mcp_url, role, &token)?;
         let provisioned = self
             .credentials
             .provision_host_file(
@@ -508,6 +521,7 @@ impl McpTokenBroker {
                 jti,
                 subject,
                 role,
+                scoped_task_id: None,
                 project_id: project_id.clone(),
                 write_seq: provisioned.write_seq,
             },
@@ -556,7 +570,7 @@ impl McpTokenBroker {
                     tab_id,
                     vm_id,
                     &pending.project_id,
-                    McpRole::ManualSession,
+                    McpTabScope::ManualSession,
                     pending.author_label,
                 )
                 .await
@@ -578,20 +592,25 @@ impl McpTokenBroker {
         tab_id: &TabId,
         vm_id: &str,
         project_id: &ProjectId,
-        role: McpRole,
+        scope: McpTabScope,
         author_label: String,
     ) -> Result<(), McpAuthError> {
         let jti = Uuid::new_v4().to_string();
         let subject = McpSubject::Vm(vm_id.to_owned());
-        let principal = McpPrincipal::for_role(
+        let role = scope.role();
+        let scoped_task_id = scope.scoped_task_id();
+        let mut principal = McpPrincipal::for_role(
             jti.clone(),
             subject.clone(),
             project_id.clone(),
             role,
             author_label,
         );
+        if let Some(task_id) = scoped_task_id {
+            principal = principal.with_scoped_task(task_id);
+        }
         let token = mint_jwt(&self.signing_key, &principal)?;
-        let payload = encode_config_json(&self.mcp_url, &token)?;
+        let payload = encode_config_json(&self.mcp_url, role, &token)?;
 
         let provisioned = self
             .credentials
@@ -612,6 +631,7 @@ impl McpTokenBroker {
                 jti,
                 subject,
                 role,
+                scoped_task_id,
                 project_id: project_id.clone(),
                 write_seq: provisioned.write_seq,
             },
@@ -749,7 +769,7 @@ impl McpTokenBroker {
                         &tab.id,
                         vm_id,
                         project_id,
-                        McpRole::ManualSession,
+                        McpTabScope::ManualSession,
                         author_label,
                     )
                     .await
@@ -798,6 +818,7 @@ impl McpTokenBroker {
                 session.project_id == principal.project_id
                     && session.subject == principal.sub
                     && session.role == principal.role
+                    && session.scoped_task_id == principal.scoped_task_id
             })
         };
         if !active {
@@ -841,6 +862,7 @@ fn mint_jwt(
                 .map(|status| status.as_str().to_owned())
                 .collect(),
         ),
+        task_id: principal.scoped_task_id.map(TaskId::as_i64),
         iat: OffsetDateTime::now_utc().unix_timestamp(),
     };
     let encoding_key = EncodingKey::from_secret(&signing_key.0);
@@ -913,6 +935,7 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
         project_id: ProjectId::new(claims.project_id),
         role,
         author_label: claims.author_label,
+        scoped_task_id: claims.task_id.map(TaskId::new),
         permissions,
         allowed_tracks,
         allowed_target_statuses,
@@ -981,10 +1004,22 @@ const fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn encode_config_json(url: &str, token: &SignedMcpToken) -> Result<Vec<u8>, McpAuthError> {
+fn derive_events_url(mcp_url: &str) -> String {
+    let trimmed = mcp_url.trim_end_matches('/');
+    let root = trimmed.strip_suffix(MCP_API_PATH).unwrap_or(trimmed);
+    format!("{root}{MCP_BOARD_EVENTS_API_PATH}")
+}
+
+fn encode_config_json(
+    url: &str,
+    role: McpRole,
+    token: &SignedMcpToken,
+) -> Result<Vec<u8>, McpAuthError> {
     serde_json::to_vec(&McpBridgeConfig {
         url: url.to_owned(),
         token: token.as_str().to_owned(),
+        events_url: Some(derive_events_url(url)),
+        notify_enabled: Some(role != McpRole::ProjectManager),
     })
     .map_err(|source| McpAuthError::EncodeConfig { source })
 }

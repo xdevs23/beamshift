@@ -21,6 +21,10 @@ path = "src/bin/beamshift_vm_filesd.rs"
 name = "beamshift-mcp-stdio"
 path = "src/bin/beamshift_mcp_stdio.rs"
 
+[[bin]]
+name = "beamshift-board-notify"
+path = "src/bin/beamshift_board_notify.rs"
+
 [dependencies]
 beamshift-confined-fs.workspace = true
 beamshift-guest-wire.workspace = true

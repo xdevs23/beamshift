@@ -31,6 +31,7 @@ pub const VM_FILES_STAT_SUBPATH: &str = "/stat";
 pub const VM_FILES_TELEMETRY_SUBPATH: &str = "/telemetry";
 
 pub const MCP_API_PATH: &str = "/mcp";
+pub const MCP_BOARD_EVENTS_API_PATH: &str = "/api/mcp/board-events";
 
 pub const HEADER_VM_FILES_CAPABILITIES: &str = "x-beamshift-vm-files-capabilities";
 pub const CAPABILITY_TELEMETRY: &str = "telemetry";
@@ -64,6 +65,10 @@ impl fmt::Debug for ClipboardBridgeConfig {
 pub struct McpBridgeConfig {
     pub url: String,
     pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_enabled: Option<bool>,
 }
 
 impl fmt::Debug for McpBridgeConfig {
@@ -71,6 +76,8 @@ impl fmt::Debug for McpBridgeConfig {
         formatter
             .debug_struct("McpBridgeConfig")
             .field("url", &self.url)
+            .field("events_url", &self.events_url)
+            .field("notify_enabled", &self.notify_enabled)
             .field("token", &format_args!("<redacted>"))
             .finish()
     }
@@ -241,6 +248,93 @@ pub struct VmTelemetryReport {
     pub store_total_bytes: Option<u64>,
     #[serde(default)]
     pub top_processes: Vec<VmTelemetryProcess>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardChangesStatusWire {
+    Bootstrap,
+    UpToDate,
+    ChangesAvailable,
+    FilteredEmpty,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardEventKindWire {
+    TaskCreated,
+    TaskUpdated,
+    TaskStatusMoved,
+    TaskDeleted,
+    MilestoneCreated,
+    MilestoneUpdated,
+    MilestoneDeleted,
+    CommentAdded,
+    CommentDeleted,
+    EvidenceAdded,
+    EvidenceDeleted,
+    RequestCreated,
+    RequestAnswered,
+    RequestClosed,
+    RequestDeleted,
+    DraftAttached,
+    DraftDecided,
+    DraftDeleted,
+    RelationChanged,
+    SnippetChanged,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardActorKindWire {
+    User,
+    Agent,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardTrackWire {
+    Manual,
+    Orchestrated,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardNotificationEvent {
+    pub seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<BoardTrackWire>,
+    pub kind: BoardEventKindWire,
+    pub actor_kind: BoardActorKindWire,
+    pub actor_label: String,
+    pub summary: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardNotificationBatch {
+    pub status: BoardChangesStatusWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_cursor: Option<i64>,
+    pub next_cursor: i64,
+    pub latest_cursor: i64,
+    pub has_more: bool,
+    pub events: Vec<BoardNotificationEvent>,
+    pub formatted_markdown: String,
+    pub summary: String,
 }
 
 #[cfg(test)]

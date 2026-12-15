@@ -3,6 +3,7 @@
 use std::str::FromStr;
 
 use beamshift_core::board::{AuthorKind, BoardAuthor, TaskId, TaskWriteGuard};
+use beamshift_core::board_event::{BoardEventActor, BoardEventKind};
 use beamshift_core::board_evidence::{
     NewTaskEvidence, TaskEvidence, TaskEvidenceId, TaskEvidenceKind,
 };
@@ -10,6 +11,7 @@ use beamshift_core::project::ProjectId;
 use rusqlite::{Row, Transaction, params};
 
 use crate::board::ensure_task_writable;
+use crate::board_events::{NewBoardEvent, record_board_event, truncate_preview};
 use crate::{StoreError, StoredValueError};
 
 pub(crate) fn insert_task_evidence(
@@ -19,7 +21,7 @@ pub(crate) fn insert_task_evidence(
     guard: Option<&TaskWriteGuard>,
     now: i64,
 ) -> Result<TaskEvidence, StoreError> {
-    ensure_task_writable(transaction, task_id, guard)?;
+    let task = ensure_task_writable(transaction, task_id, guard)?;
     let author = input.author();
     let inserted = transaction
         .execute(
@@ -52,8 +54,29 @@ pub(crate) fn insert_task_evidence(
         });
     }
 
+    let evidence_id = TaskEvidenceId::new(transaction.last_insert_rowid());
+    let actor = match guard {
+        Some(active_guard) => active_guard.actor.clone(),
+        None => BoardEventActor::from_author(author, None),
+    };
+    let preview = truncate_preview(input.title(), 100);
+    record_board_event(
+        transaction,
+        &NewBoardEvent::for_task(
+            &task,
+            BoardEventKind::EvidenceAdded,
+            &actor,
+            format!(
+                "Added {} evidence on {}: \"{preview}\"",
+                input.kind().as_str(),
+                task.id.display_key()
+            ),
+            now,
+        ),
+    )?;
+
     Ok(TaskEvidence {
-        id: TaskEvidenceId::new(transaction.last_insert_rowid()),
+        id: evidence_id,
         task_id,
         kind: input.kind(),
         title: input.title().to_owned(),

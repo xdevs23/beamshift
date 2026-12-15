@@ -11,7 +11,8 @@ use serde_json::value::RawValue;
 
 use super::{
     RequestTimeouts, ShimError, bearer_header, build_agent, read_bounded_body,
-    read_bridge_config_file, read_error_detail, validate_bridge_credentials, write_stderr_line,
+    read_bridge_config_file, read_error_detail, validate_bridge_credentials, validate_bridge_url,
+    write_stderr_line,
 };
 
 const MCP_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -23,6 +24,8 @@ const JSONRPC_INVALID_REQUEST: i32 = -32600;
 pub(crate) struct McpConfig {
     pub(crate) url: String,
     pub(crate) token: String,
+    pub(crate) events_url: Option<String>,
+    pub(crate) notify_enabled: bool,
 }
 
 impl fmt::Debug for McpConfig {
@@ -30,16 +33,29 @@ impl fmt::Debug for McpConfig {
         formatter
             .debug_struct("McpConfig")
             .field("url", &self.url)
+            .field("events_url", &self.events_url)
+            .field("notify_enabled", &self.notify_enabled)
             .field("token", &format_args!("<redacted>"))
             .finish()
     }
 }
 
-fn load_mcp_config() -> Result<McpConfig, ShimError> {
+pub(crate) fn load_mcp_config() -> Result<McpConfig, ShimError> {
     let parsed: McpBridgeConfig =
         read_bridge_config_file(MCP_CONFIG_ENV_VAR, MCP_CONFIG_FILE_NAME)?;
     let (url, token) = validate_bridge_credentials(&parsed.url, &parsed.token)?;
-    Ok(McpConfig { url, token })
+    let events_url = parsed
+        .events_url
+        .as_deref()
+        .map(validate_bridge_url)
+        .transpose()?;
+    let notify_enabled = parsed.notify_enabled.unwrap_or(true);
+    Ok(McpConfig {
+        url,
+        token,
+        events_url,
+        notify_enabled,
+    })
 }
 
 pub fn run_mcp_stdio<R: BufRead, W: Write>(

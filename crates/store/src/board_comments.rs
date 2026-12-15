@@ -4,10 +4,14 @@ use std::str::FromStr;
 
 use beamshift_core::board::{AuthorKind, BoardAuthor, TaskId, TaskWriteGuard};
 use beamshift_core::board_comment::{NewTaskComment, TaskComment, TaskCommentId};
+use beamshift_core::board_event::{BoardEventActor, BoardEventKind};
 use beamshift_core::project::ProjectId;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use crate::board::ensure_task_writable;
+use crate::board_events::{
+    NewBoardEvent, query_task_event_meta, record_board_event, truncate_preview,
+};
 use crate::{StoreError, StoredValueError};
 
 pub(crate) fn insert_task_comment(
@@ -17,7 +21,7 @@ pub(crate) fn insert_task_comment(
     guard: Option<&TaskWriteGuard>,
     now: i64,
 ) -> Result<TaskComment, StoreError> {
-    ensure_task_writable(transaction, task_id, guard)?;
+    let task = ensure_task_writable(transaction, task_id, guard)?;
     if let Some(parent_id) = input.parent_comment_id() {
         let valid_parent: Option<i64> = transaction
             .query_row(
@@ -69,8 +73,30 @@ pub(crate) fn insert_task_comment(
         });
     }
 
+    let comment_id = TaskCommentId::new(transaction.last_insert_rowid());
+    let actor = match guard {
+        Some(active_guard) => active_guard.actor.clone(),
+        None => BoardEventActor::from_author(author, None),
+    };
+    let verb = if input.parent_comment_id().is_some() {
+        "Replied on"
+    } else {
+        "Commented on"
+    };
+    let preview = truncate_preview(input.body(), 100);
+    record_board_event(
+        transaction,
+        &NewBoardEvent::for_task(
+            &task,
+            BoardEventKind::CommentAdded,
+            &actor,
+            format!("{verb} {}: \"{preview}\"", task.id.display_key()),
+            now,
+        ),
+    )?;
+
     Ok(TaskComment {
-        id: TaskCommentId::new(transaction.last_insert_rowid()),
+        id: comment_id,
         task_id,
         parent_comment_id: input.parent_comment_id(),
         author: author.clone(),
@@ -83,7 +109,19 @@ pub(crate) fn insert_task_comment(
 pub(crate) fn remove_task_comment(
     transaction: &Transaction<'_>,
     id: TaskCommentId,
+    now: i64,
 ) -> Result<bool, StoreError> {
+    let task_id: Option<i64> = transaction
+        .query_row(
+            "SELECT task_id FROM task_comments WHERE id = ?1;",
+            params![id.as_i64()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "read task_comment before delete",
+            source,
+        })?;
     let deleted = transaction
         .execute(
             "DELETE FROM task_comments WHERE id = ?1;",
@@ -93,6 +131,24 @@ pub(crate) fn remove_task_comment(
             operation: "delete_task_comment",
             source,
         })?;
+    if deleted > 0
+        && let Some(raw_task_id) = task_id
+        && let Some(meta) = query_task_event_meta(transaction, TaskId::new(raw_task_id))?
+    {
+        let actor = BoardEventActor::user();
+        let tid = TaskId::new(raw_task_id);
+        record_board_event(
+            transaction,
+            &NewBoardEvent::for_task_meta(
+                tid,
+                &meta,
+                BoardEventKind::CommentDeleted,
+                &actor,
+                format!("Deleted comment on {}", tid.display_key()),
+                now,
+            ),
+        )?;
+    }
     Ok(deleted > 0)
 }
 

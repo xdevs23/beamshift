@@ -7,10 +7,12 @@ use beamshift_core::board::{
     MilestoneDependency, MilestoneDependencyId, MilestoneId, NewMilestoneDependency,
     NewTaskRelation, TaskId, TaskRelation, TaskRelationId, TaskRelationKind,
 };
+use beamshift_core::board_event::{BoardEventActor, BoardEventKind};
 use beamshift_core::project::ProjectId;
 use rusqlite::{OptionalExtension, Row, Statement, Transaction, params};
 
 use crate::board::{ensure_milestone_in_project, ensure_project_exists};
+use crate::board_events::{NewBoardEvent, query_task_event_meta, record_board_event};
 use crate::{BoardLinkError, StoreError, StoredValueError};
 
 pub(crate) fn insert_task_relation(
@@ -78,8 +80,25 @@ pub(crate) fn insert_task_relation(
         .into());
     }
 
+    let relation_id = TaskRelationId::new(transaction.last_insert_rowid());
+    let actor = BoardEventActor::user();
+    record_task_relation_event(
+        transaction,
+        &input.project_id,
+        from_task_id,
+        to_task_id,
+        &actor,
+        format!(
+            "Added relation: {} {} {}",
+            from_task_id.display_key(),
+            input.kind.verb_phrase(),
+            to_task_id.display_key()
+        ),
+        now,
+    )?;
+
     Ok(TaskRelation {
-        id: TaskRelationId::new(transaction.last_insert_rowid()),
+        id: relation_id,
         project_id: input.project_id.clone(),
         from_task_id,
         to_task_id,
@@ -92,7 +111,23 @@ pub(crate) fn insert_task_relation(
 pub(crate) fn remove_task_relation(
     transaction: &Transaction<'_>,
     id: TaskRelationId,
+    now: i64,
 ) -> Result<bool, StoreError> {
+    let existing = transaction
+        .query_row(
+            "SELECT id, project_id, from_task_id, to_task_id, kind, created_at, updated_at
+             FROM task_relations
+             WHERE id = ?1;",
+            params![id.as_i64()],
+            read_raw_task_relation_row,
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "read task_relation before delete",
+            source,
+        })?
+        .map(parse_raw_task_relation)
+        .transpose()?;
     let deleted = transaction
         .execute(
             "DELETE FROM task_relations WHERE id = ?1;",
@@ -102,6 +137,25 @@ pub(crate) fn remove_task_relation(
             operation: "delete_task_relation",
             source,
         })?;
+    if deleted > 0
+        && let Some(rel) = existing
+    {
+        let actor = BoardEventActor::user();
+        record_task_relation_event(
+            transaction,
+            &rel.project_id,
+            rel.from_task_id,
+            rel.to_task_id,
+            &actor,
+            format!(
+                "Removed relation: {} {} {}",
+                rel.from_task_id.display_key(),
+                rel.kind.verb_phrase(),
+                rel.to_task_id.display_key()
+            ),
+            now,
+        )?;
+    }
     Ok(deleted > 0)
 }
 
@@ -164,8 +218,26 @@ pub(crate) fn insert_milestone_dependency(
         .into());
     }
 
+    let dep_id = MilestoneDependencyId::new(transaction.last_insert_rowid());
+    let actor = BoardEventActor::user();
+    record_board_event(
+        transaction,
+        &NewBoardEvent::for_milestone(
+            &input.project_id,
+            input.milestone_id,
+            BoardEventKind::RelationChanged,
+            &actor,
+            format!(
+                "Added milestone dependency: {} depends on {}",
+                input.milestone_id.display_key(),
+                input.depends_on_milestone_id.display_key()
+            ),
+            now,
+        ),
+    )?;
+
     Ok(MilestoneDependency {
-        id: MilestoneDependencyId::new(transaction.last_insert_rowid()),
+        id: dep_id,
         project_id: input.project_id.clone(),
         milestone_id: input.milestone_id,
         depends_on_milestone_id: input.depends_on_milestone_id,
@@ -177,7 +249,21 @@ pub(crate) fn insert_milestone_dependency(
 pub(crate) fn remove_milestone_dependency(
     transaction: &Transaction<'_>,
     id: MilestoneDependencyId,
+    now: i64,
 ) -> Result<bool, StoreError> {
+    let existing = transaction
+        .query_row(
+            "SELECT id, project_id, milestone_id, depends_on_milestone_id, created_at, updated_at
+             FROM milestone_dependencies
+             WHERE id = ?1;",
+            params![id.as_i64()],
+            map_milestone_dependency_row,
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "read milestone_dependency before delete",
+            source,
+        })?;
     let deleted = transaction
         .execute(
             "DELETE FROM milestone_dependencies WHERE id = ?1;",
@@ -187,7 +273,65 @@ pub(crate) fn remove_milestone_dependency(
             operation: "delete_milestone_dependency",
             source,
         })?;
+    if deleted > 0
+        && let Some(dep) = existing
+    {
+        let actor = BoardEventActor::user();
+        record_board_event(
+            transaction,
+            &NewBoardEvent::for_milestone(
+                &dep.project_id,
+                dep.milestone_id,
+                BoardEventKind::RelationChanged,
+                &actor,
+                format!(
+                    "Removed milestone dependency: {} depends on {}",
+                    dep.milestone_id.display_key(),
+                    dep.depends_on_milestone_id.display_key()
+                ),
+                now,
+            ),
+        )?;
+    }
     Ok(deleted > 0)
+}
+
+fn record_task_relation_event(
+    transaction: &Transaction<'_>,
+    project_id: &ProjectId,
+    from_task_id: TaskId,
+    to_task_id: TaskId,
+    actor: &BoardEventActor,
+    summary: String,
+    now: i64,
+) -> Result<(), StoreError> {
+    let from_meta = query_task_event_meta(transaction, from_task_id)?;
+    let to_meta = query_task_event_meta(transaction, to_task_id)?;
+    let (parent_task_id, milestone_id, track) = match from_meta {
+        Some(meta) => (meta.parent_task_id, meta.milestone_id, Some(meta.track)),
+        None => (None, None, None),
+    };
+    let (secondary_parent, secondary_track) = match to_meta {
+        Some(meta) => (meta.parent_task_id, Some(meta.track)),
+        None => (None, None),
+    };
+    record_board_event(
+        transaction,
+        &NewBoardEvent {
+            project_id,
+            task_id: Some(from_task_id),
+            secondary_task_id: Some(to_task_id),
+            parent_task_id,
+            previous_parent_task_id: secondary_parent,
+            milestone_id,
+            track,
+            previous_track: secondary_track,
+            kind: BoardEventKind::RelationChanged,
+            actor,
+            summary,
+            created_at: now,
+        },
+    )
 }
 
 pub(crate) fn query_task_relations(

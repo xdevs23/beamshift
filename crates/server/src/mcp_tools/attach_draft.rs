@@ -27,6 +27,7 @@ use crate::manager_vm::workspace_dir_for;
 use super::types::{AttachDraftArgs, CallToolResult, DraftOutput};
 use super::{ToolCallError, encode_json_result, parse_args, require_permission, run_store};
 
+#[derive(Debug)]
 pub(super) enum DraftFileError {
     UnsupportedExtension,
     InvalidPath,

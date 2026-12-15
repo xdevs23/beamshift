@@ -246,6 +246,7 @@ impl FromStr for BoardTool {
     }
 }
 
+#[derive(Debug)]
 enum ToolCallError {
     ToolNotAllowed(BoardTool),
     MissingPermission(McpPermission),
@@ -266,7 +267,6 @@ enum ToolCallError {
     NoFieldsToUpdate,
     ReplyRequiresParentComment,
     TrackNotAllowedForCreate(TaskTrack),
-    TrackNotAllowedForUpdate(TaskTrack),
     CreateStatusNotAllowed(TaskStatus),
     TargetStatusNotAllowed(TaskStatus),
     TaskNotFound,
@@ -375,10 +375,6 @@ impl fmt::Display for ToolCallError {
                 formatter,
                 "Your session is not allowed to create tasks on the '{track}' track."
             ),
-            Self::TrackNotAllowedForUpdate(track) => write!(
-                formatter,
-                "Your session is not allowed to set task track to '{track}'."
-            ),
             Self::CreateStatusNotAllowed(status) => write!(
                 formatter,
                 "Your session is not allowed to create tasks in status '{status}'."
@@ -400,10 +396,20 @@ fn format_store_error(err: &StoreError, formatter: &mut fmt::Formatter<'_>) -> f
         StoreError::ProjectNotFound { .. } => formatter.write_str("Project not found."),
         StoreError::MilestoneNotFound { .. } => formatter.write_str("Milestone not found."),
         StoreError::TaskNotFound { .. } => formatter.write_str("Task not found."),
+        StoreError::TaskWriteRefused(TaskWriteRefusal::CreateTrackNotAllowed { track }) => write!(
+            formatter,
+            "Your session is not allowed to create tasks on the '{track}' track."
+        ),
         StoreError::TaskWriteRefused(TaskWriteRefusal::TrackNotAllowed { id, track }) => write!(
             formatter,
             "Your session is not allowed to modify task #{id} on the '{track}' track."
         ),
+        StoreError::TaskWriteRefused(TaskWriteRefusal::TrackChangeNotAllowed { id, from, to }) => {
+            write!(
+                formatter,
+                "Your session is not allowed to change task #{id} from the '{from}' track to the '{to}' track."
+            )
+        }
         StoreError::TaskWriteRefused(TaskWriteRefusal::StatusNotAllowed { id, status }) => write!(
             formatter,
             "Your session is not allowed to modify task #{id} while its status is '{status}'."
@@ -703,17 +709,17 @@ async fn handle_create_task(
     let title = validate_board_title(&args.title).map_err(ToolCallError::Title)?;
     let description = validate_board_description(args.description.as_deref().unwrap_or(""))
         .map_err(ToolCallError::Description)?;
-    let track = match args.track.as_deref() {
-        Some(raw) => parse_track(raw)?,
-        None => TaskTrack::Manual,
-    };
-    if track == TaskTrack::Orchestrated {
-        require_permission(principal, McpPermission::BoardTasksSetTrack)?;
-    }
-    if !principal.allows_track(track) {
-        return Err(ToolCallError::TrackNotAllowedForCreate(track));
-    }
+    let requested_track = args.track.as_deref().map(parse_track).transpose()?;
     let parent_task_id = args.parent_task_id.map(TaskId::new);
+    if parent_task_id.is_none() {
+        let track = requested_track.unwrap_or(TaskTrack::Manual);
+        if track == TaskTrack::Orchestrated {
+            require_permission(principal, McpPermission::BoardTasksSetTrack)?;
+        }
+        if !principal.allows_track(track) {
+            return Err(ToolCallError::TrackNotAllowedForCreate(track));
+        }
+    }
     let status = if parent_task_id.is_some() {
         let requested = args.status.as_deref().map(parse_status).transpose()?;
         if !principal.allows_create_subtask(requested) {
@@ -733,6 +739,7 @@ async fn handle_create_task(
         Some(requested)
     };
 
+    let guard = principal.task_write_guard(false);
     let input = NewTask {
         project_id: principal.project_id.clone(),
         parent_task_id,
@@ -740,12 +747,11 @@ async fn handle_create_task(
         title,
         description,
         status,
-        track,
+        track: requested_track,
     };
     let store = Arc::clone(store);
-    let actor = principal.event_actor();
     let (created, rank) = run_store(move || {
-        let task = store.create_task(&input, &actor)?;
+        let task = store.create_task(&input, Some(&guard))?;
         let rank = match task.parent_task_id {
             Some(parent_id) => store.subtask_rank(parent_id, task.id)?,
             None => None,
@@ -762,6 +768,9 @@ async fn handle_update_task(
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
+    if !BoardTool::UpdateTask.is_visible_to(principal) {
+        return Err(ToolCallError::ToolNotAllowed(BoardTool::UpdateTask));
+    }
     let args: UpdateTaskArgs = parse_args(arguments)?;
     let edits_fields = args.title.is_some()
         || args.description.is_some()
@@ -796,17 +805,7 @@ async fn handle_update_task(
         }
         None => None,
     };
-    let track = match args.track.as_deref() {
-        Some(raw) => {
-            require_permission(principal, McpPermission::BoardTasksSetTrack)?;
-            let parsed = parse_track(raw)?;
-            if !principal.allows_track(parsed) {
-                return Err(ToolCallError::TrackNotAllowedForUpdate(parsed));
-            }
-            Some(parsed)
-        }
-        None => None,
-    };
+    let track = args.track.as_deref().map(parse_track).transpose()?;
 
     let task_id = TaskId::new(args.task_id);
     let guard = principal.task_write_guard(status.is_some() || args.parent_task_id.is_changed());

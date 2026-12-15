@@ -12,7 +12,7 @@ use beamshift_core::board_comment::NewTaskComment;
 use beamshift_core::board_draft::{
     DraftDecision, DraftDecisionAction, DraftKind, DraftStatus, DraftTarget, NewBoardDraft,
 };
-use beamshift_core::board_event::{BoardEventActor, BoardEventKind};
+use beamshift_core::board_event::BoardEventKind;
 use beamshift_core::board_evidence::{NewTaskEvidence, TaskEvidenceKind};
 use beamshift_core::board_request::{NewTaskRequest, TaskRequestResolution, TaskRequestStatus};
 use beamshift_core::ledger::ConversationId;
@@ -111,9 +111,9 @@ fn seed_sample_board_mutations(
             title: String::from("Ship notifications"),
             description: String::new(),
             status: Some(TaskStatus::Ready),
-            track: TaskTrack::Manual,
+            track: Some(TaskTrack::Manual),
         },
-        &BoardEventActor::user(),
+        None,
     )?;
 
     let guard = pm.task_write_guard(true);
@@ -256,9 +256,9 @@ fn records_previous_track_previous_parent_and_both_relation_sides() -> Result<()
             title: String::from("Parent A"),
             description: String::new(),
             status: Some(TaskStatus::InProgress),
-            track: TaskTrack::Orchestrated,
+            track: Some(TaskTrack::Orchestrated),
         },
-        &BoardEventActor::user(),
+        None,
     )?;
     let parent_b = store.create_task(
         &NewTask {
@@ -268,9 +268,9 @@ fn records_previous_track_previous_parent_and_both_relation_sides() -> Result<()
             title: String::from("Parent B"),
             description: String::new(),
             status: Some(TaskStatus::InProgress),
-            track: TaskTrack::Manual,
+            track: Some(TaskTrack::Manual),
         },
-        &BoardEventActor::user(),
+        None,
     )?;
     let child = store.create_task(
         &NewTask {
@@ -280,21 +280,21 @@ fn records_previous_track_previous_parent_and_both_relation_sides() -> Result<()
             title: String::from("Child"),
             description: String::new(),
             status: None,
-            track: TaskTrack::Manual,
+            track: None,
         },
-        &BoardEventActor::user(),
+        None,
     )?;
+    assert_eq!(child.track, TaskTrack::Orchestrated);
 
     let updated = store.update_task(
         child.id,
         &TaskPatch {
-            track: Some(TaskTrack::Orchestrated),
             parent_task_id: FieldPatch::Set(parent_b.id),
             ..TaskPatch::default()
         },
         None,
     )?;
-    assert_eq!(updated.track, TaskTrack::Orchestrated);
+    assert_eq!(updated.track, TaskTrack::Manual);
     assert_eq!(updated.parent_task_id, Some(parent_b.id));
 
     let rel = store.create_task_relation(&NewTaskRelation {
@@ -313,8 +313,8 @@ fn records_previous_track_previous_parent_and_both_relation_sides() -> Result<()
     assert_eq!(reparent_event.task_id, Some(child.id));
     assert_eq!(reparent_event.parent_task_id, Some(parent_b.id));
     assert_eq!(reparent_event.previous_parent_task_id, Some(parent_a.id));
-    assert_eq!(reparent_event.track, Some(TaskTrack::Orchestrated));
-    assert_eq!(reparent_event.previous_track, Some(TaskTrack::Manual));
+    assert_eq!(reparent_event.track, Some(TaskTrack::Manual));
+    assert_eq!(reparent_event.previous_track, Some(TaskTrack::Orchestrated));
 
     for rel_event in [&events[4], &events[5]] {
         assert_eq!(rel_event.kind, BoardEventKind::RelationChanged);

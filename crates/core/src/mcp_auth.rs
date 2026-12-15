@@ -490,6 +490,7 @@ impl McpPrincipal {
             project_id: self.project_id.clone(),
             actor: self.event_actor(),
             allowed_tracks: self.allowed_tracks.clone(),
+            allow_track_change: self.has_permission(McpPermission::BoardTasksSetTrack),
             allowed_source_statuses: check_status_transition.then(|| {
                 self.role
                     .default_allowed_source_statuses()
@@ -527,6 +528,7 @@ impl McpPrincipal {
             project_id: self.project_id.clone(),
             actor: self.event_actor(),
             allowed_tracks: self.allowed_tracks.clone(),
+            allow_track_change: false,
             allowed_source_statuses: Some(OPEN_DRAFT_STATUSES.iter().copied().collect()),
             allowed_subtask_source_statuses: None,
             allowed_target_statuses: None,

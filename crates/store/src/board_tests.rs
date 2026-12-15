@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeSet;
 use std::error::Error;
-use std::fmt::Write;
+use std::fmt::{self, Write};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use beamshift_core::board::{
     AuthorKind, BoardAuthor, BoardStore, FieldPatch, NewTask, NewTaskRelation, Task, TaskId,
-    TaskPatch, TaskRelationKind, TaskStatus, TaskTrack,
+    TaskPatch, TaskRelationKind, TaskStatus, TaskTrack, TaskWriteGuard,
 };
 use beamshift_core::board_comment::NewTaskComment;
 use beamshift_core::board_draft::{DraftKind, NewBoardDraft};
@@ -23,12 +25,69 @@ use crate::{
     configure_connection, migrations::MIGRATIONS,
 };
 
+#[derive(Debug)]
+enum TrackTestError {
+    Io(io::Error),
+    Fmt(fmt::Error),
+    Store(StoreError),
+    Sqlite(rusqlite::Error),
+    MissingTask(TaskId),
+}
+
+impl fmt::Display for TrackTestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => err.fmt(formatter),
+            Self::Fmt(err) => err.fmt(formatter),
+            Self::Store(err) => err.fmt(formatter),
+            Self::Sqlite(err) => err.fmt(formatter),
+            Self::MissingTask(id) => write!(formatter, "missing task #{id}"),
+        }
+    }
+}
+
+impl Error for TrackTestError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Fmt(err) => Some(err),
+            Self::Store(err) => Some(err),
+            Self::Sqlite(err) => Some(err),
+            Self::MissingTask(_) => None,
+        }
+    }
+}
+
+impl From<io::Error> for TrackTestError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<fmt::Error> for TrackTestError {
+    fn from(err: fmt::Error) -> Self {
+        Self::Fmt(err)
+    }
+}
+
+impl From<StoreError> for TrackTestError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<rusqlite::Error> for TrackTestError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sqlite(err)
+    }
+}
+
 struct TempDirGuard {
     path: PathBuf,
 }
 
 impl TempDirGuard {
-    fn new(prefix: &str) -> Result<Self, Box<dyn Error>> {
+    fn new(prefix: &str) -> Result<Self, TrackTestError> {
         let mut bytes = [0_u8; 8];
         getrandom::fill(&mut bytes).map_err(|err| StoreError::RandomSource {
             code: err.raw_os_error().unwrap_or(0).cast_unsigned(),
@@ -55,7 +114,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn create_project(store: &SqliteStore, id: &str) -> Result<ProjectId, Box<dyn Error>> {
+fn create_project(store: &SqliteStore, id: &str) -> Result<ProjectId, TrackTestError> {
     let project_id = ProjectId::new(id);
     let created = store.create_project(&NewProject {
         id: project_id.clone(),
@@ -76,7 +135,7 @@ fn new_top_task(project_id: &ProjectId, title: &str, status: Option<TaskStatus>)
         title: title.to_owned(),
         description: String::new(),
         status,
-        track: TaskTrack::Manual,
+        track: Some(TaskTrack::Manual),
     }
 }
 
@@ -88,12 +147,8 @@ fn new_subtask(project_id: &ProjectId, parent_id: TaskId, title: &str) -> NewTas
         title: title.to_owned(),
         description: String::new(),
         status: None,
-        track: TaskTrack::Manual,
+        track: None,
     }
-}
-
-fn create_user_task(store: &SqliteStore, input: &NewTask) -> Result<Task, StoreError> {
-    store.create_task(input, &BoardEventActor::user())
 }
 
 fn set_status(store: &SqliteStore, id: TaskId, status: TaskStatus) -> Result<Task, StoreError> {
@@ -241,9 +296,9 @@ fn migration_20_upgrades_pre_v20_subtasks_and_enforces_constraints() -> Result<(
         assert_eq!(task.paused_by_parent, expected_paused);
     }
 
-    let next_task = create_user_task(
-        &store,
+    let next_task = store.create_task(
         &new_top_task(&ProjectId::new("proj-m20"), "After upgrade", None),
+        None,
     )?;
     assert!(next_task.id.as_i64() > 31);
 
@@ -281,8 +336,8 @@ fn derived_status_pause_resume_and_dashboard_counts() -> Result<(), Box<dyn Erro
     let store = SqliteStore::open(&dir.path)?;
     let project_id = create_project(&store, "proj-derived")?;
 
-    let parent = create_user_task(&store, &new_top_task(&project_id, "Parent", None))?;
-    let sub_a = create_user_task(&store, &new_subtask(&project_id, parent.id, "Sub A"))?;
+    let parent = store.create_task(&new_top_task(&project_id, "Parent", None), None)?;
+    let sub_a = store.create_task(&new_subtask(&project_id, parent.id, "Sub A"), None)?;
     assert_eq!(sub_a.status, TaskStatus::Recorded);
     assert_eq!(sub_a.stored_status, None);
 
@@ -303,17 +358,17 @@ fn derived_status_pause_resume_and_dashboard_counts() -> Result<(), Box<dyn Erro
         set_status(&store, sub_a.id, TaskStatus::InProgress)?.status,
         TaskStatus::InProgress
     );
-    let sub_b = create_user_task(&store, &new_subtask(&project_id, parent.id, "Sub B"))?;
+    let sub_b = store.create_task(&new_subtask(&project_id, parent.id, "Sub B"), None)?;
     assert_eq!(
         set_status(&store, sub_b.id, TaskStatus::InReview)?.status,
         TaskStatus::InReview
     );
-    let sub_c = create_user_task(&store, &new_subtask(&project_id, parent.id, "Sub C"))?;
+    let sub_c = store.create_task(&new_subtask(&project_id, parent.id, "Sub C"), None)?;
     assert_eq!(
         set_status(&store, sub_c.id, TaskStatus::Done)?.status,
         TaskStatus::Done
     );
-    let sub_d = create_user_task(&store, &new_subtask(&project_id, parent.id, "Sub D"))?;
+    let sub_d = store.create_task(&new_subtask(&project_id, parent.id, "Sub D"), None)?;
 
     let active_dashboard = store.load_dashboard_data()?;
     assert_eq!(active_dashboard.board_in_progress, 2);
@@ -375,19 +430,19 @@ fn subtask_transition_guards_block_invalid_initial_and_parent_states() -> Result
     let store = SqliteStore::open(&dir.path)?;
     let project_id = create_project(&store, "proj-sub-guards")?;
 
-    let parent = create_user_task(
-        &store,
+    let parent = store.create_task(
         &new_top_task(&project_id, "Parent", Some(TaskStatus::Recorded)),
+        None,
     )?;
-    let sub = create_user_task(&store, &new_subtask(&project_id, parent.id, "Sub"))?;
+    let sub = store.create_task(&new_subtask(&project_id, parent.id, "Sub"), None)?;
 
     assert!(matches!(
-        create_user_task(
-            &store,
+        store.create_task(
             &NewTask {
                 status: Some(TaskStatus::InProgress),
                 ..new_subtask(&project_id, parent.id, "Bad initial")
-            }
+            },
+            None,
         ),
         Err(StoreError::BoardTransition(
             BoardTransitionError::SubtaskInitialStatusNotAllowed {
@@ -441,12 +496,12 @@ fn parent_transition_guards_block_ready_with_work_and_incomplete_completion()
     let store = SqliteStore::open(&dir.path)?;
     let project_id = create_project(&store, "proj-parent-guards")?;
 
-    let parent = create_user_task(
-        &store,
+    let parent = store.create_task(
         &new_top_task(&project_id, "Parent", Some(TaskStatus::InProgress)),
+        None,
     )?;
-    let sub1 = create_user_task(&store, &new_subtask(&project_id, parent.id, "Sub 1"))?;
-    let sub2 = create_user_task(&store, &new_subtask(&project_id, parent.id, "Sub 2"))?;
+    let sub1 = store.create_task(&new_subtask(&project_id, parent.id, "Sub 1"), None)?;
+    let sub2 = store.create_task(&new_subtask(&project_id, parent.id, "Sub 2"), None)?;
     assert_eq!(
         set_status(&store, sub1.id, TaskStatus::InProgress)?.status,
         TaskStatus::InProgress
@@ -497,7 +552,7 @@ fn parent_transition_guards_block_ready_with_work_and_incomplete_completion()
         TaskStatus::InReview
     );
     assert!(matches!(
-        create_user_task(&store, &new_subtask(&project_id, parent.id, "Late")),
+        store.create_task(&new_subtask(&project_id, parent.id, "Late"), None),
         Err(StoreError::BoardTransition(
             BoardTransitionError::CannotCreateSubtaskUnderParentStatus {
                 parent_status: TaskStatus::InReview,
@@ -520,7 +575,7 @@ fn parent_transition_guards_block_ready_with_work_and_incomplete_completion()
         TaskStatus::Done
     );
     assert!(matches!(
-        create_user_task(&store, &new_subtask(&project_id, parent.id, "After done")),
+        store.create_task(&new_subtask(&project_id, parent.id, "After done"), None),
         Err(StoreError::BoardTransition(
             BoardTransitionError::CannotCreateSubtaskUnderParentStatus {
                 parent_status: TaskStatus::Done,
@@ -539,11 +594,11 @@ fn promote_leaves_stored_status_untouched_for_untouched_and_paused_subtasks()
     let store = SqliteStore::open(&dir.path)?;
     let project_id = create_project(&store, "proj-promote")?;
 
-    let parent = create_user_task(
-        &store,
+    let parent = store.create_task(
         &new_top_task(&project_id, "Active Parent", Some(TaskStatus::InProgress)),
+        None,
     )?;
-    let untouched = create_user_task(&store, &new_subtask(&project_id, parent.id, "Untouched"))?;
+    let untouched = store.create_task(&new_subtask(&project_id, parent.id, "Untouched"), None)?;
     assert_eq!(untouched.status, TaskStatus::Ready);
     assert_eq!(untouched.stored_status, None);
 
@@ -562,7 +617,7 @@ fn promote_leaves_stored_status_untouched_for_untouched_and_paused_subtasks()
     assert_eq!(redemoted.stored_status, None);
     assert_eq!(redemoted.status, TaskStatus::Ready);
 
-    let worked = create_user_task(&store, &new_subtask(&project_id, parent.id, "Worked"))?;
+    let worked = store.create_task(&new_subtask(&project_id, parent.id, "Worked"), None)?;
     assert_eq!(
         set_status(&store, worked.id, TaskStatus::InProgress)?.status,
         TaskStatus::InProgress
@@ -591,25 +646,25 @@ fn demote_validates_parent_status_and_normalizes_backing_status() -> Result<(), 
     let store = SqliteStore::open(&dir.path)?;
     let project_id = create_project(&store, "proj-demote")?;
 
-    let recorded_parent = create_user_task(
-        &store,
+    let recorded_parent = store.create_task(
         &new_top_task(&project_id, "Recorded Parent", Some(TaskStatus::Recorded)),
+        None,
     )?;
-    let ready_parent = create_user_task(
-        &store,
+    let ready_parent = store.create_task(
         &new_top_task(&project_id, "Ready Parent", Some(TaskStatus::Ready)),
+        None,
     )?;
-    let done_parent = create_user_task(
-        &store,
+    let done_parent = store.create_task(
         &new_top_task(&project_id, "Done Parent", Some(TaskStatus::Done)),
+        None,
     )?;
-    let active_top = create_user_task(
-        &store,
+    let active_top = store.create_task(
         &new_top_task(&project_id, "Active Top", Some(TaskStatus::InProgress)),
+        None,
     )?;
-    let recorded_top = create_user_task(
-        &store,
+    let recorded_top = store.create_task(
         &new_top_task(&project_id, "Recorded Top", Some(TaskStatus::Recorded)),
+        None,
     )?;
 
     assert!(matches!(
@@ -671,16 +726,16 @@ fn guarded_draft_rejects_done_subtask_paused_under_recorded_parent() -> Result<(
     let store = SqliteStore::open(&dir.path)?;
     let project_id = create_project(&store, "proj-paused-draft")?;
 
-    let parent = create_user_task(
-        &store,
+    let parent = store.create_task(
         &new_top_task(&project_id, "Parent", Some(TaskStatus::InProgress)),
+        None,
     )?;
-    let done_sub = create_user_task(&store, &new_subtask(&project_id, parent.id, "Done Sub"))?;
+    let done_sub = store.create_task(&new_subtask(&project_id, parent.id, "Done Sub"), None)?;
     assert_eq!(
         set_status(&store, done_sub.id, TaskStatus::Done)?.status,
         TaskStatus::Done
     );
-    let active_sub = create_user_task(&store, &new_subtask(&project_id, parent.id, "Active Sub"))?;
+    let active_sub = store.create_task(&new_subtask(&project_id, parent.id, "Active Sub"), None)?;
     assert_eq!(
         set_status(&store, active_sub.id, TaskStatus::InProgress)?.status,
         TaskStatus::InProgress
@@ -712,6 +767,417 @@ fn guarded_draft_rejects_done_subtask_paused_under_recorded_parent() -> Result<(
 
     let attached = store.create_board_draft_guarded(active_sub.id, &draft_input, &guard)?;
     assert!(attached.id.as_i64() > 0);
+
+    Ok(())
+}
+
+fn read_backing_track(db_path: &Path, id: TaskId) -> Result<String, TrackTestError> {
+    let conn = Connection::open(db_path)?;
+    configure_connection(&conn)?;
+    let track: String = conn.query_row(
+        "SELECT track FROM tasks WHERE id = ?1;",
+        params![id.as_i64()],
+        |row| row.get(0),
+    )?;
+    Ok(track)
+}
+
+fn overwrite_backing_track(
+    db_path: &Path,
+    id: TaskId,
+    raw_track: &str,
+) -> Result<(), TrackTestError> {
+    let conn = Connection::open(db_path)?;
+    configure_connection(&conn)?;
+    let updated = conn.execute(
+        "UPDATE tasks SET track = ?2 WHERE id = ?1;",
+        params![id.as_i64(), raw_track],
+    )?;
+    assert_eq!(updated, 1);
+    Ok(())
+}
+
+#[test]
+fn subtask_inherits_parent_track_and_rejects_mismatch_on_create_and_update()
+-> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-subtask-track-inherit")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-track-inherit")?;
+
+    let orch_parent = store.create_task(
+        &NewTask {
+            track: Some(TaskTrack::Orchestrated),
+            ..new_top_task(&project_id, "Orch Parent", Some(TaskStatus::InProgress))
+        },
+        None,
+    )?;
+    let manual_parent = store.create_task(
+        &new_top_task(&project_id, "Manual Parent", Some(TaskStatus::InProgress)),
+        None,
+    )?;
+
+    let orch_sub =
+        store.create_task(&new_subtask(&project_id, orch_parent.id, "Orch Sub"), None)?;
+    assert_eq!(orch_sub.track, TaskTrack::Orchestrated);
+    let reloaded_orch = store
+        .get_task(orch_sub.id)?
+        .ok_or(TrackTestError::MissingTask(orch_sub.id))?;
+    assert_eq!(reloaded_orch.track, TaskTrack::Orchestrated);
+
+    let manual_sub = store.create_task(
+        &new_subtask(&project_id, manual_parent.id, "Manual Sub"),
+        None,
+    )?;
+    assert_eq!(manual_sub.track, TaskTrack::Manual);
+
+    let explicit_match = store.create_task(
+        &NewTask {
+            track: Some(TaskTrack::Orchestrated),
+            ..new_subtask(&project_id, orch_parent.id, "Explicit Match")
+        },
+        None,
+    )?;
+    assert_eq!(explicit_match.track, TaskTrack::Orchestrated);
+
+    assert!(matches!(
+        store.create_task(
+            &NewTask {
+                track: Some(TaskTrack::Manual),
+                ..new_subtask(&project_id, orch_parent.id, "Bad Manual Sub")
+            },
+            None,
+        ),
+        Err(StoreError::BoardTransition(
+            BoardTransitionError::SubtaskTrackInherited {
+                task_id: None,
+                parent_task_id,
+                parent_track: TaskTrack::Orchestrated,
+            }
+        )) if parent_task_id == orch_parent.id
+    ));
+    assert!(matches!(
+        store.create_task(
+            &NewTask {
+                track: Some(TaskTrack::Orchestrated),
+                ..new_subtask(&project_id, manual_parent.id, "Bad Orch Sub")
+            },
+            None,
+        ),
+        Err(StoreError::BoardTransition(
+            BoardTransitionError::SubtaskTrackInherited {
+                task_id: None,
+                parent_task_id,
+                parent_track: TaskTrack::Manual,
+            }
+        )) if parent_task_id == manual_parent.id
+    ));
+
+    assert!(matches!(
+        store.update_task(
+            orch_sub.id,
+            &TaskPatch {
+                track: Some(TaskTrack::Manual),
+                ..TaskPatch::default()
+            },
+            None,
+        ),
+        Err(StoreError::BoardTransition(
+            BoardTransitionError::SubtaskTrackInherited {
+                task_id: Some(task_id),
+                parent_task_id,
+                parent_track: TaskTrack::Orchestrated,
+            }
+        )) if task_id == orch_sub.id && parent_task_id == orch_parent.id
+    ));
+
+    let same_track = store.update_task(
+        orch_sub.id,
+        &TaskPatch {
+            track: Some(TaskTrack::Orchestrated),
+            ..TaskPatch::default()
+        },
+        None,
+    )?;
+    assert_eq!(same_track.track, TaskTrack::Orchestrated);
+
+    Ok(())
+}
+
+#[test]
+fn parent_track_change_syncs_subtasks_and_legacy_mismatch_derives_on_read()
+-> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-subtask-track-sync")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-track-sync")?;
+    let db_path = dir.path.join("state.db");
+
+    let parent = store.create_task(
+        &new_top_task(&project_id, "Parent", Some(TaskStatus::InProgress)),
+        None,
+    )?;
+    let sub1 = store.create_task(&new_subtask(&project_id, parent.id, "Sub 1"), None)?;
+    let sub2 = store.create_task(&new_subtask(&project_id, parent.id, "Sub 2"), None)?;
+
+    let updated_parent = store.update_task(
+        parent.id,
+        &TaskPatch {
+            track: Some(TaskTrack::Orchestrated),
+            ..TaskPatch::default()
+        },
+        None,
+    )?;
+    assert_eq!(updated_parent.track, TaskTrack::Orchestrated);
+
+    let board = store.load_board(&project_id)?;
+    for sub_id in [sub1.id, sub2.id] {
+        let fetched = store
+            .get_task(sub_id)?
+            .ok_or(TrackTestError::MissingTask(sub_id))?;
+        assert_eq!(fetched.track, TaskTrack::Orchestrated);
+        let in_board = board
+            .tasks
+            .iter()
+            .find(|task| task.id == sub_id)
+            .ok_or(TrackTestError::MissingTask(sub_id))?;
+        assert_eq!(in_board.track, TaskTrack::Orchestrated);
+        assert_eq!(read_backing_track(&db_path, sub_id)?, "orchestrated");
+    }
+
+    overwrite_backing_track(&db_path, sub1.id, "manual")?;
+    let derived_from_orch_parent = store
+        .get_task(sub1.id)?
+        .ok_or(TrackTestError::MissingTask(sub1.id))?;
+    assert_eq!(derived_from_orch_parent.track, TaskTrack::Orchestrated);
+    let board_after_stale = store.load_board(&project_id)?;
+    let stale_in_board = board_after_stale
+        .tasks
+        .iter()
+        .find(|task| task.id == sub1.id)
+        .ok_or(TrackTestError::MissingTask(sub1.id))?;
+    assert_eq!(stale_in_board.track, TaskTrack::Orchestrated);
+
+    let reverted_parent = store.update_task(
+        parent.id,
+        &TaskPatch {
+            track: Some(TaskTrack::Manual),
+            ..TaskPatch::default()
+        },
+        None,
+    )?;
+    assert_eq!(reverted_parent.track, TaskTrack::Manual);
+    assert_eq!(read_backing_track(&db_path, sub2.id)?, "manual");
+
+    Ok(())
+}
+
+#[test]
+fn nest_inherits_parent_track_and_promote_preserves_inherited_track() -> Result<(), TrackTestError>
+{
+    let dir = TempDirGuard::new("beamshift-subtask-track-reparent")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-track-reparent")?;
+    let db_path = dir.path.join("state.db");
+
+    let orch_parent = store.create_task(
+        &NewTask {
+            track: Some(TaskTrack::Orchestrated),
+            ..new_top_task(&project_id, "Orch Parent", Some(TaskStatus::InProgress))
+        },
+        None,
+    )?;
+    let manual_top = store.create_task(
+        &new_top_task(&project_id, "Manual Top", Some(TaskStatus::Recorded)),
+        None,
+    )?;
+
+    assert!(matches!(
+        store.update_task(
+            manual_top.id,
+            &TaskPatch {
+                parent_task_id: FieldPatch::Set(orch_parent.id),
+                track: Some(TaskTrack::Manual),
+                ..TaskPatch::default()
+            },
+            None,
+        ),
+        Err(StoreError::BoardTransition(
+            BoardTransitionError::SubtaskTrackInherited {
+                task_id: Some(task_id),
+                parent_task_id,
+                parent_track: TaskTrack::Orchestrated,
+            }
+        )) if task_id == manual_top.id && parent_task_id == orch_parent.id
+    ));
+
+    let nested = set_parent(&store, manual_top.id, FieldPatch::Set(orch_parent.id))?;
+    assert_eq!(nested.track, TaskTrack::Orchestrated);
+    assert_eq!(read_backing_track(&db_path, manual_top.id)?, "orchestrated");
+
+    overwrite_backing_track(&db_path, manual_top.id, "manual")?;
+    let promoted = set_parent(&store, manual_top.id, FieldPatch::Clear)?;
+    assert_eq!(promoted.parent_task_id, None);
+    assert_eq!(promoted.track, TaskTrack::Orchestrated);
+    let reloaded = store
+        .get_task(manual_top.id)?
+        .ok_or(TrackTestError::MissingTask(manual_top.id))?;
+    assert_eq!(reloaded.track, TaskTrack::Orchestrated);
+    assert_eq!(read_backing_track(&db_path, manual_top.id)?, "orchestrated");
+
+    Ok(())
+}
+
+#[test]
+fn guarded_create_and_reparent_enforce_parent_track_authorization() -> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-subtask-track-guard")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-track-guard")?;
+
+    let orch_parent = store.create_task(
+        &NewTask {
+            track: Some(TaskTrack::Orchestrated),
+            ..new_top_task(&project_id, "Orch Parent", Some(TaskStatus::InProgress))
+        },
+        None,
+    )?;
+    let manual_top = store.create_task(
+        &new_top_task(&project_id, "Manual Top", Some(TaskStatus::Recorded)),
+        None,
+    )?;
+
+    let manual_only_guard = TaskWriteGuard {
+        project_id: project_id.clone(),
+        actor: BoardEventActor::user(),
+        allowed_tracks: BTreeSet::from([TaskTrack::Manual]),
+        allow_track_change: true,
+        allowed_source_statuses: None,
+        allowed_subtask_source_statuses: None,
+        allowed_target_statuses: None,
+        allowed_subtask_target_statuses: None,
+    };
+
+    assert!(matches!(
+        store.create_task(
+            &new_subtask(&project_id, orch_parent.id, "Bypass Sub"),
+            Some(&manual_only_guard),
+        ),
+        Err(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::CreateTrackNotAllowed {
+                track: TaskTrack::Orchestrated,
+            }
+        ))
+    ));
+    assert!(matches!(
+        store.update_task(
+            manual_top.id,
+            &TaskPatch {
+                parent_task_id: FieldPatch::Set(orch_parent.id),
+                ..TaskPatch::default()
+            },
+            Some(&manual_only_guard),
+        ),
+        Err(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::TrackNotAllowed {
+                id,
+                track: TaskTrack::Orchestrated,
+            }
+        )) if id == orch_parent.id.as_i64()
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn reparent_across_tracks_refused_without_allow_track_change() -> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-subtask-track-change-guard")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-track-change-guard")?;
+
+    let orch_parent = store.create_task(
+        &NewTask {
+            track: Some(TaskTrack::Orchestrated),
+            ..new_top_task(&project_id, "Orch Parent", Some(TaskStatus::InProgress))
+        },
+        None,
+    )?;
+    let manual_parent = store.create_task(
+        &new_top_task(&project_id, "Manual Parent", Some(TaskStatus::InProgress)),
+        None,
+    )?;
+    let manual_top = store.create_task(
+        &new_top_task(&project_id, "Manual Top", Some(TaskStatus::Recorded)),
+        None,
+    )?;
+
+    let no_track_change_guard = TaskWriteGuard {
+        project_id: project_id.clone(),
+        actor: BoardEventActor::user(),
+        allowed_tracks: BTreeSet::from([TaskTrack::Manual, TaskTrack::Orchestrated]),
+        allow_track_change: false,
+        allowed_source_statuses: None,
+        allowed_subtask_source_statuses: None,
+        allowed_target_statuses: None,
+        allowed_subtask_target_statuses: None,
+    };
+
+    assert!(matches!(
+        store.create_task(
+            &NewTask {
+                track: Some(TaskTrack::Orchestrated),
+                ..new_top_task(&project_id, "Top Orch", Some(TaskStatus::Recorded))
+            },
+            Some(&no_track_change_guard),
+        ),
+        Err(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::CreateTrackNotAllowed {
+                track: TaskTrack::Orchestrated,
+            }
+        ))
+    ));
+    assert!(matches!(
+        store.update_task(
+            manual_top.id,
+            &TaskPatch {
+                track: Some(TaskTrack::Orchestrated),
+                ..TaskPatch::default()
+            },
+            Some(&no_track_change_guard),
+        ),
+        Err(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::TrackChangeNotAllowed {
+                id,
+                from: TaskTrack::Manual,
+                to: TaskTrack::Orchestrated,
+            }
+        )) if id == manual_top.id.as_i64()
+    ));
+    assert!(matches!(
+        store.update_task(
+            manual_top.id,
+            &TaskPatch {
+                parent_task_id: FieldPatch::Set(orch_parent.id),
+                ..TaskPatch::default()
+            },
+            Some(&no_track_change_guard),
+        ),
+        Err(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::TrackChangeNotAllowed {
+                id,
+                from: TaskTrack::Manual,
+                to: TaskTrack::Orchestrated,
+            }
+        )) if id == manual_top.id.as_i64()
+    ));
+
+    let same_track_nested = store.update_task(
+        manual_top.id,
+        &TaskPatch {
+            parent_task_id: FieldPatch::Set(manual_parent.id),
+            ..TaskPatch::default()
+        },
+        Some(&no_track_change_guard),
+    )?;
+    assert_eq!(same_track_nested.parent_task_id, Some(manual_parent.id));
+    assert_eq!(same_track_nested.track, TaskTrack::Manual);
 
     Ok(())
 }

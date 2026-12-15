@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
-use beamshift_core::board::{TaskId, TaskStatus};
+use beamshift_core::board::{TaskId, TaskStatus, TaskTrack};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoardTransitionError {
@@ -40,6 +40,11 @@ pub enum BoardTransitionError {
         task_id: TaskId,
         parent_task_id: TaskId,
         task_status: TaskStatus,
+    },
+    SubtaskTrackInherited {
+        task_id: Option<TaskId>,
+        parent_task_id: TaskId,
+        parent_track: TaskTrack,
     },
 }
 
@@ -123,6 +128,22 @@ impl fmt::Display for BoardTransitionError {
                 task_status.display_label(),
                 TaskStatus::Ready.display_label(),
                 TaskStatus::Recorded.display_label()
+            ),
+            Self::SubtaskTrackInherited {
+                task_id: Some(task_id),
+                parent_task_id,
+                parent_track,
+            } => write!(
+                formatter,
+                "Cannot change sub-task #{task_id} track independently. Sub-tasks inherit the '{parent_track}' track from parent task #{parent_task_id}; change the parent task's track instead."
+            ),
+            Self::SubtaskTrackInherited {
+                task_id: None,
+                parent_task_id,
+                parent_track,
+            } => write!(
+                formatter,
+                "Cannot create a sub-task with a different track than parent task #{parent_task_id}. Sub-tasks inherit the '{parent_track}' track from their parent; omit track or change the parent task's track instead."
             ),
         }
     }

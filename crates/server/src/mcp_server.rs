@@ -32,7 +32,8 @@ Subtask status derivation:
 - While a parent is `in_progress`, subtasks with `stored_status: null` have effective `status: ready`; subtasks with stored work resume their stored status.
 
 Transition rules:
-- Create subtasks under parents in `recorded`, `ready`, or `in_progress` (omit `status` so they inherit from the parent).
+- Create subtasks under parents in `recorded`, `ready`, or `in_progress` (omit `status` and `track` so they inherit from the parent).
+- Subtasks inherit their parent's `track`; change the parent task's `track` instead.
 - Subtasks can only change status (`ready`, `in_progress`, `in_review`, or `done` where permitted) while their parent task is `in_progress`. Moving a subtask back to `ready` clears `stored_status` to `null`.
 - Never set a subtask directly to `recorded`; shelve the parent task instead.
 - A parent task cannot move to `in_review` or `done` until every subtask is `done`.

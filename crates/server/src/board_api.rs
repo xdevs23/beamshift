@@ -144,6 +144,7 @@ impl BoardApiError {
             BoardTransitionError::SubtaskInitialStatusNotAllowed { .. } => {
                 "invalid_subtask_initial_status"
             }
+            BoardTransitionError::SubtaskTrackInherited { .. } => "subtask_track_inherited",
         };
         Self::conflict(code, refusal.to_string())
     }
@@ -251,10 +252,7 @@ pub async fn create_task(
     let title = validate_title(&payload.title)?;
     let description = validate_description(&payload.description)?;
     let status = payload.status.map(wire_to_status).transpose()?;
-    let track = match payload.track {
-        Some(raw) => wire_to_track(raw)?,
-        None => TaskTrack::Manual,
-    };
+    let track = payload.track.map(wire_to_track).transpose()?;
     let input = NewTask {
         project_id: ProjectId::new(project_id),
         parent_task_id: payload.parent_task_id.map(TaskId::new),
@@ -266,7 +264,7 @@ pub async fn create_task(
     };
     let store = Arc::clone(&context.store);
     let (created, rank) = task::spawn_blocking(move || {
-        let task = store.create_task(&input, &BoardEventActor::user())?;
+        let task = store.create_task(&input, None)?;
         let rank = match task.parent_task_id {
             Some(parent_id) => store.subtask_rank(parent_id, task.id)?,
             None => None,
@@ -685,6 +683,22 @@ mod tests {
                     task_status: TaskStatus::InProgress,
                 },
                 "cannot_nest_active_task_under_ready_parent",
+            ),
+            (
+                BoardTransitionError::SubtaskTrackInherited {
+                    task_id: None,
+                    parent_task_id: TaskId::new(1),
+                    parent_track: TaskTrack::Orchestrated,
+                },
+                "subtask_track_inherited",
+            ),
+            (
+                BoardTransitionError::SubtaskTrackInherited {
+                    task_id: Some(TaskId::new(2)),
+                    parent_task_id: TaskId::new(1),
+                    parent_track: TaskTrack::Manual,
+                },
+                "subtask_track_inherited",
             ),
         ];
 

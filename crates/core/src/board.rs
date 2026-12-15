@@ -471,6 +471,7 @@ pub struct TaskWriteGuard {
     pub project_id: ProjectId,
     pub actor: BoardEventActor,
     pub allowed_tracks: BTreeSet<TaskTrack>,
+    pub allow_track_change: bool,
     pub allowed_source_statuses: Option<BTreeSet<TaskStatus>>,
     pub allowed_subtask_source_statuses: Option<BTreeSet<TaskStatus>>,
     pub allowed_target_statuses: Option<BTreeSet<TaskStatus>>,
@@ -491,7 +492,7 @@ pub struct NewTask {
     pub title: String,
     pub description: String,
     pub status: Option<TaskStatus>,
-    pub track: TaskTrack,
+    pub track: Option<TaskTrack>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -709,7 +710,11 @@ pub trait BoardStore: Send + Sync {
 
     fn get_task(&self, id: TaskId) -> Result<Option<Task>, Self::Error>;
 
-    fn create_task(&self, input: &NewTask, actor: &BoardEventActor) -> Result<Task, Self::Error>;
+    fn create_task(
+        &self,
+        input: &NewTask,
+        guard: Option<&TaskWriteGuard>,
+    ) -> Result<Task, Self::Error>;
 
     fn update_task(
         &self,

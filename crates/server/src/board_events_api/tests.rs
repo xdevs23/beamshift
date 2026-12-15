@@ -8,8 +8,8 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::get;
-use beamshift_core::board::{BoardStore, NewTask, TaskId, TaskStatus, TaskTrack};
-use beamshift_core::board_event::{BoardChangesStatus, BoardEventActor};
+use beamshift_core::board::{BoardStore, NewTask, TaskId, TaskStatus, TaskTrack, TaskWriteGuard};
+use beamshift_core::board_event::BoardChangesStatus;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject, McpTabScope};
@@ -153,7 +153,7 @@ fn create_task_on_track(
     project_id: &ProjectId,
     title: &str,
     track: TaskTrack,
-    actor: &BoardEventActor,
+    guard: Option<&TaskWriteGuard>,
 ) -> Result<TaskId, ApiTestError> {
     let task = store.create_task(
         &NewTask {
@@ -163,9 +163,9 @@ fn create_task_on_track(
             title: title.to_owned(),
             description: String::new(),
             status: Some(TaskStatus::Ready),
-            track,
+            track: Some(track),
         },
-        actor,
+        guard,
     )?;
     Ok(task.id)
 }
@@ -217,14 +217,14 @@ async fn long_poll_carries_cursor_past_filtered_empty_and_coalesces_burst()
     let hub = Arc::new(hub);
     let shutdown = CancellationToken::new();
     let manual = manual_principal(&project_id, "vm-1");
-    let pm_actor = McpPrincipal::for_role(
+    let pm_guard = McpPrincipal::for_role(
         String::from("jti-pm"),
         McpSubject::ManagerConversation(ConversationId::new(7)),
         project_id.clone(),
         McpRole::ProjectManager,
         String::from("Project Manager"),
     )
-    .event_actor();
+    .task_write_guard(false);
 
     let (tx, rx) = mpsc::channel(1);
     let (p_store, p_hub, p_shut, p_prin) = (
@@ -257,7 +257,7 @@ async fn long_poll_carries_cursor_past_filtered_empty_and_coalesces_burst()
         &project_id,
         "Orch only",
         TaskTrack::Orchestrated,
-        &pm_actor,
+        Some(&pm_guard),
     )?;
     assert!(orch.as_i64() > 0);
     tx.send(board_signal_envelope(1))
@@ -273,7 +273,7 @@ async fn long_poll_carries_cursor_past_filtered_empty_and_coalesces_burst()
         &project_id,
         "Burst task 1",
         TaskTrack::Manual,
-        &pm_actor,
+        Some(&pm_guard),
     )?;
     assert!(t1.as_i64() > 0);
     p1.send(board_signal_envelope(2));
@@ -287,14 +287,14 @@ async fn long_poll_carries_cursor_past_filtered_empty_and_coalesces_burst()
         &project_id,
         "Burst task 2",
         TaskTrack::Manual,
-        &pm_actor,
+        Some(&pm_guard),
     )?;
     let t3 = create_task_on_track(
         &store,
         &project_id,
         "Burst task 3",
         TaskTrack::Manual,
-        &pm_actor,
+        Some(&pm_guard),
     )?;
     assert!(t2.as_i64() > 0 && t3.as_i64() > 0);
     p2.send(board_signal_envelope(3));
@@ -321,30 +321,18 @@ fn remaining_count_and_has_more_ignore_irrelevant_tail_events() -> Result<(), Ap
         McpRole::ManualSession,
         String::from("manual-agent"),
     );
-    let user = BoardEventActor::user();
+    let manual_guard = manual.task_write_guard(false);
 
-    let m1 = create_task_on_track(&store, &project_id, "Manual 1", TaskTrack::Manual, &user)?;
-    let m2 = create_task_on_track(&store, &project_id, "Manual 2", TaskTrack::Manual, &user)?;
-    let o1 = create_task_on_track(
-        &store,
-        &project_id,
-        "Orch 1",
-        TaskTrack::Orchestrated,
-        &user,
-    )?;
-    let o2 = create_task_on_track(
-        &store,
-        &project_id,
-        "Orch 2",
-        TaskTrack::Orchestrated,
-        &user,
-    )?;
+    let m1 = create_task_on_track(&store, &project_id, "Manual 1", TaskTrack::Manual, None)?;
+    let m2 = create_task_on_track(&store, &project_id, "Manual 2", TaskTrack::Manual, None)?;
+    let o1 = create_task_on_track(&store, &project_id, "Orch 1", TaskTrack::Orchestrated, None)?;
+    let o2 = create_task_on_track(&store, &project_id, "Orch 2", TaskTrack::Orchestrated, None)?;
     let own = create_task_on_track(
         &store,
         &project_id,
         "Self manual",
         TaskTrack::Manual,
-        &manual.event_actor(),
+        Some(&manual_guard),
     )?;
     assert!(m1.as_i64() > 0 && m2.as_i64() > 0 && o1.as_i64() > 0 && o2.as_i64() > 0);
     assert!(own.as_i64() > 0);
@@ -366,14 +354,8 @@ fn remaining_count_and_has_more_ignore_irrelevant_tail_events() -> Result<(), Ap
     assert_eq!(page.next_cursor, page.latest_cursor);
     assert_eq!(page.filtered_out_count, 3);
 
-    let m3 = create_task_on_track(&store, &project_id, "Manual 3", TaskTrack::Manual, &user)?;
-    let o3 = create_task_on_track(
-        &store,
-        &project_id,
-        "Orch 3",
-        TaskTrack::Orchestrated,
-        &user,
-    )?;
+    let m3 = create_task_on_track(&store, &project_id, "Manual 3", TaskTrack::Manual, None)?;
+    let o3 = create_task_on_track(&store, &project_id, "Orch 3", TaskTrack::Orchestrated, None)?;
     assert!(m3.as_i64() > 0 && o3.as_i64() > 0);
 
     let paged = query_board_changes_page(
@@ -412,9 +394,9 @@ fn seed_scoped_tasks(
             title: String::from("Manual task"),
             description: String::new(),
             status: Some(TaskStatus::InProgress),
-            track: TaskTrack::Manual,
+            track: Some(TaskTrack::Manual),
         },
-        &BoardEventActor::user(),
+        None,
     )?;
     let orch_parent = store.create_task(
         &NewTask {
@@ -424,9 +406,9 @@ fn seed_scoped_tasks(
             title: String::from("Orch parent"),
             description: String::new(),
             status: Some(TaskStatus::InProgress),
-            track: TaskTrack::Orchestrated,
+            track: Some(TaskTrack::Orchestrated),
         },
-        &BoardEventActor::user(),
+        None,
     )?;
     let orch_sub = store.create_task(
         &NewTask {
@@ -436,10 +418,11 @@ fn seed_scoped_tasks(
             title: String::from("Orch subtask"),
             description: String::new(),
             status: None,
-            track: TaskTrack::Orchestrated,
+            track: None,
         },
-        &BoardEventActor::user(),
+        None,
     )?;
+    let manual_guard = manual.task_write_guard(false);
     let own_manual = store.create_task(
         &NewTask {
             project_id: project_id.clone(),
@@ -448,9 +431,9 @@ fn seed_scoped_tasks(
             title: String::from("Self created"),
             description: String::new(),
             status: Some(TaskStatus::Recorded),
-            track: TaskTrack::Manual,
+            track: Some(TaskTrack::Manual),
         },
-        &manual.event_actor(),
+        Some(&manual_guard),
     )?;
     assert!(own_manual.id.as_i64() > 0);
     Ok(SeededScopedTasks {
@@ -588,20 +571,19 @@ async fn axum_handler_enforces_auth_forbidden_roles_query_clamping_and_filtered_
         .await?;
     let pm_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&pm_file)?)?;
 
-    let user = BoardEventActor::user();
     let t1 = create_task_on_track(
         &store,
         &project_id,
         "HTTP manual 1",
         TaskTrack::Manual,
-        &user,
+        None,
     )?;
     let t2 = create_task_on_track(
         &store,
         &project_id,
         "HTTP orch 1",
         TaskTrack::Orchestrated,
-        &user,
+        None,
     )?;
     assert!(t1.as_i64() > 0 && t2.as_i64() > 0);
 

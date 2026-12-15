@@ -46,9 +46,17 @@ impl Error for ForeignKeyViolation {}
 
 #[derive(Debug)]
 pub enum TaskWriteRefusal {
+    CreateTrackNotAllowed {
+        track: TaskTrack,
+    },
     TrackNotAllowed {
         id: i64,
         track: TaskTrack,
+    },
+    TrackChangeNotAllowed {
+        id: i64,
+        from: TaskTrack,
+        to: TaskTrack,
     },
     StatusNotAllowed {
         id: i64,
@@ -64,9 +72,17 @@ pub enum TaskWriteRefusal {
 impl fmt::Display for TaskWriteRefusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CreateTrackNotAllowed { track } => write!(
+                formatter,
+                "cannot create tasks on the '{track}' track in this session"
+            ),
             Self::TrackNotAllowed { id, track } => write!(
                 formatter,
                 "task #{id} on the '{track}' track cannot be modified by this session"
+            ),
+            Self::TrackChangeNotAllowed { id, from, to } => write!(
+                formatter,
+                "task #{id} cannot change track from '{from}' to '{to}' by this session"
             ),
             Self::StatusNotAllowed { id, status } => write!(
                 formatter,

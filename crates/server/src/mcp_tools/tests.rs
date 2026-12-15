@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeSet;
 use std::error::Error;
+use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
@@ -13,7 +15,7 @@ use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::terminal::TabId;
-use beamshift_store::{SqliteStore, StoreError, TaskWriteRefusal};
+use beamshift_store::{BoardTransitionError, SqliteStore, StoreError, TaskWriteRefusal};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -58,6 +60,7 @@ struct TaskPayload {
     status: String,
     stored_status: Option<String>,
     paused_by_parent: bool,
+    track: String,
 }
 
 #[derive(Deserialize)]
@@ -198,9 +201,9 @@ async fn project_manager_can_mark_subtask_done_but_not_top_level_task() -> Resul
             title: String::from("Parent"),
             description: String::new(),
             status: Some(TaskStatus::InProgress),
-            track: TaskTrack::Manual,
+            track: Some(TaskTrack::Manual),
         },
-        &BoardEventActor::user(),
+        None,
     )?;
 
     let created: TaskPayload = decode_ok_json(
@@ -294,9 +297,9 @@ async fn orchestrated_agent_and_paused_subtasks_enforce_effective_status()
             title: String::from("Orch Parent"),
             description: String::new(),
             status: Some(TaskStatus::InProgress),
-            track: TaskTrack::Orchestrated,
+            track: Some(TaskTrack::Orchestrated),
         },
-        &BoardEventActor::user(),
+        None,
     )?;
     let sub = store.create_task(
         &NewTask {
@@ -306,9 +309,9 @@ async fn orchestrated_agent_and_paused_subtasks_enforce_effective_status()
             title: String::from("Orch Sub"),
             description: String::new(),
             status: None,
-            track: TaskTrack::Orchestrated,
+            track: None,
         },
-        &BoardEventActor::user(),
+        None,
     )?;
 
     let started = mcp_move(&store, &orch, sub.id.as_i64(), "in_progress").await?;
@@ -414,9 +417,9 @@ async fn status_free_promote_of_done_and_paused_subtasks_is_rejected() -> Result
             title: String::from("Active Parent"),
             description: String::new(),
             status: Some(TaskStatus::InProgress),
-            track: TaskTrack::Manual,
+            track: Some(TaskTrack::Manual),
         },
-        &BoardEventActor::user(),
+        None,
     )?;
     let sub = store.create_task(
         &NewTask {
@@ -426,9 +429,9 @@ async fn status_free_promote_of_done_and_paused_subtasks_is_rejected() -> Result
             title: String::from("Subtask"),
             description: String::new(),
             status: None,
-            track: TaskTrack::Manual,
+            track: None,
         },
-        &BoardEventActor::user(),
+        None,
     )?;
     let done_sub = mcp_move(&store, &pm, sub.id.as_i64(), "done").await?;
     assert_eq!(done_sub.status, "done");
@@ -496,9 +499,9 @@ async fn two_step_demote_done_then_promote_bypass_is_rejected() -> Result<(), Bo
             title: String::from("Active Parent"),
             description: String::new(),
             status: Some(TaskStatus::InProgress),
-            track: TaskTrack::Manual,
+            track: Some(TaskTrack::Manual),
         },
-        &BoardEventActor::user(),
+        None,
     )?;
     let top_in_review = store.create_task(
         &NewTask {
@@ -508,9 +511,9 @@ async fn two_step_demote_done_then_promote_bypass_is_rejected() -> Result<(), Bo
             title: String::from("Top In Review"),
             description: String::new(),
             status: Some(TaskStatus::InReview),
-            track: TaskTrack::Manual,
+            track: Some(TaskTrack::Manual),
         },
-        &BoardEventActor::user(),
+        None,
     )?;
     let demoted: TaskPayload = decode_ok_json(
         handle_update_task(
@@ -564,9 +567,9 @@ async fn create_subtask_enforces_create_status_permission() -> Result<(), Box<dy
             title: String::from("Parent"),
             description: String::new(),
             status: Some(TaskStatus::InProgress),
-            track: TaskTrack::Manual,
+            track: Some(TaskTrack::Manual),
         },
-        &BoardEventActor::user(),
+        None,
     )?;
 
     for bad_status in ["ready", "in_progress", "done"] {
@@ -640,9 +643,9 @@ async fn attach_draft_rejects_manual_session_and_non_manager_subjects() -> Resul
                 title: String::from("Design task"),
                 description: String::new(),
                 status: Some(TaskStatus::InProgress),
-                track: TaskTrack::Manual,
+                track: Some(TaskTrack::Manual),
             },
-            &BoardEventActor::user(),
+            None,
         )
         .map_err(|err| err.to_string())?;
 
@@ -738,9 +741,9 @@ async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), S
                 title: String::from("Landing page"),
                 description: String::new(),
                 status: Some(TaskStatus::InProgress),
-                track: TaskTrack::Manual,
+                track: Some(TaskTrack::Manual),
             },
-            &BoardEventActor::user(),
+            None,
         )
         .map_err(|err| err.to_string())?;
 
@@ -851,9 +854,9 @@ async fn project_manager_draft_confinement_rejects_missing_escape_and_symlink() 
                 title: String::from("Confinement task"),
                 description: String::new(),
                 status: Some(TaskStatus::InProgress),
-                track: TaskTrack::Manual,
+                track: Some(TaskTrack::Manual),
             },
-            &BoardEventActor::user(),
+            None,
         )
         .map_err(|err| err.to_string())?;
     let task_id = task.id.as_i64();
@@ -920,60 +923,82 @@ async fn project_manager_draft_confinement_rejects_missing_escape_and_symlink() 
 }
 
 #[derive(Debug)]
-enum ChangesTestError {
+enum TrackMcpTestError {
     Io(std::io::Error),
     Store(StoreError),
     Json(serde_json::Error),
-    Tool(String),
+    Tool(ToolCallError),
+    MissingTextContent,
 }
 
-impl std::fmt::Display for ChangesTestError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TrackMcpTestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(err) => err.fmt(formatter),
             Self::Store(err) => err.fmt(formatter),
             Self::Json(err) => err.fmt(formatter),
-            Self::Tool(msg) => formatter.write_str(msg),
+            Self::Tool(err) => err.fmt(formatter),
+            Self::MissingTextContent => formatter.write_str("missing text content"),
         }
     }
 }
 
-impl From<std::io::Error> for ChangesTestError {
-    fn from(value: std::io::Error) -> Self {
-        Self::Io(value)
+impl Error for TrackMcpTestError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Store(err) => Some(err),
+            Self::Json(err) => Some(err),
+            Self::Tool(_) | Self::MissingTextContent => None,
+        }
     }
 }
 
-impl From<StoreError> for ChangesTestError {
-    fn from(value: StoreError) -> Self {
-        Self::Store(value)
+impl From<std::io::Error> for TrackMcpTestError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
     }
 }
 
-impl From<serde_json::Error> for ChangesTestError {
-    fn from(value: serde_json::Error) -> Self {
-        Self::Json(value)
+impl From<StoreError> for TrackMcpTestError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
     }
+}
+
+impl From<serde_json::Error> for TrackMcpTestError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err)
+    }
+}
+
+impl From<ToolCallError> for TrackMcpTestError {
+    fn from(err: ToolCallError) -> Self {
+        Self::Tool(err)
+    }
+}
+
+fn decode_typed_payload<T: serde::de::DeserializeOwned>(
+    result: CallToolResult,
+) -> Result<T, TrackMcpTestError> {
+    assert_ne!(result.is_error, Some(true));
+    let Some(ToolContent::Text { text }) = result.content.into_iter().next() else {
+        return Err(TrackMcpTestError::MissingTextContent);
+    };
+    Ok(serde_json::from_str(&text)?)
 }
 
 async fn call_changes(
     store: &Arc<SqliteStore>,
     actor: &McpPrincipal,
     args: serde_json::Value,
-) -> Result<BoardChangesPayload, ChangesTestError> {
-    let result = handle_get_changes(store, actor, Some(args))
-        .await
-        .map_err(|err| ChangesTestError::Tool(err.to_string()))?;
-    assert_ne!(result.is_error, Some(true));
-    let Some(ToolContent::Text { text }) = result.content.into_iter().next() else {
-        return Err(ChangesTestError::Tool(String::from("missing text content")));
-    };
-    Ok(serde_json::from_str(&text)?)
+) -> Result<BoardChangesPayload, TrackMcpTestError> {
+    decode_typed_payload(handle_get_changes(store, actor, Some(args)).await?)
 }
 
 fn setup_changes_store(
     prefix: &str,
-) -> Result<(TempDirGuard, Arc<SqliteStore>, ProjectId), ChangesTestError> {
+) -> Result<(TempDirGuard, Arc<SqliteStore>, ProjectId), TrackMcpTestError> {
     let dir = TempDirGuard::new(prefix)?;
     let store = Arc::new(SqliteStore::open(&dir.path)?);
     let project_id = ProjectId::new("proj-changes");
@@ -990,7 +1015,7 @@ fn setup_changes_store(
 
 #[tokio::test]
 async fn board_get_changes_covers_bootstrap_up_to_date_pagination_and_filtered_empty()
--> Result<(), ChangesTestError> {
+-> Result<(), TrackMcpTestError> {
     let (dir, store, project_id) = setup_changes_store("beamshift-mcp-changes")?;
     assert!(dir.path.is_dir());
     let pm = principal(&project_id, McpRole::ProjectManager);
@@ -1004,21 +1029,14 @@ async fn board_get_changes_covers_bootstrap_up_to_date_pagination_and_filtered_e
             title: String::from("Initial manual"),
             description: String::new(),
             status: Some(TaskStatus::Ready),
-            track: TaskTrack::Manual,
+            track: Some(TaskTrack::Manual),
         },
-        &BoardEventActor::user(),
+        None,
     )?;
     assert!(t1.id.as_i64() > 0);
 
-    let overview_res = handle_get_overview(&store, &pm, None)
-        .await
-        .map_err(|err| ChangesTestError::Tool(err.to_string()))?;
-    let Some(ToolContent::Text { text }) = overview_res.content.into_iter().next() else {
-        return Err(ChangesTestError::Tool(String::from(
-            "missing overview text",
-        )));
-    };
-    let overview: OverviewPayload = serde_json::from_str(&text)?;
+    let overview: OverviewPayload =
+        decode_typed_payload(handle_get_overview(&store, &pm, None).await?)?;
     assert_eq!(overview.latest_cursor, 1);
 
     let bootstrap = call_changes(&store, &pm, json!({})).await?;
@@ -1034,6 +1052,7 @@ async fn board_get_changes_covers_bootstrap_up_to_date_pagination_and_filtered_e
     assert_eq!(up_to_date.next_cursor, 1);
     assert!(up_to_date.events.is_empty());
 
+    let pm_guard = pm.task_write_guard(false);
     for idx in 1..=3 {
         let task = store.create_task(
             &NewTask {
@@ -1043,9 +1062,9 @@ async fn board_get_changes_covers_bootstrap_up_to_date_pagination_and_filtered_e
                 title: format!("Orch {idx}"),
                 description: String::new(),
                 status: Some(TaskStatus::Ready),
-                track: TaskTrack::Orchestrated,
+                track: Some(TaskTrack::Orchestrated),
             },
-            &pm.event_actor(),
+            Some(&pm_guard),
         )?;
         assert!(task.id.as_i64() > 0);
     }
@@ -1093,11 +1112,12 @@ async fn board_get_changes_covers_bootstrap_up_to_date_pagination_and_filtered_e
 
 #[tokio::test]
 async fn board_get_changes_filters_milestones_without_permission_and_honors_exclude_self()
--> Result<(), ChangesTestError> {
+-> Result<(), TrackMcpTestError> {
     let (dir, store, project_id) = setup_changes_store("beamshift-mcp-changes-perms")?;
     assert!(dir.path.is_dir());
     let manual = principal(&project_id, McpRole::ManualSession);
 
+    let manual_guard = manual.task_write_guard(false);
     let own_manual = store.create_task(
         &NewTask {
             project_id: project_id.clone(),
@@ -1106,9 +1126,9 @@ async fn board_get_changes_filters_milestones_without_permission_and_honors_excl
             title: String::from("Manual own"),
             description: String::new(),
             status: Some(TaskStatus::Ready),
-            track: TaskTrack::Manual,
+            track: Some(TaskTrack::Manual),
         },
-        &manual.event_actor(),
+        Some(&manual_guard),
     )?;
     assert!(own_manual.id.as_i64() > 0);
     let milestone = store.create_milestone(
@@ -1142,6 +1162,344 @@ async fn board_get_changes_filters_milestones_without_permission_and_honors_excl
     .await?;
     assert_eq!(manual_no_ms_changes.status, "filtered_empty");
     assert_eq!(manual_no_ms_changes.filtered_out_count, 2);
+
+    Ok(())
+}
+
+struct TrackTestFixture {
+    dir: TempDirGuard,
+    store: Arc<SqliteStore>,
+    project_id: ProjectId,
+    orch_parent_id: beamshift_core::board::TaskId,
+    manual_parent_id: beamshift_core::board::TaskId,
+}
+
+fn setup_track_fixture(prefix: &str) -> Result<TrackTestFixture, TrackMcpTestError> {
+    let dir = TempDirGuard::new(prefix)?;
+    let store = Arc::new(SqliteStore::open(&dir.path)?);
+    let project_id = ProjectId::new("proj-mcp-track");
+    let created_project = store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("MCP Track Project"),
+        root_path: dir.path.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(created_project.id, project_id);
+
+    let orch_parent = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Orch Parent"),
+            description: String::new(),
+            status: Some(TaskStatus::InProgress),
+            track: Some(TaskTrack::Orchestrated),
+        },
+        None,
+    )?;
+    let manual_parent = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Manual Parent"),
+            description: String::new(),
+            status: Some(TaskStatus::InProgress),
+            track: Some(TaskTrack::Manual),
+        },
+        None,
+    )?;
+    Ok(TrackTestFixture {
+        dir,
+        store,
+        project_id,
+        orch_parent_id: orch_parent.id,
+        manual_parent_id: manual_parent.id,
+    })
+}
+
+#[tokio::test]
+async fn mcp_subtask_inherits_parent_track_and_rejects_mismatch() -> Result<(), TrackMcpTestError> {
+    let fixture = setup_track_fixture("beamshift-mcp-sub-track")?;
+    assert!(fixture.dir.path.is_dir());
+    let pm = principal(&fixture.project_id, McpRole::ProjectManager);
+
+    let orch_sub: TaskPayload = decode_typed_payload(
+        handle_create_task(
+            &fixture.store,
+            &pm,
+            Some(json!({
+                "title": "Inherited Orch Sub",
+                "parent_task_id": fixture.orch_parent_id.as_i64()
+            })),
+        )
+        .await?,
+    )?;
+    assert_eq!(orch_sub.track, "orchestrated");
+
+    let mismatch_create = handle_create_task(
+        &fixture.store,
+        &pm,
+        Some(json!({
+            "title": "Mismatched Sub",
+            "parent_task_id": fixture.orch_parent_id.as_i64(),
+            "track": "manual"
+        })),
+    )
+    .await;
+    assert!(matches!(
+        mismatch_create,
+        Err(ToolCallError::Store(StoreError::BoardTransition(
+            BoardTransitionError::SubtaskTrackInherited {
+                task_id: None,
+                parent_task_id,
+                parent_track: TaskTrack::Orchestrated,
+            }
+        ))) if parent_task_id == fixture.orch_parent_id
+    ));
+
+    let mismatch_update = handle_update_task(
+        &fixture.store,
+        &pm,
+        Some(json!({
+            "task_id": orch_sub.id,
+            "track": "manual"
+        })),
+    )
+    .await;
+    assert!(matches!(
+        mismatch_update,
+        Err(ToolCallError::Store(StoreError::BoardTransition(
+            BoardTransitionError::SubtaskTrackInherited {
+                task_id: Some(task_id),
+                parent_task_id,
+                parent_track: TaskTrack::Orchestrated,
+            }
+        ))) if task_id.as_i64() == orch_sub.id && parent_task_id == fixture.orch_parent_id
+    ));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_track_restricted_principal_cannot_bypass_via_subtask_inheritance()
+-> Result<(), TrackMcpTestError> {
+    let fixture = setup_track_fixture("beamshift-mcp-sub-track-guard")?;
+    assert!(fixture.dir.path.is_dir());
+    let mut manual_only = principal(&fixture.project_id, McpRole::ManualSession);
+    manual_only.allowed_tracks = BTreeSet::from([TaskTrack::Manual]);
+
+    let bypass_attempt = handle_create_task(
+        &fixture.store,
+        &manual_only,
+        Some(json!({
+            "title": "Bypass Orch Sub",
+            "parent_task_id": fixture.orch_parent_id.as_i64()
+        })),
+    )
+    .await;
+    assert!(matches!(
+        bypass_attempt,
+        Err(ToolCallError::Store(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::CreateTrackNotAllowed {
+                track: TaskTrack::Orchestrated,
+            }
+        )))
+    ));
+
+    let allowed_manual_sub: TaskPayload = decode_typed_payload(
+        handle_create_task(
+            &fixture.store,
+            &manual_only,
+            Some(json!({
+                "title": "Allowed Manual Sub",
+                "parent_task_id": fixture.manual_parent_id.as_i64()
+            })),
+        )
+        .await?,
+    )?;
+    assert_eq!(allowed_manual_sub.track, "manual");
+
+    Ok(())
+}
+
+fn editor_without_set_track(project_id: &ProjectId) -> McpPrincipal {
+    let mut editor = principal(project_id, McpRole::ProjectManager);
+    assert!(
+        editor
+            .permissions
+            .remove(&McpPermission::BoardTasksSetTrack)
+    );
+    editor
+}
+
+#[tokio::test]
+async fn mcp_subtask_track_without_set_track_permission() -> Result<(), TrackMcpTestError> {
+    let fixture = setup_track_fixture("beamshift-mcp-sub-track-no-set")?;
+    assert!(fixture.dir.path.is_dir());
+    let editor = editor_without_set_track(&fixture.project_id);
+
+    let matching_create: TaskPayload = decode_typed_payload(
+        handle_create_task(
+            &fixture.store,
+            &editor,
+            Some(json!({
+                "title": "Matching Orch Sub",
+                "parent_task_id": fixture.orch_parent_id.as_i64(),
+                "track": "orchestrated"
+            })),
+        )
+        .await?,
+    )?;
+    assert_eq!(matching_create.track, "orchestrated");
+
+    let mismatch_create = handle_create_task(
+        &fixture.store,
+        &editor,
+        Some(json!({
+            "title": "Mismatched Manual Sub",
+            "parent_task_id": fixture.orch_parent_id.as_i64(),
+            "track": "manual"
+        })),
+    )
+    .await;
+    assert!(matches!(
+        mismatch_create,
+        Err(ToolCallError::Store(StoreError::BoardTransition(
+            BoardTransitionError::SubtaskTrackInherited {
+                task_id: None,
+                parent_task_id,
+                parent_track: TaskTrack::Orchestrated,
+            }
+        ))) if parent_task_id == fixture.orch_parent_id
+    ));
+
+    let top_level_orch = handle_create_task(
+        &fixture.store,
+        &editor,
+        Some(json!({
+            "title": "Top Level Orch",
+            "track": "orchestrated"
+        })),
+    )
+    .await;
+    assert!(matches!(
+        top_level_orch,
+        Err(ToolCallError::MissingPermission(
+            McpPermission::BoardTasksSetTrack
+        ))
+    ));
+
+    let matching_update: TaskPayload = decode_typed_payload(
+        handle_update_task(
+            &fixture.store,
+            &editor,
+            Some(json!({
+                "task_id": matching_create.id,
+                "track": "orchestrated"
+            })),
+        )
+        .await?,
+    )?;
+    assert_eq!(matching_update.track, "orchestrated");
+
+    let mismatch_update = handle_update_task(
+        &fixture.store,
+        &editor,
+        Some(json!({
+            "task_id": matching_create.id,
+            "track": "manual"
+        })),
+    )
+    .await;
+    assert!(matches!(
+        mismatch_update,
+        Err(ToolCallError::Store(StoreError::BoardTransition(
+            BoardTransitionError::SubtaskTrackInherited {
+                task_id: Some(task_id),
+                parent_task_id,
+                parent_track: TaskTrack::Orchestrated,
+            }
+        ))) if task_id.as_i64() == matching_create.id && parent_task_id == fixture.orch_parent_id
+    ));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_reparent_and_top_level_track_change_without_set_track_permission()
+-> Result<(), TrackMcpTestError> {
+    let fixture = setup_track_fixture("beamshift-mcp-reparent-no-set")?;
+    assert!(fixture.dir.path.is_dir());
+    let editor = editor_without_set_track(&fixture.project_id);
+
+    let manual_top = fixture.store.create_task(
+        &NewTask {
+            project_id: fixture.project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Manual Top"),
+            description: String::new(),
+            status: Some(TaskStatus::Ready),
+            track: Some(TaskTrack::Manual),
+        },
+        None,
+    )?;
+
+    let top_track_change = handle_update_task(
+        &fixture.store,
+        &editor,
+        Some(json!({
+            "task_id": manual_top.id.as_i64(),
+            "track": "orchestrated"
+        })),
+    )
+    .await;
+    assert!(matches!(
+        top_track_change,
+        Err(ToolCallError::Store(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::TrackChangeNotAllowed {
+                id,
+                from: TaskTrack::Manual,
+                to: TaskTrack::Orchestrated,
+            }
+        ))) if id == manual_top.id.as_i64()
+    ));
+
+    let reparent_track_change = handle_update_task(
+        &fixture.store,
+        &editor,
+        Some(json!({
+            "task_id": manual_top.id.as_i64(),
+            "parent_task_id": fixture.orch_parent_id.as_i64()
+        })),
+    )
+    .await;
+    assert!(matches!(
+        reparent_track_change,
+        Err(ToolCallError::Store(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::TrackChangeNotAllowed {
+                id,
+                from: TaskTrack::Manual,
+                to: TaskTrack::Orchestrated,
+            }
+        ))) if id == manual_top.id.as_i64()
+    ));
+
+    let same_track_reparent: TaskPayload = decode_typed_payload(
+        handle_update_task(
+            &fixture.store,
+            &editor,
+            Some(json!({
+                "task_id": manual_top.id.as_i64(),
+                "parent_task_id": fixture.manual_parent_id.as_i64()
+            })),
+        )
+        .await?,
+    )?;
+    assert_eq!(same_track_reparent.track, "manual");
 
     Ok(())
 }

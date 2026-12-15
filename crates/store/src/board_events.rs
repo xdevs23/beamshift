@@ -212,9 +212,11 @@ pub(crate) fn query_task_event_meta(
 ) -> Result<Option<TaskEventMeta>, StoreError> {
     let raw = transaction
         .query_row(
-            "SELECT project_id, parent_task_id, milestone_id, title, track
-             FROM tasks
-             WHERE id = ?1;",
+            "SELECT t.project_id, t.parent_task_id, t.milestone_id, t.title,
+                    COALESCE(p.track, t.track)
+             FROM tasks t
+             LEFT JOIN tasks p ON p.id = t.parent_task_id
+             WHERE t.id = ?1;",
             params![task_id.as_i64()],
             |row| {
                 Ok((

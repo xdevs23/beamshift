@@ -498,6 +498,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "beamshift-registry"
+version = "0.1.0"
+
+[[package]]
+name = "beamshift-registry-build"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "beamshift-server"
 version = "0.1.0"
 dependencies = [

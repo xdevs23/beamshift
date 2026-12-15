@@ -38,6 +38,8 @@
         "isolated-vm"
         "ledger"
         "pty"
+        "registry"
+        "registry-build"
         "server"
         "store"
         "voice"
@@ -57,6 +59,8 @@
           beamshift_store beamshift-store \
           beamshift_host_memory beamshift-host-memory \
           beamshift_pty beamshift-pty \
+          beamshift_registry beamshift-registry \
+          beamshift_registry_build beamshift-registry-build \
           beamshift_daemon beamshift-daemon \
           beamshift_daemon_protocol beamshift-daemon-protocol \
           beamshift_guest_wire beamshift-guest-wire \
@@ -234,7 +238,7 @@
       agentdSrcFor = pkgs:
         let
           fs = pkgs.lib.fileset;
-          realCrates = [ "actor" "contracts" "agent-protocol" "agentd" ];
+          realCrates = [ "actor" "contracts" "agent-protocol" "registry" "registry-build" "agentd" ];
           realAgentdCrates = fs.toSource {
             root = ./.;
             fileset = fs.unions ([

@@ -121,18 +121,8 @@ pub fn blocks_to_dtos(
             let tool_name = tool_names.get(source_block_id).map(String::as_str);
             let cleaned_content = unwrap_legacy_acp_text(content).into_owned();
             let extracted = extract_result_fields(tool_name, &cleaned_content);
-            if extracted.task_id.is_some()
-                || extracted.task_key.is_some()
-                || extracted.title.is_some()
-            {
-                drop(result_enrichments.insert(
-                    *source_block_id,
-                    ToolResultEnrichment {
-                        task_id: extracted.task_id,
-                        task_key: extracted.task_key.clone(),
-                        title: extracted.title.clone(),
-                    },
-                ));
+            if let Some(enrichment) = extracted.to_enrichment() {
+                drop(result_enrichments.insert(*source_block_id, enrichment));
             }
             drop(parsed_results.insert(
                 block.id,
@@ -565,6 +555,55 @@ mod tests {
         assert_eq!(name, "run_command");
         assert_eq!(presentation.kind, ManagerToolKind::Command);
         assert_eq!(presentation.label, cmd);
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_to_dtos_enriches_deleted_subtask_relation_from_tool_result()
+    -> Result<(), &'static str> {
+        let blocks = vec![
+            make_block(
+                10,
+                BlockPayload::ToolCall {
+                    call_id: String::from("c-unlink"),
+                    name: String::from("mcp__beamshift__board_delete_task_relation"),
+                    input: json!({ "relation_id": 4 }).to_string(),
+                    interactive: false,
+                },
+            ),
+            make_block(
+                11,
+                BlockPayload::ToolResult {
+                    call_id: String::from("c-unlink"),
+                    source_block_id: BlockId::new(10),
+                    content: json!({
+                        "id": 4,
+                        "from_task_id": 45,
+                        "from_task_key": "#12.1",
+                        "to_task_id": 15,
+                        "to_task_key": "#15",
+                        "kind": "depends_on"
+                    })
+                    .to_string(),
+                    render_version: RenderVersion::new(1),
+                },
+            ),
+        ];
+
+        let dtos = blocks_to_dtos(blocks, &[], false);
+        assert_eq!(dtos.len(), 2);
+
+        let ManagerBlockPayloadDto::ToolCall {
+            name, presentation, ..
+        } = &dtos[0].payload
+        else {
+            return Err("expected relation delete ToolCall DTO");
+        };
+        assert_eq!(name, "board_delete_task_relation");
+        assert_eq!(presentation.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(presentation.label, "Unlinked #12.1 → #15");
+        assert_eq!(presentation.summary, "#12.1 depends on #15");
+        assert_eq!(presentation.task_id, Some(45));
         Ok(())
     }
 }

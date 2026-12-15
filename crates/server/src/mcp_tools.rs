@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use beamshift_core::board::{
     AuthorKind, AuthorLabelRejection, BoardAuthor, BoardStore, BoardTextRejection, MilestoneId,
-    MilestonePatch, NewMilestone, NewTask, ProjectBoard, Task, TaskId, TaskPatch, TaskStatus,
+    MilestonePatch, NewMilestone, NewTask, NewTaskRelation, ProjectBoard, Task, TaskId, TaskPatch,
+    TaskRelation, TaskRelationId, TaskRelationKind, TaskRelationKindParseError, TaskStatus,
     TaskStatusParseError, TaskTrack, TaskTrackParseError, validate_board_description,
     validate_board_title,
 };
@@ -36,13 +37,15 @@ use crate::board_events_api::{
 
 use types::{
     AddCommentArgs, AddEvidenceArgs, BoardChangesOutput, CommentOutput, CreateMilestoneArgs,
-    CreateRequestArgs, CreateTaskArgs, DraftOutput, EvidenceOutput, GetChangesArgs,
-    GetOverviewArgs, GetTaskArgs, MilestoneOutput, MoveTaskStatusArgs, OverviewOutput,
-    OverviewTaskOutput, RelationOutput, RequestOutput, SnippetOutput, SubtaskOutput,
-    TaskDetailOutput, TaskMutationOutput, UpdateMilestoneArgs, UpdateTaskArgs, schema_add_comment,
-    schema_add_evidence, schema_attach_draft, schema_create_milestone, schema_create_request,
-    schema_create_task, schema_get_changes, schema_get_overview, schema_get_task,
-    schema_move_task_status, schema_update_milestone, schema_update_task,
+    CreateRequestArgs, CreateTaskArgs, CreateTaskRelationArgs, DeleteTaskRelationArgs, DraftOutput,
+    EvidenceOutput, GetChangesArgs, GetOverviewArgs, GetTaskArgs, MilestoneOutput,
+    MoveTaskStatusArgs, OverviewOutput, OverviewTaskOutput, RelationOutput, RequestOutput,
+    SnippetOutput, SubtaskOutput, TaskDetailOutput, TaskMutationOutput, UpdateMilestoneArgs,
+    UpdateTaskArgs, schema_add_comment, schema_add_evidence, schema_attach_draft,
+    schema_create_milestone, schema_create_request, schema_create_task,
+    schema_create_task_relation, schema_delete_task_relation, schema_get_changes,
+    schema_get_overview, schema_get_task, schema_move_task_status, schema_update_milestone,
+    schema_update_task,
 };
 pub use types::{CallToolResult, ToolDefinition};
 
@@ -65,6 +68,8 @@ pub(crate) enum BoardTool {
     AttachDraft,
     CreateMilestone,
     UpdateMilestone,
+    CreateTaskRelation,
+    DeleteTaskRelation,
 }
 
 struct BoardToolSpec {
@@ -150,6 +155,18 @@ impl BoardTool {
             description: "Update a milestone on this project board.",
             reply_only_description: None,
         },
+        BoardToolSpec {
+            tool: Self::CreateTaskRelation,
+            name: "board_create_task_relation",
+            description: "Link two tasks on this project board with a typed relation.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::DeleteTaskRelation,
+            name: "board_delete_task_relation",
+            description: "Remove a task relation from this project board.",
+            reply_only_description: None,
+        },
     ];
 
     fn spec(self) -> &'static BoardToolSpec {
@@ -166,6 +183,8 @@ impl BoardTool {
             Self::AttachDraft => &Self::SPECS[9],
             Self::CreateMilestone => &Self::SPECS[10],
             Self::UpdateMilestone => &Self::SPECS[11],
+            Self::CreateTaskRelation => &Self::SPECS[12],
+            Self::DeleteTaskRelation => &Self::SPECS[13],
         }
     }
 
@@ -201,6 +220,9 @@ impl BoardTool {
             Self::CreateMilestone | Self::UpdateMilestone => {
                 principal.has_permission(McpPermission::BoardMilestonesWrite)
             }
+            Self::CreateTaskRelation | Self::DeleteTaskRelation => {
+                principal.has_permission(McpPermission::BoardTasksEditFields)
+            }
         }
     }
 
@@ -225,6 +247,8 @@ impl BoardTool {
             Self::AttachDraft => schema_attach_draft(),
             Self::CreateMilestone => schema_create_milestone(),
             Self::UpdateMilestone => schema_update_milestone(),
+            Self::CreateTaskRelation => schema_create_task_relation(),
+            Self::DeleteTaskRelation => schema_delete_task_relation(),
         };
         ToolDefinition {
             name: spec.name,
@@ -255,6 +279,7 @@ enum ToolCallError {
     InvalidTrack(TaskTrackParseError),
     InvalidEvidenceKind(TaskEvidenceKindParseError),
     InvalidDraftKind(DraftKindParseError),
+    InvalidRelationKind(TaskRelationKindParseError),
     Title(BoardTextRejection),
     Description(BoardTextRejection),
     Author(AuthorLabelRejection),
@@ -270,6 +295,7 @@ enum ToolCallError {
     CreateStatusNotAllowed(TaskStatus),
     TargetStatusNotAllowed(TaskStatus),
     TaskNotFound,
+    RelationNotFound,
     Store(StoreError),
     StorageJoin(task::JoinError),
     SerializeOutput(serde_json::Error),
@@ -306,6 +332,7 @@ fn is_unexpected_store_error(err: &StoreError) -> bool {
             | StoreError::MilestoneNotFound { .. }
             | StoreError::TaskNotFound { .. }
             | StoreError::TaskWriteRefused(_)
+            | StoreError::BoardLink(_)
             | StoreError::BoardTransition(_)
             | StoreError::ParentTaskNotFound { .. }
             | StoreError::ParentCommentNotFound { .. }
@@ -345,6 +372,14 @@ impl fmt::Display for ToolCallError {
                 formatter,
                 "{err}. Draft kind must be one of: design, technical."
             ),
+            Self::InvalidRelationKind(err) => {
+                let allowed = TaskRelationKind::ALL
+                    .iter()
+                    .map(|kind| kind.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(formatter, "{err}. Relation kind must be one of: {allowed}.")
+            }
             Self::Title(BoardTextRejection::Empty) => formatter.write_str("Title cannot be empty."),
             Self::Title(BoardTextRejection::TooLong { max_chars }) => {
                 write!(formatter, "Title must be at most {max_chars} characters.")
@@ -384,6 +419,7 @@ impl fmt::Display for ToolCallError {
                 "Your session is not allowed to move tasks to status '{status}'."
             ),
             Self::TaskNotFound => formatter.write_str("Task not found."),
+            Self::RelationNotFound => formatter.write_str("Task relation not found."),
             Self::Store(err) => format_store_error(err, formatter),
             Self::StorageJoin(_) => formatter.write_str("Storage task failed."),
             Self::SerializeOutput(_) => formatter.write_str("Failed to format tool output."),
@@ -435,6 +471,7 @@ fn format_store_error(err: &StoreError, formatter: &mut fmt::Formatter<'_>) -> f
         StoreError::CannotNestTaskWithChildren { .. } => {
             formatter.write_str("A task with sub-tasks cannot be nested.")
         }
+        StoreError::BoardLink(err) => fmt::Display::fmt(err, formatter),
         StoreError::BoardTransition(refusal) => fmt::Display::fmt(refusal, formatter),
         _ => formatter.write_str("Board storage operation failed."),
     }
@@ -478,6 +515,12 @@ pub async fn call_tool(
         }
         BoardTool::CreateMilestone => handle_create_milestone(store, principal, arguments).await,
         BoardTool::UpdateMilestone => handle_update_milestone(store, principal, arguments).await,
+        BoardTool::CreateTaskRelation => {
+            handle_create_task_relation(store, principal, arguments).await
+        }
+        BoardTool::DeleteTaskRelation => {
+            handle_delete_task_relation(store, principal, arguments).await
+        }
     };
     ToolInvocation::Result(match outcome {
         Ok(result) => result,
@@ -599,6 +642,21 @@ fn build_subtask_output(child: &Task, keys: &HashMap<TaskId, String>) -> Subtask
     }
 }
 
+fn build_relation_output_from_keys(
+    rel: &TaskRelation,
+    keys: &HashMap<TaskId, String>,
+) -> RelationOutput {
+    RelationOutput::from_relation(
+        rel,
+        keys.get(&rel.from_task_id)
+            .cloned()
+            .unwrap_or_else(|| rel.from_task_id.display_key()),
+        keys.get(&rel.to_task_id)
+            .cloned()
+            .unwrap_or_else(|| rel.to_task_id.display_key()),
+    )
+}
+
 async fn handle_get_task(
     store: &Arc<SqliteStore>,
     principal: &McpPrincipal,
@@ -628,7 +686,7 @@ async fn handle_get_task(
         .task_relations
         .iter()
         .filter(|rel| rel.from_task_id == task_id || rel.to_task_id == task_id)
-        .map(RelationOutput::from)
+        .map(|rel| build_relation_output_from_keys(rel, &keys))
         .collect();
     let snippets = board
         .task_snippets
@@ -996,6 +1054,82 @@ async fn handle_update_milestone(
     .await?;
 
     encode_json_result(&MilestoneOutput::from(&updated))
+}
+
+async fn handle_create_task_relation(
+    store: &Arc<SqliteStore>,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    require_permission(principal, McpPermission::BoardTasksEditFields)?;
+    let args: CreateTaskRelationArgs = parse_args(arguments)?;
+    let kind = args
+        .kind
+        .parse::<TaskRelationKind>()
+        .map_err(ToolCallError::InvalidRelationKind)?;
+    let guard = principal.task_write_guard(false);
+    let input = NewTaskRelation {
+        project_id: principal.project_id.clone(),
+        from_task_id: TaskId::new(args.from_task_id),
+        to_task_id: TaskId::new(args.to_task_id),
+        kind,
+    };
+    let store = Arc::clone(store);
+    let output = run_store(move || {
+        let created = store.create_task_relation(&input, Some(&guard))?;
+        build_relation_output(&store, &created)
+    })
+    .await?;
+
+    encode_json_result(&output)
+}
+
+async fn handle_delete_task_relation(
+    store: &Arc<SqliteStore>,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    require_permission(principal, McpPermission::BoardTasksEditFields)?;
+    let args: DeleteTaskRelationArgs = parse_args(arguments)?;
+    let relation_id = TaskRelationId::new(args.relation_id);
+    let guard = principal.task_write_guard(false);
+    let store = Arc::clone(store);
+    let deleted = run_store(move || {
+        let Some(removed) = store.delete_task_relation(relation_id, Some(&guard))? else {
+            return Ok(None);
+        };
+        build_relation_output(&store, &removed).map(Some)
+    })
+    .await?;
+    let Some(output) = deleted else {
+        return Err(ToolCallError::RelationNotFound);
+    };
+
+    encode_json_result(&output)
+}
+
+fn resolve_task_display_key(store: &SqliteStore, task_id: TaskId) -> Result<String, StoreError> {
+    let Some(task) = store.get_task(task_id)? else {
+        return Ok(task_id.display_key());
+    };
+    let rank = match task.parent_task_id {
+        Some(parent_id) => store.subtask_rank(parent_id, task.id)?,
+        None => None,
+    };
+    Ok(task.display_key_with_rank(rank))
+}
+
+fn build_relation_output(
+    store: &SqliteStore,
+    relation: &TaskRelation,
+) -> Result<RelationOutput, StoreError> {
+    let from_task_key = resolve_task_display_key(store, relation.from_task_id)?;
+    let to_task_key = resolve_task_display_key(store, relation.to_task_id)?;
+    Ok(RelationOutput::from_relation(
+        relation,
+        from_task_key,
+        to_task_key,
+    ))
 }
 
 fn encode_json_result<T: serde::Serialize>(value: &T) -> Result<CallToolResult, ToolCallError> {

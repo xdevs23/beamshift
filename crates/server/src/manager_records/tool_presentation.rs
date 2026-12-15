@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use beamshift_contracts::{ManagerToolKind, ManagerToolPresentationDto, first_non_empty_line};
-use beamshift_core::board::TaskStatus;
+use beamshift_core::board::{TaskId, TaskRelationKind, TaskStatus};
 use beamshift_core::board_request::TaskRequestStatus;
 use serde::Deserialize;
 use serde_json::Value;
@@ -116,6 +116,14 @@ struct ToolCallInputFields {
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     task_id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    from_task_id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    to_task_id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    relation_id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     draft_path: Option<String>,
@@ -133,15 +141,53 @@ struct ToolCallInputFields {
     quotes: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ExtractedRelationFields {
+    pub(super) from_task_id: Option<i64>,
+    pub(super) from_task_key: Option<String>,
+    pub(super) to_task_id: Option<i64>,
+    pub(super) to_task_key: Option<String>,
+    pub(super) kind: Option<TaskRelationKind>,
+}
+
+impl ExtractedRelationFields {
+    const fn is_empty(&self) -> bool {
+        self.from_task_id.is_none()
+            && self.from_task_key.is_none()
+            && self.to_task_id.is_none()
+            && self.to_task_key.is_none()
+            && self.kind.is_none()
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ExtractedResultFields {
     pub(super) task_id: Option<i64>,
     pub(super) task_key: Option<String>,
     pub(super) title: Option<String>,
+    pub(super) relation: ExtractedRelationFields,
     pub(super) draft_path: Option<String>,
     pub(super) status_label: Option<String>,
     pub(super) description: Option<String>,
     pub(super) quotes: Vec<String>,
+}
+
+impl ExtractedResultFields {
+    pub(super) fn to_enrichment(&self) -> Option<ToolResultEnrichment> {
+        if self.task_id.is_none()
+            && self.task_key.is_none()
+            && self.title.is_none()
+            && self.relation.is_empty()
+        {
+            return None;
+        }
+        Some(ToolResultEnrichment {
+            task_id: self.task_id,
+            task_key: self.task_key.clone(),
+            title: self.title.clone(),
+            relation: self.relation.clone(),
+        })
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -152,6 +198,16 @@ struct ToolResultFields {
     id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     key: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    from_task_id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    from_task_key: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    to_task_id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    to_task_key: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    kind: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     title: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
@@ -224,6 +280,25 @@ pub(super) struct ToolResultEnrichment {
     pub(super) task_id: Option<i64>,
     pub(super) task_key: Option<String>,
     pub(super) title: Option<String>,
+    pub(super) relation: ExtractedRelationFields,
+}
+
+#[derive(Clone, Copy)]
+struct RelationFields<'a> {
+    from_task_id: Option<i64>,
+    from_task_key: Option<&'a str>,
+    to_task_id: Option<i64>,
+    to_task_key: Option<&'a str>,
+    relation_id: Option<i64>,
+    kind: Option<TaskRelationKind>,
+}
+
+impl RelationFields<'_> {
+    fn display_endpoints(&self) -> Option<(String, String)> {
+        let from = display_task_key(self.from_task_key, self.from_task_id)?;
+        let to = display_task_key(self.to_task_key, self.to_task_id)?;
+        Some((from, to))
+    }
 }
 
 struct PresentationContext<'a> {
@@ -233,6 +308,7 @@ struct PresentationContext<'a> {
     input: &'a str,
     task_id: Option<i64>,
     task_key: Option<&'a str>,
+    relation: RelationFields<'a>,
     path: Option<&'a str>,
     query: Option<&'a str>,
     url: Option<&'a str>,
@@ -475,7 +551,9 @@ fn classify_tool(
             | BoardTool::CreateRequest
             | BoardTool::AttachDraft
             | BoardTool::CreateMilestone
-            | BoardTool::UpdateMilestone => ManagerToolKind::BoardWrite,
+            | BoardTool::UpdateMilestone
+            | BoardTool::CreateTaskRelation
+            | BoardTool::DeleteTaskRelation => ManagerToolKind::BoardWrite,
         };
     }
 
@@ -558,7 +636,11 @@ pub(super) fn build_tool_presentation(
 
     let task_id = fields
         .task_id
-        .or(if board_tool.is_some_and(is_primary_task_tool) {
+        .or(if board_tool == Some(BoardTool::CreateTaskRelation) {
+            enrichment
+                .and_then(|item| item.task_id)
+                .or(fields.from_task_id)
+        } else if board_tool.is_some_and(is_primary_task_tool) {
             fields.id
         } else {
             None
@@ -604,6 +686,7 @@ pub(super) fn build_tool_presentation(
     let command = extract_command(raw_name, &fields);
 
     let task_key = enrichment.and_then(|item| item.task_key.as_deref());
+    let relation = extract_relation_fields(&fields, enrichment);
 
     let ctx = PresentationContext {
         kind,
@@ -612,6 +695,7 @@ pub(super) fn build_tool_presentation(
         input,
         task_id,
         task_key,
+        relation,
         path: cleaned_path.as_deref(),
         query,
         url,
@@ -644,13 +728,17 @@ pub(super) fn extract_result_fields(
         return ExtractedResultFields::default();
     };
     let board_tool = canonical_tool_name.and_then(parse_board_tool);
-    let task_id = fields
-        .task_id
-        .or(if board_tool.is_some_and(is_primary_task_tool) {
-            fields.id
-        } else {
-            None
-        });
+    let is_relation_tool = matches!(
+        board_tool,
+        Some(BoardTool::CreateTaskRelation | BoardTool::DeleteTaskRelation)
+    );
+    let task_id = fields.task_id.or(if is_relation_tool {
+        fields.from_task_id
+    } else if board_tool.is_some_and(is_primary_task_tool) {
+        fields.id
+    } else {
+        None
+    });
     let task_key = if board_tool.is_some_and(is_primary_task_tool) {
         fields
             .key
@@ -659,6 +747,29 @@ pub(super) fn extract_result_fields(
             .map(str::to_owned)
     } else {
         None
+    };
+    let relation = if is_relation_tool {
+        ExtractedRelationFields {
+            from_task_id: fields.from_task_id,
+            from_task_key: fields
+                .from_task_key
+                .as_deref()
+                .and_then(non_empty_trimmed)
+                .map(str::to_owned),
+            to_task_id: fields.to_task_id,
+            to_task_key: fields
+                .to_task_key
+                .as_deref()
+                .and_then(non_empty_trimmed)
+                .map(str::to_owned),
+            kind: fields
+                .kind
+                .as_deref()
+                .and_then(non_empty_trimmed)
+                .and_then(|raw| raw.parse::<TaskRelationKind>().ok()),
+        }
+    } else {
+        ExtractedRelationFields::default()
     };
     let title = fields
         .title
@@ -691,6 +802,7 @@ pub(super) fn extract_result_fields(
         task_id,
         task_key,
         title,
+        relation,
         draft_path,
         status_label,
         description,
@@ -740,9 +852,7 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
                 humanize_tool_name(ctx.canonical)
             }
         }
-        ManagerToolKind::BoardWrite => {
-            build_milestone_label(ctx.board_tool, ctx.canonical, ctx.task_key, ctx.task_id)
-        }
+        ManagerToolKind::BoardWrite => build_milestone_label(ctx),
         ManagerToolKind::Edit => ctx.path.map_or_else(
             || humanize_tool_name(ctx.canonical),
             |p| format!("Edited {}", path_basename(p)),
@@ -756,16 +866,43 @@ fn display_task_key(task_key: Option<&str>, task_id: Option<i64>) -> Option<Stri
     task_key
         .and_then(non_empty_trimmed)
         .map(str::to_owned)
-        .or_else(|| task_id.map(|id| format!("#{id}")))
+        .or_else(|| task_id.map(|id| TaskId::new(id).display_key()))
 }
 
-fn build_milestone_label(
-    board_tool: Option<BoardTool>,
-    canonical: &str,
-    task_key: Option<&str>,
-    task_id: Option<i64>,
-) -> String {
-    match (board_tool, display_task_key(task_key, task_id)) {
+fn extract_relation_fields<'a>(
+    fields: &ToolCallInputFields,
+    enrichment: Option<&'a ToolResultEnrichment>,
+) -> RelationFields<'a> {
+    let enriched = enrichment.map(|item| &item.relation);
+    let input_kind = fields
+        .kind
+        .as_deref()
+        .and_then(non_empty_trimmed)
+        .and_then(|raw| raw.parse::<TaskRelationKind>().ok());
+    RelationFields {
+        from_task_id: enriched
+            .and_then(|rel| rel.from_task_id)
+            .or(fields.from_task_id),
+        from_task_key: enriched.and_then(|rel| rel.from_task_key.as_deref()),
+        to_task_id: enriched
+            .and_then(|rel| rel.to_task_id)
+            .or(fields.to_task_id),
+        to_task_key: enriched.and_then(|rel| rel.to_task_key.as_deref()),
+        relation_id: fields.relation_id,
+        kind: enriched.and_then(|rel| rel.kind).or(input_kind),
+    }
+}
+
+fn format_relation_summary(relation: &RelationFields<'_>) -> Option<String> {
+    let (from, to) = relation.display_endpoints()?;
+    Some(match relation.kind {
+        Some(kind) => format!("{from} {} {to}", kind.verb_phrase()),
+        None => format!("{from} → {to}"),
+    })
+}
+
+fn build_milestone_label(ctx: &PresentationContext<'_>) -> String {
+    match (ctx.board_tool, display_task_key(ctx.task_key, ctx.task_id)) {
         (Some(BoardTool::CreateTask), Some(key)) => format!("Created {key}"),
         (Some(BoardTool::CreateTask), None) => String::from("Created task"),
         (Some(BoardTool::UpdateTask), Some(key)) => format!("Updated {key}"),
@@ -779,8 +916,16 @@ fn build_milestone_label(
         (Some(BoardTool::AttachDraft), _) => String::from("Attached draft"),
         (Some(BoardTool::CreateMilestone), _) => String::from("Created milestone"),
         (Some(BoardTool::UpdateMilestone), _) => String::from("Updated milestone"),
+        (Some(BoardTool::CreateTaskRelation), _) => match ctx.relation.display_endpoints() {
+            Some((from, to)) => format!("Linked {from} → {to}"),
+            None => String::from("Linked tasks"),
+        },
+        (Some(BoardTool::DeleteTaskRelation), _) => match ctx.relation.display_endpoints() {
+            Some((from, to)) => format!("Unlinked {from} → {to}"),
+            None => String::from("Unlink relation"),
+        },
         (Some(BoardTool::GetOverview | BoardTool::GetChanges | BoardTool::GetTask) | None, _) => {
-            humanize_tool_name(canonical)
+            humanize_tool_name(ctx.canonical)
         }
     }
 }
@@ -845,6 +990,20 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
 }
 
 fn build_milestone_summary(ctx: &PresentationContext<'_>) -> String {
+    match ctx.board_tool {
+        Some(BoardTool::CreateTaskRelation) => {
+            return format_relation_summary(&ctx.relation).unwrap_or_default();
+        }
+        Some(BoardTool::DeleteTaskRelation) => {
+            return format_relation_summary(&ctx.relation).unwrap_or_else(|| {
+                match ctx.relation.relation_id {
+                    Some(id) => format!("Removing relation {id}"),
+                    None => String::from("Removing relation"),
+                }
+            });
+        }
+        _ => {}
+    }
     if let Some(title) = ctx.title {
         return first_line_owned(title);
     }
@@ -1133,8 +1292,7 @@ mod tests {
             .to_string(),
             Some(&ToolResultEnrichment {
                 task_id: Some(396),
-                task_key: None,
-                title: None,
+                ..ToolResultEnrichment::default()
             }),
         );
         assert_eq!(created.kind, ManagerToolKind::BoardWrite);
@@ -1219,11 +1377,7 @@ mod tests {
                 "title": "Build registration mechanism"
             })
             .to_string(),
-            Some(&ToolResultEnrichment {
-                task_id: extracted.task_id,
-                task_key: extracted.task_key.clone(),
-                title: extracted.title.clone(),
-            }),
+            extracted.to_enrichment().as_ref(),
         );
         assert_eq!(created.label, "Created #125.1");
         assert_eq!(created.summary, "Build registration mechanism");
@@ -1235,7 +1389,7 @@ mod tests {
             Some(&ToolResultEnrichment {
                 task_id: Some(127),
                 task_key: Some(String::from("#125.1")),
-                title: None,
+                ..ToolResultEnrichment::default()
             }),
         );
         assert_eq!(read.label, "Task #125.1");
@@ -1289,5 +1443,81 @@ mod tests {
 
         let typed_extra = r#"[{"type":"text","text":"a","id":1}]"#;
         assert_eq!(unwrap_legacy_acp_text(typed_extra), typed_extra);
+    }
+
+    #[test]
+    fn formats_task_relation_create_and_delete_presentations() {
+        let linked = build_tool_presentation(
+            "call_mcp_tool",
+            &json!({
+                "ServerName": "beamshift",
+                "ToolName": "board_create_task_relation",
+                "Arguments": {
+                    "from_task_id": 12,
+                    "to_task_id": 15,
+                    "kind": beamshift_core::board::TaskRelationKind::DependsOn.as_str()
+                }
+            })
+            .to_string(),
+            None,
+        );
+        assert_eq!(linked.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(linked.kind.category(), ManagerToolCategory::Milestone);
+        assert_eq!(linked.label, "Linked #12 → #15");
+        assert_eq!(linked.summary, "#12 depends on #15");
+        assert_eq!(linked.task_id, Some(12));
+
+        let subtask_relation_result = json!({
+            "id": 4,
+            "from_task_id": 45,
+            "from_task_key": "#12.1",
+            "to_task_id": 15,
+            "to_task_key": "#15",
+            "kind": beamshift_core::board::TaskRelationKind::DependsOn.as_str()
+        })
+        .to_string();
+
+        let created_extracted =
+            extract_result_fields(Some("board_create_task_relation"), &subtask_relation_result);
+        let linked_subtask = build_tool_presentation(
+            "board_create_task_relation",
+            &json!({
+                "from_task_id": 45,
+                "to_task_id": 15,
+                "kind": beamshift_core::board::TaskRelationKind::DependsOn.as_str()
+            })
+            .to_string(),
+            created_extracted.to_enrichment().as_ref(),
+        );
+        assert_eq!(linked_subtask.label, "Linked #12.1 → #15");
+        assert_eq!(linked_subtask.summary, "#12.1 depends on #15");
+        assert_eq!(linked_subtask.task_id, Some(45));
+
+        let unlinked_pending = build_tool_presentation(
+            "mcp__beamshift__board_delete_task_relation",
+            &json!({ "relation_id": 4 }).to_string(),
+            None,
+        );
+        assert_eq!(unlinked_pending.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(
+            unlinked_pending.kind.category(),
+            ManagerToolCategory::Milestone
+        );
+        assert_eq!(unlinked_pending.label, "Unlink relation");
+        assert_eq!(unlinked_pending.summary, "Removing relation 4");
+        assert!(!unlinked_pending.label.contains('#'));
+        assert!(!unlinked_pending.summary.contains('#'));
+        assert_eq!(unlinked_pending.task_id, None);
+
+        let deleted_extracted =
+            extract_result_fields(Some("board_delete_task_relation"), &subtask_relation_result);
+        let unlinked_subtask = build_tool_presentation(
+            "mcp__beamshift__board_delete_task_relation",
+            &json!({ "relation_id": 4 }).to_string(),
+            deleted_extracted.to_enrichment().as_ref(),
+        );
+        assert_eq!(unlinked_subtask.label, "Unlinked #12.1 → #15");
+        assert_eq!(unlinked_subtask.summary, "#12.1 depends on #15");
+        assert_eq!(unlinked_subtask.task_id, Some(45));
     }
 }

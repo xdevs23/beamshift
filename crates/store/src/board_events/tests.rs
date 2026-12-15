@@ -38,7 +38,15 @@ impl std::fmt::Display for EventTestError {
     }
 }
 
-impl std::error::Error for EventTestError {}
+impl std::error::Error for EventTestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Store(err) => Some(err),
+            Self::Core(_) => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for EventTestError {
     fn from(value: std::io::Error) -> Self {
@@ -297,14 +305,17 @@ fn records_previous_track_previous_parent_and_both_relation_sides() -> Result<()
     assert_eq!(updated.track, TaskTrack::Manual);
     assert_eq!(updated.parent_task_id, Some(parent_b.id));
 
-    let rel = store.create_task_relation(&NewTaskRelation {
-        project_id: project_id.clone(),
-        from_task_id: parent_a.id,
-        to_task_id: parent_b.id,
-        kind: TaskRelationKind::DependsOn,
-    })?;
-    let removed = store.delete_task_relation(rel.id)?;
-    assert!(removed);
+    let rel = store.create_task_relation(
+        &NewTaskRelation {
+            project_id: project_id.clone(),
+            from_task_id: parent_a.id,
+            to_task_id: parent_b.id,
+            kind: TaskRelationKind::DependsOn,
+        },
+        None,
+    )?;
+    let removed = store.delete_task_relation(rel.id, None)?;
+    assert_eq!(removed, Some(rel));
 
     let events = store.list_board_events_since(&project_id, 0, 20)?;
     assert_eq!(events.len(), 6);

@@ -322,15 +322,27 @@ impl BoardStore for SqliteStore {
         })
     }
 
-    fn create_task_relation(&self, input: &NewTaskRelation) -> Result<TaskRelation, Self::Error> {
+    fn create_task_relation(
+        &self,
+        input: &NewTaskRelation,
+        guard: Option<&TaskWriteGuard>,
+    ) -> Result<TaskRelation, Self::Error> {
         let now = unix_millis_now()?;
         let input = input.clone();
-        self.transact(move |transaction| insert_task_relation(transaction, &input, now))
+        let guard = guard.cloned();
+        self.transact(move |transaction| {
+            insert_task_relation(transaction, &input, guard.as_ref(), now)
+        })
     }
 
-    fn delete_task_relation(&self, id: TaskRelationId) -> Result<bool, Self::Error> {
+    fn delete_task_relation(
+        &self,
+        id: TaskRelationId,
+        guard: Option<&TaskWriteGuard>,
+    ) -> Result<Option<TaskRelation>, Self::Error> {
         let now = unix_millis_now()?;
-        self.transact(move |transaction| remove_task_relation(transaction, id, now))
+        let guard = guard.cloned();
+        self.transact(move |transaction| remove_task_relation(transaction, id, guard.as_ref(), now))
     }
 
     fn create_milestone_dependency(

@@ -5,39 +5,25 @@ use std::str::FromStr;
 
 use beamshift_core::board::{
     MilestoneDependency, MilestoneDependencyId, MilestoneId, NewMilestoneDependency,
-    NewTaskRelation, TaskId, TaskRelation, TaskRelationId, TaskRelationKind,
+    NewTaskRelation, Task, TaskId, TaskRelation, TaskRelationId, TaskRelationKind, TaskWriteGuard,
 };
 use beamshift_core::board_event::{BoardEventActor, BoardEventKind};
 use beamshift_core::project::ProjectId;
 use rusqlite::{OptionalExtension, Row, Statement, Transaction, params};
 
-use crate::board::{ensure_milestone_in_project, ensure_project_exists};
-use crate::board_events::{NewBoardEvent, query_task_event_meta, record_board_event};
+use crate::board::{ensure_milestone_in_project, ensure_project_exists, ensure_task_writable};
+use crate::board_events::{NewBoardEvent, record_board_event};
 use crate::{BoardLinkError, StoreError, StoredValueError};
 
 pub(crate) fn insert_task_relation(
     transaction: &Transaction<'_>,
     input: &NewTaskRelation,
+    guard: Option<&TaskWriteGuard>,
     now: i64,
 ) -> Result<TaskRelation, StoreError> {
-    ensure_project_exists(transaction, &input.project_id)?;
-    if input.from_task_id == input.to_task_id {
-        return Err(BoardLinkError::TaskRelationToSelf {
-            id: input.from_task_id,
-        }
-        .into());
-    }
-    ensure_task_in_project(transaction, &input.project_id, input.from_task_id)?;
-    ensure_task_in_project(transaction, &input.project_id, input.to_task_id)?;
-
-    let (from_task_id, to_task_id) = if input.kind.is_symmetric() {
-        (
-            input.from_task_id.min(input.to_task_id),
-            input.from_task_id.max(input.to_task_id),
-        )
-    } else {
-        (input.from_task_id, input.to_task_id)
-    };
+    let (from_task, to_task) = resolve_relation_endpoints(transaction, input, guard)?;
+    let from_task_id = from_task.id;
+    let to_task_id = to_task.id;
 
     if input.kind == TaskRelationKind::DependsOn
         && let Some(existing_path) =
@@ -81,12 +67,12 @@ pub(crate) fn insert_task_relation(
     }
 
     let relation_id = TaskRelationId::new(transaction.last_insert_rowid());
-    let actor = BoardEventActor::user();
+    let actor = guard.map_or_else(BoardEventActor::user, |active| active.actor.clone());
     record_task_relation_event(
         transaction,
         &input.project_id,
-        from_task_id,
-        to_task_id,
+        &from_task,
+        &to_task,
         &actor,
         format!(
             "Added relation: {} {} {}",
@@ -108,11 +94,43 @@ pub(crate) fn insert_task_relation(
     })
 }
 
+fn resolve_relation_endpoints(
+    transaction: &Transaction<'_>,
+    input: &NewTaskRelation,
+    guard: Option<&TaskWriteGuard>,
+) -> Result<(Task, Task), StoreError> {
+    if let Some(active_guard) = guard
+        && input.project_id != active_guard.project_id
+    {
+        return Err(StoreError::ProjectNotFound {
+            id: input.project_id.as_str().to_owned(),
+        });
+    }
+    ensure_project_exists(transaction, &input.project_id)?;
+    if input.from_task_id == input.to_task_id {
+        return Err(BoardLinkError::TaskRelationToSelf {
+            id: input.from_task_id,
+        }
+        .into());
+    }
+    let raw_from =
+        ensure_relation_task_writable(transaction, &input.project_id, input.from_task_id, guard)?;
+    let raw_to =
+        ensure_relation_task_writable(transaction, &input.project_id, input.to_task_id, guard)?;
+
+    if input.kind.is_symmetric() && raw_from.id > raw_to.id {
+        Ok((raw_to, raw_from))
+    } else {
+        Ok((raw_from, raw_to))
+    }
+}
+
 pub(crate) fn remove_task_relation(
     transaction: &Transaction<'_>,
     id: TaskRelationId,
+    guard: Option<&TaskWriteGuard>,
     now: i64,
-) -> Result<bool, StoreError> {
+) -> Result<Option<TaskRelation>, StoreError> {
     let existing = transaction
         .query_row(
             "SELECT id, project_id, from_task_id, to_task_id, kind, created_at, updated_at
@@ -128,6 +146,18 @@ pub(crate) fn remove_task_relation(
         })?
         .map(parse_raw_task_relation)
         .transpose()?;
+    let Some(rel) = existing else {
+        return Ok(None);
+    };
+    if let Some(active_guard) = guard
+        && rel.project_id != active_guard.project_id
+    {
+        return Ok(None);
+    }
+    let from_task =
+        ensure_relation_task_writable(transaction, &rel.project_id, rel.from_task_id, guard)?;
+    let to_task =
+        ensure_relation_task_writable(transaction, &rel.project_id, rel.to_task_id, guard)?;
     let deleted = transaction
         .execute(
             "DELETE FROM task_relations WHERE id = ?1;",
@@ -137,26 +167,25 @@ pub(crate) fn remove_task_relation(
             operation: "delete_task_relation",
             source,
         })?;
-    if deleted > 0
-        && let Some(rel) = existing
-    {
-        let actor = BoardEventActor::user();
-        record_task_relation_event(
-            transaction,
-            &rel.project_id,
-            rel.from_task_id,
-            rel.to_task_id,
-            &actor,
-            format!(
-                "Removed relation: {} {} {}",
-                rel.from_task_id.display_key(),
-                rel.kind.verb_phrase(),
-                rel.to_task_id.display_key()
-            ),
-            now,
-        )?;
+    if deleted == 0 {
+        return Ok(None);
     }
-    Ok(deleted > 0)
+    let actor = guard.map_or_else(BoardEventActor::user, |active| active.actor.clone());
+    record_task_relation_event(
+        transaction,
+        &rel.project_id,
+        &from_task,
+        &to_task,
+        &actor,
+        format!(
+            "Removed relation: {} {} {}",
+            rel.from_task_id.display_key(),
+            rel.kind.verb_phrase(),
+            rel.to_task_id.display_key()
+        ),
+        now,
+    )?;
+    Ok(Some(rel))
 }
 
 pub(crate) fn insert_milestone_dependency(
@@ -299,33 +328,23 @@ pub(crate) fn remove_milestone_dependency(
 fn record_task_relation_event(
     transaction: &Transaction<'_>,
     project_id: &ProjectId,
-    from_task_id: TaskId,
-    to_task_id: TaskId,
+    from_task: &Task,
+    to_task: &Task,
     actor: &BoardEventActor,
     summary: String,
     now: i64,
 ) -> Result<(), StoreError> {
-    let from_meta = query_task_event_meta(transaction, from_task_id)?;
-    let to_meta = query_task_event_meta(transaction, to_task_id)?;
-    let (parent_task_id, milestone_id, track) = match from_meta {
-        Some(meta) => (meta.parent_task_id, meta.milestone_id, Some(meta.track)),
-        None => (None, None, None),
-    };
-    let (secondary_parent, secondary_track) = match to_meta {
-        Some(meta) => (meta.parent_task_id, Some(meta.track)),
-        None => (None, None),
-    };
     record_board_event(
         transaction,
         &NewBoardEvent {
             project_id,
-            task_id: Some(from_task_id),
-            secondary_task_id: Some(to_task_id),
-            parent_task_id,
-            previous_parent_task_id: secondary_parent,
-            milestone_id,
-            track,
-            previous_track: secondary_track,
+            task_id: Some(from_task.id),
+            secondary_task_id: Some(to_task.id),
+            parent_task_id: from_task.parent_task_id,
+            previous_parent_task_id: to_task.parent_task_id,
+            milestone_id: from_task.milestone_id,
+            track: Some(from_task.track),
+            previous_track: Some(to_task.track),
             kind: BoardEventKind::RelationChanged,
             actor,
             summary,
@@ -395,28 +414,19 @@ pub(crate) fn query_milestone_dependencies(
     .collect()
 }
 
-fn ensure_task_in_project(
+fn ensure_relation_task_writable(
     transaction: &Transaction<'_>,
     project_id: &ProjectId,
     task_id: TaskId,
-) -> Result<(), StoreError> {
-    let exists: Option<i64> = transaction
-        .query_row(
-            "SELECT 1 FROM tasks WHERE id = ?1 AND project_id = ?2;",
-            params![task_id.as_i64(), project_id.as_str()],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|source| StoreError::Query {
-            operation: "check task in project",
-            source,
-        })?;
-    if exists.is_none() {
+    guard: Option<&TaskWriteGuard>,
+) -> Result<Task, StoreError> {
+    let task = ensure_task_writable(transaction, task_id, guard)?;
+    if &task.project_id != project_id {
         return Err(StoreError::TaskNotFound {
             id: task_id.as_i64(),
         });
     }
-    Ok(())
+    Ok(task)
 }
 
 fn find_task_dependency_path(

@@ -13,7 +13,7 @@ use beamshift_core::board::{
 };
 use beamshift_core::board_comment::NewTaskComment;
 use beamshift_core::board_draft::{DraftKind, NewBoardDraft};
-use beamshift_core::board_event::BoardEventActor;
+use beamshift_core::board_event::{BoardEventActor, BoardEventKind};
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
@@ -709,12 +709,15 @@ fn demote_validates_parent_status_and_normalizes_backing_status() -> Result<(), 
         None,
     )?;
     assert!(comment.id.as_i64() > 0);
-    let relation = store.create_task_relation(&NewTaskRelation {
-        project_id,
-        from_task_id: nested_under_ready.id,
-        to_task_id: nested_under_recorded.id,
-        kind: TaskRelationKind::RelatedTo,
-    })?;
+    let relation = store.create_task_relation(
+        &NewTaskRelation {
+            project_id,
+            from_task_id: nested_under_ready.id,
+            to_task_id: nested_under_recorded.id,
+            kind: TaskRelationKind::RelatedTo,
+        },
+        None,
+    )?;
     assert!(relation.id.as_i64() > 0);
 
     Ok(())
@@ -1178,6 +1181,176 @@ fn reparent_across_tracks_refused_without_allow_track_change() -> Result<(), Tra
     )?;
     assert_eq!(same_track_nested.parent_task_id, Some(manual_parent.id));
     assert_eq!(same_track_nested.track, TaskTrack::Manual);
+
+    Ok(())
+}
+
+fn manual_only_relation_guard(project_id: &ProjectId, actor: BoardEventActor) -> TaskWriteGuard {
+    TaskWriteGuard {
+        project_id: project_id.clone(),
+        actor,
+        allowed_tracks: BTreeSet::from([TaskTrack::Manual]),
+        allow_track_change: false,
+        allowed_source_statuses: None,
+        allowed_subtask_source_statuses: None,
+        allowed_target_statuses: None,
+        allowed_subtask_target_statuses: None,
+    }
+}
+
+#[test]
+fn guarded_task_relations_record_actor_and_block_cross_project_delete() -> Result<(), TrackTestError>
+{
+    let dir = TempDirGuard::new("beamshift-guarded-rel-actor")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_a = create_project(&store, "proj-rel-a")?;
+    let project_b = create_project(&store, "proj-rel-b")?;
+
+    let manual_a1 = store.create_task(
+        &new_top_task(&project_a, "Manual A1", Some(TaskStatus::InProgress)),
+        None,
+    )?;
+    let manual_a2 = store.create_task(
+        &new_top_task(&project_a, "Manual A2", Some(TaskStatus::Ready)),
+        None,
+    )?;
+    let other_b1 = store.create_task(
+        &new_top_task(&project_b, "Other B1", Some(TaskStatus::Ready)),
+        None,
+    )?;
+    let other_b2 = store.create_task(
+        &new_top_task(&project_b, "Other B2", Some(TaskStatus::Ready)),
+        None,
+    )?;
+    let other_rel = store.create_task_relation(
+        &NewTaskRelation {
+            project_id: project_b.clone(),
+            from_task_id: other_b1.id,
+            to_task_id: other_b2.id,
+            kind: TaskRelationKind::DependsOn,
+        },
+        None,
+    )?;
+
+    let agent_actor = BoardEventActor {
+        kind: AuthorKind::Agent,
+        label: String::from("Manager Agent"),
+        subject: Some(String::from("manager:7")),
+    };
+    let manual_guard = manual_only_relation_guard(&project_a, agent_actor.clone());
+
+    assert_eq!(
+        store.delete_task_relation(other_rel.id, Some(&manual_guard))?,
+        None
+    );
+    assert!(
+        store
+            .load_board(&project_b)?
+            .task_relations
+            .iter()
+            .any(|rel| rel.id == other_rel.id)
+    );
+
+    let cursor_before = store.latest_board_event_cursor(&project_a)?;
+    let created = store.create_task_relation(
+        &NewTaskRelation {
+            project_id: project_a.clone(),
+            from_task_id: manual_a1.id,
+            to_task_id: manual_a2.id,
+            kind: TaskRelationKind::DependsOn,
+        },
+        Some(&manual_guard),
+    )?;
+    assert_eq!(
+        store.delete_task_relation(created.id, Some(&manual_guard))?,
+        Some(created)
+    );
+
+    let events = store.list_board_events_since(&project_a, cursor_before, 10)?;
+    assert_eq!(events.len(), 2);
+    for event in &events {
+        assert_eq!(event.kind, BoardEventKind::RelationChanged);
+        assert_eq!(event.actor_kind, agent_actor.kind);
+        assert_eq!(event.actor_label, agent_actor.label);
+        assert_eq!(event.actor_subject, agent_actor.subject);
+    }
+    assert!(events[0].summary.starts_with("Added relation:"));
+    assert!(events[1].summary.starts_with("Removed relation:"));
+
+    Ok(())
+}
+
+#[test]
+fn guarded_task_relations_refuse_disallowed_track_endpoints_including_subtasks()
+-> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-guarded-rel-track")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_a = create_project(&store, "proj-rel-track")?;
+
+    let manual_task = store.create_task(
+        &new_top_task(&project_a, "Manual Task", Some(TaskStatus::InProgress)),
+        None,
+    )?;
+    let orch_parent = store.create_task(
+        &NewTask {
+            track: Some(TaskTrack::Orchestrated),
+            ..new_top_task(&project_a, "Orch Parent", Some(TaskStatus::InProgress))
+        },
+        None,
+    )?;
+    let orch_sub = store.create_task(&new_subtask(&project_a, orch_parent.id, "Orch Sub"), None)?;
+    assert_eq!(orch_sub.track, TaskTrack::Orchestrated);
+
+    let manual_guard = manual_only_relation_guard(&project_a, BoardEventActor::user());
+
+    for (from_task_id, to_task_id, kind) in [
+        (manual_task.id, orch_sub.id, TaskRelationKind::DependsOn),
+        (orch_sub.id, manual_task.id, TaskRelationKind::RelatedTo),
+    ] {
+        assert!(matches!(
+            store.create_task_relation(
+                &NewTaskRelation {
+                    project_id: project_a.clone(),
+                    from_task_id,
+                    to_task_id,
+                    kind,
+                },
+                Some(&manual_guard),
+            ),
+            Err(StoreError::TaskWriteRefused(
+                TaskWriteRefusal::TrackNotAllowed {
+                    id,
+                    track: TaskTrack::Orchestrated,
+                }
+            )) if id == orch_sub.id.as_i64()
+        ));
+    }
+
+    let cross_track_rel = store.create_task_relation(
+        &NewTaskRelation {
+            project_id: project_a.clone(),
+            from_task_id: manual_task.id,
+            to_task_id: orch_sub.id,
+            kind: TaskRelationKind::RelatedTo,
+        },
+        None,
+    )?;
+    assert!(matches!(
+        store.delete_task_relation(cross_track_rel.id, Some(&manual_guard)),
+        Err(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::TrackNotAllowed {
+                id,
+                track: TaskTrack::Orchestrated,
+            }
+        )) if id == orch_sub.id.as_i64()
+    ));
+    assert!(
+        store
+            .load_board(&project_a)?
+            .task_relations
+            .iter()
+            .any(|rel| rel.id == cross_track_rel.id)
+    );
 
     Ok(())
 }

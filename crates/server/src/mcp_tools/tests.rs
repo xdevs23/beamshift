@@ -8,7 +8,10 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use beamshift_core::board::{BoardStore, NewTask, TaskPatch, TaskStatus, TaskTrack};
+use beamshift_core::board::{
+    BoardStore, NewTask, NewTaskRelation, TaskId, TaskPatch, TaskRelationKind, TaskStatus,
+    TaskTrack,
+};
 use beamshift_core::board_draft::{BoardDraftRejection, DraftKind, DraftStatus};
 use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::ledger::ConversationId;
@@ -72,11 +75,22 @@ struct SubtaskPayload {
 }
 
 #[derive(Deserialize)]
+struct RelationPayload {
+    id: i64,
+    from_task_id: i64,
+    from_task_key: String,
+    to_task_id: i64,
+    to_task_key: String,
+    kind: String,
+}
+
+#[derive(Deserialize)]
 struct TaskDetailPayload {
     status: String,
     stored_status: Option<String>,
     paused_by_parent: bool,
     subtasks: Vec<SubtaskPayload>,
+    relations: Vec<RelationPayload>,
 }
 
 #[derive(Deserialize)]
@@ -120,6 +134,16 @@ struct MoveStatusProperties {
 struct StatusEnumProperty {
     #[serde(rename = "enum")]
     allowed: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct CreateRelationSchema {
+    properties: CreateRelationProperties,
+}
+
+#[derive(Deserialize)]
+struct CreateRelationProperties {
+    kind: StatusEnumProperty,
 }
 
 #[derive(Deserialize)]
@@ -1500,6 +1524,494 @@ async fn mcp_reparent_and_top_level_track_change_without_set_track_permission()
         .await?,
     )?;
     assert_eq!(same_track_reparent.track, "manual");
+
+    Ok(())
+}
+
+async fn call_board_tool_ok<T: serde::de::DeserializeOwned>(
+    store: &Arc<SqliteStore>,
+    dir: &TempDirGuard,
+    actor: &McpPrincipal,
+    name: &str,
+    arguments: serde_json::Value,
+) -> Result<T, TrackMcpTestError> {
+    let ToolInvocation::Result(result) =
+        call_tool(store, &dir.path, actor, name, Some(arguments)).await
+    else {
+        return Err(TrackMcpTestError::MissingTextContent);
+    };
+    decode_typed_payload(result)
+}
+
+async fn call_board_tool_error(
+    store: &Arc<SqliteStore>,
+    dir: &TempDirGuard,
+    actor: &McpPrincipal,
+    name: &str,
+    arguments: serde_json::Value,
+) -> Result<String, TrackMcpTestError> {
+    let ToolInvocation::Result(result) =
+        call_tool(store, &dir.path, actor, name, Some(arguments)).await
+    else {
+        return Err(TrackMcpTestError::MissingTextContent);
+    };
+    assert_eq!(result.is_error, Some(true));
+    let Some(ToolContent::Text { text }) = result.content.into_iter().next() else {
+        return Err(TrackMcpTestError::MissingTextContent);
+    };
+    Ok(text)
+}
+
+#[tokio::test]
+async fn task_relation_tools_enforce_role_visibility_and_schema() -> Result<(), TrackMcpTestError> {
+    let fixture = setup_track_fixture("beamshift-mcp-rel-vis")?;
+    let expected_kinds: Vec<&str> = TaskRelationKind::ALL
+        .iter()
+        .map(|kind| kind.as_str())
+        .collect();
+
+    for (role, expects_visible) in [
+        (McpRole::ProjectManager, true),
+        (McpRole::ManualSession, true),
+        (McpRole::OrchestratedAgent, false),
+    ] {
+        let actor = principal(&fixture.project_id, role);
+        assert_eq!(
+            BoardTool::CreateTaskRelation.is_visible_to(&actor),
+            expects_visible
+        );
+        assert_eq!(
+            BoardTool::DeleteTaskRelation.is_visible_to(&actor),
+            expects_visible
+        );
+        let tools = list_tools(&actor);
+        let create_tool = tools
+            .iter()
+            .find(|tool| tool.name == BoardTool::CreateTaskRelation.as_str());
+        let delete_tool = tools
+            .iter()
+            .find(|tool| tool.name == BoardTool::DeleteTaskRelation.as_str());
+        assert_eq!(create_tool.is_some(), expects_visible);
+        assert_eq!(delete_tool.is_some(), expects_visible);
+        if let Some(def) = create_tool {
+            let schema: CreateRelationSchema = serde_json::from_value(def.input_schema.clone())?;
+            assert_eq!(schema.properties.kind.allowed, expected_kinds);
+        }
+    }
+
+    let orch = principal(&fixture.project_id, McpRole::OrchestratedAgent);
+    let create_denied = call_board_tool_error(
+        &fixture.store,
+        &fixture.dir,
+        &orch,
+        BoardTool::CreateTaskRelation.as_str(),
+        json!({
+            "from_task_id": fixture.orch_parent_id.as_i64(),
+            "to_task_id": fixture.manual_parent_id.as_i64(),
+            "kind": TaskRelationKind::DependsOn.as_str()
+        }),
+    )
+    .await?;
+    assert!(create_denied.contains("Permission denied"));
+
+    let delete_denied = call_board_tool_error(
+        &fixture.store,
+        &fixture.dir,
+        &orch,
+        BoardTool::DeleteTaskRelation.as_str(),
+        json!({ "relation_id": 1 }),
+    )
+    .await?;
+    assert!(delete_denied.contains("Permission denied"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_relation_tools_round_trip_all_kinds() -> Result<(), TrackMcpTestError> {
+    let fixture = setup_track_fixture("beamshift-mcp-rel-rt")?;
+    let pm = principal(&fixture.project_id, McpRole::ProjectManager);
+    let task_a = fixture.orch_parent_id;
+    let task_b = fixture.manual_parent_id;
+
+    for &kind in TaskRelationKind::ALL {
+        let created: RelationPayload = call_board_tool_ok(
+            &fixture.store,
+            &fixture.dir,
+            &pm,
+            BoardTool::CreateTaskRelation.as_str(),
+            json!({
+                "from_task_id": task_a.as_i64(),
+                "to_task_id": task_b.as_i64(),
+                "kind": kind.as_str()
+            }),
+        )
+        .await?;
+        assert_eq!(created.kind, kind.as_str());
+        assert_eq!(created.from_task_id, task_a.as_i64());
+        assert_eq!(created.from_task_key, task_a.display_key());
+        assert_eq!(created.to_task_id, task_b.as_i64());
+        assert_eq!(created.to_task_key, task_b.display_key());
+
+        let detail: TaskDetailPayload = call_board_tool_ok(
+            &fixture.store,
+            &fixture.dir,
+            &pm,
+            BoardTool::GetTask.as_str(),
+            json!({ "task_id": task_a.as_i64() }),
+        )
+        .await?;
+        assert!(detail.relations.iter().any(|rel| {
+            rel.id == created.id
+                && rel.kind == kind.as_str()
+                && rel.from_task_key == task_a.display_key()
+                && rel.to_task_key == task_b.display_key()
+        }));
+
+        let deleted: RelationPayload = call_board_tool_ok(
+            &fixture.store,
+            &fixture.dir,
+            &pm,
+            BoardTool::DeleteTaskRelation.as_str(),
+            json!({ "relation_id": created.id }),
+        )
+        .await?;
+        assert_eq!(deleted.id, created.id);
+        assert_eq!(deleted.from_task_id, task_a.as_i64());
+        assert_eq!(deleted.from_task_key, task_a.display_key());
+        assert_eq!(deleted.to_task_id, task_b.as_i64());
+        assert_eq!(deleted.to_task_key, task_b.display_key());
+        assert_eq!(deleted.kind, kind.as_str());
+
+        let after: TaskDetailPayload = call_board_tool_ok(
+            &fixture.store,
+            &fixture.dir,
+            &pm,
+            BoardTool::GetTask.as_str(),
+            json!({ "task_id": task_a.as_i64() }),
+        )
+        .await?;
+        assert!(!after.relations.iter().any(|rel| rel.id == created.id));
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_relation_tools_return_derived_subtask_keys() -> Result<(), TrackMcpTestError> {
+    let fixture = setup_track_fixture("beamshift-mcp-rel-subkey")?;
+    let pm = principal(&fixture.project_id, McpRole::ProjectManager);
+    let task_a = fixture.orch_parent_id;
+    let task_b = fixture.manual_parent_id;
+
+    let subtask = fixture.store.create_task(
+        &NewTask {
+            project_id: fixture.project_id.clone(),
+            parent_task_id: Some(task_a),
+            milestone_id: None,
+            title: String::from("Orch Subtask"),
+            description: String::new(),
+            status: None,
+            track: None,
+        },
+        None,
+    )?;
+    let expected_subtask_key = TaskId::subtask_key(task_a, 1);
+
+    let sub_created: RelationPayload = call_board_tool_ok(
+        &fixture.store,
+        &fixture.dir,
+        &pm,
+        BoardTool::CreateTaskRelation.as_str(),
+        json!({
+            "from_task_id": subtask.id.as_i64(),
+            "to_task_id": task_b.as_i64(),
+            "kind": TaskRelationKind::DependsOn.as_str()
+        }),
+    )
+    .await?;
+    assert_eq!(sub_created.from_task_id, subtask.id.as_i64());
+    assert_eq!(sub_created.from_task_key, expected_subtask_key);
+    assert_eq!(sub_created.to_task_id, task_b.as_i64());
+    assert_eq!(sub_created.to_task_key, task_b.display_key());
+
+    let sub_detail: TaskDetailPayload = call_board_tool_ok(
+        &fixture.store,
+        &fixture.dir,
+        &pm,
+        BoardTool::GetTask.as_str(),
+        json!({ "task_id": subtask.id.as_i64() }),
+    )
+    .await?;
+    assert!(sub_detail.relations.iter().any(|rel| {
+        rel.id == sub_created.id
+            && rel.from_task_key == expected_subtask_key
+            && rel.to_task_key == task_b.display_key()
+    }));
+
+    let sub_deleted: RelationPayload = call_board_tool_ok(
+        &fixture.store,
+        &fixture.dir,
+        &pm,
+        BoardTool::DeleteTaskRelation.as_str(),
+        json!({ "relation_id": sub_created.id }),
+    )
+    .await?;
+    assert_eq!(sub_deleted.id, sub_created.id);
+    assert_eq!(sub_deleted.from_task_id, subtask.id.as_i64());
+    assert_eq!(sub_deleted.from_task_key, expected_subtask_key);
+    assert_eq!(sub_deleted.to_task_id, task_b.as_i64());
+    assert_eq!(sub_deleted.to_task_key, task_b.display_key());
+    assert_eq!(sub_deleted.kind, TaskRelationKind::DependsOn.as_str());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_relation_tools_reject_missing_and_cross_project_delete()
+-> Result<(), TrackMcpTestError> {
+    let fixture = setup_track_fixture("beamshift-mcp-rel-del")?;
+    let pm = principal(&fixture.project_id, McpRole::ProjectManager);
+
+    let other_project_id = ProjectId::new("proj-mcp-rel-other");
+    let other_project = fixture.store.create_project(&NewProject {
+        id: other_project_id.clone(),
+        name: String::from("Other Project"),
+        root_path: fixture
+            .dir
+            .path
+            .join("other")
+            .to_string_lossy()
+            .into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(other_project.id, other_project_id);
+    let other_1 = fixture.store.create_task(
+        &NewTask {
+            project_id: other_project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Other 1"),
+            description: String::new(),
+            status: Some(TaskStatus::Ready),
+            track: Some(TaskTrack::Manual),
+        },
+        None,
+    )?;
+    let other_2 = fixture.store.create_task(
+        &NewTask {
+            project_id: other_project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Other 2"),
+            description: String::new(),
+            status: Some(TaskStatus::Ready),
+            track: Some(TaskTrack::Manual),
+        },
+        None,
+    )?;
+    let other_rel = fixture.store.create_task_relation(
+        &NewTaskRelation {
+            project_id: other_project_id.clone(),
+            from_task_id: other_1.id,
+            to_task_id: other_2.id,
+            kind: TaskRelationKind::DependsOn,
+        },
+        None,
+    )?;
+
+    let missing_err = call_board_tool_error(
+        &fixture.store,
+        &fixture.dir,
+        &pm,
+        BoardTool::DeleteTaskRelation.as_str(),
+        json!({ "relation_id": 999_999 }),
+    )
+    .await?;
+    assert_eq!(missing_err, "Task relation not found.");
+
+    let cross_project_err = call_board_tool_error(
+        &fixture.store,
+        &fixture.dir,
+        &pm,
+        BoardTool::DeleteTaskRelation.as_str(),
+        json!({ "relation_id": other_rel.id.as_i64() }),
+    )
+    .await?;
+    assert_eq!(cross_project_err, "Task relation not found.");
+    assert!(
+        fixture
+            .store
+            .load_board(&other_project_id)?
+            .task_relations
+            .iter()
+            .any(|rel| rel.id == other_rel.id)
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_relation_tools_report_self_duplicate_and_cycle_errors()
+-> Result<(), TrackMcpTestError> {
+    let fixture = setup_track_fixture("beamshift-mcp-rel-err")?;
+    let pm = principal(&fixture.project_id, McpRole::ProjectManager);
+    let task_a = fixture.orch_parent_id;
+    let task_b = fixture.manual_parent_id;
+    let task_c = fixture.store.create_task(
+        &NewTask {
+            project_id: fixture.project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Task C"),
+            description: String::new(),
+            status: Some(TaskStatus::Ready),
+            track: Some(TaskTrack::Manual),
+        },
+        None,
+    )?;
+
+    let self_err = call_board_tool_error(
+        &fixture.store,
+        &fixture.dir,
+        &pm,
+        BoardTool::CreateTaskRelation.as_str(),
+        json!({
+            "from_task_id": task_a.as_i64(),
+            "to_task_id": task_a.as_i64(),
+            "kind": TaskRelationKind::RelatedTo.as_str()
+        }),
+    )
+    .await?;
+    assert!(self_err.contains("cannot be related to itself"));
+
+    let invalid_kind_err = call_board_tool_error(
+        &fixture.store,
+        &fixture.dir,
+        &pm,
+        BoardTool::CreateTaskRelation.as_str(),
+        json!({
+            "from_task_id": task_a.as_i64(),
+            "to_task_id": task_b.as_i64(),
+            "kind": "blocks"
+        }),
+    )
+    .await?;
+    assert!(invalid_kind_err.contains("unknown task relation kind"));
+
+    let dep_ab: RelationPayload = call_board_tool_ok(
+        &fixture.store,
+        &fixture.dir,
+        &pm,
+        BoardTool::CreateTaskRelation.as_str(),
+        json!({
+            "from_task_id": task_a.as_i64(),
+            "to_task_id": task_b.as_i64(),
+            "kind": TaskRelationKind::DependsOn.as_str()
+        }),
+    )
+    .await?;
+    assert!(dep_ab.id > 0);
+
+    let dup_err = call_board_tool_error(
+        &fixture.store,
+        &fixture.dir,
+        &pm,
+        BoardTool::CreateTaskRelation.as_str(),
+        json!({
+            "from_task_id": task_a.as_i64(),
+            "to_task_id": task_b.as_i64(),
+            "kind": TaskRelationKind::DependsOn.as_str()
+        }),
+    )
+    .await?;
+    assert!(dup_err.contains("relation already exists"));
+
+    let dep_bc: RelationPayload = call_board_tool_ok(
+        &fixture.store,
+        &fixture.dir,
+        &pm,
+        BoardTool::CreateTaskRelation.as_str(),
+        json!({
+            "from_task_id": task_b.as_i64(),
+            "to_task_id": task_c.id.as_i64(),
+            "kind": TaskRelationKind::DependsOn.as_str()
+        }),
+    )
+    .await?;
+    assert!(dep_bc.id > 0);
+
+    let cycle_err = call_board_tool_error(
+        &fixture.store,
+        &fixture.dir,
+        &pm,
+        BoardTool::CreateTaskRelation.as_str(),
+        json!({
+            "from_task_id": task_c.id.as_i64(),
+            "to_task_id": task_a.as_i64(),
+            "kind": TaskRelationKind::DependsOn.as_str()
+        }),
+    )
+    .await?;
+    assert!(cycle_err.contains("already waits on"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_relation_tools_refuse_cross_track_endpoints_for_restricted_principal()
+-> Result<(), TrackMcpTestError> {
+    let fixture = setup_track_fixture("beamshift-mcp-rel-track")?;
+    let mut manual_only = principal(&fixture.project_id, McpRole::ManualSession);
+    manual_only.allowed_tracks = BTreeSet::from([TaskTrack::Manual]);
+
+    let orch_sub = fixture.store.create_task(
+        &NewTask {
+            project_id: fixture.project_id.clone(),
+            parent_task_id: Some(fixture.orch_parent_id),
+            milestone_id: None,
+            title: String::from("Orch Sub"),
+            description: String::new(),
+            status: None,
+            track: None,
+        },
+        None,
+    )?;
+
+    let create_refused = call_board_tool_error(
+        &fixture.store,
+        &fixture.dir,
+        &manual_only,
+        BoardTool::CreateTaskRelation.as_str(),
+        json!({
+            "from_task_id": fixture.manual_parent_id.as_i64(),
+            "to_task_id": orch_sub.id.as_i64(),
+            "kind": TaskRelationKind::DependsOn.as_str()
+        }),
+    )
+    .await?;
+    assert!(create_refused.contains("orchestrated"));
+
+    let existing = fixture.store.create_task_relation(
+        &NewTaskRelation {
+            project_id: fixture.project_id.clone(),
+            from_task_id: fixture.manual_parent_id,
+            to_task_id: orch_sub.id,
+            kind: TaskRelationKind::RelatedTo,
+        },
+        None,
+    )?;
+
+    let delete_refused = call_board_tool_error(
+        &fixture.store,
+        &fixture.dir,
+        &manual_only,
+        BoardTool::DeleteTaskRelation.as_str(),
+        json!({ "relation_id": existing.id.as_i64() }),
+    )
+    .await?;
+    assert!(delete_refused.contains("orchestrated"));
 
     Ok(())
 }

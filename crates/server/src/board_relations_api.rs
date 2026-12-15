@@ -100,7 +100,7 @@ pub async fn create_task_relation(
         kind: wire_to_relation_kind(payload.kind)?,
     };
     let store = Arc::clone(&context.store);
-    let created = task::spawn_blocking(move || store.create_task_relation(&input))
+    let created = task::spawn_blocking(move || store.create_task_relation(&input, None))
         .await
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
@@ -114,12 +114,12 @@ pub async fn delete_task_relation(
 ) -> Result<StatusCode, BoardApiError> {
     let store = Arc::clone(&context.store);
     let relation_id = TaskRelationId::new(id);
-    let deleted = task::spawn_blocking(move || store.delete_task_relation(relation_id))
+    let deleted = task::spawn_blocking(move || store.delete_task_relation(relation_id, None))
         .await
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
 
-    if deleted {
+    if deleted.is_some() {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(BoardApiError::not_found(

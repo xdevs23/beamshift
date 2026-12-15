@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_core::board::{
-    FieldPatch, Milestone, MilestoneId, Task, TaskId, TaskRelation, TaskStatus, TaskTrack,
+    FieldPatch, Milestone, MilestoneId, Task, TaskId, TaskRelation, TaskRelationKind, TaskStatus,
+    TaskTrack,
 };
 use beamshift_core::board_comment::{TaskComment, TaskCommentId};
 use beamshift_core::board_draft::{BoardDraft, DraftKind};
@@ -195,6 +196,20 @@ pub(crate) struct AttachDraftArgs {
     pub file_path: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateTaskRelationArgs {
+    pub from_task_id: i64,
+    pub to_task_id: i64,
+    pub kind: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeleteTaskRelationArgs {
+    pub relation_id: i64,
+}
+
 #[derive(Serialize)]
 pub(crate) struct MilestoneOutput {
     pub id: i64,
@@ -286,16 +301,24 @@ pub(crate) struct SubtaskOutput {
 pub(crate) struct RelationOutput {
     pub id: i64,
     pub from_task_id: i64,
+    pub from_task_key: String,
     pub to_task_id: i64,
+    pub to_task_key: String,
     pub kind: &'static str,
 }
 
-impl From<&TaskRelation> for RelationOutput {
-    fn from(relation: &TaskRelation) -> Self {
+impl RelationOutput {
+    pub(crate) fn from_relation(
+        relation: &TaskRelation,
+        from_task_key: String,
+        to_task_key: String,
+    ) -> Self {
         Self {
             id: relation.id.as_i64(),
             from_task_id: relation.from_task_id.as_i64(),
+            from_task_key,
             to_task_id: relation.to_task_id.as_i64(),
+            to_task_key,
             kind: relation.kind.as_str(),
         }
     }
@@ -542,6 +565,10 @@ fn evidence_kind_names() -> Vec<&'static str> {
     TaskEvidenceKind::ALL.iter().map(|k| k.as_str()).collect()
 }
 
+fn relation_kind_names() -> Vec<&'static str> {
+    TaskRelationKind::ALL.iter().map(|k| k.as_str()).collect()
+}
+
 pub(crate) fn schema_get_overview() -> Value {
     json!({
         "type": "object",
@@ -730,6 +757,33 @@ pub(crate) fn schema_attach_draft() -> Value {
             "file_path": { "type": "string" }
         },
         "required": ["task_id", "kind", "title", "file_path"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_create_task_relation() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "from_task_id": { "type": "integer" },
+            "to_task_id": { "type": "integer" },
+            "kind": {
+                "type": "string",
+                "enum": relation_kind_names()
+            }
+        },
+        "required": ["from_task_id", "to_task_id", "kind"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_delete_task_relation() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "relation_id": { "type": "integer" }
+        },
+        "required": ["relation_id"],
         "additionalProperties": false
     })
 }

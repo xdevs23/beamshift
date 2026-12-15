@@ -558,6 +558,8 @@ pub enum TaskRelationKind {
 }
 
 impl TaskRelationKind {
+    pub const ALL: &'static [Self] = &[Self::DependsOn, Self::RelatedTo, Self::Duplicates];
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -731,9 +733,17 @@ pub trait BoardStore: Send + Sync {
         task_id: TaskId,
     ) -> Result<Option<usize>, Self::Error>;
 
-    fn create_task_relation(&self, input: &NewTaskRelation) -> Result<TaskRelation, Self::Error>;
+    fn create_task_relation(
+        &self,
+        input: &NewTaskRelation,
+        guard: Option<&TaskWriteGuard>,
+    ) -> Result<TaskRelation, Self::Error>;
 
-    fn delete_task_relation(&self, id: TaskRelationId) -> Result<bool, Self::Error>;
+    fn delete_task_relation(
+        &self,
+        id: TaskRelationId,
+        guard: Option<&TaskWriteGuard>,
+    ) -> Result<Option<TaskRelation>, Self::Error>;
 
     fn create_milestone_dependency(
         &self,

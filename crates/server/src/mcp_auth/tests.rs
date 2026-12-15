@@ -233,7 +233,19 @@ fn jwt_round_trip_preserves_subtask_target_statuses() -> Result<(), Box<dyn Erro
     let manual_token = mint_jwt(&key, &manual)?;
     let decoded_manual = verify_jwt(&key, manual_token.as_str())?;
     assert!(!decoded_manual.allows_target_status(TaskStatus::Done));
-    assert!(!decoded_manual.allows_subtask_target_status(TaskStatus::Done));
+    assert!(decoded_manual.allows_subtask_target_status(TaskStatus::Done));
+
+    let orchestrated = McpPrincipal::for_role(
+        String::from("jti-orchestrated"),
+        McpSubject::ManagerConversation(ConversationId::new(3)),
+        ProjectId::new("proj-1"),
+        McpRole::OrchestratedAgent,
+        String::from("Worker"),
+    );
+    let orchestrated_token = mint_jwt(&key, &orchestrated)?;
+    let decoded_orchestrated = verify_jwt(&key, orchestrated_token.as_str())?;
+    assert!(!decoded_orchestrated.allows_target_status(TaskStatus::Done));
+    assert!(!decoded_orchestrated.allows_subtask_target_status(TaskStatus::Done));
     Ok(())
 }
 

@@ -39,8 +39,8 @@ Transition rules:
 - A parent task with any started or completed subtask (`stored_status != null`) cannot move back to `ready`; keep it `in_progress` or move it to `recorded` to shelve it.
 
 Role permissions:
-- Top-level tasks can move between `ready`, `in_progress`, and `in_review` via MCP; only the user marks top-level tasks `done`.
-- Subtasks can be marked `done` (or reopened while the parent is `in_progress`) by the Project Manager and the user. Manual session and orchestrated agents move subtasks up to `in_review`.";
+- Top-level tasks move between `ready`, `in_progress`, and `in_review` via MCP; only the user marks top-level tasks `done`.
+- Subtasks can be marked `done` (or reopened while their parent is `in_progress`) by the Project Manager, manual sessions, and the user, so completed parents can move to `in_review`. Orchestrated agents move subtasks up to `in_review`.";
 
 const JSONRPC_PARSE_ERROR: i32 = -32700;
 const JSONRPC_INVALID_REQUEST: i32 = -32600;

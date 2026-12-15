@@ -287,16 +287,16 @@ impl McpRole {
     #[must_use]
     pub const fn default_allowed_subtask_source_statuses(self) -> &'static [TaskStatus] {
         match self {
-            Self::ProjectManager => SUBTASK_MANAGER_STATUSES,
-            Self::ManualSession | Self::OrchestratedAgent => ACTIVE_MOVE_STATUSES,
+            Self::ProjectManager | Self::ManualSession => SUBTASK_MANAGER_STATUSES,
+            Self::OrchestratedAgent => ACTIVE_MOVE_STATUSES,
         }
     }
 
     #[must_use]
     pub const fn default_allowed_subtask_target_statuses(self) -> &'static [TaskStatus] {
         match self {
-            Self::ProjectManager => SUBTASK_MANAGER_STATUSES,
-            Self::ManualSession | Self::OrchestratedAgent => ACTIVE_MOVE_STATUSES,
+            Self::ProjectManager | Self::ManualSession => SUBTASK_MANAGER_STATUSES,
+            Self::OrchestratedAgent => ACTIVE_MOVE_STATUSES,
         }
     }
 
@@ -510,33 +510,33 @@ mod tests {
     }
 
     #[test]
-    fn project_manager_allows_done_only_for_subtasks() {
-        let pm = principal_for(McpRole::ProjectManager);
-        assert!(!pm.allows_target_status(TaskStatus::Done));
-        assert!(!pm.allows_target_status(TaskStatus::Recorded));
-        assert!(pm.allows_target_status(TaskStatus::Ready));
-        assert!(pm.allows_target_status(TaskStatus::InProgress));
-        assert!(pm.allows_target_status(TaskStatus::InReview));
-
-        assert!(pm.allows_subtask_target_status(TaskStatus::Done));
-        assert!(!pm.allows_subtask_target_status(TaskStatus::Recorded));
-        assert!(pm.allows_subtask_target_status(TaskStatus::Ready));
-        assert!(pm.allows_subtask_target_status(TaskStatus::InProgress));
-        assert!(pm.allows_subtask_target_status(TaskStatus::InReview));
-        assert!(pm.allows_any_target_status(TaskStatus::Done));
-    }
-
-    #[test]
-    fn manual_and_orchestrated_roles_never_allow_done() {
-        for role in [McpRole::ManualSession, McpRole::OrchestratedAgent] {
+    fn project_manager_and_manual_session_allow_done_only_for_subtasks() {
+        for role in [McpRole::ProjectManager, McpRole::ManualSession] {
             let principal = principal_for(role);
             assert!(!principal.allows_target_status(TaskStatus::Done));
-            assert!(!principal.allows_subtask_target_status(TaskStatus::Done));
-            assert!(!principal.allows_any_target_status(TaskStatus::Done));
+            assert!(!principal.allows_target_status(TaskStatus::Recorded));
+            assert!(principal.allows_target_status(TaskStatus::Ready));
+            assert!(principal.allows_target_status(TaskStatus::InProgress));
+            assert!(principal.allows_target_status(TaskStatus::InReview));
+
+            assert!(principal.allows_subtask_target_status(TaskStatus::Done));
+            assert!(!principal.allows_subtask_target_status(TaskStatus::Recorded));
             assert!(principal.allows_subtask_target_status(TaskStatus::Ready));
             assert!(principal.allows_subtask_target_status(TaskStatus::InProgress));
             assert!(principal.allows_subtask_target_status(TaskStatus::InReview));
+            assert!(principal.allows_any_target_status(TaskStatus::Done));
         }
+    }
+
+    #[test]
+    fn orchestrated_role_never_allows_done() {
+        let principal = principal_for(McpRole::OrchestratedAgent);
+        assert!(!principal.allows_target_status(TaskStatus::Done));
+        assert!(!principal.allows_subtask_target_status(TaskStatus::Done));
+        assert!(!principal.allows_any_target_status(TaskStatus::Done));
+        assert!(principal.allows_subtask_target_status(TaskStatus::Ready));
+        assert!(principal.allows_subtask_target_status(TaskStatus::InProgress));
+        assert!(principal.allows_subtask_target_status(TaskStatus::InReview));
     }
 
     #[test]

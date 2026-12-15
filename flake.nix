@@ -905,7 +905,7 @@
                 - To show the user an HTML draft, image, document, or project file, print its full path or a clickable `file://` link directly in chat or terminal output. Beamshift opens clicked paths as in-browser previews.
                 - Clipboard tools (`wl-copy`, `wl-paste`) and file transfers go through Beamshift's browser bridge.
                 - Use `hostdo` only for commands that must run on the host (such as `git push` or host administration), never to launch a host browser.
-                - When this VM belongs to a project, the `beamshift` MCP server exposes that project's Board tools. Use it to inspect task details, reply to existing task comment threads, attach verification evidence, open clarifying requests, and move manual tasks through your permitted statuses.
+                - When this VM belongs to a project, the `beamshift` MCP server exposes that project's Board tools. Use it to inspect task details, reply to existing task comment threads, attach verification evidence, open clarifying requests, and move manual tasks through your permitted statuses (mark finished subtasks `done` so their parent task can move to `in_review`; top-level tasks stop at `in_review` for the user).
               '';
             };
           mcpGuestModule = { config, lib, pkgs, ... }:

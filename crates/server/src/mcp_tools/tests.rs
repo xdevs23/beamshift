@@ -190,6 +190,7 @@ async fn project_manager_can_mark_subtask_done_but_not_top_level_task() -> Resul
     assert_eq!(created.stored_status, None);
     assert!(!created.paused_by_parent);
 
+    let orchestrated = principal(&project_id, McpRole::OrchestratedAgent);
     let active = mcp_move(&store, &manual, created.id, "in_progress").await?;
     assert_eq!(active.stored_status.as_deref(), Some("in_progress"));
     assert_eq!(
@@ -198,7 +199,19 @@ async fn project_manager_can_mark_subtask_done_but_not_top_level_task() -> Resul
             .status,
         "in_review"
     );
-    assert!(mcp_move(&store, &manual, created.id, "done").await.is_err());
+    assert!(
+        mcp_move(&store, &orchestrated, created.id, "done")
+            .await
+            .is_err()
+    );
+
+    let manual_done = mcp_move(&store, &manual, created.id, "done").await?;
+    assert_eq!(manual_done.status, "done");
+    assert_eq!(manual_done.stored_status.as_deref(), Some("done"));
+
+    let manual_reopened = mcp_move(&store, &manual, created.id, "ready").await?;
+    assert_eq!(manual_reopened.status, "ready");
+    assert_eq!(manual_reopened.stored_status, None);
 
     let pm_done = mcp_move(&store, &pm, created.id, "done").await?;
     assert_eq!(pm_done.status, "done");
@@ -324,12 +337,13 @@ async fn orchestrated_agent_and_paused_subtasks_enforce_effective_status()
 }
 
 #[test]
-fn move_task_status_schema_exposes_done_only_for_project_manager() -> Result<(), Box<dyn Error>> {
+fn move_task_status_schema_exposes_done_for_project_manager_and_manual_sessions()
+-> Result<(), Box<dyn Error>> {
     let project_id = ProjectId::new("proj-schema");
 
     for (role, expects_done) in [
         (McpRole::ProjectManager, true),
-        (McpRole::ManualSession, false),
+        (McpRole::ManualSession, true),
         (McpRole::OrchestratedAgent, false),
     ] {
         let tools = list_tools(&principal(&project_id, role));
@@ -398,8 +412,9 @@ async fn status_free_promote_of_done_and_paused_subtasks_is_rejected() -> Result
     assert!(matches!(
         manual_promote_done,
         Err(ToolCallError::Store(StoreError::TaskWriteRefused(
-            TaskWriteRefusal::StatusNotAllowed {
-                status: TaskStatus::Done,
+            TaskWriteRefusal::StatusTransitionNotAllowed {
+                from: TaskStatus::Done,
+                to: TaskStatus::Done,
                 ..
             }
         )))

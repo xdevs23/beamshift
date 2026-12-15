@@ -136,6 +136,7 @@ struct ToolCallInputFields {
 #[derive(Debug, Default)]
 pub(super) struct ExtractedResultFields {
     pub(super) task_id: Option<i64>,
+    pub(super) task_key: Option<String>,
     pub(super) title: Option<String>,
     pub(super) draft_path: Option<String>,
     pub(super) status_label: Option<String>,
@@ -149,6 +150,8 @@ struct ToolResultFields {
     task_id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    key: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     title: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
@@ -219,6 +222,7 @@ impl LegacyAcpContentBlock {
 #[derive(Debug, Default)]
 pub(super) struct ToolResultEnrichment {
     pub(super) task_id: Option<i64>,
+    pub(super) task_key: Option<String>,
     pub(super) title: Option<String>,
 }
 
@@ -228,6 +232,7 @@ struct PresentationContext<'a> {
     board_tool: Option<BoardTool>,
     input: &'a str,
     task_id: Option<i64>,
+    task_key: Option<&'a str>,
     path: Option<&'a str>,
     query: Option<&'a str>,
     url: Option<&'a str>,
@@ -596,12 +601,15 @@ pub(super) fn build_tool_presentation(
     ]);
     let command = extract_command(raw_name, &fields);
 
+    let task_key = enrichment.and_then(|item| item.task_key.as_deref());
+
     let ctx = PresentationContext {
         kind,
         canonical: &canonical,
         board_tool,
         input,
         task_id,
+        task_key,
         path: cleaned_path.as_deref(),
         query,
         url,
@@ -641,6 +649,15 @@ pub(super) fn extract_result_fields(
         } else {
             None
         });
+    let task_key = if board_tool.is_some_and(is_primary_task_tool) {
+        fields
+            .key
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .map(str::to_owned)
+    } else {
+        None
+    };
     let title = fields
         .title
         .as_deref()
@@ -670,6 +687,7 @@ pub(super) fn extract_result_fields(
 
     ExtractedResultFields {
         task_id,
+        task_key,
         title,
         draft_path,
         status_label,
@@ -704,11 +722,13 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
         ManagerToolKind::Command => ctx
             .command
             .map_or_else(|| String::from("Command"), first_line_owned),
-        ManagerToolKind::BoardRead => match (ctx.board_tool, ctx.task_id) {
-            (Some(BoardTool::GetTask), Some(id)) => format!("Task #{id}"),
-            (Some(BoardTool::GetTask), None) => String::from("Board task"),
-            _ => String::from("Board overview"),
-        },
+        ManagerToolKind::BoardRead => {
+            match (ctx.board_tool, display_task_key(ctx.task_key, ctx.task_id)) {
+                (Some(BoardTool::GetTask), Some(key)) => format!("Task {key}"),
+                (Some(BoardTool::GetTask), None) => String::from("Board task"),
+                _ => String::from("Board overview"),
+            }
+        }
         ManagerToolKind::Web => {
             if let Some(query) = ctx.query {
                 first_line_owned(query)
@@ -719,7 +739,7 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
             }
         }
         ManagerToolKind::BoardWrite => {
-            build_milestone_label(ctx.board_tool, ctx.canonical, ctx.task_id)
+            build_milestone_label(ctx.board_tool, ctx.canonical, ctx.task_key, ctx.task_id)
         }
         ManagerToolKind::Edit => ctx.path.map_or_else(
             || humanize_tool_name(ctx.canonical),
@@ -730,19 +750,27 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
     }
 }
 
+fn display_task_key(task_key: Option<&str>, task_id: Option<i64>) -> Option<String> {
+    task_key
+        .and_then(non_empty_trimmed)
+        .map(str::to_owned)
+        .or_else(|| task_id.map(|id| format!("#{id}")))
+}
+
 fn build_milestone_label(
     board_tool: Option<BoardTool>,
     canonical: &str,
+    task_key: Option<&str>,
     task_id: Option<i64>,
 ) -> String {
-    match (board_tool, task_id) {
-        (Some(BoardTool::CreateTask), Some(id)) => format!("Created #{id}"),
+    match (board_tool, display_task_key(task_key, task_id)) {
+        (Some(BoardTool::CreateTask), Some(key)) => format!("Created {key}"),
         (Some(BoardTool::CreateTask), None) => String::from("Created task"),
-        (Some(BoardTool::UpdateTask), Some(id)) => format!("Updated #{id}"),
+        (Some(BoardTool::UpdateTask), Some(key)) => format!("Updated {key}"),
         (Some(BoardTool::UpdateTask), None) => String::from("Updated task"),
-        (Some(BoardTool::MoveTaskStatus), Some(id)) => format!("Moved #{id}"),
+        (Some(BoardTool::MoveTaskStatus), Some(key)) => format!("Moved {key}"),
         (Some(BoardTool::MoveTaskStatus), None) => String::from("Moved task"),
-        (Some(BoardTool::AddComment), Some(id)) => format!("Commented on #{id}"),
+        (Some(BoardTool::AddComment), Some(key)) => format!("Commented on {key}"),
         (Some(BoardTool::AddComment), None) => String::from("Added comment"),
         (Some(BoardTool::AddEvidence), _) => String::from("Added evidence"),
         (Some(BoardTool::CreateRequest), _) => String::from("Opened request"),
@@ -770,14 +798,16 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
             (None, None) => String::new(),
         },
         ManagerToolKind::Command => ctx.command.map(first_line_owned).unwrap_or_default(),
-        ManagerToolKind::BoardRead => match (ctx.board_tool, ctx.task_id) {
-            (Some(BoardTool::GetTask), Some(id)) => format!("Task #{id}"),
-            (Some(BoardTool::GetTask), None) => String::from("Board task"),
-            _ => match ctx.status_label {
-                Some(status) => format!("Board overview · {status}"),
-                None => String::from("Board overview"),
-            },
-        },
+        ManagerToolKind::BoardRead => {
+            match (ctx.board_tool, display_task_key(ctx.task_key, ctx.task_id)) {
+                (Some(BoardTool::GetTask), Some(key)) => format!("Task {key}"),
+                (Some(BoardTool::GetTask), None) => String::from("Board task"),
+                _ => match ctx.status_label {
+                    Some(status) => format!("Board overview · {status}"),
+                    None => String::from("Board overview"),
+                },
+            }
+        }
         ManagerToolKind::Web => ctx
             .query
             .or(ctx.url)
@@ -1099,6 +1129,7 @@ mod tests {
             .to_string(),
             Some(&ToolResultEnrichment {
                 task_id: Some(396),
+                task_key: None,
                 title: None,
             }),
         );
@@ -1159,6 +1190,52 @@ mod tests {
         assert_eq!(commented.label, "Commented on #42");
         assert_eq!(commented.summary, "All checks look good.");
         assert_eq!(commented.task_id, Some(42));
+    }
+
+    #[test]
+    fn uses_derived_subtask_key_from_board_tool_results() {
+        let extracted = extract_result_fields(
+            Some("board_create_task"),
+            &json!({
+                "id": 127,
+                "key": "#125.1",
+                "parent_task_id": 125,
+                "title": "Build registration mechanism",
+                "status": "recorded"
+            })
+            .to_string(),
+        );
+        assert_eq!(extracted.task_id, Some(127));
+        assert_eq!(extracted.task_key.as_deref(), Some("#125.1"));
+
+        let created = build_tool_presentation(
+            "board_create_task",
+            &json!({
+                "parent_task_id": 125,
+                "title": "Build registration mechanism"
+            })
+            .to_string(),
+            Some(&ToolResultEnrichment {
+                task_id: extracted.task_id,
+                task_key: extracted.task_key.clone(),
+                title: extracted.title.clone(),
+            }),
+        );
+        assert_eq!(created.label, "Created #125.1");
+        assert_eq!(created.summary, "Build registration mechanism");
+        assert_eq!(created.task_id, Some(127));
+
+        let read = build_tool_presentation(
+            "board_get_task",
+            &json!({"task_id": 127}).to_string(),
+            Some(&ToolResultEnrichment {
+                task_id: Some(127),
+                task_key: Some(String::from("#125.1")),
+                title: None,
+            }),
+        );
+        assert_eq!(read.label, "Task #125.1");
+        assert_eq!(read.summary, "Task #125.1");
     }
 
     #[test]

@@ -111,11 +111,15 @@ pub fn blocks_to_dtos(blocks: Vec<Block>) -> Vec<ManagerBlockDto> {
             let tool_name = tool_names.get(source_block_id).map(String::as_str);
             let cleaned_content = unwrap_legacy_acp_text(content).into_owned();
             let extracted = extract_result_fields(tool_name, &cleaned_content);
-            if extracted.task_id.is_some() || extracted.title.is_some() {
+            if extracted.task_id.is_some()
+                || extracted.task_key.is_some()
+                || extracted.title.is_some()
+            {
                 drop(result_enrichments.insert(
                     *source_block_id,
                     ToolResultEnrichment {
                         task_id: extracted.task_id,
+                        task_key: extracted.task_key.clone(),
                         title: extracted.title.clone(),
                     },
                 ));

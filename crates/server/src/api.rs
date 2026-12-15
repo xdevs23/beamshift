@@ -485,6 +485,7 @@ pub async fn delete_project(
             .await;
         context.board_attachments.delete_project(&project.id).await;
         remove_deleted_project_dirs(context.data_dir.clone(), project).await;
+        context.schedule_notify.notify_one();
     }
     drop(lifecycle_guard);
 

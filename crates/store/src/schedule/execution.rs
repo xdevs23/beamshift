@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_core::schedule::{
-    AUTO_PAUSE_FAILURE_THRESHOLD, ClaimedSchedule, RecordOutcomeResult, Schedule, ScheduleId,
-    ScheduleOutcome, ScheduleOutcomeKind, ScheduleRunId, ScheduleStatus, compute_next_fire_after,
+    AUTO_PAUSE_FAILURE_THRESHOLD, ClaimDueResult, ClaimedSchedule, RecordOutcomeResult, Schedule,
+    ScheduleId, ScheduleOutcome, ScheduleOutcomeKind, ScheduleRunId, ScheduleStatus,
+    compute_next_fire_after,
 };
 use rusqlite::{Transaction, params};
 use uuid::Uuid;
@@ -12,12 +13,18 @@ use crate::schedule::crud::{normalize_optional_text, query_schedule_record};
 use crate::schedule::error::ScheduleStoreError;
 use crate::schedule::payload::{SCHEDULE_COLUMNS, parse_raw_schedule, read_raw_schedule_row};
 
+enum AdvanceDueOutcome {
+    Claimed(Box<ClaimedSchedule>),
+    MisfiredSkipped,
+}
+
 pub(crate) fn claim_due_in_tx(
     tx: &Transaction<'_>,
     now_ms: i64,
     limit: usize,
-) -> Result<Vec<ClaimedSchedule>, StoreError> {
+) -> Result<ClaimDueResult, StoreError> {
     let mut claimed = Vec::new();
+    let mut skipped_misfires = 0usize;
     let query = format!(
         "SELECT {SCHEDULE_COLUMNS}
          FROM schedules
@@ -70,16 +77,24 @@ pub(crate) fn claim_due_in_tx(
                 }
                 .into());
             };
-            if let Some(claimed_run) = advance_due_schedule(tx, schedule, scheduled_for, now_ms)? {
-                claimed.push(claimed_run);
-                if claimed.len() >= limit {
-                    break;
+            match advance_due_schedule(tx, schedule, scheduled_for, now_ms)? {
+                AdvanceDueOutcome::Claimed(claimed_run) => {
+                    claimed.push(*claimed_run);
+                    if claimed.len() >= limit {
+                        break;
+                    }
+                }
+                AdvanceDueOutcome::MisfiredSkipped => {
+                    skipped_misfires = skipped_misfires.saturating_add(1);
                 }
             }
         }
     }
 
-    Ok(claimed)
+    Ok(ClaimDueResult {
+        claimed,
+        skipped_misfires,
+    })
 }
 
 pub(crate) fn apply_schedule_outcome(
@@ -108,10 +123,9 @@ pub(crate) fn apply_schedule_outcome(
                 current: current.consecutive_failures,
             },
         )?,
-        ScheduleOutcomeKind::Succeeded => 0,
+        ScheduleOutcomeKind::Succeeded | ScheduleOutcomeKind::Coalesced => 0,
         ScheduleOutcomeKind::SkippedStopped
         | ScheduleOutcomeKind::SkippedBusy
-        | ScheduleOutcomeKind::Coalesced
         | ScheduleOutcomeKind::MisfiredSkipped => current.consecutive_failures,
     };
 
@@ -175,7 +189,7 @@ fn advance_due_schedule(
     schedule: Schedule,
     scheduled_for: i64,
     now_ms: i64,
-) -> Result<Option<ClaimedSchedule>, StoreError> {
+) -> Result<AdvanceDueOutcome, StoreError> {
     let resolution = compute_next_fire_after(
         &schedule.trigger,
         scheduled_for,
@@ -186,7 +200,7 @@ fn advance_due_schedule(
 
     if !resolution.should_fire {
         record_skipped_misfire(tx, schedule.id, resolution.next_fire_at, now_ms)?;
-        return Ok(None);
+        return Ok(AdvanceDueOutcome::MisfiredSkipped);
     }
 
     let run_id = ScheduleRunId::from_uuid(Uuid::new_v4());
@@ -248,11 +262,11 @@ fn advance_due_schedule(
         updated_at: now_ms,
         ..schedule
     };
-    Ok(Some(ClaimedSchedule {
+    Ok(AdvanceDueOutcome::Claimed(Box::new(ClaimedSchedule {
         schedule: updated,
         run_id,
         scheduled_for,
-    }))
+    })))
 }
 
 fn record_skipped_misfire(

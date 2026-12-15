@@ -10,7 +10,7 @@ mod tests;
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::{
-    ClaimedSchedule, NewSchedule, RecordOutcomeResult, Schedule, ScheduleFilter, ScheduleId,
+    ClaimDueResult, NewSchedule, RecordOutcomeResult, Schedule, ScheduleFilter, ScheduleId,
     ScheduleOutcome, ScheduleOwner, ScheduleOwnerKind, SchedulePatch, ScheduleRunId,
     ScheduleStatus, ScheduleStore, ScheduleUpdate, validate_new_schedule,
 };
@@ -110,9 +110,9 @@ impl ScheduleStore for SqliteStore {
         &self,
         now_ms: i64,
         limit: usize,
-    ) -> Result<Vec<ClaimedSchedule>, Self::Error> {
+    ) -> Result<ClaimDueResult, Self::Error> {
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok(ClaimDueResult::default());
         }
         self.transact(move |tx| claim_due_in_tx(tx, now_ms, limit))
     }

@@ -236,6 +236,12 @@ pub struct ClaimedSchedule {
     pub scheduled_for: i64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaimDueResult {
+    pub claimed: Vec<ClaimedSchedule>,
+    pub skipped_misfires: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NextFireResolution {
     pub should_fire: bool,

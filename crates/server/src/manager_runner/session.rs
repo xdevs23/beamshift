@@ -815,6 +815,7 @@ mod tests {
                 Arc::clone(&bus),
                 Arc::clone(&agentd),
                 Arc::clone(&pool),
+                Arc::new(tokio::sync::Notify::new()),
                 shutdown.clone(),
             );
             let ws_agentd = Arc::clone(&agentd);

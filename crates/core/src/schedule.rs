@@ -20,7 +20,7 @@ pub use eval::{
     validate_schedule_action, validate_trigger,
 };
 pub use model::{
-    AUTO_PAUSE_FAILURE_THRESHOLD, ClaimedSchedule, DEFAULT_VM_TIMEZONE,
+    AUTO_PAUSE_FAILURE_THRESHOLD, ClaimDueResult, ClaimedSchedule, DEFAULT_VM_TIMEZONE,
     MAX_ACTIVE_SCHEDULES_PER_CONVERSATION, MIN_RECURRING_INTERVAL_SECS, NewSchedule,
     NextFireResolution, RecordOutcomeResult, Schedule, ScheduleAction, ScheduleFilter, ScheduleId,
     ScheduleOutcome, ScheduleOwner, SchedulePatch, ScheduleRunId, ScheduleStatusChange,

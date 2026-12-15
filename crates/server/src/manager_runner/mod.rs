@@ -30,7 +30,7 @@ use beamshift_ledger::agency::{
     unresolved_tool_error_batch,
 };
 use beamshift_store::{SqliteStore, StoreError};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -111,6 +111,7 @@ pub struct ManagerRunner {
     bus: Arc<ChangeHub>,
     agentd: Arc<AgentdBroker>,
     manager_vms: Arc<ManagerVmPool>,
+    schedule_notify: Arc<Notify>,
     session: Arc<SessionActor<SqliteStore>>,
     active_turns: Arc<StdMutex<HashMap<ConversationId, ActiveTurnHandle>>>,
     pending_wakes: StdMutex<HashSet<ConversationId>>,
@@ -129,6 +130,7 @@ impl ManagerRunner {
         bus: Arc<ChangeHub>,
         agentd: Arc<AgentdBroker>,
         manager_vms: Arc<ManagerVmPool>,
+        schedule_notify: Arc<Notify>,
         shutdown: CancellationToken,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<ConversationId>) {
         let (waker_tx, wake_rx) = mpsc::unbounded_channel();
@@ -139,6 +141,7 @@ impl ManagerRunner {
             bus,
             agentd,
             manager_vms,
+            schedule_notify,
             session,
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
             pending_wakes: StdMutex::new(HashSet::new()),
@@ -243,6 +246,23 @@ impl ManagerRunner {
         lock_unpoison(&self.active_turns)
             .get(&conv_id)
             .and_then(|handle| handle.run_status.clone())
+    }
+
+    pub async fn with_conversation_stop_lock<T, Fut>(
+        &self,
+        conv_id: ConversationId,
+        op: impl FnOnce() -> Fut,
+    ) -> T
+    where
+        Fut: Future<Output = T>,
+    {
+        let stop_lock = self.conversation_stop_lock(conv_id);
+        let guard = stop_lock.lock().await;
+        let result = op().await;
+        drop(guard);
+        drop(stop_lock);
+        self.prune_stop_lock(conv_id);
+        result
     }
 
     pub async fn stop_and_commit<T, Fut>(
@@ -610,12 +630,16 @@ impl ManagerRunner {
             }
         }
         let cleared_wake = lock_unpoison(&self.pending_wakes).remove(&conv_id);
-        if cleared_wake && !turn_registered && !self.is_running(conv_id) {
+        let notify_idle = cleared_wake && !turn_registered && !self.is_running(conv_id);
+        if notify_idle {
             self.bus.push(ChangeTopic::Ledger);
         }
         drop(stop_guard);
         drop(stop_lock);
         self.prune_stop_lock(conv_id);
+        if notify_idle {
+            self.schedule_notify.notify_one();
+        }
     }
 
     async fn run_model_turn(self: Arc<Self>, conv_id: ConversationId, initial: ScheduledTurn) {
@@ -709,6 +733,7 @@ impl ManagerRunner {
             };
             current = scheduled;
         }
+        self.schedule_notify.notify_one();
     }
 
     async fn cleanup_panicked_turn(
@@ -1952,6 +1977,7 @@ mod tests {
                 Arc::clone(&bus),
                 Arc::clone(&agentd),
                 Arc::clone(&pool),
+                Arc::new(tokio::sync::Notify::new()),
                 shutdown.clone(),
             );
             Ok(Self {

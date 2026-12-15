@@ -40,6 +40,7 @@ mod manager_api;
 mod manager_attachments;
 mod manager_attachments_api;
 mod manager_catalog;
+mod manager_conversation;
 mod manager_records;
 mod manager_runner;
 mod manager_vm;
@@ -49,6 +50,7 @@ mod mcp_tools;
 mod opening_tabs;
 mod private_files;
 mod routes;
+mod scheduler;
 mod scratch;
 mod scratch_cleanup;
 mod staged_attachment_store;
@@ -87,7 +89,7 @@ use clap::Parser;
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
 use tokio::signal;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -112,6 +114,7 @@ use manager_vm::{CatalogRefreshError, ManagerVmPool, ManagerVmPoolConfig};
 use mcp_auth::{McpTokenBroker, load_or_create_signing_key};
 use opening_tabs::OpeningTabs;
 use routes::{ServerContext, build_router};
+use scheduler::{Scheduler, SchedulerConfig, SystemScheduleClock};
 use scratch_cleanup::ScratchCleanup;
 use tcp_listener::bind_tcp_listener;
 use vm_bridge::VmBridgeListener;
@@ -267,6 +270,7 @@ async fn initialize_runtime(
     let host_command_tasks = TaskTracker::new();
     let dashboard = Arc::new(DashboardHub::new());
     dashboard.start_background_vitals(&shutdown);
+    let schedule_notify = Arc::new(Notify::new());
     let Some((manager_runtime, daemon_event_relay, shutdown_watcher)) = init_manager_or_cleanup(
         ManagerStartupInputs {
             data_dir: paths.data_dir.clone(),
@@ -276,6 +280,7 @@ async fn initialize_runtime(
             bus: &bus,
             brokers: &brokers,
             dashboard: &dashboard,
+            schedule_notify: &schedule_notify,
             shutdown: &shutdown,
         },
         connected.daemon_event_relay,
@@ -297,7 +302,7 @@ async fn initialize_runtime(
         host_command_tasks: host_command_tasks.clone(),
         scratch_cleanup: connected.scratch_cleanup,
         bus,
-        schedule_notify: Arc::new(tokio::sync::Notify::new()),
+        schedule_notify,
         guest_credentials: brokers.guest_credentials,
         clipboard: brokers.clipboard,
         mcp_auth: brokers.mcp_auth,
@@ -472,6 +477,7 @@ struct ManagerStartupInputs<'a> {
     bus: &'a Arc<ChangeHub>,
     brokers: &'a VmBrokers,
     dashboard: &'a Arc<DashboardHub>,
+    schedule_notify: &'a Arc<Notify>,
     shutdown: &'a CancellationToken,
 }
 
@@ -553,10 +559,22 @@ fn start_background_tasks(
         shutdown.clone(),
     );
     let voice_reaper = context.voice.spawn_idle_reaper(shutdown.clone());
+    let scheduler_loop = Scheduler::new(SchedulerConfig {
+        store: Arc::clone(&context.store),
+        harnesses: Arc::clone(&context.harnesses),
+        project_lifecycle_lock: Arc::clone(&context.project_lifecycle_lock),
+        manager_runner: Arc::clone(&context.manager_runner),
+        bus: Arc::clone(&context.bus),
+        schedule_notify: Arc::clone(&context.schedule_notify),
+        shutdown: shutdown.clone(),
+        clock: Arc::new(SystemScheduleClock),
+    })
+    .spawn();
     BackgroundTasks {
         daemon_event_relay: inputs.daemon_event_relay,
         change_bridge,
         voice_reaper,
+        scheduler_loop,
         manager_hostdo_deny: inputs.manager_tasks.hostdo_deny,
         manager_pressure_evictor: inputs.manager_tasks.pressure_evictor,
         manager_runner_loop: inputs.manager_tasks.runner_loop,
@@ -596,6 +614,7 @@ async fn start_manager_runtime(
         bus,
         brokers,
         dashboard,
+        schedule_notify,
         shutdown,
     } = inputs;
     let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
@@ -615,6 +634,7 @@ async fn start_manager_runtime(
         Arc::clone(bus),
         Arc::clone(&brokers.agentd),
         Arc::clone(&pool),
+        Arc::clone(schedule_notify),
         shutdown.clone(),
     );
     pool.reconcile_startup().await;
@@ -662,6 +682,7 @@ struct BackgroundTasks {
     daemon_event_relay: task::JoinHandle<()>,
     change_bridge: task::JoinHandle<()>,
     voice_reaper: task::JoinHandle<()>,
+    scheduler_loop: task::JoinHandle<()>,
     manager_hostdo_deny: task::JoinHandle<()>,
     manager_pressure_evictor: task::JoinHandle<()>,
     manager_runner_loop: task::JoinHandle<()>,
@@ -673,6 +694,7 @@ struct BackgroundTasks {
 
 async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTasks) {
     context.clipboard.clear_pending();
+    join_background_task(tasks.scheduler_loop, "scheduler loop").await;
     context.manager_runner.shutdown().await;
     context.manager_vms.shutdown_all().await;
     context.agentd.shutdown();

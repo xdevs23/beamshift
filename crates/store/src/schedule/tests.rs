@@ -592,14 +592,20 @@ fn claim_due_handles_once_max_fires_and_misfire_policies() -> Result<(), Schedul
     assert_eq!(store.next_due_timestamp()?, Some(once_at));
 
     let claimed_once = store.claim_due_schedules(once_at + 1_000, 10)?;
-    assert_eq!(claimed_once.len(), 1);
-    assert_eq!(claimed_once[0].schedule.id, once_sched.id);
-    assert_eq!(claimed_once[0].scheduled_for, once_at);
-    assert_eq!(claimed_once[0].schedule.status, ScheduleStatus::Completed);
-    assert_eq!(claimed_once[0].schedule.next_fire_at, None);
-    assert_eq!(claimed_once[0].schedule.fire_count, 1);
+    assert_eq!(claimed_once.skipped_misfires, 0);
+    assert_eq!(claimed_once.claimed.len(), 1);
+    assert_eq!(claimed_once.claimed[0].schedule.id, once_sched.id);
+    assert_eq!(claimed_once.claimed[0].scheduled_for, once_at);
+    assert_eq!(
+        claimed_once.claimed[0].schedule.status,
+        ScheduleStatus::Completed
+    );
+    assert_eq!(claimed_once.claimed[0].schedule.next_fire_at, None);
+    assert_eq!(claimed_once.claimed[0].schedule.fire_count, 1);
 
-    assert!(store.claim_due_schedules(once_at + 1_000, 10)?.is_empty());
+    let repeat_claim = store.claim_due_schedules(once_at + 1_000, 10)?;
+    assert!(repeat_claim.claimed.is_empty());
+    assert_eq!(repeat_claim.skipped_misfires, 0);
 
     let skip_sched = store.create_schedule(&wake_schedule_input(
         &project_id,
@@ -613,10 +619,11 @@ fn claim_due_handles_once_max_fires_and_misfire_policies() -> Result<(), Schedul
 
     let overdue_now = limited_first_due.max(skip_first_due) + 3 * 60_000 + 5_000;
     let claimed_overdue = store.claim_due_schedules(overdue_now, 10)?;
-    assert_eq!(claimed_overdue.len(), 1);
-    assert_eq!(claimed_overdue[0].schedule.id, limited_sched.id);
-    assert_eq!(claimed_overdue[0].schedule.fire_count, 1);
-    let limited_second_due = claimed_overdue[0]
+    assert_eq!(claimed_overdue.skipped_misfires, 1);
+    assert_eq!(claimed_overdue.claimed.len(), 1);
+    assert_eq!(claimed_overdue.claimed[0].schedule.id, limited_sched.id);
+    assert_eq!(claimed_overdue.claimed[0].schedule.fire_count, 1);
+    let limited_second_due = claimed_overdue.claimed[0]
         .schedule
         .next_fire_at
         .ok_or(ScheduleTestError::MissingNextFire)?;
@@ -641,6 +648,7 @@ fn claim_due_handles_once_max_fires_and_misfire_policies() -> Result<(), Schedul
 
     let claimed_final = store.claim_due_schedules(limited_second_due + 100, 10)?;
     let final_run = claimed_final
+        .claimed
         .iter()
         .find(|entry| entry.schedule.id == limited_sched.id)
         .ok_or(ScheduleTestError::MissingSchedule)?;
@@ -679,7 +687,7 @@ fn record_outcome_is_idempotent_and_auto_pauses_on_consecutive_failures()
     );
 
     for failure_num in 1..=AUTO_PAUSE_FAILURE_THRESHOLD {
-        let claimed = store.claim_due_schedules(next_due + 50, 1)?;
+        let claimed = store.claim_due_schedules(next_due + 50, 1)?.claimed;
         assert_eq!(claimed.len(), 1);
         let run_id = &claimed[0].run_id;
         let updated =
@@ -722,7 +730,7 @@ fn record_outcome_is_idempotent_and_auto_pauses_on_consecutive_failures()
         .next_fire_at
         .ok_or(ScheduleTestError::MissingNextFire)?;
 
-    let run_after_resume = store.claim_due_schedules(resumed_due + 50, 1)?;
+    let run_after_resume = store.claim_due_schedules(resumed_due + 50, 1)?.claimed;
     assert_eq!(run_after_resume.len(), 1);
     let after_fail = expect_applied(store.record_schedule_outcome(
         schedule.id,
@@ -735,7 +743,7 @@ fn record_outcome_is_idempotent_and_auto_pauses_on_consecutive_failures()
         .schedule
         .next_fire_at
         .ok_or(ScheduleTestError::MissingNextFire)?;
-    let run_success = store.claim_due_schedules(next_due_after + 50, 1)?;
+    let run_success = store.claim_due_schedules(next_due_after + 50, 1)?.claimed;
     let succeeded = ScheduleOutcome::new(ScheduleOutcomeKind::Succeeded, None);
     let after_success = expect_applied(store.record_schedule_outcome(
         schedule.id,
@@ -744,6 +752,54 @@ fn record_outcome_is_idempotent_and_auto_pauses_on_consecutive_failures()
     )?)?;
     assert_eq!(after_success.consecutive_failures, 0);
     assert_eq!(after_success.last_outcome, Some(succeeded));
+    Ok(())
+}
+
+#[test]
+fn record_coalesced_outcome_resets_consecutive_failures() -> Result<(), ScheduleTestError> {
+    let dir = TempDirGuard::new("beamshift-schedule-coalesced-reset")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-coalesced")?;
+    let conv = store.create_conversation(&project_id)?;
+
+    let schedule = store.create_schedule(&wake_schedule_input(
+        &project_id,
+        conv.id,
+        ScheduleTrigger::Interval { every_secs: 60 },
+        MisfirePolicy::FireOnce,
+    ))?;
+    let mut next_due = schedule
+        .next_fire_at
+        .ok_or(ScheduleTestError::MissingNextFire)?;
+
+    let failed = ScheduleOutcome::new(
+        ScheduleOutcomeKind::Failed,
+        Some(String::from("transient storage failure")),
+    );
+    for failure_num in 1..=2 {
+        let claimed = store.claim_due_schedules(next_due + 50, 1)?.claimed;
+        assert_eq!(claimed.len(), 1);
+        let updated = expect_applied(store.record_schedule_outcome(
+            schedule.id,
+            &claimed[0].run_id,
+            &failed,
+        )?)?;
+        assert_eq!(updated.consecutive_failures, failure_num);
+        next_due = updated
+            .next_fire_at
+            .ok_or(ScheduleTestError::MissingNextFire)?;
+    }
+
+    let claimed = store.claim_due_schedules(next_due + 50, 1)?.claimed;
+    assert_eq!(claimed.len(), 1);
+    let coalesced = ScheduleOutcome::new(ScheduleOutcomeKind::Coalesced, None);
+    let after_coalesced = expect_applied(store.record_schedule_outcome(
+        schedule.id,
+        &claimed[0].run_id,
+        &coalesced,
+    )?)?;
+    assert_eq!(after_coalesced.consecutive_failures, 0);
+    assert_eq!(after_coalesced.last_outcome, Some(coalesced));
     Ok(())
 }
 
@@ -764,7 +820,7 @@ fn skipped_misfire_prevents_prior_run_failure_replay() -> Result<(), ScheduleTes
         .next_fire_at
         .ok_or(ScheduleTestError::MissingNextFire)?;
 
-    let claimed = store.claim_due_schedules(first_due + 50, 1)?;
+    let claimed = store.claim_due_schedules(first_due + 50, 1)?.claimed;
     assert_eq!(claimed.len(), 1);
     let prior_run_id = claimed[0].run_id.clone();
     let second_due = claimed[0]
@@ -784,7 +840,9 @@ fn skipped_misfire_prevents_prior_run_failure_replay() -> Result<(), ScheduleTes
     assert_eq!(after_fail.consecutive_failures, 1);
 
     let misfire_now = second_due + 2 * 60_000 + 5_000;
-    assert!(store.claim_due_schedules(misfire_now, 10)?.is_empty());
+    let misfire_claim = store.claim_due_schedules(misfire_now, 10)?;
+    assert!(misfire_claim.claimed.is_empty());
+    assert_eq!(misfire_claim.skipped_misfires, 1);
 
     let after_misfire = store
         .get_schedule(schedule.id)?

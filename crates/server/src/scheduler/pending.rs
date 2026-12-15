@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::error::Error;
+
+use beamshift_core::change::ChangeTopic;
+use beamshift_core::ledger::ConversationId;
+use beamshift_core::schedule::{
+    ScheduleAction, ScheduleId, ScheduleOutcome, ScheduleOutcomeKind, ScheduleRunId,
+    ScheduleStatus, ScheduleStore,
+};
+use tracing::{debug, error};
+
+use super::dispatch::{CONVERSATION_STOPPED_DETAIL, PendingWakeCommit};
+use super::{Scheduler, SchedulerStoreError, scheduled_wake_block};
+
+#[derive(Debug)]
+pub(super) struct PendingWake {
+    pub(super) schedule_id: ScheduleId,
+    pub(super) run_id: ScheduleRunId,
+    pub(super) fired_at: i64,
+    pub(super) was_coalesced: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingBufferMode {
+    Coalesce,
+    Queue,
+}
+
+struct ResolvedPendingWake {
+    label: Option<String>,
+    prompt: String,
+}
+
+impl Scheduler {
+    pub(super) async fn drain_pending_wakes(&mut self) -> bool {
+        let mut needs_retry = false;
+        let conv_ids: Vec<ConversationId> = self.pending_wakes.keys().copied().collect();
+        for conv_id in conv_ids {
+            if self.shutdown.is_cancelled() {
+                break;
+            }
+            if self.drain_conversation_pending_wakes(conv_id).await {
+                needs_retry = true;
+            }
+        }
+        needs_retry
+    }
+
+    async fn drain_conversation_pending_wakes(&mut self, conv_id: ConversationId) -> bool {
+        if self.manager_runner.is_running(conv_id) {
+            return false;
+        }
+
+        let snapshot = match self.load_conversation_snapshot(conv_id).await {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                error!(
+                    conversation_id = conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to inspect conversation state while draining pending wakes"
+                );
+                return true;
+            }
+        };
+
+        let Some(snapshot) = snapshot else {
+            if let Some(discarded) = self.pending_wakes.remove(&conv_id) {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    count = discarded.len(),
+                    "discarded pending wakes for deleted conversation"
+                );
+            }
+            return false;
+        };
+
+        if snapshot.is_stopped() {
+            self.discard_stopped_pending_wakes(conv_id).await;
+            return false;
+        }
+
+        if snapshot.is_busy() {
+            return false;
+        }
+
+        self.drain_ready_conversation_wakes(conv_id).await
+    }
+
+    async fn drain_ready_conversation_wakes(&mut self, conv_id: ConversationId) -> bool {
+        while let Some(pending) = self.pop_front_pending_wake(conv_id) {
+            if self.shutdown.is_cancelled() {
+                self.push_front_pending_wake(conv_id, pending);
+                return false;
+            }
+
+            let resolved = match self
+                .resolve_pending_wake(pending.schedule_id, conv_id)
+                .await
+            {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    error!(
+                        schedule_id = pending.schedule_id.as_i64(),
+                        conversation_id = conv_id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to reload schedule before draining pending wake"
+                    );
+                    self.push_front_pending_wake(conv_id, pending);
+                    return true;
+                }
+            };
+            let Some(resolved) = resolved else {
+                continue;
+            };
+
+            let wake_block = scheduled_wake_block(
+                pending.schedule_id,
+                resolved.label,
+                resolved.prompt,
+                pending.fired_at,
+            );
+            match self
+                .commit_pending_wake(conv_id, pending.schedule_id, &wake_block)
+                .await
+            {
+                PendingWakeCommit::Committed => {
+                    self.manager_runner.wake(conv_id);
+                    let outcome_kind = if pending.was_coalesced {
+                        ScheduleOutcomeKind::Coalesced
+                    } else {
+                        ScheduleOutcomeKind::Succeeded
+                    };
+                    self.record_outcome(
+                        pending.schedule_id,
+                        &pending.run_id,
+                        ScheduleOutcome::new(outcome_kind, None),
+                    )
+                    .await;
+                    self.bus.push(ChangeTopic::Ledger);
+                    self.bus.push(ChangeTopic::Schedules);
+                    return false;
+                }
+                PendingWakeCommit::ConversationDeleted => {
+                    if let Some(remaining) = self.pending_wakes.remove(&conv_id) {
+                        debug!(
+                            conversation_id = conv_id.as_i64(),
+                            count = remaining.len(),
+                            "discarded remaining pending wakes for deleted conversation"
+                        );
+                    }
+                    return false;
+                }
+                PendingWakeCommit::ConversationStopped => {
+                    self.push_front_pending_wake(conv_id, pending);
+                    self.discard_stopped_pending_wakes(conv_id).await;
+                    return false;
+                }
+                PendingWakeCommit::Busy => {
+                    self.push_front_pending_wake(conv_id, pending);
+                    return false;
+                }
+                PendingWakeCommit::TransientRetry => {
+                    self.push_front_pending_wake(conv_id, pending);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    async fn resolve_pending_wake(
+        &self,
+        schedule_id: ScheduleId,
+        conv_id: ConversationId,
+    ) -> Result<Option<ResolvedPendingWake>, SchedulerStoreError> {
+        let schedule = self
+            .run_store("get_schedule", move |store| store.get_schedule(schedule_id))
+            .await?;
+        let Some(entry) = schedule else {
+            return Ok(None);
+        };
+        if matches!(
+            entry.status,
+            ScheduleStatus::Paused | ScheduleStatus::FailedPaused
+        ) {
+            return Ok(None);
+        }
+        match entry.action {
+            ScheduleAction::WakeManagerConversation {
+                conversation_id,
+                prompt,
+            } if conversation_id == conv_id => Ok(Some(ResolvedPendingWake {
+                label: entry.label,
+                prompt,
+            })),
+            ScheduleAction::WakeManagerConversation { .. }
+            | ScheduleAction::StartManagerConversation { .. } => Ok(None),
+        }
+    }
+
+    async fn discard_stopped_pending_wakes(&mut self, conv_id: ConversationId) {
+        let Some(wakes) = self.pending_wakes.remove(&conv_id) else {
+            return;
+        };
+        let had_wakes = !wakes.is_empty();
+        for wake in wakes {
+            self.record_outcome(
+                wake.schedule_id,
+                &wake.run_id,
+                ScheduleOutcome::new(
+                    ScheduleOutcomeKind::SkippedStopped,
+                    Some(String::from(CONVERSATION_STOPPED_DETAIL)),
+                ),
+            )
+            .await;
+        }
+        if had_wakes {
+            self.bus.push(ChangeTopic::Schedules);
+        }
+    }
+
+    pub(super) fn buffer_pending_wake(
+        &mut self,
+        conv_id: ConversationId,
+        mode: PendingBufferMode,
+        wake: PendingWake,
+    ) {
+        let queue = self.pending_wakes.entry(conv_id).or_default();
+        match mode {
+            PendingBufferMode::Coalesce => {
+                if let Some(existing) = queue
+                    .iter_mut()
+                    .find(|entry| entry.schedule_id == wake.schedule_id)
+                {
+                    existing.run_id = wake.run_id;
+                    existing.fired_at = wake.fired_at;
+                    existing.was_coalesced = true;
+                } else {
+                    queue.push_back(wake);
+                }
+            }
+            PendingBufferMode::Queue => queue.push_back(wake),
+        }
+    }
+
+    pub(super) fn has_pending_wakes(&self, conv_id: ConversationId) -> bool {
+        self.pending_wakes
+            .get(&conv_id)
+            .is_some_and(|queue| !queue.is_empty())
+    }
+
+    fn pop_front_pending_wake(&mut self, conv_id: ConversationId) -> Option<PendingWake> {
+        let queue = self.pending_wakes.get_mut(&conv_id)?;
+        let wake = queue.pop_front();
+        if queue.is_empty() && self.pending_wakes.remove(&conv_id).is_none() {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "pending wake queue already removed"
+            );
+        }
+        wake
+    }
+
+    fn push_front_pending_wake(&mut self, conv_id: ConversationId, wake: PendingWake) {
+        self.pending_wakes
+            .entry(conv_id)
+            .or_default()
+            .push_front(wake);
+    }
+}

@@ -14,8 +14,8 @@ use beamshift_contracts::{
     ApiErrorResponse, CreateManagerConversationRequest, CreateManagerConversationResponse,
     ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,
     HarnessId, ManagerCatalogResponse, ManagerConversationDto, ManagerConversationResponse,
-    ManagerConversationSettingsDto, ReasoningEffortLevel, SendManagerMessageRequest,
-    SendManagerMessageResponse, StopManagerConversationResponse, UpdateManagerSettingsRequest,
+    ManagerConversationSettingsDto, SendManagerMessageRequest, SendManagerMessageResponse,
+    StopManagerConversationResponse, UpdateManagerSettingsRequest,
 };
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::change::ChangeTopic;
@@ -25,7 +25,7 @@ use beamshift_core::ledger::{
 };
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::ManagerSessionStore;
-use beamshift_core::project::{ProjectId, ProjectStore};
+use beamshift_core::project::ProjectId;
 use beamshift_ledger::agency::{queued_state, send_admissible};
 use beamshift_store::{LedgerError, SqliteStore, StoreError};
 use serde::Deserialize;
@@ -43,8 +43,11 @@ use crate::manager_attachments::{
     ManagerAttachmentStore,
 };
 use crate::manager_catalog::{
-    CatalogSelectionError, catalog_response, config_block, filter_allowed_models, resolve_config,
-    validate_selection,
+    CatalogSelectionError, catalog_response, config_block, resolve_config,
+};
+use crate::manager_conversation::{
+    self, AllowedCatalog, ConversationServiceError, MAX_CAS_ATTEMPTS, SelectionOverride,
+    commit_create_conversation, observed_state,
 };
 use crate::manager_records::{
     active_conversation_config, blocks_to_dtos, config_to_dto, conversation_to_dto,
@@ -54,7 +57,6 @@ use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::{CatalogRefreshError, ConversationDirScope, ManagerVmPool};
 use crate::routes::ServerContext;
 
-const MAX_CAS_ATTEMPTS: usize = 8;
 const MAX_QUEUED_MESSAGES: usize = 20;
 
 #[derive(Debug, Deserialize)]
@@ -113,6 +115,26 @@ pub enum ManagerApiError {
 }
 
 impl ManagerApiError {
+    fn from_service(err: ConversationServiceError) -> Self {
+        match err {
+            ConversationServiceError::ProjectNotFound => Self::ProjectNotFound,
+            ConversationServiceError::HarnessConsentRequired {
+                harness,
+                display_name,
+            } => Self::HarnessConsentRequired {
+                harness,
+                display_name,
+            },
+            ConversationServiceError::InvalidSelection(err) => Self::InvalidSelection(err),
+            ConversationServiceError::ShuttingDown => Self::Storage,
+            ConversationServiceError::Store(err) => Self::from_store(&err),
+            ConversationServiceError::Task(err) => {
+                error!(error = &err as &dyn Error, "manager storage task failed");
+                Self::Storage
+            }
+        }
+    }
+
     fn from_store(err: &StoreError) -> Self {
         match err {
             StoreError::ProjectNotFound { .. } => Self::ProjectNotFound,
@@ -526,32 +548,13 @@ async fn create_project_conversation(
     let harnesses = Arc::clone(harnesses);
     let conversation = run_storage(store, move |store| {
         commit_create_conversation(store, &harnesses, &project_id, &selection)
+            .map_err(ManagerApiError::from_service)
     })
     .await?;
     drop(lifecycle_guard);
 
     bus.push(ChangeTopic::Ledger);
     Ok(conversation_to_dto(conversation))
-}
-
-fn commit_create_conversation(
-    store: &SqliteStore,
-    harnesses: &HarnessPolicy,
-    project_id: &ProjectId,
-    selection: &SelectionOverride,
-) -> Result<Conversation, ManagerApiError> {
-    ensure_project_exists(store, project_id)?;
-    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
-    let catalog = AllowedCatalog {
-        harnesses,
-        allowed: &allowed,
-        models: &models,
-    };
-    let cfg_block = resolve_initial_config_block(&catalog, selection)?;
-    let (conversation, _) = store
-        .create_conversation_with_settled_blocks(project_id, &[cfg_block])
-        .map_err(|err| ManagerApiError::from_store(&err))?;
-    Ok(conversation)
 }
 
 pub async fn send_message(
@@ -932,6 +935,8 @@ pub async fn stop_conversation(
         })
         .await?;
 
+    context.schedule_notify.notify_one();
+
     let workspace_dir = context.manager_vms.workspace_dir(validated_conv_id);
     let (demoted_messages, demoted_attachments) = restage_demoted_messages(
         &context.manager_attachments,
@@ -963,6 +968,7 @@ pub async fn delete_conversation(
         ConversationId::new(raw_conv_id),
     )
     .await?;
+    context.schedule_notify.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1025,18 +1031,6 @@ async fn delete_project_conversation(
     Ok(())
 }
 
-struct SelectionOverride {
-    harness: Option<HarnessId>,
-    model: Option<String>,
-    reasoning_effort: Option<ReasoningEffortLevel>,
-}
-
-impl SelectionOverride {
-    const fn is_present(&self) -> bool {
-        self.harness.is_some() || self.model.is_some() || self.reasoning_effort.is_some()
-    }
-}
-
 enum ParsedForkPlan {
     Rerun {
         up_to_block_id: BlockId,
@@ -1093,45 +1087,20 @@ fn parse_fork_request(
     }
 }
 
-struct AllowedCatalog<'a> {
-    harnesses: &'a HarnessPolicy,
-    allowed: &'a [HarnessId],
-    models: &'a [CatalogModel],
-}
-
 fn validate_selection_override(
     catalog: &AllowedCatalog<'_>,
     selection: &SelectionOverride,
 ) -> Result<(), ManagerApiError> {
-    if let Some(requested_harness) = selection.harness.as_ref() {
-        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, requested_harness)?;
-    }
-    validate_selection(
-        catalog.harnesses,
-        catalog.models,
-        selection.harness.as_ref(),
-        selection.model.as_deref(),
-        selection.reasoning_effort,
-    )
-    .map_err(ManagerApiError::InvalidSelection)
+    manager_conversation::validate_selection_override(catalog, selection)
+        .map_err(ManagerApiError::from_service)
 }
 
 fn resolve_initial_config_block(
     catalog: &AllowedCatalog<'_>,
     selection: &SelectionOverride,
 ) -> Result<NewBlock, ManagerApiError> {
-    validate_selection_override(catalog, selection)?;
-    let initial_config = resolve_config(
-        catalog.harnesses,
-        catalog.models,
-        None,
-        selection.harness.as_ref(),
-        selection.model.as_deref(),
-        selection.reasoning_effort,
-    )
-    .map_err(ManagerApiError::InvalidSelection)?;
-    ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &initial_config.harness)?;
-    Ok(config_block(initial_config))
+    manager_conversation::resolve_initial_config_block(catalog, selection)
+        .map_err(ManagerApiError::from_service)
 }
 
 pub(crate) fn ensure_manager_harness_allowed(
@@ -1139,37 +1108,16 @@ pub(crate) fn ensure_manager_harness_allowed(
     allowed: &[HarnessId],
     harness: &HarnessId,
 ) -> Result<(), ManagerApiError> {
-    if !harnesses.is_registered(harness) {
-        return Err(ManagerApiError::InvalidSelection(
-            CatalogSelectionError::UnknownHarness,
-        ));
-    }
-    if !harnesses.is_nonfree(harness) {
-        return Ok(());
-    }
-    if !allowed.contains(harness) {
-        return Err(ManagerApiError::HarnessConsentRequired {
-            harness: harness.clone(),
-            display_name: harnesses.display_name(harness).to_owned(),
-        });
-    }
-    Ok(())
+    manager_conversation::ensure_manager_harness_allowed(harnesses, allowed, harness)
+        .map_err(ManagerApiError::from_service)
 }
 
 fn load_allowed_catalog_models(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
 ) -> Result<(Vec<HarnessId>, Vec<CatalogModel>), ManagerApiError> {
-    let allowed = harnesses
-        .allowed_harnesses(store)
-        .map_err(|err| ManagerApiError::from_store(&err))?;
-    let models = store
-        .list_catalog_models()
-        .map_err(|err| ManagerApiError::from_store(&err))?;
-    Ok((
-        allowed.clone(),
-        filter_allowed_models(harnesses, models, &allowed),
-    ))
+    manager_conversation::load_allowed_catalog_models(store, harnesses)
+        .map_err(ManagerApiError::from_service)
 }
 
 fn validate_fork_target(
@@ -1407,13 +1355,6 @@ fn append_or_queue_user_message(
     Err(ManagerApiError::Conflict)
 }
 
-fn observed_state(conversation: &Conversation, blocks: &[Block]) -> ObservedState {
-    ObservedState {
-        tail_block_id: blocks.last().map_or(0, |block| block.id.as_i64()),
-        cursor_block_id: conversation.last_processed_block_id,
-    }
-}
-
 fn run_conversation_cas<T, F>(
     store: &SqliteStore,
     project_id: &ProjectId,
@@ -1484,14 +1425,8 @@ fn ensure_project_exists(
     store: &SqliteStore,
     project_id: &ProjectId,
 ) -> Result<(), ManagerApiError> {
-    let project = store
-        .get_project(project_id)
-        .map_err(|err| ManagerApiError::from_store(&err))?;
-    if project.is_some() {
-        Ok(())
-    } else {
-        Err(ManagerApiError::ProjectNotFound)
-    }
+    manager_conversation::ensure_project_exists(store, project_id)
+        .map_err(ManagerApiError::from_service)
 }
 
 fn load_project_conversation(
@@ -2568,6 +2503,7 @@ pub(super) mod delete_conversation_tests {
                 Arc::clone(&bus),
                 Arc::clone(&agentd),
                 Arc::clone(&pool),
+                Arc::new(tokio::sync::Notify::new()),
                 shutdown.clone(),
             );
             Ok(Self {

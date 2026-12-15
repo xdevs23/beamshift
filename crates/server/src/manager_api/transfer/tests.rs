@@ -337,6 +337,7 @@ async fn move_conversation_aborts_without_mutating_db_when_vm_eviction_fails()
         Arc::clone(&bus),
         Arc::clone(&agentd),
         Arc::clone(&pool),
+        Arc::new(tokio::sync::Notify::new()),
         shutdown.clone(),
     );
 

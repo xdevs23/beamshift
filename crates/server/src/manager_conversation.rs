@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::error::Error;
+use std::fmt;
+use std::sync::Arc;
+
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
+use beamshift_core::ledger::{
+    Block, CasOutcome, Conversation, ConversationId, LedgerStore, NewBlock, ObservedState,
+};
+use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
+use beamshift_core::project::{ProjectId, ProjectStore};
+use beamshift_ledger::agency::{send_admissible, unresumed_interrupt};
+use beamshift_store::{LedgerError, SqliteStore, StoreError};
+use tokio::sync::Mutex;
+use tokio::task::{self, JoinError};
+use tokio_util::sync::CancellationToken;
+
+use crate::harness_policy::HarnessPolicy;
+use crate::manager_catalog::{
+    CatalogSelectionError, config_block, filter_allowed_models, resolve_config, validate_selection,
+};
+
+pub(crate) const MAX_CAS_ATTEMPTS: usize = 8;
+pub(crate) const SERVER_SHUTTING_DOWN_DETAIL: &str = "server shutting down";
+
+pub(crate) struct SelectionOverride {
+    pub(crate) harness: Option<HarnessId>,
+    pub(crate) model: Option<String>,
+    pub(crate) reasoning_effort: Option<ReasoningEffortLevel>,
+}
+
+impl SelectionOverride {
+    pub(crate) const fn is_present(&self) -> bool {
+        self.harness.is_some() || self.model.is_some() || self.reasoning_effort.is_some()
+    }
+}
+
+pub(crate) struct AllowedCatalog<'a> {
+    pub(crate) harnesses: &'a HarnessPolicy,
+    pub(crate) allowed: &'a [HarnessId],
+    pub(crate) models: &'a [CatalogModel],
+}
+
+#[derive(Debug)]
+pub(crate) enum ConversationServiceError {
+    ProjectNotFound,
+    HarnessConsentRequired {
+        harness: HarnessId,
+        display_name: String,
+    },
+    InvalidSelection(CatalogSelectionError),
+    ShuttingDown,
+    Store(StoreError),
+    Task(JoinError),
+}
+
+impl fmt::Display for ConversationServiceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ProjectNotFound => formatter.write_str("Project not found."),
+            Self::HarnessConsentRequired {
+                harness,
+                display_name,
+            } => write!(
+                formatter,
+                "{display_name} ({harness}) requires consent before use."
+            ),
+            Self::InvalidSelection(err) => err.fmt(formatter),
+            Self::ShuttingDown => formatter.write_str(SERVER_SHUTTING_DOWN_DETAIL),
+            Self::Store(_) | Self::Task(_) => {
+                formatter.write_str("Failed to access manager conversation storage.")
+            }
+        }
+    }
+}
+
+impl Error for ConversationServiceError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidSelection(err) => Some(err),
+            Self::Store(err) => Some(err),
+            Self::Task(err) => Some(err),
+            Self::ProjectNotFound | Self::HarnessConsentRequired { .. } | Self::ShuttingDown => {
+                None
+            }
+        }
+    }
+}
+
+pub(crate) enum WakeAppendAttempt {
+    Appended,
+    Busy,
+    ConversationMissing,
+    ConversationStopped,
+    Conflict,
+}
+
+#[must_use]
+pub(crate) fn observed_state(conversation: &Conversation, blocks: &[Block]) -> ObservedState {
+    ObservedState {
+        tail_block_id: blocks.last().map_or(0, |block| block.id.as_i64()),
+        cursor_block_id: conversation.last_processed_block_id,
+    }
+}
+
+pub(crate) fn ensure_project_exists(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+) -> Result<(), ConversationServiceError> {
+    let project = store
+        .get_project(project_id)
+        .map_err(ConversationServiceError::Store)?;
+    if project.is_some() {
+        Ok(())
+    } else {
+        Err(ConversationServiceError::ProjectNotFound)
+    }
+}
+
+pub(crate) fn ensure_manager_harness_allowed(
+    harnesses: &HarnessPolicy,
+    allowed: &[HarnessId],
+    harness: &HarnessId,
+) -> Result<(), ConversationServiceError> {
+    if !harnesses.is_registered(harness) {
+        return Err(ConversationServiceError::InvalidSelection(
+            CatalogSelectionError::UnknownHarness,
+        ));
+    }
+    if !harnesses.is_nonfree(harness) {
+        return Ok(());
+    }
+    if !allowed.contains(harness) {
+        return Err(ConversationServiceError::HarnessConsentRequired {
+            harness: harness.clone(),
+            display_name: harnesses.display_name(harness).to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn load_allowed_catalog_models(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+) -> Result<(Vec<HarnessId>, Vec<CatalogModel>), ConversationServiceError> {
+    let allowed = harnesses
+        .allowed_harnesses(store)
+        .map_err(ConversationServiceError::Store)?;
+    let models = store
+        .list_catalog_models()
+        .map_err(ConversationServiceError::Store)?;
+    Ok((
+        allowed.clone(),
+        filter_allowed_models(harnesses, models, &allowed),
+    ))
+}
+
+pub(crate) fn validate_selection_override(
+    catalog: &AllowedCatalog<'_>,
+    selection: &SelectionOverride,
+) -> Result<(), ConversationServiceError> {
+    if let Some(requested_harness) = selection.harness.as_ref() {
+        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, requested_harness)?;
+    }
+    validate_selection(
+        catalog.harnesses,
+        catalog.models,
+        selection.harness.as_ref(),
+        selection.model.as_deref(),
+        selection.reasoning_effort,
+    )
+    .map_err(ConversationServiceError::InvalidSelection)
+}
+
+pub(crate) fn resolve_initial_config_block(
+    catalog: &AllowedCatalog<'_>,
+    selection: &SelectionOverride,
+) -> Result<NewBlock, ConversationServiceError> {
+    validate_selection_override(catalog, selection)?;
+    let initial_config = resolve_config(
+        catalog.harnesses,
+        catalog.models,
+        None,
+        selection.harness.as_ref(),
+        selection.model.as_deref(),
+        selection.reasoning_effort,
+    )
+    .map_err(ConversationServiceError::InvalidSelection)?;
+    ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &initial_config.harness)?;
+    Ok(config_block(initial_config))
+}
+
+pub(crate) fn prepare_project_conversation_config(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    project_id: &ProjectId,
+    selection: &SelectionOverride,
+) -> Result<NewBlock, ConversationServiceError> {
+    ensure_project_exists(store, project_id)?;
+    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
+    let catalog = AllowedCatalog {
+        harnesses,
+        allowed: &allowed,
+        models: &models,
+    };
+    resolve_initial_config_block(&catalog, selection)
+}
+
+pub(crate) fn commit_create_conversation(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    project_id: &ProjectId,
+    selection: &SelectionOverride,
+) -> Result<Conversation, ConversationServiceError> {
+    let cfg_block = prepare_project_conversation_config(store, harnesses, project_id, selection)?;
+    let (conversation, _) = store
+        .create_conversation_with_settled_blocks(project_id, &[cfg_block])
+        .map_err(ConversationServiceError::Store)?;
+    Ok(conversation)
+}
+
+pub(crate) async fn create_conversation_with_initial_wake(
+    store: &Arc<SqliteStore>,
+    harnesses: &Arc<HarnessPolicy>,
+    project_lifecycle_lock: &Arc<Mutex<()>>,
+    project_id: ProjectId,
+    selection: SelectionOverride,
+    wake_block: NewBlock,
+    shutdown: &CancellationToken,
+) -> Result<Conversation, ConversationServiceError> {
+    let lifecycle_guard = tokio::select! {
+        () = shutdown.cancelled() => return Err(ConversationServiceError::ShuttingDown),
+        guard = project_lifecycle_lock.lock() => guard,
+    };
+    if shutdown.is_cancelled() {
+        return Err(ConversationServiceError::ShuttingDown);
+    }
+    let store = Arc::clone(store);
+    let harnesses = Arc::clone(harnesses);
+    let conversation = task::spawn_blocking(move || {
+        let cfg_block =
+            prepare_project_conversation_config(&store, &harnesses, &project_id, &selection)?;
+        let (conversation, _) = store
+            .create_conversation_with_blocks(&project_id, &[cfg_block, wake_block])
+            .map_err(ConversationServiceError::Store)?;
+        Ok(conversation)
+    })
+    .await
+    .map_err(ConversationServiceError::Task)??;
+    drop(lifecycle_guard);
+    Ok(conversation)
+}
+
+pub(crate) fn append_scheduled_wake_cas(
+    store: &SqliteStore,
+    conversation_id: ConversationId,
+    wake_block: &NewBlock,
+    defer_if_busy: bool,
+    is_runner_active: impl Fn() -> bool,
+) -> Result<WakeAppendAttempt, StoreError> {
+    for _ in 0..MAX_CAS_ATTEMPTS {
+        let Some(conversation) = store.get_conversation(conversation_id)? else {
+            return Ok(WakeAppendAttempt::ConversationMissing);
+        };
+        let blocks = store.list_blocks(conversation_id)?;
+        if unresumed_interrupt(&conversation, &blocks).is_some() {
+            return Ok(WakeAppendAttempt::ConversationStopped);
+        }
+        let streaming_tails = store.list_streaming_tails(conversation_id)?;
+        if is_runner_active()
+            || !streaming_tails.is_empty()
+            || !send_admissible(&conversation, &blocks)
+            || defer_if_busy
+        {
+            return Ok(WakeAppendAttempt::Busy);
+        }
+
+        let observed = observed_state(&conversation, &blocks);
+        match store.append_blocks_if_unchanged(
+            conversation_id,
+            observed,
+            std::slice::from_ref(wake_block),
+        ) {
+            Ok(CasOutcome::Appended(_)) => return Ok(WakeAppendAttempt::Appended),
+            Ok(CasOutcome::Stale { .. }) => {}
+            Err(StoreError::Ledger(LedgerError::ConversationNotFound { .. })) => {
+                return Ok(WakeAppendAttempt::ConversationMissing);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(WakeAppendAttempt::Conflict)
+}

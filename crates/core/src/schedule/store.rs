@@ -3,7 +3,7 @@
 use std::error::Error;
 
 use crate::schedule::model::{
-    ClaimedSchedule, NewSchedule, RecordOutcomeResult, Schedule, ScheduleFilter, ScheduleId,
+    ClaimDueResult, NewSchedule, RecordOutcomeResult, Schedule, ScheduleFilter, ScheduleId,
     ScheduleOutcome, ScheduleOwner, SchedulePatch, ScheduleRunId, ScheduleUpdate,
 };
 
@@ -39,11 +39,8 @@ pub trait ScheduleStore: Send + Sync {
 
     fn next_due_timestamp(&self) -> Result<Option<i64>, Self::Error>;
 
-    fn claim_due_schedules(
-        &self,
-        now_ms: i64,
-        limit: usize,
-    ) -> Result<Vec<ClaimedSchedule>, Self::Error>;
+    fn claim_due_schedules(&self, now_ms: i64, limit: usize)
+    -> Result<ClaimDueResult, Self::Error>;
 
     fn record_schedule_outcome(
         &self,

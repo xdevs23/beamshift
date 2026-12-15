@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::hash::Hash;
 
-use beamshift_contracts::{ManagerHarnessId, ProjectRecord, TabSummary};
+use beamshift_contracts::{HarnessId, ProjectRecord, TabSummary};
 use leptos::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -18,13 +18,13 @@ const MAX_RECENT_MODELS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ModelPrefKey {
-    pub harness: ManagerHarnessId,
+    pub harness: HarnessId,
     pub id: String,
 }
 
 impl ModelPrefKey {
-    pub fn matches(&self, harness: ManagerHarnessId, model_id: &str) -> bool {
-        self.harness == harness && self.id == model_id
+    pub fn matches(&self, harness: &HarnessId, model_id: &str) -> bool {
+        self.harness == *harness && self.id == model_id
     }
 }
 
@@ -54,20 +54,20 @@ impl ManagerModelPrefs {
         &self.recent
     }
 
-    pub fn is_starred(&self, harness: ManagerHarnessId, model_id: &str) -> bool {
+    pub fn is_starred(&self, harness: &HarnessId, model_id: &str) -> bool {
         self.starred
             .iter()
             .any(|entry| entry.matches(harness, model_id))
     }
 
-    pub fn toggle_star(&mut self, harness: ManagerHarnessId, model_id: &str) -> bool {
+    pub fn toggle_star(&mut self, harness: HarnessId, model_id: &str) -> bool {
         if self
             .starred
             .iter()
-            .any(|entry| entry.matches(harness, model_id))
+            .any(|entry| entry.matches(&harness, model_id))
         {
             self.starred
-                .retain(|entry| !entry.matches(harness, model_id));
+                .retain(|entry| !entry.matches(&harness, model_id));
             self.save();
             false
         } else {
@@ -80,9 +80,9 @@ impl ManagerModelPrefs {
         }
     }
 
-    pub fn record_recent(&mut self, harness: ManagerHarnessId, model_id: &str) {
+    pub fn record_recent(&mut self, harness: HarnessId, model_id: &str) {
         self.recent
-            .retain(|entry| !entry.matches(harness, model_id));
+            .retain(|entry| !entry.matches(&harness, model_id));
         self.recent.insert(
             0,
             ModelPrefKey {

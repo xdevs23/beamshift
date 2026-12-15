@@ -11,14 +11,14 @@ use beamshift_contracts::{
     CreateProjectRequest, CreateTaskCommentRequest, CreateTaskRelationRequest, CreateTaskRequest,
     CreateTaskSnippetRequest, CreateWorktreeRequest, DashboardSnapshot, DecideBoardDraftRequest,
     DecideHostCommandRequest, FileShareLinkResponse, ForkManagerContinuationRequest,
-    ForkManagerConversationResponse, FsBrowseResponse, HarnessConsentResponse, HealthStatus,
-    HostCommandRecord, HostCommandSnapshotRecord, ManagerCatalogResponse,
-    ManagerConversationResponse, ManagerConversationSettingsDto, ManagerHarnessId,
-    MilestoneDependencyRecord, MilestoneRecord, OpenScratchTabRequest, OpenTabRequest,
-    OpenTabResponse, ProjectRecord, ProjectWorktreeRecord, ResolveTaskRequestRequest,
-    SendManagerMessageRequest, SendManagerMessageResponse, SetHarnessConsentRequest,
-    StopManagerConversationResponse, StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord,
-    TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord, TransferManagerConversationRequest,
+    ForkManagerConversationResponse, FsBrowseResponse, HarnessConsentResponse, HarnessId,
+    HealthStatus, HostCommandRecord, HostCommandSnapshotRecord, ManagerCatalogResponse,
+    ManagerConversationResponse, ManagerConversationSettingsDto, MilestoneDependencyRecord,
+    MilestoneRecord, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
+    ProjectWorktreeRecord, ResolveTaskRequestRequest, SendManagerMessageRequest,
+    SendManagerMessageResponse, SetHarnessConsentRequest, StopManagerConversationResponse,
+    StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
+    TaskRequestRecord, TaskSnippetRecord, TransferManagerConversationRequest,
     TransferManagerConversationResponse, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
     UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
 };
@@ -426,10 +426,10 @@ pub async fn fetch_harness_consent() -> Result<HarnessConsentResponse, ClientApi
 }
 
 pub async fn set_harness_consent(
-    harness: ManagerHarnessId,
+    harness: &HarnessId,
     allowed: bool,
 ) -> Result<HarnessConsentResponse, ClientApiError> {
-    let encoded = encode_path_segment(harness.entrypoint_id());
+    let encoded = encode_path_segment(harness.as_str());
     let url = format!("/api/harnesses/{encoded}/consent");
     receive_json("PUT", &url, &SetHarnessConsentRequest { allowed }).await
 }

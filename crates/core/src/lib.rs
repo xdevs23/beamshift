@@ -23,3 +23,5 @@ pub mod store;
 pub mod task_snippet;
 pub mod terminal;
 pub mod worktree;
+
+pub use beamshift_contracts::{HarnessId, InvalidHarnessId};

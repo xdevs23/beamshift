@@ -4,16 +4,15 @@ use std::error::Error;
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::StartSessionSpec;
-use beamshift_contracts::ManagerHarnessId;
+use beamshift_contracts::HarnessId;
 use beamshift_core::ledger::{CompactionCause, ConversationId};
-use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
+use beamshift_harness::ForkSupport;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::AgentdBridgeError;
-use crate::manager_catalog::{catalog_to_harness, harness_to_catalog};
 use crate::manager_vm::ManagerVmLease;
 
 use super::error::ManagerRunnerError;
@@ -35,8 +34,7 @@ pub(super) struct PreparedPeerSession {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct HandoffSource<'a> {
-    harness: ManagerHarnessId,
-    catalog_harness: CatalogHarness,
+    harness: &'a HarnessId,
     session_id: &'a HarnessSessionId,
 }
 
@@ -55,24 +53,28 @@ pub(super) enum PeerSessionPlan<'a> {
 pub(super) fn plan_peer_session_start<'a>(
     ctx: &'a TurnContext,
     config: &ResolvedTurnConfig,
+    fork_support: ForkSupport,
     copied_fork_session: bool,
 ) -> PeerSessionPlan<'a> {
     if let Some(prev_session) = &ctx.existing_session
         && let Some(prev_sid) = &prev_session.harness_session_id
+        && prev_session.harness != config.harness
     {
-        let old_harness = catalog_to_harness(prev_session.harness);
-        if old_harness != config.harness {
-            return PeerSessionPlan::SwitchHarness(HandoffSource {
-                harness: old_harness,
-                catalog_harness: prev_session.harness,
-                session_id: prev_sid,
-            });
-        }
+        return PeerSessionPlan::SwitchHarness(HandoffSource {
+            harness: &prev_session.harness,
+            session_id: prev_sid,
+        });
     }
 
     if ctx.existing_harness_session_id().is_none() && ctx.conversation.parent_id.is_some() {
-        let fork_source = copied_fork_session
-            .then(|| native_pi_fork_source(ctx, config))
+        if !fork_support.supports_native_fork() {
+            return PeerSessionPlan::Fresh {
+                seed: SessionSeed::PriorTranscript,
+            };
+        }
+        let can_use_native_fork = !fork_support.requires_session_dir_copy() || copied_fork_session;
+        let fork_source = can_use_native_fork
+            .then(|| native_fork_source(ctx, config, fork_support))
             .flatten();
         return PeerSessionPlan::Forked { fork_source };
     }
@@ -155,9 +157,10 @@ impl ManagerRunner {
             cancel: turn_cancel,
         };
 
-        match plan_peer_session_start(ctx, config, copied_fork_session) {
+        let fork_support = self.harnesses.fork_support(&config.harness);
+        match plan_peer_session_start(ctx, config, fork_support, copied_fork_session) {
             PeerSessionPlan::SwitchHarness(source) => {
-                let from_harness = source.catalog_harness;
+                let from_harness = source.harness.clone();
                 let seed = self
                     .compact_prior_harness_session(ctx, &launch, source)
                     .await?;
@@ -195,7 +198,7 @@ impl ManagerRunner {
         self.set_run_status(
             launch.conv_id,
             launch.turn_id,
-            resuming_harness_status(config.harness),
+            resuming_harness_status(config.harness.clone()),
         );
         let resume_spec = build_start_session_spec(config, launch.paths, Some(prev_sid));
         match self
@@ -232,7 +235,7 @@ impl ManagerRunner {
         self.set_run_status(
             launch.conv_id,
             launch.turn_id,
-            starting_harness_status(config.harness),
+            starting_harness_status(config.harness.clone()),
         );
         let fresh_spec = build_start_session_spec(config, launch.paths, None);
         let session_id = self
@@ -254,16 +257,17 @@ impl ManagerRunner {
         let already_active = {
             let guard = lock_unpoison(&self.peer_sessions);
             guard.get(&launch.peer_id).is_some_and(|started| {
-                started.conv_id == conv_id && started.harness == source.harness
+                started.conv_id == conv_id && started.harness == *source.harness
             })
         };
         if already_active {
             return Ok(true);
         }
-        let Some(old_config) = resolve_prior_harness_config(ctx, source.harness) else {
+        let Some(old_config) = resolve_prior_harness_config(&self.harnesses, ctx, source.harness)
+        else {
             warn!(
                 conversation_id = conv_id.as_i64(),
-                from_harness = ?source.harness,
+                from_harness = %source.harness,
                 "failed to resolve prior harness config for handoff compaction; falling back to transcript"
             );
             return Ok(false);
@@ -271,7 +275,7 @@ impl ManagerRunner {
         self.set_run_status(
             conv_id,
             launch.turn_id,
-            resuming_harness_status(source.harness),
+            resuming_harness_status(source.harness.clone()),
         );
         let resume_spec =
             build_start_session_spec(&old_config, launch.paths, Some(source.session_id));
@@ -311,12 +315,11 @@ impl ManagerRunner {
         launch: &SessionLaunch<'_>,
         source: HandoffSource<'_>,
     ) -> Result<SessionSeed, ManagerRunnerError> {
-        let prior_allowed = harness_to_catalog(source.harness)
-            .is_ok_and(|catalog_harness| ctx.allowed_harnesses.contains(&catalog_harness));
+        let prior_allowed = ctx.allowed_harnesses.contains(source.harness);
         if !prior_allowed {
             debug!(
                 conversation_id = launch.conv_id.as_i64(),
-                from_harness = ?source.harness,
+                from_harness = %source.harness,
                 "skipping prior harness compaction because consent is revoked; falling back to transcript"
             );
             return Ok(SessionSeed::PriorTranscript);
@@ -331,7 +334,7 @@ impl ManagerRunner {
         self.set_run_status(
             conv_id,
             launch.turn_id,
-            compacting_history_status(source.harness),
+            compacting_history_status(source.harness.clone()),
         );
         match self
             .agentd
@@ -387,7 +390,7 @@ impl ManagerRunner {
             self.set_run_status(
                 launch.conv_id,
                 launch.turn_id,
-                resuming_harness_status(config.harness),
+                resuming_harness_status(config.harness.clone()),
             );
             let resume_spec = build_start_session_spec(config, launch.paths, Some(parent_sid));
             let native_fork = match self
@@ -474,7 +477,7 @@ impl ManagerRunner {
                     lease.peer_id,
                     StartedPeerSession {
                         conv_id,
-                        harness: config.harness,
+                        harness: config.harness.clone(),
                     },
                 )
                 .is_some()
@@ -488,7 +491,7 @@ impl ManagerRunner {
         }
         self.persist_manager_session(
             conv_id,
-            config.catalog_harness,
+            config.harness.clone(),
             Some(session_id),
             lease.vm_id.clone(),
         )
@@ -507,14 +510,14 @@ impl ManagerRunner {
     pub(super) async fn persist_manager_session(
         &self,
         conv_id: ConversationId,
-        harness: CatalogHarness,
+        harness: HarnessId,
         session_id: Option<HarnessSessionId>,
         vm_id: Option<VmId>,
     ) {
         if self
             .run_store_op(conv_id, "persist manager session", move |store| {
                 store
-                    .upsert_manager_session(conv_id, harness, session_id.as_ref(), vm_id.as_ref())
+                    .upsert_manager_session(conv_id, &harness, session_id.as_ref(), vm_id.as_ref())
                     .map(|_| ())
             })
             .await
@@ -528,11 +531,12 @@ impl ManagerRunner {
     }
 }
 
-pub(super) fn native_pi_fork_source<'a>(
+pub(super) fn native_fork_source<'a>(
     ctx: &'a TurnContext,
     config: &ResolvedTurnConfig,
+    fork_support: ForkSupport,
 ) -> Option<&'a HarnessSessionId> {
-    if config.harness != ManagerHarnessId::Pi {
+    if !fork_support.supports_native_fork() {
         return None;
     }
     let cutoff = ctx.conversation.inherited_block_count;
@@ -551,7 +555,7 @@ pub(super) fn native_pi_fork_source<'a>(
         return None;
     }
     let parent_session = ctx.parent_session.as_ref()?;
-    if parent_session.harness != config.catalog_harness {
+    if parent_session.harness != config.harness {
         return None;
     }
     parent_session.harness_session_id.as_ref()
@@ -563,7 +567,7 @@ fn build_start_session_spec(
     resume_session_id: Option<&HarnessSessionId>,
 ) -> StartSessionSpec {
     StartSessionSpec {
-        harness: config.harness,
+        harness: config.harness.clone(),
         cwd: paths.cwd.to_owned(),
         session_dir: paths.session_dir.to_owned(),
         resume_session_id: resume_session_id.map(|id| id.as_str().to_owned()),
@@ -593,15 +597,16 @@ mod tests {
         AGENT_PROTOCOL_VERSION, AgentdClientConfig, AgentdToHost, CompactionReason,
         HarnessTurnEvent, HostToAgentd,
     };
-    use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
+    use beamshift_contracts::{HarnessId, InvalidHarnessId, ReasoningEffortLevel};
     use beamshift_core::change::ChangeTopic;
     use beamshift_core::ledger::{
-        BlockPayload, CompactionCause, Conversation, ConversationId, LedgerStore, NewBlock,
-        ReasoningEffort, Role, StatusKind,
+        Block, BlockId, BlockPayload, CompactionCause, Conversation, ConversationId, LedgerStore,
+        NewBlock, ReasoningEffort, Role, StatusKind,
     };
-    use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel};
+    use beamshift_core::manager_catalog::CatalogModel;
     use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionRecord, TurnId};
     use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+    use beamshift_harness::{ForkSupport, HarnessLayerError};
     use beamshift_isolated_vm::VmToolchain;
     use beamshift_store::SqliteStore;
     use futures_util::{SinkExt, StreamExt};
@@ -612,9 +617,11 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
 
+    use super::{PeerSessionPlan, native_fork_source, plan_peer_session_start};
     use crate::agentd_bridge::{AgentdBroker, handle_agentd_ws};
     use crate::bus::ChangeHub;
     use crate::guest_credentials::GuestCredentials;
+    use crate::harness_policy::test_support::test_harness_policy;
     use crate::manager_runner::error::ManagerRunnerError;
     use crate::manager_runner::prompt::{ResolvedTurnConfig, SessionSeed};
     use crate::manager_runner::{ManagerRunner, TurnContext};
@@ -632,6 +639,8 @@ mod tests {
         Ws(Box<tokio_tungstenite::tungstenite::Error>),
         Join(tokio::task::JoinError),
         InvalidHeader(axum::http::header::InvalidHeaderValue),
+        Layer(HarnessLayerError),
+        InvalidId(InvalidHarnessId),
         Protocol(&'static str),
     }
 
@@ -648,6 +657,8 @@ mod tests {
                 Self::Ws(err) => write!(formatter, "ws error: {err}"),
                 Self::Join(err) => write!(formatter, "join error: {err}"),
                 Self::InvalidHeader(err) => write!(formatter, "header error: {err}"),
+                Self::Layer(err) => write!(formatter, "layer error: {err}"),
+                Self::InvalidId(err) => write!(formatter, "invalid harness id: {err}"),
                 Self::Protocol(msg) => write!(formatter, "protocol error: {msg}"),
             }
         }
@@ -713,6 +724,18 @@ mod tests {
         }
     }
 
+    impl From<HarnessLayerError> for SessionTestError {
+        fn from(err: HarnessLayerError) -> Self {
+            Self::Layer(err)
+        }
+    }
+
+    impl From<InvalidHarnessId> for SessionTestError {
+        fn from(err: InvalidHarnessId) -> Self {
+            Self::InvalidId(err)
+        }
+    }
+
     struct TempDirGuard {
         path: PathBuf,
     }
@@ -774,10 +797,12 @@ mod tests {
             ));
             let (mem_tx, mem_rx) = watch::channel(None);
             let shutdown = CancellationToken::new();
+            let harnesses = test_harness_policy()?;
             let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
                 data_dir: temp_dir.path.clone(),
                 toolchain: VmToolchain::with_default_nix(),
                 store: Arc::clone(&store),
+                harnesses: Arc::clone(&harnesses),
                 bus: Arc::clone(&bus),
                 agentd: Arc::clone(&agentd),
                 mcp_auth: Arc::clone(&mcp_auth),
@@ -786,6 +811,7 @@ mod tests {
             }));
             let (runner, wake_rx) = ManagerRunner::new(
                 Arc::clone(&store),
+                harnesses,
                 Arc::clone(&bus),
                 Arc::clone(&agentd),
                 Arc::clone(&pool),
@@ -908,9 +934,11 @@ mod tests {
         conv: &Conversation,
     ) -> Result<TurnContext, SessionTestError> {
         let blocks = fixture.store.list_blocks(conv.id)?;
+        let cc = HarnessId::parse("cc")?;
+        let pi = HarnessId::parse("pi")?;
         let models = vec![
             CatalogModel {
-                harness: CatalogHarness::Cc,
+                harness: cc.clone(),
                 id: String::from("alpha-model"),
                 name: String::from("Alpha Model"),
                 context: None,
@@ -918,7 +946,7 @@ mod tests {
                 supported_efforts: vec![ReasoningEffort::High],
             },
             CatalogModel {
-                harness: CatalogHarness::Pi,
+                harness: pi.clone(),
                 id: String::from("beta-model"),
                 name: String::from("Beta Model"),
                 context: None,
@@ -933,14 +961,14 @@ mod tests {
             project_dir: None,
             existing_session: Some(ManagerSessionRecord {
                 conversation_id: conv.id,
-                harness: CatalogHarness::Cc,
+                harness: cc.clone(),
                 harness_session_id: Some(HarnessSessionId::new(String::from("cc-sess-1"))),
                 vm_id: None,
                 updated_at: 1,
             }),
             parent_session: None,
             parent_last_block_id: None,
-            allowed_harnesses: vec![CatalogHarness::Cc, CatalogHarness::Pi],
+            allowed_harnesses: vec![cc, pi],
             models,
         })
     }
@@ -1026,9 +1054,10 @@ mod tests {
             beamshift_ledger::bus::AttachOutcome::Replayed { count: 0 }
         );
 
+        let pi = HarnessId::parse("pi")?;
+        let cc = HarnessId::parse("cc")?;
         let config = ResolvedTurnConfig {
-            harness: ManagerHarnessId::Pi,
-            catalog_harness: CatalogHarness::Pi,
+            harness: pi,
             model: String::from("beta-model"),
             effort: ReasoningEffortLevel::Medium,
         };
@@ -1062,9 +1091,7 @@ mod tests {
             blocks[5].payload,
             BlockPayload::Status {
                 kind: StatusKind::Compacted {
-                    cause: CompactionCause::Handoff {
-                        from_harness: CatalogHarness::Cc,
-                    },
+                    cause: CompactionCause::Handoff { from_harness: cc },
                 },
             }
         );
@@ -1135,8 +1162,7 @@ mod tests {
         drop(event_tx);
 
         let config = ResolvedTurnConfig {
-            harness: ManagerHarnessId::Pi,
-            catalog_harness: CatalogHarness::Pi,
+            harness: HarnessId::parse("pi")?,
             model: String::from("beta-model"),
             effort: ReasoningEffortLevel::Medium,
         };
@@ -1191,6 +1217,160 @@ mod tests {
         );
 
         fixture.finish().await;
+        Ok(())
+    }
+
+    fn forked_turn_context(
+        harness: &HarnessId,
+        other_harness: &HarnessId,
+        parent_sid: &HarnessSessionId,
+    ) -> TurnContext {
+        TurnContext {
+            conversation: Conversation {
+                id: ConversationId::new(2),
+                project_id: ProjectId::new("proj-fork"),
+                parent_id: Some(ConversationId::new(1)),
+                inherited_block_count: 2,
+                last_processed_block_id: 2,
+                created_at: 2,
+            },
+            blocks: vec![
+                Block {
+                    id: BlockId::new(1),
+                    created_at: 1,
+                    frontend_visible: true,
+                    payload: BlockPayload::Text {
+                        role: Role::User,
+                        content: String::from("original"),
+                        queued_from: None,
+                    },
+                },
+                Block {
+                    id: BlockId::new(2),
+                    created_at: 2,
+                    frontend_visible: true,
+                    payload: BlockPayload::Text {
+                        role: Role::Assistant,
+                        content: String::from("reply"),
+                        queued_from: None,
+                    },
+                },
+                Block {
+                    id: BlockId::new(3),
+                    created_at: 3,
+                    frontend_visible: true,
+                    payload: BlockPayload::Text {
+                        role: Role::User,
+                        content: String::from("follow up on fork"),
+                        queued_from: None,
+                    },
+                },
+            ],
+            git_dir: None,
+            project_dir: None,
+            existing_session: None,
+            parent_session: Some(ManagerSessionRecord {
+                conversation_id: ConversationId::new(1),
+                harness: harness.clone(),
+                harness_session_id: Some(parent_sid.clone()),
+                vm_id: None,
+                updated_at: 2,
+            }),
+            parent_last_block_id: Some(BlockId::new(2)),
+            allowed_harnesses: vec![harness.clone(), other_harness.clone()],
+            models: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn plan_peer_session_start_handles_unsupported_fork_and_harness_mismatch()
+    -> Result<(), SessionTestError> {
+        let harness = HarnessId::parse("pi")?;
+        let other_harness = HarnessId::parse("cc")?;
+        let parent_sid = HarnessSessionId::new(String::from("parent-session-42"));
+        let ctx = forked_turn_context(&harness, &other_harness, &parent_sid);
+        let config = ResolvedTurnConfig {
+            harness,
+            model: String::from("test-model"),
+            effort: ReasoningEffortLevel::Medium,
+        };
+
+        assert_eq!(
+            native_fork_source(&ctx, &config, ForkSupport::Unsupported),
+            None
+        );
+        assert_eq!(
+            plan_peer_session_start(&ctx, &config, ForkSupport::Unsupported, false),
+            PeerSessionPlan::Fresh {
+                seed: SessionSeed::PriorTranscript,
+            }
+        );
+        assert_eq!(
+            plan_peer_session_start(&ctx, &config, ForkSupport::Unsupported, true),
+            PeerSessionPlan::Fresh {
+                seed: SessionSeed::PriorTranscript,
+            }
+        );
+
+        let session_no_copy = ForkSupport::Session {
+            session_dir_copy: false,
+        };
+        let mismatched_config = ResolvedTurnConfig {
+            harness: other_harness,
+            model: String::from("other-model"),
+            effort: ReasoningEffortLevel::High,
+        };
+        assert_eq!(
+            native_fork_source(&ctx, &mismatched_config, session_no_copy),
+            None
+        );
+        assert_eq!(
+            plan_peer_session_start(&ctx, &mismatched_config, session_no_copy, false),
+            PeerSessionPlan::Forked { fork_source: None }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plan_peer_session_start_respects_session_dir_copy_requirement()
+    -> Result<(), SessionTestError> {
+        let harness = HarnessId::parse("pi")?;
+        let other_harness = HarnessId::parse("cc")?;
+        let parent_sid = HarnessSessionId::new(String::from("parent-session-42"));
+        let ctx = forked_turn_context(&harness, &other_harness, &parent_sid);
+        let config = ResolvedTurnConfig {
+            harness,
+            model: String::from("test-model"),
+            effort: ReasoningEffortLevel::Medium,
+        };
+
+        let entry_copy = ForkSupport::Entry {
+            session_dir_copy: true,
+        };
+        assert_eq!(
+            native_fork_source(&ctx, &config, entry_copy),
+            Some(&parent_sid)
+        );
+        assert_eq!(
+            plan_peer_session_start(&ctx, &config, entry_copy, true),
+            PeerSessionPlan::Forked {
+                fork_source: Some(&parent_sid),
+            }
+        );
+        assert_eq!(
+            plan_peer_session_start(&ctx, &config, entry_copy, false),
+            PeerSessionPlan::Forked { fork_source: None }
+        );
+
+        let session_no_copy = ForkSupport::Session {
+            session_dir_copy: false,
+        };
+        assert_eq!(
+            plan_peer_session_start(&ctx, &config, session_no_copy, false),
+            PeerSessionPlan::Forked {
+                fork_source: Some(&parent_sid),
+            }
+        );
         Ok(())
     }
 }

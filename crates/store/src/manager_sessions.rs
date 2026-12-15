@@ -2,8 +2,8 @@
 
 use std::str::FromStr;
 
+use beamshift_core::HarnessId;
 use beamshift_core::ledger::ConversationId;
-use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_core::manager_session::{
     HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, VmId,
 };
@@ -42,11 +42,12 @@ impl ManagerSessionStore for SqliteStore {
     fn upsert_manager_session(
         &self,
         conversation_id: ConversationId,
-        harness: CatalogHarness,
+        harness: &HarnessId,
         harness_session_id: Option<&HarnessSessionId>,
         vm_id: Option<&VmId>,
     ) -> Result<ManagerSessionRecord, Self::Error> {
         let now = unix_millis_now()?;
+        let harness = harness.clone();
         let harness_session_id =
             normalize_optional_field(harness_session_id.map(HarnessSessionId::as_str))
                 .map(HarnessSessionId::new);
@@ -194,8 +195,7 @@ fn read_raw_session_row(row: &Row<'_>) -> rusqlite::Result<RawManagerSessionRow>
 }
 
 fn parse_raw_session(raw: &RawManagerSessionRow) -> Result<ManagerSessionRecord, StoreError> {
-    let harness =
-        CatalogHarness::from_str(&raw.harness).map_err(StoredValueError::CatalogHarness)?;
+    let harness = HarnessId::from_str(&raw.harness).map_err(StoredValueError::HarnessId)?;
     Ok(ManagerSessionRecord {
         conversation_id: ConversationId::new(raw.conversation_id),
         harness,

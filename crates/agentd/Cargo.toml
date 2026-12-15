@@ -9,18 +9,12 @@ license.workspace = true
 name = "beamshift-agentd"
 path = "src/main.rs"
 
-[build-dependencies]
-beamshift-registry-build.workspace = true
-
 [dependencies]
 beamshift-actor.workspace = true
 beamshift-agent-protocol.workspace = true
 beamshift-contracts.workspace = true
 beamshift-harness.workspace = true
-beamshift-harness-agy.workspace = true
-beamshift-harness-cc.workspace = true
-beamshift-harness-pi.workspace = true
-beamshift-registry.workspace = true
+beamshift-harnesses.workspace = true
 clap = { workspace = true, features = ["derive"] }
 futures-util.workspace = true
 http.workspace = true
@@ -30,6 +24,9 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-mu
 tokio-tungstenite = { workspace = true, features = ["connect", "handshake"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[dev-dependencies]
+beamshift-registry.workspace = true
 
 [lints]
 workspace = true

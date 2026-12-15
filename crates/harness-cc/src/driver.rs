@@ -49,6 +49,7 @@ pub const CC_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
     mcp_schema_path_prefix: None,
     terminal_entrypoints: CC_ENTRYPOINTS,
     accent_css_var: "--brand",
+    default_nonfree: true,
     sort_order: 20,
     capabilities: HarnessCapabilities {
         fork: ForkSupport::Session {

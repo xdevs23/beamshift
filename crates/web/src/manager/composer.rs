@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    ManagerCatalogResponse, ManagerHarnessId, ManagerModelDto, ReasoningEffortLevel,
+    HarnessId, ManagerCatalogResponse, ManagerModelDto, ReasoningEffortLevel,
 };
 use leptos::html::{Button, Div, Input, Textarea};
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
@@ -40,10 +40,10 @@ pub enum ComposerPopover {
 pub struct ComposerSignals {
     pub catalog: ReadSignal<Option<ManagerCatalogResponse>>,
     pub catalog_refreshing: ReadSignal<bool>,
-    pub selected_harness: ReadSignal<ManagerHarnessId>,
+    pub selected_harness: ReadSignal<Option<HarnessId>>,
     pub selected_model_id: ReadSignal<String>,
     pub selected_effort: ReadSignal<ReasoningEffortLevel>,
-    pub pending_select_harness: RwSignal<Option<ManagerHarnessId>>,
+    pub pending_select_harness: RwSignal<Option<HarnessId>>,
     pub model_prefs: RwSignal<ManagerModelPrefs>,
     pub draft_text: RwSignal<String>,
     pub quotes: RwSignal<Vec<String>>,
@@ -453,7 +453,7 @@ fn handle_composer_keydown(
 
 fn derive_active_model(signals: ComposerSignals) -> Memo<Option<ManagerModelDto>> {
     Memo::new(move |_| {
-        let wanted_harness = signals.selected_harness.get();
+        let wanted_harness = signals.selected_harness.get()?;
         let wanted_id = signals.selected_model_id.get();
         signals.catalog.with(|cat| {
             cat.as_ref().and_then(|catalog| {

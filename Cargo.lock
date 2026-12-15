@@ -353,11 +353,8 @@ dependencies = [
  "beamshift-agent-protocol",
  "beamshift-contracts",
  "beamshift-harness",
- "beamshift-harness-agy",
- "beamshift-harness-cc",
- "beamshift-harness-pi",
+ "beamshift-harnesses",
  "beamshift-registry",
- "beamshift-registry-build",
  "clap",
  "futures-util",
  "http",
@@ -395,12 +392,14 @@ name = "beamshift-contracts"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "beamshift-core"
 version = "0.1.0"
 dependencies = [
+ "beamshift-contracts",
  "uuid",
 ]
 
@@ -513,6 +512,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "beamshift-harnesses"
+version = "0.1.0"
+dependencies = [
+ "beamshift-harness",
+ "beamshift-harness-agy",
+ "beamshift-harness-cc",
+ "beamshift-harness-pi",
+ "beamshift-registry",
+ "beamshift-registry-build",
+]
+
+[[package]]
 name = "beamshift-host-memory"
 version = "0.1.0"
 
@@ -592,10 +603,13 @@ dependencies = [
  "beamshift-core",
  "beamshift-daemon-protocol",
  "beamshift-guest-wire",
+ "beamshift-harness",
+ "beamshift-harnesses",
  "beamshift-host-memory",
  "beamshift-http-range",
  "beamshift-isolated-vm",
  "beamshift-ledger",
+ "beamshift-registry",
  "beamshift-store",
  "beamshift-voice",
  "clap",

@@ -31,6 +31,7 @@ mod fs_browse;
 mod git_repos;
 mod guest_credentials;
 mod harness_consent_api;
+mod harness_policy;
 mod hostdo_api;
 mod hostdo_reconcile;
 mod http_ranges;
@@ -71,7 +72,6 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::Router;
-use beamshift_core::harness_consent::HarnessConsentStore;
 use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::store::{Database, StoreStatus};
 use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError, resolve_daemon_bin};
@@ -103,6 +103,7 @@ use dashboard::DashboardHub;
 use error::ServerError;
 use file_share::FileShareBroker;
 use guest_credentials::GuestCredentials;
+use harness_policy::HarnessPolicy;
 use local_attachments::LocalAttachmentStore;
 use manager_attachments::ManagerAttachmentStore;
 use manager_runner::ManagerRunner;
@@ -186,6 +187,11 @@ async fn run(args: Args) -> Result<(), ServerError> {
         .transpose()?;
 
     let store = Arc::new(SqliteStore::open(&paths.data_dir).map_err(ServerError::Store)?);
+    let harness_layer =
+        Arc::new(beamshift_harnesses::load_harness_layer().map_err(ServerError::HarnessLayer)?);
+    let harnesses = Arc::new(
+        HarnessPolicy::load_with_env_manifest(harness_layer).map_err(ServerError::HarnessPolicy)?,
+    );
     let status = store.status().map_err(ServerError::Store)?;
     let (bus, tabs_changed) = ChangeHub::new();
     let bus = Arc::new(bus);
@@ -202,6 +208,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let Some((context, tasks)) = initialize_runtime(StartupRuntimeInputs {
         paths,
         store,
+        harnesses,
         bus,
         tabs_changed,
         brokers,
@@ -219,6 +226,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
 struct StartupRuntimeInputs {
     paths: RuntimePaths,
     store: Arc<SqliteStore>,
+    harnesses: Arc<HarnessPolicy>,
     bus: Arc<ChangeHub>,
     tabs_changed: DeferSignal,
     brokers: VmBrokers,
@@ -233,6 +241,7 @@ async fn initialize_runtime(
     let StartupRuntimeInputs {
         paths,
         store,
+        harnesses,
         bus,
         tabs_changed,
         brokers,
@@ -260,6 +269,7 @@ async fn initialize_runtime(
             data_dir: paths.data_dir.clone(),
             toolchain: manager_toolchain,
             store: &store,
+            harnesses: &harnesses,
             bus: &bus,
             brokers: &brokers,
             dashboard: &dashboard,
@@ -276,6 +286,7 @@ async fn initialize_runtime(
     let context = Arc::new(ServerContext {
         data_dir: paths.data_dir,
         store,
+        harnesses,
         daemon: connected.daemon,
         vm_attach_lock: Arc::new(Mutex::new(())),
         project_lifecycle_lock: Arc::new(Mutex::new(())),
@@ -453,6 +464,7 @@ struct ManagerStartupInputs<'a> {
     data_dir: PathBuf,
     toolchain: VmToolchain,
     store: &'a Arc<SqliteStore>,
+    harnesses: &'a Arc<HarnessPolicy>,
     bus: &'a Arc<ChangeHub>,
     brokers: &'a VmBrokers,
     dashboard: &'a Arc<DashboardHub>,
@@ -549,6 +561,7 @@ fn start_background_tasks(
             .map(|bridge| bridge.spawn(Arc::clone(context), shutdown)),
         startup_catalog_refresh: spawn_initial_catalog_refresh(
             &context.store,
+            &context.harnesses,
             &context.manager_vms,
         ),
         shutdown_watcher: inputs.shutdown_watcher,
@@ -575,6 +588,7 @@ async fn start_manager_runtime(
         data_dir,
         toolchain,
         store,
+        harnesses,
         bus,
         brokers,
         dashboard,
@@ -584,6 +598,7 @@ async fn start_manager_runtime(
         data_dir,
         toolchain,
         store: Arc::clone(store),
+        harnesses: Arc::clone(harnesses),
         bus: Arc::clone(bus),
         agentd: Arc::clone(&brokers.agentd),
         mcp_auth: Arc::clone(&brokers.mcp_auth),
@@ -592,6 +607,7 @@ async fn start_manager_runtime(
     }));
     let (runner, wake_rx) = ManagerRunner::new(
         Arc::clone(store),
+        Arc::clone(harnesses),
         Arc::clone(bus),
         Arc::clone(&brokers.agentd),
         Arc::clone(&pool),
@@ -681,9 +697,13 @@ async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTas
 
 fn spawn_initial_catalog_refresh(
     store: &Arc<SqliteStore>,
+    harnesses: &Arc<HarnessPolicy>,
     manager_vms: &Arc<ManagerVmPool>,
 ) -> Option<task::JoinHandle<()>> {
-    match (store.allowed_harnesses(), store.list_catalog_models()) {
+    match (
+        harnesses.allowed_harnesses(store),
+        store.list_catalog_models(),
+    ) {
         (Ok(allowed), Ok(models))
             if allowed
                 .iter()

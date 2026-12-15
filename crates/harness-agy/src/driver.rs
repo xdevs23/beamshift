@@ -41,6 +41,7 @@ pub const AGY_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
     mcp_schema_path_prefix: Some(".gemini/antigravity-cli/mcp/"),
     terminal_entrypoints: AGY_ENTRYPOINTS,
     accent_css_var: "--info",
+    default_nonfree: true,
     sort_order: 30,
     capabilities: HarnessCapabilities {
         fork: ForkSupport::Session {

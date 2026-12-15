@@ -2,8 +2,8 @@
 
 use std::fmt;
 
+use crate::HarnessId;
 use crate::attachment::StoredAttachment;
-use crate::manager_catalog::CatalogHarness;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockId(i64);
@@ -80,11 +80,11 @@ pub enum ApprovalDecisionKind {
     Denied,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CompactionCause {
     Automatic,
     Manual,
-    Handoff { from_harness: CatalogHarness },
+    Handoff { from_harness: HarnessId },
     Unknown,
 }
 

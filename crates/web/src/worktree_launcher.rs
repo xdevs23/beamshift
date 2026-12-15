@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    CreateWorktreeRequest, ManagerHarnessId, ProjectWorktreeRecord, RunningVmSummary, TabStateWire,
-    TabSummary, VmCatalogResponse,
+    CreateWorktreeRequest, ProjectWorktreeRecord, RunningVmSummary, TabStateWire, TabSummary,
+    VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -319,16 +319,21 @@ fn NewWorktreePane(
                             .entrypoints
                             .into_iter()
                             .map(|ep| {
-                                let harness = ManagerHarnessId::from_entrypoint_id(&ep.id);
-                                let is_nonfree = harness.is_some_and(ManagerHarnessId::is_nonfree);
-                                let locked_harness =
-                                    consent.and_then(|c| c.is_entrypoint_locked(&ep.id));
+                                let harness = ep.harness.clone();
+                                let is_nonfree = harness
+                                    .as_ref()
+                                    .is_some_and(|id| consent.is_some_and(|c| c.is_nonfree(id)));
+                                let locked_harness = harness.as_ref().and_then(|id| {
+                                    consent
+                                        .filter(|c| c.is_harness_locked(id))
+                                        .map(|_| id.clone())
+                                });
                                 let label = ep.label.clone();
                                 let ep_opt = is_non_shell_entrypoint(&ep.id).then_some(ep.id);
                                 if let (Some(consent_ctx), Some(locked)) =
                                     (consent, locked_harness)
                                 {
-                                    let vendor = locked.vendor();
+                                    let vendor = consent_ctx.vendor(&locked);
                                     view! {
                                         <button
                                             type="button"
@@ -343,9 +348,10 @@ fn NewWorktreePane(
                                                 };
                                                 let branch = draft_branch_arg();
                                                 let ep_opt = ep_opt.clone();
+                                                let harness = harness.clone();
                                                 let label = label.clone();
                                                 consent_ctx.request_unlock(
-                                                    locked,
+                                                    locked.clone(),
                                                     Some(Callback::new(move |()| {
                                                         if ctx
                                                             .project_id
@@ -359,6 +365,7 @@ fn NewWorktreePane(
                                                         ctx.open_tab.run(OpenTabAction::Launch {
                                                             project_id: pid.clone(),
                                                             entrypoint: ep_opt.clone(),
+                                                            harness: harness.clone(),
                                                             label: label.clone(),
                                                             worktree_id: None,
                                                             branch: branch.clone(),
@@ -407,6 +414,7 @@ fn NewWorktreePane(
                                                 ctx.open_tab.run(OpenTabAction::Launch {
                                                     project_id: pid,
                                                     entrypoint: ep_opt.clone(),
+                                                    harness: harness.clone(),
                                                     label: label.clone(),
                                                     worktree_id: None,
                                                     branch,
@@ -818,18 +826,22 @@ fn SelectedWorktreeHarnessBar(
                             {entrypoints
                                 .into_iter()
                                 .map(|ep| {
-                                    let harness = ManagerHarnessId::from_entrypoint_id(&ep.id);
-                                    let is_nonfree =
-                                        harness.is_some_and(ManagerHarnessId::is_nonfree);
-                                    let locked_harness =
-                                        consent.and_then(|c| c.is_entrypoint_locked(&ep.id));
+                                    let harness = ep.harness.clone();
+                                    let is_nonfree = harness
+                                        .as_ref()
+                                        .is_some_and(|id| consent.is_some_and(|c| c.is_nonfree(id)));
+                                    let locked_harness = harness.as_ref().and_then(|id| {
+                                        consent
+                                            .filter(|c| c.is_harness_locked(id))
+                                            .map(|_| id.clone())
+                                    });
                                     let button_text = ep.id.clone();
                                     let launch_label = ep.label.clone();
                                     let ep_opt = is_non_shell_entrypoint(&ep.id).then_some(ep.id);
                                     if let (Some(consent_ctx), Some(locked)) =
                                         (consent, locked_harness)
                                     {
-                                        let title = format!("Allow {}", locked.display_name());
+                                        let title = format!("Allow {}", consent_ctx.display_name(&locked));
                                         view! {
                                             <button
                                                 type="button"
@@ -844,13 +856,15 @@ fn SelectedWorktreeHarnessBar(
                                                         return;
                                                     };
                                                     let ep_opt = ep_opt.clone();
+                                                    let harness = harness.clone();
                                                     let launch_label = launch_label.clone();
                                                     consent_ctx.request_unlock(
-                                                        locked,
+                                                        locked.clone(),
                                                         Some(Callback::new(move |()| {
                                                             ctx.open_tab.run(OpenTabAction::Launch {
                                                                 project_id: pid.clone(),
                                                                 entrypoint: ep_opt.clone(),
+                                                                harness: harness.clone(),
                                                                 label: launch_label.clone(),
                                                                 worktree_id: Some(wt_id.clone()),
                                                                 branch: None,
@@ -886,6 +900,7 @@ fn SelectedWorktreeHarnessBar(
                                                     ctx.open_tab.run(OpenTabAction::Launch {
                                                         project_id: pid,
                                                         entrypoint: ep_opt.clone(),
+                                                        harness: harness.clone(),
                                                         label: launch_label.clone(),
                                                         worktree_id: Some(wt_id),
                                                         branch: None,

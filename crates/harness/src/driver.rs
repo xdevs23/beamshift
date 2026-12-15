@@ -17,8 +17,8 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::descriptor::HarnessDescriptor;
-use crate::id::HarnessId;
 use crate::process::is_descriptor_available;
+use beamshift_contracts::HarnessId;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

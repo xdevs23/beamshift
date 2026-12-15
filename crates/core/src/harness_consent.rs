@@ -2,29 +2,30 @@
 
 use std::error::Error;
 
-use crate::manager_catalog::CatalogHarness;
+pub use beamshift_contracts::HarnessId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HarnessConsentRecord {
-    pub harness: CatalogHarness,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredHarnessConsent {
+    pub harness: HarnessId,
     pub allowed: bool,
-    pub updated_at: Option<i64>,
+    pub updated_at: i64,
 }
 
 pub trait HarnessConsentStore: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
-    fn list_harness_consents(&self) -> Result<Vec<HarnessConsentRecord>, Self::Error>;
+    fn list_stored_harness_consents(&self) -> Result<Vec<StoredHarnessConsent>, Self::Error>;
 
-    fn is_harness_allowed(&self, harness: CatalogHarness) -> Result<bool, Self::Error>;
-
-    fn allowed_harnesses(&self) -> Result<Vec<CatalogHarness>, Self::Error>;
-
-    fn set_harness_consent(
+    fn get_stored_harness_consent(
         &self,
-        harness: CatalogHarness,
+        harness: &HarnessId,
+    ) -> Result<Option<StoredHarnessConsent>, Self::Error>;
+
+    fn set_stored_harness_consent(
+        &self,
+        harness: &HarnessId,
         allowed: bool,
     ) -> Result<bool, Self::Error>;
 
-    fn revoke_all_nonfree_harnesses(&self) -> Result<(), Self::Error>;
+    fn revoke_stored_harness_consents(&self, harnesses: &[HarnessId]) -> Result<(), Self::Error>;
 }

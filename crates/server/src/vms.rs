@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use beamshift_confined_fs::resolve_existing_path;
-use beamshift_contracts::{RunningVmSummary, ScratchSummary, VmCatalogResponse, VmEntrypoint};
+use beamshift_contracts::{RunningVmSummary, ScratchSummary, VmCatalogResponse};
 use beamshift_core::host_shell::host_shell_name;
 use beamshift_isolated_vm::{LiveVmEntry, read_live_vm_entries, scan_live_vm_entries};
 
 use crate::fs_browse;
+use crate::harness_policy::HarnessPolicy;
 use crate::scratch::{self, ProjectRoots};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,42 +38,13 @@ pub struct RunningVmRecord {
 pub fn discover_catalog(
     allowed_project_paths: Option<&[String]>,
     project_roots: &ProjectRoots,
+    harnesses: &HarnessPolicy,
 ) -> VmCatalogResponse {
     VmCatalogResponse {
         running: discover_running_vms(allowed_project_paths, project_roots),
-        entrypoints: pinned_entrypoints(),
+        entrypoints: harnesses.terminal_entrypoints(),
         host_shell: Some(host_shell_name()),
     }
-}
-
-fn pinned_entrypoints() -> Vec<VmEntrypoint> {
-    vec![
-        VmEntrypoint {
-            id: String::from("agy"),
-            label: String::from("Antigravity"),
-            flag: String::from("--entrypoint agy"),
-        },
-        VmEntrypoint {
-            id: String::from("cc"),
-            label: String::from("Claude Code"),
-            flag: String::from("--entrypoint cc"),
-        },
-        VmEntrypoint {
-            id: String::from("10x"),
-            label: String::from("Claude Code 10x"),
-            flag: String::from("--entrypoint 10x"),
-        },
-        VmEntrypoint {
-            id: String::from("pi"),
-            label: String::from("Pi"),
-            flag: String::from("--entrypoint pi"),
-        },
-        VmEntrypoint {
-            id: String::from("shell"),
-            label: String::from("Shell"),
-            flag: String::from("login shell"),
-        },
-    ]
 }
 
 pub fn find_running_vm(vm_id: &str, project_roots: &ProjectRoots) -> Option<RunningVmSummary> {

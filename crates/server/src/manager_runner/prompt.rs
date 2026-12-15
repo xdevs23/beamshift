@@ -4,18 +4,17 @@ use std::error::Error;
 use std::path::{Component, Path, PathBuf};
 
 use beamshift_agent_protocol::TurnAttachment;
-use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role};
-use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel};
+use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::project::{Project, ProjectSourceKind};
 use beamshift_ledger::agency::Agency;
 use tracing::{debug, warn};
 
+use crate::harness_policy::HarnessPolicy;
 use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
-use crate::manager_catalog::{
-    ConversationConfig, catalog_to_harness, effort_to_wire, harness_to_catalog, resolve_config,
-};
+use crate::manager_catalog::{ConversationConfig, effort_to_wire, resolve_config};
 use crate::manager_records::{active_conversation_config, latest_conversation_config_for_harness};
 use crate::manager_vm::MANAGER_PROJECT_MOUNT_PATH;
 
@@ -23,8 +22,7 @@ use super::TurnContext;
 use super::error::ManagerRunnerError;
 
 pub(super) struct ResolvedTurnConfig {
-    pub(super) harness: ManagerHarnessId,
-    pub(super) catalog_harness: CatalogHarness,
+    pub(super) harness: HarnessId,
     pub(super) model: String,
     pub(super) effort: ReasoningEffortLevel,
 }
@@ -42,20 +40,33 @@ pub(super) struct TrailingUserPrompt {
     attachments: Vec<StoredAttachment>,
 }
 
+fn ensure_turn_harness_usable(
+    harnesses: &HarnessPolicy,
+    allowed_harnesses: &[HarnessId],
+    harness: &HarnessId,
+) -> Result<(), ManagerRunnerError> {
+    if !harnesses.is_registered(harness) {
+        return Err(ManagerRunnerError::UnknownHarness {
+            harness: harness.clone(),
+        });
+    }
+    if !allowed_harnesses.contains(harness) {
+        return Err(ManagerRunnerError::HarnessConsentRequired {
+            harness: harness.clone(),
+            display_name: harnesses.display_name(harness).to_owned(),
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn resolve_turn_config(
+    harnesses: &HarnessPolicy,
     ctx: &TurnContext,
 ) -> Result<ResolvedTurnConfig, ManagerRunnerError> {
     if let Some(cfg) = active_conversation_config(&ctx.blocks) {
-        let catalog_harness = harness_to_catalog(cfg.harness)
-            .map_err(|source| ManagerRunnerError::ConfigSelection { source })?;
-        if !ctx.allowed_harnesses.contains(&catalog_harness) {
-            return Err(ManagerRunnerError::HarnessConsentRequired {
-                harness: cfg.harness,
-            });
-        }
+        ensure_turn_harness_usable(harnesses, &ctx.allowed_harnesses, &cfg.harness)?;
         return Ok(ResolvedTurnConfig {
             harness: cfg.harness,
-            catalog_harness,
             model: cfg.model,
             effort: effort_to_wire(cfg.reasoning_effort),
         });
@@ -66,48 +77,29 @@ pub(super) fn resolve_turn_config(
         .filter(|session| session.harness_session_id.is_some())
     {
         Some(session) => {
-            let harness = catalog_to_harness(session.harness);
-            if !ctx.allowed_harnesses.contains(&session.harness) {
-                return Err(ManagerRunnerError::HarnessConsentRequired { harness });
-            }
-            Some(harness)
+            ensure_turn_harness_usable(harnesses, &ctx.allowed_harnesses, &session.harness)?;
+            Some(&session.harness)
         }
         None => None,
     };
-    let config = resolve_config(&ctx.models, None, pinned_harness, None, None)
+    let config = resolve_config(harnesses, &ctx.models, None, pinned_harness, None, None)
         .map_err(|source| ManagerRunnerError::ConfigSelection { source })?;
-    let catalog_harness = harness_to_catalog(config.harness)
-        .map_err(|source| ManagerRunnerError::ConfigSelection { source })?;
-    if !ctx.allowed_harnesses.contains(&catalog_harness) {
-        return Err(ManagerRunnerError::HarnessConsentRequired {
-            harness: config.harness,
-        });
-    }
+    ensure_turn_harness_usable(harnesses, &ctx.allowed_harnesses, &config.harness)?;
     Ok(ResolvedTurnConfig {
         harness: config.harness,
-        catalog_harness,
         model: config.model,
         effort: effort_to_wire(config.reasoning_effort),
     })
 }
 
 pub(super) fn resolve_prior_harness_config(
+    harnesses: &HarnessPolicy,
     ctx: &TurnContext,
-    harness: ManagerHarnessId,
+    harness: &HarnessId,
 ) -> Option<ResolvedTurnConfig> {
-    let catalog_harness = match harness_to_catalog(harness) {
-        Ok(catalog_harness) => catalog_harness,
-        Err(err) => {
-            warn!(
-                ?harness,
-                error = &err as &dyn Error,
-                "failed to map prior harness to catalog harness"
-            );
-            return None;
-        }
-    };
     let config = if let Some(cfg) = latest_conversation_config_for_harness(&ctx.blocks, harness) {
         match resolve_config(
+            harnesses,
             &ctx.models,
             Some(&cfg),
             Some(harness),
@@ -117,45 +109,52 @@ pub(super) fn resolve_prior_harness_config(
             Ok(resolved) => resolved,
             Err(err) => {
                 debug!(
-                    ?harness,
+                    %harness,
                     model = %cfg.model,
                     error = &err as &dyn Error,
                     "prior harness model and effort rejected; retrying with default effort"
                 );
-                match resolve_config(&ctx.models, None, Some(harness), Some(&cfg.model), None) {
+                match resolve_config(
+                    harnesses,
+                    &ctx.models,
+                    None,
+                    Some(harness),
+                    Some(&cfg.model),
+                    None,
+                ) {
                     Ok(resolved) => resolved,
                     Err(model_err) => {
                         warn!(
-                            ?harness,
+                            %harness,
                             model = %cfg.model,
                             error = &model_err as &dyn Error,
                             "prior harness model unavailable in catalog; falling back to default harness model"
                         );
-                        resolve_default_harness_config(&ctx.models, harness)?
+                        resolve_default_harness_config(harnesses, &ctx.models, harness)?
                     }
                 }
             }
         }
     } else {
-        resolve_default_harness_config(&ctx.models, harness)?
+        resolve_default_harness_config(harnesses, &ctx.models, harness)?
     };
     Some(ResolvedTurnConfig {
         harness: config.harness,
-        catalog_harness,
         model: config.model,
         effort: effort_to_wire(config.reasoning_effort),
     })
 }
 
 fn resolve_default_harness_config(
+    harnesses: &HarnessPolicy,
     models: &[CatalogModel],
-    harness: ManagerHarnessId,
+    harness: &HarnessId,
 ) -> Option<ConversationConfig> {
-    match resolve_config(models, None, Some(harness), None, None) {
+    match resolve_config(harnesses, models, None, Some(harness), None, None) {
         Ok(resolved) => Some(resolved),
         Err(err) => {
             warn!(
-                ?harness,
+                %harness,
                 error = &err as &dyn Error,
                 "failed to resolve default catalog model for prior harness"
             );
@@ -372,16 +371,87 @@ fn format_prior_transcript(blocks: &[Block]) -> String {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::fmt;
     use std::fs;
     use std::path::PathBuf;
 
     use beamshift_confined_fs::resolve_existing_path;
+    use beamshift_contracts::{HarnessId, InvalidHarnessId};
     use beamshift_core::project::{Project, ProjectId, ProjectSourceKind};
+    use beamshift_harness::HarnessLayerError;
     use uuid::Uuid;
 
+    use super::super::error::ManagerRunnerError;
     use super::{manager_system_prompt, resolve_project_dir};
     use crate::fs_browse::{FsBrowseError, validate_project_directory};
+    use crate::harness_policy::test_support::test_harness_policy;
     use crate::manager_vm::validate_project_mount_dir;
+
+    #[derive(Debug)]
+    enum PromptTestError {
+        Io(std::io::Error),
+        Browse(FsBrowseError),
+        Layer(HarnessLayerError),
+        InvalidId(InvalidHarnessId),
+        Runner(Box<ManagerRunnerError>),
+        MissingTrailingPrompt,
+    }
+
+    impl fmt::Display for PromptTestError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Io(err) => err.fmt(formatter),
+                Self::Browse(err) => err.fmt(formatter),
+                Self::Layer(err) => err.fmt(formatter),
+                Self::InvalidId(err) => err.fmt(formatter),
+                Self::Runner(err) => err.fmt(formatter),
+                Self::MissingTrailingPrompt => formatter.write_str("expected trailing user prompt"),
+            }
+        }
+    }
+
+    impl Error for PromptTestError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            match self {
+                Self::Io(err) => Some(err),
+                Self::Browse(err) => Some(err),
+                Self::Layer(err) => Some(err),
+                Self::InvalidId(err) => Some(err),
+                Self::Runner(err) => Some(err),
+                Self::MissingTrailingPrompt => None,
+            }
+        }
+    }
+
+    impl From<std::io::Error> for PromptTestError {
+        fn from(err: std::io::Error) -> Self {
+            Self::Io(err)
+        }
+    }
+
+    impl From<FsBrowseError> for PromptTestError {
+        fn from(err: FsBrowseError) -> Self {
+            Self::Browse(err)
+        }
+    }
+
+    impl From<HarnessLayerError> for PromptTestError {
+        fn from(err: HarnessLayerError) -> Self {
+            Self::Layer(err)
+        }
+    }
+
+    impl From<InvalidHarnessId> for PromptTestError {
+        fn from(err: InvalidHarnessId) -> Self {
+            Self::InvalidId(err)
+        }
+    }
+
+    impl From<ManagerRunnerError> for PromptTestError {
+        fn from(err: ManagerRunnerError) -> Self {
+            Self::Runner(Box::new(err))
+        }
+    }
 
     struct TempDirGuard {
         path: PathBuf,
@@ -442,7 +512,7 @@ mod tests {
 
     #[test]
     fn project_mount_validation_blocks_data_dir_overlap_and_control_chars()
-    -> Result<(), Box<dyn Error>> {
+    -> Result<(), PromptTestError> {
         let base = TempDirGuard::new("beamshift-prompt-test")?;
         let data_dir = base.path.join("data");
         let sessions_dir = data_dir.join("sessions");
@@ -498,15 +568,21 @@ mod tests {
     }
 
     #[test]
-    fn harness_consent_revoked_pinned_session_returns_consent_required() {
-        use beamshift_contracts::ManagerHarnessId;
-        use beamshift_core::ledger::{Conversation, ConversationId, ReasoningEffort};
-        use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel};
+    fn harness_consent_revoked_pinned_session_returns_consent_required()
+    -> Result<(), PromptTestError> {
+        use beamshift_core::ledger::{
+            Block, BlockId, BlockPayload, Conversation, ConversationId, ReasoningEffort,
+        };
+        use beamshift_core::manager_catalog::CatalogModel;
         use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionRecord};
 
         use super::super::TurnContext;
-        use super::super::error::ManagerRunnerError;
         use super::resolve_turn_config;
+
+        let harnesses = test_harness_policy()?;
+        let cc = HarnessId::parse("cc")?;
+        let pi = HarnessId::parse("pi")?;
+        let removed = HarnessId::parse("removed-harness")?;
 
         let ctx = TurnContext {
             conversation: Conversation {
@@ -522,16 +598,16 @@ mod tests {
             project_dir: None,
             existing_session: Some(ManagerSessionRecord {
                 conversation_id: ConversationId::new(1),
-                harness: CatalogHarness::Cc,
+                harness: cc.clone(),
                 harness_session_id: Some(HarnessSessionId::new("cc-sess-1")),
                 vm_id: None,
                 updated_at: 0,
             }),
             parent_session: None,
             parent_last_block_id: None,
-            allowed_harnesses: vec![CatalogHarness::Pi],
+            allowed_harnesses: vec![pi.clone()],
             models: vec![CatalogModel {
-                harness: CatalogHarness::Pi,
+                harness: pi.clone(),
                 id: String::from("pi-default"),
                 name: String::from("Pi Default"),
                 context: None,
@@ -540,24 +616,62 @@ mod tests {
             }],
         };
 
-        let result = resolve_turn_config(&ctx);
+        let result = resolve_turn_config(&harnesses, &ctx);
         assert!(matches!(
             result,
-            Err(ManagerRunnerError::HarnessConsentRequired {
-                harness: ManagerHarnessId::Cc
-            })
+            Err(ManagerRunnerError::HarnessConsentRequired { ref harness, ref display_name })
+                if harness == &cc && display_name == harnesses.display_name(&cc)
         ));
+
+        let removed_config_ctx = TurnContext {
+            blocks: vec![Block {
+                id: BlockId::new(1),
+                created_at: 1,
+                frontend_visible: false,
+                payload: BlockPayload::ConversationConfig {
+                    harness: removed.as_str().to_owned(),
+                    model: String::from("legacy-model"),
+                    reasoning_effort: ReasoningEffort::Medium,
+                },
+            }],
+            existing_session: None,
+            ..ctx
+        };
+        let removed_result = resolve_turn_config(&harnesses, &removed_config_ctx);
+        assert!(matches!(
+            removed_result,
+            Err(ManagerRunnerError::UnknownHarness { ref harness }) if harness == &removed
+        ));
+
+        let removed_session_ctx = TurnContext {
+            blocks: Vec::new(),
+            existing_session: Some(ManagerSessionRecord {
+                conversation_id: ConversationId::new(1),
+                harness: removed.clone(),
+                harness_session_id: Some(HarnessSessionId::new("removed-sess-1")),
+                vm_id: None,
+                updated_at: 0,
+            }),
+            ..removed_config_ctx
+        };
+        let removed_session_result = resolve_turn_config(&harnesses, &removed_session_ctx);
+        assert!(matches!(
+            removed_session_result,
+            Err(ManagerRunnerError::UnknownHarness { ref harness }) if harness == &removed
+        ));
+        Ok(())
     }
 
     #[test]
     fn compacted_status_is_transparent_to_trailing_prompt_and_ignored_in_transcript()
-    -> Result<(), &'static str> {
+    -> Result<(), PromptTestError> {
         use beamshift_core::ledger::{
             Block, BlockId, BlockPayload, CompactionCause, Role, StatusKind,
         };
-        use beamshift_core::manager_catalog::CatalogHarness;
 
         use super::{SessionSeed, build_turn_prompt, extract_trailing_user_prompt};
+
+        let pi = HarnessId::parse("pi")?;
 
         let blocks = vec![
             Block {
@@ -606,16 +720,14 @@ mod tests {
                 frontend_visible: true,
                 payload: BlockPayload::Status {
                     kind: StatusKind::Compacted {
-                        cause: CompactionCause::Handoff {
-                            from_harness: CatalogHarness::Pi,
-                        },
+                        cause: CompactionCause::Handoff { from_harness: pi },
                     },
                 },
             },
         ];
 
         let trailing =
-            extract_trailing_user_prompt(&blocks).ok_or("expected trailing user prompt")?;
+            extract_trailing_user_prompt(&blocks).ok_or(PromptTestError::MissingTrailingPrompt)?;
         let prompt = build_turn_prompt(&blocks, &trailing, &SessionSeed::PriorTranscript);
         assert!(prompt.contains("earlier question"));
         assert!(prompt.contains("earlier answer"));
@@ -627,7 +739,7 @@ mod tests {
 
     #[test]
     fn extracts_trailing_user_attachments_and_projects_prior_attachment_transcript()
-    -> Result<(), &'static str> {
+    -> Result<(), PromptTestError> {
         use std::path::Path;
 
         use beamshift_core::attachment::StoredAttachment;
@@ -685,13 +797,12 @@ mod tests {
 
         assert_eq!(first_trailing_user_block_id(&blocks), Some(BlockId::new(3)));
         let trailing =
-            extract_trailing_user_prompt(&blocks).ok_or("expected trailing user prompt")?;
+            extract_trailing_user_prompt(&blocks).ok_or(PromptTestError::MissingTrailingPrompt)?;
         assert_eq!(
             build_turn_prompt(&blocks, &trailing, &SessionSeed::ContinueNative),
             ""
         );
-        let turn_atts = build_turn_attachments(Path::new("/workspace/conv-9"), &trailing)
-            .map_err(|_| "expected valid turn attachments")?;
+        let turn_atts = build_turn_attachments(Path::new("/workspace/conv-9"), &trailing)?;
         assert_eq!(turn_atts.len(), 1);
         assert_eq!(
             turn_atts[0].path,

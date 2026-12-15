@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::{
-    ManagerHarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto,
-};
+use beamshift_contracts::{HarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto};
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
 
 #[must_use]
-pub fn format_stage_label(status: Option<&ManagerRunStatusDto>) -> String {
+pub fn format_stage_label<F>(status: Option<&ManagerRunStatusDto>, harness_name: F) -> String
+where
+    F: Fn(&HarnessId) -> String,
+{
     let Some(status) = status else {
         return String::from("Working\u{2026}");
     };
@@ -18,35 +19,32 @@ pub fn format_stage_label(status: Option<&ManagerRunStatusDto>) -> String {
         ManagerRunStage::BuildingVm => String::from("Building virtual machine\u{2026}"),
         ManagerRunStage::LaunchingVm => String::from("Launching virtual machine\u{2026}"),
         ManagerRunStage::WaitingForAgent => String::from("Waiting for agent\u{2026}"),
-        ManagerRunStage::ResumingHarness => match status.harness {
-            Some(harness) if harness != ManagerHarnessId::Unknown => {
-                format!("Resuming {}\u{2026}", harness.display_name())
-            }
-            _ => String::from("Resuming session\u{2026}"),
+        ManagerRunStage::ResumingHarness => match status.harness.as_ref() {
+            Some(harness) => format!("Resuming {}\u{2026}", harness_name(harness)),
+            None => String::from("Resuming session\u{2026}"),
         },
         ManagerRunStage::CompactingHistory => String::from("Compacting conversation\u{2026}"),
-        ManagerRunStage::StartingHarness => match status.harness {
-            Some(harness) if harness != ManagerHarnessId::Unknown => {
-                format!("Starting {}\u{2026}", harness.display_name())
-            }
-            _ => String::from("Starting harness\u{2026}"),
+        ManagerRunStage::StartingHarness => match status.harness.as_ref() {
+            Some(harness) => format!("Starting {}\u{2026}", harness_name(harness)),
+            None => String::from("Starting harness\u{2026}"),
         },
         ManagerRunStage::Working | ManagerRunStage::Unknown => String::from("Working\u{2026}"),
     }
 }
 
 #[must_use]
-pub fn format_run_detail(status: Option<&ManagerRunStatusDto>) -> Option<String> {
+pub fn format_run_detail<F>(status: Option<&ManagerRunStatusDto>, harness_name: F) -> Option<String>
+where
+    F: Fn(&HarnessId) -> String,
+{
     let status = status?;
     if let Some(nix) = status.nix.as_ref() {
         return Some(format_nix_summary(nix));
     }
     if status.stage == ManagerRunStage::CompactingHistory
-        && let Some(harness) = status
-            .harness
-            .filter(|&harness| harness != ManagerHarnessId::Unknown)
+        && let Some(harness) = status.harness.as_ref()
     {
-        return Some(format!("summarizing {} session", harness.display_name()));
+        return Some(format!("summarizing {} session", harness_name(harness)));
     }
     None
 }
@@ -180,14 +178,14 @@ fn format_single_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use beamshift_contracts::{
-        ManagerHarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto,
+        HarnessId, InvalidHarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto,
     };
 
     use super::{
         KIB, MIB, format_nix_summary, format_run_detail, format_stage_label, progress_percent,
     };
 
-    fn status(stage: ManagerRunStage, harness: Option<ManagerHarnessId>) -> ManagerRunStatusDto {
+    fn status(stage: ManagerRunStage, harness: Option<HarnessId>) -> ManagerRunStatusDto {
         ManagerRunStatusDto {
             stage,
             harness,
@@ -196,83 +194,136 @@ mod tests {
         }
     }
 
+    fn test_harness_name(id: &HarnessId) -> String {
+        match id.as_str() {
+            "cc" => String::from("Claude Code"),
+            "pi" => String::from("Pi"),
+            other => other.to_owned(),
+        }
+    }
+
     #[test]
-    fn formats_stage_labels_for_all_stages_and_harnesses() {
-        assert_eq!(format_stage_label(None), "Working\u{2026}");
+    fn formats_stage_labels_for_all_stages_and_harnesses() -> Result<(), InvalidHarnessId> {
+        let cc = HarnessId::parse("cc")?;
+        let pi = HarnessId::parse("pi")?;
+        let removed = HarnessId::parse("codex")?;
+
         assert_eq!(
-            format_stage_label(Some(&status(ManagerRunStage::Preparing, None))),
+            format_stage_label(None, test_harness_name),
+            "Working\u{2026}"
+        );
+        assert_eq!(
+            format_stage_label(
+                Some(&status(ManagerRunStage::Preparing, None)),
+                test_harness_name
+            ),
             "Preparing session\u{2026}"
         );
         assert_eq!(
-            format_stage_label(Some(&status(ManagerRunStage::BuildingVm, None))),
+            format_stage_label(
+                Some(&status(ManagerRunStage::BuildingVm, None)),
+                test_harness_name
+            ),
             "Building virtual machine\u{2026}"
         );
         assert_eq!(
-            format_stage_label(Some(&status(ManagerRunStage::LaunchingVm, None))),
+            format_stage_label(
+                Some(&status(ManagerRunStage::LaunchingVm, None)),
+                test_harness_name
+            ),
             "Launching virtual machine\u{2026}"
         );
         assert_eq!(
-            format_stage_label(Some(&status(ManagerRunStage::WaitingForAgent, None))),
+            format_stage_label(
+                Some(&status(ManagerRunStage::WaitingForAgent, None)),
+                test_harness_name
+            ),
             "Waiting for agent\u{2026}"
         );
         assert_eq!(
-            format_stage_label(Some(&status(
-                ManagerRunStage::ResumingHarness,
-                Some(ManagerHarnessId::Cc),
-            ))),
+            format_stage_label(
+                Some(&status(ManagerRunStage::ResumingHarness, Some(cc.clone()))),
+                test_harness_name
+            ),
             "Resuming Claude Code\u{2026}"
         );
         assert_eq!(
-            format_stage_label(Some(&status(ManagerRunStage::ResumingHarness, None))),
+            format_stage_label(
+                Some(&status(ManagerRunStage::ResumingHarness, None)),
+                test_harness_name
+            ),
             "Resuming session\u{2026}"
         );
         assert_eq!(
-            format_stage_label(Some(&status(
-                ManagerRunStage::CompactingHistory,
-                Some(ManagerHarnessId::Cc),
-            ))),
+            format_stage_label(
+                Some(&status(
+                    ManagerRunStage::CompactingHistory,
+                    Some(cc.clone())
+                )),
+                test_harness_name
+            ),
             "Compacting conversation\u{2026}"
         );
         assert_eq!(
-            format_run_detail(Some(&status(
-                ManagerRunStage::CompactingHistory,
-                Some(ManagerHarnessId::Cc),
-            ))),
+            format_run_detail(
+                Some(&status(
+                    ManagerRunStage::CompactingHistory,
+                    Some(cc.clone())
+                )),
+                test_harness_name
+            ),
             Some(String::from("summarizing Claude Code session"))
         );
         assert_eq!(
-            format_run_detail(Some(&status(ManagerRunStage::CompactingHistory, None))),
+            format_run_detail(
+                Some(&status(ManagerRunStage::CompactingHistory, None)),
+                test_harness_name
+            ),
             None
         );
         assert_eq!(
-            format_stage_label(Some(&status(
-                ManagerRunStage::StartingHarness,
-                Some(ManagerHarnessId::Pi),
-            ))),
+            format_stage_label(
+                Some(&status(ManagerRunStage::StartingHarness, Some(pi))),
+                test_harness_name
+            ),
             "Starting Pi\u{2026}"
         );
         assert_eq!(
-            format_stage_label(Some(&status(
-                ManagerRunStage::StartingHarness,
-                Some(ManagerHarnessId::Cc),
-            ))),
+            format_stage_label(
+                Some(&status(ManagerRunStage::StartingHarness, Some(cc))),
+                test_harness_name
+            ),
             "Starting Claude Code\u{2026}"
         );
         assert_eq!(
-            format_stage_label(Some(&status(
-                ManagerRunStage::StartingHarness,
-                Some(ManagerHarnessId::Unknown),
-            ))),
+            format_stage_label(
+                Some(&status(ManagerRunStage::StartingHarness, Some(removed))),
+                test_harness_name
+            ),
+            "Starting codex\u{2026}"
+        );
+        assert_eq!(
+            format_stage_label(
+                Some(&status(ManagerRunStage::StartingHarness, None)),
+                test_harness_name
+            ),
             "Starting harness\u{2026}"
         );
         assert_eq!(
-            format_stage_label(Some(&status(ManagerRunStage::Working, None))),
+            format_stage_label(
+                Some(&status(ManagerRunStage::Working, None)),
+                test_harness_name
+            ),
             "Working\u{2026}"
         );
         assert_eq!(
-            format_stage_label(Some(&status(ManagerRunStage::Unknown, None))),
+            format_stage_label(
+                Some(&status(ManagerRunStage::Unknown, None)),
+                test_harness_name
+            ),
             "Working\u{2026}"
         );
+        Ok(())
     }
 
     #[test]
@@ -331,19 +382,22 @@ mod tests {
 
     #[test]
     fn extracts_detail_and_clamps_progress_percent() {
-        assert_eq!(format_run_detail(None), None);
+        assert_eq!(format_run_detail(None, test_harness_name), None);
         assert_eq!(
-            format_run_detail(Some(&ManagerRunStatusDto {
-                stage: ManagerRunStage::BuildingVm,
-                harness: None,
-                nix: Some(ManagerNixProgressDto {
-                    builds_done: 1,
-                    builds_expected: 2,
-                    active_derivation: Some(String::from("beamshift-agentd")),
-                    ..ManagerNixProgressDto::default()
+            format_run_detail(
+                Some(&ManagerRunStatusDto {
+                    stage: ManagerRunStage::BuildingVm,
+                    harness: None,
+                    nix: Some(ManagerNixProgressDto {
+                        builds_done: 1,
+                        builds_expected: 2,
+                        active_derivation: Some(String::from("beamshift-agentd")),
+                        ..ManagerNixProgressDto::default()
+                    }),
+                    progress_bps: Some(4_500),
                 }),
-                progress_bps: Some(4_500),
-            })),
+                test_harness_name
+            ),
             Some(String::from("[1/2 built] building beamshift-agentd"))
         );
         assert_eq!(progress_percent(0), 0);

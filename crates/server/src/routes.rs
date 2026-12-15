@@ -45,6 +45,7 @@ use crate::file_share::{self, FileShareBroker};
 use crate::files_api;
 use crate::guest_credentials::GuestCredentials;
 use crate::harness_consent_api;
+use crate::harness_policy::HarnessPolicy;
 use crate::hostdo_api;
 use crate::local_attachments::LocalAttachmentStore;
 use crate::manager_api;
@@ -66,6 +67,7 @@ use crate::ws;
 pub struct ServerContext {
     pub data_dir: PathBuf,
     pub store: Arc<SqliteStore>,
+    pub harnesses: Arc<HarnessPolicy>,
     pub daemon: Arc<DaemonClient>,
     pub vm_attach_lock: Arc<Mutex<()>>,
     pub project_lifecycle_lock: Arc<Mutex<()>>,

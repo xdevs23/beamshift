@@ -14,16 +14,13 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::HarnessTurnEvent;
-use beamshift_contracts::{
-    ManagerHarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto,
-};
+use beamshift_contracts::{HarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto};
 use beamshift_core::change::ChangeTopic;
-use beamshift_core::harness_consent::HarnessConsentStore;
 use beamshift_core::ledger::{
     Block, BlockId, Conversation, ConversationId, LedgerStore, NewBlock, StreamId,
     StreamableBlockKind, StreamingDelta,
 };
-use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::{
     HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, TurnId,
 };
@@ -42,7 +39,8 @@ use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker, RunTurnParams};
 use crate::bus::ChangeHub;
-use crate::manager_catalog::{filter_allowed_models, harness_to_catalog};
+use crate::harness_policy::HarnessPolicy;
+use crate::manager_catalog::filter_allowed_models;
 use crate::manager_vm::{BootStatusSink, ManagerVmLease, ManagerVmLeaseError, ManagerVmPool};
 
 use error::ManagerRunnerError;
@@ -51,7 +49,7 @@ use prompt::{
     ResolvedTurnConfig, build_turn_attachments, build_turn_prompt, extract_trailing_user_prompt,
     resolve_project_dir, resolve_project_git_dir, resolve_turn_config,
 };
-use session::native_pi_fork_source;
+use session::native_fork_source;
 
 const RESTART_INTERRUPTED_TOOL_ERROR: &str = "Interrupted by server restart.";
 const PANICKED_TURN_ERROR: &str = "Manager turn terminated unexpectedly.";
@@ -59,7 +57,7 @@ const NIX_DOWNLOAD_QUANTIZE_BYTES: u64 = 1024 * 1024;
 
 struct ActiveTurnHandle {
     turn_id: TurnId,
-    harness: Option<CatalogHarness>,
+    harness: Option<HarnessId>,
     peer_id: Option<Uuid>,
     turn_accepted: bool,
     did_cold_boot: bool,
@@ -71,7 +69,7 @@ struct ActiveTurnHandle {
 
 struct StartedPeerSession {
     conv_id: ConversationId,
-    harness: ManagerHarnessId,
+    harness: HarnessId,
 }
 
 struct StartedTurn {
@@ -95,7 +93,7 @@ struct TurnContext {
     existing_session: Option<ManagerSessionRecord>,
     parent_session: Option<ManagerSessionRecord>,
     parent_last_block_id: Option<BlockId>,
-    allowed_harnesses: Vec<CatalogHarness>,
+    allowed_harnesses: Vec<HarnessId>,
     models: Vec<CatalogModel>,
 }
 
@@ -109,6 +107,7 @@ impl TurnContext {
 
 pub struct ManagerRunner {
     store: Arc<SqliteStore>,
+    harnesses: Arc<HarnessPolicy>,
     bus: Arc<ChangeHub>,
     agentd: Arc<AgentdBroker>,
     manager_vms: Arc<ManagerVmPool>,
@@ -126,6 +125,7 @@ impl ManagerRunner {
     #[must_use]
     pub fn new(
         store: Arc<SqliteStore>,
+        harnesses: Arc<HarnessPolicy>,
         bus: Arc<ChangeHub>,
         agentd: Arc<AgentdBroker>,
         manager_vms: Arc<ManagerVmPool>,
@@ -135,6 +135,7 @@ impl ManagerRunner {
         let session = Arc::new(SessionActor::new(Arc::clone(&store)));
         let runner = Arc::new(Self {
             store,
+            harnesses,
             bus,
             agentd,
             manager_vms,
@@ -453,16 +454,17 @@ impl ManagerRunner {
         }
     }
 
-    pub async fn cancel_turns_for_harness(&self, harness: CatalogHarness) {
+    pub async fn cancel_turns_for_harness(&self, harness: &HarnessId) {
         self.cancel_turns_matching(|candidate| candidate == harness)
             .await;
     }
 
     pub async fn cancel_turns_for_nonfree(&self) {
-        self.cancel_turns_matching(CatalogHarness::is_nonfree).await;
+        self.cancel_turns_matching(|candidate| self.harnesses.is_nonfree(candidate))
+            .await;
     }
 
-    async fn cancel_turns_matching(&self, matches_harness: impl Fn(CatalogHarness) -> bool) {
+    async fn cancel_turns_matching(&self, matches_harness: impl Fn(&HarnessId) -> bool) {
         let mut conv_ids: Vec<ConversationId> = {
             let guard = lock_unpoison(&self.active_turns);
             guard
@@ -470,7 +472,8 @@ impl ManagerRunner {
                 .filter_map(|(&conv_id, handle)| {
                     handle
                         .harness
-                        .filter(|&h| matches_harness(h))
+                        .as_ref()
+                        .filter(|h| matches_harness(h))
                         .map(|_| conv_id)
                 })
                 .collect()
@@ -478,7 +481,7 @@ impl ManagerRunner {
         {
             let guard = lock_unpoison(&self.peer_sessions);
             for session in guard.values() {
-                if manager_harness_matches(session.harness, &matches_harness) {
+                if matches_harness(&session.harness) {
                     conv_ids.push(session.conv_id);
                 }
             }
@@ -494,7 +497,7 @@ impl ManagerRunner {
                 let guard = lock_unpoison(&self.active_turns);
                 guard
                     .get(&conv_id)
-                    .and_then(|handle| handle.harness)
+                    .and_then(|handle| handle.harness.as_ref())
                     .is_some_and(&matches_harness)
             };
             if active_matches {
@@ -508,9 +511,8 @@ impl ManagerRunner {
                     guard
                         .iter()
                         .filter_map(|(&peer_id, session)| {
-                            (session.conv_id == conv_id
-                                && manager_harness_matches(session.harness, &matches_harness))
-                            .then_some(peer_id)
+                            (session.conv_id == conv_id && matches_harness(&session.harness))
+                                .then_some(peer_id)
                         })
                         .collect()
                 };
@@ -786,12 +788,7 @@ impl ManagerRunner {
         self.finalize_turn(conv_id, state, turn_cancel).await;
     }
 
-    fn record_turn_harness(
-        &self,
-        conv_id: ConversationId,
-        turn_id: &TurnId,
-        harness: CatalogHarness,
-    ) {
+    fn record_turn_harness(&self, conv_id: ConversationId, turn_id: &TurnId, harness: HarnessId) {
         let mut guard = lock_unpoison(&self.active_turns);
         if let Some(handle) = guard
             .get_mut(&conv_id)
@@ -877,8 +874,8 @@ impl ManagerRunner {
         let Some(ctx) = self.load_turn_context(conv_id).await? else {
             return Ok(None);
         };
-        let config = resolve_turn_config(&ctx)?;
-        self.record_turn_harness(conv_id, turn_id, config.catalog_harness);
+        let config = resolve_turn_config(&self.harnesses, &ctx)?;
+        self.record_turn_harness(conv_id, turn_id, config.harness.clone());
         let Some(trailing_prompt) = extract_trailing_user_prompt(&ctx.blocks) else {
             return Ok(None);
         };
@@ -901,8 +898,7 @@ impl ManagerRunner {
         if turn_cancel.is_cancelled() {
             return Err(ManagerRunnerError::Cancelled);
         }
-        self.verify_harness_allowed(config.harness, config.catalog_harness)
-            .await?;
+        self.verify_harness_allowed(&config.harness).await?;
 
         let prepared = match self
             .ensure_peer_session(
@@ -979,10 +975,11 @@ impl ManagerRunner {
             }
         }
         let (session_harness, existing_sid) = match &ctx.existing_session {
-            Some(existing) if existing.harness_session_id.is_some() => {
-                (existing.harness, existing.harness_session_id.clone())
-            }
-            _ => (config.catalog_harness, None),
+            Some(existing) if existing.harness_session_id.is_some() => (
+                existing.harness.clone(),
+                existing.harness_session_id.clone(),
+            ),
+            _ => (config.harness.clone(), None),
         };
         self.persist_manager_session(conv_id, session_harness, existing_sid, lease.vm_id.clone())
             .await;
@@ -998,8 +995,10 @@ impl ManagerRunner {
         let Some(parent_id) = ctx.conversation.parent_id else {
             return Ok(false);
         };
-        if ctx.existing_harness_session_id().is_some()
-            || native_pi_fork_source(ctx, config).is_none()
+        let fork_support = self.harnesses.fork_support(&config.harness);
+        if !fork_support.requires_session_dir_copy()
+            || ctx.existing_harness_session_id().is_some()
+            || native_fork_source(ctx, config, fork_support).is_none()
         {
             return Ok(false);
         }
@@ -1037,6 +1036,7 @@ impl ManagerRunner {
         conv_id: ConversationId,
     ) -> Result<Option<TurnContext>, ManagerRunnerError> {
         let store = Arc::clone(&self.store);
+        let harnesses = Arc::clone(&self.harnesses);
         task::spawn_blocking(move || {
             let Some(conversation) = store
                 .get_conversation(conv_id)
@@ -1069,13 +1069,13 @@ impl ManagerRunner {
                 }
                 None => (None, None),
             };
-            let allowed_harnesses = store
-                .allowed_harnesses()
+            let allowed_harnesses = harnesses
+                .allowed_harnesses(&store)
                 .map_err(|source| ManagerRunnerError::LoadConsent { source })?;
             let raw_models = store
                 .list_catalog_models()
                 .map_err(|source| ManagerRunnerError::LoadCatalog { source })?;
-            let models = filter_allowed_models(raw_models, &allowed_harnesses);
+            let models = filter_allowed_models(&harnesses, raw_models, &allowed_harnesses);
             let git_dir = resolve_project_git_dir(&project);
             let project_dir = resolve_project_dir(&project);
             Ok(Some(TurnContext {
@@ -1097,13 +1097,16 @@ impl ManagerRunner {
         })?
     }
 
-    async fn verify_harness_allowed(
-        &self,
-        harness: ManagerHarnessId,
-        catalog_harness: CatalogHarness,
-    ) -> Result<(), ManagerRunnerError> {
+    async fn verify_harness_allowed(&self, harness: &HarnessId) -> Result<(), ManagerRunnerError> {
+        if !self.harnesses.is_registered(harness) {
+            return Err(ManagerRunnerError::UnknownHarness {
+                harness: harness.clone(),
+            });
+        }
         let store = Arc::clone(&self.store);
-        let allowed = task::spawn_blocking(move || store.is_harness_allowed(catalog_harness))
+        let harnesses = Arc::clone(&self.harnesses);
+        let target = harness.clone();
+        let allowed = task::spawn_blocking(move || harnesses.is_harness_allowed(&store, &target))
             .await
             .map_err(|source| ManagerRunnerError::BlockingTask {
                 operation: "check harness consent",
@@ -1111,7 +1114,10 @@ impl ManagerRunner {
             })?
             .map_err(|source| ManagerRunnerError::LoadConsent { source })?;
         if !allowed {
-            return Err(ManagerRunnerError::HarnessConsentRequired { harness });
+            return Err(ManagerRunnerError::HarnessConsentRequired {
+                harness: harness.clone(),
+                display_name: self.harnesses.display_name(harness).to_owned(),
+            });
         }
         Ok(())
     }
@@ -1324,13 +1330,6 @@ fn recover_conversation_blocks(
     Ok(true)
 }
 
-fn manager_harness_matches(
-    harness: ManagerHarnessId,
-    matches_harness: &impl Fn(CatalogHarness) -> bool,
-) -> bool {
-    harness_to_catalog(harness).is_ok_and(matches_harness)
-}
-
 fn preparing_session_status() -> ManagerRunStatusDto {
     ManagerRunStatusDto {
         stage: ManagerRunStage::Preparing,
@@ -1340,7 +1339,7 @@ fn preparing_session_status() -> ManagerRunStatusDto {
     }
 }
 
-pub(super) fn resuming_harness_status(harness: ManagerHarnessId) -> ManagerRunStatusDto {
+pub(super) fn resuming_harness_status(harness: HarnessId) -> ManagerRunStatusDto {
     ManagerRunStatusDto {
         stage: ManagerRunStage::ResumingHarness,
         harness: Some(harness),
@@ -1349,7 +1348,7 @@ pub(super) fn resuming_harness_status(harness: ManagerHarnessId) -> ManagerRunSt
     }
 }
 
-pub(super) fn compacting_history_status(harness: ManagerHarnessId) -> ManagerRunStatusDto {
+pub(super) fn compacting_history_status(harness: HarnessId) -> ManagerRunStatusDto {
     ManagerRunStatusDto {
         stage: ManagerRunStage::CompactingHistory,
         harness: Some(harness),
@@ -1358,7 +1357,7 @@ pub(super) fn compacting_history_status(harness: ManagerHarnessId) -> ManagerRun
     }
 }
 
-pub(super) fn starting_harness_status(harness: ManagerHarnessId) -> ManagerRunStatusDto {
+pub(super) fn starting_harness_status(harness: HarnessId) -> ManagerRunStatusDto {
     ManagerRunStatusDto {
         stage: ManagerRunStage::StartingHarness,
         harness: Some(harness),
@@ -1394,7 +1393,7 @@ struct NixPushKey<'a> {
 #[derive(Debug, PartialEq, Eq)]
 struct RunStatusPushKey<'a> {
     stage: ManagerRunStage,
-    harness: Option<ManagerHarnessId>,
+    harness: Option<&'a str>,
     progress_pct: Option<u16>,
     nix: Option<NixPushKey<'a>>,
 }
@@ -1419,7 +1418,7 @@ fn nix_push_key(nix: &ManagerNixProgressDto) -> NixPushKey<'_> {
 fn status_push_key(status: &ManagerRunStatusDto) -> RunStatusPushKey<'_> {
     RunStatusPushKey {
         stage: status.stage,
-        harness: status.harness,
+        harness: status.harness.as_ref().map(HarnessId::as_str),
         progress_pct: status.progress_bps.map(|bps| bps / 100),
         nix: status.nix.as_ref().map(nix_push_key),
     }
@@ -1537,7 +1536,7 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     use beamshift_contracts::{
-        ManagerHarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto,
+        HarnessId, InvalidHarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto,
     };
     use beamshift_core::ledger::ConversationId;
     use beamshift_core::manager_session::TurnId;
@@ -1687,12 +1686,15 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
 
+        let Ok(pi) = HarnessId::parse("pi") else {
+            return;
+        };
         apply_run_status_update(
             &turns,
             &bus,
             conv_id,
             &turn_id,
-            starting_harness_status(ManagerHarnessId::Pi),
+            starting_harness_status(pi.clone()),
         );
         assert!(rx.try_recv().is_ok());
         {
@@ -1701,10 +1703,10 @@ mod tests {
                 .get(&conv_id)
                 .and_then(|item| item.run_status.as_ref());
             assert_eq!(
-                stored.map(|item| (item.stage, item.harness, item.progress_bps)),
+                stored.map(|item| (item.stage, item.harness.clone(), item.progress_bps)),
                 Some((
                     ManagerRunStage::StartingHarness,
-                    Some(ManagerHarnessId::Pi),
+                    Some(pi),
                     ManagerRunStage::StartingHarness.cold_boot_progress_bps(),
                 ))
             );
@@ -1741,12 +1743,15 @@ mod tests {
             beamshift_ledger::bus::AttachOutcome::Replayed { count: 0 }
         );
 
+        let Ok(cc) = HarnessId::parse("cc") else {
+            return;
+        };
         apply_run_status_update(
             &turns,
             &bus,
             conv_id,
             &turn_id,
-            starting_harness_status(ManagerHarnessId::Cc),
+            starting_harness_status(cc.clone()),
         );
         assert!(rx.try_recv().is_ok());
         {
@@ -1755,12 +1760,8 @@ mod tests {
                 .get(&conv_id)
                 .and_then(|item| item.run_status.as_ref());
             assert_eq!(
-                stored.map(|item| (item.stage, item.harness, item.progress_bps)),
-                Some((
-                    ManagerRunStage::StartingHarness,
-                    Some(ManagerHarnessId::Cc),
-                    None,
-                ))
+                stored.map(|item| (item.stage, item.harness.clone(), item.progress_bps)),
+                Some((ManagerRunStage::StartingHarness, Some(cc), None))
             );
         }
 
@@ -1783,6 +1784,8 @@ mod tests {
         McpAuth(crate::mcp_auth::McpAuthError),
         Session(beamshift_ledger::agency::SessionError<beamshift_store::StoreError>),
         Runner(Box<super::error::ManagerRunnerError>),
+        Layer(beamshift_harness::HarnessLayerError),
+        InvalidId(InvalidHarnessId),
         MissingTurnContext,
         MissingTrailingPrompt,
         Join(tokio::task::JoinError),
@@ -1797,6 +1800,8 @@ mod tests {
                 Self::McpAuth(err) => write!(formatter, "mcp auth error: {err}"),
                 Self::Session(err) => write!(formatter, "session error: {err}"),
                 Self::Runner(err) => write!(formatter, "runner error: {err}"),
+                Self::Layer(err) => write!(formatter, "layer error: {err}"),
+                Self::InvalidId(err) => write!(formatter, "invalid harness id: {err}"),
                 Self::MissingTurnContext => formatter.write_str("missing turn context"),
                 Self::MissingTrailingPrompt => formatter.write_str("missing trailing user prompt"),
                 Self::Join(err) => write!(formatter, "join error: {err}"),
@@ -1843,6 +1848,18 @@ mod tests {
     impl From<super::error::ManagerRunnerError> for RunnerTestError {
         fn from(err: super::error::ManagerRunnerError) -> Self {
             Self::Runner(Box::new(err))
+        }
+    }
+
+    impl From<beamshift_harness::HarnessLayerError> for RunnerTestError {
+        fn from(err: beamshift_harness::HarnessLayerError) -> Self {
+            Self::Layer(err)
+        }
+    }
+
+    impl From<InvalidHarnessId> for RunnerTestError {
+        fn from(err: InvalidHarnessId) -> Self {
+            Self::InvalidId(err)
         }
     }
 
@@ -1894,11 +1911,13 @@ mod tests {
 
             use crate::agentd_bridge::AgentdBroker;
             use crate::guest_credentials::GuestCredentials;
+            use crate::harness_policy::test_support::test_harness_policy;
             use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
             use crate::mcp_auth::{McpTokenBroker, load_or_create_signing_key};
 
             let temp_dir = TempDirGuard::new(prefix)?;
             let store = Arc::new(SqliteStore::open(&temp_dir.path)?);
+            let harnesses = test_harness_policy()?;
             let (bus, tabs_signal) = ChangeHub::new();
             let bus = Arc::new(bus);
             let credentials =
@@ -1920,6 +1939,7 @@ mod tests {
                 data_dir: temp_dir.path.clone(),
                 toolchain: VmToolchain::with_default_nix(),
                 store: Arc::clone(&store),
+                harnesses: Arc::clone(&harnesses),
                 bus: Arc::clone(&bus),
                 agentd: Arc::clone(&agentd),
                 mcp_auth: Arc::clone(&mcp_auth),
@@ -1928,6 +1948,7 @@ mod tests {
             }));
             let (runner, wake_rx) = super::ManagerRunner::new(
                 Arc::clone(&store),
+                harnesses,
                 Arc::clone(&bus),
                 Arc::clone(&agentd),
                 Arc::clone(&pool),
@@ -2009,7 +2030,7 @@ mod tests {
                         peer_id,
                         StartedPeerSession {
                             conv_id: conv.id,
-                            harness: ManagerHarnessId::Pi,
+                            harness: HarnessId::parse("pi")?,
                         },
                     )
                     .is_none()
@@ -2138,9 +2159,10 @@ mod tests {
         assert_eq!(ctx.conversation.parent_id, None);
         assert!(ctx.conversation.inherited_block_count > 0);
 
-        let config = resolve_turn_config(&ctx)?;
+        let config = resolve_turn_config(&fixture.runner.harnesses, &ctx)?;
+        let fork_support = fixture.runner.harnesses.fork_support(&config.harness);
         assert_eq!(
-            plan_peer_session_start(&ctx, &config, false),
+            plan_peer_session_start(&ctx, &config, fork_support, false),
             PeerSessionPlan::Fresh {
                 seed: SessionSeed::PriorTranscript,
             }
@@ -2160,11 +2182,14 @@ mod tests {
         use beamshift_core::ledger::{
             BlockPayload, CursorAdvance, LedgerStore, NewBlock, ReasoningEffort, Role,
         };
-        use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+        use beamshift_core::manager_catalog::{
+            CatalogModel, CatalogWriteGate, ManagerCatalogStore,
+        };
         use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
         use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 
         let fixture = RunnerDeleteFixture::new("beamshift-runner-transfer-seed").await?;
+        let pi = HarnessId::parse("pi")?;
         let source_id = ProjectId::new("proj-src");
         let target_id = ProjectId::new("proj-dst");
         for project_id in [&source_id, &target_id] {
@@ -2180,9 +2205,10 @@ mod tests {
             assert_eq!(created.id, *project_id);
         }
         let seeded = fixture.store.replace_harness_models_if_allowed(
-            CatalogHarness::Pi,
+            &pi,
+            CatalogWriteGate::Unconditional,
             &[CatalogModel {
-                harness: CatalogHarness::Pi,
+                harness: pi.clone(),
                 id: String::from("pi-default"),
                 name: String::from("Pi Default"),
                 context: None,
@@ -2213,7 +2239,7 @@ mod tests {
         );
         let session = fixture.store.upsert_manager_session(
             conv.id,
-            CatalogHarness::Pi,
+            &pi,
             Some(&HarnessSessionId::new("orig-sess")),
             Some(&VmId::new("orig-vm")),
         )?;

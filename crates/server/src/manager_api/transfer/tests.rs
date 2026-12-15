@@ -7,13 +7,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use beamshift_contracts::ManagerRunStage;
+use beamshift_contracts::{HarnessId, ManagerRunStage};
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
     BlockPayload, ConversationId, CursorAdvance, LedgerStore, NewBlock, ReasoningEffort, Role,
     StatusKind,
 };
-use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
 use beamshift_core::project::ProjectId;
 use beamshift_isolated_vm::VmToolchain;
@@ -33,16 +33,19 @@ use super::{
 use crate::agentd_bridge::AgentdBroker;
 use crate::bus::ChangeHub;
 use crate::guest_credentials::GuestCredentials;
+use crate::harness_policy::test_support::test_harness_policy;
 use crate::manager_attachments::ManagerAttachmentStore;
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
 use crate::mcp_auth::{McpTokenBroker, load_or_create_signing_key};
 
 fn seed_pi_catalog(store: &SqliteStore) -> Result<(), DeleteTestError> {
+    let pi = HarnessId::parse("pi")?;
     let seeded = store.replace_harness_models_if_allowed(
-        CatalogHarness::Pi,
+        &pi,
+        CatalogWriteGate::Unconditional,
         &[CatalogModel {
-            harness: CatalogHarness::Pi,
+            harness: pi.clone(),
             id: String::from("pi-default"),
             name: String::from("Pi Default"),
             context: None,
@@ -290,14 +293,16 @@ async fn move_conversation_aborts_without_mutating_db_when_vm_eviction_fails()
         ],
     )?;
     assert_eq!(ids.len(), 2);
+    let pi = HarnessId::parse("pi")?;
     let session = store.upsert_manager_session(
         conv.id,
-        CatalogHarness::Pi,
+        &pi,
         Some(&HarnessSessionId::new("sess-1")),
         Some(&VmId::new("vm-1")),
     )?;
     assert_eq!(session.conversation_id, conv.id);
 
+    let harnesses = test_harness_policy()?;
     let (bus, defer_signal) = ChangeHub::new();
     let bus = Arc::new(bus);
     let credentials = GuestCredentials::start(dir.path.join("guest-credentials")).await?;
@@ -319,6 +324,7 @@ async fn move_conversation_aborts_without_mutating_db_when_vm_eviction_fails()
             .join(OsString::from_vec(vec![b'b', b'a', b'd', 0xff])),
         toolchain: VmToolchain::with_default_nix(),
         store: Arc::clone(&store),
+        harnesses: Arc::clone(&harnesses),
         bus: Arc::clone(&bus),
         agentd: Arc::clone(&agentd),
         mcp_auth: Arc::clone(&mcp_auth),
@@ -327,6 +333,7 @@ async fn move_conversation_aborts_without_mutating_db_when_vm_eviction_fails()
     }));
     let (runner, wake_rx) = ManagerRunner::new(
         Arc::clone(&store),
+        Arc::clone(&harnesses),
         Arc::clone(&bus),
         Arc::clone(&agentd),
         Arc::clone(&pool),
@@ -385,9 +392,10 @@ async fn fork_conversation_copies_top_level_regular_attachments_skips_subdirs_an
     let target_project = create_test_project(&fixture.store, "proj-dst", &fixture.dir.path)?;
     let (conv_id, tail_id) =
         create_settled_conversation(&fixture.store, &source_project, "fork me", "forked reply")?;
+    let pi = HarnessId::parse("pi")?;
     let session = fixture.store.upsert_manager_session(
         conv_id,
-        CatalogHarness::Pi,
+        &pi,
         Some(&HarnessSessionId::new("sess-src")),
         Some(&VmId::new("vm-src")),
     )?;

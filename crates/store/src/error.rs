@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTimeError;
 
 use beamshift_core::board::{TaskStatus, TaskTrack};
-use beamshift_core::manager_catalog::{CatalogHarness, ParseCatalogHarnessError};
 use beamshift_core::project::UnknownProjectSourceKind;
+use beamshift_core::{HarnessId, InvalidHarnessId};
 
 use crate::board_link_error::BoardLinkError;
 use crate::board_transition_error::BoardTransitionError;
@@ -115,7 +115,7 @@ pub enum StoredValueError {
     CommentBlockPayload { id: i64 },
     CommentAttachmentSize { raw: i64 },
     ProjectSourceKind(UnknownProjectSourceKind),
-    CatalogHarness(ParseCatalogHarnessError),
+    HarnessId(InvalidHarnessId),
 }
 
 impl fmt::Display for StoredValueError {
@@ -175,7 +175,7 @@ impl fmt::Display for StoredValueError {
             Self::ProjectSourceKind(err) => {
                 write!(formatter, "stored {err}")
             }
-            Self::CatalogHarness(err) => {
+            Self::HarnessId(err) => {
                 write!(formatter, "stored {err}")
             }
         }
@@ -186,7 +186,7 @@ impl Error for StoredValueError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::ProjectSourceKind(source) => Some(source),
-            Self::CatalogHarness(source) => Some(source),
+            Self::HarnessId(source) => Some(source),
             Self::TaskStatus { .. }
             | Self::SubtaskStatus { .. }
             | Self::TaskTrack { .. }
@@ -230,23 +230,23 @@ impl Error for ManagedGitStoreError {}
 #[derive(Debug)]
 pub enum CatalogStoreError {
     BlankModelId {
-        harness: CatalogHarness,
+        harness: HarnessId,
     },
     BlankModelName {
-        harness: CatalogHarness,
+        harness: HarnessId,
         model_id: String,
     },
     DuplicateModelId {
-        harness: CatalogHarness,
+        harness: HarnessId,
         model_id: String,
     },
     HarnessMismatch {
-        expected: CatalogHarness,
-        actual: CatalogHarness,
+        expected: HarnessId,
+        actual: HarnessId,
         model_id: String,
     },
     EmptySupportedEfforts {
-        harness: CatalogHarness,
+        harness: HarnessId,
         model_id: String,
     },
 }
@@ -399,9 +399,6 @@ pub enum StoreError {
     Writer(WriterError),
     Ledger(LedgerError),
     Catalog(CatalogStoreError),
-    HarnessCannotBeDisabled {
-        harness: CatalogHarness,
-    },
 }
 
 impl fmt::Display for StoreError {
@@ -489,9 +486,6 @@ impl fmt::Display for StoreError {
             Self::BoardTransition(err) => err.fmt(f),
             Self::HostCommand(err) => err.fmt(f),
             Self::Catalog(err) => err.fmt(f),
-            Self::HarnessCannotBeDisabled { harness } => {
-                write!(f, "harness {harness} cannot be disabled")
-            }
         }
     }
 }
@@ -587,8 +581,7 @@ impl Error for StoreError {
             | Self::CannotNestTaskWithChildren { .. }
             | Self::RandomSource { .. }
             | Self::CommentBlockPositionOverflow { .. }
-            | Self::CommentAttachmentSizeOverflow { .. }
-            | Self::HarnessCannotBeDisabled { .. } => None,
+            | Self::CommentAttachmentSizeOverflow { .. } => None,
         }
     }
 }

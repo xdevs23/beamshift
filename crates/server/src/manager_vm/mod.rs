@@ -19,9 +19,9 @@ use std::time::Instant;
 
 use beamshift_actor::lock_unpoison;
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError, ConfinedRoot};
+use beamshift_contracts::HarnessId;
 use beamshift_contracts::{ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto};
 use beamshift_core::ledger::{ConversationId, LedgerStore};
-use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_core::manager_session::{ManagerSessionStore, VmId};
 use beamshift_core::project::ProjectId;
 use beamshift_daemon_protocol::run_dir::RunDirectory;
@@ -43,6 +43,7 @@ use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
 use crate::bus::ChangeHub;
 use crate::dashboard::{HostMemorySample, read_host_memory_sample};
 use crate::fs_browse::path_has_control_chars;
+use crate::harness_policy::HarnessPolicy;
 use crate::mcp_auth::{McpAuthError, McpTokenBroker};
 use crate::private_files::{PreviousAccess, create_private_dir};
 
@@ -337,6 +338,7 @@ pub struct ManagerVmPoolConfig {
     pub data_dir: PathBuf,
     pub toolchain: VmToolchain,
     pub store: Arc<SqliteStore>,
+    pub harnesses: Arc<HarnessPolicy>,
     pub bus: Arc<ChangeHub>,
     pub agentd: Arc<AgentdBroker>,
     pub mcp_auth: Arc<McpTokenBroker>,
@@ -348,6 +350,7 @@ pub struct ManagerVmPool {
     data_dir: PathBuf,
     toolchain: VmToolchain,
     store: Arc<SqliteStore>,
+    harnesses: Arc<HarnessPolicy>,
     bus: Arc<ChangeHub>,
     agentd: Arc<AgentdBroker>,
     mcp_auth: Arc<McpTokenBroker>,
@@ -356,7 +359,7 @@ pub struct ManagerVmPool {
     conv_locks: StdMutex<HashMap<ConversationId, Arc<AsyncMutex<()>>>>,
     pressure_monitor: StdMutex<MemoryPressureMonitor>,
     memory_samples: watch::Receiver<Option<HostMemorySample>>,
-    in_flight_discovery: StdMutex<HashMap<Vec<CatalogHarness>, InFlightCatalogDiscovery>>,
+    in_flight_discovery: StdMutex<HashMap<Vec<HarnessId>, InFlightCatalogDiscovery>>,
     catalog_persist_lock: AsyncMutex<()>,
     discovery_tasks: TaskTracker,
     shutdown: CancellationToken,
@@ -372,6 +375,7 @@ impl ManagerVmPool {
             data_dir: config.data_dir,
             toolchain: config.toolchain,
             store: config.store,
+            harnesses: config.harnesses,
             bus: config.bus,
             agentd: config.agentd,
             mcp_auth: config.mcp_auth,

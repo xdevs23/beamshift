@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::{ManagerHarnessId, ProjectRecord, VmCatalogResponse};
+use beamshift_contracts::{ProjectRecord, VmCatalogResponse};
 use leptos::html;
 use leptos::prelude::*;
 
@@ -263,6 +263,7 @@ fn harness_options(catalog: &VmCatalogResponse, target: &LaunchTarget) -> Vec<Ha
         request: SessionRequest::LaunchVm {
             owner: target.owner(),
             entrypoint: Some(entrypoint.id.clone()),
+            harness: entrypoint.harness.clone(),
             label: entrypoint.label.clone(),
             worktree_id: None,
             branch: None,
@@ -293,25 +294,26 @@ fn HarnessRow(ctx: SwitcherCtx, option: HarnessOption, position: usize) -> impl 
     let shortcut =
         char::from_digit(u32::try_from(position + 1).unwrap_or(u32::MAX), 10).map(String::from);
     let shortcut_attribute = shortcut.clone();
-    let entrypoint_id = match &option.request {
-        SessionRequest::LaunchVm { entrypoint, .. } => entrypoint.clone(),
+    let harness = match &option.request {
+        SessionRequest::LaunchVm { harness, .. } => harness.clone(),
         SessionRequest::AttachVm { .. } | SessionRequest::HostShell { .. } => None,
     };
-    let harness = entrypoint_id
-        .as_deref()
-        .and_then(ManagerHarnessId::from_entrypoint_id);
-    let is_nonfree = harness.is_some_and(ManagerHarnessId::is_nonfree);
     let request = option.request;
     let label = option.label;
     let flag = option.flag;
 
     move || {
-        let locked_harness = entrypoint_id
-            .as_deref()
-            .and_then(|ep| consent.and_then(|c| c.is_entrypoint_locked(ep)));
+        let is_nonfree = harness
+            .as_ref()
+            .is_some_and(|id| consent.is_some_and(|c| c.is_nonfree(id)));
+        let locked_harness = harness.as_ref().and_then(|id| {
+            consent
+                .filter(|c| c.is_harness_locked(id))
+                .map(|_| id.clone())
+        });
         let req = request.clone();
         if let (Some(consent_ctx), Some(locked)) = (consent, locked_harness) {
-            let vendor = locked.vendor();
+            let vendor = consent_ctx.vendor(&locked);
             view! {
                 <button
                     type="button"
@@ -322,7 +324,7 @@ fn HarnessRow(ctx: SwitcherCtx, option: HarnessOption, position: usize) -> impl 
                     on:click=move |_| {
                         let req = req.clone();
                         consent_ctx.request_unlock(
-                            locked,
+                            locked.clone(),
                             Some(Callback::new(move |()| ctx.open_session.run(req.clone()))),
                         );
                     }

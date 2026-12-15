@@ -16,10 +16,10 @@ use std::collections::HashSet;
 
 use beamshift_contracts::{
     CreateManagerConversationRequest, ForkManagerContinuationKind, ForkManagerContinuationRequest,
-    ManagerBlockDto, ManagerCatalogResponse, ManagerConversationDto, ManagerConversationResponse,
-    ManagerConversationSettingsDto, ManagerHarnessId, ManagerModelDto, ManagerQueuedMessageDto,
-    ManagerRunStatusDto, ManagerStreamingTailDto, ProjectRecord, ReasoningEffortLevel,
-    SendManagerMessageRequest, UpdateManagerSettingsRequest,
+    HarnessId, ManagerBlockDto, ManagerCatalogResponse, ManagerConversationDto,
+    ManagerConversationResponse, ManagerConversationSettingsDto, ManagerModelDto,
+    ManagerQueuedMessageDto, ManagerRunStatusDto, ManagerStreamingTailDto, ProjectRecord,
+    ReasoningEffortLevel, SendManagerMessageRequest, UpdateManagerSettingsRequest,
 };
 use leptos::html::Div;
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
@@ -124,13 +124,13 @@ impl Drop for SelectionListenerGuard {
 
 #[derive(Clone, Copy)]
 struct ManagerModelState {
-    harness: ReadSignal<ManagerHarnessId>,
-    set_harness: WriteSignal<ManagerHarnessId>,
+    harness: ReadSignal<Option<HarnessId>>,
+    set_harness: WriteSignal<Option<HarnessId>>,
     model_id: ReadSignal<String>,
     set_model_id: WriteSignal<String>,
     effort: ReadSignal<ReasoningEffortLevel>,
     set_effort: WriteSignal<ReasoningEffortLevel>,
-    pending_select_harness: RwSignal<Option<ManagerHarnessId>>,
+    pending_select_harness: RwSignal<Option<HarnessId>>,
     prefs: RwSignal<ManagerModelPrefs>,
 }
 
@@ -514,7 +514,7 @@ pub fn ManagerChatView(
 
 impl ManagerModelState {
     fn new() -> Self {
-        let (harness, set_harness) = signal(ManagerHarnessId::Unknown);
+        let (harness, set_harness) = signal(None);
         let (model_id, set_model_id) = signal(String::new());
         let (effort, set_effort) = signal(ReasoningEffortLevel::High);
         Self {
@@ -570,10 +570,12 @@ fn apply_loaded_catalog(
     ) else {
         return;
     };
-    let existing = loaded
-        .models
-        .iter()
-        .find(|model| model.harness == current_harness && model.id == current_model);
+    let existing = current_harness.as_ref().and_then(|current| {
+        loaded
+            .models
+            .iter()
+            .find(|model| model.harness == *current && model.id == current_model)
+    });
     if let Some(matched) = existing {
         if !matched.supported_efforts.is_empty()
             && !matched.supported_efforts.contains(&current_effort)
@@ -584,10 +586,9 @@ fn apply_loaded_catalog(
         {
             return;
         }
-    } else if let Some(replacement) = loaded
-        .models
-        .iter()
-        .find(|model| model.harness == current_harness)
+    } else if let Some(replacement) = current_harness
+        .as_ref()
+        .and_then(|current| loaded.models.iter().find(|model| model.harness == *current))
         .or_else(|| loaded.models.first())
     {
         let next_effort = if replacement.supported_efforts.contains(&current_effort) {
@@ -597,7 +598,7 @@ fn apply_loaded_catalog(
         };
         if model_state
             .set_harness
-            .try_set(replacement.harness)
+            .try_set(Some(replacement.harness.clone()))
             .is_some()
             || model_state
                 .set_model_id
@@ -607,11 +608,8 @@ fn apply_loaded_catalog(
         {
             return;
         }
-    } else if (!current_model.is_empty() || current_harness != ManagerHarnessId::Unknown)
-        && (model_state
-            .set_harness
-            .try_set(ManagerHarnessId::Unknown)
-            .is_some()
+    } else if (!current_model.is_empty() || current_harness.is_some())
+        && (model_state.set_harness.try_set(None).is_some()
             || model_state.set_model_id.try_set(String::new()).is_some())
     {
         return;
@@ -666,14 +664,14 @@ fn setup_pending_harness_selection(
     set_local_refresh: WriteSignal<u64>,
     show_toast: Callback<(String, bool)>,
 ) {
-    let select_unlocked = Effect::new(move |prev: Option<Option<(ManagerHarnessId, u64)>>| {
+    let select_unlocked = Effect::new(move |prev: Option<Option<(HarnessId, u64)>>| {
         let target = model.pending_select_harness.get()?;
         let seq = catalog_load_seq.get();
         let baseline_seq = match prev.flatten() {
             Some((prev_target, baseline)) if prev_target == target => baseline,
             _ => seq,
         };
-        if consent.is_some_and(|ctx| !ctx.is_allowed(target)) {
+        if consent.is_some_and(|ctx| ctx.is_loaded() && !ctx.is_allowed(&target)) {
             model.pending_select_harness.set(None);
             return None;
         }
@@ -698,12 +696,12 @@ fn setup_pending_harness_selection(
                 picked.default_effort
             };
             model.pending_select_harness.set(None);
-            model.set_harness.set(picked.harness);
+            model.set_harness.set(Some(picked.harness.clone()));
             model.set_model_id.set(picked.id.clone());
             model.set_effort.set(next_effort);
             model
                 .prefs
-                .update(|prefs| prefs.record_recent(picked.harness, &picked.id));
+                .update(|prefs| prefs.record_recent(picked.harness.clone(), &picked.id));
             persist_conversation_settings(
                 thread,
                 picked.harness,
@@ -913,16 +911,18 @@ fn pick_allowed_fallback_model(
     loaded: &ManagerCatalogResponse,
     consent: Option<HarnessConsentCtx>,
     current_effort: ReasoningEffortLevel,
-) -> Option<(ManagerHarnessId, String, ReasoningEffortLevel)> {
+) -> Option<(HarnessId, String, ReasoningEffortLevel)> {
     let first = loaded.models.iter().find(|model| {
-        consent.is_none_or(|consent_ctx| consent_ctx.is_allowed_untracked(model.harness))
+        consent.is_none_or(|consent_ctx| {
+            !consent_ctx.is_loaded_untracked() || consent_ctx.is_allowed_untracked(&model.harness)
+        })
     })?;
     let effort = if first.supported_efforts.contains(&current_effort) {
         current_effort
     } else {
         first.default_effort
     };
-    Some((first.harness, first.id.clone(), effort))
+    Some((first.harness.clone(), first.id.clone(), effort))
 }
 
 fn setup_consent_model_fallback(
@@ -937,8 +937,10 @@ fn setup_consent_model_fallback(
         if !consent_ctx.is_loaded() {
             return;
         }
-        let current_harness = model.harness.get();
-        if consent_ctx.is_allowed(current_harness) {
+        let Some(current_harness) = model.harness.get() else {
+            return;
+        };
+        if consent_ctx.is_allowed(&current_harness) {
             return;
         }
         let current_effort = model.effort.get_untracked();
@@ -949,7 +951,7 @@ fn setup_consent_model_fallback(
         let Some((next_harness, next_model, next_effort)) = fallback else {
             return;
         };
-        model.set_harness.set(next_harness);
+        model.set_harness.set(Some(next_harness));
         model.set_model_id.set(next_model);
         model.set_effort.set(next_effort);
     });
@@ -998,11 +1000,11 @@ fn apply_conversation_snapshot(
             };
             let allowed = ctx.consent.is_none_or(|consent_ctx| {
                 !consent_ctx.is_loaded_untracked()
-                    || consent_ctx.is_allowed_untracked(settings.harness)
+                    || consent_ctx.is_allowed_untracked(&settings.harness)
             });
             let (next_harness, next_model, next_effort) = if allowed {
                 (
-                    settings.harness,
+                    Some(settings.harness.clone()),
                     settings.model.clone(),
                     settings.reasoning_effort,
                 )
@@ -1014,8 +1016,15 @@ fn apply_conversation_snapshot(
                             pick_allowed_fallback_model(loaded, ctx.consent, current_effort)
                         })
                     })
-                    .flatten();
-                fallback.unwrap_or_else(|| (current_harness, current_model.clone(), current_effort))
+                    .flatten()
+                    .map(|(h, m, e)| (Some(h), m, e));
+                fallback.unwrap_or_else(|| {
+                    (
+                        current_harness.clone(),
+                        current_model.clone(),
+                        current_effort,
+                    )
+                })
             };
             if (current_harness != next_harness
                 && ctx.model_state.set_harness.try_set(next_harness).is_some())
@@ -1408,7 +1417,7 @@ fn derive_thread_signals(
 
 fn persist_conversation_settings(
     thread: ThreadSignals,
-    harness: ManagerHarnessId,
+    harness: HarnessId,
     model: String,
     effort: ReasoningEffortLevel,
     consent: Option<HarnessConsentCtx>,
@@ -1420,7 +1429,7 @@ fn persist_conversation_settings(
     };
     let pid = thread.project_id.get_untracked();
     let req = UpdateManagerSettingsRequest {
-        harness,
+        harness: harness.clone(),
         model,
         reasoning_effort: effort,
     };
@@ -1464,12 +1473,12 @@ impl ActionCtx {
                 picked.default_effort
             };
             model.pending_select_harness.set(None);
-            model.set_harness.set(picked.harness);
+            model.set_harness.set(Some(picked.harness.clone()));
             model.set_model_id.set(picked.id.clone());
             model.set_effort.set(next_effort);
             model
                 .prefs
-                .update(|prefs| prefs.record_recent(picked.harness, &picked.id));
+                .update(|prefs| prefs.record_recent(picked.harness.clone(), &picked.id));
             open_popover.set(ComposerPopover::None);
             persist_conversation_settings(
                 thread,
@@ -1487,10 +1496,12 @@ impl ActionCtx {
             open_popover.set(ComposerPopover::None);
             let h = model.harness.get_untracked();
             let m = model.model_id.get_untracked();
-            if h != ManagerHarnessId::Unknown && !m.is_empty() {
+            if let Some(harness) = h
+                && !m.is_empty()
+            {
                 persist_conversation_settings(
                     thread,
-                    h,
+                    harness,
                     m,
                     next_effort,
                     consent,
@@ -1608,7 +1619,7 @@ impl ActionCtx {
                 conversation_id: target_conv_id,
                 content,
                 attachment_ids,
-                harness: (h != ManagerHarnessId::Unknown).then_some(h),
+                harness: h,
                 model: (!m.is_empty()).then_some(m),
                 reasoning_effort: (e != ReasoningEffortLevel::Unknown).then_some(e),
             };
@@ -1756,7 +1767,7 @@ impl ActionCtx {
             let e = model.effort.get_untracked();
             let req = ForkManagerContinuationRequest {
                 kind,
-                harness: (h != ManagerHarnessId::Unknown).then_some(h),
+                harness: h,
                 model: (!m.is_empty()).then_some(m),
                 reasoning_effort: (e != ReasoningEffortLevel::Unknown).then_some(e),
             };
@@ -1872,7 +1883,7 @@ impl ActionCtx {
                 .catalog
                 .with_untracked(|cat| cat.as_ref().and_then(|item| item.models.first().cloned()))
             {
-                ctx.model.set_harness.set(first.harness);
+                ctx.model.set_harness.set(Some(first.harness));
                 ctx.model.set_model_id.set(first.id);
                 ctx.model.set_effort.set(first.default_effort);
             }
@@ -2228,15 +2239,16 @@ fn build_create_conversation_selection(
     let harness = ctx.model.harness.try_get_untracked()?;
     let model = ctx.model.model_id.try_get_untracked()?;
     let effort = ctx.model.effort.try_get_untracked()?;
-    let allowed = harness != ManagerHarnessId::Unknown
-        && !model.is_empty()
-        && ctx.consent.is_none_or(|consent_ctx| {
-            !consent_ctx.is_loaded_untracked() || consent_ctx.is_allowed_untracked(harness)
-        });
-    if allowed {
+    let allowed = harness.as_ref().is_some_and(|hid| {
+        !model.is_empty()
+            && ctx.consent.is_none_or(|consent_ctx| {
+                !consent_ctx.is_loaded_untracked() || consent_ctx.is_allowed_untracked(hid)
+            })
+    });
+    if allowed && let Some(harness) = harness {
         let reasoning_effort = (effort != ReasoningEffortLevel::Unknown).then_some(effort);
         let settings = reasoning_effort.map(|resolved_effort| ManagerConversationSettingsDto {
-            harness,
+            harness: harness.clone(),
             model: model.clone(),
             reasoning_effort: resolved_effort,
         });
@@ -2406,7 +2418,7 @@ struct SendOrigin<'a> {
     epoch: u64,
     draft_key: Option<&'a DraftKey>,
     materialized: Option<ManagerConversationDto>,
-    requested_harness: Option<ManagerHarnessId>,
+    requested_harness: Option<HarnessId>,
 }
 
 fn handle_send_outcome(

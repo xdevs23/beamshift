@@ -3,8 +3,8 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::HarnessId;
 use crate::ledger::ConversationId;
-use crate::manager_catalog::CatalogHarness;
 
 macro_rules! string_id_newtype {
     ($name:ident) => {
@@ -49,7 +49,7 @@ string_id_newtype!(TurnId);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerSessionRecord {
     pub conversation_id: ConversationId,
-    pub harness: CatalogHarness,
+    pub harness: HarnessId,
     pub harness_session_id: Option<HarnessSessionId>,
     pub vm_id: Option<VmId>,
     pub updated_at: i64,
@@ -66,7 +66,7 @@ pub trait ManagerSessionStore: Send + Sync {
     fn upsert_manager_session(
         &self,
         conversation_id: ConversationId,
-        harness: CatalogHarness,
+        harness: &HarnessId,
         harness_session_id: Option<&HarnessSessionId>,
         vm_id: Option<&VmId>,
     ) -> Result<ManagerSessionRecord, Self::Error>;

@@ -318,6 +318,7 @@ struct PresentationContext<'a> {
     command: Option<&'a str>,
     status_label: Option<&'a str>,
     description: Option<&'a str>,
+    mcp_schema_prefixes: &'a [&'a str],
 }
 
 fn is_beamshift_mcp_server(server: &str) -> bool {
@@ -527,11 +528,27 @@ pub(super) fn clean_display_path(raw: &str) -> String {
     normalize_trailing_slash(path)
 }
 
-fn is_internal_mcp_schema_path(raw: &str, cleaned: &str) -> bool {
-    raw.contains("/.gemini/antigravity-cli/mcp/")
-        || raw.starts_with(".gemini/antigravity-cli/mcp/")
-        || cleaned.contains("/.gemini/antigravity-cli/mcp/")
-        || cleaned.starts_with(".gemini/antigravity-cli/mcp/")
+fn strip_mcp_schema_prefix<'a>(path: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    for prefix in prefixes {
+        let trimmed = prefix.trim_start_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = path.strip_prefix(trimmed) {
+            return Some(rest);
+        }
+        for (idx, _) in path.match_indices(trimmed) {
+            if idx > 0 && path.as_bytes()[idx - 1] == b'/' {
+                return Some(&path[idx + trimmed.len()..]);
+            }
+        }
+    }
+    None
+}
+
+fn is_internal_mcp_schema_path(raw: &str, cleaned: &str, prefixes: &[&str]) -> bool {
+    strip_mcp_schema_prefix(raw, prefixes).is_some()
+        || strip_mcp_schema_prefix(cleaned, prefixes).is_some()
 }
 
 fn classify_tool(
@@ -539,6 +556,7 @@ fn classify_tool(
     board_tool: Option<BoardTool>,
     raw_path: Option<&str>,
     cleaned_path: Option<&str>,
+    mcp_schema_prefixes: &[&str],
 ) -> ManagerToolKind {
     if let Some(tool) = board_tool {
         return match tool {
@@ -563,7 +581,7 @@ fn classify_tool(
     match canonical {
         "read" | "read_file" | "view_file" => {
             if let (Some(raw), Some(cleaned)) = (raw_path, cleaned_path)
-                && is_internal_mcp_schema_path(raw, cleaned)
+                && is_internal_mcp_schema_path(raw, cleaned, mcp_schema_prefixes)
             {
                 ManagerToolKind::Schema
             } else {
@@ -630,12 +648,19 @@ pub(super) fn build_tool_presentation(
     raw_name: &str,
     input: &str,
     enrichment: Option<&ToolResultEnrichment>,
+    mcp_schema_prefixes: &[&str],
 ) -> ManagerToolPresentationDto {
     let (canonical, fields) = resolve_tool_call(raw_name, input);
     let board_tool = parse_board_tool(&canonical);
     let raw_path = extract_raw_path(raw_name, &fields);
     let cleaned_path = raw_path.map(clean_display_path).filter(|p| !p.is_empty());
-    let kind = classify_tool(&canonical, board_tool, raw_path, cleaned_path.as_deref());
+    let kind = classify_tool(
+        &canonical,
+        board_tool,
+        raw_path,
+        cleaned_path.as_deref(),
+        mcp_schema_prefixes,
+    );
 
     let task_id = fields
         .task_id
@@ -706,6 +731,7 @@ pub(super) fn build_tool_presentation(
         command,
         status_label: status_label.as_deref(),
         description: description.as_deref(),
+        mcp_schema_prefixes,
     };
     let label = build_tool_label(&ctx);
     let summary = build_tool_summary(&ctx);
@@ -951,9 +977,9 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
         ManagerToolKind::FileRead | ManagerToolKind::Edit => {
             ctx.path.map(str::to_owned).unwrap_or_default()
         }
-        ManagerToolKind::Schema => ctx
-            .path
-            .map_or_else(String::new, |p| schema_display_path(p).to_owned()),
+        ManagerToolKind::Schema => ctx.path.map_or_else(String::new, |p| {
+            schema_display_path(p, ctx.mcp_schema_prefixes).to_owned()
+        }),
         ManagerToolKind::Search => match (ctx.query, ctx.path) {
             (Some(query), Some(path)) => format!("{} in {path}", first_line_owned(query)),
             (Some(query), None) => first_line_owned(query),
@@ -1048,15 +1074,8 @@ fn schema_name_from_path(path: &str) -> &str {
     file.strip_suffix(".json").unwrap_or(file)
 }
 
-fn schema_display_path(path: &str) -> &str {
-    path.split_once("/.gemini/antigravity-cli/mcp/")
-        .map_or_else(
-            || {
-                path.strip_prefix(".gemini/antigravity-cli/mcp/")
-                    .unwrap_or(path)
-            },
-            |(_, rest)| rest,
-        )
+fn schema_display_path<'a>(path: &'a str, prefixes: &[&str]) -> &'a str {
+    strip_mcp_schema_prefix(path, prefixes).unwrap_or(path)
 }
 
 const fn is_primary_task_tool(tool: BoardTool) -> bool {
@@ -1172,7 +1191,7 @@ mod tests {
         .to_string();
 
         assert_eq!(resolve_effective_tool_name(cmd, &input), "run_command");
-        let pres = build_tool_presentation(cmd, &input, None);
+        let pres = build_tool_presentation(cmd, &input, None, &[]);
         assert_eq!(pres.kind, ManagerToolKind::Command);
         assert_eq!(pres.kind.category(), ManagerToolCategory::Explore);
         assert_eq!(pres.label, cmd);
@@ -1186,13 +1205,13 @@ mod tests {
         let input = json!({"query": query}).to_string();
 
         assert_eq!(resolve_effective_tool_name(raw_name, &input), "web_search");
-        let pres = build_tool_presentation(raw_name, &input, None);
+        let pres = build_tool_presentation(raw_name, &input, None, &[]);
         assert_eq!(pres.kind, ManagerToolKind::Web);
         assert_eq!(pres.kind.category(), ManagerToolCategory::Explore);
         assert_eq!(pres.label, query);
         assert_eq!(pres.summary, query);
 
-        let title_only = build_tool_presentation(raw_name, "{}", None);
+        let title_only = build_tool_presentation(raw_name, "{}", None, &[]);
         assert_eq!(title_only.kind, ManagerToolKind::Web);
         assert_eq!(title_only.label, query);
         assert_eq!(title_only.summary, query);
@@ -1230,10 +1249,12 @@ mod tests {
             "Path": "/root/.gemini/antigravity-cli/mcp/beamshift/board_create_task.json"
         })
         .to_string();
+        let schema_prefixes = [".gemini/antigravity-cli/mcp/"];
         let schema = build_tool_presentation(
             "File ../../../../../root/.gemini/antigravity-cli/mcp/beamshift/board_create_task.json",
             &schema_input,
             None,
+            &schema_prefixes,
         );
         assert_eq!(schema.kind, ManagerToolKind::Schema);
         assert_eq!(schema.kind.category(), ManagerToolCategory::Explore);
@@ -1245,6 +1266,7 @@ mod tests {
             "File ../../../../../project/.cache/project-handoff.md",
             &project_input,
             None,
+            &schema_prefixes,
         );
         assert_eq!(read.kind, ManagerToolKind::FileRead);
         assert_eq!(read.kind.category(), ManagerToolCategory::Explore);
@@ -1258,6 +1280,7 @@ mod tests {
             "Read",
             &json!({"file_path": "/project/crates/web/src/manager/spine.rs"}).to_string(),
             None,
+            &[],
         );
         assert_eq!(claude_read.kind, ManagerToolKind::FileRead);
         assert_eq!(claude_read.label, "spine.rs");
@@ -1267,6 +1290,7 @@ mod tests {
             "NotebookEdit",
             &json!({"notebook_path": "/project/notebooks/demo.ipynb"}).to_string(),
             None,
+            &[],
         );
         assert_eq!(notebook.kind, ManagerToolKind::Edit);
         assert_eq!(notebook.label, "Edited demo.ipynb");
@@ -1276,6 +1300,7 @@ mod tests {
             "think",
             &json!({"thought": "Check board status first"}).to_string(),
             None,
+            &[],
         );
         assert_eq!(think.kind, ManagerToolKind::Think);
         assert_eq!(think.label, "Thought");
@@ -1285,13 +1310,14 @@ mod tests {
             "grep",
             &json!({"pattern": "ManagerToolKind", "path": "/project/crates"}).to_string(),
             None,
+            &[],
         );
         assert_eq!(pi_grep.kind, ManagerToolKind::Search);
         assert_eq!(pi_grep.label, "ManagerToolKind");
         assert_eq!(pi_grep.summary, "ManagerToolKind in crates");
 
         let board_overview =
-            build_tool_presentation("mcp__beamshift__board_get_overview", "{}", None);
+            build_tool_presentation("mcp__beamshift__board_get_overview", "{}", None, &[]);
         assert_eq!(board_overview.kind, ManagerToolKind::BoardRead);
         assert_eq!(board_overview.label, "Board overview");
         assert_eq!(board_overview.summary, "Board overview");
@@ -1314,6 +1340,7 @@ mod tests {
                 task_id: Some(396),
                 ..ToolResultEnrichment::default()
             }),
+            &[],
         );
         assert_eq!(created.kind, ManagerToolKind::BoardWrite);
         assert_eq!(created.kind.category(), ManagerToolCategory::Milestone);
@@ -1331,6 +1358,7 @@ mod tests {
             })
             .to_string(),
             None,
+            &[],
         );
         assert_eq!(foreign.kind, ManagerToolKind::Other);
 
@@ -1342,6 +1370,7 @@ mod tests {
             })
             .to_string(),
             None,
+            &[],
         );
         assert_eq!(arbitrary.kind, ManagerToolKind::Other);
 
@@ -1349,6 +1378,7 @@ mod tests {
             "board_move_task_status",
             &json!({"task_id": 42, "status": "in_progress"}).to_string(),
             None,
+            &[],
         );
         assert_eq!(moved.kind, ManagerToolKind::BoardWrite);
         assert_eq!(moved.label, "Moved #42");
@@ -1360,6 +1390,7 @@ mod tests {
             "board_move_task_status",
             &json!({"task_id": 42, "status": "in_review"}).to_string(),
             None,
+            &[],
         );
         assert_eq!(in_review.status_label.as_deref(), Some("In review"));
 
@@ -1367,6 +1398,7 @@ mod tests {
             "board_add_comment",
             &json!({"task_id": 42, "body": "All checks look good.\nSecond line"}).to_string(),
             None,
+            &[],
         );
         assert_eq!(commented.kind, ManagerToolKind::BoardWrite);
         assert_eq!(commented.label, "Commented on #42");
@@ -1398,6 +1430,7 @@ mod tests {
             })
             .to_string(),
             extracted.to_enrichment().as_ref(),
+            &[],
         );
         assert_eq!(created.label, "Created #125.1");
         assert_eq!(created.summary, "Build registration mechanism");
@@ -1411,6 +1444,7 @@ mod tests {
                 task_key: Some(String::from("#125.1")),
                 ..ToolResultEnrichment::default()
             }),
+            &[],
         );
         assert_eq!(read.label, "Task #125.1");
         assert_eq!(read.summary, "Task #125.1");
@@ -1429,6 +1463,7 @@ mod tests {
             })
             .to_string(),
             None,
+            &[],
         );
         assert_eq!(pres.kind, ManagerToolKind::BoardWrite);
         assert_eq!(pres.summary, "Valid title");
@@ -1480,6 +1515,7 @@ mod tests {
             })
             .to_string(),
             None,
+            &[],
         );
         assert_eq!(linked.kind, ManagerToolKind::BoardWrite);
         assert_eq!(linked.kind.category(), ManagerToolCategory::Milestone);
@@ -1508,6 +1544,7 @@ mod tests {
             })
             .to_string(),
             created_extracted.to_enrichment().as_ref(),
+            &[],
         );
         assert_eq!(linked_subtask.label, "Linked #12.1 → #15");
         assert_eq!(linked_subtask.summary, "#12.1 depends on #15");
@@ -1517,6 +1554,7 @@ mod tests {
             "mcp__beamshift__board_delete_task_relation",
             &json!({ "relation_id": 4 }).to_string(),
             None,
+            &[],
         );
         assert_eq!(unlinked_pending.kind, ManagerToolKind::BoardWrite);
         assert_eq!(
@@ -1535,6 +1573,7 @@ mod tests {
             "mcp__beamshift__board_delete_task_relation",
             &json!({ "relation_id": 4 }).to_string(),
             deleted_extracted.to_enrichment().as_ref(),
+            &[],
         );
         assert_eq!(unlinked_subtask.label, "Unlinked #12.1 → #15");
         assert_eq!(unlinked_subtask.summary, "#12.1 depends on #15");
@@ -1547,6 +1586,7 @@ mod tests {
             "mcp__beamshift__board_get_attachment",
             &json!({ "attachment_id": "att-123" }).to_string(),
             None,
+            &[],
         );
         assert_eq!(pending.kind, ManagerToolKind::BoardRead);
         assert_eq!(pending.kind.category(), ManagerToolCategory::Explore);
@@ -1572,6 +1612,7 @@ mod tests {
             })
             .to_string(),
             extracted.to_enrichment().as_ref(),
+            &[],
         );
         assert_eq!(enriched.kind, ManagerToolKind::BoardRead);
         assert_eq!(enriched.label, "Attachment screenshot.png");

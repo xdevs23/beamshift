@@ -3,84 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::attachments::AttachmentBlockDto;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ManagerHarnessId {
-    Cc,
-    Agy,
-    Pi,
-    #[serde(other)]
-    Unknown,
-}
-
-impl ManagerHarnessId {
-    pub const ALL: [Self; 3] = [Self::Pi, Self::Cc, Self::Agy];
-
-    #[must_use]
-    pub const fn is_nonfree(self) -> bool {
-        matches!(self, Self::Cc | Self::Agy)
-    }
-
-    #[must_use]
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Pi => "Pi",
-            Self::Cc => "Claude Code",
-            Self::Agy => "Antigravity",
-            Self::Unknown => "Unknown",
-        }
-    }
-
-    #[must_use]
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            Self::Pi => "PI",
-            Self::Cc => "CC",
-            Self::Agy => "AGY",
-            Self::Unknown => "?",
-        }
-    }
-
-    #[must_use]
-    pub const fn vendor(self) -> Option<&'static str> {
-        match self {
-            Self::Cc => Some("Anthropic"),
-            Self::Agy => Some("Google"),
-            Self::Pi | Self::Unknown => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn package_name(self) -> &'static str {
-        match self {
-            Self::Pi => "pi-coding-agent",
-            Self::Cc => "claude-code",
-            Self::Agy => "antigravity-cli",
-            Self::Unknown => "",
-        }
-    }
-
-    #[must_use]
-    pub const fn entrypoint_id(self) -> &'static str {
-        match self {
-            Self::Pi => "pi",
-            Self::Cc => "cc",
-            Self::Agy => "agy",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    #[must_use]
-    pub fn from_entrypoint_id(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "pi" => Some(Self::Pi),
-            "cc" | "10x" => Some(Self::Cc),
-            "agy" => Some(Self::Agy),
-            _ => None,
-        }
-    }
-}
+use crate::harness::HarnessId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,13 +24,13 @@ pub enum ManagerStatusKind {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ManagerCompactionReason {
     Automatic,
     Manual,
     Handoff {
-        from_harness: ManagerHarnessId,
+        from_harness: HarnessId,
     },
     #[default]
     #[serde(other)]
@@ -293,9 +216,9 @@ pub enum ManagerBlockPayloadDto {
         for_error_block_id: i64,
     },
     ModelSwitch {
-        from_harness: Option<ManagerHarnessId>,
+        from_harness: Option<HarnessId>,
         from_model: Option<String>,
-        to_harness: ManagerHarnessId,
+        to_harness: HarnessId,
         to_model: String,
         #[serde(default)]
         compacted: bool,
@@ -333,14 +256,14 @@ pub struct ManagerQueuedMessageDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerConversationSettingsDto {
-    pub harness: ManagerHarnessId,
+    pub harness: HarnessId,
     pub model: String,
     pub reasoning_effort: ReasoningEffortLevel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateManagerSettingsRequest {
-    pub harness: ManagerHarnessId,
+    pub harness: HarnessId,
     pub model: String,
     pub reasoning_effort: ReasoningEffortLevel,
 }
@@ -435,7 +358,7 @@ pub struct ManagerNixProgressDto {
 pub struct ManagerRunStatusDto {
     pub stage: ManagerRunStage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harness: Option<ManagerHarnessId>,
+    pub harness: Option<HarnessId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nix: Option<ManagerNixProgressDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -470,7 +393,7 @@ pub struct ManagerAttachmentUploadResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateManagerConversationRequest {
     #[serde(default)]
-    pub harness: Option<ManagerHarnessId>,
+    pub harness: Option<HarnessId>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -490,7 +413,7 @@ pub struct SendManagerMessageRequest {
     #[serde(default)]
     pub attachment_ids: Vec<String>,
     #[serde(default)]
-    pub harness: Option<ManagerHarnessId>,
+    pub harness: Option<HarnessId>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -528,7 +451,7 @@ pub struct ForkManagerContinuationRequest {
     #[serde(flatten)]
     pub kind: ForkManagerContinuationKind,
     #[serde(default)]
-    pub harness: Option<ManagerHarnessId>,
+    pub harness: Option<HarnessId>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -572,16 +495,22 @@ pub struct TransferManagerConversationResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerHarnessDto {
-    pub id: ManagerHarnessId,
-    pub label: String,
-    pub short: String,
+    pub id: HarnessId,
+    pub display_name: String,
+    pub short_label: String,
+    #[serde(default)]
+    pub vendor: Option<String>,
+    pub package_name: String,
+    pub accent_css_var: String,
+    pub nonfree: bool,
+    pub allowed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerModelDto {
     pub id: String,
     pub name: String,
-    pub harness: ManagerHarnessId,
+    pub harness: HarnessId,
     #[serde(default)]
     pub context: Option<String>,
     pub default_effort: ReasoningEffortLevel,
@@ -593,5 +522,5 @@ pub struct ManagerCatalogResponse {
     pub harnesses: Vec<ManagerHarnessDto>,
     pub models: Vec<ManagerModelDto>,
     #[serde(default)]
-    pub discovering_harnesses: Vec<ManagerHarnessId>,
+    pub discovering_harnesses: Vec<HarnessId>,
 }

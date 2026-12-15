@@ -4,12 +4,12 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
+use beamshift_contracts::{HarnessId, InvalidHarnessId};
 use beamshift_registry::{DuplicateRegistration, LayerRegistry, Registry};
 use futures_util::future::join_all;
 
 use crate::descriptor::HarnessDescriptor;
 use crate::driver::{HarnessDriver, HarnessModel};
-use crate::id::{HarnessId, InvalidHarnessId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessLayerError {
@@ -180,7 +180,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use beamshift_contracts::ReasoningEffortLevel;
+    use beamshift_contracts::{HarnessId, InvalidHarnessId, ReasoningEffortLevel};
     use beamshift_registry::Registry;
 
     use crate::descriptor::{
@@ -190,7 +190,6 @@ mod tests {
         BoxFuture, DriverError, HarnessDriver, HarnessModel, SessionStartSpec, StartedSession,
         TurnEventSink,
     };
-    use crate::id::{HarnessId, InvalidHarnessId};
 
     use super::{HarnessLayer, HarnessLayerError};
 
@@ -249,6 +248,7 @@ mod tests {
         mcp_schema_path_prefix: None,
         terminal_entrypoints: &[],
         accent_css_var: "--brand",
+        default_nonfree: false,
         sort_order: 20,
         capabilities: CAPS,
     };
@@ -265,6 +265,7 @@ mod tests {
         mcp_schema_path_prefix: None,
         terminal_entrypoints: &[],
         accent_css_var: "--info",
+        default_nonfree: true,
         sort_order: 10,
         capabilities: CAPS,
     };
@@ -281,6 +282,7 @@ mod tests {
         mcp_schema_path_prefix: None,
         terminal_entrypoints: &[],
         accent_css_var: "--live",
+        default_nonfree: false,
         sort_order: 20,
         capabilities: CAPS,
     };
@@ -297,6 +299,7 @@ mod tests {
         mcp_schema_path_prefix: None,
         terminal_entrypoints: &[],
         accent_css_var: "--brand",
+        default_nonfree: false,
         sort_order: 50,
         capabilities: CAPS,
     };

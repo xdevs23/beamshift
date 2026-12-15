@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    ManagerHarnessId, ProjectWorktreeRecord, RunningVmSummary, ScratchSummary, TabKindWire,
-    TabOwnerWire, TabStateWire, TabSummary, VmCatalogResponse,
+    HarnessId, ProjectWorktreeRecord, RunningVmSummary, ScratchSummary, TabKindWire, TabOwnerWire,
+    TabStateWire, TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 
@@ -61,6 +61,7 @@ pub enum OpenTabAction {
     Launch {
         project_id: String,
         entrypoint: Option<String>,
+        harness: Option<HarnessId>,
         label: String,
         worktree_id: Option<String>,
         branch: Option<String>,
@@ -1330,13 +1331,19 @@ fn VmCatalogGroups(
                     .entrypoints
                     .into_iter()
                     .map(|ep| {
-                        let harness = ManagerHarnessId::from_entrypoint_id(&ep.id);
-                        let is_nonfree = harness.is_some_and(ManagerHarnessId::is_nonfree);
-                        let locked_harness = consent.and_then(|c| c.is_entrypoint_locked(&ep.id));
+                        let harness = ep.harness.clone();
+                        let is_nonfree = harness
+                            .as_ref()
+                            .is_some_and(|id| consent.is_some_and(|c| c.is_nonfree(id)));
+                        let locked_harness = harness.as_ref().and_then(|id| {
+                            consent
+                                .filter(|c| c.is_harness_locked(id))
+                                .map(|_| id.clone())
+                        });
                         let label = ep.label.clone();
                         let ep_opt = is_non_shell_entrypoint(&ep.id).then_some(ep.id);
                         if let (Some(consent_ctx), Some(locked)) = (consent, locked_harness) {
-                            let vendor = locked.vendor();
+                            let vendor = consent_ctx.vendor(&locked);
                             view! {
                                 <button
                                     type="button"
@@ -1348,12 +1355,13 @@ fn VmCatalogGroups(
                                         let action = OpenTabAction::Launch {
                                             project_id: pid,
                                             entrypoint: ep_opt.clone(),
+                                            harness: harness.clone(),
                                             label: label.clone(),
                                             worktree_id: None,
                                             branch: None,
                                         };
                                         consent_ctx.request_unlock(
-                                            locked,
+                                            locked.clone(),
                                             Some(Callback::new(move |()| on_open_tab.run(action.clone()))),
                                         );
                                     }
@@ -1394,6 +1402,7 @@ fn VmCatalogGroups(
                                         on_open_tab.run(OpenTabAction::Launch {
                                             project_id: pid,
                                             entrypoint: ep_opt.clone(),
+                                            harness: harness.clone(),
                                             label: label.clone(),
                                             worktree_id: None,
                                             branch: None,

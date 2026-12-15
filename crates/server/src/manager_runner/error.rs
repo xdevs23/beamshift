@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
-use beamshift_contracts::ManagerHarnessId;
+use beamshift_contracts::HarnessId;
 use beamshift_store::StoreError;
 use tokio::task;
 
@@ -38,8 +38,12 @@ pub enum ManagerRunnerError {
     LoadConsent {
         source: StoreError,
     },
+    UnknownHarness {
+        harness: HarnessId,
+    },
     HarnessConsentRequired {
-        harness: ManagerHarnessId,
+        harness: HarnessId,
+        display_name: String,
     },
     AppendBlocks {
         source: StoreError,
@@ -101,11 +105,19 @@ impl fmt::Display for ManagerRunnerError {
             Self::LoadConsent { source } => {
                 write!(formatter, "Failed to load harness consent state: {source}")
             }
-            Self::HarnessConsentRequired { harness } => {
+            Self::UnknownHarness { harness } => {
                 write!(
                     formatter,
-                    "{} requires consent before running. Enable it in Harness access.",
-                    harness.display_name()
+                    "Harness '{harness}' is not available in this installation.",
+                )
+            }
+            Self::HarnessConsentRequired {
+                harness,
+                display_name,
+            } => {
+                write!(
+                    formatter,
+                    "{display_name} ({harness}) requires consent before running. Enable it in Harness access.",
                 )
             }
             Self::AppendBlocks { source } => {
@@ -152,6 +164,7 @@ impl Error for ManagerRunnerError {
             Self::AcquireVm { source } => Some(source),
             Self::Agentd { source, .. } => Some(source),
             Self::ProjectNotFound
+            | Self::UnknownHarness { .. }
             | Self::HarnessConsentRequired { .. }
             | Self::InvalidPathEncoding { .. }
             | Self::InvalidAttachmentName { .. }

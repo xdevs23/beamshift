@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use beamshift_core::HarnessId;
 use beamshift_core::ledger::{
     ApprovalDecisionKind, BlockKind, CompactionCause, GateOutcome, ReasoningEffort, Role,
     StandingMode, StatusKind,
 };
-use beamshift_core::manager_catalog::CatalogHarness;
 
 use crate::ledger::LedgerError;
 
@@ -133,7 +133,7 @@ const COMPACTION_HANDOFF_PREFIX: &str = "handoff:";
 pub(crate) fn encode_status(kind: &StatusKind) -> (&'static str, Option<String>) {
     match kind {
         StatusKind::Interrupted { detail } => (STATUS_INTERRUPTED, detail.clone()),
-        StatusKind::Compacted { cause } => (STATUS_COMPACTED, encode_compaction_cause(*cause)),
+        StatusKind::Compacted { cause } => (STATUS_COMPACTED, encode_compaction_cause(cause)),
     }
 }
 
@@ -153,7 +153,7 @@ pub(crate) fn decode_status(
     }
 }
 
-fn encode_compaction_cause(cause: CompactionCause) -> Option<String> {
+fn encode_compaction_cause(cause: &CompactionCause) -> Option<String> {
     match cause {
         CompactionCause::Automatic => Some(String::from(COMPACTION_AUTOMATIC)),
         CompactionCause::Manual => Some(String::from(COMPACTION_MANUAL)),
@@ -171,7 +171,7 @@ fn decode_compaction_cause(raw: Option<&str>) -> CompactionCause {
         Some(COMPACTION_MANUAL) => CompactionCause::Manual,
         Some(value) => value
             .strip_prefix(COMPACTION_HANDOFF_PREFIX)
-            .and_then(|harness| harness.parse::<CatalogHarness>().ok())
+            .and_then(|harness| harness.parse::<HarnessId>().ok())
             .map_or(CompactionCause::Unknown, |from_harness| {
                 CompactionCause::Handoff { from_harness }
             }),

@@ -34,9 +34,8 @@ use uuid::Uuid;
 use crate::draft_storage;
 use crate::fs_browse::{self, FsBrowseError};
 use crate::git_repos;
-use crate::harness_consent_api::{
-    InvalidEntrypoint, classify_terminal_entrypoint, ensure_entrypoint_allowed_async,
-};
+use crate::harness_consent_api::ensure_entrypoint_allowed_async;
+use crate::harness_policy::{HarnessPolicy, InvalidEntrypoint};
 use crate::manager_vm::ConversationDirScope;
 use crate::routes::ServerContext;
 use crate::scratch::{self, ProjectRoots, ScratchError};
@@ -582,6 +581,7 @@ pub async fn list_vms(
     Query(query): Query<VmCatalogQuery>,
 ) -> Result<Json<VmCatalogResponse>, ApiError> {
     let store = Arc::clone(&context.store);
+    let harnesses = Arc::clone(&context.harnesses);
     let project_id = query.project_id;
 
     let catalog = task::spawn_blocking(move || -> Result<VmCatalogResponse, ApiError> {
@@ -610,6 +610,7 @@ pub async fn list_vms(
         Ok(vms::discover_catalog(
             allowed_paths.as_deref(),
             &project_roots,
+            &harnesses,
         ))
     })
     .await
@@ -649,8 +650,14 @@ pub async fn open_tab(
             cols,
             rows,
         } => {
-            let (normalized, label) = normalize_entrypoint(entrypoint.as_deref())?;
-            ensure_entrypoint_allowed_async(&context.store, normalized.as_deref()).await?;
+            let (normalized, label) =
+                normalize_entrypoint(&context.harnesses, entrypoint.as_deref())?;
+            ensure_entrypoint_allowed_async(
+                &context.store,
+                &context.harnesses,
+                normalized.as_deref(),
+            )
+            .await?;
             let size = clamp_terminal_size(cols, rows)?;
             let opened = launch_project_tab(
                 context,
@@ -822,8 +829,14 @@ pub async fn open_scratch_tab(
             cols,
             rows,
         } => {
-            let (normalized, label) = normalize_entrypoint(entrypoint.as_deref())?;
-            ensure_entrypoint_allowed_async(&context.store, normalized.as_deref()).await?;
+            let (normalized, label) =
+                normalize_entrypoint(&context.harnesses, entrypoint.as_deref())?;
+            ensure_entrypoint_allowed_async(
+                &context.store,
+                &context.harnesses,
+                normalized.as_deref(),
+            )
+            .await?;
             let size = clamp_terminal_size(cols, rows)?;
             let opened = launch_scratch_tab(context, normalized, label, size).await?;
             Ok(open_tab_response(StatusCode::CREATED, opened))
@@ -1064,8 +1077,12 @@ fn clamp_terminal_size(cols: u16, rows: u16) -> Result<TerminalSize, ApiError> {
         .ok_or_else(|| ApiError::bad_request("invalid_size", "Invalid terminal dimensions."))
 }
 
-fn normalize_entrypoint(raw: Option<&str>) -> Result<(Option<String>, String), ApiError> {
-    if classify_terminal_entrypoint(raw)
+fn normalize_entrypoint(
+    harnesses: &HarnessPolicy,
+    raw: Option<&str>,
+) -> Result<(Option<String>, String), ApiError> {
+    if harnesses
+        .classify_terminal_entrypoint(raw)
         .map_err(InvalidEntrypoint::into_api_error)?
         .is_some()
     {

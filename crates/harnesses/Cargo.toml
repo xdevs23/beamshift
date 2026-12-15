@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "beamshift-harnesses"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+beamshift-registry-build.workspace = true
+
+[dependencies]
+beamshift-harness.workspace = true
+beamshift-harness-agy.workspace = true
+beamshift-harness-cc.workspace = true
+beamshift-harness-pi.workspace = true
+beamshift-registry.workspace = true
+
+[lints]
+workspace = true

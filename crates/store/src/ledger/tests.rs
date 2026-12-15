@@ -10,9 +10,9 @@ use beamshift_core::ledger::{
     ForkContinuation, LedgerStore, NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind,
     StreamId, StreamingDelta, StreamingKind,
 };
-use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_core::{HarnessId, InvalidHarnessId};
 use beamshift_ledger::agency::{queued_state, send_admissible};
 use rusqlite::Connection;
 
@@ -24,6 +24,7 @@ enum LedgerTestError {
     Sqlite(rusqlite::Error),
     Random(getrandom::Error),
     Fmt(std::fmt::Error),
+    InvalidHarnessId(InvalidHarnessId),
     MissingConversation(ConversationId),
 }
 
@@ -35,6 +36,7 @@ impl std::fmt::Debug for LedgerTestError {
             Self::Sqlite(err) => write!(formatter, "sqlite error: {err}"),
             Self::Random(err) => write!(formatter, "random error: {err}"),
             Self::Fmt(err) => write!(formatter, "format error: {err}"),
+            Self::InvalidHarnessId(err) => write!(formatter, "invalid harness id: {err}"),
             Self::MissingConversation(id) => {
                 write!(formatter, "missing conversation {}", id.as_i64())
             }
@@ -69,6 +71,12 @@ impl From<getrandom::Error> for LedgerTestError {
 impl From<std::fmt::Error> for LedgerTestError {
     fn from(err: std::fmt::Error) -> Self {
         Self::Fmt(err)
+    }
+}
+
+impl From<InvalidHarnessId> for LedgerTestError {
+    fn from(err: InvalidHarnessId) -> Self {
+        Self::InvalidHarnessId(err)
     }
 }
 
@@ -186,7 +194,7 @@ fn delete_conversation_removes_rows_blocks_queue_streams_and_session() -> Result
     assert_eq!(tail.stream_id, StreamId::new("stream-1"));
     let session = store.upsert_manager_session(
         conv.id,
-        CatalogHarness::Pi,
+        &HarnessId::parse("pi")?,
         Some(&HarnessSessionId::new("sess-1")),
         Some(&VmId::new("vm-1")),
     )?;
@@ -230,7 +238,7 @@ fn delete_conversation_rejects_wrong_project_and_missing_id() -> Result<(), Ledg
     assert_eq!(ids.len(), 1);
     let session = store.upsert_manager_session(
         conv.id,
-        CatalogHarness::Pi,
+        &HarnessId::parse("pi")?,
         Some(&HarnessSessionId::new("sess-a")),
         None,
     )?;
@@ -459,7 +467,7 @@ fn move_conversation_updates_project_detaches_lineage_and_clears_runtime_state()
     assert_eq!(tail.stream_id, StreamId::new("stream-move"));
     let session = store.upsert_manager_session(
         middle.id,
-        CatalogHarness::Pi,
+        &HarnessId::parse("pi")?,
         Some(&HarnessSessionId::new("sess-move")),
         Some(&VmId::new("vm-move")),
     )?;
@@ -651,7 +659,7 @@ fn fork_conversation_to_project_shares_blocks_and_preserves_source() -> Result<(
     assert_eq!(advance, CursorAdvance::Advanced);
     let session = store.upsert_manager_session(
         conv.id,
-        CatalogHarness::Pi,
+        &HarnessId::parse("pi")?,
         Some(&HarnessSessionId::new("sess-keep")),
         Some(&VmId::new("vm-keep")),
     )?;
@@ -805,13 +813,14 @@ fn compacted_status_round_trips_through_sqlite_spelling() -> Result<(), LedgerTe
         CompactionCause::Automatic,
         CompactionCause::Manual,
         CompactionCause::Handoff {
-            from_harness: CatalogHarness::Cc,
+            from_harness: HarnessId::parse("cc")?,
         },
         CompactionCause::Unknown,
     ];
     let new_blocks: Vec<NewBlock> = causes
         .iter()
-        .map(|&cause| {
+        .cloned()
+        .map(|cause| {
             NewBlock::visible(BlockPayload::Status {
                 kind: StatusKind::Compacted { cause },
             })
@@ -1059,7 +1068,7 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(23));
+    assert_eq!(status.schema_version, SchemaVersion::new(24));
     assert!(status.foreign_keys_enabled);
 
     let conv_id = ConversationId::new(7);

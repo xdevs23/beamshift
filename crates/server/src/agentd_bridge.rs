@@ -17,9 +17,9 @@ use beamshift_agent_protocol::{
     DiscoveredHarness, HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd, StartSessionSpec,
     TurnAttachment,
 };
-use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::ledger::ConversationId;
-use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
 use beamshift_core::manager_session::{HarnessSessionId, TurnId};
 use beamshift_core::terminal::{TabId, TabMeta};
 use beamshift_store::{SqliteStore, StoreError};
@@ -35,7 +35,8 @@ use crate::guest_credentials::{
     CredentialOwner, GuestCredentialsError, GuestCredentialsHandle, GuestService, SweepScope,
     tokens_equal,
 };
-use crate::manager_catalog::{harness_to_catalog, wire_to_effort};
+use crate::harness_policy::HarnessPolicy;
+use crate::manager_catalog::wire_to_effort;
 use crate::routes::ServerContext;
 use crate::vm_files::extract_bearer_token;
 
@@ -877,7 +878,7 @@ impl AgentdBroker {
         &self,
         peer_id: Uuid,
         discovery_id: Uuid,
-        harnesses: Vec<ManagerHarnessId>,
+        harnesses: Vec<HarnessId>,
         cancel: &CancellationToken,
     ) -> Result<(Vec<DiscoveredHarness>, Vec<HarnessDiscoveryError>), AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
@@ -1302,18 +1303,25 @@ async fn serve_agentd_socket(
 
 pub(crate) async fn persist_catalog_updates(
     store: &Arc<SqliteStore>,
+    harnesses: &Arc<HarnessPolicy>,
     discovered: Vec<DiscoveredHarness>,
 ) -> Result<usize, AgentdBridgeError> {
-    let updates = build_catalog_updates(discovered);
+    let updates = build_catalog_updates(harnesses, discovered);
     if updates.is_empty() {
         return Ok(0);
     }
     let store = Arc::clone(store);
+    let harnesses = Arc::clone(harnesses);
     task::spawn_blocking(move || -> Result<usize, AgentdBridgeError> {
         let mut updated_harnesses = 0usize;
         for (harness, models) in updates {
+            let gate = if harnesses.is_nonfree(&harness) {
+                CatalogWriteGate::RequireStoredConsent
+            } else {
+                CatalogWriteGate::Unconditional
+            };
             let persisted = store
-                .replace_harness_models_if_allowed(harness, &models)
+                .replace_harness_models_if_allowed(&harness, gate, &models)
                 .map_err(AgentdBridgeError::Store)?;
             if persisted {
                 updated_harnesses += 1;
@@ -1433,17 +1441,19 @@ async fn read_hello(
 }
 
 fn build_catalog_updates(
+    harnesses: &HarnessPolicy,
     discovered: Vec<DiscoveredHarness>,
-) -> Vec<(CatalogHarness, Vec<CatalogModel>)> {
+) -> Vec<(HarnessId, Vec<CatalogModel>)> {
     let mut updates = Vec::new();
     for harness in discovered {
         if harness.models.is_empty() {
             continue;
         }
-        let Ok(catalog_harness) = harness_to_catalog(harness.id) else {
-            warn!(harness = ?harness.id, "ignoring catalog models for unknown harness");
+        let harness_id = harness.id;
+        if !harnesses.is_registered(&harness_id) {
+            warn!(harness = %harness_id, "ignoring catalog models for unregistered harness");
             continue;
-        };
+        }
         let mut seen_ids = HashSet::new();
         let mut models = Vec::with_capacity(harness.models.len());
         for model in harness.models {
@@ -1451,7 +1461,7 @@ fn build_catalog_updates(
             let name = model.name.trim().to_owned();
             if model_id.is_empty() || name.is_empty() {
                 warn!(
-                    harness = %catalog_harness,
+                    harness = %harness_id,
                     raw_id = %model.id,
                     "skipping discovered catalog model with blank id or name"
                 );
@@ -1459,7 +1469,7 @@ fn build_catalog_updates(
             }
             if !seen_ids.insert(model_id.clone()) {
                 warn!(
-                    harness = %catalog_harness,
+                    harness = %harness_id,
                     %model_id,
                     "skipping duplicate discovered catalog model id"
                 );
@@ -1476,7 +1486,7 @@ fn build_catalog_updates(
                     }
                     Err(_) => {
                         warn!(
-                            harness = %catalog_harness,
+                            harness = %harness_id,
                             %model_id,
                             effort = ?raw_effort,
                             "filtering unrecognized reasoning effort from discovered model"
@@ -1486,7 +1496,7 @@ fn build_catalog_updates(
             }
             let Some(&fallback_effort) = supported_efforts.first() else {
                 warn!(
-                    harness = %catalog_harness,
+                    harness = %harness_id,
                     %model_id,
                     "skipping discovered catalog model without valid supported reasoning efforts"
                 );
@@ -1496,7 +1506,7 @@ fn build_catalog_updates(
                 Ok(effort) if supported_efforts.contains(&effort) => effort,
                 other => {
                     warn!(
-                        harness = %catalog_harness,
+                        harness = %harness_id,
                         %model_id,
                         requested_default = ?model.default_effort,
                         parsed = ?other,
@@ -1507,7 +1517,7 @@ fn build_catalog_updates(
                 }
             };
             models.push(CatalogModel {
-                harness: catalog_harness,
+                harness: harness_id.clone(),
                 id: model_id,
                 name,
                 context: model.context,
@@ -1516,7 +1526,7 @@ fn build_catalog_updates(
             });
         }
         if !models.is_empty() {
-            updates.push((catalog_harness, models));
+            updates.push((harness_id, models));
         }
     }
     updates

@@ -1249,12 +1249,14 @@ fn build_open_tab_callback(open_session: Callback<SessionRequest>) -> Callback<O
             OpenTabAction::Launch {
                 project_id,
                 entrypoint,
+                harness,
                 label,
                 worktree_id,
                 branch,
             } => SessionRequest::LaunchVm {
                 owner: sessions::SessionOwner::Project(project_id),
                 entrypoint,
+                harness,
                 label,
                 worktree_id,
                 branch,

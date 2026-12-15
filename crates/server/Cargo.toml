@@ -24,6 +24,8 @@ beamshift-contracts.workspace = true
 beamshift-core.workspace = true
 beamshift-daemon-protocol.workspace = true
 beamshift-guest-wire.workspace = true
+beamshift-harness.workspace = true
+beamshift-harnesses.workspace = true
 beamshift-host-memory.workspace = true
 beamshift-http-range.workspace = true
 beamshift-isolated-vm.workspace = true
@@ -52,6 +54,7 @@ uuid = { workspace = true, features = ["v4"] }
 x509-parser.workspace = true
 
 [dev-dependencies]
+beamshift-registry.workspace = true
 tokio-tungstenite = { workspace = true, features = ["connect", "handshake"] }
 
 [lints]

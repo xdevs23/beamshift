@@ -753,4 +753,49 @@ pub const MIGRATIONS: &[Migration] = &[
         DROP TABLE _task_comments_body_backup;",
         disables_foreign_keys: true,
     },
+    Migration {
+        version: SchemaVersion::new(24),
+        name: "open_harness_id_constraints",
+        sql: "CREATE TABLE manager_catalog_models_next (
+            harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
+            model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
+            name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+            context TEXT CHECK (context IS NULL OR length(trim(context)) > 0),
+            default_effort TEXT NOT NULL CHECK (default_effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum')),
+            sort_order INTEGER NOT NULL CHECK (sort_order >= 0),
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (harness, model_id)
+        ) STRICT;
+        INSERT INTO manager_catalog_models_next
+            (harness, model_id, name, context, default_effort, sort_order, updated_at)
+        SELECT harness, model_id, name, context, default_effort, sort_order, updated_at
+        FROM manager_catalog_models;
+        DROP TABLE manager_catalog_models;
+        ALTER TABLE manager_catalog_models_next RENAME TO manager_catalog_models;
+        CREATE INDEX idx_manager_catalog_models_order ON manager_catalog_models(harness, sort_order, model_id);
+        CREATE TABLE manager_sessions_next (
+            conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+            harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
+            harness_session_id TEXT CHECK (harness_session_id IS NULL OR length(trim(harness_session_id)) > 0),
+            vm_id TEXT CHECK (vm_id IS NULL OR length(trim(vm_id)) > 0),
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        INSERT INTO manager_sessions_next
+            (conversation_id, harness, harness_session_id, vm_id, updated_at)
+        SELECT conversation_id, harness, harness_session_id, vm_id, updated_at
+        FROM manager_sessions;
+        DROP TABLE manager_sessions;
+        ALTER TABLE manager_sessions_next RENAME TO manager_sessions;
+        CREATE TABLE harness_consent_next (
+            harness TEXT PRIMARY KEY CHECK (length(trim(harness)) > 0),
+            allowed INTEGER NOT NULL CHECK (allowed IN (0, 1)),
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        INSERT INTO harness_consent_next (harness, allowed, updated_at)
+        SELECT harness, allowed, updated_at
+        FROM harness_consent;
+        DROP TABLE harness_consent;
+        ALTER TABLE harness_consent_next RENAME TO harness_consent;",
+        disables_foreign_keys: true,
+    },
 ];

@@ -1,30 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use beamshift_contracts::{
-    HarnessConsentEntryDto, HarnessConsentResponse, ManagerHarnessId, SetHarnessConsentRequest,
-};
-use beamshift_core::harness_consent::{HarnessConsentRecord, HarnessConsentStore};
-use beamshift_core::manager_catalog::CatalogHarness;
-use beamshift_store::{SqliteStore, StoreError};
+use beamshift_contracts::{HarnessConsentResponse, HarnessId, SetHarnessConsentRequest};
+use beamshift_store::SqliteStore;
 use tokio::task;
 
 use crate::api::ApiError;
-use crate::manager_catalog::{catalog_to_harness, harness_to_catalog};
+use crate::harness_policy::{ConsentPolicyError, HarnessPolicy, InvalidEntrypoint};
 use crate::routes::ServerContext;
 
 pub async fn list_consents(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<HarnessConsentResponse>, ApiError> {
-    let records = run_storage(&context.store, |store| {
-        store.list_harness_consents().map_err(ApiError::from_store)
+    let harnesses = Arc::clone(&context.harnesses);
+    let entries = run_storage(&context.store, move |store| {
+        harnesses.list_consents(store).map_err(ApiError::from_store)
     })
     .await?;
-    Ok(Json(build_consent_response(records)))
+    Ok(Json(HarnessConsentResponse { harnesses: entries }))
 }
 
 pub async fn set_consent(
@@ -32,24 +28,22 @@ pub async fn set_consent(
     Path(raw_harness): Path<String>,
     Json(payload): Json<SetHarnessConsentRequest>,
 ) -> Result<Json<HarnessConsentResponse>, ApiError> {
-    let harness = CatalogHarness::from_str(raw_harness.trim())
+    let harness = HarnessId::parse(raw_harness.trim())
         .map_err(|_| ApiError::bad_request("unknown_harness", "Unknown harness."))?;
-    let (newly_allowed, records) = run_storage(&context.store, move |store| {
-        let newly_allowed = store
-            .set_harness_consent(harness, payload.allowed)
-            .map_err(map_consent_store_error)?;
-        let records = store
-            .list_harness_consents()
-            .map_err(ApiError::from_store)?;
-        Ok((newly_allowed, records))
+    let harnesses = Arc::clone(&context.harnesses);
+    let target = harness.clone();
+    let (newly_allowed, entries) = run_storage(&context.store, move |store| {
+        harnesses
+            .set_consent(store, &target, payload.allowed)
+            .map_err(map_consent_policy_error)
     })
     .await?;
 
     if newly_allowed {
-        let allowed_harnesses = records
+        let allowed_harnesses = entries
             .iter()
-            .filter(|record| record.allowed)
-            .map(|record| record.harness)
+            .filter(|entry| entry.allowed)
+            .map(|entry| entry.harness.clone())
             .collect();
         context
             .manager_vms
@@ -57,93 +51,68 @@ pub async fn set_consent(
     } else if !payload.allowed {
         context
             .manager_vms
-            .cancel_discoveries_with_harness(harness)
+            .cancel_discoveries_with_harness(&harness)
             .await;
         context
             .manager_runner
-            .cancel_turns_for_harness(harness)
+            .cancel_turns_for_harness(&harness)
             .await;
     }
-    Ok(Json(build_consent_response(records)))
+    Ok(Json(HarnessConsentResponse { harnesses: entries }))
 }
 
 pub async fn revoke_nonfree(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<HarnessConsentResponse>, ApiError> {
-    let records = run_storage(&context.store, |store| {
-        store
-            .revoke_all_nonfree_harnesses()
-            .map_err(ApiError::from_store)?;
-        store.list_harness_consents().map_err(ApiError::from_store)
+    let harnesses = Arc::clone(&context.harnesses);
+    let entries = run_storage(&context.store, move |store| {
+        harnesses
+            .revoke_all_nonfree(store)
+            .map_err(ApiError::from_store)
     })
     .await?;
 
     context.manager_vms.cancel_nonfree_discoveries().await;
     context.manager_runner.cancel_turns_for_nonfree().await;
-    Ok(Json(build_consent_response(records)))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InvalidEntrypoint {
-    raw: String,
-}
-
-impl InvalidEntrypoint {
-    pub(crate) fn into_api_error(self) -> ApiError {
-        ApiError::bad_request(
-            "unknown_entrypoint",
-            format!("Unsupported entrypoint: {}.", self.raw),
-        )
-    }
-}
-
-pub(crate) fn classify_terminal_entrypoint(
-    raw: Option<&str>,
-) -> Result<Option<ManagerHarnessId>, InvalidEntrypoint> {
-    match raw.map(str::trim) {
-        None | Some("" | "shell") => Ok(None),
-        Some(trimmed) => ManagerHarnessId::from_entrypoint_id(trimmed)
-            .map(Some)
-            .ok_or_else(|| InvalidEntrypoint {
-                raw: trimmed.to_owned(),
-            }),
-    }
+    Ok(Json(HarnessConsentResponse { harnesses: entries }))
 }
 
 pub(crate) async fn ensure_entrypoint_allowed_async(
     store: &Arc<SqliteStore>,
+    harnesses: &Arc<HarnessPolicy>,
     entrypoint: Option<&str>,
 ) -> Result<(), ApiError> {
+    let harnesses = Arc::clone(harnesses);
     let owned = entrypoint.map(str::to_owned);
     run_storage(store, move |s| {
-        ensure_entrypoint_allowed(s, owned.as_deref())
+        ensure_entrypoint_allowed(s, &harnesses, owned.as_deref())
     })
     .await
 }
 
 pub(crate) fn ensure_entrypoint_allowed(
     store: &SqliteStore,
+    harnesses: &HarnessPolicy,
     entrypoint: Option<&str>,
 ) -> Result<(), ApiError> {
-    let Some(harness) =
-        classify_terminal_entrypoint(entrypoint).map_err(InvalidEntrypoint::into_api_error)?
+    let Some(harness) = harnesses
+        .classify_terminal_entrypoint(entrypoint)
+        .map_err(InvalidEntrypoint::into_api_error)?
     else {
         return Ok(());
     };
-    if !harness.is_nonfree() {
+    if !harnesses.is_nonfree(&harness) {
         return Ok(());
     }
-    let catalog_harness = harness_to_catalog(harness)
-        .map_err(|_| ApiError::bad_request("unknown_harness", "Unknown harness."))?;
-    let allowed = store
-        .is_harness_allowed(catalog_harness)
+    let allowed = harnesses
+        .is_harness_allowed(store, &harness)
         .map_err(ApiError::from_store)?;
     if !allowed {
         return Err(ApiError::forbidden(
             "harness_consent_required",
             format!(
                 "{} requires consent before launching",
-                harness.display_name()
+                harnesses.display_name(&harness)
             ),
         ));
     }
@@ -161,55 +130,102 @@ where
         .map_err(|_| ApiError::internal("storage task failed"))?
 }
 
-fn map_consent_store_error(err: StoreError) -> ApiError {
+fn map_consent_policy_error(err: ConsentPolicyError) -> ApiError {
     match err {
-        StoreError::HarnessCannotBeDisabled { harness } => ApiError::bad_request(
+        ConsentPolicyError::UnknownHarness => {
+            ApiError::bad_request("unknown_harness", "Unknown harness.")
+        }
+        ConsentPolicyError::CannotDisableFreeHarness { display_name } => ApiError::bad_request(
             "harness_always_allowed",
-            format!(
-                "{} cannot be disabled.",
-                catalog_to_harness(harness).display_name()
-            ),
+            format!("{display_name} cannot be disabled."),
         ),
-        other => ApiError::from_store(other),
+        ConsentPolicyError::Store(source) => ApiError::from_store(source),
     }
-}
-
-fn build_consent_response(records: Vec<HarnessConsentRecord>) -> HarnessConsentResponse {
-    let harnesses = records
-        .into_iter()
-        .map(|record| {
-            let id = catalog_to_harness(record.harness);
-            HarnessConsentEntryDto {
-                harness: id,
-                allowed: record.allowed,
-                nonfree: id.is_nonfree(),
-                display_name: id.display_name().to_owned(),
-                vendor: id.vendor().map(str::to_owned),
-                package_name: id.package_name().to_owned(),
-                updated_at: record.updated_at,
-            }
-        })
-        .collect();
-    HarnessConsentResponse { harnesses }
 }
 
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::fmt;
     use std::fs;
     use std::path::PathBuf;
 
+    use std::sync::Arc;
+
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
-    use beamshift_contracts::ManagerHarnessId;
-    use beamshift_core::harness_consent::HarnessConsentStore;
-    use beamshift_core::manager_catalog::CatalogHarness;
-    use beamshift_store::SqliteStore;
+    use beamshift_contracts::{HarnessId, InvalidHarnessId};
+    use beamshift_harness::HarnessLayerError;
+    use beamshift_store::{SqliteStore, StoreError};
     use uuid::Uuid;
 
-    use super::{build_consent_response, ensure_entrypoint_allowed};
+    use super::ensure_entrypoint_allowed;
+    use crate::harness_policy::test_support::test_harness_policy;
+    use crate::harness_policy::{ConsentPolicyError, HarnessManifest, HarnessPolicy};
     use crate::manager_api::{ManagerApiError, ensure_manager_harness_allowed};
-    use crate::manager_catalog::catalog_to_harness;
+
+    #[derive(Debug)]
+    enum ConsentApiTestError {
+        Io(std::io::Error),
+        Store(StoreError),
+        Policy(ConsentPolicyError),
+        Layer(HarnessLayerError),
+        InvalidId(InvalidHarnessId),
+    }
+
+    impl fmt::Display for ConsentApiTestError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Io(err) => err.fmt(formatter),
+                Self::Store(err) => err.fmt(formatter),
+                Self::Policy(err) => err.fmt(formatter),
+                Self::Layer(err) => err.fmt(formatter),
+                Self::InvalidId(err) => err.fmt(formatter),
+            }
+        }
+    }
+
+    impl Error for ConsentApiTestError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            match self {
+                Self::Io(err) => Some(err),
+                Self::Store(err) => Some(err),
+                Self::Policy(err) => Some(err),
+                Self::Layer(err) => Some(err),
+                Self::InvalidId(err) => Some(err),
+            }
+        }
+    }
+
+    impl From<std::io::Error> for ConsentApiTestError {
+        fn from(err: std::io::Error) -> Self {
+            Self::Io(err)
+        }
+    }
+
+    impl From<StoreError> for ConsentApiTestError {
+        fn from(err: StoreError) -> Self {
+            Self::Store(err)
+        }
+    }
+
+    impl From<ConsentPolicyError> for ConsentApiTestError {
+        fn from(err: ConsentPolicyError) -> Self {
+            Self::Policy(err)
+        }
+    }
+
+    impl From<HarnessLayerError> for ConsentApiTestError {
+        fn from(err: HarnessLayerError) -> Self {
+            Self::Layer(err)
+        }
+    }
+
+    impl From<InvalidHarnessId> for ConsentApiTestError {
+        fn from(err: InvalidHarnessId) -> Self {
+            Self::InvalidId(err)
+        }
+    }
 
     struct TempDirGuard {
         path: PathBuf,
@@ -236,41 +252,84 @@ mod tests {
     }
 
     #[test]
+    fn cold_start_consents_and_entrypoints_derive_from_registered_descriptors()
+    -> Result<(), ConsentApiTestError> {
+        let dir = TempDirGuard::new("beamshift-consent-cold-start")?;
+        let store = SqliteStore::open(&dir.path)?;
+        let layer = Arc::new(beamshift_harnesses::load_harness_layer()?);
+        let descriptors = layer.descriptors();
+        let policy = HarnessPolicy::with_manifest(layer, HarnessManifest::default());
+
+        let consents = policy.list_consents(&store)?;
+        let descriptor_ids: Vec<&str> = descriptors.iter().map(|desc| desc.id).collect();
+        let consent_ids: Vec<&str> = consents
+            .iter()
+            .map(|entry| entry.harness.as_str())
+            .collect();
+        assert_eq!(consent_ids, descriptor_ids);
+        assert!(!consents.is_empty());
+
+        let entrypoints = policy.terminal_entrypoints();
+        assert_eq!(
+            entrypoints.last().map(|ep| (ep.id.as_str(), &ep.harness)),
+            Some(("shell", &None))
+        );
+        let expected_ep_count: usize = descriptors
+            .iter()
+            .map(|desc| desc.terminal_entrypoints.len())
+            .sum::<usize>()
+            + 1;
+        assert_eq!(entrypoints.len(), expected_ep_count);
+        for ep in &entrypoints[..entrypoints.len() - 1] {
+            assert!(
+                ep.harness
+                    .as_ref()
+                    .is_some_and(|id| policy.is_registered(id))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unconsented_nonfree_harnesses_are_omitted_from_discovery_and_rejected_by_manager_and_launcher()
-    -> Result<(), Box<dyn Error>> {
+    -> Result<(), ConsentApiTestError> {
         let dir = TempDirGuard::new("beamshift-consent-enforcement")?;
         let store = SqliteStore::open(&dir.path)?;
+        let policy = test_harness_policy()?;
 
-        let allowed = store.allowed_harnesses()?;
-        let discovery_targets: Vec<ManagerHarnessId> =
-            allowed.iter().copied().map(catalog_to_harness).collect();
-        assert_eq!(discovery_targets, vec![ManagerHarnessId::Pi]);
+        let pi = HarnessId::parse("pi")?;
+        let cc = HarnessId::parse("cc")?;
+        let agy = HarnessId::parse("agy")?;
 
-        assert!(ensure_manager_harness_allowed(&allowed, ManagerHarnessId::Pi).is_ok());
-        for blocked in [ManagerHarnessId::Cc, ManagerHarnessId::Agy] {
-            let err = ensure_manager_harness_allowed(&allowed, blocked);
+        let allowed = policy.allowed_harnesses(&store)?;
+        assert_eq!(allowed, vec![pi.clone()]);
+
+        assert!(ensure_manager_harness_allowed(&policy, &allowed, &pi).is_ok());
+        for blocked in [&cc, &agy] {
+            let err = ensure_manager_harness_allowed(&policy, &allowed, blocked);
             assert!(matches!(
                 err,
-                Err(ManagerApiError::HarnessConsentRequired { harness }) if harness == blocked
+                Err(ManagerApiError::HarnessConsentRequired { ref harness, ref display_name })
+                    if harness == blocked && display_name == policy.display_name(blocked)
             ));
             if let Err(api_err) = err {
                 assert_eq!(api_err.into_response().status(), StatusCode::FORBIDDEN);
             }
         }
 
-        assert!(ensure_entrypoint_allowed(&store, None).is_ok());
-        assert!(ensure_entrypoint_allowed(&store, Some("")).is_ok());
-        assert!(ensure_entrypoint_allowed(&store, Some("shell")).is_ok());
-        assert!(ensure_entrypoint_allowed(&store, Some("pi")).is_ok());
+        assert!(ensure_entrypoint_allowed(&store, &policy, None).is_ok());
+        assert!(ensure_entrypoint_allowed(&store, &policy, Some("")).is_ok());
+        assert!(ensure_entrypoint_allowed(&store, &policy, Some("shell")).is_ok());
+        assert!(ensure_entrypoint_allowed(&store, &policy, Some("pi")).is_ok());
         for blocked_ep in ["cc", "10x", "agy"] {
-            let err = ensure_entrypoint_allowed(&store, Some(blocked_ep));
+            let err = ensure_entrypoint_allowed(&store, &policy, Some(blocked_ep));
             assert!(err.is_err());
             if let Err(api_err) = err {
                 assert_eq!(api_err.into_response().status(), StatusCode::FORBIDDEN);
             }
         }
         for unknown_ep in ["bash", "bogus"] {
-            let err = ensure_entrypoint_allowed(&store, Some(unknown_ep));
+            let err = ensure_entrypoint_allowed(&store, &policy, Some(unknown_ep));
             assert!(err.is_err());
             if let Err(api_err) = err {
                 assert_eq!(api_err.into_response().status(), StatusCode::BAD_REQUEST);
@@ -280,39 +339,50 @@ mod tests {
     }
 
     #[test]
-    fn unlock_persists_across_reopen_and_revoke_blocks_again() -> Result<(), Box<dyn Error>> {
+    fn unlock_persists_across_reopen_and_revoke_blocks_again() -> Result<(), ConsentApiTestError> {
         let dir = TempDirGuard::new("beamshift-consent-lifecycle")?;
+        let policy = test_harness_policy()?;
+        let pi = HarnessId::parse("pi")?;
+        let cc = HarnessId::parse("cc")?;
+        let agy = HarnessId::parse("agy")?;
+
         {
             let store = SqliteStore::open(&dir.path)?;
-            assert!(store.set_harness_consent(CatalogHarness::Cc, true)?);
+            let (newly_allowed, _) = policy.set_consent(&store, &cc, true)?;
+            assert!(newly_allowed);
+            assert!(matches!(
+                policy.set_consent(&store, &pi, false),
+                Err(ConsentPolicyError::CannotDisableFreeHarness { .. })
+            ));
         }
 
         let reopened = SqliteStore::open(&dir.path)?;
-        let allowed = reopened.allowed_harnesses()?;
-        assert_eq!(allowed, vec![CatalogHarness::Pi, CatalogHarness::Cc]);
-        assert!(ensure_manager_harness_allowed(&allowed, ManagerHarnessId::Cc).is_ok());
-        assert!(ensure_entrypoint_allowed(&reopened, Some("cc")).is_ok());
-        assert!(ensure_entrypoint_allowed(&reopened, Some("10x")).is_ok());
-        assert!(ensure_entrypoint_allowed(&reopened, Some("agy")).is_err());
+        let allowed = policy.allowed_harnesses(&reopened)?;
+        assert_eq!(allowed, vec![pi.clone(), cc.clone()]);
+        assert!(ensure_manager_harness_allowed(&policy, &allowed, &cc).is_ok());
+        assert!(ensure_entrypoint_allowed(&reopened, &policy, Some("cc")).is_ok());
+        assert!(ensure_entrypoint_allowed(&reopened, &policy, Some("10x")).is_ok());
+        assert!(ensure_entrypoint_allowed(&reopened, &policy, Some("agy")).is_err());
 
-        let response = build_consent_response(reopened.list_harness_consents()?);
-        assert_eq!(response.harnesses.len(), 3);
-        assert_eq!(response.harnesses[0].harness, ManagerHarnessId::Pi);
-        assert!(response.harnesses[0].allowed);
-        assert!(!response.harnesses[0].nonfree);
-        assert_eq!(response.harnesses[1].harness, ManagerHarnessId::Cc);
-        assert!(response.harnesses[1].allowed);
-        assert!(response.harnesses[1].nonfree);
-        assert_eq!(response.harnesses[2].harness, ManagerHarnessId::Agy);
-        assert!(!response.harnesses[2].allowed);
-        assert!(response.harnesses[2].nonfree);
+        let entries = policy.list_consents(&reopened)?;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].harness, pi);
+        assert!(entries[0].allowed);
+        assert!(!entries[0].nonfree);
+        assert_eq!(entries[1].harness, cc);
+        assert!(entries[1].allowed);
+        assert!(entries[1].nonfree);
+        assert_eq!(entries[2].harness, agy);
+        assert!(!entries[2].allowed);
+        assert!(entries[2].nonfree);
 
-        reopened.revoke_all_nonfree_harnesses()?;
-        let after_revoke = reopened.allowed_harnesses()?;
-        assert_eq!(after_revoke, vec![CatalogHarness::Pi]);
-        assert!(ensure_manager_harness_allowed(&after_revoke, ManagerHarnessId::Cc).is_err());
-        assert!(ensure_entrypoint_allowed(&reopened, Some("cc")).is_err());
-        assert!(ensure_entrypoint_allowed(&reopened, Some("10x")).is_err());
+        let after_revoke_entries = policy.revoke_all_nonfree(&reopened)?;
+        assert!(!after_revoke_entries[1].allowed);
+        let after_revoke = policy.allowed_harnesses(&reopened)?;
+        assert_eq!(after_revoke, vec![pi]);
+        assert!(ensure_manager_harness_allowed(&policy, &after_revoke, &cc).is_err());
+        assert!(ensure_entrypoint_allowed(&reopened, &policy, Some("cc")).is_err());
+        assert!(ensure_entrypoint_allowed(&reopened, &policy, Some("10x")).is_err());
         Ok(())
     }
 }

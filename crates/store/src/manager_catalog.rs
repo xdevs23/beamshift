@@ -2,8 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use beamshift_core::HarnessId;
 use beamshift_core::ledger::ReasoningEffort;
-use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
 use rusqlite::{Transaction, params};
 use tracing::debug;
 
@@ -20,16 +21,20 @@ impl ManagerCatalogStore for SqliteStore {
 
     fn replace_harness_models_if_allowed(
         &self,
-        harness: CatalogHarness,
+        harness: &HarnessId,
+        gate: CatalogWriteGate,
         models: &[CatalogModel],
     ) -> Result<bool, Self::Error> {
+        let harness = harness.clone();
         let models = models.to_vec();
         let now = unix_millis_now()?;
         self.transact(move |tx| {
-            if !crate::harness_consent::is_harness_allowed_tx(tx, harness)? {
+            if gate == CatalogWriteGate::RequireStoredConsent
+                && !crate::harness_consent::is_stored_harness_allowed_tx(tx, &harness)?
+            {
                 return Ok(false);
             }
-            replace_harness_models_tx(tx, harness, &models, now)?;
+            replace_harness_models_tx(tx, &harness, &models, now)?;
             Ok(true)
         })
     }
@@ -76,13 +81,10 @@ fn query_catalog_models(tx: &Transaction<'_>) -> Result<Vec<CatalogModel>, Store
             operation: "read catalog model row",
             source,
         })?;
-        let harness: CatalogHarness = raw
-            .harness
-            .parse()
-            .map_err(StoredValueError::CatalogHarness)?;
+        let harness: HarnessId = raw.harness.parse().map_err(StoredValueError::HarnessId)?;
         let default_effort = ReasoningEffort::parse_stored(&raw.default_effort)?;
         let supported_efforts = efforts
-            .remove(&(harness, raw.id.clone()))
+            .remove(&(harness.clone(), raw.id.clone()))
             .unwrap_or_default();
         models.push(CatalogModel {
             harness,
@@ -98,7 +100,7 @@ fn query_catalog_models(tx: &Transaction<'_>) -> Result<Vec<CatalogModel>, Store
 
 fn query_model_efforts(
     tx: &Transaction<'_>,
-) -> Result<HashMap<(CatalogHarness, String), Vec<ReasoningEffort>>, StoreError> {
+) -> Result<HashMap<(HarnessId, String), Vec<ReasoningEffort>>, StoreError> {
     let mut stmt = tx
         .prepare(
             "SELECT harness, model_id, effort
@@ -122,15 +124,13 @@ fn query_model_efforts(
             source,
         })?;
 
-    let mut grouped: HashMap<(CatalogHarness, String), Vec<ReasoningEffort>> = HashMap::new();
+    let mut grouped: HashMap<(HarnessId, String), Vec<ReasoningEffort>> = HashMap::new();
     for row in rows {
         let (raw_harness, model_id, raw_effort) = row.map_err(|source| StoreError::Query {
             operation: "read catalog model effort row",
             source,
         })?;
-        let harness: CatalogHarness = raw_harness
-            .parse()
-            .map_err(StoredValueError::CatalogHarness)?;
+        let harness: HarnessId = raw_harness.parse().map_err(StoredValueError::HarnessId)?;
         let effort = ReasoningEffort::parse_stored(&raw_effort)?;
         grouped.entry((harness, model_id)).or_default().push(effort);
     }
@@ -139,7 +139,7 @@ fn query_model_efforts(
 
 fn replace_harness_models_tx(
     tx: &Transaction<'_>,
-    harness: CatalogHarness,
+    harness: &HarnessId,
     models: &[CatalogModel],
     now: i64,
 ) -> Result<(), StoreError> {
@@ -219,40 +219,43 @@ fn replace_harness_models_tx(
 }
 
 fn validate_catalog_model<'a>(
-    harness: CatalogHarness,
+    harness: &HarnessId,
     model: &'a CatalogModel,
     seen_models: &mut HashSet<String>,
 ) -> Result<(&'a str, &'a str), StoreError> {
     let model_id = model.id.trim();
     let name = model.name.trim();
-    if model.harness != harness {
+    if model.harness != *harness {
         return Err(CatalogStoreError::HarnessMismatch {
-            expected: harness,
-            actual: model.harness,
+            expected: harness.clone(),
+            actual: model.harness.clone(),
             model_id: model_id.to_owned(),
         }
         .into());
     }
     if model_id.is_empty() {
-        return Err(CatalogStoreError::BlankModelId { harness }.into());
+        return Err(CatalogStoreError::BlankModelId {
+            harness: harness.clone(),
+        }
+        .into());
     }
     if name.is_empty() {
         return Err(CatalogStoreError::BlankModelName {
-            harness,
+            harness: harness.clone(),
             model_id: model_id.to_owned(),
         }
         .into());
     }
     if !seen_models.insert(model_id.to_owned()) {
         return Err(CatalogStoreError::DuplicateModelId {
-            harness,
+            harness: harness.clone(),
             model_id: model_id.to_owned(),
         }
         .into());
     }
     if model.supported_efforts.is_empty() {
         return Err(CatalogStoreError::EmptySupportedEfforts {
-            harness,
+            harness: harness.clone(),
             model_id: model_id.to_owned(),
         }
         .into());

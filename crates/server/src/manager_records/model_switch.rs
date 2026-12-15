@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason, ManagerHarnessId, ManagerRole,
+    HarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason, ManagerRole,
 };
 use beamshift_core::ledger::BlockId;
 use beamshift_core::manager_catalog::CatalogModel;
@@ -105,17 +105,20 @@ impl ModelSwitchTracker {
         self.handoff_fold_index = if changed {
             let (from_harness, from_model) = match &self.committed {
                 Some(prev) => (
-                    Some(prev.harness),
+                    Some(prev.harness.clone()),
                     Some(resolve_model_display_name(
                         catalog_models,
-                        prev.harness,
+                        &prev.harness,
                         &prev.model,
                     )),
                 ),
                 None => (None, None),
             };
-            let to_model =
-                resolve_model_display_name(catalog_models, next.config.harness, &next.config.model);
+            let to_model = resolve_model_display_name(
+                catalog_models,
+                &next.config.harness,
+                &next.config.model,
+            );
             let index = out.len();
             out.push(ManagerBlockDto {
                 id: next.block_id.as_i64(),
@@ -123,7 +126,7 @@ impl ModelSwitchTracker {
                 payload: ManagerBlockPayloadDto::ModelSwitch {
                     from_harness,
                     from_model,
-                    to_harness: next.config.harness,
+                    to_harness: next.config.harness.clone(),
                     to_model,
                     compacted: false,
                 },
@@ -138,7 +141,7 @@ impl ModelSwitchTracker {
 
 fn resolve_model_display_name(
     catalog_models: &[CatalogModel],
-    harness: ManagerHarnessId,
+    harness: &HarnessId,
     model_id: &str,
 ) -> String {
     find_model(catalog_models, Some(harness), model_id)
@@ -151,12 +154,14 @@ fn resolve_model_display_name(
 
 #[cfg(test)]
 mod tests {
-    use beamshift_contracts::{ManagerBlockPayloadDto, ManagerCompactionReason, ManagerHarnessId};
+    use beamshift_contracts::{
+        HarnessId, InvalidHarnessId, ManagerBlockPayloadDto, ManagerCompactionReason,
+    };
     use beamshift_core::ledger::{
         Block, BlockId, BlockPayload, CompactionCause, ReasoningEffort, RenderVersion, Role,
         StatusKind,
     };
-    use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel};
+    use beamshift_core::manager_catalog::CatalogModel;
 
     use crate::manager_records::blocks_to_dtos;
 
@@ -187,9 +192,9 @@ mod tests {
         }
     }
 
-    fn make_catalog_model(harness: CatalogHarness, id: &str, name: &str) -> CatalogModel {
+    fn make_catalog_model(harness: &HarnessId, id: &str, name: &str) -> CatalogModel {
         CatalogModel {
-            harness,
+            harness: harness.clone(),
             id: id.to_owned(),
             name: name.to_owned(),
             context: None,
@@ -219,11 +224,15 @@ mod tests {
     }
 
     #[test]
-    fn blocks_to_dtos_projects_model_switches_folds_handoff_and_keeps_standalone_compactions() {
+    fn blocks_to_dtos_projects_model_switches_folds_handoff_and_keeps_standalone_compactions()
+    -> Result<(), InvalidHarnessId> {
+        let cc = HarnessId::parse("cc")?;
+        let agy = HarnessId::parse("agy")?;
+        let pi = HarnessId::parse("pi")?;
         let catalog = vec![
-            make_catalog_model(CatalogHarness::Cc, "alpha-model", "Alpha Pro"),
-            make_catalog_model(CatalogHarness::Agy, "beta-model", "Beta Fast"),
-            make_catalog_model(CatalogHarness::Pi, "provider/gamma-model", "Gamma Coder"),
+            make_catalog_model(&cc, "alpha-model", "Alpha Pro"),
+            make_catalog_model(&agy, "beta-model", "Beta Fast"),
+            make_catalog_model(&pi, "provider/gamma-model", "Gamma Coder"),
         ];
         let blocks = vec![
             make_hidden_config(1, "cc", "alpha-model", ReasoningEffort::Medium),
@@ -238,7 +247,7 @@ mod tests {
             make_compacted(
                 10,
                 CompactionCause::Handoff {
-                    from_harness: CatalogHarness::Cc,
+                    from_harness: cc.clone(),
                 },
             ),
             make_text(11, Role::Assistant, "continued"),
@@ -247,7 +256,7 @@ mod tests {
             make_hidden_config(14, "agy", "unlisted-model", ReasoningEffort::High),
         ];
 
-        let dtos = blocks_to_dtos(blocks, &catalog, false);
+        let dtos = blocks_to_dtos(blocks, &catalog, &[], false);
         assert_eq!(dtos.len(), 9);
         assert_eq!(
             dtos.iter().map(|dto| dto.id).collect::<Vec<_>>(),
@@ -256,9 +265,9 @@ mod tests {
         assert_eq!(
             dtos[3].payload,
             ManagerBlockPayloadDto::ModelSwitch {
-                from_harness: Some(ManagerHarnessId::Cc),
+                from_harness: Some(cc),
                 from_model: Some(String::from("Alpha Pro")),
-                to_harness: ManagerHarnessId::Pi,
+                to_harness: pi.clone(),
                 to_model: String::from("Gamma Coder"),
                 compacted: true,
             }
@@ -278,20 +287,24 @@ mod tests {
         assert_eq!(
             dtos[8].payload,
             ManagerBlockPayloadDto::ModelSwitch {
-                from_harness: Some(ManagerHarnessId::Pi),
+                from_harness: Some(pi),
                 from_model: Some(String::from("Gamma Coder")),
-                to_harness: ManagerHarnessId::Agy,
+                to_harness: agy,
                 to_model: String::from("unlisted-model"),
                 compacted: false,
             }
         );
+        Ok(())
     }
 
     #[test]
-    fn mid_turn_config_change_does_not_split_in_flight_assistant_reply() {
+    fn mid_turn_config_change_does_not_split_in_flight_assistant_reply()
+    -> Result<(), InvalidHarnessId> {
+        let cc = HarnessId::parse("cc")?;
+        let agy = HarnessId::parse("agy")?;
         let catalog = vec![
-            make_catalog_model(CatalogHarness::Cc, "alpha-model", "Alpha Pro"),
-            make_catalog_model(CatalogHarness::Agy, "beta-model", "Beta Fast"),
+            make_catalog_model(&cc, "alpha-model", "Alpha Pro"),
+            make_catalog_model(&agy, "beta-model", "Beta Fast"),
         ];
         let in_flight_blocks = vec![
             make_hidden_config(1, "cc", "alpha-model", ReasoningEffort::High),
@@ -318,13 +331,13 @@ mod tests {
             make_text(6, Role::Assistant, "done reading"),
         ];
 
-        let running_dtos = blocks_to_dtos(in_flight_blocks.clone(), &catalog, true);
+        let running_dtos = blocks_to_dtos(in_flight_blocks.clone(), &catalog, &[], true);
         assert_eq!(
             running_dtos.iter().map(|dto| dto.id).collect::<Vec<_>>(),
             vec![2, 3, 5, 6]
         );
 
-        let settled_dtos = blocks_to_dtos(in_flight_blocks.clone(), &catalog, false);
+        let settled_dtos = blocks_to_dtos(in_flight_blocks.clone(), &catalog, &[], false);
         assert_eq!(
             settled_dtos.iter().map(|dto| dto.id).collect::<Vec<_>>(),
             vec![2, 3, 5, 6, 4]
@@ -332,9 +345,9 @@ mod tests {
         assert_eq!(
             settled_dtos[4].payload,
             ManagerBlockPayloadDto::ModelSwitch {
-                from_harness: Some(ManagerHarnessId::Cc),
+                from_harness: Some(cc.clone()),
                 from_model: Some(String::from("Alpha Pro")),
-                to_harness: ManagerHarnessId::Agy,
+                to_harness: agy.clone(),
                 to_model: String::from("Beta Fast"),
                 compacted: false,
             }
@@ -345,12 +358,12 @@ mod tests {
         next_turn_blocks.push(make_compacted(
             8,
             CompactionCause::Handoff {
-                from_harness: CatalogHarness::Cc,
+                from_harness: cc.clone(),
             },
         ));
         next_turn_blocks.push(make_text(9, Role::Assistant, "beta answer"));
 
-        let full_dtos = blocks_to_dtos(next_turn_blocks, &catalog, false);
+        let full_dtos = blocks_to_dtos(next_turn_blocks, &catalog, &[], false);
         assert_eq!(
             full_dtos.iter().map(|dto| dto.id).collect::<Vec<_>>(),
             vec![2, 3, 5, 6, 4, 7, 9]
@@ -358,13 +371,14 @@ mod tests {
         assert_eq!(
             full_dtos[4].payload,
             ManagerBlockPayloadDto::ModelSwitch {
-                from_harness: Some(ManagerHarnessId::Cc),
+                from_harness: Some(cc),
                 from_model: Some(String::from("Alpha Pro")),
-                to_harness: ManagerHarnessId::Agy,
+                to_harness: agy,
                 to_model: String::from("Beta Fast"),
                 compacted: true,
             }
         );
+        Ok(())
     }
 
     #[test]
@@ -392,7 +406,7 @@ mod tests {
             ),
         ];
 
-        let dtos = blocks_to_dtos(blocks, &[], false);
+        let dtos = blocks_to_dtos(blocks, &[], &[], false);
         assert_eq!(dtos.len(), 2);
         assert_eq!(dtos[0].id, 3);
         assert_eq!(dtos[1].id, 6);

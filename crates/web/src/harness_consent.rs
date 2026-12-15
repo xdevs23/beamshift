@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::{HarnessConsentEntryDto, ManagerHarnessId};
+use beamshift_contracts::{HarnessConsentEntryDto, HarnessId};
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -15,7 +15,7 @@ use crate::styles::{BTN, BTN_PRIMARY};
 
 #[derive(Clone)]
 pub struct PendingUnlock {
-    pub harness: ManagerHarnessId,
+    pub harness: HarnessId,
     pub on_allowed: Option<Callback<()>>,
 }
 
@@ -37,7 +37,7 @@ impl HarnessConsentCtx {
     #[must_use]
     pub fn new(set_catalog_rev: WriteSignal<u64>, show_toast: Callback<(String, bool)>) -> Self {
         Self(StoredValue::new_local(HarnessConsentInner {
-            entries: RwSignal::new(default_consent_entries()),
+            entries: RwSignal::new(Vec::new()),
             loaded: RwSignal::new(false),
             pending_unlock: RwSignal::new(None),
             submitting: RwSignal::new(false),
@@ -62,27 +62,64 @@ impl HarnessConsentCtx {
     }
 
     #[must_use]
-    pub fn is_allowed(&self, harness: ManagerHarnessId) -> bool {
-        !harness.is_nonfree()
-            || self
-                .inner()
-                .entries
-                .with(|list| find_allowed(list, harness))
+    pub fn entries(&self) -> Vec<HarnessConsentEntryDto> {
+        self.inner().entries.get()
     }
 
     #[must_use]
-    pub fn is_allowed_untracked(&self, harness: ManagerHarnessId) -> bool {
-        !harness.is_nonfree()
-            || self
-                .inner()
-                .entries
-                .with_untracked(|list| find_allowed(list, harness))
+    pub fn entry(&self, harness: &HarnessId) -> Option<HarnessConsentEntryDto> {
+        self.inner()
+            .entries
+            .with(|list| list.iter().find(|item| item.harness == *harness).cloned())
     }
 
     #[must_use]
-    pub fn is_entrypoint_locked(&self, entrypoint_id: &str) -> Option<ManagerHarnessId> {
-        let harness = ManagerHarnessId::from_entrypoint_id(entrypoint_id)?;
-        (harness.is_nonfree() && !self.is_allowed(harness)).then_some(harness)
+    pub fn display_name(&self, harness: &HarnessId) -> String {
+        self.inner().entries.with(|list| {
+            list.iter()
+                .find(|item| item.harness == *harness)
+                .map_or_else(
+                    || harness.as_str().to_owned(),
+                    |item| item.display_name.clone(),
+                )
+        })
+    }
+
+    #[must_use]
+    pub fn vendor(&self, harness: &HarnessId) -> Option<String> {
+        self.inner().entries.with(|list| {
+            list.iter()
+                .find(|item| item.harness == *harness)
+                .and_then(|item| item.vendor.clone())
+        })
+    }
+
+    #[must_use]
+    pub fn is_nonfree(&self, harness: &HarnessId) -> bool {
+        self.inner()
+            .entries
+            .with(|list| find_entry(list, harness).is_some_and(|entry| entry.nonfree))
+    }
+
+    #[must_use]
+    pub fn is_allowed(&self, harness: &HarnessId) -> bool {
+        self.inner()
+            .entries
+            .with(|list| find_allowed(list, harness))
+    }
+
+    #[must_use]
+    pub fn is_allowed_untracked(&self, harness: &HarnessId) -> bool {
+        self.inner()
+            .entries
+            .with_untracked(|list| find_allowed(list, harness))
+    }
+
+    #[must_use]
+    pub fn is_harness_locked(&self, harness: &HarnessId) -> bool {
+        self.inner().entries.with(|list| {
+            find_entry(list, harness).is_some_and(|entry| entry.nonfree && !entry.allowed)
+        })
     }
 
     #[must_use]
@@ -90,7 +127,7 @@ impl HarnessConsentCtx {
         self.inner().pending_unlock.with_untracked(Option::is_some)
     }
 
-    fn open_unlock_dialog(&self, harness: ManagerHarnessId, on_allowed: Option<Callback<()>>) {
+    fn open_unlock_dialog(&self, harness: HarnessId, on_allowed: Option<Callback<()>>) {
         let inner = self.inner();
         if !inner.return_focus.is_disposed() {
             inner.return_focus.set_value(capture_active_html_element());
@@ -123,23 +160,30 @@ impl HarnessConsentCtx {
         }
     }
 
-    pub fn request_unlock(&self, harness: ManagerHarnessId, on_allowed: Option<Callback<()>>) {
-        if self.inner().submitting.get_untracked() || self.is_unlock_open() {
+    pub fn request_unlock(&self, harness: HarnessId, on_allowed: Option<Callback<()>>) {
+        let inner = self.inner();
+        if inner.submitting.get_untracked() || self.is_unlock_open() {
             return;
         }
-        if !harness.is_nonfree() || self.is_allowed_untracked(harness) {
-            if let Some(callback) = on_allowed {
-                callback.run(());
+        let loaded = inner.loaded.get_untracked();
+        let decision = inner
+            .entries
+            .with_untracked(|list| decide_unlock(loaded, list, &harness));
+        match decision {
+            UnlockDecision::Proceed => {
+                if let Some(callback) = on_allowed {
+                    callback.run(());
+                }
             }
-            return;
+            UnlockDecision::OpenDialog => self.open_unlock_dialog(harness, on_allowed),
+            UnlockDecision::Ignore => {}
         }
-        self.open_unlock_dialog(harness, on_allowed);
     }
 
     pub fn handle_consent_required_error(
         &self,
         err: &ClientApiError,
-        harness: Option<ManagerHarnessId>,
+        harness: Option<HarnessId>,
         on_allowed: Option<Callback<()>>,
     ) -> bool {
         let is_consent_error = matches!(
@@ -153,7 +197,7 @@ impl HarnessConsentCtx {
             return false;
         }
         self.bump_catalog_rev();
-        let Some(target) = harness.filter(|h| h.is_nonfree()) else {
+        let Some(target) = harness else {
             return false;
         };
         let inner = self.inner();
@@ -200,7 +244,7 @@ impl HarnessConsentCtx {
         let ctx = *self;
         inner.submitting.set(true);
         spawn_local(async move {
-            let outcome = api::set_harness_consent(harness, true).await;
+            let outcome = api::set_harness_consent(&harness, true).await;
             let inner = ctx.inner();
             if inner.submitting.try_set(false).is_some() {
                 return;
@@ -224,10 +268,37 @@ impl HarnessConsentCtx {
     }
 }
 
-fn find_allowed(list: &[HarnessConsentEntryDto], harness: ManagerHarnessId) -> bool {
-    list.iter()
-        .find(|entry| entry.harness == harness)
-        .is_some_and(|entry| entry.allowed)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnlockDecision {
+    Proceed,
+    OpenDialog,
+    Ignore,
+}
+
+fn decide_unlock(
+    loaded: bool,
+    entries: &[HarnessConsentEntryDto],
+    harness: &HarnessId,
+) -> UnlockDecision {
+    if !loaded {
+        return UnlockDecision::Ignore;
+    }
+    match find_entry(entries, harness) {
+        Some(entry) if !entry.nonfree || entry.allowed => UnlockDecision::Proceed,
+        Some(_) => UnlockDecision::OpenDialog,
+        None => UnlockDecision::Ignore,
+    }
+}
+
+fn find_entry<'a>(
+    list: &'a [HarnessConsentEntryDto],
+    harness: &HarnessId,
+) -> Option<&'a HarnessConsentEntryDto> {
+    list.iter().find(|entry| entry.harness == *harness)
+}
+
+fn find_allowed(list: &[HarnessConsentEntryDto], harness: &HarnessId) -> bool {
+    find_entry(list, harness).is_some_and(|entry| !entry.nonfree || entry.allowed)
 }
 
 pub fn setup_harness_consent_loader(catalog_rev: ReadSignal<u64>, ctx: HarnessConsentCtx) {
@@ -363,7 +434,7 @@ fn attach_unlock_dialog_keydown(
 }
 
 #[component]
-fn UnlockDialogFacts(vendor: Option<&'static str>, package: &'static str) -> impl IntoView {
+fn UnlockDialogFacts(vendor: Option<String>, package: String) -> impl IntoView {
     view! {
         <div class="mx-[22px] mb-[18px] rounded-[11px] bg-well shadow-[inset_0_0_0_1px_var(--border)] overflow-hidden">
             {vendor.map(|v| view! {
@@ -408,11 +479,16 @@ pub fn HarnessUnlockDialog(ctx: HarnessConsentCtx) -> impl IntoView {
             {move || {
                 let pending = ctx.inner().pending_unlock.get()?;
                 let harness = pending.harness;
-                let name = harness.display_name();
-                let vendor = harness.vendor();
-                let package = harness.package_name();
+                let entry = ctx.entry(&harness);
+                let name = entry
+                    .as_ref()
+                    .map_or_else(|| harness.as_str().to_owned(), |item| item.display_name.clone());
+                let vendor = entry.as_ref().and_then(|item| item.vendor.clone());
+                let package = entry
+                    .as_ref()
+                    .map_or_else(|| harness.as_str().to_owned(), |item| item.package_name.clone());
                 let title = format!("Allow {name}?");
-                let subtitle = match vendor {
+                let subtitle = match &vendor {
                     Some(v) => format!("{name} is proprietary. Prompts go to {v}."),
                     None => format!("{name} is proprietary."),
                 };
@@ -486,17 +562,63 @@ pub fn HarnessUnlockDialog(ctx: HarnessConsentCtx) -> impl IntoView {
     }
 }
 
-fn default_consent_entries() -> Vec<HarnessConsentEntryDto> {
-    ManagerHarnessId::ALL
-        .into_iter()
-        .map(|harness| HarnessConsentEntryDto {
-            harness,
-            allowed: !harness.is_nonfree(),
-            nonfree: harness.is_nonfree(),
-            display_name: harness.display_name().to_owned(),
-            vendor: harness.vendor().map(str::to_owned),
-            package_name: harness.package_name().to_owned(),
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::{HarnessConsentEntryDto, HarnessId, InvalidHarnessId};
+
+    use super::{UnlockDecision, decide_unlock};
+
+    fn entry(id: &HarnessId, nonfree: bool, allowed: bool) -> HarnessConsentEntryDto {
+        HarnessConsentEntryDto {
+            harness: id.clone(),
+            allowed,
+            nonfree,
+            display_name: id.as_str().to_owned(),
+            short_label: id.as_str().to_ascii_uppercase(),
+            vendor: None,
+            package_name: format!("{id}-pkg"),
+            accent_css_var: String::from("--brand"),
             updated_at: None,
-        })
-        .collect()
+        }
+    }
+
+    #[test]
+    fn decide_unlock_only_opens_dialog_for_loaded_disallowed_nonfree_harnesses()
+    -> Result<(), InvalidHarnessId> {
+        let free = HarnessId::parse("pi")?;
+        let locked = HarnessId::parse("cc")?;
+        let allowed_nonfree = HarnessId::parse("agy")?;
+        let unknown = HarnessId::parse("codex")?;
+
+        let entries = vec![
+            entry(&free, false, true),
+            entry(&locked, true, false),
+            entry(&allowed_nonfree, true, true),
+        ];
+
+        assert_eq!(decide_unlock(false, &[], &free), UnlockDecision::Ignore);
+        assert_eq!(decide_unlock(false, &[], &locked), UnlockDecision::Ignore);
+        assert_eq!(
+            decide_unlock(false, &entries, &locked),
+            UnlockDecision::Ignore
+        );
+
+        assert_eq!(
+            decide_unlock(true, &entries, &free),
+            UnlockDecision::Proceed
+        );
+        assert_eq!(
+            decide_unlock(true, &entries, &allowed_nonfree),
+            UnlockDecision::Proceed
+        );
+        assert_eq!(
+            decide_unlock(true, &entries, &locked),
+            UnlockDecision::OpenDialog
+        );
+        assert_eq!(
+            decide_unlock(true, &entries, &unknown),
+            UnlockDecision::Ignore
+        );
+        Ok(())
+    }
 }

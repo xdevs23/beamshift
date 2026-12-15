@@ -6,10 +6,10 @@ mod tool_presentation;
 use std::collections::HashMap;
 
 use beamshift_contracts::{
-    AttachmentBlockDto, ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto,
-    ManagerCompactionReason, ManagerConversationDto, ManagerConversationSettingsDto,
-    ManagerHarnessId, ManagerQueuedMessageDto, ManagerRole, ManagerStatusKind, ManagerStreamKind,
-    ManagerStreamingTailDto, is_safe_inline_image,
+    AttachmentBlockDto, HarnessId, ManagerApprovalDecisionKind, ManagerBlockDto,
+    ManagerBlockPayloadDto, ManagerCompactionReason, ManagerConversationDto,
+    ManagerConversationSettingsDto, ManagerQueuedMessageDto, ManagerRole, ManagerStatusKind,
+    ManagerStreamKind, ManagerStreamingTailDto, is_safe_inline_image,
 };
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
@@ -19,9 +19,7 @@ use beamshift_core::ledger::{
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_ledger::agency::QueuedRecord;
 
-use crate::manager_catalog::{
-    ConversationConfig, catalog_to_harness, effort_to_wire, harness_from_stored,
-};
+use crate::manager_catalog::{ConversationConfig, effort_to_wire};
 use model_switch::ModelSwitchTracker;
 use tool_presentation::{
     ExtractedResultFields, ToolResultEnrichment, build_tool_presentation, extract_result_fields,
@@ -39,11 +37,14 @@ fn config_from_block(block: &Block) -> Option<ConversationConfig> {
             harness,
             model,
             reasoning_effort,
-        } => Some(ConversationConfig {
-            harness: harness_from_stored(harness),
-            model: model.clone(),
-            reasoning_effort: *reasoning_effort,
-        }),
+        } => {
+            let harness = HarnessId::parse(harness).ok()?;
+            Some(ConversationConfig {
+                harness,
+                model: model.clone(),
+                reasoning_effort: *reasoning_effort,
+            })
+        }
         _ => None,
     }
 }
@@ -56,13 +57,13 @@ pub fn active_conversation_config(blocks: &[Block]) -> Option<ConversationConfig
 #[must_use]
 pub fn latest_conversation_config_for_harness(
     blocks: &[Block],
-    harness: ManagerHarnessId,
+    harness: &HarnessId,
 ) -> Option<ConversationConfig> {
     blocks
         .iter()
         .rev()
         .filter_map(config_from_block)
-        .find(|cfg| cfg.harness == harness)
+        .find(|cfg| cfg.harness == *harness)
 }
 
 #[must_use]
@@ -110,6 +111,7 @@ pub fn queued_record_to_dto(record: &QueuedRecord) -> ManagerQueuedMessageDto {
 pub fn blocks_to_dtos(
     blocks: Vec<Block>,
     catalog_models: &[CatalogModel],
+    mcp_schema_prefixes: &[&str],
     is_running: bool,
 ) -> Vec<ManagerBlockDto> {
     let tool_names: HashMap<BlockId, String> = blocks
@@ -154,9 +156,13 @@ pub fn blocks_to_dtos(
             switches.observe_config(block.id, block.created_at, config);
             continue;
         }
-        if let Some(dto) =
-            block_to_dto(block, &tool_names, &result_enrichments, &mut parsed_results)
-            && !switches.before_visible_dto(&dto.payload, catalog_models, &mut dtos)
+        if let Some(dto) = block_to_dto(
+            block,
+            &tool_names,
+            &result_enrichments,
+            &mut parsed_results,
+            mcp_schema_prefixes,
+        ) && !switches.before_visible_dto(&dto.payload, catalog_models, &mut dtos)
         {
             dtos.push(dto);
         }
@@ -166,8 +172,11 @@ pub fn blocks_to_dtos(
 }
 
 #[must_use]
-pub fn streaming_tail_to_dto(tail: StreamingTail) -> ManagerStreamingTailDto {
-    let kind = stream_kind_to_dto(tail.kind, &tail.content);
+pub fn streaming_tail_to_dto(
+    tail: StreamingTail,
+    mcp_schema_prefixes: &[&str],
+) -> ManagerStreamingTailDto {
+    let kind = stream_kind_to_dto(tail.kind, &tail.content, mcp_schema_prefixes);
     ManagerStreamingTailDto {
         stream_id: tail.stream_id.as_str().to_owned(),
         kind,
@@ -181,6 +190,7 @@ fn block_to_dto(
     tool_names: &HashMap<BlockId, String>,
     result_enrichments: &HashMap<BlockId, ToolResultEnrichment>,
     parsed_results: &mut HashMap<BlockId, ParsedToolResult>,
+    mcp_schema_prefixes: &[&str],
 ) -> Option<ManagerBlockDto> {
     if !block.frontend_visible {
         return None;
@@ -192,6 +202,7 @@ fn block_to_dto(
         tool_names,
         result_enrichments,
         parsed_results,
+        mcp_schema_prefixes,
     )?;
     Some(ManagerBlockDto {
         id: id.as_i64(),
@@ -206,6 +217,7 @@ fn payload_to_dto(
     tool_names: &HashMap<BlockId, String>,
     result_enrichments: &HashMap<BlockId, ToolResultEnrichment>,
     parsed_results: &mut HashMap<BlockId, ParsedToolResult>,
+    mcp_schema_prefixes: &[&str],
 ) -> Option<ManagerBlockPayloadDto> {
     Some(match payload {
         BlockPayload::Text {
@@ -234,7 +246,8 @@ fn payload_to_dto(
             interactive,
         } => {
             let enrichment = result_enrichments.get(&block_id);
-            let presentation = build_tool_presentation(&name, &input, enrichment);
+            let presentation =
+                build_tool_presentation(&name, &input, enrichment, mcp_schema_prefixes);
             let canonical_name = tool_names.get(&block_id).cloned().unwrap_or(name);
             ManagerBlockPayloadDto::ToolCall {
                 call_id,
@@ -360,23 +373,27 @@ fn status_to_dto(kind: StatusKind) -> ManagerBlockPayloadDto {
     }
 }
 
-const fn compaction_cause_to_dto(cause: CompactionCause) -> ManagerCompactionReason {
+fn compaction_cause_to_dto(cause: CompactionCause) -> ManagerCompactionReason {
     match cause {
         CompactionCause::Automatic => ManagerCompactionReason::Automatic,
         CompactionCause::Manual => ManagerCompactionReason::Manual,
-        CompactionCause::Handoff { from_harness } => ManagerCompactionReason::Handoff {
-            from_harness: catalog_to_harness(from_harness),
-        },
+        CompactionCause::Handoff { from_harness } => {
+            ManagerCompactionReason::Handoff { from_harness }
+        }
         CompactionCause::Unknown => ManagerCompactionReason::Unknown,
     }
 }
 
-fn stream_kind_to_dto(kind: StreamingKind, content: &str) -> ManagerStreamKind {
+fn stream_kind_to_dto(
+    kind: StreamingKind,
+    content: &str,
+    mcp_schema_prefixes: &[&str],
+) -> ManagerStreamKind {
     match kind {
         StreamingKind::Text => ManagerStreamKind::Text,
         StreamingKind::Thinking => ManagerStreamKind::Thinking,
         StreamingKind::ToolCall { call_id, name } => {
-            let presentation = build_tool_presentation(&name, content, None);
+            let presentation = build_tool_presentation(&name, content, None, mcp_schema_prefixes);
             let canonical_name = resolve_effective_tool_name(&name, content);
             ManagerStreamKind::ToolCall {
                 call_id,
@@ -441,7 +458,7 @@ mod tests {
             ),
         ];
 
-        let dtos = blocks_to_dtos(blocks, &[], false);
+        let dtos = blocks_to_dtos(blocks, &[], &[], false);
         assert_eq!(dtos.len(), 2);
 
         let ManagerBlockPayloadDto::ToolCall {
@@ -525,7 +542,7 @@ mod tests {
             ),
         ];
 
-        let dtos = blocks_to_dtos(blocks, &[], false);
+        let dtos = blocks_to_dtos(blocks, &[], &[], false);
         assert_eq!(dtos.len(), 3);
 
         let ManagerBlockPayloadDto::ToolCall {
@@ -582,7 +599,7 @@ mod tests {
             content: json!({"CommandLine": cmd}).to_string(),
             updated_at: 42,
         };
-        let dto = streaming_tail_to_dto(tail);
+        let dto = streaming_tail_to_dto(tail, &[]);
         let ManagerStreamKind::ToolCall {
             call_id,
             name,
@@ -630,7 +647,7 @@ mod tests {
             ),
         ];
 
-        let dtos = blocks_to_dtos(blocks, &[], false);
+        let dtos = blocks_to_dtos(blocks, &[], &[], false);
         assert_eq!(dtos.len(), 2);
 
         let ManagerBlockPayloadDto::ToolCall {

@@ -15,6 +15,7 @@ members = [
     "crates/harness-agy",
     "crates/harness-cc",
     "crates/harness-pi",
+    "crates/harnesses",
     "crates/http-range",
     "crates/isolated-vm",
     "crates/ledger",
@@ -47,6 +48,7 @@ beamshift-harness = { path = "crates/harness" }
 beamshift-harness-agy = { path = "crates/harness-agy" }
 beamshift-harness-cc = { path = "crates/harness-cc" }
 beamshift-harness-pi = { path = "crates/harness-pi" }
+beamshift-harnesses = { path = "crates/harnesses" }
 beamshift-http-range = { path = "crates/http-range" }
 beamshift-isolated-vm = { path = "crates/isolated-vm" }
 beamshift-ledger = { path = "crates/ledger" }

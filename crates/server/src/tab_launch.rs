@@ -110,7 +110,8 @@ async fn open_reserved_tab(
     size: TerminalSize,
 ) -> Result<TabMeta, ApiError> {
     if let LaunchSpec::LaunchVm { entrypoint, .. } = &spec {
-        ensure_entrypoint_allowed_async(&context.store, entrypoint.as_deref()).await?;
+        ensure_entrypoint_allowed_async(&context.store, &context.harnesses, entrypoint.as_deref())
+            .await?;
     }
     let tab_id = opening.tab_id().clone();
     let attached = attached_vm_credentials(&spec);

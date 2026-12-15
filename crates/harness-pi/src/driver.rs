@@ -39,6 +39,7 @@ pub const PI_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
     mcp_schema_path_prefix: None,
     terminal_entrypoints: PI_ENTRYPOINTS,
     accent_css_var: "--live",
+    default_nonfree: false,
     sort_order: 10,
     capabilities: HarnessCapabilities {
         fork: ForkSupport::Entry {

@@ -6,10 +6,12 @@ use std::io;
 use std::net::SocketAddr;
 
 use beamshift_daemon_protocol::client::DaemonClientError;
+use beamshift_harness::HarnessLayerError;
 use beamshift_store::StoreError;
 
 use crate::board_attachments::BoardAttachmentOpenError;
 use crate::guest_credentials::GuestCredentialsError;
+use crate::harness_policy::HarnessPolicyError;
 use crate::local_attachments::LocalAttachmentError;
 use crate::manager_attachments::ManagerAttachmentOpenError;
 use crate::manager_vm::ManagerVmError;
@@ -18,6 +20,8 @@ use crate::tls::TlsSetupError;
 
 #[derive(Debug)]
 pub enum ServerError {
+    HarnessLayer(HarnessLayerError),
+    HarnessPolicy(HarnessPolicyError),
     Store(StoreError),
     Tls(TlsSetupError),
     GuestCredentials(GuestCredentialsError),
@@ -42,6 +46,12 @@ pub enum ServerError {
 impl fmt::Display for ServerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::HarnessLayer(error) => {
+                write!(formatter, "harness layer initialization failed: {error}")
+            }
+            Self::HarnessPolicy(error) => {
+                write!(formatter, "harness policy initialization failed: {error}")
+            }
             Self::Store(error) => write!(formatter, "store initialization failed: {error}"),
             Self::Tls(error) => write!(formatter, "TLS setup failed: {error}"),
             Self::GuestCredentials(error) => {
@@ -82,6 +92,8 @@ impl fmt::Display for ServerError {
 impl Error for ServerError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::HarnessLayer(source) => Some(source),
+            Self::HarnessPolicy(source) => Some(source),
             Self::Store(source) => Some(source),
             Self::Tls(source) => Some(source),
             Self::GuestCredentials(source) => Some(source),

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use beamshift_contracts::{HarnessId, InvalidHarnessId};
 use serde::{Deserialize, Serialize};
-
-use crate::id::{HarnessId, InvalidHarnessId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct HarnessEntrypoint {
@@ -71,6 +70,7 @@ pub struct HarnessDescriptor {
     pub mcp_schema_path_prefix: Option<&'static str>,
     pub terminal_entrypoints: &'static [HarnessEntrypoint],
     pub accent_css_var: &'static str,
+    pub default_nonfree: bool,
     pub sort_order: u16,
     pub capabilities: HarnessCapabilities,
 }

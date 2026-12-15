@@ -36,6 +36,7 @@
         "harness-agy"
         "harness-cc"
         "harness-pi"
+        "harnesses"
         "host-memory"
         "http-range"
         "icon-tools"
@@ -74,6 +75,7 @@
           beamshift_harness_agy beamshift-harness-agy \
           beamshift_harness_cc beamshift-harness-cc \
           beamshift_harness_pi beamshift-harness-pi \
+          beamshift_harnesses beamshift-harnesses \
           beamshift_isolated_vm beamshift-isolated-vm \
           beamshift_voice beamshift-voice \
           beamshift_server beamshift-server \
@@ -112,6 +114,8 @@
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_board_notify.rs"
         '' else if name == "agentd" then ''
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
+        '' else if name == "harnesses" then ''
+          : > "$out/crates/${name}/src/lib.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/build.rs"
         '' else if name == "icon-tools" then ''
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
@@ -249,7 +253,7 @@
       agentdSrcFor = pkgs:
         let
           fs = pkgs.lib.fileset;
-          realCrates = [ "actor" "confined-fs" "contracts" "agent-protocol" "registry" "registry-build" "harness" "agentd" ] ++ harnessCrates;
+          realCrates = [ "actor" "confined-fs" "contracts" "agent-protocol" "registry" "registry-build" "harness" "harnesses" "agentd" ] ++ harnessCrates;
           realAgentdCrates = fs.toSource {
             root = ./.;
             fileset = fs.unions ([

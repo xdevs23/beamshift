@@ -13,19 +13,17 @@ use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
     ApiErrorResponse, CreateManagerConversationRequest, CreateManagerConversationResponse,
     ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,
-    ManagerCatalogResponse, ManagerConversationDto, ManagerConversationResponse,
-    ManagerConversationSettingsDto, ManagerHarnessId, ReasoningEffortLevel,
-    SendManagerMessageRequest, SendManagerMessageResponse, StopManagerConversationResponse,
-    UpdateManagerSettingsRequest,
+    HarnessId, ManagerCatalogResponse, ManagerConversationDto, ManagerConversationResponse,
+    ManagerConversationSettingsDto, ReasoningEffortLevel, SendManagerMessageRequest,
+    SendManagerMessageResponse, StopManagerConversationResponse, UpdateManagerSettingsRequest,
 };
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::change::ChangeTopic;
-use beamshift_core::harness_consent::HarnessConsentStore;
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, BlockRef, CasOutcome, Conversation, ConversationId,
     DemotedQueuedMessage, ForkContinuation, LedgerStore, NewBlock, ObservedState, Role,
 };
-use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::ManagerSessionStore;
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_ledger::agency::{queued_state, send_admissible};
@@ -39,13 +37,14 @@ pub use transfer::transfer_conversation;
 use transfer::{restage_demoted_messages, rollback_failed_fork};
 
 use crate::bus::ChangeHub;
+use crate::harness_policy::HarnessPolicy;
 use crate::manager_attachments::{
     ClaimedBatch, ManagerAttachmentMaterializeError, ManagerAttachmentResolveError,
     ManagerAttachmentStore,
 };
 use crate::manager_catalog::{
-    CatalogSelectionError, catalog_response, catalog_to_harness, config_block,
-    filter_allowed_models, harness_to_catalog, resolve_config, validate_selection,
+    CatalogSelectionError, catalog_response, config_block, filter_allowed_models, resolve_config,
+    validate_selection,
 };
 use crate::manager_records::{
     active_conversation_config, blocks_to_dtos, config_to_dto, conversation_to_dto,
@@ -66,25 +65,50 @@ pub struct ManagerConversationQuery {
 #[derive(Debug)]
 pub enum ManagerApiError {
     ProjectNotFound,
-    ConversationNotFound { id: i64 },
-    BlockNotFound { conversation_id: i64, block_id: i64 },
+    ConversationNotFound {
+        id: i64,
+    },
+    BlockNotFound {
+        conversation_id: i64,
+        block_id: i64,
+    },
     EmptyMessage,
-    InvalidAttachmentId { id: String },
-    DuplicateAttachmentId { id: String },
-    AttachmentNotFound { id: String },
+    InvalidAttachmentId {
+        id: String,
+    },
+    DuplicateAttachmentId {
+        id: String,
+    },
+    AttachmentNotFound {
+        id: String,
+    },
     AttachmentMaterialize,
     AttachmentCopyFailed,
-    InvalidForkTarget { block_id: i64 },
-    HarnessConsentRequired { harness: ManagerHarnessId },
+    InvalidForkTarget {
+        block_id: i64,
+    },
+    HarnessConsentRequired {
+        harness: HarnessId,
+        display_name: String,
+    },
     InvalidSelection(CatalogSelectionError),
     CatalogRefreshFailed,
-    UnsettledForkPrefix { conversation_id: i64, block_id: i64 },
-    ConversationBusy { id: i64 },
+    UnsettledForkPrefix {
+        conversation_id: i64,
+        block_id: i64,
+    },
+    ConversationBusy {
+        id: i64,
+    },
     QueueFull,
-    QueuedNotWaiting { block_id: i64 },
+    QueuedNotWaiting {
+        block_id: i64,
+    },
     Conflict,
     SameProjectTransfer,
-    VmEvictionFailed { id: i64 },
+    VmEvictionFailed {
+        id: i64,
+    },
     Storage,
 }
 
@@ -242,8 +266,11 @@ impl ManagerApiError {
             Self::InvalidForkTarget { block_id } => {
                 format!("Block {block_id} is not a valid fork target.")
             }
-            Self::HarnessConsentRequired { harness } => {
-                format!("{} requires consent before use.", harness.display_name())
+            Self::HarnessConsentRequired {
+                harness,
+                display_name,
+            } => {
+                format!("{display_name} ({harness}) requires consent before use.")
             }
             Self::InvalidSelection(err) => String::from(selection_error_details(*err).2),
             Self::CatalogRefreshFailed => {
@@ -316,9 +343,18 @@ const fn selection_error_details(
 pub async fn get_catalog(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<ManagerCatalogResponse>, ManagerApiError> {
-    let (_, models) = run_storage(&context.store, load_allowed_catalog_models).await?;
+    let harnesses = Arc::clone(&context.harnesses);
+    let (allowed, models) = run_storage(&context.store, move |store| {
+        load_allowed_catalog_models(store, &harnesses)
+    })
+    .await?;
     let discovering = context.manager_vms.in_flight_discovery_harnesses();
-    Ok(Json(catalog_response(&models, discovering)))
+    Ok(Json(catalog_response(
+        &context.harnesses,
+        &allowed,
+        &models,
+        discovering,
+    )))
 }
 
 pub async fn refresh_catalog(
@@ -342,7 +378,7 @@ pub async fn refresh_catalog(
     };
     for err in &report.errors {
         warn!(
-            harness = ?err.harness,
+            harness = %err.harness,
             message = %err.message,
             "manager catalog refresh reported harness error"
         );
@@ -350,9 +386,18 @@ pub async fn refresh_catalog(
     if !report.errors.is_empty() && report.updated_harnesses == 0 {
         return Err(ManagerApiError::CatalogRefreshFailed);
     }
-    let (_, models) = run_storage(&context.store, load_allowed_catalog_models).await?;
+    let harnesses = Arc::clone(&context.harnesses);
+    let (allowed, models) = run_storage(&context.store, move |store| {
+        load_allowed_catalog_models(store, &harnesses)
+    })
+    .await?;
     let discovering = context.manager_vms.in_flight_discovery_harnesses();
-    Ok(Json(catalog_response(&models, discovering)))
+    Ok(Json(catalog_response(
+        &context.harnesses,
+        &allowed,
+        &models,
+        discovering,
+    )))
 }
 
 pub async fn get_conversation(
@@ -363,6 +408,7 @@ pub async fn get_conversation(
     let project_id = ProjectId::new(project_id);
     let requested_conversation_id = query.conversation_id;
     let manager_runner = Arc::clone(&context.manager_runner);
+    let harnesses = Arc::clone(&context.harnesses);
     let response = run_storage(&context.store, move |store| {
         ensure_project_exists(store, &project_id)?;
         let conversations = store
@@ -406,8 +452,13 @@ pub async fn get_conversation(
                 let catalog_models = store
                     .list_catalog_models()
                     .map_err(|err| ManagerApiError::from_store(&err))?;
-                let visible_blocks = blocks_to_dtos(raw_blocks, &catalog_models, running);
-                let tails = raw_tails.into_iter().map(streaming_tail_to_dto).collect();
+                let mcp_schema_prefixes = harnesses.mcp_schema_path_prefixes();
+                let visible_blocks =
+                    blocks_to_dtos(raw_blocks, &catalog_models, &mcp_schema_prefixes, running);
+                let tails = raw_tails
+                    .into_iter()
+                    .map(|tail| streaming_tail_to_dto(tail, &mcp_schema_prefixes))
+                    .collect();
                 (
                     visible_blocks,
                     tails,
@@ -450,6 +501,7 @@ pub async fn create_conversation(
     };
     let conversation = create_project_conversation(
         &context.store,
+        &context.harnesses,
         &context.project_lifecycle_lock,
         &context.bus,
         project_id,
@@ -464,14 +516,16 @@ pub async fn create_conversation(
 
 async fn create_project_conversation(
     store: &Arc<SqliteStore>,
+    harnesses: &Arc<HarnessPolicy>,
     project_lifecycle_lock: &Arc<Mutex<()>>,
     bus: &ChangeHub,
     project_id: ProjectId,
     selection: SelectionOverride,
 ) -> Result<ManagerConversationDto, ManagerApiError> {
     let lifecycle_guard = project_lifecycle_lock.lock().await;
+    let harnesses = Arc::clone(harnesses);
     let conversation = run_storage(store, move |store| {
-        commit_create_conversation(store, &project_id, &selection)
+        commit_create_conversation(store, &harnesses, &project_id, &selection)
     })
     .await?;
     drop(lifecycle_guard);
@@ -482,12 +536,14 @@ async fn create_project_conversation(
 
 fn commit_create_conversation(
     store: &SqliteStore,
+    harnesses: &HarnessPolicy,
     project_id: &ProjectId,
     selection: &SelectionOverride,
 ) -> Result<Conversation, ManagerApiError> {
     ensure_project_exists(store, project_id)?;
-    let (allowed, models) = load_allowed_catalog_models(store)?;
+    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
     let catalog = AllowedCatalog {
+        harnesses,
         allowed: &allowed,
         models: &models,
     };
@@ -512,12 +568,14 @@ pub async fn send_message(
         model: payload.model,
         reasoning_effort: payload.reasoning_effort,
     };
+    let harnesses = Arc::clone(&context.harnesses);
     let manager_attachments = Arc::clone(&context.manager_attachments);
     let manager_vms = Arc::clone(&context.manager_vms);
 
     let response = run_storage(&context.store, move |store| {
         commit_send_message(
             store,
+            &harnesses,
             &manager_attachments,
             |conv_id| manager_vms.workspace_dir(conv_id),
             &SendMessageInput {
@@ -548,6 +606,7 @@ struct SendMessageInput<'a> {
 
 fn commit_send_message(
     store: &SqliteStore,
+    harnesses: &HarnessPolicy,
     attachments: &ManagerAttachmentStore,
     workspace_dir_for: impl Fn(ConversationId) -> PathBuf,
     input: &SendMessageInput<'_>,
@@ -557,8 +616,9 @@ fn commit_send_message(
         return Err(ManagerApiError::EmptyMessage);
     }
 
-    let (allowed, models) = load_allowed_catalog_models(store)?;
+    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
     let catalog = AllowedCatalog {
+        harnesses,
         allowed: &allowed,
         models: &models,
     };
@@ -735,20 +795,22 @@ pub async fn update_settings(
 ) -> Result<Json<ManagerConversationSettingsDto>, ManagerApiError> {
     let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
+    let harnesses = Arc::clone(&context.harnesses);
 
     let dto = run_storage(&context.store, move |store| {
-        let (allowed, models) = load_allowed_catalog_models(store)?;
-        ensure_manager_harness_allowed(&allowed, payload.harness)?;
+        let (allowed, models) = load_allowed_catalog_models(store, &harnesses)?;
+        ensure_manager_harness_allowed(&harnesses, &allowed, &payload.harness)?;
         let validated = resolve_config(
+            &harnesses,
             &models,
             None,
-            Some(payload.harness),
+            Some(&payload.harness),
             Some(&payload.model),
             Some(payload.reasoning_effort),
         )
         .map_err(ManagerApiError::InvalidSelection)?;
-        ensure_manager_harness_allowed(&allowed, validated.harness)?;
-        let block = config_block(validated.clone()).map_err(ManagerApiError::InvalidSelection)?;
+        ensure_manager_harness_allowed(&harnesses, &allowed, &validated.harness)?;
+        let block = config_block(validated.clone());
         ensure_project_exists(store, &project_id)?;
         let conversation = load_project_conversation(store, &project_id, conv_id)?;
         let ids = store
@@ -783,9 +845,11 @@ pub async fn fork_conversation(
     };
 
     let fork_project_id = project_id.clone();
+    let harnesses = Arc::clone(&context.harnesses);
     let (forked, appended_ids) = run_storage(&context.store, move |store| {
-        let (allowed, models) = load_allowed_catalog_models(store)?;
+        let (allowed, models) = load_allowed_catalog_models(store, &harnesses)?;
         let catalog = AllowedCatalog {
+            harnesses: &harnesses,
             allowed: &allowed,
             models: &models,
         };
@@ -802,7 +866,7 @@ pub async fn fork_conversation(
             &catalog,
             parent.id,
             &parent_blocks,
-            parent_session.as_ref().map(|session| session.harness),
+            parent_session.as_ref().map(|session| &session.harness),
             fork_plan,
             &selection,
         )?;
@@ -962,7 +1026,7 @@ async fn delete_project_conversation(
 }
 
 struct SelectionOverride {
-    harness: Option<ManagerHarnessId>,
+    harness: Option<HarnessId>,
     model: Option<String>,
     reasoning_effort: Option<ReasoningEffortLevel>,
 }
@@ -1030,7 +1094,8 @@ fn parse_fork_request(
 }
 
 struct AllowedCatalog<'a> {
-    allowed: &'a [CatalogHarness],
+    harnesses: &'a HarnessPolicy,
+    allowed: &'a [HarnessId],
     models: &'a [CatalogModel],
 }
 
@@ -1038,12 +1103,13 @@ fn validate_selection_override(
     catalog: &AllowedCatalog<'_>,
     selection: &SelectionOverride,
 ) -> Result<(), ManagerApiError> {
-    if let Some(requested_harness) = selection.harness {
-        ensure_manager_harness_allowed(catalog.allowed, requested_harness)?;
+    if let Some(requested_harness) = selection.harness.as_ref() {
+        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, requested_harness)?;
     }
     validate_selection(
+        catalog.harnesses,
         catalog.models,
-        selection.harness,
+        selection.harness.as_ref(),
         selection.model.as_deref(),
         selection.reasoning_effort,
     )
@@ -1056,41 +1122,54 @@ fn resolve_initial_config_block(
 ) -> Result<NewBlock, ManagerApiError> {
     validate_selection_override(catalog, selection)?;
     let initial_config = resolve_config(
+        catalog.harnesses,
         catalog.models,
         None,
-        selection.harness,
+        selection.harness.as_ref(),
         selection.model.as_deref(),
         selection.reasoning_effort,
     )
     .map_err(ManagerApiError::InvalidSelection)?;
-    ensure_manager_harness_allowed(catalog.allowed, initial_config.harness)?;
-    config_block(initial_config).map_err(ManagerApiError::InvalidSelection)
+    ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &initial_config.harness)?;
+    Ok(config_block(initial_config))
 }
 
 pub(crate) fn ensure_manager_harness_allowed(
-    allowed: &[CatalogHarness],
-    harness: ManagerHarnessId,
+    harnesses: &HarnessPolicy,
+    allowed: &[HarnessId],
+    harness: &HarnessId,
 ) -> Result<(), ManagerApiError> {
-    if !harness.is_nonfree() {
+    if !harnesses.is_registered(harness) {
+        return Err(ManagerApiError::InvalidSelection(
+            CatalogSelectionError::UnknownHarness,
+        ));
+    }
+    if !harnesses.is_nonfree(harness) {
         return Ok(());
     }
-    let catalog_harness = harness_to_catalog(harness).map_err(ManagerApiError::InvalidSelection)?;
-    if !allowed.contains(&catalog_harness) {
-        return Err(ManagerApiError::HarnessConsentRequired { harness });
+    if !allowed.contains(harness) {
+        return Err(ManagerApiError::HarnessConsentRequired {
+            harness: harness.clone(),
+            display_name: harnesses.display_name(harness).to_owned(),
+        });
     }
     Ok(())
 }
 
 fn load_allowed_catalog_models(
     store: &SqliteStore,
-) -> Result<(Vec<CatalogHarness>, Vec<CatalogModel>), ManagerApiError> {
-    let allowed = store
-        .allowed_harnesses()
+    harnesses: &HarnessPolicy,
+) -> Result<(Vec<HarnessId>, Vec<CatalogModel>), ManagerApiError> {
+    let allowed = harnesses
+        .allowed_harnesses(store)
         .map_err(|err| ManagerApiError::from_store(&err))?;
     let models = store
         .list_catalog_models()
         .map_err(|err| ManagerApiError::from_store(&err))?;
-    Ok((allowed.clone(), filter_allowed_models(models, &allowed)))
+    Ok((
+        allowed.clone(),
+        filter_allowed_models(harnesses, models, &allowed),
+    ))
 }
 
 fn validate_fork_target(
@@ -1134,7 +1213,7 @@ fn build_fork_continuation(
     catalog: &AllowedCatalog<'_>,
     parent_id: ConversationId,
     parent_blocks: &[Block],
-    parent_session_harness: Option<CatalogHarness>,
+    parent_session_harness: Option<&HarnessId>,
     plan: ParsedForkPlan,
     selection: &SelectionOverride,
 ) -> Result<ForkContinuation, ManagerApiError> {
@@ -1158,26 +1237,27 @@ fn build_fork_continuation(
     let mut blocks = Vec::new();
     if selection.is_present() {
         let resolved = resolve_config(
+            catalog.harnesses,
             catalog.models,
             existing_config.as_ref(),
-            selection.harness,
+            selection.harness.as_ref(),
             selection.model.as_deref(),
             selection.reasoning_effort,
         )
         .map_err(ManagerApiError::InvalidSelection)?;
-        ensure_manager_harness_allowed(catalog.allowed, resolved.harness)?;
-        blocks.push(config_block(resolved).map_err(ManagerApiError::InvalidSelection)?);
+        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &resolved.harness)?;
+        blocks.push(config_block(resolved));
     } else {
         let fires_turn = !matches!(plan, ParsedForkPlan::NewThread { content: None, .. });
-        let inherited_harness = existing_config.as_ref().map(|cfg| cfg.harness).or_else(|| {
+        let inherited_harness = existing_config.as_ref().map(|cfg| &cfg.harness).or(
             if matches!(plan, ParsedForkPlan::NewThread { .. }) {
                 None
             } else {
-                parent_session_harness.map(catalog_to_harness)
-            }
-        });
+                parent_session_harness
+            },
+        );
         if fires_turn && let Some(inherited_harness) = inherited_harness {
-            ensure_manager_harness_allowed(catalog.allowed, inherited_harness)?;
+            ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, inherited_harness)?;
         }
     }
 
@@ -1257,22 +1337,27 @@ fn append_or_queue_user_message(
         let has_config_override = selection.is_present();
         if has_config_override {
             let resolved = resolve_config(
+                catalog.harnesses,
                 catalog.models,
                 existing_config.as_ref(),
-                selection.harness,
+                selection.harness.as_ref(),
                 selection.model.as_deref(),
                 selection.reasoning_effort,
             )
             .map_err(ManagerApiError::InvalidSelection)?;
-            ensure_manager_harness_allowed(catalog.allowed, resolved.harness)?;
-            batch.push(config_block(resolved).map_err(ManagerApiError::InvalidSelection)?);
+            ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &resolved.harness)?;
+            batch.push(config_block(resolved));
         } else if let Some(active_cfg) = existing_config.as_ref() {
-            ensure_manager_harness_allowed(catalog.allowed, active_cfg.harness)?;
+            ensure_manager_harness_allowed(
+                catalog.harnesses,
+                catalog.allowed,
+                &active_cfg.harness,
+            )?;
         } else if let Some(session) = store
             .get_manager_session(conv_id)
             .map_err(|err| ManagerApiError::from_store(&err))?
         {
-            ensure_manager_harness_allowed(catalog.allowed, catalog_to_harness(session.harness))?;
+            ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &session.harness)?;
         }
         let tail = blocks.last().map_or(0, |block| block.id.as_i64());
         let (queued, outcome) = if send_admissible(&conversation, &blocks) {
@@ -1440,26 +1525,83 @@ where
 
 #[cfg(test)]
 mod harness_consent_tests {
-    use beamshift_contracts::ManagerHarnessId;
+    use std::error::Error;
+    use std::fmt;
+
+    use beamshift_contracts::{HarnessId, InvalidHarnessId};
     use beamshift_core::ledger::{ConversationId, ReasoningEffort};
-    use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel};
+    use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate};
+    use beamshift_harness::HarnessLayerError;
+    use beamshift_store::StoreError;
+
+    use crate::harness_policy::test_support::test_harness_policy;
 
     use super::{
         AllowedCatalog, ManagerApiError, ParsedForkPlan, SelectionOverride, build_fork_continuation,
     };
 
+    #[derive(Debug)]
+    enum ConsentForkTestError {
+        Layer(HarnessLayerError),
+        InvalidId(InvalidHarnessId),
+        Store(StoreError),
+    }
+
+    impl fmt::Display for ConsentForkTestError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Layer(err) => err.fmt(formatter),
+                Self::InvalidId(err) => err.fmt(formatter),
+                Self::Store(err) => err.fmt(formatter),
+            }
+        }
+    }
+
+    impl Error for ConsentForkTestError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            match self {
+                Self::Layer(err) => Some(err),
+                Self::InvalidId(err) => Some(err),
+                Self::Store(err) => Some(err),
+            }
+        }
+    }
+
+    impl From<HarnessLayerError> for ConsentForkTestError {
+        fn from(err: HarnessLayerError) -> Self {
+            Self::Layer(err)
+        }
+    }
+
+    impl From<InvalidHarnessId> for ConsentForkTestError {
+        fn from(err: InvalidHarnessId) -> Self {
+            Self::InvalidId(err)
+        }
+    }
+
+    impl From<StoreError> for ConsentForkTestError {
+        fn from(err: StoreError) -> Self {
+            Self::Store(err)
+        }
+    }
+
     #[test]
-    fn harness_consent_new_thread_fork_ignores_revoked_parent_session_harness() {
+    fn harness_consent_new_thread_fork_ignores_revoked_parent_session_harness()
+    -> Result<(), ConsentForkTestError> {
+        let harnesses = test_harness_policy()?;
+        let pi = HarnessId::parse("pi")?;
+        let cc = HarnessId::parse("cc")?;
         let models = vec![CatalogModel {
-            harness: CatalogHarness::Pi,
+            harness: pi.clone(),
             id: String::from("pi-default"),
             name: String::from("Pi Default"),
             context: None,
             default_effort: ReasoningEffort::Medium,
             supported_efforts: vec![ReasoningEffort::Medium],
         }];
-        let allowed = vec![CatalogHarness::Pi];
+        let allowed = vec![pi];
         let catalog = AllowedCatalog {
+            harnesses: &harnesses,
             allowed: &allowed,
             models: &models,
         };
@@ -1473,7 +1615,7 @@ mod harness_consent_tests {
             &catalog,
             ConversationId::new(1),
             &[],
-            Some(CatalogHarness::Cc),
+            Some(&cc),
             ParsedForkPlan::NewThread {
                 up_to_block_id: None,
                 content: Some(String::from("hello")),
@@ -1486,7 +1628,7 @@ mod harness_consent_tests {
             &catalog,
             ConversationId::new(1),
             &[],
-            Some(CatalogHarness::Cc),
+            Some(&cc),
             ParsedForkPlan::Edit {
                 up_to_block_id: None,
                 content: String::from("edited"),
@@ -1495,16 +1637,16 @@ mod harness_consent_tests {
         );
         assert!(matches!(
             edit_fork,
-            Err(ManagerApiError::HarnessConsentRequired {
-                harness: ManagerHarnessId::Cc
-            })
+            Err(ManagerApiError::HarnessConsentRequired { ref harness, ref display_name })
+                if harness == &cc && display_name == harnesses.display_name(&cc)
         ));
+        Ok(())
     }
 
-    fn sample_pi_models() -> Vec<CatalogModel> {
+    fn sample_pi_models(pi: &HarnessId) -> Vec<CatalogModel> {
         vec![
             CatalogModel {
-                harness: CatalogHarness::Pi,
+                harness: pi.clone(),
                 id: String::from("alpha-model"),
                 name: String::from("Alpha Model"),
                 context: None,
@@ -1512,7 +1654,7 @@ mod harness_consent_tests {
                 supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
             },
             CatalogModel {
-                harness: CatalogHarness::Pi,
+                harness: pi.clone(),
                 id: String::from("beta-model"),
                 name: String::from("Beta Model"),
                 context: None,
@@ -1525,6 +1667,7 @@ mod harness_consent_tests {
     fn seed_switched_conversation(
         store: &beamshift_store::SqliteStore,
         dir: &std::path::Path,
+        pi: &HarnessId,
         models: &[CatalogModel],
     ) -> Result<
         (
@@ -1546,7 +1689,11 @@ mod harness_consent_tests {
             remote_url: None,
         })?;
         assert_eq!(project.id, project_id);
-        assert!(store.replace_harness_models_if_allowed(CatalogHarness::Pi, models)?);
+        assert!(store.replace_harness_models_if_allowed(
+            pi,
+            CatalogWriteGate::Unconditional,
+            models,
+        )?);
         store.create_conversation_with_blocks(
             &project_id,
             &[
@@ -1581,7 +1728,7 @@ mod harness_consent_tests {
 
     #[test]
     fn edit_fork_after_model_switch_succeeds_with_preceding_visible_block_and_rejects_config_id()
-    -> Result<(), beamshift_store::StoreError> {
+    -> Result<(), ConsentForkTestError> {
         use std::fs;
 
         use beamshift_contracts::{ManagerBlockPayloadDto, ReasoningEffortLevel};
@@ -1591,27 +1738,30 @@ mod harness_consent_tests {
 
         use crate::manager_records::blocks_to_dtos;
 
+        let harnesses = test_harness_policy()?;
+        let pi = HarnessId::parse("pi")?;
         let dir = std::env::temp_dir().join(format!("beamshift-edit-switch-{}", Uuid::new_v4()));
         assert!(fs::create_dir_all(&dir).is_ok());
         let store = SqliteStore::open(&dir)?;
-        let models = sample_pi_models();
-        let (parent, ids) = seed_switched_conversation(&store, &dir, &models)?;
+        let models = sample_pi_models(&pi);
+        let (parent, ids) = seed_switched_conversation(&store, &dir, &pi, &models)?;
         let (first_reply_id, switch_config_id) = (ids[2], ids[3]);
         let parent_blocks = store.list_blocks(parent.id)?;
-        let dtos = blocks_to_dtos(parent_blocks.clone(), &models, false);
+        let dtos = blocks_to_dtos(parent_blocks.clone(), &models, &[], false);
         assert!(matches!(
             dtos[2].payload,
             ManagerBlockPayloadDto::ModelSwitch { .. }
         ));
         assert_eq!(dtos[2].id, switch_config_id.as_i64());
 
-        let allowed = vec![CatalogHarness::Pi];
+        let allowed = vec![pi.clone()];
         let catalog = AllowedCatalog {
+            harnesses: &harnesses,
             allowed: &allowed,
             models: &models,
         };
         let selection = SelectionOverride {
-            harness: Some(ManagerHarnessId::Pi),
+            harness: Some(pi),
             model: Some(String::from("beta-model")),
             reasoning_effort: Some(ReasoningEffortLevel::High),
         };
@@ -1667,15 +1817,18 @@ mod send_message_attachment_tests {
     use std::thread;
 
     use axum::body::Body;
+    use beamshift_contracts::HarnessId;
     use beamshift_core::ledger::{
         BlockPayload, ConversationId, LedgerStore, ReasoningEffort, Role,
     };
-    use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+    use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
     use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
     use beamshift_store::SqliteStore;
     use uuid::Uuid;
 
     use crate::attachment_name::AttachmentFileName;
+    use crate::harness_policy::HarnessPolicy;
+    use crate::harness_policy::test_support::test_harness_policy;
     use crate::manager_attachments::ManagerAttachmentStore;
 
     use super::{
@@ -1686,6 +1839,7 @@ mod send_message_attachment_tests {
     struct TestEnv {
         root: PathBuf,
         store: SqliteStore,
+        harnesses: Arc<HarnessPolicy>,
         attachments: Arc<ManagerAttachmentStore>,
         project_id: ProjectId,
     }
@@ -1696,6 +1850,7 @@ mod send_message_attachment_tests {
                 .join(format!("beamshift-manager-send-{label}-{}", Uuid::new_v4()));
             fs::create_dir_all(&root).map_err(|err| err.to_string())?;
             let store = SqliteStore::open(&root).map_err(|err| err.to_string())?;
+            let harnesses = test_harness_policy().map_err(|err| err.to_string())?;
             let project_id = ProjectId::new(Uuid::new_v4().to_string());
             drop(
                 store
@@ -1708,11 +1863,13 @@ mod send_message_attachment_tests {
                     })
                     .map_err(|err| err.to_string())?,
             );
+            let pi = HarnessId::parse("pi").map_err(|err| err.to_string())?;
             let replaced = store
                 .replace_harness_models_if_allowed(
-                    CatalogHarness::Pi,
+                    &pi,
+                    CatalogWriteGate::Unconditional,
                     &[CatalogModel {
-                        harness: CatalogHarness::Pi,
+                        harness: pi.clone(),
                         id: String::from("pi-default"),
                         name: String::from("Pi Default"),
                         context: None,
@@ -1729,6 +1886,7 @@ mod send_message_attachment_tests {
             Ok(Self {
                 root,
                 store,
+                harnesses,
                 attachments,
                 project_id,
             })
@@ -1753,6 +1911,7 @@ mod send_message_attachment_tests {
             };
             commit_send_message(
                 &self.store,
+                &self.harnesses,
                 &self.attachments,
                 |cid| self.workspace_dir(cid),
                 &SendMessageInput {
@@ -1855,11 +2014,6 @@ mod send_message_attachment_tests {
     async fn send_message_accepts_attachment_only_and_matches_collision_filenames()
     -> Result<(), String> {
         let env = TestEnv::open("materialize")?;
-        let selection = SelectionOverride {
-            harness: None,
-            model: None,
-            reasoning_effort: None,
-        };
         let pre_existing_dir = env
             .workspace_dir(ConversationId::new(1))
             .join("attachments");
@@ -1876,19 +2030,9 @@ mod send_message_attachment_tests {
         let first_uuid = Uuid::parse_str(&first.id).map_err(|err| err.to_string())?;
         let expected_first_name = format!("mockup-{}.png", &first_uuid.simple().to_string()[..8]);
 
-        let created = commit_send_message(
-            &env.store,
-            &env.attachments,
-            |cid| env.workspace_dir(cid),
-            &SendMessageInput {
-                project_id: &env.project_id,
-                conversation_id: None,
-                content: "   ",
-                attachment_ids: std::slice::from_ref(&first.id),
-                selection: &selection,
-            },
-        )
-        .map_err(|_| String::from("expected first send to succeed"))?;
+        let created = env
+            .send(None, "   ", std::slice::from_ref(&first.id))
+            .map_err(|_| String::from("expected first send to succeed"))?;
 
         let conv_id = ConversationId::new(created.conversation_id);
         let blocks = env
@@ -1926,19 +2070,13 @@ mod send_message_attachment_tests {
         let second_uuid = Uuid::parse_str(&second.id).map_err(|err| err.to_string())?;
         let expected_second_name = format!("mockup-{}.png", &second_uuid.simple().to_string()[..8]);
 
-        let followup = commit_send_message(
-            &env.store,
-            &env.attachments,
-            |cid| env.workspace_dir(cid),
-            &SendMessageInput {
-                project_id: &env.project_id,
-                conversation_id: Some(created.conversation_id),
-                content: "Updated version",
-                attachment_ids: &[second.id],
-                selection: &selection,
-            },
-        )
-        .map_err(|_| String::from("expected followup send to succeed"))?;
+        let followup = env
+            .send(
+                Some(created.conversation_id),
+                "Updated version",
+                &[second.id],
+            )
+            .map_err(|_| String::from("expected followup send to succeed"))?;
         assert_eq!(followup.conversation_id, created.conversation_id);
         assert!(followup.queued);
         assert_workspace_attachment_text(&env, conv_id, &expected_second_name, "png-two")?;
@@ -1988,6 +2126,7 @@ mod send_message_attachment_tests {
 
         let failed = commit_send_message(
             &env.store,
+            &env.harnesses,
             &env.attachments,
             |cid| env.workspace_dir(cid),
             &SendMessageInput {
@@ -2033,6 +2172,7 @@ mod send_message_attachment_tests {
         };
         let created = commit_send_message(
             &env.store,
+            &env.harnesses,
             &env.attachments,
             |cid| env.workspace_dir(cid),
             &SendMessageInput {
@@ -2048,6 +2188,7 @@ mod send_message_attachment_tests {
         for idx in 0..MAX_QUEUED_MESSAGES {
             let queued = commit_send_message(
                 &env.store,
+                &env.harnesses,
                 &env.attachments,
                 |cid| env.workspace_dir(cid),
                 &SendMessageInput {
@@ -2071,6 +2212,7 @@ mod send_message_attachment_tests {
 
         let overflow = commit_send_message(
             &env.store,
+            &env.harnesses,
             &env.attachments,
             |cid| env.workspace_dir(cid),
             &SendMessageInput {
@@ -2092,6 +2234,7 @@ mod send_message_attachment_tests {
 
         let retried = commit_send_message(
             &env.store,
+            &env.harnesses,
             &env.attachments,
             |cid| env.workspace_dir(cid),
             &SendMessageInput {
@@ -2152,6 +2295,7 @@ mod send_message_attachment_tests {
         let spawn_sender = |label: &'static str, id: String| {
             let root = env.root.clone();
             let store = Arc::clone(&store);
+            let harnesses = Arc::clone(&env.harnesses);
             let attachments = Arc::clone(&env.attachments);
             let project_id = env.project_id.clone();
             thread::spawn(move || {
@@ -2162,6 +2306,7 @@ mod send_message_attachment_tests {
                 };
                 commit_send_message(
                     &store,
+                    &harnesses,
                     &attachments,
                     |cid| {
                         root.join("manager-workspaces")
@@ -2205,15 +2350,16 @@ pub(super) mod delete_conversation_tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use beamshift_contracts::ManagerRunStage;
+    use beamshift_contracts::{HarnessId, InvalidHarnessId, ManagerRunStage};
     use beamshift_core::change::ChangeTopic;
     use beamshift_core::ledger::{
         BlockPayload, ConversationId, LedgerStore, NewBlock, ReasoningEffort, Role, StreamId,
         StreamingDelta, StreamingKind,
     };
-    use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+    use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
     use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
     use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+    use beamshift_harness::HarnessLayerError;
     use beamshift_isolated_vm::VmToolchain;
     use beamshift_ledger::reactivity::DeferSignal;
     use beamshift_store::{SqliteStore, StoreError};
@@ -2226,6 +2372,8 @@ pub(super) mod delete_conversation_tests {
     use crate::bus::ChangeHub;
     use crate::dashboard::HostMemorySample;
     use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
+    use crate::harness_policy::test_support::test_harness_policy;
+    use crate::harness_policy::{ConsentPolicyError, HarnessPolicy};
     use crate::manager_attachments::{ManagerAttachmentOpenError, ManagerAttachmentStore};
     use crate::manager_runner::ManagerRunner;
     use crate::manager_vm::{ConversationDirScope, ManagerVmPool, ManagerVmPoolConfig};
@@ -2239,6 +2387,9 @@ pub(super) mod delete_conversation_tests {
         McpAuth(McpAuthError),
         Agentd(AgentdBridgeError),
         Api(ManagerApiError),
+        Harness(HarnessLayerError),
+        InvalidHarness(InvalidHarnessId),
+        Consent(ConsentPolicyError),
         Join(tokio::task::JoinError),
         BusClosed,
     }
@@ -2253,9 +2404,30 @@ pub(super) mod delete_conversation_tests {
                 Self::McpAuth(err) => write!(formatter, "mcp auth error: {err}"),
                 Self::Agentd(err) => write!(formatter, "agentd error: {err}"),
                 Self::Api(err) => write!(formatter, "manager api error: {err:?}"),
+                Self::Harness(err) => write!(formatter, "harness error: {err}"),
+                Self::InvalidHarness(err) => write!(formatter, "invalid harness id: {err}"),
+                Self::Consent(err) => write!(formatter, "consent policy error: {err}"),
                 Self::Join(err) => write!(formatter, "join error: {err}"),
                 Self::BusClosed => formatter.write_str("change bus closed unexpectedly"),
             }
+        }
+    }
+
+    impl From<HarnessLayerError> for DeleteTestError {
+        fn from(err: HarnessLayerError) -> Self {
+            Self::Harness(err)
+        }
+    }
+
+    impl From<InvalidHarnessId> for DeleteTestError {
+        fn from(err: InvalidHarnessId) -> Self {
+            Self::InvalidHarness(err)
+        }
+    }
+
+    impl From<ConsentPolicyError> for DeleteTestError {
+        fn from(err: ConsentPolicyError) -> Self {
+            Self::Consent(err)
         }
     }
 
@@ -2336,6 +2508,7 @@ pub(super) mod delete_conversation_tests {
     pub(in crate::manager_api) struct TestManagerFixture {
         pub(in crate::manager_api) dir: TempDirGuard,
         pub(in crate::manager_api) store: Arc<SqliteStore>,
+        pub(in crate::manager_api) harnesses: Arc<HarnessPolicy>,
         pub(in crate::manager_api) bus: Arc<ChangeHub>,
         pub(in crate::manager_api) agentd: Arc<AgentdBroker>,
         pub(in crate::manager_api) mcp_auth: Arc<McpTokenBroker>,
@@ -2360,6 +2533,7 @@ pub(super) mod delete_conversation_tests {
         ) -> Result<Self, DeleteTestError> {
             let dir = TempDirGuard::new(prefix)?;
             let store = Arc::new(SqliteStore::open(&dir.path)?);
+            let harnesses = test_harness_policy()?;
             let (bus, defer_signal) = ChangeHub::new();
             let bus = Arc::new(bus);
             let credentials = GuestCredentials::start(dir.path.join("guest-credentials")).await?;
@@ -2380,6 +2554,7 @@ pub(super) mod delete_conversation_tests {
                 data_dir: dir.path.clone(),
                 toolchain,
                 store: Arc::clone(&store),
+                harnesses: Arc::clone(&harnesses),
                 bus: Arc::clone(&bus),
                 agentd: Arc::clone(&agentd),
                 mcp_auth: Arc::clone(&mcp_auth),
@@ -2389,6 +2564,7 @@ pub(super) mod delete_conversation_tests {
             let attachments = Arc::new(ManagerAttachmentStore::open_under_data_dir(&dir.path)?);
             let (runner, wake_rx) = ManagerRunner::new(
                 Arc::clone(&store),
+                Arc::clone(&harnesses),
                 Arc::clone(&bus),
                 Arc::clone(&agentd),
                 Arc::clone(&pool),
@@ -2397,6 +2573,7 @@ pub(super) mod delete_conversation_tests {
             Ok(Self {
                 dir,
                 store,
+                harnesses,
                 bus,
                 agentd,
                 mcp_auth,
@@ -2472,9 +2649,10 @@ pub(super) mod delete_conversation_tests {
             },
         )?;
         assert_eq!(tail.stream_id, StreamId::new("stream-1"));
+        let pi = HarnessId::parse("pi")?;
         let session = fixture.store.upsert_manager_session(
             conv.id,
-            CatalogHarness::Pi,
+            &pi,
             Some(&HarnessSessionId::new("sess-1")),
             Some(&VmId::new("vm-1")),
         )?;
@@ -2740,10 +2918,12 @@ pub(super) mod delete_conversation_tests {
             TestManagerFixture::with_toolchain("beamshift-delete-active-turn", toolchain).await?;
         let project_id = create_test_project(&fixture.store, "proj-active", &fixture.dir.path)?;
 
+        let pi = HarnessId::parse("pi")?;
         let seeded = fixture.store.replace_harness_models_if_allowed(
-            CatalogHarness::Pi,
+            &pi,
+            CatalogWriteGate::Unconditional,
             &[CatalogModel {
-                harness: CatalogHarness::Pi,
+                harness: pi.clone(),
                 id: String::from("pi-default"),
                 name: String::from("Pi Default"),
                 context: None,
@@ -2842,13 +3022,12 @@ pub(super) mod delete_conversation_tests {
 mod create_conversation_tests {
     use std::sync::Arc;
 
-    use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
+    use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
     use beamshift_core::change::ChangeTopic;
-    use beamshift_core::harness_consent::HarnessConsentStore;
     use beamshift_core::ledger::{
         BlockPayload, ConversationId, LedgerStore, ReasoningEffort, Role,
     };
-    use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+    use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
     use beamshift_core::project::ProjectId;
     use tokio::sync::Mutex;
 
@@ -2865,11 +3044,13 @@ mod create_conversation_tests {
     };
 
     fn seed_pi_models(fixture: &TestManagerFixture) -> Result<(), DeleteTestError> {
+        let pi = HarnessId::parse("pi")?;
         let seeded = fixture.store.replace_harness_models_if_allowed(
-            CatalogHarness::Pi,
+            &pi,
+            CatalogWriteGate::Unconditional,
             &[
                 CatalogModel {
-                    harness: CatalogHarness::Pi,
+                    harness: pi.clone(),
                     id: String::from("pi-default"),
                     name: String::from("Pi Default"),
                     context: None,
@@ -2877,7 +3058,7 @@ mod create_conversation_tests {
                     supported_efforts: vec![ReasoningEffort::Low, ReasoningEffort::Medium],
                 },
                 CatalogModel {
-                    harness: CatalogHarness::Pi,
+                    harness: pi.clone(),
                     id: String::from("pi-pro"),
                     name: String::from("Pi Pro"),
                     context: None,
@@ -2896,6 +3077,7 @@ mod create_conversation_tests {
         let fixture = TestManagerFixture::new("beamshift-create-conv-bare").await?;
         let project_id = create_test_project(&fixture.store, "proj-bare", &fixture.dir.path)?;
         seed_pi_models(&fixture)?;
+        let pi = HarnessId::parse("pi")?;
         let lifecycle_lock = Arc::new(Mutex::new(()));
         let (mut bus_rx, attach) = fixture.bus.attach(None);
         assert_eq!(
@@ -2905,6 +3087,7 @@ mod create_conversation_tests {
 
         let created = create_project_conversation(
             &fixture.store,
+            &fixture.harnesses,
             &lifecycle_lock,
             &fixture.bus,
             project_id.clone(),
@@ -2924,10 +3107,10 @@ mod create_conversation_tests {
             created.last_processed_block_id,
             initial_blocks[0].id.as_i64()
         );
-        assert!(blocks_to_dtos(initial_blocks.clone(), &[], false).is_empty());
+        assert!(blocks_to_dtos(initial_blocks.clone(), &[], &[], false).is_empty());
         let cfg = active_conversation_config(&initial_blocks);
         assert!(cfg.is_some_and(|item| {
-            item.harness == ManagerHarnessId::Pi
+            item.harness == pi
                 && item.model == "pi-default"
                 && item.reasoning_effort == ReasoningEffort::Medium
         }));
@@ -2940,6 +3123,7 @@ mod create_conversation_tests {
             .map_err(|err| DeleteTestError::Io(std::io::Error::other(err.to_string())))?;
         let sent = commit_send_message(
             &fixture.store,
+            &fixture.harnesses,
             &attachments,
             |cid| fixture.pool.workspace_dir(cid),
             &SendMessageInput {
@@ -2948,7 +3132,7 @@ mod create_conversation_tests {
                 content: "first user message",
                 attachment_ids: &[],
                 selection: &SelectionOverride {
-                    harness: Some(ManagerHarnessId::Pi),
+                    harness: Some(pi),
                     model: Some(String::from("pi-default")),
                     reasoning_effort: Some(ReasoningEffortLevel::Medium),
                 },
@@ -2958,7 +3142,7 @@ mod create_conversation_tests {
         assert!(!sent.queued);
 
         let blocks = fixture.store.list_blocks(conv_id)?;
-        let visible = blocks_to_dtos(blocks.clone(), &[], false);
+        let visible = blocks_to_dtos(blocks.clone(), &[], &[], false);
         assert_eq!(visible.len(), 1);
         assert!(matches!(
             &blocks.last().map(|block| &block.payload),
@@ -2979,6 +3163,7 @@ mod create_conversation_tests {
         let fixture = TestManagerFixture::new("beamshift-create-conv-cfg").await?;
         let project_id = create_test_project(&fixture.store, "proj-cfg", &fixture.dir.path)?;
         seed_pi_models(&fixture)?;
+        let pi = HarnessId::parse("pi")?;
         let lifecycle_lock = Arc::new(Mutex::new(()));
         let (mut bus_rx, attach) = fixture.bus.attach(None);
         assert_eq!(
@@ -2988,11 +3173,12 @@ mod create_conversation_tests {
 
         let created = create_project_conversation(
             &fixture.store,
+            &fixture.harnesses,
             &lifecycle_lock,
             &fixture.bus,
             project_id.clone(),
             SelectionOverride {
-                harness: Some(ManagerHarnessId::Pi),
+                harness: Some(pi.clone()),
                 model: Some(String::from("pi-default")),
                 reasoning_effort: Some(ReasoningEffortLevel::Low),
             },
@@ -3006,10 +3192,10 @@ mod create_conversation_tests {
             created.last_processed_block_id,
             initial_blocks[0].id.as_i64()
         );
-        assert!(blocks_to_dtos(initial_blocks.clone(), &[], false).is_empty());
+        assert!(blocks_to_dtos(initial_blocks.clone(), &[], &[], false).is_empty());
         let cfg = active_conversation_config(&initial_blocks);
         assert!(cfg.is_some_and(|item| {
-            item.harness == ManagerHarnessId::Pi
+            item.harness == pi
                 && item.model == "pi-default"
                 && item.reasoning_effort == ReasoningEffort::Low
         }));
@@ -3021,6 +3207,7 @@ mod create_conversation_tests {
             .map_err(|err| DeleteTestError::Io(std::io::Error::other(err.to_string())))?;
         let sent = commit_send_message(
             &fixture.store,
+            &fixture.harnesses,
             &attachments,
             |cid| fixture.pool.workspace_dir(cid),
             &SendMessageInput {
@@ -3029,7 +3216,7 @@ mod create_conversation_tests {
                 content: "hello empty chat",
                 attachment_ids: &[],
                 selection: &SelectionOverride {
-                    harness: Some(ManagerHarnessId::Pi),
+                    harness: Some(pi),
                     model: Some(String::from("pi-pro")),
                     reasoning_effort: Some(ReasoningEffortLevel::High),
                 },
@@ -3043,7 +3230,7 @@ mod create_conversation_tests {
         assert!(updated_cfg.is_some_and(|item| {
             item.model == "pi-pro" && item.reasoning_effort == ReasoningEffort::High
         }));
-        assert_eq!(blocks_to_dtos(after_blocks, &[], false).len(), 1);
+        assert_eq!(blocks_to_dtos(after_blocks, &[], &[], false).len(), 1);
 
         fixture.finish().await;
         Ok(())
@@ -3055,11 +3242,13 @@ mod create_conversation_tests {
         let fixture = TestManagerFixture::new("beamshift-create-conv-reject").await?;
         let project_id = create_test_project(&fixture.store, "proj-valid", &fixture.dir.path)?;
         seed_pi_models(&fixture)?;
+        let cc = HarnessId::parse("cc")?;
         let lifecycle_lock = Arc::new(Mutex::new(()));
         let (mut bus_rx, _) = fixture.bus.attach(None);
 
         let missing = create_project_conversation(
             &fixture.store,
+            &fixture.harnesses,
             &lifecycle_lock,
             &fixture.bus,
             ProjectId::new("does-not-exist"),
@@ -3074,11 +3263,12 @@ mod create_conversation_tests {
 
         let unconsented = create_project_conversation(
             &fixture.store,
+            &fixture.harnesses,
             &lifecycle_lock,
             &fixture.bus,
             project_id.clone(),
             SelectionOverride {
-                harness: Some(ManagerHarnessId::Cc),
+                harness: Some(cc.clone()),
                 model: None,
                 reasoning_effort: None,
             },
@@ -3086,9 +3276,8 @@ mod create_conversation_tests {
         .await;
         assert!(matches!(
             unconsented,
-            Err(ManagerApiError::HarnessConsentRequired {
-                harness: ManagerHarnessId::Cc
-            })
+            Err(ManagerApiError::HarnessConsentRequired { ref harness, ref display_name })
+                if harness == &cc && display_name == fixture.harnesses.display_name(&cc)
         ));
         assert!(fixture.store.list_conversations(&project_id)?.is_empty());
         assert!(bus_rx.try_recv().is_err());
@@ -3102,11 +3291,13 @@ mod create_conversation_tests {
     -> Result<(), DeleteTestError> {
         let fixture = TestManagerFixture::new("beamshift-create-conv-consent").await?;
         let project_id = create_test_project(&fixture.store, "proj-consent", &fixture.dir.path)?;
+        let cc = HarnessId::parse("cc")?;
         let lifecycle_lock = Arc::new(Mutex::new(()));
         let (mut bus_rx, _) = fixture.bus.attach(None);
 
         let no_models = create_project_conversation(
             &fixture.store,
+            &fixture.harnesses,
             &lifecycle_lock,
             &fixture.bus,
             project_id.clone(),
@@ -3124,14 +3315,13 @@ mod create_conversation_tests {
             ))
         ));
 
-        let granted = fixture
-            .store
-            .set_harness_consent(CatalogHarness::Cc, true)?;
+        let (granted, _) = fixture.harnesses.set_consent(&fixture.store, &cc, true)?;
         assert!(granted);
         let seeded_cc = fixture.store.replace_harness_models_if_allowed(
-            CatalogHarness::Cc,
+            &cc,
+            CatalogWriteGate::RequireStoredConsent,
             &[CatalogModel {
-                harness: CatalogHarness::Cc,
+                harness: cc.clone(),
                 id: String::from("cc-default"),
                 name: String::from("CC Default"),
                 context: None,
@@ -3140,14 +3330,13 @@ mod create_conversation_tests {
             }],
         )?;
         assert!(seeded_cc);
-        let newly_enabled = fixture
-            .store
-            .set_harness_consent(CatalogHarness::Cc, false)?;
+        let (newly_enabled, _) = fixture.harnesses.set_consent(&fixture.store, &cc, false)?;
         assert!(!newly_enabled);
-        assert!(!fixture.store.is_harness_allowed(CatalogHarness::Cc)?);
+        assert!(!fixture.harnesses.is_harness_allowed(&fixture.store, &cc)?);
 
         let only_unconsented = create_project_conversation(
             &fixture.store,
+            &fixture.harnesses,
             &lifecycle_lock,
             &fixture.bus,
             project_id.clone(),

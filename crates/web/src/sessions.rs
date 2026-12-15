@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use beamshift_contracts::{
-    ProjectRecord, ProjectWorktreeRecord, RunningVmSummary, ScratchSummary, TabKindWire,
+    HarnessId, ProjectRecord, ProjectWorktreeRecord, RunningVmSummary, ScratchSummary, TabKindWire,
     TabOwnerWire, TabStateWire, TabSummary,
 };
 use leptos::prelude::*;
@@ -83,6 +83,7 @@ pub enum SessionRequest {
     LaunchVm {
         owner: SessionOwner,
         entrypoint: Option<String>,
+        harness: Option<HarnessId>,
         label: String,
         worktree_id: Option<String>,
         branch: Option<String>,

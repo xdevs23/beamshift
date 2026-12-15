@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    ManagerHarnessId, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
-    RunningVmSummary, StopVmResponse, TabSummary, VmCatalogResponse,
+    OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, RunningVmSummary,
+    StopVmResponse, TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -66,9 +66,7 @@ pub fn build_open_session_callback(
                 Err(err) => {
                     if !deps.set_url_state.is_disposed() {
                         let harness = match &request {
-                            SessionRequest::LaunchVm { entrypoint, .. } => entrypoint
-                                .as_deref()
-                                .and_then(ManagerHarnessId::from_entrypoint_id),
+                            SessionRequest::LaunchVm { harness, .. } => harness.clone(),
                             SessionRequest::AttachVm { .. } | SessionRequest::HostShell { .. } => {
                                 None
                             }

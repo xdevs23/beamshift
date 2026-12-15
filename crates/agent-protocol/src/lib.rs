@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use serde::{Deserialize, Serialize};
 
 pub const AGENT_PROTOCOL_VERSION: u32 = 1;
@@ -56,7 +56,7 @@ pub enum AgentErrorCode {
 pub struct DiscoveredModel {
     pub id: String,
     pub name: String,
-    pub harness: ManagerHarnessId,
+    pub harness: HarnessId,
     #[serde(default)]
     pub context: Option<String>,
     pub default_effort: ReasoningEffortLevel,
@@ -65,13 +65,13 @@ pub struct DiscoveredModel {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredHarness {
-    pub id: ManagerHarnessId,
+    pub id: HarnessId,
     pub models: Vec<DiscoveredModel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessDiscoveryError {
-    pub harness: ManagerHarnessId,
+    pub harness: HarnessId,
     pub message: String,
 }
 
@@ -150,7 +150,7 @@ pub enum HarnessTurnEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartSessionSpec {
-    pub harness: ManagerHarnessId,
+    pub harness: HarnessId,
     pub cwd: String,
     pub session_dir: String,
     #[serde(default)]
@@ -179,7 +179,7 @@ pub enum HostToAgentd {
     DiscoverCatalog {
         request_id: String,
         #[serde(default)]
-        harnesses: Vec<ManagerHarnessId>,
+        harnesses: Vec<HarnessId>,
     },
     StartSession {
         request_id: String,
@@ -231,7 +231,7 @@ pub enum AgentdToHost {
     SessionReady {
         request_id: String,
         session_id: String,
-        harness: ManagerHarnessId,
+        harness: HarnessId,
     },
     TurnAccepted {
         request_id: String,

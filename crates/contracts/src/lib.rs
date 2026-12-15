@@ -3,6 +3,7 @@
 
 mod attachments;
 mod dashboard;
+mod harness;
 mod harness_consent;
 mod manager;
 
@@ -21,6 +22,7 @@ pub use dashboard::{
     VmGuestProcess, VmHealthStatusWire, VmObservabilityRecord, VmSubsystemCheck,
     VmSubsystemKindWire, WorkspaceAttentionSummary,
 };
+pub use harness::{HarnessId, InvalidHarnessId, MAX_HARNESS_ID_LEN};
 pub use harness_consent::{
     HarnessConsentEntryDto, HarnessConsentResponse, SetHarnessConsentRequest,
 };
@@ -30,11 +32,11 @@ pub use manager::{
     ManagerApprovalDecisionKind, ManagerAttachmentUploadResponse, ManagerBlockDto,
     ManagerBlockPayloadDto, ManagerCatalogResponse, ManagerCompactionReason,
     ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
-    ManagerHarnessDto, ManagerHarnessId, ManagerModelDto, ManagerNixProgressDto,
-    ManagerQueuedMessageDto, ManagerRole, ManagerRunStage, ManagerRunStatusDto, ManagerStatusKind,
-    ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory, ManagerToolKind,
-    ManagerToolPresentationDto, ManagerTransferModeWire, ReasoningEffortLevel,
-    SendManagerMessageRequest, SendManagerMessageResponse, StopManagerConversationResponse,
+    ManagerHarnessDto, ManagerModelDto, ManagerNixProgressDto, ManagerQueuedMessageDto,
+    ManagerRole, ManagerRunStage, ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind,
+    ManagerStreamingTailDto, ManagerToolCategory, ManagerToolKind, ManagerToolPresentationDto,
+    ManagerTransferModeWire, ReasoningEffortLevel, SendManagerMessageRequest,
+    SendManagerMessageResponse, StopManagerConversationResponse,
     TransferManagerConversationRequest, TransferManagerConversationResponse,
     UpdateManagerSettingsRequest, first_non_empty_line,
 };
@@ -230,6 +232,8 @@ pub struct VmEntrypoint {
     pub id: String,
     pub label: String,
     pub flag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

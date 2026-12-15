@@ -289,23 +289,21 @@ pub fn ProjectHotbar(ctx: HotbarCtx) -> impl IntoView {
                 aria-label="Pinned projects"
                 class=pill_cls
             >
-                <div class="inline-flex items-center gap-1">
-                    <ForEnumerate
-                        each=move || pinned_ids.get()
-                        key=|id| id.clone()
-                        children=move |index, project_id| {
-                            let slot_number = Signal::derive(move || index.get() + 1);
-                            view! {
-                                <HotbarSlot
-                                    ctx=ctx
-                                    project_id=project_id
-                                    slot_number=slot_number
-                                    add_btn_ref=add_btn_ref
-                                />
-                            }
+                <ForEnumerate
+                    each=move || pinned_ids.get()
+                    key=|id| id.clone()
+                    children=move |index, project_id| {
+                        let slot_number = Signal::derive(move || index.get() + 1);
+                        view! {
+                            <HotbarSlot
+                                ctx=ctx
+                                project_id=project_id
+                                slot_number=slot_number
+                                add_btn_ref=add_btn_ref
+                            />
                         }
-                    />
-                </div>
+                    }
+                />
 
                 <Show when=move || !is_full.get()>
                     <HotbarAddSlot

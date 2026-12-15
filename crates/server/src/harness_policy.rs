@@ -1,103 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashMap;
-use std::env;
 use std::error::Error;
 use std::fmt;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use beamshift_contracts::{HarnessConsentEntryDto, HarnessId, ManagerHarnessDto, VmEntrypoint};
 use beamshift_core::harness_consent::{HarnessConsentStore, StoredHarnessConsent};
 use beamshift_harness::{ForkSupport, HarnessDescriptor, HarnessLayer};
 use beamshift_store::{SqliteStore, StoreError};
-use serde::Deserialize;
 
 use crate::api::ApiError;
-
-const HARNESS_MANIFEST_ENV: &str = "BEAMSHIFT_HARNESS_MANIFEST";
-
-#[derive(Debug)]
-pub enum HarnessPolicyError {
-    ReadManifest {
-        path: PathBuf,
-        source: io::Error,
-    },
-    ParseManifest {
-        path: PathBuf,
-        source: serde_json::Error,
-    },
-}
-
-impl fmt::Display for HarnessPolicyError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ReadManifest { path, source } => {
-                write!(
-                    formatter,
-                    "failed to read harness manifest {}: {source}",
-                    path.display()
-                )
-            }
-            Self::ParseManifest { path, source } => {
-                write!(
-                    formatter,
-                    "failed to parse harness manifest {}: {source}",
-                    path.display()
-                )
-            }
-        }
-    }
-}
-
-impl Error for HarnessPolicyError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::ReadManifest { source, .. } => Some(source),
-            Self::ParseManifest { source, .. } => Some(source),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessLicenseEntry {
-    pub nonfree: bool,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessManifest {
-    #[serde(default)]
-    pub harnesses: HashMap<HarnessId, HarnessLicenseEntry>,
-    #[serde(default)]
-    pub packages: HashMap<String, HarnessLicenseEntry>,
-}
-
-impl HarnessManifest {
-    pub fn load_from_env() -> Result<Self, HarnessPolicyError> {
-        let Some(path) = env::var_os(HARNESS_MANIFEST_ENV) else {
-            return Ok(Self::default());
-        };
-        if path.is_empty() {
-            return Ok(Self::default());
-        }
-        Self::load_from_path(Path::new(&path))
-    }
-
-    pub fn load_from_path(path: &Path) -> Result<Self, HarnessPolicyError> {
-        let raw = fs::read_to_string(path).map_err(|source| HarnessPolicyError::ReadManifest {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        serde_json::from_str::<Self>(&raw).map_err(|source| HarnessPolicyError::ParseManifest {
-            path: path.to_path_buf(),
-            source,
-        })
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidEntrypoint {
@@ -155,18 +68,12 @@ impl From<StoreError> for ConsentPolicyError {
 
 pub struct HarnessPolicy {
     layer: Arc<HarnessLayer>,
-    manifest: HarnessManifest,
 }
 
 impl HarnessPolicy {
     #[must_use]
-    pub fn with_manifest(layer: Arc<HarnessLayer>, manifest: HarnessManifest) -> Self {
-        Self { layer, manifest }
-    }
-
-    pub fn load_with_env_manifest(layer: Arc<HarnessLayer>) -> Result<Self, HarnessPolicyError> {
-        let manifest = HarnessManifest::load_from_env()?;
-        Ok(Self::with_manifest(layer, manifest))
+    pub const fn new(layer: Arc<HarnessLayer>) -> Self {
+        Self { layer }
     }
 
     #[must_use]
@@ -190,13 +97,7 @@ impl HarnessPolicy {
         let Some(descriptor) = self.descriptor(id) else {
             return true;
         };
-        if let Some(entry) = self.manifest.harnesses.get(id) {
-            return entry.nonfree;
-        }
-        if let Some(entry) = self.manifest.packages.get(descriptor.package_name) {
-            return entry.nonfree;
-        }
-        descriptor.default_nonfree
+        self.layer.manifest().is_nonfree(descriptor)
     }
 
     #[must_use]
@@ -407,16 +308,17 @@ impl HarnessPolicy {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use beamshift_harness::{
         BoxFuture, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessDriver,
-        HarnessEntrypoint, HarnessLayer, HarnessLayerError, HarnessModel, ImagePromptSupport,
-        SessionStartSpec, StartedSession, TurnEventSink,
+        HarnessEntrypoint, HarnessLayer, HarnessLayerError, HarnessManifest, HarnessModel,
+        ImagePromptSupport, SessionStartSpec, StartedSession, TurnEventSink,
     };
     use beamshift_registry::Registry;
 
-    use super::{HarnessManifest, HarnessPolicy};
+    use super::HarnessPolicy;
 
     const SYNTHETIC_PI_ENTRYPOINTS: &[HarnessEntrypoint] = &[HarnessEntrypoint {
         id: "pi",
@@ -454,12 +356,10 @@ pub(crate) mod test_support {
         vendor: None,
         package_name: "pi-coding-agent",
         binary_name: "pi",
-        binary_env_var: "BEAMSHIFT_PI_BIN",
         mcp_config_env_var: None,
         mcp_schema_path_prefix: None,
         terminal_entrypoints: SYNTHETIC_PI_ENTRYPOINTS,
         accent_css_var: "--live",
-        default_nonfree: false,
         sort_order: 10,
         capabilities: HarnessCapabilities {
             fork: ForkSupport::Entry {
@@ -478,12 +378,10 @@ pub(crate) mod test_support {
         vendor: Some("Anthropic"),
         package_name: "claude-code",
         binary_name: "claude",
-        binary_env_var: "BEAMSHIFT_CC_BIN",
         mcp_config_env_var: Some("BEAMSHIFT_CC_MCP_CONFIG"),
         mcp_schema_path_prefix: None,
         terminal_entrypoints: SYNTHETIC_CC_ENTRYPOINTS,
         accent_css_var: "--brand",
-        default_nonfree: true,
         sort_order: 20,
         capabilities: HarnessCapabilities {
             fork: ForkSupport::Session {
@@ -502,12 +400,10 @@ pub(crate) mod test_support {
         vendor: Some("Google"),
         package_name: "antigravity-cli",
         binary_name: "agy",
-        binary_env_var: "BEAMSHIFT_AGY_BIN",
         mcp_config_env_var: Some("BEAMSHIFT_CC_MCP_CONFIG"),
         mcp_schema_path_prefix: Some(".gemini/antigravity-cli/mcp/"),
         terminal_entrypoints: SYNTHETIC_AGY_ENTRYPOINTS,
         accent_css_var: "--info",
-        default_nonfree: true,
         sort_order: 30,
         capabilities: HarnessCapabilities {
             fork: ForkSupport::Unsupported,
@@ -526,22 +422,30 @@ pub(crate) mod test_support {
             self.descriptor
         }
 
-        fn discover_models(&self) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+        fn discover_models(
+            &self,
+            manifest: &HarnessManifest,
+        ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+            assert_eq!(manifest.binary_for(self.descriptor), None);
             Box::pin(async { Ok(Vec::new()) })
         }
 
         fn start_session(
             &self,
             spec: SessionStartSpec,
+            manifest: &HarnessManifest,
             events: Arc<dyn TurnEventSink>,
         ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
+            assert_eq!(manifest.binary_for(self.descriptor), None);
             drop(spec);
             drop(events);
             Box::pin(async { Err(DriverError::SessionClosed) })
         }
     }
 
-    pub(crate) fn test_harness_layer() -> Result<Arc<HarnessLayer>, HarnessLayerError> {
+    pub(crate) fn test_harness_layer_with_manifest(
+        manifest: HarnessManifest,
+    ) -> Result<Arc<HarnessLayer>, HarnessLayerError> {
         let mut registry = Registry::new();
         registry.push::<dyn HarnessDriver>(Arc::new(SyntheticDriver {
             descriptor: &SYNTHETIC_PI_DESCRIPTOR,
@@ -552,42 +456,42 @@ pub(crate) mod test_support {
         registry.push::<dyn HarnessDriver>(Arc::new(SyntheticDriver {
             descriptor: &SYNTHETIC_AGY_DESCRIPTOR,
         }));
-        HarnessLayer::from_registry(&registry).map(Arc::new)
+        HarnessLayer::from_registry(&registry, manifest).map(Arc::new)
     }
 
     pub(crate) fn test_harness_policy() -> Result<Arc<HarnessPolicy>, HarnessLayerError> {
-        let layer = test_harness_layer()?;
-        Ok(Arc::new(HarnessPolicy::with_manifest(
-            layer,
-            HarnessManifest::default(),
-        )))
+        let packages = BTreeMap::from([
+            (String::from("pi-coding-agent"), false),
+            (String::from("claude-code"), true),
+            (String::from("antigravity-cli"), true),
+        ]);
+        let manifest = HarnessManifest::from_nonfree_flags(BTreeMap::new(), packages);
+        let layer = test_harness_layer_with_manifest(manifest)?;
+        Ok(Arc::new(HarnessPolicy::new(layer)))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
     use std::error::Error;
     use std::fmt;
     use std::fs;
     use std::path::PathBuf;
 
     use beamshift_contracts::{HarnessId, InvalidHarnessId};
-    use beamshift_harness::HarnessLayerError;
+    use beamshift_harness::{HarnessLayerError, HarnessManifest};
     use beamshift_store::{SqliteStore, StoreError};
     use uuid::Uuid;
 
-    use super::test_support::test_harness_layer;
-    use super::{
-        ConsentPolicyError, HarnessLicenseEntry, HarnessManifest, HarnessPolicy, HarnessPolicyError,
-    };
+    use super::test_support::test_harness_layer_with_manifest;
+    use super::{ConsentPolicyError, HarnessPolicy};
 
     #[derive(Debug)]
     enum PolicyTestError {
         Io(std::io::Error),
         Store(StoreError),
         Layer(HarnessLayerError),
-        Policy(HarnessPolicyError),
         Consent(ConsentPolicyError),
         InvalidId(InvalidHarnessId),
     }
@@ -598,7 +502,6 @@ mod tests {
                 Self::Io(err) => err.fmt(formatter),
                 Self::Store(err) => err.fmt(formatter),
                 Self::Layer(err) => err.fmt(formatter),
-                Self::Policy(err) => err.fmt(formatter),
                 Self::Consent(err) => err.fmt(formatter),
                 Self::InvalidId(err) => err.fmt(formatter),
             }
@@ -611,7 +514,6 @@ mod tests {
                 Self::Io(err) => Some(err),
                 Self::Store(err) => Some(err),
                 Self::Layer(err) => Some(err),
-                Self::Policy(err) => Some(err),
                 Self::Consent(err) => Some(err),
                 Self::InvalidId(err) => Some(err),
             }
@@ -633,12 +535,6 @@ mod tests {
     impl From<HarnessLayerError> for PolicyTestError {
         fn from(err: HarnessLayerError) -> Self {
             Self::Layer(err)
-        }
-    }
-
-    impl From<HarnessPolicyError> for PolicyTestError {
-        fn from(err: HarnessPolicyError) -> Self {
-            Self::Policy(err)
         }
     }
 
@@ -679,117 +575,34 @@ mod tests {
     }
 
     #[test]
-    fn manifest_load_from_path_parses_valid_and_rejects_missing_malformed_or_unknown_fields()
-    -> Result<(), PolicyTestError> {
-        let dir = TempDirGuard::new("beamshift-harness-manifest")?;
-
-        let missing = dir.path.join("missing.json");
-        let missing_err = HarnessManifest::load_from_path(&missing);
-        assert!(matches!(
-            missing_err,
-            Err(HarnessPolicyError::ReadManifest { ref path, .. }) if path == &missing
-        ));
-        if let Err(err) = missing_err {
-            assert!(err.source().is_some());
+    fn missing_manifest_entries_fail_closed_as_nonfree() -> Result<(), PolicyTestError> {
+        let layer = test_harness_layer_with_manifest(HarnessManifest::default())?;
+        let policy = HarnessPolicy::new(layer);
+        for raw_id in ["pi", "cc", "agy", "codex"] {
+            let id = HarnessId::parse(raw_id)?;
+            assert!(policy.is_nonfree(&id));
         }
-
-        let malformed = dir.path.join("malformed.json");
-        fs::write(&malformed, "{ not json")?;
-        let malformed_err = HarnessManifest::load_from_path(&malformed);
-        assert!(matches!(
-            malformed_err,
-            Err(HarnessPolicyError::ParseManifest { ref path, .. }) if path == &malformed
-        ));
-        if let Err(err) = malformed_err {
-            assert!(err.source().is_some());
-        }
-
-        let unknown_top = dir.path.join("unknown-top.json");
-        fs::write(&unknown_top, r#"{"harnesses": {}, "extra_key": true}"#)?;
-        assert!(matches!(
-            HarnessManifest::load_from_path(&unknown_top),
-            Err(HarnessPolicyError::ParseManifest { .. })
-        ));
-
-        let unknown_entry = dir.path.join("unknown-entry.json");
-        fs::write(
-            &unknown_entry,
-            r#"{"packages": {"claude-code": {"nonfree": true, "unexpected": 1}}}"#,
-        )?;
-        assert!(matches!(
-            HarnessManifest::load_from_path(&unknown_entry),
-            Err(HarnessPolicyError::ParseManifest { .. })
-        ));
-
-        let valid = dir.path.join("valid.json");
-        fs::write(
-            &valid,
-            r#"{
-                "harnesses": { "pi": { "nonfree": true } },
-                "packages": { "claude-code": { "nonfree": false } }
-            }"#,
-        )?;
-        let parsed = HarnessManifest::load_from_path(&valid)?;
-        let pi = HarnessId::parse("pi")?;
-        assert_eq!(
-            parsed.harnesses.get(&pi),
-            Some(&HarnessLicenseEntry { nonfree: true })
-        );
-        assert_eq!(
-            parsed.packages.get("claude-code"),
-            Some(&HarnessLicenseEntry { nonfree: false })
-        );
         Ok(())
     }
 
     #[test]
-    fn manifest_precedence_prefers_harness_override_over_package_and_descriptor_defaults()
-    -> Result<(), PolicyTestError> {
+    fn manifest_precedence_prefers_harness_override_over_package() -> Result<(), PolicyTestError> {
         let dir = TempDirGuard::new("beamshift-policy-precedence")?;
         let store = SqliteStore::open(&dir.path)?;
-        let layer = test_harness_layer()?;
         let pi = HarnessId::parse("pi")?;
         let cc = HarnessId::parse("cc")?;
         let agy = HarnessId::parse("agy")?;
         let removed = HarnessId::parse("codex")?;
 
-        let mut harnesses = HashMap::new();
-        assert!(
-            harnesses
-                .insert(cc.clone(), HarnessLicenseEntry { nonfree: true })
-                .is_none()
-        );
-        assert!(
-            harnesses
-                .insert(pi.clone(), HarnessLicenseEntry { nonfree: true })
-                .is_none()
-        );
-
-        let mut packages = HashMap::new();
-        assert!(
-            packages
-                .insert(
-                    String::from("claude-code"),
-                    HarnessLicenseEntry { nonfree: false },
-                )
-                .is_none()
-        );
-        assert!(
-            packages
-                .insert(
-                    String::from("antigravity-cli"),
-                    HarnessLicenseEntry { nonfree: false },
-                )
-                .is_none()
-        );
-
-        let policy = HarnessPolicy::with_manifest(
-            layer,
-            HarnessManifest {
-                harnesses,
-                packages,
-            },
-        );
+        let harnesses = BTreeMap::from([(cc.clone(), true), (pi.clone(), true)]);
+        let packages = BTreeMap::from([
+            (String::from("claude-code"), false),
+            (String::from("antigravity-cli"), false),
+        ]);
+        let layer = test_harness_layer_with_manifest(HarnessManifest::from_nonfree_flags(
+            harnesses, packages,
+        ))?;
+        let policy = HarnessPolicy::new(layer);
 
         assert!(policy.is_nonfree(&cc));
         assert!(policy.is_nonfree(&pi));

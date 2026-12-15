@@ -53,6 +53,120 @@
 
       harnessCrates = builtins.filter (nixpkgs.lib.hasPrefix "harness-") workspaceCrates;
 
+      isLicenseFree = lib: lic:
+        if builtins.isAttrs lic && lic ? licenseType && lib.licenses ? evaluateProperty then
+          lib.licenses.evaluateProperty (item: (item.free or false) == true) true lic
+        else
+          builtins.isAttrs lic && (lic.free or false) == true;
+
+      isPackageNonfree = lib: pkg:
+        let
+          hasLicense = pkg ? meta && pkg.meta ? license;
+          licenses = lib.toList (pkg.meta.license or [ ]);
+        in
+        if !hasLicense || licenses == [ ] then
+          true
+        else
+          builtins.any (lic: !(isLicenseFree lib lic)) licenses;
+
+      packageBinary = lib: pkg:
+        let
+          mainProgram = pkg.meta.mainProgram or null;
+        in
+        if builtins.isString mainProgram && mainProgram != "" then
+          lib.getExe pkg
+        else
+          null;
+
+      manifestEntryFor = lib: includeBinary: pkg:
+        let
+          binary = if includeBinary then packageBinary lib pkg else null;
+        in
+        {
+          nonfree = isPackageNonfree lib pkg;
+        } // lib.optionalAttrs (binary != null) {
+          inherit binary;
+        };
+
+      mergeManifestEntries = lib: prev: next:
+        let
+          binary = if next ? binary then next.binary else prev.binary or null;
+        in
+        {
+          nonfree = prev.nonfree || next.nonfree;
+        } // lib.optionalAttrs (binary != null) {
+          inherit binary;
+        };
+
+      manifestPackagesFrom = lib: includeBinary: pkgList:
+        builtins.foldl'
+          (acc: pkg:
+            let
+              name = builtins.unsafeDiscardStringContext (lib.getName pkg);
+              entry = manifestEntryFor lib includeBinary pkg;
+              merged = if acc ? ${name} then mergeManifestEntries lib acc.${name} entry else entry;
+            in
+            acc // { ${name} = merged; })
+          { }
+          (builtins.filter lib.isDerivation pkgList);
+
+      manifestPackagesWithCc10x = lib: includeBinary: pkgList: cc10xBase:
+        let
+          basePackages = manifestPackagesFrom lib includeBinary pkgList;
+        in
+        if cc10xBase == null then
+          basePackages
+        else
+          let
+            entry = manifestEntryFor lib includeBinary cc10xBase;
+            merged =
+              if basePackages ? "claude-code-10x" then
+                mergeManifestEntries lib basePackages."claude-code-10x" entry
+              else
+                entry;
+          in
+          basePackages // { "claude-code-10x" = merged; };
+
+      hostHarnessManifestFor = system: pkgs:
+        let
+          agenticNixpkgs = agentic-vm.inputs.nixpkgs;
+          ultraVm = agentic-vm.inputs.ultra-vm;
+          guestNixpkgs = ultraVm.inputs.nixpkgs-guest;
+          lib = guestNixpkgs.lib;
+          vmLib = agentic-vm.lib.perSystem.${system};
+          harnessPkgs = import agenticNixpkgs {
+            inherit system;
+            config.allowUnfree = true;
+          };
+          harnessModules = agenticNixpkgs.lib.concatMap
+            (name: (import "${agentic-vm}/harnesses/${name}" { pkgs = harnessPkgs; }).guestModules)
+            (builtins.attrNames vmLib.harnesses);
+          evaluated = guestNixpkgs.lib.nixosSystem {
+            inherit system;
+            specialArgs = ultraVm.nixosModules.foundrixSpecialArgs // {
+              inherit harnessPkgs;
+              ftlproxy = ultraVm.inputs.ftlproxy;
+            };
+            modules = [
+              ultraVm.inputs.microvm.nixosModules.microvm
+              ultraVm.nixosModules.guest
+              "${ultraVm}/guest/gpu.nix"
+              "${agentic-vm}/common/guest.nix"
+              {
+                isolatedVm = {
+                  voidport = ultraVm.packages.${system}.voidport;
+                  voidportTag = "voidport-0";
+                  qemu = ultraVm.packages.${system}.qemu;
+                };
+              }
+            ] ++ harnessModules;
+          };
+          cc10xBase = (claude-code-10x.packages.${system} or { }).claude-base or null;
+        in
+        (pkgs.formats.json { }).generate "beamshift-harness-manifest.json" {
+          packages = manifestPackagesWithCc10x lib false evaluated.config.environment.systemPackages cc10xBase;
+        };
+
       cleanWorkspaceArtifacts = ''
         for pkg in \
           beamshift_actor beamshift-actor \
@@ -650,6 +764,7 @@
           sherpaLibDir = sherpaOnnxLibDirFor pkgs;
           hasVmLib = builtins.hasAttr system agentic-vm.lib.perSystem;
           hasVmPkgs = builtins.hasAttr system agentic-vm.packages;
+          hostHarnessManifest = hostHarnessManifestFor system pkgs;
         in
         pkgs.stdenv.mkDerivation {
           pname = "beamshift-server";
@@ -689,6 +804,7 @@
               ${if hasVmLib then ''
               --set-default BEAMSHIFT_AGENTIC_VM_FLAKE "${self}" \
               --set-default BEAMSHIFT_VM_FLAKE_ATTR "beamshift-vm" \
+              --set-default BEAMSHIFT_HARNESS_MANIFEST "${hostHarnessManifest}" \
               '' else ''
               --set-default BEAMSHIFT_AGENTIC_VM_FLAKE "${agentic-vm}" \
               ''} \
@@ -901,13 +1017,18 @@
                 };
               };
             };
-          agentdGuestModule = { config, lib, pkgs, harnessPkgs ? pkgs, ... }:
+          agentdGuestModule = { config, lib, pkgs, ... }:
             let
               runtimeDir = config.isolatedVm.runtimeDir;
               agentdConfigPath = "${runtimeDir}/${agentdConfigFile}";
-              hasCc = builtins.hasAttr "cc" vmLib.harnesses;
-              hasAgy = builtins.hasAttr "agy" vmLib.harnesses;
-              hasPi = builtins.hasAttr "pi" vmLib.harnesses;
+              setupServices = map (name: "${name}.service") (
+                builtins.filter
+                  (name: lib.hasPrefix "agentic-vm-" name && lib.hasSuffix "-setup" name)
+                  (builtins.attrNames config.systemd.services)
+              );
+              guestHarnessManifest = (pkgs.formats.json { }).generate "beamshift-guest-harness-manifest.json" {
+                packages = manifestPackagesWithCc10x lib true config.environment.systemPackages cc10xBase;
+              };
             in
             {
               environment.systemPackages = [ agentd ];
@@ -915,7 +1036,7 @@
                 description = "Beamshift VM agent harness daemon";
                 wantedBy = [ "multi-user.target" ];
                 after = [ "isolated-vm-setup.service" "isolated-vm-voidport.service" "network.target" ]
-                  ++ lib.optional hasCc "agentic-vm-cc-setup.service";
+                  ++ setupServices;
                 requires = [ "isolated-vm-voidport.service" ];
                 unitConfig.ConditionPathExists = agentdConfigPath;
                 environment = {
@@ -927,16 +1048,10 @@
                   BEAMSHIFT_CLIPBOARD_CONFIG = "${runtimeDir}/${clipboardConfigFile}";
                   BEAMSHIFT_MCP_CONFIG = "${runtimeDir}/${mcpConfigFile}";
                   BEAMSHIFT_CC_MCP_CONFIG = "${runtimeDir}/${ccMcpConfigFile}";
+                  BEAMSHIFT_HARNESS_MANIFEST = "${guestHarnessManifest}";
                 }
-                // lib.optionalAttrs hasCc {
-                  BEAMSHIFT_CC_BIN = lib.getExe config.agenticVm.cc.package;
+                // lib.optionalAttrs (config.agenticVm.harnesses ? cc) {
                   CLAUDE_CODE_PLUGIN_DIRS = "${beamshiftCcBoardPlugin}";
-                }
-                // lib.optionalAttrs hasAgy {
-                  BEAMSHIFT_AGY_BIN = lib.getExe harnessPkgs.antigravity-cli;
-                }
-                // lib.optionalAttrs hasPi {
-                  BEAMSHIFT_PI_BIN = lib.getExe harnessPkgs.pi-coding-agent;
                 };
                 serviceConfig = {
                   ExecStart = "${agentd}/bin/beamshift-agentd serve";
@@ -1335,6 +1450,7 @@
           beamshift-agentd = beamshiftAgentdFor pkgs;
           beamshift-clipboard-shim = beamshiftClipboardShimFor pkgs;
         } // nixpkgs.lib.optionalAttrs (builtins.hasAttr system agentic-vm.lib.perSystem) {
+          beamshift-harness-manifest = hostHarnessManifestFor system pkgs;
           beamshift-vm = beamshiftVmFor system pkgs;
         });
       apps = nixpkgs.lib.genAttrs systems (system:
@@ -1386,6 +1502,7 @@
           } // nixpkgs.lib.optionalAttrs (builtins.hasAttr system agentic-vm.lib.perSystem) {
             BEAMSHIFT_AGENTIC_VM_FLAKE = "${self}";
             BEAMSHIFT_VM_FLAKE_ATTR = "beamshift-vm";
+            BEAMSHIFT_HARNESS_MANIFEST = "${hostHarnessManifestFor system pkgs}";
           };
         in
         {

@@ -78,6 +78,7 @@ use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError, resolve
 use beamshift_daemon_protocol::protocol::VmToolchainWire;
 use beamshift_daemon_protocol::run_dir::default_data_dir;
 use beamshift_guest_wire::{CLIPBOARD_API_PREFIX, MCP_API_PATH};
+use beamshift_harness::HarnessManifest;
 use beamshift_isolated_vm::VmToolchain;
 use beamshift_ledger::reactivity::DeferSignal;
 use beamshift_store::SqliteStore;
@@ -187,11 +188,13 @@ async fn run(args: Args) -> Result<(), ServerError> {
         .transpose()?;
 
     let store = Arc::new(SqliteStore::open(&paths.data_dir).map_err(ServerError::Store)?);
-    let harness_layer =
-        Arc::new(beamshift_harnesses::load_harness_layer().map_err(ServerError::HarnessLayer)?);
-    let harnesses = Arc::new(
-        HarnessPolicy::load_with_env_manifest(harness_layer).map_err(ServerError::HarnessPolicy)?,
+    let harness_manifest =
+        HarnessManifest::load_from_env().map_err(ServerError::HarnessManifest)?;
+    let harness_layer = Arc::new(
+        beamshift_harnesses::load_harness_layer(harness_manifest)
+            .map_err(ServerError::HarnessLayer)?,
     );
+    let harnesses = Arc::new(HarnessPolicy::new(harness_layer));
     let status = store.status().map_err(ServerError::Store)?;
     let (bus, tabs_changed) = ChangeHub::new();
     let bus = Arc::new(bus);

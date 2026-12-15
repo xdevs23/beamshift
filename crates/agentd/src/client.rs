@@ -1124,7 +1124,10 @@ async fn handle_start_session(
     let sink: Arc<dyn TurnEventSink> = Arc::new(OutboundTurnSink {
         outbound_tx: outbound_tx.clone(),
     });
-    match driver.start_session(start_spec, sink).await {
+    match driver
+        .start_session(start_spec, layer.manifest(), sink)
+        .await
+    {
         Ok(started) => {
             *lock_unpoison(active_sender) = Some(started.handle.commands_sender());
             *active_session = Some(started.handle);
@@ -1298,16 +1301,19 @@ async fn handle_close_session(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::error::Error;
+    use std::ffi::OsString;
     use std::fmt;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use beamshift_agent_protocol::StartSessionSpec;
     use beamshift_contracts::ReasoningEffortLevel;
     use beamshift_harness::{
         BoxFuture, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessDriver,
-        HarnessId, HarnessLayer, HarnessLayerError, HarnessModel, ImagePromptSupport,
-        InvalidHarnessId, SessionStartSpec, StartedSession, TurnEventSink,
+        HarnessId, HarnessLayer, HarnessLayerError, HarnessManifest, HarnessManifestEntry,
+        HarnessManifestError, HarnessModel, ImagePromptSupport, InvalidHarnessId, SessionStartSpec,
+        StartedSession, TurnEventSink, resolve_harness_program,
     };
     use beamshift_registry::Registry;
 
@@ -1318,6 +1324,7 @@ mod tests {
     #[derive(Debug)]
     enum ClientTestError {
         Layer(HarnessLayerError),
+        Manifest(HarnessManifestError),
         InvalidId(InvalidHarnessId),
     }
 
@@ -1325,6 +1332,7 @@ mod tests {
         fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
                 Self::Layer(err) => err.fmt(formatter),
+                Self::Manifest(err) => err.fmt(formatter),
                 Self::InvalidId(err) => err.fmt(formatter),
             }
         }
@@ -1334,6 +1342,7 @@ mod tests {
         fn source(&self) -> Option<&(dyn Error + 'static)> {
             match self {
                 Self::Layer(err) => Some(err),
+                Self::Manifest(err) => Some(err),
                 Self::InvalidId(err) => Some(err),
             }
         }
@@ -1342,6 +1351,12 @@ mod tests {
     impl From<HarnessLayerError> for ClientTestError {
         fn from(err: HarnessLayerError) -> Self {
             Self::Layer(err)
+        }
+    }
+
+    impl From<HarnessManifestError> for ClientTestError {
+        fn from(err: HarnessManifestError) -> Self {
+            Self::Manifest(err)
         }
     }
 
@@ -1365,12 +1380,10 @@ mod tests {
         vendor: None,
         package_name: "first-pkg",
         binary_name: "first-bin",
-        binary_env_var: "BEAMSHIFT_TEST_FIRST_BIN",
         mcp_config_env_var: None,
         mcp_schema_path_prefix: None,
         terminal_entrypoints: &[],
         accent_css_var: "--live",
-        default_nonfree: false,
         sort_order: 10,
         capabilities: TEST_CAPS,
     };
@@ -1382,12 +1395,10 @@ mod tests {
         vendor: None,
         package_name: "second-pkg",
         binary_name: "second-bin",
-        binary_env_var: "BEAMSHIFT_TEST_SECOND_BIN",
         mcp_config_env_var: None,
         mcp_schema_path_prefix: None,
         terminal_entrypoints: &[],
         accent_css_var: "--brand",
-        default_nonfree: true,
         sort_order: 20,
         capabilities: TEST_CAPS,
     };
@@ -1395,6 +1406,7 @@ mod tests {
     struct StubDriver {
         descriptor: &'static HarnessDescriptor,
         fail_discovery: bool,
+        observed_programs: Arc<Mutex<Vec<OsString>>>,
     }
 
     impl HarnessDriver for StubDriver {
@@ -1402,7 +1414,14 @@ mod tests {
             self.descriptor
         }
 
-        fn discover_models(&self) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+        fn discover_models(
+            &self,
+            manifest: &HarnessManifest,
+        ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+            let program = resolve_harness_program(self.descriptor, manifest);
+            if let Ok(mut guard) = self.observed_programs.lock() {
+                guard.push(program);
+            }
             let descriptor = self.descriptor;
             let fail = self.fail_discovery;
             Box::pin(async move {
@@ -1427,8 +1446,13 @@ mod tests {
         fn start_session(
             &self,
             spec: SessionStartSpec,
+            manifest: &HarnessManifest,
             events: Arc<dyn TurnEventSink>,
         ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
+            let program = resolve_harness_program(self.descriptor, manifest);
+            if let Ok(mut guard) = self.observed_programs.lock() {
+                guard.push(program);
+            }
             drop(spec);
             drop(events);
             Box::pin(async { Err(DriverError::SessionClosed) })
@@ -1440,12 +1464,14 @@ mod tests {
         registry.push::<dyn HarnessDriver>(Arc::new(StubDriver {
             descriptor: &SECOND_DESC,
             fail_discovery: true,
+            observed_programs: Arc::new(Mutex::new(Vec::new())),
         }));
         registry.push::<dyn HarnessDriver>(Arc::new(StubDriver {
             descriptor: &FIRST_DESC,
             fail_discovery: false,
+            observed_programs: Arc::new(Mutex::new(Vec::new())),
         }));
-        HarnessLayer::from_registry(&registry)
+        HarnessLayer::from_registry(&registry, HarnessManifest::default())
     }
 
     #[test]
@@ -1515,6 +1541,43 @@ mod tests {
 
         let error_harnesses: Vec<HarnessId> = errors.into_iter().map(|err| err.harness).collect();
         assert_eq!(error_harnesses, vec![cc, agy]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discover_protocol_harnesses_passes_populated_manifest_binary_to_driver()
+    -> Result<(), ClientTestError> {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = Registry::new();
+        registry.push::<dyn HarnessDriver>(Arc::new(StubDriver {
+            descriptor: &FIRST_DESC,
+            fail_discovery: false,
+            observed_programs: Arc::clone(&observed),
+        }));
+        let manifest = HarnessManifest::new(
+            BTreeMap::new(),
+            BTreeMap::from([(
+                String::from("first-pkg"),
+                HarnessManifestEntry {
+                    nonfree: false,
+                    binary: Some(String::from("/nix/store/demo/bin/first-bin")),
+                },
+            )]),
+        )?;
+        let layer = HarnessLayer::from_registry(&registry, manifest)?;
+        let pi = HarnessId::parse("pi")?;
+        let (harnesses, errors) =
+            discover_protocol_harnesses(&layer, std::slice::from_ref(&pi)).await;
+        assert!(errors.is_empty());
+        assert_eq!(harnesses.len(), 1);
+        assert_eq!(
+            observed
+                .lock()
+                .ok()
+                .map(|guard| guard.clone())
+                .unwrap_or_default(),
+            vec![OsString::from("/nix/store/demo/bin/first-bin")]
+        );
         Ok(())
     }
 }

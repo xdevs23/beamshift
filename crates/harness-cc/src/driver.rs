@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -9,11 +9,11 @@ use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
 use beamshift_contracts::ReasoningEffortLevel;
 use beamshift_harness::{
     BoxFuture, ChildProcess, DriverError, DriverTurnEvent, ForkSupport, HarnessCapabilities,
-    HarnessDescriptor, HarnessDriver, HarnessEntrypoint, HarnessModel, ImagePromptSupport,
-    LiveSessionHandle, PreparedTurnAttachments, SessionCommand, SessionStartSpec, StartedSession,
-    TurnEventSink, TurnRequest, compose_turn_text, parse_effort_token, pick_preferred_effort,
-    prepare_turn_attachments, reply_oneshot, resolve_harness_program, resolve_mcp_config_path,
-    sort_and_dedup_efforts,
+    HarnessDescriptor, HarnessDriver, HarnessEntrypoint, HarnessManifest, HarnessModel,
+    ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments, SessionCommand,
+    SessionStartSpec, StartedSession, TurnEventSink, TurnRequest, compose_turn_text,
+    parse_effort_token, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
+    resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,12 +44,10 @@ pub const CC_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
     vendor: Some("Anthropic"),
     package_name: "claude-code",
     binary_name: "claude",
-    binary_env_var: "BEAMSHIFT_CC_BIN",
     mcp_config_env_var: Some("BEAMSHIFT_CC_MCP_CONFIG"),
     mcp_schema_path_prefix: None,
     terminal_entrypoints: CC_ENTRYPOINTS,
     accent_css_var: "--brand",
-    default_nonfree: true,
     sort_order: 20,
     capabilities: HarnessCapabilities {
         fork: ForkSupport::Session {
@@ -60,10 +58,6 @@ pub const CC_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         image_prompt_support: ImagePromptSupport::Always,
     },
 };
-
-fn claude_program() -> OsString {
-    resolve_harness_program(CC_DESCRIPTOR.binary_env_var, CC_DESCRIPTOR.binary_name)
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CcDriver;
@@ -80,20 +74,31 @@ impl HarnessDriver for CcDriver {
         &CC_DESCRIPTOR
     }
 
-    fn discover_models(&self) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
-        Box::pin(discover_claude_models())
+    fn discover_models(
+        &self,
+        manifest: &HarnessManifest,
+    ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+        let program = resolve_harness_program(self.descriptor(), manifest);
+        Box::pin(discover_claude_models(program))
     }
 
     fn start_session(
         &self,
         spec: SessionStartSpec,
+        manifest: &HarnessManifest,
         events: Arc<dyn TurnEventSink>,
     ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
+        let program = resolve_harness_program(self.descriptor(), manifest);
         let allow_inline_images = matches!(
             self.descriptor().capabilities.image_prompt_support,
             ImagePromptSupport::Always
         );
-        Box::pin(start_claude_session(spec, events, allow_inline_images))
+        Box::pin(start_claude_session(
+            spec,
+            program,
+            events,
+            allow_inline_images,
+        ))
     }
 }
 
@@ -345,8 +350,8 @@ const fn claude_effort_arg(level: ReasoningEffortLevel) -> Option<&'static str> 
     }
 }
 
-async fn discover_claude_models() -> Result<Vec<HarnessModel>, DriverError> {
-    let mut command = Command::new(claude_program());
+async fn discover_claude_models(program: OsString) -> Result<Vec<HarnessModel>, DriverError> {
+    let mut command = Command::new(program);
     let configured = command.args([
         "-p",
         "--input-format",
@@ -454,11 +459,12 @@ async fn wait_control_response(
 }
 
 fn spawn_claude_live(
+    program: &OsStr,
     spec: &SessionStartSpec,
     initial_session_id: Option<&str>,
     fork_session: bool,
 ) -> Result<ChildProcess, DriverError> {
-    let mut command = Command::new(claude_program());
+    let mut command = Command::new(program);
     let mut args = vec![
         "-p".to_owned(),
         "--input-format".to_owned(),
@@ -517,6 +523,7 @@ fn spawn_claude_live(
 
 async fn start_claude_session(
     spec: SessionStartSpec,
+    program: OsString,
     events: Arc<dyn TurnEventSink>,
     allow_inline_images: bool,
 ) -> Result<StartedSession, DriverError> {
@@ -524,7 +531,7 @@ async fn start_claude_session(
         .resume_session_id
         .is_none()
         .then(|| Uuid::new_v4().to_string());
-    let mut child = spawn_claude_live(&spec, generated_session_id.as_deref(), false)?;
+    let mut child = spawn_claude_live(&program, &spec, generated_session_id.as_deref(), false)?;
     let init_id = "init-1".to_owned();
     let request = ControlRequestOut {
         kind: "control_request",
@@ -557,6 +564,7 @@ async fn start_claude_session(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let actor = ClaudeSessionActor {
         child,
+        program,
         events,
         spec,
         session_id: session_id.clone(),
@@ -835,6 +843,7 @@ fn emit_block_end(turn_id: &str, block: OpenBlock, events: &dyn TurnEventSink) {
 
 struct ClaudeSessionActor {
     child: ChildProcess,
+    program: OsString,
     events: Arc<dyn TurnEventSink>,
     spec: SessionStartSpec,
     session_id: String,
@@ -1027,7 +1036,7 @@ impl ClaudeSessionActor {
         fork_session: bool,
         turn_id: Option<&str>,
     ) -> Result<(), DriverError> {
-        let mut new_child = spawn_claude_live(&next_spec, None, fork_session)?;
+        let mut new_child = spawn_claude_live(&self.program, &next_spec, None, fork_session)?;
         let req_id = self.alloc_control_id();
         let control = ControlRequestOut {
             kind: "control_request",

@@ -155,13 +155,13 @@ mod tests {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
     use beamshift_contracts::{HarnessId, InvalidHarnessId};
-    use beamshift_harness::HarnessLayerError;
+    use beamshift_harness::{HarnessLayerError, HarnessManifest};
     use beamshift_store::{SqliteStore, StoreError};
     use uuid::Uuid;
 
     use super::ensure_entrypoint_allowed;
     use crate::harness_policy::test_support::test_harness_policy;
-    use crate::harness_policy::{ConsentPolicyError, HarnessManifest, HarnessPolicy};
+    use crate::harness_policy::{ConsentPolicyError, HarnessPolicy};
     use crate::manager_api::{ManagerApiError, ensure_manager_harness_allowed};
 
     #[derive(Debug)]
@@ -256,9 +256,11 @@ mod tests {
     -> Result<(), ConsentApiTestError> {
         let dir = TempDirGuard::new("beamshift-consent-cold-start")?;
         let store = SqliteStore::open(&dir.path)?;
-        let layer = Arc::new(beamshift_harnesses::load_harness_layer()?);
+        let layer = Arc::new(beamshift_harnesses::load_harness_layer(
+            HarnessManifest::default(),
+        )?);
         let descriptors = layer.descriptors();
-        let policy = HarnessPolicy::with_manifest(layer, HarnessManifest::default());
+        let policy = HarnessPolicy::new(layer);
 
         let consents = policy.list_consents(&store)?;
         let descriptor_ids: Vec<&str> = descriptors.iter().map(|desc| desc.id).collect();

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use beamshift_harness::HarnessManifest;
 use beamshift_harnesses::load_harness_layer;
 use clap::{Parser, Subcommand};
 use tracing::error;
@@ -35,7 +36,17 @@ enum CommandKind {
 async fn main() -> ExitCode {
     init_tracing();
     let cli = Cli::parse();
-    let harness_layer = match load_harness_layer() {
+    let manifest = match HarnessManifest::load_from_env() {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            error!(
+                error = &err as &dyn Error,
+                "failed to load harness manifest"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let harness_layer = match load_harness_layer(manifest) {
         Ok(layer) => Arc::new(layer),
         Err(err) => {
             error!(

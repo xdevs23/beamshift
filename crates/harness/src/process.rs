@@ -8,19 +8,23 @@ use std::path::Path;
 use nix::unistd::{AccessFlags, access};
 
 use crate::descriptor::HarnessDescriptor;
+use crate::manifest::HarnessManifest;
 
 const DEFAULT_PATH: &str = "/usr/bin:/bin";
 
 #[must_use]
-pub fn resolve_harness_program(env_var: &str, default_program: &'static str) -> OsString {
-    std::env::var_os(env_var)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| OsString::from(default_program))
+pub fn resolve_harness_program(
+    descriptor: &HarnessDescriptor,
+    manifest: &HarnessManifest,
+) -> OsString {
+    manifest
+        .binary_for(descriptor)
+        .map_or_else(|| OsString::from(descriptor.binary_name), OsString::from)
 }
 
 #[must_use]
-pub fn is_descriptor_available(descriptor: &HarnessDescriptor) -> bool {
-    let program = resolve_harness_program(descriptor.binary_env_var, descriptor.binary_name);
+pub fn is_descriptor_available(descriptor: &HarnessDescriptor, manifest: &HarnessManifest) -> bool {
+    let program = resolve_harness_program(descriptor, manifest);
     is_executable_available(&program, None)
 }
 
@@ -84,21 +88,30 @@ fn is_executable_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::error::Error;
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::fmt;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
 
+    use beamshift_contracts::{HarnessId, InvalidHarnessId};
     use uuid::Uuid;
 
-    use super::{is_executable_available, is_executable_available_in};
+    use crate::descriptor::{
+        ForkSupport, HarnessCapabilities, HarnessDescriptor, ImagePromptSupport,
+    };
+    use crate::manifest::{HarnessManifest, HarnessManifestEntry, HarnessManifestError};
+
+    use super::{is_executable_available, is_executable_available_in, resolve_harness_program};
 
     #[derive(Debug)]
     enum ProcessTestError {
         Io(std::io::Error),
         JoinPaths(std::env::JoinPathsError),
+        InvalidId(InvalidHarnessId),
+        Manifest(HarnessManifestError),
     }
 
     impl fmt::Display for ProcessTestError {
@@ -106,6 +119,8 @@ mod tests {
             match self {
                 Self::Io(err) => err.fmt(formatter),
                 Self::JoinPaths(err) => err.fmt(formatter),
+                Self::InvalidId(err) => err.fmt(formatter),
+                Self::Manifest(err) => err.fmt(formatter),
             }
         }
     }
@@ -115,6 +130,8 @@ mod tests {
             match self {
                 Self::Io(err) => Some(err),
                 Self::JoinPaths(err) => Some(err),
+                Self::InvalidId(err) => Some(err),
+                Self::Manifest(err) => Some(err),
             }
         }
     }
@@ -128,6 +145,18 @@ mod tests {
     impl From<std::env::JoinPathsError> for ProcessTestError {
         fn from(err: std::env::JoinPathsError) -> Self {
             Self::JoinPaths(err)
+        }
+    }
+
+    impl From<InvalidHarnessId> for ProcessTestError {
+        fn from(err: InvalidHarnessId) -> Self {
+            Self::InvalidId(err)
+        }
+    }
+
+    impl From<HarnessManifestError> for ProcessTestError {
+        fn from(err: HarnessManifestError) -> Self {
+            Self::Manifest(err)
         }
     }
 
@@ -244,6 +273,73 @@ mod tests {
             None,
             None
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_harness_program_uses_manifest_binary_or_falls_back_to_descriptor_binary_name()
+    -> Result<(), ProcessTestError> {
+        const DESC: HarnessDescriptor = HarnessDescriptor {
+            id: "demo",
+            display_name: "Demo",
+            short_label: "DM",
+            vendor: None,
+            package_name: "demo-pkg",
+            binary_name: "demo-cli",
+            mcp_config_env_var: None,
+            mcp_schema_path_prefix: None,
+            terminal_entrypoints: &[],
+            accent_css_var: "--brand",
+            sort_order: 10,
+            capabilities: HarnessCapabilities {
+                fork: ForkSupport::Unsupported,
+                native_compact: false,
+                native_session_resume: false,
+                image_prompt_support: ImagePromptSupport::Unsupported,
+            },
+        };
+
+        assert_eq!(
+            resolve_harness_program(&DESC, &HarnessManifest::default()),
+            OsString::from("demo-cli")
+        );
+
+        let pkg_manifest = HarnessManifest::new(
+            BTreeMap::new(),
+            BTreeMap::from([(
+                String::from("demo-pkg"),
+                HarnessManifestEntry {
+                    nonfree: false,
+                    binary: Some(String::from("/nix/store/demo/bin/demo-cli")),
+                },
+            )]),
+        )?;
+        assert_eq!(
+            resolve_harness_program(&DESC, &pkg_manifest),
+            OsString::from("/nix/store/demo/bin/demo-cli")
+        );
+
+        let demo_id = HarnessId::parse("demo")?;
+        let harness_manifest = HarnessManifest::new(
+            BTreeMap::from([(
+                demo_id,
+                HarnessManifestEntry {
+                    nonfree: true,
+                    binary: Some(String::from("/custom/demo")),
+                },
+            )]),
+            BTreeMap::from([(
+                String::from("demo-pkg"),
+                HarnessManifestEntry {
+                    nonfree: false,
+                    binary: Some(String::from("/nix/store/demo/bin/demo-cli")),
+                },
+            )]),
+        )?;
+        assert_eq!(
+            resolve_harness_program(&DESC, &harness_manifest),
+            OsString::from("/custom/demo")
+        );
         Ok(())
     }
 }

@@ -65,12 +65,10 @@ pub struct HarnessDescriptor {
     pub vendor: Option<&'static str>,
     pub package_name: &'static str,
     pub binary_name: &'static str,
-    pub binary_env_var: &'static str,
     pub mcp_config_env_var: Option<&'static str>,
     pub mcp_schema_path_prefix: Option<&'static str>,
     pub terminal_entrypoints: &'static [HarnessEntrypoint],
     pub accent_css_var: &'static str,
-    pub default_nonfree: bool,
     pub sort_order: u16,
     pub capabilities: HarnessCapabilities,
 }

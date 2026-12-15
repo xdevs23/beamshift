@@ -7,6 +7,7 @@ mod descriptor;
 mod driver;
 mod effort;
 mod layer;
+mod manifest;
 mod process;
 
 pub use attachments::{
@@ -24,6 +25,9 @@ pub use driver::{
 };
 pub use effort::{parse_effort_token, pick_preferred_effort, sort_and_dedup_efforts};
 pub use layer::{DiscoveredHarnessModels, HarnessLayer, HarnessLayerError, HarnessProbeError};
+pub use manifest::{
+    HARNESS_MANIFEST_ENV, HarnessManifest, HarnessManifestEntry, HarnessManifestError,
+};
 pub use process::{
     is_descriptor_available, is_executable_available, resolve_harness_program,
     resolve_mcp_config_path,

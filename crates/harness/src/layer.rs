@@ -10,6 +10,7 @@ use futures_util::future::join_all;
 
 use crate::descriptor::HarnessDescriptor;
 use crate::driver::{HarnessDriver, HarnessModel};
+use crate::manifest::HarnessManifest;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessLayerError {
@@ -64,10 +65,14 @@ pub struct HarnessProbeError {
 
 pub struct HarnessLayer {
     drivers: LayerRegistry<HarnessId, Arc<dyn HarnessDriver>>,
+    manifest: HarnessManifest,
 }
 
 impl HarnessLayer {
-    pub fn from_registry(registry: &Registry) -> Result<Self, HarnessLayerError> {
+    pub fn from_registry(
+        registry: &Registry,
+        manifest: HarnessManifest,
+    ) -> Result<Self, HarnessLayerError> {
         let mut entries: Vec<(HarnessId, Arc<dyn HarnessDriver>)> = Vec::new();
         for driver in registry.all::<dyn HarnessDriver>() {
             let descriptor = driver.descriptor();
@@ -96,7 +101,12 @@ impl HarnessLayer {
                 .map_err(|source| HarnessLayerError::DuplicateHarness { source })?;
         }
 
-        Ok(Self { drivers })
+        Ok(Self { drivers, manifest })
+    }
+
+    #[must_use]
+    pub const fn manifest(&self) -> &HarnessManifest {
+        &self.manifest
     }
 
     #[must_use]
@@ -112,7 +122,7 @@ impl HarnessLayer {
     #[must_use]
     pub fn available(&self) -> Vec<Arc<dyn HarnessDriver>> {
         self.all()
-            .filter(|driver| driver.is_available())
+            .filter(|driver| driver.is_available(&self.manifest))
             .cloned()
             .collect()
     }
@@ -141,6 +151,7 @@ impl HarnessLayer {
 
         let futures = targets.into_iter().map(|harness_id| {
             let driver = self.get(&harness_id);
+            let manifest = &self.manifest;
             async move {
                 let Some(driver) = driver else {
                     return Err(HarnessProbeError {
@@ -148,7 +159,7 @@ impl HarnessLayer {
                         harness: harness_id,
                     });
                 };
-                match driver.discover_models().await {
+                match driver.discover_models(manifest).await {
                     Ok(models) => Ok(DiscoveredHarnessModels {
                         id: harness_id,
                         models,
@@ -175,34 +186,46 @@ impl HarnessLayer {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::error::Error;
+    use std::ffi::OsString;
     use std::fmt;
-    use std::sync::Arc;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use beamshift_contracts::{HarnessId, InvalidHarnessId, ReasoningEffortLevel};
     use beamshift_registry::Registry;
+    use uuid::Uuid;
 
     use crate::descriptor::{
         ForkSupport, HarnessCapabilities, HarnessDescriptor, ImagePromptSupport,
     };
     use crate::driver::{
-        BoxFuture, DriverError, HarnessDriver, HarnessModel, SessionStartSpec, StartedSession,
-        TurnEventSink,
+        BoxFuture, DriverError, DriverTurnEvent, HarnessDriver, HarnessModel, SessionStartSpec,
+        StartedSession, TurnEventSink,
     };
+    use crate::manifest::{HarnessManifest, HarnessManifestEntry, HarnessManifestError};
+    use crate::process::{is_descriptor_available, resolve_harness_program};
 
     use super::{HarnessLayer, HarnessLayerError};
 
     #[derive(Debug)]
     enum LayerTestError {
+        Io(std::io::Error),
         Layer(HarnessLayerError),
+        Manifest(HarnessManifestError),
         InvalidId(InvalidHarnessId),
     }
 
     impl fmt::Display for LayerTestError {
         fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
+                Self::Io(err) => err.fmt(formatter),
                 Self::Layer(err) => err.fmt(formatter),
+                Self::Manifest(err) => err.fmt(formatter),
                 Self::InvalidId(err) => err.fmt(formatter),
             }
         }
@@ -211,9 +234,17 @@ mod tests {
     impl Error for LayerTestError {
         fn source(&self) -> Option<&(dyn Error + 'static)> {
             match self {
+                Self::Io(err) => Some(err),
                 Self::Layer(err) => Some(err),
+                Self::Manifest(err) => Some(err),
                 Self::InvalidId(err) => Some(err),
             }
+        }
+    }
+
+    impl From<std::io::Error> for LayerTestError {
+        fn from(err: std::io::Error) -> Self {
+            Self::Io(err)
         }
     }
 
@@ -223,9 +254,37 @@ mod tests {
         }
     }
 
+    impl From<HarnessManifestError> for LayerTestError {
+        fn from(err: HarnessManifestError) -> Self {
+            Self::Manifest(err)
+        }
+    }
+
     impl From<InvalidHarnessId> for LayerTestError {
         fn from(err: InvalidHarnessId) -> Self {
             Self::InvalidId(err)
+        }
+    }
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed for {}: {err}", self.path.display());
+            }
         }
     }
 
@@ -243,12 +302,10 @@ mod tests {
         vendor: None,
         package_name: "alpha-pkg",
         binary_name: "alpha-bin",
-        binary_env_var: "BEAMSHIFT_ALPHA_BIN",
         mcp_config_env_var: None,
         mcp_schema_path_prefix: None,
         terminal_entrypoints: &[],
         accent_css_var: "--brand",
-        default_nonfree: false,
         sort_order: 20,
         capabilities: CAPS,
     };
@@ -260,12 +317,10 @@ mod tests {
         vendor: Some("Beta Corp"),
         package_name: "beta-pkg",
         binary_name: "beta-bin",
-        binary_env_var: "BEAMSHIFT_BETA_BIN",
         mcp_config_env_var: None,
         mcp_schema_path_prefix: None,
         terminal_entrypoints: &[],
         accent_css_var: "--info",
-        default_nonfree: true,
         sort_order: 10,
         capabilities: CAPS,
     };
@@ -277,12 +332,10 @@ mod tests {
         vendor: None,
         package_name: "gamma-pkg",
         binary_name: "gamma-bin",
-        binary_env_var: "BEAMSHIFT_GAMMA_BIN",
         mcp_config_env_var: None,
         mcp_schema_path_prefix: None,
         terminal_entrypoints: &[],
         accent_css_var: "--live",
-        default_nonfree: false,
         sort_order: 20,
         capabilities: CAPS,
     };
@@ -294,12 +347,10 @@ mod tests {
         vendor: None,
         package_name: "bad-pkg",
         binary_name: "bad-bin",
-        binary_env_var: "BEAMSHIFT_BAD_BIN",
         mcp_config_env_var: None,
         mcp_schema_path_prefix: None,
         terminal_entrypoints: &[],
         accent_css_var: "--brand",
-        default_nonfree: false,
         sort_order: 50,
         capabilities: CAPS,
     };
@@ -315,11 +366,16 @@ mod tests {
             self.descriptor
         }
 
-        fn is_available(&self) -> bool {
+        fn is_available(&self, manifest: &HarnessManifest) -> bool {
+            assert_eq!(manifest.binary_for(self.descriptor), None);
             self.available
         }
 
-        fn discover_models(&self) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+        fn discover_models(
+            &self,
+            manifest: &HarnessManifest,
+        ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+            assert_eq!(manifest.binary_for(self.descriptor), None);
             let calls = Arc::clone(&self.discover_calls);
             let descriptor = self.descriptor;
             Box::pin(async move {
@@ -338,8 +394,10 @@ mod tests {
         fn start_session(
             &self,
             spec: SessionStartSpec,
+            manifest: &HarnessManifest,
             events: Arc<dyn TurnEventSink>,
         ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
+            assert_eq!(manifest.binary_for(self.descriptor), None);
             drop(spec);
             drop(events);
             Box::pin(async { Err(DriverError::SessionClosed) })
@@ -370,7 +428,7 @@ mod tests {
             discover_calls: Arc::clone(&beta_calls),
         }));
 
-        let layer = HarnessLayer::from_registry(&registry)?;
+        let layer = HarnessLayer::from_registry(&registry, HarnessManifest::default())?;
         let ids: Vec<&str> = layer.descriptors().iter().map(|desc| desc.id).collect();
         assert_eq!(ids, vec!["beta", "alpha", "gamma"]);
 
@@ -399,6 +457,170 @@ mod tests {
         Ok(())
     }
 
+    struct ManifestRecordingDriver {
+        descriptor: &'static HarnessDescriptor,
+        discovered_programs: Arc<Mutex<Vec<OsString>>>,
+        started_programs: Arc<Mutex<Vec<OsString>>>,
+    }
+
+    impl HarnessDriver for ManifestRecordingDriver {
+        fn descriptor(&self) -> &'static HarnessDescriptor {
+            self.descriptor
+        }
+
+        fn discover_models(
+            &self,
+            manifest: &HarnessManifest,
+        ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+            let program = resolve_harness_program(self.descriptor, manifest);
+            if let Ok(mut guard) = self.discovered_programs.lock() {
+                guard.push(program);
+            }
+            let descriptor = self.descriptor;
+            Box::pin(async move {
+                Ok(vec![HarnessModel {
+                    id: format!("{}-model", descriptor.id),
+                    name: descriptor.display_name.to_owned(),
+                    context: None,
+                    default_effort: ReasoningEffortLevel::Medium,
+                    supported_efforts: vec![ReasoningEffortLevel::Medium],
+                }])
+            })
+        }
+
+        fn start_session(
+            &self,
+            spec: SessionStartSpec,
+            manifest: &HarnessManifest,
+            events: Arc<dyn TurnEventSink>,
+        ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
+            let program = resolve_harness_program(self.descriptor, manifest);
+            if let Ok(mut guard) = self.started_programs.lock() {
+                guard.push(program);
+            }
+            drop(spec);
+            drop(events);
+            Box::pin(async { Err(DriverError::SessionClosed) })
+        }
+    }
+
+    struct NoopSink;
+
+    impl TurnEventSink for NoopSink {
+        fn emit(&self, event: DriverTurnEvent) {
+            drop(event);
+        }
+    }
+
+    fn write_probe_file(path: &std::path::Path, mode: u32) -> Result<String, std::io::Error> {
+        fs::write(path, b"#!/bin/sh\n")?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    fn recorded_programs(records: &Mutex<Vec<OsString>>) -> Vec<OsString> {
+        records
+            .lock()
+            .ok()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn layer_passes_populated_manifest_binaries_to_availability_discover_and_get()
+    -> Result<(), LayerTestError> {
+        let dir = TempDirGuard::new("beamshift-layer-manifest")?;
+        let alpha_exec_str = write_probe_file(&dir.path.join("alpha-real"), 0o755)?;
+        let beta_non_exec_str = write_probe_file(&dir.path.join("beta-non-exec"), 0o644)?;
+
+        let alpha_id = HarnessId::parse("alpha")?;
+        let beta_id = HarnessId::parse("beta")?;
+        let manifest = HarnessManifest::new(
+            BTreeMap::from([(
+                beta_id,
+                HarnessManifestEntry {
+                    nonfree: true,
+                    binary: Some(beta_non_exec_str),
+                },
+            )]),
+            BTreeMap::from([(
+                String::from("alpha-pkg"),
+                HarnessManifestEntry {
+                    nonfree: false,
+                    binary: Some(alpha_exec_str.clone()),
+                },
+            )]),
+        )?;
+
+        assert!(is_descriptor_available(&ALPHA_DESC, &manifest));
+        assert!(!is_descriptor_available(&BETA_DESC, &manifest));
+
+        let alpha_discovered = Arc::new(Mutex::new(Vec::new()));
+        let alpha_started = Arc::new(Mutex::new(Vec::new()));
+        let beta_discovered = Arc::new(Mutex::new(Vec::new()));
+        let beta_started = Arc::new(Mutex::new(Vec::new()));
+
+        let mut registry = Registry::new();
+        registry.push::<dyn HarnessDriver>(Arc::new(ManifestRecordingDriver {
+            descriptor: &ALPHA_DESC,
+            discovered_programs: Arc::clone(&alpha_discovered),
+            started_programs: Arc::clone(&alpha_started),
+        }));
+        registry.push::<dyn HarnessDriver>(Arc::new(ManifestRecordingDriver {
+            descriptor: &BETA_DESC,
+            discovered_programs: Arc::clone(&beta_discovered),
+            started_programs: Arc::clone(&beta_started),
+        }));
+
+        let layer = HarnessLayer::from_registry(&registry, manifest)?;
+        let available_ids: Vec<&str> = layer
+            .available()
+            .iter()
+            .map(|driver| driver.descriptor().id)
+            .collect();
+        assert_eq!(available_ids, vec!["alpha"]);
+
+        let (discovered, errors) = layer.discover(std::slice::from_ref(&alpha_id)).await;
+        assert!(errors.is_empty());
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(
+            recorded_programs(&alpha_discovered),
+            vec![OsString::from(&alpha_exec_str)]
+        );
+        assert!(beta_discovered.lock().is_ok_and(|guard| guard.is_empty()));
+
+        let driver = layer.get(&alpha_id);
+        assert!(driver.is_some());
+        if let Some(driver) = driver {
+            let start_res = driver
+                .start_session(
+                    SessionStartSpec {
+                        harness: alpha_id,
+                        cwd: String::from("/tmp"),
+                        session_dir: String::from("/tmp"),
+                        resume_session_id: None,
+                        model: String::from("alpha-model"),
+                        reasoning_effort: ReasoningEffortLevel::Medium,
+                        system_prompt_append: None,
+                        mcp_config_path: None,
+                        disable_subagents: false,
+                    },
+                    layer.manifest(),
+                    Arc::new(NoopSink),
+                )
+                .await;
+            assert!(matches!(start_res, Err(DriverError::SessionClosed)));
+        }
+        assert_eq!(
+            recorded_programs(&alpha_started),
+            vec![OsString::from(&alpha_exec_str)]
+        );
+        assert!(beta_started.lock().is_ok_and(|guard| guard.is_empty()));
+        assert!(layer.manifest().is_nonfree(&BETA_DESC));
+        assert!(!layer.manifest().is_nonfree(&ALPHA_DESC));
+        Ok(())
+    }
+
     #[test]
     fn layer_rejects_duplicate_and_invalid_harness_ids() {
         let mut dup_registry = Registry::new();
@@ -413,7 +635,7 @@ mod tests {
             discover_calls: Arc::new(AtomicUsize::new(0)),
         }));
         assert!(matches!(
-            HarnessLayer::from_registry(&dup_registry),
+            HarnessLayer::from_registry(&dup_registry, HarnessManifest::default()),
             Err(HarnessLayerError::DuplicateHarness { .. })
         ));
 
@@ -424,7 +646,7 @@ mod tests {
             discover_calls: Arc::new(AtomicUsize::new(0)),
         }));
         assert!(matches!(
-            HarnessLayer::from_registry(&invalid_registry),
+            HarnessLayer::from_registry(&invalid_registry, HarnessManifest::default()),
             Err(HarnessLayerError::InvalidHarnessId { .. })
         ));
     }

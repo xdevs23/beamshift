@@ -9,10 +9,10 @@ use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
 use beamshift_contracts::ReasoningEffortLevel;
 use beamshift_harness::{
     BoxFuture, ChildProcess, DriverError, DriverTurnEvent, ForkSupport, HarnessCapabilities,
-    HarnessDescriptor, HarnessDriver, HarnessEntrypoint, HarnessModel, ImagePromptSupport,
-    LiveSessionHandle, PreparedTurnAttachments, SessionCommand, SessionStartSpec, StartedSession,
-    TurnEventSink, TurnRequest, compose_turn_text, pick_preferred_effort, prepare_turn_attachments,
-    reply_oneshot, resolve_harness_program,
+    HarnessDescriptor, HarnessDriver, HarnessEntrypoint, HarnessManifest, HarnessModel,
+    ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments, SessionCommand,
+    SessionStartSpec, StartedSession, TurnEventSink, TurnRequest, compose_turn_text,
+    pick_preferred_effort, prepare_turn_attachments, reply_oneshot, resolve_harness_program,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,12 +34,10 @@ pub const PI_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
     vendor: None,
     package_name: "pi-coding-agent",
     binary_name: "pi",
-    binary_env_var: "BEAMSHIFT_PI_BIN",
     mcp_config_env_var: None,
     mcp_schema_path_prefix: None,
     terminal_entrypoints: PI_ENTRYPOINTS,
     accent_css_var: "--live",
-    default_nonfree: false,
     sort_order: 10,
     capabilities: HarnessCapabilities {
         fork: ForkSupport::Entry {
@@ -50,10 +48,6 @@ pub const PI_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         image_prompt_support: ImagePromptSupport::Always,
     },
 };
-
-fn pi_program() -> OsString {
-    resolve_harness_program(PI_DESCRIPTOR.binary_env_var, PI_DESCRIPTOR.binary_name)
-}
 
 const PI_THINKING_LEVELS: &[(&str, ReasoningEffortLevel)] = &[
     ("off", ReasoningEffortLevel::None),
@@ -80,20 +74,26 @@ impl HarnessDriver for PiDriver {
         &PI_DESCRIPTOR
     }
 
-    fn discover_models(&self) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
-        Box::pin(discover_pi_models())
+    fn discover_models(
+        &self,
+        manifest: &HarnessManifest,
+    ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+        let program = resolve_harness_program(self.descriptor(), manifest);
+        Box::pin(discover_pi_models(program))
     }
 
     fn start_session(
         &self,
         spec: SessionStartSpec,
+        manifest: &HarnessManifest,
         events: Arc<dyn TurnEventSink>,
     ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
+        let program = resolve_harness_program(self.descriptor(), manifest);
         let allow_inline_images = matches!(
             self.descriptor().capabilities.image_prompt_support,
             ImagePromptSupport::Always
         );
-        Box::pin(start_pi_session(spec, events, allow_inline_images))
+        Box::pin(start_pi_session(spec, program, events, allow_inline_images))
     }
 }
 
@@ -387,8 +387,8 @@ async fn wait_pi_response(
     }
 }
 
-async fn discover_pi_models() -> Result<Vec<HarnessModel>, DriverError> {
-    let mut command = Command::new(pi_program());
+async fn discover_pi_models(program: OsString) -> Result<Vec<HarnessModel>, DriverError> {
+    let mut command = Command::new(program);
     let configured = command.args([
         "--mode",
         "rpc",
@@ -453,10 +453,11 @@ async fn discover_pi_models() -> Result<Vec<HarnessModel>, DriverError> {
 
 async fn start_pi_session(
     spec: SessionStartSpec,
+    program: OsString,
     events: Arc<dyn TurnEventSink>,
     allow_inline_images: bool,
 ) -> Result<StartedSession, DriverError> {
-    let mut command = Command::new(pi_program());
+    let mut command = Command::new(program);
     let mut args = vec![
         "--mode".to_owned(),
         "rpc".to_owned(),

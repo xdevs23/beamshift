@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::descriptor::HarnessDescriptor;
+use crate::manifest::HarnessManifest;
 use crate::process::is_descriptor_available;
 use beamshift_contracts::HarnessId;
 
@@ -324,15 +325,19 @@ pub struct StartedSession {
 pub trait HarnessDriver: Send + Sync {
     fn descriptor(&self) -> &'static HarnessDescriptor;
 
-    fn is_available(&self) -> bool {
-        is_descriptor_available(self.descriptor())
+    fn is_available(&self, manifest: &HarnessManifest) -> bool {
+        is_descriptor_available(self.descriptor(), manifest)
     }
 
-    fn discover_models(&self) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>>;
+    fn discover_models(
+        &self,
+        manifest: &HarnessManifest,
+    ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>>;
 
     fn start_session(
         &self,
         spec: SessionStartSpec,
+        manifest: &HarnessManifest,
         events: Arc<dyn TurnEventSink>,
     ) -> BoxFuture<'_, Result<StartedSession, DriverError>>;
 }

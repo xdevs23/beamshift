@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use beamshift_agent_protocol::HarnessTurnEvent;
 use beamshift_contracts::ReasoningEffortLevel;
 use beamshift_harness::{
     BoxFuture, ChildProcess, DriverError, DriverTurnEvent, ForkSupport, HarnessCapabilities,
-    HarnessDescriptor, HarnessDriver, HarnessEntrypoint, HarnessId, HarnessModel,
+    HarnessDescriptor, HarnessDriver, HarnessEntrypoint, HarnessId, HarnessManifest, HarnessModel,
     ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments, SessionCommand,
     SessionStartSpec, StartedSession, TurnEventSink, TurnRequest, compose_turn_text,
     parse_effort_token, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
@@ -36,12 +36,10 @@ pub const AGY_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
     vendor: Some("Google"),
     package_name: "antigravity-cli",
     binary_name: "agy",
-    binary_env_var: "BEAMSHIFT_AGY_BIN",
     mcp_config_env_var: Some("BEAMSHIFT_CC_MCP_CONFIG"),
     mcp_schema_path_prefix: Some(".gemini/antigravity-cli/mcp/"),
     terminal_entrypoints: AGY_ENTRYPOINTS,
     accent_css_var: "--info",
-    default_nonfree: true,
     sort_order: 30,
     capabilities: HarnessCapabilities {
         fork: ForkSupport::Session {
@@ -55,10 +53,6 @@ pub const AGY_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
 
 const AGY_COMPACT_PREFIX: &str = "Do not call any tools or run commands. Output only the summary.";
 const AGY_COMPACT_DEFAULT_TASK: &str = "Summarize this conversation concisely for handoff.";
-
-fn agy_program() -> OsString {
-    resolve_harness_program(AGY_DESCRIPTOR.binary_env_var, AGY_DESCRIPTOR.binary_name)
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct AgyDriver;
@@ -75,17 +69,23 @@ impl HarnessDriver for AgyDriver {
         &AGY_DESCRIPTOR
     }
 
-    fn discover_models(&self) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
-        Box::pin(discover_agy_models())
+    fn discover_models(
+        &self,
+        manifest: &HarnessManifest,
+    ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+        let program = resolve_harness_program(self.descriptor(), manifest);
+        Box::pin(discover_agy_models(program))
     }
 
     fn start_session(
         &self,
         spec: SessionStartSpec,
+        manifest: &HarnessManifest,
         events: Arc<dyn TurnEventSink>,
     ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
+        let program = resolve_harness_program(self.descriptor(), manifest);
         let image_support = self.descriptor().capabilities.image_prompt_support;
-        Box::pin(start_agy_session(spec, events, image_support))
+        Box::pin(start_agy_session(spec, program, events, image_support))
     }
 }
 
@@ -593,8 +593,12 @@ struct PermissionOutcome {
     option_id: Option<String>,
 }
 
-fn spawn_agy(cwd: Option<&str>, skip_permissions: bool) -> Result<ChildProcess, DriverError> {
-    let mut command = Command::new(agy_program());
+fn spawn_agy(
+    program: &OsStr,
+    cwd: Option<&str>,
+    skip_permissions: bool,
+) -> Result<ChildProcess, DriverError> {
+    let mut command = Command::new(program);
     let mut args = vec!["acp", "--stdio", "--disable-telemetry"];
     if skip_permissions {
         args.push("--dangerously-skip-permissions");
@@ -768,11 +772,11 @@ impl Drop for EphemeralDir {
     }
 }
 
-async fn discover_agy_models() -> Result<Vec<HarnessModel>, DriverError> {
+async fn discover_agy_models(program: OsString) -> Result<Vec<HarnessModel>, DriverError> {
     let temp_dir = EphemeralDir::create().await?;
     let cwd = temp_dir.as_str()?.to_owned();
 
-    let mut child = spawn_agy(Some(&cwd), false)?;
+    let mut child = spawn_agy(&program, Some(&cwd), false)?;
     let init_params = InitializeParams {
         protocol_version: 1,
         client_info: ClientInfo {
@@ -1034,10 +1038,11 @@ async fn configure_agy_session(
 
 async fn start_agy_session(
     spec: SessionStartSpec,
+    program: OsString,
     events: Arc<dyn TurnEventSink>,
     image_support: ImagePromptSupport,
 ) -> Result<StartedSession, DriverError> {
-    let mut child = spawn_agy(Some(&spec.cwd), true)?;
+    let mut child = spawn_agy(&program, Some(&spec.cwd), true)?;
     let mut next_rpc_id: u64 = 1;
 
     let init_params = InitializeParams {

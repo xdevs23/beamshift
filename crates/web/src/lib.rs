@@ -433,6 +433,7 @@ fn App() -> impl IntoView {
     install_voice_hotkey(voice, url_state, active_tab_id);
 
     setup_title_sync(url_state, workspace, active_scratch);
+    dom_events::install_keyboard_inset_observer();
     install_window_listeners(
         open_popover,
         set_open_popover,

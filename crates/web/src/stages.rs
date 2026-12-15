@@ -44,7 +44,7 @@ pub fn ManagerStage(
 
     view! {
         <main
-            class="fixed inset-0 z-[1] flex flex-col overflow-hidden"
+            class="fixed top-0 left-0 right-0 bottom-[var(--kb-inset,0px)] z-[1] flex flex-col overflow-hidden"
             on:click=move |_| on_backdrop_click.run(())
         >
             <Show

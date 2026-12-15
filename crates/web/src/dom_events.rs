@@ -7,7 +7,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{AddEventListenerOptions, Event, EventTarget};
+use web_sys::{AddEventListenerOptions, Event, EventTarget, HtmlElement};
 
 pub const DARK_SCHEME_QUERY: &str = "(prefers-color-scheme: dark)";
 
@@ -183,4 +183,70 @@ fn arm_dpr_watch(
     }));
     let listener = AttachedEventListener::attach(list.into(), "change", &callback);
     *current.borrow_mut() = listener;
+}
+
+const KEYBOARD_OPEN_MIN_INSET_PX: f64 = 120.0;
+
+pub fn sync_keyboard_inset() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Some(document) = window.document() else {
+        return;
+    };
+    let inner_h = window
+        .inner_height()
+        .ok()
+        .and_then(|val| val.as_f64())
+        .unwrap_or(0.0);
+    let inset = window.visual_viewport().map_or(0.0, |viewport| {
+        (inner_h - viewport.height() - viewport.offset_top()).max(0.0)
+    });
+
+    if let Some(root) = document
+        .document_element()
+        .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+        && let Err(err) = root
+            .style()
+            .set_property("--kb-inset", &format!("{inset:.0}px"))
+    {
+        leptos::logging::warn!("failed to set --kb-inset: {err:?}");
+    }
+    if let Some(body) = document.body() {
+        let outcome = if inset > KEYBOARD_OPEN_MIN_INSET_PX {
+            body.set_attribute("data-kb", "open")
+        } else {
+            body.remove_attribute("data-kb")
+        };
+        if let Err(err) = outcome {
+            leptos::logging::warn!("failed to update data-kb attribute: {err:?}");
+        }
+    }
+}
+
+pub fn install_keyboard_inset_observer() {
+    sync_keyboard_inset();
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let callback = Rc::new(Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+        sync_keyboard_inset();
+    }));
+    let mut listeners = Vec::new();
+    let window_target: EventTarget = window.clone().into();
+    if let Some(listener) = AttachedEventListener::attach(window_target, "resize", &callback) {
+        listeners.push(listener);
+    }
+    if let Some(viewport) = window.visual_viewport() {
+        let resize_target: EventTarget = viewport.clone().into();
+        if let Some(listener) = AttachedEventListener::attach(resize_target, "resize", &callback) {
+            listeners.push(listener);
+        }
+        let scroll_target: EventTarget = viewport.into();
+        if let Some(listener) = AttachedEventListener::attach(scroll_target, "scroll", &callback) {
+            listeners.push(listener);
+        }
+    }
+    let handle = StoredValue::new_local(listeners);
+    on_cleanup(move || handle.update_value(Vec::clear));
 }

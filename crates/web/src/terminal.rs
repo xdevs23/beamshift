@@ -8,7 +8,7 @@ use beamshift_contracts::{
     SPAN_WIDE, TermClientMessage, TermColor, TermCursor, TermModes, TermRow, TermServerMessage,
     TermSpan,
 };
-use js_sys::{Function, Reflect};
+use js_sys::Reflect;
 use leptos::attr::custom::custom_attribute;
 use leptos::html;
 use leptos::prelude::*;
@@ -2783,7 +2783,7 @@ fn install_resize_listener(
     let font_grid = Rc::clone(&grid);
     let font_conn = Rc::clone(&conn);
     let on_resize = Rc::new(Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
-        sync_keyboard_inset();
+        crate::dom_events::sync_keyboard_inset();
         refit_terminal_canvas(canvas_ref, &grid, &conn);
     }));
     let window_target: EventTarget = window.clone().into();
@@ -2839,42 +2839,6 @@ fn observe_canvas_size(
         size_watch.with_value(|(observer, _)| observer.observe(&canvas));
     });
     on_cleanup(move || size_watch.with_value(|(observer, _)| observer.disconnect()));
-}
-
-fn sync_keyboard_inset() {
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    let Some(document) = window.document() else {
-        return;
-    };
-    let inner_h = window
-        .inner_height()
-        .ok()
-        .and_then(|val| val.as_f64())
-        .unwrap_or(0.0);
-    let inset = window.visual_viewport().map_or(0.0, |viewport| {
-        (inner_h - viewport.height() - viewport.offset_top()).max(0.0)
-    });
-
-    if let Some(root) = document.document_element()
-        && let Ok(style) = Reflect::get(&root, &JsValue::from_str("style"))
-        && let Ok(set_prop) = Reflect::get(&style, &JsValue::from_str("setProperty"))
-            .and_then(JsCast::dyn_into::<Function>)
-    {
-        let _set = set_prop.call2(
-            &style,
-            &JsValue::from_str("--kb-inset"),
-            &JsValue::from_str(&format!("{inset:.0}px")),
-        );
-    }
-    if let Some(body) = document.body() {
-        if inset > 120.0 {
-            let _set = body.set_attribute("data-kb", "open");
-        } else {
-            let _removed = body.remove_attribute("data-kb");
-        }
-    }
 }
 
 fn apply_server_message(

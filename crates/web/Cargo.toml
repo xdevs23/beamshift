@@ -14,6 +14,7 @@ beamshift-contracts.workspace = true
 http.workspace = true
 js-sys.workspace = true
 leptos = { workspace = true, features = ["csr"] }
+percent-encoding.workspace = true
 pulldown-cmark.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::DraftKindWire;
 use crate::attachments::AttachmentBlockDto;
 use crate::harness::HarnessId;
 
@@ -142,6 +143,10 @@ pub struct ManagerToolPresentationDto {
     pub label: String,
     pub summary: String,
     pub task_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_kind: Option<DraftKindWire>,
     pub draft_path: Option<String>,
     pub status_label: Option<String>,
     pub description: Option<String>,

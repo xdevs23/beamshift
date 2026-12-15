@@ -261,7 +261,7 @@ pub(crate) fn board_draft_to_record(draft: BoardDraft) -> BoardDraftRecord {
         project_id: draft.project_id.into_inner(),
         task_id: draft.target.task_id().map(TaskId::as_i64),
         milestone_id: draft.target.milestone_id().map(MilestoneId::as_i64),
-        kind: kind_to_wire(draft.kind),
+        kind: draft_kind_to_wire(draft.kind),
         title: draft.title,
         file_path: draft.file_path,
         author: draft.author,
@@ -284,7 +284,7 @@ fn wire_to_kind(wire: DraftKindWire) -> Result<DraftKind, BoardApiError> {
     }
 }
 
-const fn kind_to_wire(kind: DraftKind) -> DraftKindWire {
+pub(crate) const fn draft_kind_to_wire(kind: DraftKind) -> DraftKindWire {
     match kind {
         DraftKind::Design => DraftKindWire::Design,
         DraftKind::Technical => DraftKindWire::Technical,

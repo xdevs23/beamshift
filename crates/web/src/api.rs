@@ -23,6 +23,7 @@ use beamshift_contracts::{
     UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
 };
 use http::StatusCode;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::{JsCast, JsValue};
@@ -644,8 +645,31 @@ pub(crate) fn parse_server_error(status: u16, body: &str) -> ClientApiError {
     }
 }
 
+const ENCODE_URI_COMPONENT_CHARS: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'!')
+    .remove(b'~')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')');
+
 pub(crate) fn encode_path_segment(value: &str) -> String {
-    js_sys::encode_uri_component(value)
-        .as_string()
-        .unwrap_or_else(|| value.to_owned())
+    utf8_percent_encode(value, ENCODE_URI_COMPONENT_CHARS).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_path_segment;
+
+    #[test]
+    fn encode_path_segment_matches_encode_uri_component() {
+        assert_eq!(encode_path_segment("a-b_c.d!~*'()"), "a-b_c.d!~*'()");
+        assert_eq!(
+            encode_path_segment("hello world#1?a=b%20/café"),
+            "hello%20world%231%3Fa%3Db%2520%2Fcaf%C3%A9"
+        );
+    }
 }

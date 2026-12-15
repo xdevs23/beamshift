@@ -2,10 +2,13 @@
 
 use std::collections::HashSet;
 
-use beamshift_contracts::{ManagerRunStatusDto, ManagerToolKind, first_non_empty_line};
+use beamshift_contracts::{
+    DraftKindWire, ManagerRunStatusDto, ManagerToolKind, first_non_empty_line,
+};
 use leptos::prelude::*;
 use serde_json::Value;
 
+use crate::api;
 use crate::icons::{
     IconAlertCircle, IconArrowUpRight, IconBraces, IconChevronRight, IconCircleCheck, IconColumns,
     IconFileText, IconQuote,
@@ -114,6 +117,8 @@ pub struct ToolExecution {
     pub output: Option<String>,
     pub status: ToolRunStatus,
     pub task_id: Option<i64>,
+    pub draft_id: Option<i64>,
+    pub draft_kind: Option<DraftKindWire>,
     pub draft_path: Option<String>,
     pub status_label: Option<String>,
     pub description: Option<String>,
@@ -278,6 +283,8 @@ pub fn MilestoneToolRow(
 struct MilestoneBodyData {
     is_error: bool,
     task_id: Option<i64>,
+    draft_id: Option<i64>,
+    draft_kind: Option<DraftKindWire>,
     draft_path: Option<String>,
     description: Option<String>,
     quotes: Vec<String>,
@@ -291,6 +298,8 @@ impl MilestoneBodyData {
         Self {
             is_error,
             task_id: (!is_error).then_some(tool.task_id).flatten(),
+            draft_id: (!is_error).then_some(tool.draft_id).flatten(),
+            draft_kind: (!is_error).then_some(tool.draft_kind).flatten(),
             draft_path: (!is_error).then_some(tool.draft_path).flatten(),
             description: (!is_error)
                 .then_some(tool.description)
@@ -303,7 +312,10 @@ impl MilestoneBodyData {
     }
 
     fn has_structured_body(&self) -> bool {
-        self.description.is_some() || !self.quotes.is_empty() || self.draft_path.is_some()
+        self.description.is_some()
+            || !self.quotes.is_empty()
+            || self.draft_path.is_some()
+            || self.draft_id.is_some()
     }
 }
 
@@ -325,10 +337,16 @@ fn MilestoneToolBody(
     let pid = project_id.get_untracked();
     let root = project_root.get_untracked();
     let has_structured = body.has_structured_body();
-    let draft_card = body
-        .draft_path
-        .as_deref()
-        .map(|path| render_draft_card(path, body.task_id, &pid, &root));
+    let draft_card = (body.draft_path.is_some() || body.draft_id.is_some()).then(|| {
+        render_draft_card(
+            body.draft_id,
+            body.draft_kind,
+            body.draft_path.as_deref(),
+            body.task_id,
+            &pid,
+            &root,
+        )
+    });
     let quote_section =
         (!body.quotes.is_empty()).then(|| render_quotes_section(&body.quotes, &pid, &root));
 
@@ -475,22 +493,46 @@ fn render_quotes_section(
     }
 }
 
+fn draft_card_href(
+    draft_id: Option<i64>,
+    draft_path: Option<&str>,
+    project_id: &str,
+    project_root: &str,
+) -> Option<String> {
+    if let Some(id) = draft_id.filter(|&id| id > 0) {
+        return Some(api::draft_content_url(id));
+    }
+    draft_path.and_then(|path| safe_project_file_href(path, project_id, project_root))
+}
+
+fn draft_card_subtitle(draft_kind: Option<DraftKindWire>, task_id: Option<i64>) -> String {
+    let kind_label = match draft_kind {
+        Some(DraftKindWire::Design) => "Design draft",
+        Some(DraftKindWire::Technical) => "Technical draft",
+        Some(DraftKindWire::Unknown) | None => "Draft",
+    };
+    match task_id {
+        Some(id) => format!("{kind_label} · attached to #{id}"),
+        None => kind_label.to_owned(),
+    }
+}
+
 fn render_draft_card(
-    draft_path: &str,
+    draft_id: Option<i64>,
+    draft_kind: Option<DraftKindWire>,
+    draft_path: Option<&str>,
     task_id: Option<i64>,
     project_id: &str,
     project_root: &str,
 ) -> impl IntoView + use<> {
-    let file_name = draft_path
-        .rsplit('/')
-        .next()
-        .unwrap_or(draft_path)
-        .to_owned();
-    let subtitle = match task_id {
-        Some(id) => format!("Design draft · attached to #{id}"),
-        None => String::from("Draft artifact"),
+    let valid_draft_id = draft_id.filter(|&id| id > 0);
+    let file_name = match (draft_path, valid_draft_id) {
+        (Some(path), _) => path.rsplit('/').next().unwrap_or(path).to_owned(),
+        (None, Some(id)) => format!("Draft #{id}"),
+        (None, None) => String::from("Draft"),
     };
-    let safe_href = safe_project_file_href(draft_path, project_id, project_root);
+    let subtitle = draft_card_subtitle(draft_kind, task_id);
+    let safe_href = draft_card_href(valid_draft_id, draft_path, project_id, project_root);
 
     view! {
         <div class="flex items-center gap-3 px-3 py-2.5 rounded-[9px] bg-well min-w-0">
@@ -634,10 +676,11 @@ pub fn pretty_json(raw: &str) -> String {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use beamshift_contracts::ManagerToolKind;
+    use beamshift_contracts::{DraftKindWire, ManagerToolKind};
 
     use super::{
-        ShimmerPace, ToolExecution, ToolRunStatus, milestone_classes, running_shimmer_pace,
+        ShimmerPace, ToolExecution, ToolRunStatus, draft_card_href, draft_card_subtitle,
+        milestone_classes, running_shimmer_pace,
     };
 
     pub(in crate::manager) fn sample_tool(
@@ -659,6 +702,8 @@ pub(super) mod tests {
             output: output.map(str::to_owned),
             status,
             task_id: None,
+            draft_id: None,
+            draft_kind: None,
             draft_path: None,
             status_label: None,
             description: None,
@@ -768,5 +813,75 @@ pub(super) mod tests {
         let errored = milestone_classes(ToolRunStatus::Error, ManagerToolKind::BoardWrite);
         assert!(errored.label.contains("text-danger-text"));
         assert!(!errored.label.contains("animate-shimmer"));
+    }
+
+    #[test]
+    fn draft_card_href_prefers_managed_draft_endpoint_and_falls_back_to_project_file() {
+        assert_eq!(
+            draft_card_href(Some(42), Some("drafts/card.html"), "proj-1", "/repo"),
+            Some(String::from("/api/drafts/42/content"))
+        );
+        assert_eq!(
+            draft_card_href(
+                Some(42),
+                Some("/workspace/drafts/card.html"),
+                "proj-1",
+                "/repo"
+            ),
+            Some(String::from("/api/drafts/42/content"))
+        );
+        assert_eq!(
+            draft_card_href(Some(42), None, "proj-1", "/repo"),
+            Some(String::from("/api/drafts/42/content"))
+        );
+        assert_eq!(
+            draft_card_href(None, Some("drafts/card.html"), "proj-1", "/repo"),
+            Some(String::from("/api/projects/proj-1/files/drafts/card.html"))
+        );
+        assert_eq!(
+            draft_card_href(None, Some("/workspace/drafts/card.html"), "proj-1", "/repo"),
+            None
+        );
+        assert_eq!(draft_card_href(None, None, "proj-1", "/repo"), None);
+        assert_eq!(draft_card_href(Some(0), None, "proj-1", "/repo"), None);
+        assert_eq!(draft_card_href(Some(-3), None, "proj-1", "/repo"), None);
+        assert_eq!(
+            draft_card_href(Some(0), Some("drafts/card.html"), "proj-1", "/repo"),
+            Some(String::from("/api/projects/proj-1/files/drafts/card.html"))
+        );
+    }
+
+    #[test]
+    fn draft_card_subtitle_formats_all_draft_kind_variants() {
+        assert_eq!(
+            draft_card_subtitle(Some(DraftKindWire::Design), None),
+            "Design draft"
+        );
+        assert_eq!(
+            draft_card_subtitle(Some(DraftKindWire::Technical), None),
+            "Technical draft"
+        );
+        assert_eq!(
+            draft_card_subtitle(Some(DraftKindWire::Unknown), None),
+            "Draft"
+        );
+        assert_eq!(draft_card_subtitle(None, None), "Draft");
+
+        assert_eq!(
+            draft_card_subtitle(Some(DraftKindWire::Design), Some(148)),
+            "Design draft · attached to #148"
+        );
+        assert_eq!(
+            draft_card_subtitle(Some(DraftKindWire::Technical), Some(148)),
+            "Technical draft · attached to #148"
+        );
+        assert_eq!(
+            draft_card_subtitle(Some(DraftKindWire::Unknown), Some(148)),
+            "Draft · attached to #148"
+        );
+        assert_eq!(
+            draft_card_subtitle(None, Some(148)),
+            "Draft · attached to #148"
+        );
     }
 }

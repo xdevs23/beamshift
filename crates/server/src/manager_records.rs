@@ -407,8 +407,10 @@ fn stream_kind_to_dto(
 #[cfg(test)]
 mod tests {
     use beamshift_contracts::{
-        ManagerBlockPayloadDto, ManagerStreamKind, ManagerToolCategory, ManagerToolKind,
+        DraftKindWire, ManagerBlockPayloadDto, ManagerStreamKind, ManagerToolCategory,
+        ManagerToolKind,
     };
+    use beamshift_core::board_draft::DraftKind;
     use beamshift_core::ledger::{
         Block, BlockId, BlockPayload, ConversationId, RenderVersion, StreamId, StreamingKind,
         StreamingTail,
@@ -559,6 +561,8 @@ mod tests {
         assert_eq!(board_pres.label, "Created #396");
         assert_eq!(board_pres.summary, "Fix shell command rendering");
         assert_eq!(board_pres.task_id, Some(396));
+        assert_eq!(board_pres.draft_id, None);
+        assert_eq!(board_pres.draft_kind, None);
         assert_eq!(board_pres.status_label.as_deref(), Some("In review"));
 
         let ManagerBlockPayloadDto::ToolResult {
@@ -661,6 +665,128 @@ mod tests {
         assert_eq!(presentation.label, "Unlinked #12.1 → #15");
         assert_eq!(presentation.summary, "#12.1 depends on #15");
         assert_eq!(presentation.task_id, Some(45));
+        Ok(())
+    }
+
+    fn make_tool_pair(
+        call_block_id: i64,
+        call_id: &str,
+        name: &str,
+        input: String,
+        result_content: String,
+    ) -> [Block; 2] {
+        [
+            make_block(
+                call_block_id,
+                BlockPayload::ToolCall {
+                    call_id: call_id.to_owned(),
+                    name: name.to_owned(),
+                    input,
+                    interactive: false,
+                },
+            ),
+            make_block(
+                call_block_id + 1,
+                BlockPayload::ToolResult {
+                    call_id: call_id.to_owned(),
+                    source_block_id: BlockId::new(call_block_id),
+                    content: result_content,
+                    render_version: RenderVersion::new(1),
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn blocks_to_dtos_enriches_attach_draft_with_managed_draft_id_and_kind()
+    -> Result<(), &'static str> {
+        let design_output = json!({
+            "id": 77,
+            "task_id": 148,
+            "kind": DraftKind::Design.as_str(),
+            "title": "Draft card mockup",
+            "file_path": "drafts/mockup.html",
+            "status": "waiting"
+        })
+        .to_string();
+        let design_blocks = make_tool_pair(
+            20,
+            "c-design-draft",
+            "call_mcp_tool",
+            json!({
+                "ServerName": "beamshift_beamshift",
+                "ToolName": "board_attach_draft",
+                "Arguments": {
+                    "task_id": 148,
+                    "kind": DraftKind::Design.as_str(),
+                    "title": "Draft card mockup",
+                    "file_path": "/workspace/drafts/mockup.html"
+                }
+            })
+            .to_string(),
+            json!([{"type": "content", "content": {"type": "text", "text": design_output}}])
+                .to_string(),
+        );
+        let tech_blocks = make_tool_pair(
+            22,
+            "c-tech-draft",
+            "mcp__beamshift__board_attach_draft",
+            json!({
+                "task_id": 148,
+                "kind": DraftKind::Technical.as_str(),
+                "title": "Endpoint spec",
+                "file_path": "specs/endpoint.html"
+            })
+            .to_string(),
+            json!({
+                "id": 78,
+                "task_id": 148,
+                "kind": DraftKind::Technical.as_str(),
+                "title": "Endpoint spec",
+                "file_path": "specs/endpoint.html"
+            })
+            .to_string(),
+        );
+
+        let dtos = blocks_to_dtos(
+            design_blocks.into_iter().chain(tech_blocks).collect(),
+            &[],
+            &[],
+            false,
+        );
+        assert_eq!(dtos.len(), 4);
+
+        let ManagerBlockPayloadDto::ToolCall {
+            name: design_name,
+            presentation: design_pres,
+            ..
+        } = &dtos[0].payload
+        else {
+            return Err("expected design draft ToolCall DTO");
+        };
+        assert_eq!(design_name, "board_attach_draft");
+        assert_eq!(design_pres.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(design_pres.task_id, Some(148));
+        assert_eq!(design_pres.draft_id, Some(77));
+        assert_eq!(design_pres.draft_kind, Some(DraftKindWire::Design));
+
+        let ManagerBlockPayloadDto::ToolResult { draft_path, .. } = &dtos[1].payload else {
+            return Err("expected design draft ToolResult DTO");
+        };
+        assert_eq!(draft_path.as_deref(), Some("drafts/mockup.html"));
+
+        let ManagerBlockPayloadDto::ToolCall {
+            name: tech_name,
+            presentation: tech_pres,
+            ..
+        } = &dtos[2].payload
+        else {
+            return Err("expected technical draft ToolCall DTO");
+        };
+        assert_eq!(tech_name, "board_attach_draft");
+        assert_eq!(tech_pres.draft_id, Some(78));
+        assert_eq!(tech_pres.draft_kind, Some(DraftKindWire::Technical));
+        assert_eq!(tech_pres.draft_path.as_deref(), Some("specs/endpoint.html"));
         Ok(())
     }
 }

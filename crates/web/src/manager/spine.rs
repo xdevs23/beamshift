@@ -1615,6 +1615,8 @@ fn build_tool_execution(
             output: Some(result.output.clone()),
             status: ToolRunStatus::Error,
             task_id: None,
+            draft_id: None,
+            draft_kind: None,
             draft_path: None,
             status_label: None,
             description: None,
@@ -1631,6 +1633,8 @@ fn build_tool_execution(
             output: Some(result.output.clone()),
             status: result.status,
             task_id: result.task_id.or(presentation.task_id),
+            draft_id: presentation.draft_id,
+            draft_kind: presentation.draft_kind,
             draft_path: result
                 .draft_path
                 .clone()
@@ -1660,6 +1664,8 @@ fn build_tool_execution(
             output: None,
             status: ToolRunStatus::Running,
             task_id: presentation.task_id,
+            draft_id: presentation.draft_id,
+            draft_kind: presentation.draft_kind,
             draft_path: presentation.draft_path.clone(),
             status_label: presentation.status_label.clone(),
             description: presentation.description.clone(),
@@ -1766,9 +1772,9 @@ fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode> {
 #[cfg(test)]
 mod tests {
     use beamshift_contracts::{
-        HarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason, ManagerRole,
-        ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerToolKind,
-        ManagerToolPresentationDto,
+        DraftKindWire, HarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason,
+        ManagerRole, ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto,
+        ManagerToolKind, ManagerToolPresentationDto,
     };
 
     use super::{
@@ -1787,6 +1793,8 @@ mod tests {
             label: label.to_owned(),
             summary: summary.to_owned(),
             task_id: None,
+            draft_id: None,
+            draft_kind: None,
             draft_path: None,
             status_label: None,
             description: None,
@@ -2386,5 +2394,99 @@ mod tests {
                 queued_from: Some(100),
             }
         );
+    }
+
+    #[test]
+    fn build_turns_threads_draft_metadata_for_succeeded_calls_and_clears_on_error()
+    -> Result<(), &'static str> {
+        let mut ok_pres = presentation(
+            ManagerToolKind::BoardWrite,
+            "Attached draft",
+            "Draft card mockup",
+        );
+        ok_pres.task_id = Some(148);
+        ok_pres.draft_id = Some(77);
+        ok_pres.draft_kind = Some(DraftKindWire::Technical);
+        ok_pres.draft_path = Some(String::from("/workspace/drafts/mockup.html"));
+
+        let mut err_pres = presentation(
+            ManagerToolKind::BoardWrite,
+            "Attached draft",
+            "Broken draft",
+        );
+        err_pres.task_id = Some(148);
+        err_pres.draft_kind = Some(DraftKindWire::Design);
+        err_pres.draft_path = Some(String::from("drafts/missing.html"));
+
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 1,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c-ok"),
+                    name: String::from("board_attach_draft"),
+                    input: String::from("{}"),
+                    interactive: false,
+                    presentation: ok_pres,
+                },
+            },
+            ManagerBlockDto {
+                id: 2,
+                created_at: 2,
+                payload: ManagerBlockPayloadDto::ToolResult {
+                    call_id: String::from("c-ok"),
+                    source_block_id: 1,
+                    content: String::from("{}"),
+                    render_version: 1,
+                    task_id: Some(148),
+                    draft_path: Some(String::from("drafts/mockup.html")),
+                    status_label: None,
+                    description: None,
+                    quotes: Vec::new(),
+                },
+            },
+            ManagerBlockDto {
+                id: 3,
+                created_at: 3,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c-err"),
+                    name: String::from("board_attach_draft"),
+                    input: String::from("{}"),
+                    interactive: false,
+                    presentation: err_pres,
+                },
+            },
+            ManagerBlockDto {
+                id: 4,
+                created_at: 4,
+                payload: ManagerBlockPayloadDto::ToolError {
+                    call_id: String::from("c-err"),
+                    source_block_id: 3,
+                    message: String::from("Draft file not found."),
+                },
+            },
+        ];
+
+        let turns = build_turns(&blocks, &[]);
+        let [TurnItem::Assistant { segments, .. }] = turns.as_slice() else {
+            return Err("expected single assistant turn");
+        };
+        let [AssistantSegment::Spine(nodes)] = segments.as_slice() else {
+            return Err("expected single spine segment");
+        };
+        let [
+            SpineNode::Milestone(ok_tool),
+            SpineNode::Milestone(err_tool),
+        ] = nodes.as_slice()
+        else {
+            return Err("expected two milestone tool nodes");
+        };
+        assert_eq!(ok_tool.draft_id, Some(77));
+        assert_eq!(ok_tool.draft_kind, Some(DraftKindWire::Technical));
+        assert_eq!(ok_tool.draft_path.as_deref(), Some("drafts/mockup.html"));
+        assert_eq!(err_tool.draft_id, None);
+        assert_eq!(err_tool.draft_kind, None);
+        assert_eq!(err_tool.draft_path, None);
+        Ok(())
     }
 }

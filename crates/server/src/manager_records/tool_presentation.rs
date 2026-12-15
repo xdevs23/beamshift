@@ -2,12 +2,16 @@
 
 use std::borrow::Cow;
 
-use beamshift_contracts::{ManagerToolKind, ManagerToolPresentationDto, first_non_empty_line};
+use beamshift_contracts::{
+    DraftKindWire, ManagerToolKind, ManagerToolPresentationDto, first_non_empty_line,
+};
 use beamshift_core::board::{TaskId, TaskRelationKind, TaskStatus};
+use beamshift_core::board_draft::DraftKind;
 use beamshift_core::board_request::TaskRequestStatus;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::board_drafts_api::draft_kind_to_wire;
 use crate::manager_vm::MANAGER_PROJECT_MOUNT_PATH;
 use crate::mcp_tools::BoardTool;
 
@@ -166,6 +170,8 @@ pub(super) struct ExtractedResultFields {
     pub(super) task_key: Option<String>,
     pub(super) title: Option<String>,
     pub(super) relation: ExtractedRelationFields,
+    pub(super) draft_id: Option<i64>,
+    pub(super) draft_kind: Option<DraftKindWire>,
     pub(super) draft_path: Option<String>,
     pub(super) status_label: Option<String>,
     pub(super) description: Option<String>,
@@ -178,6 +184,8 @@ impl ExtractedResultFields {
             && self.task_key.is_none()
             && self.title.is_none()
             && self.relation.is_empty()
+            && self.draft_id.is_none()
+            && self.draft_kind.is_none()
         {
             return None;
         }
@@ -186,6 +194,8 @@ impl ExtractedResultFields {
             task_key: self.task_key.clone(),
             title: self.title.clone(),
             relation: self.relation.clone(),
+            draft_id: self.draft_id,
+            draft_kind: self.draft_kind,
         })
     }
 }
@@ -283,6 +293,8 @@ pub(super) struct ToolResultEnrichment {
     pub(super) task_key: Option<String>,
     pub(super) title: Option<String>,
     pub(super) relation: ExtractedRelationFields,
+    pub(super) draft_id: Option<i64>,
+    pub(super) draft_kind: Option<DraftKindWire>,
 }
 
 #[derive(Clone, Copy)]
@@ -644,6 +656,39 @@ fn extract_command<'a>(raw_name: &'a str, fields: &'a ToolCallInputFields) -> Op
     })
 }
 
+struct DraftPresentation {
+    id: Option<i64>,
+    kind: Option<DraftKindWire>,
+    path: Option<String>,
+}
+
+fn extract_draft_presentation(
+    board_tool: Option<BoardTool>,
+    fields: &ToolCallInputFields,
+    enrichment: Option<&ToolResultEnrichment>,
+) -> DraftPresentation {
+    let is_attach_draft = board_tool == Some(BoardTool::AttachDraft);
+    let id = is_attach_draft
+        .then(|| enrichment.and_then(|item| item.draft_id))
+        .flatten();
+    let kind = is_attach_draft
+        .then(|| {
+            enrichment
+                .and_then(|item| item.draft_kind)
+                .or_else(|| parse_draft_kind_wire(fields.kind.as_deref()))
+        })
+        .flatten();
+    let path = first_non_empty([
+        fields.draft_path.as_deref(),
+        is_attach_draft
+            .then_some(fields.file_path.as_deref())
+            .flatten(),
+    ])
+    .map(clean_display_path)
+    .filter(|value| !value.is_empty());
+    DraftPresentation { id, kind, path }
+}
+
 pub(super) fn build_tool_presentation(
     raw_name: &str,
     input: &str,
@@ -675,14 +720,7 @@ pub(super) fn build_tool_presentation(
         })
         .or(enrichment.and_then(|item| item.task_id));
 
-    let draft_path = first_non_empty([
-        fields.draft_path.as_deref(),
-        (board_tool == Some(BoardTool::AttachDraft))
-            .then_some(fields.file_path.as_deref())
-            .flatten(),
-    ])
-    .map(clean_display_path)
-    .filter(|path| !path.is_empty());
+    let draft = extract_draft_presentation(board_tool, &fields, enrichment);
 
     let status_label = fields
         .status
@@ -742,7 +780,9 @@ pub(super) fn build_tool_presentation(
         label,
         summary,
         task_id,
-        draft_path,
+        draft_id: draft.id,
+        draft_kind: draft.kind,
+        draft_path: draft.path,
         status_label,
         description,
         quotes,
@@ -807,9 +847,17 @@ pub(super) fn extract_result_fields(
             .flatten(),
     ])
     .map(str::to_owned);
+    let is_attach_draft = board_tool == Some(BoardTool::AttachDraft);
+    let draft_id = is_attach_draft
+        .then_some(fields.id)
+        .flatten()
+        .filter(|&id| id > 0);
+    let draft_kind = is_attach_draft
+        .then(|| parse_draft_kind_wire(fields.kind.as_deref()))
+        .flatten();
     let draft_path = first_non_empty([
         fields.draft_path.as_deref(),
-        (board_tool == Some(BoardTool::AttachDraft))
+        is_attach_draft
             .then_some(fields.file_path.as_deref())
             .flatten(),
     ])
@@ -834,6 +882,8 @@ pub(super) fn extract_result_fields(
         task_key,
         title,
         relation,
+        draft_id,
+        draft_kind,
         draft_path,
         status_label,
         description,
@@ -1099,6 +1149,12 @@ fn format_status_label(raw: &str) -> String {
     raw.trim().to_owned()
 }
 
+fn parse_draft_kind_wire(raw: Option<&str>) -> Option<DraftKindWire> {
+    raw.and_then(non_empty_trimmed)
+        .and_then(|value| value.parse::<DraftKind>().ok())
+        .map(draft_kind_to_wire)
+}
+
 fn non_empty_trimmed(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then_some(trimmed)
@@ -1132,7 +1188,8 @@ fn humanize_tool_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use beamshift_contracts::{ManagerToolCategory, ManagerToolKind};
+    use beamshift_contracts::{DraftKindWire, ManagerToolCategory, ManagerToolKind};
+    use beamshift_core::board_draft::DraftKind;
     use serde_json::json;
 
     use super::{
@@ -1629,5 +1686,155 @@ mod tests {
             &json!({ "id": 12, "filename": "ignored.png" }).to_string(),
         );
         assert_eq!(other_board_tool.title, None);
+    }
+
+    #[test]
+    fn extracts_attach_draft_id_kind_and_path() {
+        let design_result = json!({
+            "id": 19,
+            "task_id": 148,
+            "kind": DraftKind::Design.as_str(),
+            "title": "Chat draft card",
+            "file_path": "drafts/card.html",
+            "status": "waiting"
+        })
+        .to_string();
+        let extracted_design = extract_result_fields(Some("board_attach_draft"), &design_result);
+        assert_eq!(extracted_design.task_id, Some(148));
+        assert_eq!(extracted_design.draft_id, Some(19));
+        assert_eq!(extracted_design.draft_kind, Some(DraftKindWire::Design));
+        assert_eq!(
+            extracted_design.draft_path.as_deref(),
+            Some("drafts/card.html")
+        );
+
+        let design_pres = build_tool_presentation(
+            "call_mcp_tool",
+            &json!({
+                "ServerName": "beamshift",
+                "ToolName": "board_attach_draft",
+                "Arguments": {
+                    "task_id": 148,
+                    "kind": DraftKind::Design.as_str(),
+                    "title": "Chat draft card",
+                    "file_path": "drafts/card.html"
+                }
+            })
+            .to_string(),
+            extracted_design.to_enrichment().as_ref(),
+            &[],
+        );
+        assert_eq!(design_pres.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(design_pres.task_id, Some(148));
+        assert_eq!(design_pres.draft_id, Some(19));
+        assert_eq!(design_pres.draft_kind, Some(DraftKindWire::Design));
+        assert_eq!(design_pres.draft_path.as_deref(), Some("drafts/card.html"));
+
+        let technical_input = json!({
+            "task_id": 148,
+            "kind": DraftKind::Technical.as_str(),
+            "title": "Storage architecture",
+            "file_path": "specs/storage.html"
+        })
+        .to_string();
+        let technical_pending =
+            build_tool_presentation("board_attach_draft", &technical_input, None, &[]);
+        assert_eq!(technical_pending.draft_id, None);
+        assert_eq!(technical_pending.draft_kind, Some(DraftKindWire::Technical));
+        assert_eq!(
+            technical_pending.draft_path.as_deref(),
+            Some("specs/storage.html")
+        );
+
+        let extracted_technical = extract_result_fields(
+            Some("board_attach_draft"),
+            &json!({
+                "id": 23,
+                "task_id": 148,
+                "kind": DraftKind::Technical.as_str(),
+                "title": "Storage architecture",
+                "file_path": "specs/storage.html"
+            })
+            .to_string(),
+        );
+        assert_eq!(extracted_technical.draft_id, Some(23));
+        assert_eq!(
+            extracted_technical.draft_kind,
+            Some(DraftKindWire::Technical)
+        );
+        assert_eq!(
+            extracted_technical.draft_path.as_deref(),
+            Some("specs/storage.html")
+        );
+
+        let technical_pres = build_tool_presentation(
+            "board_attach_draft",
+            &technical_input,
+            extracted_technical.to_enrichment().as_ref(),
+            &[],
+        );
+        assert_eq!(technical_pres.draft_id, Some(23));
+        assert_eq!(technical_pres.draft_kind, Some(DraftKindWire::Technical));
+    }
+
+    #[test]
+    fn excludes_non_draft_tools_and_unknown_kinds_from_draft_fields() {
+        let unknown_kind = extract_result_fields(
+            Some("board_attach_draft"),
+            &json!({
+                "id": 24,
+                "task_id": 148,
+                "kind": "unexpected",
+                "file_path": "drafts/other.html"
+            })
+            .to_string(),
+        );
+        assert_eq!(unknown_kind.draft_id, Some(24));
+        assert_eq!(unknown_kind.draft_kind, None);
+        assert_eq!(
+            unknown_kind.draft_path.as_deref(),
+            Some("drafts/other.html")
+        );
+
+        let created_task = extract_result_fields(
+            Some("board_create_task"),
+            &json!({
+                "id": 396,
+                "kind": DraftKind::Design.as_str(),
+                "title": "Regular task",
+                "status": "ready"
+            })
+            .to_string(),
+        );
+        assert_eq!(created_task.task_id, Some(396));
+        assert_eq!(created_task.draft_id, None);
+        assert_eq!(created_task.draft_kind, None);
+
+        let created_task_pres = build_tool_presentation(
+            "board_create_task",
+            &json!({
+                "title": "Regular task",
+                "kind": DraftKind::Design.as_str()
+            })
+            .to_string(),
+            created_task.to_enrichment().as_ref(),
+            &[],
+        );
+        assert_eq!(created_task_pres.task_id, Some(396));
+        assert_eq!(created_task_pres.draft_id, None);
+        assert_eq!(created_task_pres.draft_kind, None);
+
+        let relation = extract_result_fields(
+            Some("board_create_task_relation"),
+            &json!({
+                "id": 55,
+                "from_task_id": 1,
+                "to_task_id": 2,
+                "kind": "depends_on"
+            })
+            .to_string(),
+        );
+        assert_eq!(relation.draft_id, None);
+        assert_eq!(relation.draft_kind, None);
     }
 }

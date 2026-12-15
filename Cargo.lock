@@ -677,6 +677,7 @@ dependencies = [
  "http",
  "js-sys",
  "leptos",
+ "percent-encoding",
  "pulldown-cmark",
  "serde",
  "serde_json",

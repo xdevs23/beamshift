@@ -54,6 +54,7 @@ web-sys = { workspace = true, features = [
     "File",
     "FileList",
     "FileSystemEntry",
+    "FocusEvent",
     "FocusOptions",
     "FontFaceSet",
     "GainNode",

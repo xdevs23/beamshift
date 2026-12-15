@@ -457,6 +457,21 @@ pub struct ManagerAttachmentUploadResponse {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateManagerConversationRequest {
+    #[serde(default)]
+    pub harness: Option<ManagerHarnessId>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffortLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateManagerConversationResponse {
+    pub conversation: ManagerConversationDto,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendManagerMessageRequest {
     #[serde(default)]

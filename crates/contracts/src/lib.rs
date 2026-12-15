@@ -20,6 +20,7 @@ pub use harness_consent::{
     HarnessConsentEntryDto, HarnessConsentResponse, SetHarnessConsentRequest,
 };
 pub use manager::{
+    CreateManagerConversationRequest, CreateManagerConversationResponse,
     ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,
     ManagerApprovalDecisionKind, ManagerAttachmentUploadResponse, ManagerBlockDto,
     ManagerBlockPayloadDto, ManagerCatalogResponse, ManagerCompactionReason,

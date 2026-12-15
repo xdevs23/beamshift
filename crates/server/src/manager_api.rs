@@ -11,8 +11,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
-    ApiErrorResponse, ForkManagerContinuationKind, ForkManagerContinuationRequest,
-    ForkManagerConversationResponse, ManagerCatalogResponse, ManagerConversationResponse,
+    ApiErrorResponse, CreateManagerConversationRequest, CreateManagerConversationResponse,
+    ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,
+    ManagerCatalogResponse, ManagerConversationDto, ManagerConversationResponse,
     ManagerConversationSettingsDto, ManagerHarnessId, ReasoningEffortLevel,
     SendManagerMessageRequest, SendManagerMessageResponse, StopManagerConversationResponse,
     UpdateManagerSettingsRequest,
@@ -29,6 +30,7 @@ use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_ledger::agency::{queued_state, send_admissible};
 use beamshift_store::{LedgerError, SqliteStore, StoreError};
 use serde::Deserialize;
+use tokio::sync::Mutex;
 use tokio::task;
 use tracing::{error, warn};
 
@@ -433,6 +435,67 @@ pub async fn get_conversation(
     Ok(Json(response))
 }
 
+pub async fn create_conversation(
+    State(context): State<Arc<ServerContext>>,
+    Path(project_id): Path<String>,
+    Json(payload): Json<CreateManagerConversationRequest>,
+) -> Result<(StatusCode, Json<CreateManagerConversationResponse>), ManagerApiError> {
+    let project_id = ProjectId::new(project_id);
+    let selection = SelectionOverride {
+        harness: payload.harness,
+        model: payload.model,
+        reasoning_effort: payload.reasoning_effort,
+    };
+    let conversation = create_project_conversation(
+        &context.store,
+        &context.project_lifecycle_lock,
+        &context.bus,
+        project_id,
+        selection,
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateManagerConversationResponse { conversation }),
+    ))
+}
+
+async fn create_project_conversation(
+    store: &Arc<SqliteStore>,
+    project_lifecycle_lock: &Arc<Mutex<()>>,
+    bus: &ChangeHub,
+    project_id: ProjectId,
+    selection: SelectionOverride,
+) -> Result<ManagerConversationDto, ManagerApiError> {
+    let lifecycle_guard = project_lifecycle_lock.lock().await;
+    let conversation = run_storage(store, move |store| {
+        commit_create_conversation(store, &project_id, &selection)
+    })
+    .await?;
+    drop(lifecycle_guard);
+
+    bus.push(ChangeTopic::Ledger);
+    Ok(conversation_to_dto(conversation))
+}
+
+fn commit_create_conversation(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    selection: &SelectionOverride,
+) -> Result<Conversation, ManagerApiError> {
+    ensure_project_exists(store, project_id)?;
+    let (allowed, models) = load_allowed_catalog_models(store)?;
+    let catalog = AllowedCatalog {
+        allowed: &allowed,
+        models: &models,
+    };
+    let cfg_block = resolve_initial_config_block(&catalog, selection)?;
+    let (conversation, _) = store
+        .create_conversation_with_settled_blocks(project_id, &[cfg_block])
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    Ok(conversation)
+}
+
 pub async fn send_message(
     State(context): State<Arc<ServerContext>>,
     Path(project_id): Path<String>,
@@ -493,22 +556,13 @@ fn commit_send_message(
     }
 
     let (allowed, models) = load_allowed_catalog_models(store)?;
-    if let Some(requested_harness) = input.selection.harness {
-        ensure_manager_harness_allowed(&allowed, requested_harness)?;
-    }
-    validate_selection(
-        &models,
-        input.selection.harness,
-        input.selection.model.as_deref(),
-        input.selection.reasoning_effort,
-    )
-    .map_err(ManagerApiError::InvalidSelection)?;
-    ensure_project_exists(store, input.project_id)?;
-
     let catalog = AllowedCatalog {
         allowed: &allowed,
         models: &models,
     };
+    validate_selection_override(&catalog, input.selection)?;
+    ensure_project_exists(store, input.project_id)?;
+
     let claimed = attachments
         .claim_batch(input.project_id, input.attachment_ids)
         .map_err(ManagerApiError::from_attachment_resolve)?;
@@ -542,16 +596,7 @@ fn commit_new_conversation_send(
     trimmed: &str,
     claimed: ClaimedBatch,
 ) -> Result<SendManagerMessageResponse, ManagerApiError> {
-    let initial_config = resolve_config(
-        catalog.models,
-        None,
-        input.selection.harness,
-        input.selection.model.as_deref(),
-        input.selection.reasoning_effort,
-    )
-    .map_err(ManagerApiError::InvalidSelection)?;
-    ensure_manager_harness_allowed(catalog.allowed, initial_config.harness)?;
-    let cfg_block = config_block(initial_config).map_err(ManagerApiError::InvalidSelection)?;
+    let cfg_block = resolve_initial_config_block(catalog, input.selection)?;
     if claimed.is_empty() {
         let batch = [
             cfg_block,
@@ -742,16 +787,11 @@ pub async fn fork_conversation(
 
     let (forked, appended_ids) = run_storage(&context.store, move |store| {
         let (allowed, models) = load_allowed_catalog_models(store)?;
-        if let Some(requested_harness) = selection.harness {
-            ensure_manager_harness_allowed(&allowed, requested_harness)?;
-        }
-        validate_selection(
-            &models,
-            selection.harness,
-            selection.model.as_deref(),
-            selection.reasoning_effort,
-        )
-        .map_err(ManagerApiError::InvalidSelection)?;
+        let catalog = AllowedCatalog {
+            allowed: &allowed,
+            models: &models,
+        };
+        validate_selection_override(&catalog, &selection)?;
         ensure_project_exists(store, &project_id)?;
         let parent = load_project_conversation(store, &project_id, conv_id)?;
         let parent_blocks = store
@@ -761,10 +801,7 @@ pub async fn fork_conversation(
             .get_manager_session(parent.id)
             .map_err(|err| ManagerApiError::from_store(&err))?;
         let continuation = build_fork_continuation(
-            &AllowedCatalog {
-                allowed: &allowed,
-                models: &models,
-            },
+            &catalog,
             parent.id,
             &parent_blocks,
             parent_session.as_ref().map(|session| session.harness),
@@ -969,6 +1006,39 @@ fn parse_fork_request(
 struct AllowedCatalog<'a> {
     allowed: &'a [CatalogHarness],
     models: &'a [CatalogModel],
+}
+
+fn validate_selection_override(
+    catalog: &AllowedCatalog<'_>,
+    selection: &SelectionOverride,
+) -> Result<(), ManagerApiError> {
+    if let Some(requested_harness) = selection.harness {
+        ensure_manager_harness_allowed(catalog.allowed, requested_harness)?;
+    }
+    validate_selection(
+        catalog.models,
+        selection.harness,
+        selection.model.as_deref(),
+        selection.reasoning_effort,
+    )
+    .map_err(ManagerApiError::InvalidSelection)
+}
+
+fn resolve_initial_config_block(
+    catalog: &AllowedCatalog<'_>,
+    selection: &SelectionOverride,
+) -> Result<NewBlock, ManagerApiError> {
+    validate_selection_override(catalog, selection)?;
+    let initial_config = resolve_config(
+        catalog.models,
+        None,
+        selection.harness,
+        selection.model.as_deref(),
+        selection.reasoning_effort,
+    )
+    .map_err(ManagerApiError::InvalidSelection)?;
+    ensure_manager_harness_allowed(catalog.allowed, initial_config.harness)?;
+    config_block(initial_config).map_err(ManagerApiError::InvalidSelection)
 }
 
 pub(crate) fn ensure_manager_harness_allowed(
@@ -2690,6 +2760,340 @@ pub(super) mod delete_conversation_tests {
         fixture.finish().await;
         loop_handle.await?;
         drop(launcher_dir);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod create_conversation_tests {
+    use std::sync::Arc;
+
+    use beamshift_contracts::{ManagerHarnessId, ReasoningEffortLevel};
+    use beamshift_core::change::ChangeTopic;
+    use beamshift_core::harness_consent::HarnessConsentStore;
+    use beamshift_core::ledger::{
+        BlockPayload, ConversationId, LedgerStore, ReasoningEffort, Role,
+    };
+    use beamshift_core::manager_catalog::{CatalogHarness, CatalogModel, ManagerCatalogStore};
+    use beamshift_core::project::ProjectId;
+    use tokio::sync::Mutex;
+
+    use crate::manager_attachments::ManagerAttachmentStore;
+    use crate::manager_catalog::CatalogSelectionError;
+    use crate::manager_records::{active_conversation_config, blocks_to_dtos};
+
+    use super::delete_conversation_tests::{
+        DeleteTestError, TestManagerFixture, create_test_project,
+    };
+    use super::{
+        ManagerApiError, SelectionOverride, SendMessageInput, commit_send_message,
+        create_project_conversation,
+    };
+
+    fn seed_pi_models(fixture: &TestManagerFixture) -> Result<(), DeleteTestError> {
+        let seeded = fixture.store.replace_harness_models_if_allowed(
+            CatalogHarness::Pi,
+            &[
+                CatalogModel {
+                    harness: CatalogHarness::Pi,
+                    id: String::from("pi-default"),
+                    name: String::from("Pi Default"),
+                    context: None,
+                    default_effort: ReasoningEffort::Medium,
+                    supported_efforts: vec![ReasoningEffort::Low, ReasoningEffort::Medium],
+                },
+                CatalogModel {
+                    harness: CatalogHarness::Pi,
+                    id: String::from("pi-pro"),
+                    name: String::from("Pi Pro"),
+                    context: None,
+                    default_effort: ReasoningEffort::High,
+                    supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
+                },
+            ],
+        )?;
+        assert!(seeded);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_empty_conversation_publishes_ledger_and_accepts_subsequent_send()
+    -> Result<(), DeleteTestError> {
+        let fixture = TestManagerFixture::new("beamshift-create-conv-bare").await?;
+        let project_id = create_test_project(&fixture.store, "proj-bare", &fixture.dir.path)?;
+        seed_pi_models(&fixture)?;
+        let lifecycle_lock = Arc::new(Mutex::new(()));
+        let (mut bus_rx, attach) = fixture.bus.attach(None);
+        assert_eq!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { count: 0 }
+        );
+
+        let created = create_project_conversation(
+            &fixture.store,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id.clone(),
+            SelectionOverride {
+                harness: None,
+                model: None,
+                reasoning_effort: None,
+            },
+        )
+        .await?;
+
+        let conv_id = ConversationId::new(created.id);
+        let initial_blocks = fixture.store.list_blocks(conv_id)?;
+        assert_eq!(created.project_id, project_id.as_str());
+        assert_eq!(initial_blocks.len(), 1);
+        assert_eq!(
+            created.last_processed_block_id,
+            initial_blocks[0].id.as_i64()
+        );
+        assert!(blocks_to_dtos(initial_blocks.clone(), &[], false).is_empty());
+        let cfg = active_conversation_config(&initial_blocks);
+        assert!(cfg.is_some_and(|item| {
+            item.harness == ManagerHarnessId::Pi
+                && item.model == "pi-default"
+                && item.reasoning_effort == ReasoningEffort::Medium
+        }));
+
+        let envelope = bus_rx.try_recv().map_err(|_| DeleteTestError::BusClosed)?;
+        assert_eq!(envelope.event.topic, ChangeTopic::Ledger);
+        assert!(bus_rx.try_recv().is_err());
+
+        let attachments = ManagerAttachmentStore::open_under_data_dir(&fixture.dir.path)
+            .map_err(|err| DeleteTestError::Io(std::io::Error::other(err.to_string())))?;
+        let sent = commit_send_message(
+            &fixture.store,
+            &attachments,
+            |cid| fixture.pool.workspace_dir(cid),
+            &SendMessageInput {
+                project_id: &project_id,
+                conversation_id: Some(created.id),
+                content: "first user message",
+                attachment_ids: &[],
+                selection: &SelectionOverride {
+                    harness: Some(ManagerHarnessId::Pi),
+                    model: Some(String::from("pi-default")),
+                    reasoning_effort: Some(ReasoningEffortLevel::Medium),
+                },
+            },
+        )?;
+        assert_eq!(sent.conversation_id, created.id);
+        assert!(!sent.queued);
+
+        let blocks = fixture.store.list_blocks(conv_id)?;
+        let visible = blocks_to_dtos(blocks.clone(), &[], false);
+        assert_eq!(visible.len(), 1);
+        assert!(matches!(
+            &blocks.last().map(|block| &block.payload),
+            Some(BlockPayload::Text {
+                role: Role::User,
+                content,
+                queued_from: None,
+            }) if content == "first user message"
+        ));
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_conversation_with_selection_stores_hidden_config_and_allows_direct_send()
+    -> Result<(), DeleteTestError> {
+        let fixture = TestManagerFixture::new("beamshift-create-conv-cfg").await?;
+        let project_id = create_test_project(&fixture.store, "proj-cfg", &fixture.dir.path)?;
+        seed_pi_models(&fixture)?;
+        let lifecycle_lock = Arc::new(Mutex::new(()));
+        let (mut bus_rx, attach) = fixture.bus.attach(None);
+        assert_eq!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { count: 0 }
+        );
+
+        let created = create_project_conversation(
+            &fixture.store,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id.clone(),
+            SelectionOverride {
+                harness: Some(ManagerHarnessId::Pi),
+                model: Some(String::from("pi-default")),
+                reasoning_effort: Some(ReasoningEffortLevel::Low),
+            },
+        )
+        .await?;
+
+        let conv_id = ConversationId::new(created.id);
+        let initial_blocks = fixture.store.list_blocks(conv_id)?;
+        assert_eq!(initial_blocks.len(), 1);
+        assert_eq!(
+            created.last_processed_block_id,
+            initial_blocks[0].id.as_i64()
+        );
+        assert!(blocks_to_dtos(initial_blocks.clone(), &[], false).is_empty());
+        let cfg = active_conversation_config(&initial_blocks);
+        assert!(cfg.is_some_and(|item| {
+            item.harness == ManagerHarnessId::Pi
+                && item.model == "pi-default"
+                && item.reasoning_effort == ReasoningEffort::Low
+        }));
+
+        let envelope = bus_rx.try_recv().map_err(|_| DeleteTestError::BusClosed)?;
+        assert_eq!(envelope.event.topic, ChangeTopic::Ledger);
+
+        let attachments = ManagerAttachmentStore::open_under_data_dir(&fixture.dir.path)
+            .map_err(|err| DeleteTestError::Io(std::io::Error::other(err.to_string())))?;
+        let sent = commit_send_message(
+            &fixture.store,
+            &attachments,
+            |cid| fixture.pool.workspace_dir(cid),
+            &SendMessageInput {
+                project_id: &project_id,
+                conversation_id: Some(created.id),
+                content: "hello empty chat",
+                attachment_ids: &[],
+                selection: &SelectionOverride {
+                    harness: Some(ManagerHarnessId::Pi),
+                    model: Some(String::from("pi-pro")),
+                    reasoning_effort: Some(ReasoningEffortLevel::High),
+                },
+            },
+        )?;
+        assert_eq!(sent.conversation_id, created.id);
+        assert!(!sent.queued);
+
+        let after_blocks = fixture.store.list_blocks(conv_id)?;
+        let updated_cfg = active_conversation_config(&after_blocks);
+        assert!(updated_cfg.is_some_and(|item| {
+            item.model == "pi-pro" && item.reasoning_effort == ReasoningEffort::High
+        }));
+        assert_eq!(blocks_to_dtos(after_blocks, &[], false).len(), 1);
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_conversation_rejects_unknown_project_and_unconsented_harness()
+    -> Result<(), DeleteTestError> {
+        let fixture = TestManagerFixture::new("beamshift-create-conv-reject").await?;
+        let project_id = create_test_project(&fixture.store, "proj-valid", &fixture.dir.path)?;
+        seed_pi_models(&fixture)?;
+        let lifecycle_lock = Arc::new(Mutex::new(()));
+        let (mut bus_rx, _) = fixture.bus.attach(None);
+
+        let missing = create_project_conversation(
+            &fixture.store,
+            &lifecycle_lock,
+            &fixture.bus,
+            ProjectId::new("does-not-exist"),
+            SelectionOverride {
+                harness: None,
+                model: None,
+                reasoning_effort: None,
+            },
+        )
+        .await;
+        assert!(matches!(missing, Err(ManagerApiError::ProjectNotFound)));
+
+        let unconsented = create_project_conversation(
+            &fixture.store,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id.clone(),
+            SelectionOverride {
+                harness: Some(ManagerHarnessId::Cc),
+                model: None,
+                reasoning_effort: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            unconsented,
+            Err(ManagerApiError::HarnessConsentRequired {
+                harness: ManagerHarnessId::Cc
+            })
+        ));
+        assert!(fixture.store.list_conversations(&project_id)?.is_empty());
+        assert!(bus_rx.try_recv().is_err());
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_conversation_with_empty_selection_enforces_catalog_and_consent()
+    -> Result<(), DeleteTestError> {
+        let fixture = TestManagerFixture::new("beamshift-create-conv-consent").await?;
+        let project_id = create_test_project(&fixture.store, "proj-consent", &fixture.dir.path)?;
+        let lifecycle_lock = Arc::new(Mutex::new(()));
+        let (mut bus_rx, _) = fixture.bus.attach(None);
+
+        let no_models = create_project_conversation(
+            &fixture.store,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id.clone(),
+            SelectionOverride {
+                harness: None,
+                model: None,
+                reasoning_effort: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            no_models,
+            Err(ManagerApiError::InvalidSelection(
+                CatalogSelectionError::CatalogUnavailable
+            ))
+        ));
+
+        let granted = fixture
+            .store
+            .set_harness_consent(CatalogHarness::Cc, true)?;
+        assert!(granted);
+        let seeded_cc = fixture.store.replace_harness_models_if_allowed(
+            CatalogHarness::Cc,
+            &[CatalogModel {
+                harness: CatalogHarness::Cc,
+                id: String::from("cc-default"),
+                name: String::from("CC Default"),
+                context: None,
+                default_effort: ReasoningEffort::High,
+                supported_efforts: vec![ReasoningEffort::High],
+            }],
+        )?;
+        assert!(seeded_cc);
+        let newly_enabled = fixture
+            .store
+            .set_harness_consent(CatalogHarness::Cc, false)?;
+        assert!(!newly_enabled);
+        assert!(!fixture.store.is_harness_allowed(CatalogHarness::Cc)?);
+
+        let only_unconsented = create_project_conversation(
+            &fixture.store,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id.clone(),
+            SelectionOverride {
+                harness: None,
+                model: None,
+                reasoning_effort: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            only_unconsented,
+            Err(ManagerApiError::InvalidSelection(
+                CatalogSelectionError::CatalogUnavailable
+            ))
+        ));
+        assert!(fixture.store.list_conversations(&project_id)?.is_empty());
+        assert!(bus_rx.try_recv().is_err());
+
+        fixture.finish().await;
         Ok(())
     }
 }

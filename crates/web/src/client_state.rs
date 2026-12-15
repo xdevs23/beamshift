@@ -109,6 +109,13 @@ impl ManagerModelPrefs {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistedManagerTarget {
+    Latest,
+    Selected(i64),
+    NewChat,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveTabMemory {
     tab_id: Option<String>,
@@ -127,6 +134,8 @@ pub struct ProjectUiState {
     open_vm_ids: Vec<String>,
     #[serde(default, deserialize_with = "default_when_malformed")]
     manager_conversation_id: Option<i64>,
+    #[serde(default, deserialize_with = "default_when_malformed")]
+    manager_new_chat: bool,
 }
 
 impl ProjectUiState {
@@ -167,12 +176,28 @@ impl ProjectUiState {
         &self.open_vm_ids
     }
 
+    pub const fn manager_target(&self) -> PersistedManagerTarget {
+        if self.manager_new_chat {
+            PersistedManagerTarget::NewChat
+        } else if let Some(conversation_id) = self.manager_conversation_id {
+            PersistedManagerTarget::Selected(conversation_id)
+        } else {
+            PersistedManagerTarget::Latest
+        }
+    }
+
     pub const fn manager_conversation_id(&self) -> Option<i64> {
         self.manager_conversation_id
     }
 
     pub const fn set_manager_conversation_id(&mut self, conversation_id: Option<i64>) {
         self.manager_conversation_id = conversation_id;
+        self.manager_new_chat = false;
+    }
+
+    pub const fn set_manager_new_chat(&mut self) {
+        self.manager_conversation_id = None;
+        self.manager_new_chat = true;
     }
 
     pub fn pick_tab(&self, tabs: &[TabSummary], project_id: &str) -> Option<String> {
@@ -384,4 +409,67 @@ where
         .into_iter()
         .filter(|value| seen.insert(value.clone()))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PersistedManagerTarget, ProjectUiState};
+
+    #[test]
+    fn project_ui_state_round_trips_new_chat_and_selected_targets() -> Result<(), serde_json::Error>
+    {
+        let mut state = ProjectUiState::default();
+        assert_eq!(state.manager_target(), PersistedManagerTarget::Latest);
+
+        state.set_manager_new_chat();
+        assert_eq!(state.manager_target(), PersistedManagerTarget::NewChat);
+        assert_eq!(state.manager_conversation_id(), None);
+        let encoded_new = serde_json::to_string(&state)?;
+        let decoded_new: ProjectUiState = serde_json::from_str(&encoded_new)?;
+        assert_eq!(
+            decoded_new.manager_target(),
+            PersistedManagerTarget::NewChat
+        );
+        assert_eq!(decoded_new.manager_conversation_id(), None);
+
+        state.set_manager_conversation_id(Some(42));
+        assert_eq!(state.manager_target(), PersistedManagerTarget::Selected(42));
+        let encoded_selected = serde_json::to_string(&state)?;
+        let decoded_selected: ProjectUiState = serde_json::from_str(&encoded_selected)?;
+        assert_eq!(
+            decoded_selected.manager_target(),
+            PersistedManagerTarget::Selected(42)
+        );
+
+        state.set_manager_conversation_id(None);
+        assert_eq!(state.manager_target(), PersistedManagerTarget::Latest);
+        Ok(())
+    }
+
+    #[test]
+    fn project_ui_state_deserializes_legacy_json_without_manager_new_chat()
+    -> Result<(), serde_json::Error> {
+        let legacy_selected = r#"{"stage":"manager","manager_conversation_id":17}"#;
+        let parsed_selected: ProjectUiState = serde_json::from_str(legacy_selected)?;
+        assert_eq!(
+            parsed_selected.manager_target(),
+            PersistedManagerTarget::Selected(17)
+        );
+
+        let legacy_empty = r#"{"stage":"board"}"#;
+        let parsed_empty: ProjectUiState = serde_json::from_str(legacy_empty)?;
+        assert_eq!(
+            parsed_empty.manager_target(),
+            PersistedManagerTarget::Latest
+        );
+
+        let malformed_flag =
+            r#"{"stage":"manager","manager_conversation_id":9,"manager_new_chat":"nope"}"#;
+        let parsed_malformed: ProjectUiState = serde_json::from_str(malformed_flag)?;
+        assert_eq!(
+            parsed_malformed.manager_target(),
+            PersistedManagerTarget::Selected(9)
+        );
+        Ok(())
+    }
 }

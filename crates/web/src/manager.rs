@@ -5,6 +5,7 @@ mod boot_status;
 mod composer;
 mod dictate;
 mod exploration;
+mod new_chat;
 mod pickers;
 mod spine;
 mod thread_switcher;
@@ -14,10 +15,11 @@ mod transfer_modal;
 use std::collections::HashSet;
 
 use beamshift_contracts::{
-    ForkManagerContinuationKind, ForkManagerContinuationRequest, ManagerBlockDto,
-    ManagerCatalogResponse, ManagerConversationDto, ManagerConversationResponse, ManagerHarnessId,
-    ManagerModelDto, ManagerQueuedMessageDto, ManagerRunStatusDto, ManagerStreamingTailDto,
-    ProjectRecord, ReasoningEffortLevel, SendManagerMessageRequest, UpdateManagerSettingsRequest,
+    CreateManagerConversationRequest, ForkManagerContinuationKind, ForkManagerContinuationRequest,
+    ManagerBlockDto, ManagerCatalogResponse, ManagerConversationDto, ManagerConversationResponse,
+    ManagerConversationSettingsDto, ManagerHarnessId, ManagerModelDto, ManagerQueuedMessageDto,
+    ManagerRunStatusDto, ManagerStreamingTailDto, ProjectRecord, ReasoningEffortLevel,
+    SendManagerMessageRequest, UpdateManagerSettingsRequest,
 };
 use leptos::html::Div;
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
@@ -29,7 +31,8 @@ use web_sys::{Element, Event, EventTarget, Node, ResizeObserver};
 
 use crate::api::{self, ClientApiError};
 use crate::client_state::{
-    ManagerModelPrefs, ProjectUiState, load_manager_draft, save_manager_draft,
+    ManagerModelPrefs, PersistedManagerTarget, ProjectUiState, load_manager_draft,
+    save_manager_draft,
 };
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote};
@@ -38,6 +41,14 @@ use crate::manager::composer::{
     ComposerActions, ComposerPopover, ComposerSignals, ManagerComposer,
 };
 use crate::manager::dictate::ManagerDictation;
+pub use crate::manager::new_chat::ManagerMaterializerCtx;
+use crate::manager::new_chat::{
+    ComposerDraftContent, ComposerFocusTransition, MaterializationCompletion,
+    MaterializationOutcome, MaterializationOwner, NewChatActivityBlock,
+    append_conversation_to_snapshot, apply_materialized_conversation_to_snapshot,
+    merge_failed_send_draft, migrate_new_chat_draft_storage, plan_materialization_completion,
+    plan_unmounted_send_persistence, should_materialize_on_blur,
+};
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
 use crate::manager::thread_switcher::ThreadSwitcherBar;
 use crate::manager::transfer_modal::{
@@ -65,6 +76,24 @@ enum ThreadTarget {
     Latest,
     Selected(i64),
     NewChat,
+}
+
+impl ThreadTarget {
+    const fn from_persisted(target: PersistedManagerTarget) -> Self {
+        match target {
+            PersistedManagerTarget::Latest => Self::Latest,
+            PersistedManagerTarget::Selected(id) => Self::Selected(id),
+            PersistedManagerTarget::NewChat => Self::NewChat,
+        }
+    }
+
+    const fn to_persisted(self) -> PersistedManagerTarget {
+        match self {
+            Self::Latest => PersistedManagerTarget::Latest,
+            Self::Selected(id) => PersistedManagerTarget::Selected(id),
+            Self::NewChat => PersistedManagerTarget::NewChat,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +158,7 @@ struct ResetTargets {
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
     thread_target: RwSignal<ThreadTarget>,
+    thread_epoch: RwSignal<u64>,
     spine_ui: SpineUiState,
 }
 
@@ -142,6 +172,7 @@ struct ActionCtx {
     spine_ui: SpineUiState,
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
     thread_target: RwSignal<ThreadTarget>,
+    thread_epoch: RwSignal<u64>,
     thread_menu_open: RwSignal<bool>,
     transfer_modal_conv_id: RwSignal<Option<i64>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
@@ -152,6 +183,7 @@ struct ActionCtx {
     transferring_targets: RwSignal<HashSet<(String, i64)>>,
     deleted_conversations: RwSignal<HashSet<(String, i64)>>,
     loader_state: StoredValue<LoaderState>,
+    materializer: ManagerMaterializerCtx,
     set_stopping: WriteSignal<bool>,
     set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
     catalog_load_seq: ReadSignal<u64>,
@@ -198,12 +230,15 @@ impl ActionCtx {
         let transferring_targets = RwSignal::new(HashSet::<(String, i64)>::new());
         let deleted_conversations = RwSignal::new(HashSet::<(String, i64)>::new());
         let loader_state = StoredValue::new(LoaderState::new());
+        let materializer =
+            use_context::<ManagerMaterializerCtx>().unwrap_or_else(ManagerMaterializerCtx::new);
         let (stopping, set_stopping) = signal(false);
 
-        let initial_target = ProjectUiState::load(&project_id.get_untracked())
-            .manager_conversation_id()
-            .map_or(ThreadTarget::Latest, ThreadTarget::Selected);
+        let initial_target = ThreadTarget::from_persisted(
+            ProjectUiState::load(&project_id.get_untracked()).manager_target(),
+        );
         let thread_target = RwSignal::new(initial_target);
+        let thread_epoch = RwSignal::new(0_u64);
         let sending = Memo::new(move |_| {
             let current_project = project_id.get();
             let current_target = thread_target.get();
@@ -255,6 +290,7 @@ impl ActionCtx {
             spine_ui: SpineUiState::new(),
             set_snapshot,
             thread_target,
+            thread_epoch,
             thread_menu_open: RwSignal::new(false),
             transfer_modal_conv_id: RwSignal::new(None),
             quote_popover: RwSignal::new(None),
@@ -265,6 +301,7 @@ impl ActionCtx {
             transferring_targets,
             deleted_conversations,
             loader_state,
+            materializer,
             set_stopping,
             set_catalog,
             catalog_load_seq,
@@ -304,11 +341,13 @@ impl ActionCtx {
             quote_popover: self.quote_popover,
             pinned_to_bottom: self.pinned_to_bottom,
             thread_target: self.thread_target,
+            thread_epoch: self.thread_epoch,
             spine_ui: self.spine_ui,
         };
         let loader = ConversationLoaderCtx {
             project_id: self.thread.project_id,
             thread_target: self.thread_target,
+            thread_epoch: self.thread_epoch,
             set_snapshot,
             awaiting_run_snapshot: self.awaiting_run_snapshot,
             deleted_conversations: self.deleted_conversations,
@@ -335,8 +374,8 @@ impl ActionCtx {
             self.show_toast,
         );
         setup_consent_model_fallback(self.composer.catalog, self.model, self.consent);
-        setup_project_reset(self.thread.project_id, dictation, reset_targets);
-        setup_thread_dictation_cancel(self.thread_target, dictation);
+        setup_project_reset(self, dictation, reset_targets);
+        setup_thread_dictation_cancel(self.thread_target, self.materializer, dictation);
         setup_conversation_busy_composer_reset(
             self.composer.deleting_active,
             self.composer.open_popover,
@@ -350,6 +389,10 @@ impl ActionCtx {
             self.deleting_targets,
             self.deleted_conversations,
         );
+        let initial_pid = self.thread.project_id.get_untracked();
+        if !initial_pid.is_empty() {
+            join_in_flight_materialization(self, &initial_pid);
+        }
     }
 }
 
@@ -677,11 +720,39 @@ fn setup_pending_harness_selection(
     on_cleanup(move || select_unlocked.stop());
 }
 
-fn setup_project_reset(
-    project_id: Memo<String>,
-    dictation: ManagerDictation,
-    targets: ResetTargets,
+fn bump_thread_epoch(thread_epoch: RwSignal<u64>) {
+    if !thread_epoch.is_disposed() {
+        thread_epoch.update(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+}
+
+fn switch_thread_target(
+    thread_target: RwSignal<ThreadTarget>,
+    thread_epoch: RwSignal<u64>,
+    next: ThreadTarget,
 ) {
+    if !thread_target.is_disposed() {
+        bump_thread_epoch(thread_epoch);
+        thread_target.set(next);
+    }
+}
+
+fn try_switch_thread_target(
+    thread_target: RwSignal<ThreadTarget>,
+    thread_epoch: RwSignal<u64>,
+    next: ThreadTarget,
+) -> bool {
+    if thread_target.is_disposed() {
+        return false;
+    }
+    bump_thread_epoch(thread_epoch);
+    thread_target.set(next);
+    true
+}
+
+fn setup_project_reset(ctx: &ActionCtx, dictation: ManagerDictation, targets: ResetTargets) {
+    let ctx = *ctx;
+    let project_id = ctx.thread.project_id;
     let reset_effect = Effect::new(move |previous: Option<String>| {
         let pid = project_id.get();
         if let Some(prev) = previous
@@ -703,10 +774,15 @@ fn setup_project_reset(
             targets.quote_popover.set(None);
             targets.pinned_to_bottom.set(true);
             targets.spine_ui.reset();
-            let saved = ProjectUiState::load(&pid).manager_conversation_id();
-            targets
-                .thread_target
-                .set(saved.map_or(ThreadTarget::Latest, ThreadTarget::Selected));
+            let saved = ProjectUiState::load(&pid).manager_target();
+            switch_thread_target(
+                targets.thread_target,
+                targets.thread_epoch,
+                ThreadTarget::from_persisted(saved),
+            );
+            if !pid.is_empty() {
+                join_in_flight_materialization(&ctx, &pid);
+            }
         }
         pid
     });
@@ -715,12 +791,19 @@ fn setup_project_reset(
 
 fn setup_thread_dictation_cancel(
     thread_target: RwSignal<ThreadTarget>,
+    materializer: ManagerMaterializerCtx,
     dictation: ManagerDictation,
 ) {
     let cancel_on_switch = Effect::new(move |previous: Option<ThreadTarget>| {
         let current = thread_target.get();
         if previous.is_some_and(|prev| prev != current) {
-            dictation.cancel();
+            let skip_cancel = matches!(
+                current,
+                ThreadTarget::Selected(id) if materializer.take_skip_dictation_cancel(id)
+            );
+            if !skip_cancel {
+                dictation.cancel();
+            }
         }
         current
     });
@@ -1031,6 +1114,7 @@ impl Drop for FetchInFlightGuard {
 struct ConversationLoaderCtx {
     project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
+    thread_epoch: RwSignal<u64>,
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
     awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     deleted_conversations: RwSignal<HashSet<(String, i64)>>,
@@ -1079,9 +1163,7 @@ fn spawn_conversation_fetch_loop(
                         state.set_manager_conversation_id(None);
                     });
                     update_loader_state(ctx.state, |slot| slot.mark_idle_if_generation(generation));
-                    if !ctx.thread_target.is_disposed() {
-                        ctx.thread_target.set(ThreadTarget::Latest);
-                    }
+                    switch_thread_target(ctx.thread_target, ctx.thread_epoch, ThreadTarget::Latest);
                     break;
                 }
                 Err(err) => {
@@ -1192,7 +1274,9 @@ fn setup_draft_sync(
             let next_text = current_key.as_ref().map_or_else(String::new, |key| {
                 load_manager_draft(&key.project_id, key.conversation_id)
             });
-            draft_text.set(next_text);
+            if draft_text.get_untracked() != next_text {
+                draft_text.set(next_text);
+            }
             draft_text.track();
             return current_key;
         }
@@ -1445,8 +1529,19 @@ impl ActionCtx {
             refresh_catalog,
             send: self.build_send_callback(),
             stop: self.build_stop_callback(dictation),
+            composer_blur: self.build_composer_blur_callback(dictation),
             show_toast,
         }
+    }
+
+    fn build_composer_blur_callback(
+        &self,
+        dictation: ManagerDictation,
+    ) -> Callback<ComposerFocusTransition> {
+        let ctx = *self;
+        Callback::new(move |focus: ComposerFocusTransition| {
+            materialize_new_chat(&ctx, dictation, focus);
+        })
     }
 
     fn build_send_callback(&self) -> Callback<()> {
@@ -1463,7 +1558,15 @@ impl ActionCtx {
                 return;
             }
             let pid = ctx.thread.project_id.get_untracked();
-            let target_conv_id = ctx.thread.active_conversation.get_untracked().map(|c| c.id);
+            let origin_thread = ctx.thread_target.get_untracked();
+            let origin_epoch = ctx.thread_epoch.get_untracked();
+            let target_conv_id = match origin_thread {
+                ThreadTarget::Selected(id) => Some(id),
+                ThreadTarget::Latest => {
+                    ctx.thread.active_conversation.get_untracked().map(|c| c.id)
+                }
+                ThreadTarget::NewChat => None,
+            };
             if target_conv_id.is_some_and(|cid| {
                 is_conversation_deleting_or_deleted(
                     ctx.deleting_targets,
@@ -1488,8 +1591,11 @@ impl ActionCtx {
                 quotes,
                 attachments: staged_attachments,
             };
-            let origin_thread = ctx.thread_target.get_untracked();
             let origin_draft_key = ctx.draft_key.get_untracked();
+            let pending_materialization = target_conv_id
+                .is_none()
+                .then(|| ctx.materializer.claim_for_send(&pid))
+                .flatten();
             let h = ctx.model.harness.get_untracked();
             let m = ctx.model.model_id.get_untracked();
             let e = ctx.model.effort.get_untracked();
@@ -1510,16 +1616,24 @@ impl ActionCtx {
                 .maybe_update(|pending| pending.insert((pid.clone(), origin_thread)));
             ctx.composer.open_popover.set(ComposerPopover::None);
             spawn_local(async move {
+                let mut req = req;
+                let mut materialized_conv = None;
+                if let Some(waiter) = pending_materialization
+                    && let MaterializationOutcome::Created { conversation, .. } = waiter.await
+                {
+                    req.conversation_id = Some(conversation.id);
+                    materialized_conv = Some(conversation);
+                }
                 let outcome = api::send_manager_message(&pid, &req).await;
-                handle_send_outcome(
-                    &ctx,
-                    &pid,
-                    origin_thread,
-                    origin_draft_key.as_ref(),
-                    req.harness,
-                    saved,
-                    outcome,
-                );
+                let origin = SendOrigin {
+                    project_id: &pid,
+                    thread: origin_thread,
+                    epoch: origin_epoch,
+                    draft_key: origin_draft_key.as_ref(),
+                    materialized: materialized_conv,
+                    requested_harness: req.harness,
+                };
+                handle_send_outcome(&ctx, origin, saved, outcome);
             });
         })
     }
@@ -1609,6 +1723,7 @@ impl ActionCtx {
         let model = self.model;
         let spine_ui = self.spine_ui;
         let thread_target = self.thread_target;
+        let thread_epoch = self.thread_epoch;
         let pinned_to_bottom = self.pinned_to_bottom;
         let consent = self.consent;
         let set_local_refresh = self.set_local_refresh;
@@ -1619,7 +1734,7 @@ impl ActionCtx {
                 return;
             };
             let pid = thread.project_id.get_untracked();
-            let origin_thread = thread_target.get_untracked();
+            let origin_epoch = thread_epoch.get_untracked();
             let h = model.harness.get_untracked();
             let m = model.model_id.get_untracked();
             let e = model.effort.get_untracked();
@@ -1636,17 +1751,18 @@ impl ActionCtx {
                 }
                 match outcome {
                     Ok(resp) => {
-                        if thread_target.try_get_untracked() == Some(origin_thread) {
+                        if thread_epoch.try_get_untracked() == Some(origin_epoch) {
                             ProjectUiState::update(&pid, |state| {
                                 state.set_manager_conversation_id(Some(resp.conversation.id));
                             });
                             if spine_ui.expanded.try_get_untracked().is_some() {
                                 spine_ui.reset();
                             }
-                            if thread_target
-                                .try_set(ThreadTarget::Selected(resp.conversation.id))
-                                .is_some()
-                                || pinned_to_bottom.try_set(true).is_some()
+                            if !try_switch_thread_target(
+                                thread_target,
+                                thread_epoch,
+                                ThreadTarget::Selected(resp.conversation.id),
+                            ) || pinned_to_bottom.try_set(true).is_some()
                             {
                                 return;
                             }
@@ -1709,7 +1825,11 @@ impl ActionCtx {
                 state.set_manager_conversation_id(Some(cid));
             });
             ctx.spine_ui.reset();
-            ctx.thread_target.set(ThreadTarget::Selected(cid));
+            switch_thread_target(
+                ctx.thread_target,
+                ctx.thread_epoch,
+                ThreadTarget::Selected(cid),
+            );
             ctx.thread_menu_open.set(false);
         })
     }
@@ -1717,9 +1837,20 @@ impl ActionCtx {
     fn build_new_chat_callback(&self) -> Callback<()> {
         let ctx = *self;
         Callback::new(move |()| {
+            let pid = ctx.thread.project_id.get_untracked();
+            let was_new_chat = ctx.thread_target.get_untracked() == ThreadTarget::NewChat;
+            if !pid.is_empty() {
+                ProjectUiState::update(&pid, ProjectUiState::set_manager_new_chat);
+                if was_new_chat && ctx.materializer.detach_for_new_chat(&pid) {
+                    save_manager_draft(&pid, None, "");
+                    ctx.composer.draft_text.set(String::new());
+                    ctx.composer.quotes.set(Vec::new());
+                    ctx.composer.attachments.clear();
+                }
+            }
             ctx.thread_menu_open.set(false);
             ctx.spine_ui.reset();
-            ctx.thread_target.set(ThreadTarget::NewChat);
+            switch_thread_target(ctx.thread_target, ctx.thread_epoch, ThreadTarget::NewChat);
             if let Some(first) = ctx
                 .composer
                 .catalog
@@ -1845,8 +1976,11 @@ fn apply_transferred_conversation(
         if target_pid == current_pid {
             if !ctx.thread_target.is_disposed() {
                 ctx.spine_ui.reset();
-                ctx.thread_target
-                    .set(ThreadTarget::Selected(target_conv_id));
+                switch_thread_target(
+                    ctx.thread_target,
+                    ctx.thread_epoch,
+                    ThreadTarget::Selected(target_conv_id),
+                );
                 ctx.pinned_to_bottom.set(true);
             }
             if !ctx.set_local_refresh.is_disposed() {
@@ -1957,7 +2091,7 @@ fn apply_deleted_conversation(
         });
 
         let next_target = next_conv_id.map_or(ThreadTarget::NewChat, ThreadTarget::Selected);
-        ctx.thread_target.set(next_target);
+        switch_thread_target(ctx.thread_target, ctx.thread_epoch, next_target);
     } else {
         ProjectUiState::update(pid, |state| {
             if state.manager_conversation_id() == Some(cid) {
@@ -2004,16 +2138,260 @@ struct SavedComposerInput {
     attachments: StagedSendAttachments,
 }
 
-fn handle_send_outcome(
+fn join_in_flight_materialization(ctx: &ActionCtx, pid: &str) {
+    let (Some(current_target), Some(origin_epoch)) = (
+        ctx.thread_target.try_get_untracked(),
+        ctx.thread_epoch.try_get_untracked(),
+    ) else {
+        return;
+    };
+    let origin_persisted = current_target.to_persisted();
+    let Some(joined) = ctx.materializer.join_in_flight(pid, origin_persisted) else {
+        return;
+    };
+    let ctx = *ctx;
+    let pid = pid.to_owned();
+    spawn_local(async move {
+        if let MaterializationOutcome::Created {
+            conversation,
+            owner,
+        } = joined.waiter.await
+            && owner == MaterializationOwner::JoinedView(joined.join_id)
+        {
+            apply_materialized_conversation(
+                &ctx,
+                &pid,
+                origin_epoch,
+                origin_persisted,
+                &joined.origin_draft,
+                conversation,
+                joined.settings,
+            );
+        }
+    });
+}
+
+fn current_new_chat_block(
+    ctx: &ActionCtx,
+    dictation: ManagerDictation,
+    pid: &str,
+) -> Option<NewChatActivityBlock> {
+    let sending = ctx.composer.sending.try_get_untracked()?;
+    let deleting = ctx.composer.deleting_active.try_get_untracked()?;
+    let dictating = dictation.phase.try_get_untracked()?.is_active();
+    Some(if sending {
+        NewChatActivityBlock::Sending
+    } else if deleting {
+        NewChatActivityBlock::Deleting
+    } else if dictating {
+        NewChatActivityBlock::Dictating
+    } else if ctx.materializer.is_in_flight(pid) {
+        NewChatActivityBlock::AlreadyMaterializing
+    } else {
+        NewChatActivityBlock::None
+    })
+}
+
+fn build_create_conversation_selection(
+    ctx: &ActionCtx,
+) -> Option<(
+    CreateManagerConversationRequest,
+    Option<ManagerConversationSettingsDto>,
+)> {
+    let harness = ctx.model.harness.try_get_untracked()?;
+    let model = ctx.model.model_id.try_get_untracked()?;
+    let effort = ctx.model.effort.try_get_untracked()?;
+    let allowed = harness != ManagerHarnessId::Unknown
+        && !model.is_empty()
+        && ctx.consent.is_none_or(|consent_ctx| {
+            !consent_ctx.is_loaded_untracked() || consent_ctx.is_allowed_untracked(harness)
+        });
+    if allowed {
+        let reasoning_effort = (effort != ReasoningEffortLevel::Unknown).then_some(effort);
+        let settings = reasoning_effort.map(|resolved_effort| ManagerConversationSettingsDto {
+            harness,
+            model: model.clone(),
+            reasoning_effort: resolved_effort,
+        });
+        Some((
+            CreateManagerConversationRequest {
+                harness: Some(harness),
+                model: Some(model),
+                reasoning_effort,
+            },
+            settings,
+        ))
+    } else {
+        Some((CreateManagerConversationRequest::default(), None))
+    }
+}
+
+fn materialize_new_chat(
+    ctx: &ActionCtx,
+    dictation: ManagerDictation,
+    focus: ComposerFocusTransition,
+) {
+    let Some(draft_key) = ctx.draft_key.try_get_untracked() else {
+        return;
+    };
+    let Some(pid) = ctx.thread.project_id.try_get_untracked() else {
+        return;
+    };
+    let Some(draft) = ctx.composer.draft_text.try_get_untracked() else {
+        return;
+    };
+    let Some(block) = current_new_chat_block(ctx, dictation, &pid) else {
+        return;
+    };
+    let content = ComposerDraftContent { draft_text: &draft };
+    if !should_materialize_on_blur(draft_key.as_ref(), focus, block, content) {
+        return;
+    }
+    let (Some(origin_thread), Some(origin_epoch), Some((req, settings))) = (
+        ctx.thread_target.try_get_untracked(),
+        ctx.thread_epoch.try_get_untracked(),
+        build_create_conversation_selection(ctx),
+    ) else {
+        return;
+    };
+    let origin_persisted = origin_thread.to_persisted();
+    let Some((attempt, handle)) =
+        ctx.materializer
+            .begin(&pid, origin_persisted, draft.clone(), settings.clone())
+    else {
+        return;
+    };
+    save_manager_draft(&pid, None, &draft);
+    let ctx = *ctx;
+    spawn_local(async move {
+        let outcome = api::create_manager_conversation(&pid, &req).await;
+        ctx.materializer.finish(&pid, attempt);
+        match outcome {
+            Ok(resp) => {
+                let created = resp.conversation;
+                let owner = handle.resolve(created.clone());
+                if owner == MaterializationOwner::Creator {
+                    apply_materialized_conversation(
+                        &ctx,
+                        &pid,
+                        origin_epoch,
+                        origin_persisted,
+                        &draft,
+                        created,
+                        settings,
+                    );
+                }
+            }
+            Err(err) => {
+                handle.fail();
+                web_sys::console::warn_1(&JsValue::from_str(&format!(
+                    "new chat materialization failed: {err}"
+                )));
+            }
+        }
+    });
+}
+
+fn apply_materialized_conversation(
     ctx: &ActionCtx,
     pid: &str,
-    origin_thread: ThreadTarget,
-    origin_draft_key: Option<&DraftKey>,
+    origin_epoch: u64,
+    origin_persisted: PersistedManagerTarget,
+    origin_draft: &str,
+    created: ManagerConversationDto,
+    settings: Option<ManagerConversationSettingsDto>,
+) {
+    let created_id = created.id;
+    let live_project = ctx.thread.project_id.try_get_untracked();
+    let live_target = ctx.thread_target.try_get_untracked();
+    let live_epoch = ctx.thread_epoch.try_get_untracked();
+    let saved_persisted = ProjectUiState::load(pid).manager_target();
+
+    match plan_materialization_completion(
+        pid,
+        origin_epoch,
+        origin_persisted,
+        live_project.as_deref(),
+        live_target,
+        live_epoch,
+        saved_persisted,
+    ) {
+        MaterializationCompletion::ActivateInView => {
+            let live_draft = ctx.composer.draft_text.try_get_untracked();
+            migrate_new_chat_draft_storage(
+                pid,
+                created_id,
+                live_draft.as_deref(),
+                origin_draft,
+                true,
+            );
+            ProjectUiState::update(pid, |state| {
+                state.set_manager_conversation_id(Some(created_id));
+            });
+            ctx.materializer.mark_materialized_transition(created_id);
+            if !ctx.set_snapshot.is_disposed() {
+                ctx.set_snapshot.update(|snap| {
+                    apply_materialized_conversation_to_snapshot(snap, created, settings);
+                });
+            }
+            switch_thread_target(
+                ctx.thread_target,
+                ctx.thread_epoch,
+                ThreadTarget::Selected(created_id),
+            );
+        }
+        MaterializationCompletion::KeepCurrentView {
+            clear_new_chat_slot,
+        } => {
+            migrate_new_chat_draft_storage(
+                pid,
+                created_id,
+                None,
+                origin_draft,
+                clear_new_chat_slot,
+            );
+            if !ctx.set_snapshot.is_disposed() {
+                ctx.set_snapshot.update(|snap| {
+                    append_conversation_to_snapshot(snap, created);
+                });
+            }
+            if !ctx.set_local_refresh.is_disposed() {
+                ctx.set_local_refresh
+                    .update(|rev| *rev = rev.wrapping_add(1));
+            }
+        }
+        MaterializationCompletion::PersistDetached {
+            update_persisted_target,
+        } => {
+            migrate_new_chat_draft_storage(pid, created_id, None, origin_draft, true);
+            if update_persisted_target {
+                ProjectUiState::update(pid, |state| {
+                    state.set_manager_conversation_id(Some(created_id));
+                });
+            }
+        }
+    }
+}
+
+struct SendOrigin<'a> {
+    project_id: &'a str,
+    thread: ThreadTarget,
+    epoch: u64,
+    draft_key: Option<&'a DraftKey>,
+    materialized: Option<ManagerConversationDto>,
     requested_harness: Option<ManagerHarnessId>,
+}
+
+fn handle_send_outcome(
+    ctx: &ActionCtx,
+    origin: SendOrigin<'_>,
     saved: SavedComposerInput,
     outcome: Result<beamshift_contracts::SendManagerMessageResponse, ClientApiError>,
 ) {
-    let same_project = ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid);
+    let pid = origin.project_id;
+    let origin_thread = origin.thread;
+    let live_project = ctx.thread.project_id.try_get_untracked();
+    let same_project = live_project.as_deref() == Some(pid);
     let send_key = (pid.to_owned(), origin_thread);
     if !ctx.sending_targets.is_disposed() {
         ctx.sending_targets
@@ -2028,22 +2406,37 @@ fn handle_send_outcome(
                 pid,
                 resp.conversation_id,
             );
-            if resp_deleted || !same_project {
+            if resp_deleted {
+                return;
+            }
+            if let Some(persist_id) = plan_unmounted_send_persistence(
+                pid,
+                origin_thread.to_persisted(),
+                live_project.as_deref(),
+                ProjectUiState::load(pid).manager_target(),
+                resp.conversation_id,
+            ) {
+                ProjectUiState::update(pid, |state| {
+                    state.set_manager_conversation_id(Some(persist_id));
+                });
+                return;
+            }
+            if !same_project {
                 return;
             }
             if !ctx.awaiting_run_snapshot.is_disposed() {
                 ctx.awaiting_run_snapshot
                     .maybe_update(|pending| pending.insert((pid.to_owned(), resp.conversation_id)));
             }
-            if ctx.thread_target.try_get_untracked() == Some(origin_thread) {
+            if ctx.thread_epoch.try_get_untracked() == Some(origin.epoch) {
                 ProjectUiState::update(pid, |state| {
                     state.set_manager_conversation_id(Some(resp.conversation_id));
                 });
-                if ctx
-                    .thread_target
-                    .try_set(ThreadTarget::Selected(resp.conversation_id))
-                    .is_some()
-                    || ctx.pinned_to_bottom.try_set(true).is_some()
+                if !try_switch_thread_target(
+                    ctx.thread_target,
+                    ctx.thread_epoch,
+                    ThreadTarget::Selected(resp.conversation_id),
+                ) || ctx.pinned_to_bottom.try_set(true).is_some()
                 {
                     return;
                 }
@@ -2055,38 +2448,132 @@ fn handle_send_outcome(
                 .update(|rev| *rev = rev.wrapping_add(1));
         }
         Err(err) => {
-            let origin_deleted = origin_draft_key
-                .and_then(|key| key.conversation_id.map(|cid| (&key.project_id, cid)))
-                .is_some_and(|(key_pid, cid)| {
-                    is_conversation_deleting_or_deleted(
-                        ctx.deleting_targets,
-                        ctx.deleted_conversations,
-                        key_pid,
-                        cid,
-                    )
-                });
-            if origin_deleted {
-                saved.attachments.discard_on_server();
-            } else {
-                restore_failed_send_draft(
-                    ctx.composer,
-                    ctx.draft_key,
-                    same_project,
-                    origin_draft_key,
-                    saved,
-                );
-            }
-            if same_project
-                && !origin_deleted
-                && !ctx.sending_targets.is_disposed()
-                && !ctx.consent.is_some_and(|consent_ctx| {
-                    consent_ctx.handle_consent_required_error(&err, requested_harness, None)
-                })
-            {
-                ctx.show_toast.run((err.to_string(), true));
-            }
+            handle_send_error(ctx, origin, same_project, saved, &err);
         }
     }
+}
+
+fn handle_send_error(
+    ctx: &ActionCtx,
+    mut origin: SendOrigin<'_>,
+    same_project: bool,
+    saved: SavedComposerInput,
+    err: &ClientApiError,
+) {
+    let origin_deleted = origin
+        .draft_key
+        .and_then(|key| key.conversation_id.map(|cid| (&key.project_id, cid)))
+        .is_some_and(|(key_pid, cid)| {
+            is_conversation_deleting_or_deleted(
+                ctx.deleting_targets,
+                ctx.deleted_conversations,
+                key_pid,
+                cid,
+            )
+        });
+    if origin_deleted {
+        saved.attachments.discard_on_server();
+    } else if let Some(created) = origin.materialized.take() {
+        restore_failed_send_into_materialized(ctx, &origin, same_project, created, saved);
+    } else {
+        restore_failed_send_draft(
+            ctx.composer,
+            ctx.draft_key,
+            same_project,
+            origin.draft_key,
+            saved,
+        );
+    }
+    if same_project
+        && !origin_deleted
+        && !ctx.sending_targets.is_disposed()
+        && !ctx.consent.is_some_and(|consent_ctx| {
+            consent_ctx.handle_consent_required_error(err, origin.requested_harness, None)
+        })
+    {
+        ctx.show_toast.run((err.to_string(), true));
+    }
+}
+
+fn restore_failed_send_into_materialized(
+    ctx: &ActionCtx,
+    origin: &SendOrigin<'_>,
+    same_project: bool,
+    created: ManagerConversationDto,
+    saved: SavedComposerInput,
+) {
+    let pid = origin.project_id;
+    let created_id = created.id;
+    let still_on_origin =
+        same_project && ctx.thread_epoch.try_get_untracked() == Some(origin.epoch);
+    if still_on_origin {
+        let live_draft = ctx
+            .composer
+            .draft_text
+            .try_get_untracked()
+            .unwrap_or_else(|| load_manager_draft(pid, None));
+        let merged = merge_failed_send_draft(&saved.draft, &live_draft);
+        let existing_target = load_manager_draft(pid, Some(created_id));
+        let target_draft = merge_failed_send_draft(&existing_target, &merged);
+        if !target_draft.is_empty() {
+            save_manager_draft(pid, Some(created_id), &target_draft);
+        }
+        save_manager_draft(pid, None, "");
+        ProjectUiState::update(pid, |state| {
+            state.set_manager_conversation_id(Some(created_id));
+        });
+        ctx.materializer.mark_materialized_transition(created_id);
+        if !ctx.set_snapshot.is_disposed() {
+            ctx.set_snapshot.update(|snap| {
+                apply_materialized_conversation_to_snapshot(snap, created, None);
+            });
+        }
+        switch_thread_target(
+            ctx.thread_target,
+            ctx.thread_epoch,
+            ThreadTarget::Selected(created_id),
+        );
+        if !target_draft.is_empty() {
+            drop(ctx.composer.draft_text.try_set(target_draft));
+        }
+        restore_composer_extras_after_failed_send(ctx.composer, saved.quotes, saved.attachments);
+        return;
+    }
+
+    let clear_new_chat_slot =
+        !same_project || ctx.thread_target.try_get_untracked() != Some(ThreadTarget::NewChat);
+    let pending_new = if clear_new_chat_slot {
+        load_manager_draft(pid, None)
+    } else {
+        String::new()
+    };
+    let merged = merge_failed_send_draft(&saved.draft, &pending_new);
+    let existing_target = load_manager_draft(pid, Some(created_id));
+    let target_draft = merge_failed_send_draft(&existing_target, &merged);
+    if !target_draft.is_empty() {
+        save_manager_draft(pid, Some(created_id), &target_draft);
+    }
+    if clear_new_chat_slot {
+        save_manager_draft(pid, None, "");
+    }
+    if same_project {
+        if !ctx.set_snapshot.is_disposed() {
+            ctx.set_snapshot.update(|snap| {
+                append_conversation_to_snapshot(snap, created);
+            });
+        }
+        if !ctx.set_local_refresh.is_disposed() {
+            ctx.set_local_refresh
+                .update(|rev| *rev = rev.wrapping_add(1));
+        }
+    } else {
+        ProjectUiState::update(pid, |state| {
+            if state.manager_target() == origin.thread.to_persisted() {
+                state.set_manager_conversation_id(Some(created_id));
+            }
+        });
+    }
+    saved.attachments.discard_on_server();
 }
 
 fn restore_failed_send_draft(
@@ -2116,15 +2603,21 @@ fn restore_composer_after_failed_send(composer: ComposerSignals, saved: SavedCom
     {
         drop(composer.draft_text.try_set(saved.draft));
     }
+    restore_composer_extras_after_failed_send(composer, saved.quotes, saved.attachments);
+}
+
+fn restore_composer_extras_after_failed_send(
+    composer: ComposerSignals,
+    quotes: Vec<String>,
+    attachments: StagedSendAttachments,
+) {
     if let Some(cur_quotes) = composer.quotes.try_get_untracked()
         && cur_quotes.is_empty()
-        && !saved.quotes.is_empty()
+        && !quotes.is_empty()
     {
-        drop(composer.quotes.try_set(saved.quotes));
+        drop(composer.quotes.try_set(quotes));
     }
-    composer
-        .attachments
-        .restore_after_failed_send(saved.attachments);
+    composer.attachments.restore_after_failed_send(attachments);
 }
 
 fn build_withdraw_callback(
@@ -2622,7 +3115,8 @@ fn read_quote_selection(container: &Node) -> Option<QuoteSelection> {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_moved_draft;
+    use super::{ThreadTarget, merge_moved_draft};
+    use crate::client_state::PersistedManagerTarget;
 
     #[test]
     fn merge_moved_draft_prepends_demoted_messages_before_existing_draft() {
@@ -2639,5 +3133,20 @@ mod tests {
             ),
             "first\n\nsecond\n\nunsent note"
         );
+    }
+
+    #[test]
+    fn thread_target_round_trips_with_persisted_manager_target() {
+        for (target, persisted) in [
+            (ThreadTarget::Latest, PersistedManagerTarget::Latest),
+            (
+                ThreadTarget::Selected(7),
+                PersistedManagerTarget::Selected(7),
+            ),
+            (ThreadTarget::NewChat, PersistedManagerTarget::NewChat),
+        ] {
+            assert_eq!(target.to_persisted(), persisted);
+            assert_eq!(ThreadTarget::from_persisted(persisted), target);
+        }
     }
 }

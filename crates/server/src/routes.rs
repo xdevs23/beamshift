@@ -379,6 +379,10 @@ fn manager_routes() -> Router<Arc<ServerContext>> {
             post(manager_api::send_message),
         )
         .route(
+            "/api/projects/{id}/manager/conversations",
+            post(manager_api::create_conversation),
+        )
+        .route(
             "/api/projects/{id}/manager/conversations/{conv_id}",
             delete(manager_api::delete_conversation),
         )

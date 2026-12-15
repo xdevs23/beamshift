@@ -52,6 +52,31 @@ impl LedgerStore for SqliteStore {
         })
     }
 
+    fn create_conversation_with_settled_blocks(
+        &self,
+        project_id: &ProjectId,
+        blocks: &[NewBlock],
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error> {
+        let project_id = project_id.clone();
+        let blocks = blocks.to_vec();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let mut conversation = insert_conversation(tx, project_id, now)?;
+            let ids = block_insert::insert_blocks(tx, conversation.id, &blocks, now)?;
+            if let Some(last_id) = ids.last().copied() {
+                let updated = execute(
+                    tx,
+                    "set initial processed cursor",
+                    "UPDATE conversations SET last_processed_block_id = ?2 WHERE id = ?1;",
+                    params![conversation.id.as_i64(), last_id.as_i64()],
+                )?;
+                verify_single_row("set initial processed cursor", updated)?;
+                conversation.last_processed_block_id = last_id.as_i64();
+            }
+            Ok((conversation, ids))
+        })
+    }
+
     fn delete_empty_conversation(&self, id: ConversationId) -> Result<bool, Self::Error> {
         self.transact(move |tx| {
             let deleted = execute(

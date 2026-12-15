@@ -13,7 +13,7 @@ use beamshift_core::ledger::{
 use beamshift_core::manager_catalog::CatalogHarness;
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
-use beamshift_ledger::agency::queued_state;
+use beamshift_ledger::agency::{queued_state, send_admissible};
 use rusqlite::Connection;
 
 use crate::{LedgerError, SqliteStore, StoreError};
@@ -852,5 +852,42 @@ fn compacted_status_round_trips_through_sqlite_spelling() -> Result<(), LedgerTe
             },
         }
     );
+    Ok(())
+}
+
+#[test]
+fn create_conversation_with_settled_blocks_advances_cursor_atomically()
+-> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-ledger-settled-create")?;
+    let store = SqliteStore::open(&temp.path)?;
+    let project_id = create_project(&store, "proj-settled")?;
+
+    let (conv, ids) = store.create_conversation_with_settled_blocks(
+        &project_id,
+        &[NewBlock::hidden(BlockPayload::ConversationConfig {
+            harness: String::from("pi"),
+            model: String::from("pi-default"),
+            reasoning_effort: ReasoningEffort::Medium,
+        })],
+    )?;
+    assert_eq!(ids.len(), 1);
+    assert_eq!(conv.last_processed_block_id, ids[0].as_i64());
+
+    let loaded = store
+        .get_conversation(conv.id)?
+        .ok_or(LedgerTestError::MissingConversation(conv.id))?;
+    assert_eq!(loaded.last_processed_block_id, ids[0].as_i64());
+    let blocks = store.list_blocks(conv.id)?;
+    assert_eq!(blocks.len(), 1);
+    assert!(send_admissible(&loaded, &blocks));
+
+    let (empty_conv, empty_ids) =
+        store.create_conversation_with_settled_blocks(&project_id, &[])?;
+    assert!(empty_ids.is_empty());
+    assert_eq!(empty_conv.last_processed_block_id, 0);
+    let loaded_empty = store
+        .get_conversation(empty_conv.id)?
+        .ok_or(LedgerTestError::MissingConversation(empty_conv.id))?;
+    assert_eq!(loaded_empty.last_processed_block_id, 0);
     Ok(())
 }

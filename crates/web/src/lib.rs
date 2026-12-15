@@ -87,6 +87,7 @@ use dashboard::{DashboardDeps, DashboardStage};
 use harness_consent::{HarnessConsentCtx, HarnessUnlockDialog, setup_harness_consent_loader};
 use host_commands::{HostCommandsCtx, setup_host_commands_loader};
 use hotbar::{HotbarDeps, HotbarDragGhost, setup_hotbar};
+use manager::ManagerMaterializerCtx;
 use session_actions::{
     SessionActionDeps, build_close_tab_callback, build_open_session_callback,
     build_select_project_callback, build_select_session_callback, build_stop_vm_callback,
@@ -183,6 +184,7 @@ fn App() -> impl IntoView {
     let show_toast = build_toast_callback(toast, toast_seq, set_toast, set_toast_seq);
     let harness_consent = HarnessConsentCtx::new(set_catalog_rev, show_toast);
     provide_context(harness_consent);
+    provide_context(ManagerMaterializerCtx::new());
     setup_harness_consent_loader(catalog_rev, harness_consent);
     let host_commands = HostCommandsCtx::new(show_toast);
     setup_host_commands_loader(hostdo_rev, host_commands);

@@ -6,7 +6,8 @@ use std::fmt;
 use beamshift_contracts::{
     ApiErrorResponse, BoardDraftRecord, BoardSnapshot, CheckPathsRequest, CheckPathsResponse,
     CreateBoardDraftRequest, CreateDirectoryRequest, CreateDirectoryResponse,
-    CreateFileShareLinkRequest, CreateMilestoneDependencyRequest, CreateMilestoneRequest,
+    CreateFileShareLinkRequest, CreateManagerConversationRequest,
+    CreateManagerConversationResponse, CreateMilestoneDependencyRequest, CreateMilestoneRequest,
     CreateProjectRequest, CreateTaskCommentRequest, CreateTaskRelationRequest, CreateTaskRequest,
     CreateTaskSnippetRequest, CreateWorktreeRequest, DashboardSnapshot, DecideBoardDraftRequest,
     DecideHostCommandRequest, FileShareLinkResponse, ForkManagerContinuationRequest,
@@ -443,6 +444,15 @@ pub async fn fetch_manager_conversation(
         None => format!("/api/projects/{encoded_id}/manager"),
     };
     get_json(&url).await
+}
+
+pub async fn create_manager_conversation(
+    project_id: &str,
+    payload: &CreateManagerConversationRequest,
+) -> Result<CreateManagerConversationResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/manager/conversations");
+    receive_json("POST", &url, payload).await
 }
 
 pub async fn send_manager_message(

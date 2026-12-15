@@ -3,11 +3,15 @@
 use beamshift_contracts::{
     ManagerCatalogResponse, ManagerHarnessId, ManagerModelDto, ReasoningEffortLevel,
 };
-use leptos::html::{Button, Input, Textarea};
+use leptos::html::{Button, Div, Input, Textarea};
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
 use leptos::prelude::*;
-use web_sys::{ClipboardEvent, HtmlElement, HtmlTextAreaElement, KeyboardEvent};
+use wasm_bindgen::JsCast;
+use web_sys::{
+    ClipboardEvent, EventTarget, FocusEvent, HtmlElement, HtmlTextAreaElement, KeyboardEvent, Node,
+};
 
+use super::new_chat::ComposerFocusTransition;
 use super::{cancel_animation_frame, schedule_animation_frame};
 
 use crate::attachment_drop::DragDropState;
@@ -61,7 +65,133 @@ pub struct ComposerActions {
     pub refresh_catalog: Callback<()>,
     pub send: Callback<()>,
     pub stop: Callback<()>,
+    pub composer_blur: Callback<ComposerFocusTransition>,
     pub show_toast: Callback<(String, bool)>,
+}
+
+fn shell_contains_target(shell_ref: &NodeRef<Div>, target: &EventTarget) -> bool {
+    let Some(shell) = shell_ref.try_get_untracked().flatten() else {
+        return false;
+    };
+    let Some(target_node) = target.dyn_ref::<Node>() else {
+        return false;
+    };
+    let shell_node: &Node = shell.as_ref();
+    shell_node.contains(Some(target_node))
+}
+
+fn shell_contains_active_element(shell_ref: &NodeRef<Div>) -> bool {
+    let Some(shell) = shell_ref.try_get_untracked().flatten() else {
+        return false;
+    };
+    let Some(active) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.active_element())
+    else {
+        return false;
+    };
+    let shell_node: &Node = shell.as_ref();
+    let active_node: &Node = active.as_ref();
+    shell_node.contains(Some(active_node))
+}
+
+#[derive(Clone, Copy)]
+struct ComposerFocusGuard {
+    shell_ref: NodeRef<Div>,
+    pointer_inside: StoredValue<bool>,
+    blur_frame: StoredValue<Option<AnimationFrameRequestHandle>, LocalStorage>,
+    pointer_reset_frame: StoredValue<Option<AnimationFrameRequestHandle>, LocalStorage>,
+    on_blur: Callback<ComposerFocusTransition>,
+}
+
+impl ComposerFocusGuard {
+    fn new(shell_ref: NodeRef<Div>, on_blur: Callback<ComposerFocusTransition>) -> Self {
+        let guard = Self {
+            shell_ref,
+            pointer_inside: StoredValue::new(false),
+            blur_frame: StoredValue::new_local(None),
+            pointer_reset_frame: StoredValue::new_local(None),
+            on_blur,
+        };
+        on_cleanup(move || guard.cleanup());
+        guard
+    }
+
+    fn is_pointer_inside(self) -> bool {
+        self.pointer_inside.try_get_value().unwrap_or(false)
+    }
+
+    fn set_pointer_inside(self, inside: bool) {
+        if !self.pointer_inside.is_disposed() {
+            self.pointer_inside.set_value(inside);
+        }
+    }
+
+    fn on_pointerdown(self) {
+        self.set_pointer_inside(true);
+        cancel_animation_frame(self.blur_frame);
+        self.schedule_pointer_reset();
+    }
+
+    fn on_pointerup(self) {
+        self.schedule_pointer_reset();
+    }
+
+    fn on_pointercancel(self) {
+        cancel_animation_frame(self.pointer_reset_frame);
+        self.set_pointer_inside(false);
+    }
+
+    fn on_focusin(self) {
+        cancel_animation_frame(self.blur_frame);
+    }
+
+    fn on_focusout(self, event: &FocusEvent) {
+        if let Some(related) = event.related_target() {
+            cancel_animation_frame(self.blur_frame);
+            cancel_animation_frame(self.pointer_reset_frame);
+            self.set_pointer_inside(false);
+            let transition = if shell_contains_target(&self.shell_ref, &related) {
+                ComposerFocusTransition::StayedInside
+            } else {
+                ComposerFocusTransition::LeftComposer
+            };
+            self.on_blur.run(transition);
+            return;
+        }
+        if self.is_pointer_inside() {
+            cancel_animation_frame(self.blur_frame);
+            self.schedule_pointer_reset();
+            self.on_blur.run(ComposerFocusTransition::StayedInside);
+            return;
+        }
+        schedule_animation_frame(self.blur_frame, "composer blur", move || {
+            let stayed = self.is_pointer_inside() || shell_contains_active_element(&self.shell_ref);
+            let transition = if stayed {
+                ComposerFocusTransition::StayedInside
+            } else {
+                ComposerFocusTransition::LeftComposer
+            };
+            self.on_blur.run(transition);
+        });
+    }
+
+    fn schedule_pointer_reset(self) {
+        schedule_animation_frame(self.pointer_reset_frame, "composer pointer", move || {
+            self.set_pointer_inside(false);
+        });
+    }
+
+    fn cleanup(self) {
+        cancel_animation_frame(self.pointer_reset_frame);
+        let pending_blur = self.blur_frame.try_update_value(Option::take).flatten();
+        if let Some(handle) = pending_blur {
+            handle.cancel();
+            if !self.is_pointer_inside() {
+                self.on_blur.run(ComposerFocusTransition::LeftComposer);
+            }
+        }
+    }
 }
 
 fn install_composer_effects(
@@ -89,15 +219,10 @@ fn install_composer_effects(
     });
 }
 
-#[component]
-pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> impl IntoView {
-    let textarea_ref = NodeRef::<Textarea>::new();
-    install_textarea_sync(textarea_ref, signals.draft_text, actions.dictation);
-
-    let active_model = derive_active_model(signals);
-    let drop_state = DragDropState::new();
-    install_composer_effects(signals, active_model, drop_state);
-
+fn derive_composer_readiness(
+    signals: ComposerSignals,
+    active_model: Memo<Option<ManagerModelDto>>,
+) -> (Memo<bool>, Memo<bool>, Memo<Option<&'static str>>) {
     let has_payload = Memo::new(move |_| {
         !signals.draft_text.with(|text| text.trim().is_empty())
             || !signals.quotes.with(Vec::is_empty)
@@ -110,6 +235,21 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
             signals.attachments.has_failed(),
         )
     });
+    (has_payload, has_model, send_block)
+}
+
+#[component]
+pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> impl IntoView {
+    let shell_ref = NodeRef::<Div>::new();
+    let textarea_ref = NodeRef::<Textarea>::new();
+    install_textarea_sync(textarea_ref, signals.draft_text, actions.dictation);
+    let focus_guard = ComposerFocusGuard::new(shell_ref, actions.composer_blur);
+
+    let active_model = derive_active_model(signals);
+    let drop_state = DragDropState::new();
+    install_composer_effects(signals, active_model, drop_state);
+
+    let (has_payload, has_model, send_block) = derive_composer_readiness(signals, active_model);
     let consent = use_context::<HarnessConsentCtx>();
 
     let on_keydown = Callback::new(move |event: KeyboardEvent| {
@@ -126,6 +266,7 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
 
     view! {
         <div
+            node_ref=shell_ref
             class=move || {
                 composer_shell_class(
                     actions.dictation.phase.get().is_active(),
@@ -133,6 +274,11 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
                 )
             }
             on:click=move |event| event.stop_propagation()
+            on:pointerdown=move |_| focus_guard.on_pointerdown()
+            on:pointerup=move |_| focus_guard.on_pointerup()
+            on:pointercancel=move |_| focus_guard.on_pointercancel()
+            on:focusin=move |_| focus_guard.on_focusin()
+            on:focusout=move |event| focus_guard.on_focusout(&event)
             on:dragenter=move |event| {
                 if !signals.deleting_active.get_untracked() {
                     drop_state.handle_drag_enter(&event);
@@ -946,6 +1092,7 @@ fn ComposerRightBar(
                             aria-label=move || send_block.get().unwrap_or("Send message")
                             title=move || send_block.get().unwrap_or("Send message")
                             class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] hover:bg-surface-hi disabled:bg-hover disabled:text-text-muted disabled:shadow-none disabled:opacity-55 flex-none cursor-pointer disabled:cursor-default transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                            on:mousedown=move |event| event.prevent_default()
                             on:click=move |_| on_send.run(())
                         >
                             <Show

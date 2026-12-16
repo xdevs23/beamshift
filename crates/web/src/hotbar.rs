@@ -62,10 +62,7 @@ pub struct HotbarCtx {
 
 impl HotbarCtx {
     pub fn pin(self, project_id: &str) {
-        let changed = self.pins.try_update(|pins| pins.pin(project_id)) == Some(true);
-        if changed {
-            self.pins.with_untracked(save_pinned_projects);
-        }
+        pin_project(self.pins, project_id);
     }
 
     pub fn unpin(self, project_id: &str) {
@@ -98,11 +95,7 @@ impl HotbarCtx {
         if !eligible {
             return;
         }
-        let on_drop = Callback::new(move |dropped_id: String| {
-            self.pin(&dropped_id);
-            self.set_open_popover.set(PopoverKind::None);
-        });
-        self.drag.begin(event, project_id, project_name, on_drop);
+        self.drag.begin(event, project_id, project_name);
     }
 
     #[must_use]
@@ -192,11 +185,25 @@ impl HotbarCtx {
     }
 }
 
+fn pin_project(pins: RwSignal<HotbarPins>, project_id: &str) {
+    let changed = pins.try_update(|current| current.pin(project_id)) == Some(true);
+    if changed {
+        pins.with_untracked(save_pinned_projects);
+    }
+}
+
 pub fn setup_hotbar(deps: HotbarDeps) -> HotbarCtx {
     let pill_ref = NodeRef::<html::Div>::new();
     let pins = RwSignal::new(load_pinned_projects());
     let repaint_tick = RwSignal::new(0_u64);
-    let drag = HotbarDragController::new(pill_ref);
+    let set_open_popover = deps.set_open_popover;
+    let on_drop = Callback::new(move |dropped_id: String| {
+        pin_project(pins, &dropped_id);
+        if !set_open_popover.is_disposed() {
+            set_open_popover.set(PopoverKind::None);
+        }
+    });
+    let drag = HotbarDragController::new(pill_ref, on_drop);
 
     let ctx = HotbarCtx {
         pins,

@@ -28,23 +28,24 @@ pub struct HotbarDragController {
     position: RwSignal<(f64, f64)>,
     over_hotbar: RwSignal<bool>,
     pill_ref: NodeRef<html::Div>,
+    on_drop: Callback<String>,
     session: StoredValue<Option<DragSessionGuard>, LocalStorage>,
     suppressed_click_project: StoredValue<Option<String>, LocalStorage>,
 }
 
 impl HotbarDragController {
-    pub fn new(pill_ref: NodeRef<html::Div>) -> Self {
+    pub fn new(pill_ref: NodeRef<html::Div>, on_drop: Callback<String>) -> Self {
         let session = StoredValue::new_local(Option::<DragSessionGuard>::None);
         let suppressed_click_project = StoredValue::new_local(Option::<String>::None);
         on_cleanup(move || {
             session.update_value(|slot| *slot = None);
-            remove_dragging_body_class();
         });
         Self {
             project: RwSignal::new(None),
             position: RwSignal::new((0.0, 0.0)),
             over_hotbar: RwSignal::new(false),
             pill_ref,
+            on_drop,
             session,
             suppressed_click_project,
         }
@@ -75,13 +76,7 @@ impl HotbarDragController {
             .unwrap_or(false)
     }
 
-    pub fn begin(
-        self,
-        event: &PointerEvent,
-        project_id: String,
-        project_name: String,
-        on_drop: Callback<String>,
-    ) {
+    pub fn begin(self, event: &PointerEvent, project_id: String, project_name: String) {
         if event.button() != PRIMARY_MOUSE_BUTTON || event.pointer_type() == "touch" {
             return;
         }
@@ -122,7 +117,6 @@ impl HotbarDragController {
                     project_id,
                     activated: Rc::clone(&activated),
                     ended: Rc::clone(&ended),
-                    on_drop,
                 },
             ),
             build_cancel_listener(self, window_target.clone(), pointer_id, Rc::clone(&ended)),
@@ -150,7 +144,9 @@ impl HotbarDragController {
             self.project.set(None);
         }
         if let Some(project_id) = suppress_project {
-            self.suppressed_click_project.set_value(Some(project_id));
+            if !self.suppressed_click_project.is_disposed() {
+                self.suppressed_click_project.set_value(Some(project_id));
+            }
             let suppressed_slot = self.suppressed_click_project;
             request_animation_frame(move || {
                 if !suppressed_slot.is_disposed() {
@@ -163,6 +159,12 @@ impl HotbarDragController {
             spawn_local(async move {
                 drop(guard);
             });
+        }
+    }
+
+    fn complete_drop(self, project_id: String) {
+        if self.on_drop.try_run(project_id).is_none() {
+            leptos::logging::warn!("hotbar drop callback was disposed before drop completed");
         }
     }
 
@@ -186,7 +188,6 @@ struct UpState {
     project_id: String,
     activated: Rc<Cell<bool>>,
     ended: Rc<Cell<bool>>,
-    on_drop: Callback<String>,
 }
 
 fn build_move_listener(
@@ -231,7 +232,7 @@ fn build_move_listener(
             controller.over_hotbar.set(over_hotbar);
         }
     }));
-    AttachedEventListener::attach(target, "pointermove", &callback)
+    AttachedEventListener::attach_capture(target, "pointermove", &callback)
 }
 
 fn build_up_listener(
@@ -256,10 +257,10 @@ fn build_up_listener(
         let dropped = was_active && is_pointer_inside_pill(controller.pill_ref, x, y);
         controller.finish(was_active.then(|| state.project_id.clone()));
         if dropped {
-            state.on_drop.run(state.project_id.clone());
+            controller.complete_drop(state.project_id.clone());
         }
     }));
-    AttachedEventListener::attach(target, "pointerup", &callback)
+    AttachedEventListener::attach_capture(target, "pointerup", &callback)
 }
 
 fn build_cancel_listener(
@@ -280,7 +281,7 @@ fn build_cancel_listener(
         ended.set(true);
         controller.cancel();
     }));
-    AttachedEventListener::attach(target, "pointercancel", &callback)
+    AttachedEventListener::attach_capture(target, "pointercancel", &callback)
 }
 
 fn build_escape_listener(
@@ -376,5 +377,64 @@ impl Drop for DragSessionGuard {
     fn drop(&mut self) {
         self.detach_listeners();
         remove_dragging_body_class();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use leptos::html;
+    use leptos::prelude::*;
+
+    use super::HotbarDragController;
+    use crate::hotbar::state::HotbarPins;
+    use crate::shell::PopoverKind;
+
+    #[test]
+    fn drop_callback_survives_child_owner_disposal_and_closed_popover() {
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded_for_cb = Arc::clone(&recorded);
+        let root_owner = Owner::new();
+        let (pins, open_popover, controller) = root_owner.with(|| {
+            let pins = RwSignal::new(HotbarPins::default());
+            let (open_popover, set_open_popover) = signal(PopoverKind::Projects);
+            let pill_ref = NodeRef::<html::Div>::new();
+            let on_drop = Callback::new(move |dropped_id: String| {
+                if let Ok(mut log) = recorded_for_cb.lock() {
+                    log.push(dropped_id.clone());
+                }
+                if pins
+                    .try_update(|current| current.pin(&dropped_id))
+                    .is_some()
+                    && !set_open_popover.is_disposed()
+                {
+                    set_open_popover.set(PopoverKind::None);
+                }
+            });
+            let controller = HotbarDragController::new(pill_ref, on_drop);
+            (pins, open_popover, controller)
+        });
+
+        let row_owner = root_owner.child();
+        row_owner.with(|| {
+            assert!(!controller.over_hotbar().get_untracked());
+        });
+        row_owner.cleanup();
+
+        controller.complete_drop(String::from("proj-alpha"));
+        assert_eq!(pins.with_untracked(|p| p.slot_for("proj-alpha")), Some(0));
+        assert_eq!(open_popover.get_untracked(), PopoverKind::None);
+
+        controller.complete_drop(String::from("proj-beta"));
+        assert_eq!(pins.with_untracked(|p| p.slot_for("proj-beta")), Some(1));
+        assert_eq!(open_popover.get_untracked(), PopoverKind::None);
+
+        root_owner.cleanup();
+        controller.complete_drop(String::from("proj-after-teardown"));
+        assert_eq!(
+            recorded.lock().ok().map(|log| log.clone()),
+            Some(vec![String::from("proj-alpha"), String::from("proj-beta")])
+        );
     }
 }

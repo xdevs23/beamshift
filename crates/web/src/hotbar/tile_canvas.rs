@@ -20,6 +20,7 @@ const BORDER_INSET_PX: f64 = 3.5;
 const BORDER_SIZE_PX: f64 = 25.0;
 const BORDER_RADIUS_PX: f64 = 6.5;
 const BORDER_ALPHA: f64 = 0.16;
+const BORDER_ALPHA_EMPHASIZED: f64 = 0.30;
 const INITIAL_X: f64 = 16.0;
 const INITIAL_Y: f64 = 16.5;
 const DIGIT_X: f64 = 29.5;
@@ -174,7 +175,11 @@ fn draw_cutout_tile(
     ctx.fill();
 
     ctx.save();
-    ctx.set_global_alpha(BORDER_ALPHA);
+    ctx.set_global_alpha(if emphasized {
+        BORDER_ALPHA_EMPHASIZED
+    } else {
+        BORDER_ALPHA
+    });
     ctx.set_stroke_style_str(&tokens.on_tile_color);
     ctx.set_line_width(1.0);
     trace_rounded_rect(

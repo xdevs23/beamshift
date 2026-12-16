@@ -26,9 +26,9 @@ pub(super) fn HotbarAddSlot(
 ) -> impl IntoView {
     let preview_cls = move || {
         if drag_over.get() {
-            "w-9 h-9 mr-0 opacity-100 overflow-hidden grid place-items-center rounded-[10px] transition-[width,margin-right,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
+            "w-8 h-9 mr-0 opacity-100 overflow-hidden grid place-items-center rounded-[9px] transition-[width,margin-right,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
         } else {
-            "w-0 h-9 -mr-1 opacity-0 overflow-hidden grid place-items-center rounded-[10px] transition-[width,margin-right,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
+            "w-0 h-9 -mr-[2px] opacity-0 overflow-hidden grid place-items-center rounded-[9px] transition-[width,margin-right,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
         }
     };
 
@@ -42,7 +42,7 @@ pub(super) fn HotbarAddSlot(
         <button
             node_ref=add_btn_ref
             type="button"
-            class="group w-9 h-9 rounded-[10px] bg-transparent hover:bg-hover aria-[expanded=true]:bg-hover grid place-items-center cursor-pointer transition-[background-color,transform] duration-150 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+            class="group w-8 h-9 rounded-[9px] bg-transparent hover:bg-hover aria-[expanded=true]:bg-hover grid place-items-center cursor-pointer transition-[background-color,transform] duration-150 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
             title="Pin project to hotbar"
             aria-label="Pin project to hotbar"
             aria-haspopup="dialog"
@@ -85,11 +85,11 @@ pub(super) fn HotbarSlot(
     let id_for_click = project_id.clone();
     let id_for_unpin = project_id;
 
-    let btn_cls = move || {
+    let tile_wrap_cls = move || {
         if is_active.get() {
-            "group/btn w-9 h-9 rounded-[10px] bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] grid place-items-center cursor-pointer transition-[background-color,transform,box-shadow] duration-150 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+            "relative w-8 h-8 block -translate-y-px opacity-100 transition-[transform,opacity] duration-150 group-active/btn:scale-[0.93]"
         } else {
-            "group/btn w-9 h-9 rounded-[10px] bg-transparent hover:bg-hover grid place-items-center cursor-pointer transition-[background-color,transform,box-shadow] duration-150 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+            "relative w-8 h-8 block opacity-[0.78] group-hover/btn:opacity-100 group-focus-visible/btn:opacity-100 transition-[transform,opacity] duration-150 group-active/btn:scale-[0.93]"
         }
     };
 
@@ -113,13 +113,13 @@ pub(super) fn HotbarSlot(
             <button
                 type="button"
                 data-hotbar-slot-btn=""
-                class=btn_cls
+                class="group/btn relative w-8 h-9 rounded-[9px] bg-transparent hover:bg-hover grid place-items-center cursor-pointer transition-[background-color,transform] duration-150 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                 aria-label=move || format!("Switch to {} (Alt+{})", project_name.get(), digit.get())
                 aria-describedby=tooltip_id.clone()
                 aria-current=move || is_active.get().then_some("page")
                 on:click=move |_| ctx.activate_project(id_for_click.clone())
             >
-                <span class="relative w-8 h-8 block transition-transform duration-150 group-active/btn:scale-[0.93]">
+                <span class=tile_wrap_cls>
                     <HotbarTileCanvas
                         project_id=id_for_canvas
                         initial=initial
@@ -130,6 +130,12 @@ pub(super) fn HotbarSlot(
                         repaint_tick=ctx.repaint_tick()
                     />
                 </span>
+                <Show when=move || is_active.get()>
+                    <span
+                        class="pointer-events-none absolute left-1/2 bottom-0 -translate-x-1/2 w-[10px] h-[2.5px] rounded-full bg-[color-mix(in_oklch,var(--text-strong)_72%,transparent)]"
+                        aria-hidden="true"
+                    ></span>
+                </Show>
             </button>
 
             <button

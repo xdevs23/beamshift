@@ -275,7 +275,7 @@ pub fn ProjectHotbar(ctx: HotbarCtx) -> impl IntoView {
             "shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_20px_50px_-18px_var(--shade)]"
         };
         format!(
-            "inline-flex items-center gap-1 p-1 h-11 rounded-[14px] bg-glass-fill backdrop-blur-2xl transition-[box-shadow,background-color] duration-180 ease-out {ring}"
+            "inline-flex items-center gap-[2px] px-[6px] py-1 h-11 rounded-[14px] bg-glass-fill backdrop-blur-2xl transition-[box-shadow,background-color] duration-180 ease-out {ring}"
         )
     };
 

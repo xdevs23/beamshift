@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::ffi::OsStr;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use beamshift_confined_fs::ConfinedPathError;
-use beamshift_contracts::{is_model_inline_image, is_safe_inline_image};
-use beamshift_core::board::{BoardStore, TaskId};
+use beamshift_contracts::is_model_inline_image;
+use beamshift_core::board::BoardStore;
 use beamshift_core::board_comment::{CommentAttachmentId, CommentAttachmentRecord};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal};
 use beamshift_store::SqliteStore;
@@ -17,14 +15,16 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::task;
 
-use crate::attachment_media::sniff_file_media_type;
+use crate::attachment_media::sniff_attachment_header;
 use crate::board_attachments::open_project_attachments_dir_under;
 
+use super::media::{
+    LoadedInlineImage, MAX_MCP_TEXT_BYTES, is_text_candidate_media_type, read_bounded_utf8_prefix,
+    read_inline_image,
+};
+use super::scope::is_task_authorized_in_store;
 use super::types::{CallToolResult, GetAttachmentArgs, ToolContent};
 use super::{ToolCallError, encode_json_result, parse_args, require_permission, run_store};
-
-const MAX_MCP_IMAGE_RAW_BYTES: u64 = 11 * 1024 * 1024;
-const MAX_MCP_TEXT_BYTES: usize = 256 * 1024;
 
 #[derive(Serialize)]
 struct AttachmentImageMetaOutput {
@@ -165,43 +165,20 @@ async fn resolve_authorized_attachment(
     attachment_id: &CommentAttachmentId,
 ) -> Result<CommentAttachmentRecord, ToolCallError> {
     let store = Arc::clone(store);
-    let project_id = principal.project_id.clone();
-    let scoped_task_id = principal.scoped_task_id;
+    let principal = principal.clone();
     let attachment_id = attachment_id.clone();
     let record = run_store(move || {
-        let Some(record) = store.find_comment_attachment(&project_id, &attachment_id)? else {
+        let Some(record) = store.find_comment_attachment(&principal.project_id, &attachment_id)?
+        else {
             return Ok(None);
         };
-        if let Some(scoped_id) = scoped_task_id
-            && !task_visible_to_scope(&store, record.task_id, scoped_id)?
-        {
+        if !is_task_authorized_in_store(&store, record.task_id, &principal)? {
             return Ok(None);
         }
         Ok(Some(record))
     })
     .await?;
     record.ok_or(ToolCallError::AttachmentNotFound)
-}
-
-fn task_visible_to_scope(
-    store: &SqliteStore,
-    attachment_task_id: TaskId,
-    scoped_task_id: TaskId,
-) -> Result<bool, beamshift_store::StoreError> {
-    if attachment_task_id == scoped_task_id {
-        return Ok(true);
-    }
-    if let Some(att_task) = store.get_task(attachment_task_id)?
-        && att_task.parent_task_id == Some(scoped_task_id)
-    {
-        return Ok(true);
-    }
-    if let Some(scoped_task) = store.get_task(scoped_task_id)?
-        && scoped_task.parent_task_id == Some(attachment_task_id)
-    {
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 fn read_attachment_payload(
@@ -232,59 +209,36 @@ fn read_attachment_payload(
         .ok_or(ReadAttachmentError::NotFound)?;
 
     let size_bytes = file.metadata().map_err(ReadAttachmentError::Io)?.len();
-    let media_type =
-        sniff_file_media_type(&mut file, storage_name).map_err(ReadAttachmentError::Io)?;
+    let sniffed =
+        sniff_attachment_header(&mut file, storage_name).map_err(ReadAttachmentError::Io)?;
+    let media_type = sniffed.media_type;
 
     if is_model_inline_image(media_type) {
-        if size_bytes > MAX_MCP_IMAGE_RAW_BYTES {
-            return Ok(LoadedAttachment::Metadata {
+        return match read_inline_image(&mut file, size_bytes).map_err(ReadAttachmentError::Io)? {
+            LoadedInlineImage::Inline { size_bytes, data } => Ok(LoadedAttachment::Image {
+                media_type,
+                size_bytes,
+                data,
+            }),
+            LoadedInlineImage::Oversized { size_bytes } => Ok(LoadedAttachment::Metadata {
                 media_type,
                 size_bytes,
                 reason: "oversized",
-            });
-        }
-        let mut bytes = Vec::new();
-        let cap = MAX_MCP_IMAGE_RAW_BYTES.saturating_add(1);
-        let read_bytes = file
-            .take(cap)
-            .read_to_end(&mut bytes)
-            .map_err(ReadAttachmentError::Io)?;
-        let actual_len = u64::try_from(read_bytes).unwrap_or(u64::MAX);
-        if actual_len > MAX_MCP_IMAGE_RAW_BYTES {
-            return Ok(LoadedAttachment::Metadata {
-                media_type,
-                size_bytes: actual_len,
-                reason: "oversized",
-            });
-        }
-        let data = BASE64_STANDARD.encode(&bytes);
-        return Ok(LoadedAttachment::Image {
-            media_type,
-            size_bytes: actual_len,
-            data,
-        });
+            }),
+        };
     }
 
-    if !media_type.eq_ignore_ascii_case("application/pdf") && !is_safe_inline_image(media_type) {
-        let mut buf = Vec::new();
-        let text_cap = u64::try_from(MAX_MCP_TEXT_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-        let read_bytes = file
-            .take(text_cap)
-            .read_to_end(&mut buf)
-            .map_err(ReadAttachmentError::Io)?;
-        let truncated = read_bytes > MAX_MCP_TEXT_BYTES
-            || size_bytes > u64::try_from(MAX_MCP_TEXT_BYTES).unwrap_or(u64::MAX);
-        let slice = &buf[..buf.len().min(MAX_MCP_TEXT_BYTES)];
-        if !slice.contains(&0)
-            && let Some(content) = decode_bounded_utf8(slice, truncated)
-        {
-            return Ok(LoadedAttachment::Text {
-                media_type,
-                size_bytes,
-                truncated,
-                content,
-            });
-        }
+    if !sniffed.header_has_nul
+        && is_text_candidate_media_type(media_type)
+        && let Some((content, truncated)) = read_bounded_utf8_prefix(&mut file, MAX_MCP_TEXT_BYTES)
+            .map_err(ReadAttachmentError::Io)?
+    {
+        return Ok(LoadedAttachment::Text {
+            media_type,
+            size_bytes,
+            truncated,
+            content,
+        });
     }
 
     Ok(LoadedAttachment::Metadata {
@@ -292,16 +246,4 @@ fn read_attachment_payload(
         size_bytes,
         reason: "binary_not_inlineable",
     })
-}
-
-fn decode_bounded_utf8(slice: &[u8], truncated: bool) -> Option<String> {
-    match std::str::from_utf8(slice) {
-        Ok(valid) => Some(valid.to_owned()),
-        Err(err) if truncated && err.error_len().is_none() => {
-            std::str::from_utf8(&slice[..err.valid_up_to()])
-                .ok()
-                .map(str::to_owned)
-        }
-        Err(_) => None,
-    }
 }

@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod attach_draft;
+#[cfg(test)]
+mod draft_read_tests;
+mod drafts;
 mod get_attachment;
+mod media;
 mod schedule;
+mod scope;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -23,7 +28,10 @@ use beamshift_core::board::{
     validate_board_title,
 };
 use beamshift_core::board_comment::{NewTaskComment, TaskCommentId, TaskCommentRejection};
-use beamshift_core::board_draft::{BoardDraftRejection, DraftKindParseError};
+use beamshift_core::board_draft::{
+    BoardDraftRejection, DraftKind, DraftKindParseError, DraftStatus, DraftStatusParseError,
+    DraftTarget,
+};
 use beamshift_core::board_evidence::{
     NewTaskEvidence, TaskEvidenceKind, TaskEvidenceKindParseError, TaskEvidenceRejection,
 };
@@ -36,22 +44,26 @@ use tokio::sync::Notify;
 use tokio::task;
 use tracing::error;
 
+use crate::board_drafts_api::OpenDraftFileError;
 use crate::board_events_api::{
     ChangesQuery, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT, query_board_changes_page,
 };
 use crate::bus::ChangeHub;
+use crate::draft_storage::OpenManagedDraftError;
 
+use media::MAX_MCP_TEXT_BYTES;
+use scope::{index_task_scopes, is_draft_authorized_in_snapshot};
 use types::{
     AddCommentArgs, AddEvidenceArgs, BoardChangesOutput, CommentOutput, CreateMilestoneArgs,
-    CreateRequestArgs, CreateTaskArgs, CreateTaskRelationArgs, DeleteTaskRelationArgs, DraftOutput,
+    CreateRequestArgs, CreateTaskArgs, CreateTaskRelationArgs, DeleteTaskRelationArgs,
     EvidenceOutput, GetChangesArgs, GetOverviewArgs, GetTaskArgs, MilestoneOutput,
     MoveTaskStatusArgs, OverviewOutput, OverviewTaskOutput, RelationOutput, RequestOutput,
     SnippetOutput, SubtaskOutput, TaskDetailOutput, TaskMutationOutput, UpdateMilestoneArgs,
     UpdateTaskArgs, schema_add_comment, schema_add_evidence, schema_attach_draft,
     schema_create_milestone, schema_create_request, schema_create_task,
     schema_create_task_relation, schema_delete_task_relation, schema_get_attachment,
-    schema_get_changes, schema_get_overview, schema_get_task, schema_move_task_status,
-    schema_update_milestone, schema_update_task,
+    schema_get_changes, schema_get_draft, schema_get_overview, schema_get_task, schema_list_drafts,
+    schema_move_task_status, schema_update_milestone, schema_update_task,
 };
 pub use types::{CallToolResult, ToolDefinition};
 
@@ -88,6 +100,8 @@ pub(crate) enum BoardTool {
     ScheduleList,
     ScheduleUpdate,
     ScheduleCancel,
+    ListDrafts,
+    GetDraft,
 }
 
 struct BoardToolSpec {
@@ -215,6 +229,18 @@ impl BoardTool {
             description: "Cancel and delete a scheduled wake owned by this Project Manager conversation.",
             reply_only_description: None,
         },
+        BoardToolSpec {
+            tool: Self::ListDrafts,
+            name: "board_list_drafts",
+            description: "List board drafts on tasks and milestones in this project, optionally filtered by task_id, milestone_id, status, or kind.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::GetDraft,
+            name: "board_get_draft",
+            description: "Read a board draft by its draft_id (returns inline image, paginated UTF-8 text, or metadata).",
+            reply_only_description: None,
+        },
     ];
 
     fn spec(self) -> &'static BoardToolSpec {
@@ -238,6 +264,8 @@ impl BoardTool {
             Self::ScheduleList => &Self::SPECS[16],
             Self::ScheduleUpdate => &Self::SPECS[17],
             Self::ScheduleCancel => &Self::SPECS[18],
+            Self::ListDrafts => &Self::SPECS[19],
+            Self::GetDraft => &Self::SPECS[20],
         }
     }
 
@@ -257,6 +285,9 @@ impl BoardTool {
             Self::GetAttachment => {
                 principal.has_permission(McpPermission::BoardTasksRead)
                     && principal.has_permission(McpPermission::BoardCommentsRead)
+            }
+            Self::ListDrafts | Self::GetDraft => {
+                principal.has_permission(McpPermission::BoardDraftsRead)
             }
             Self::CreateTask => principal.has_permission(McpPermission::BoardTasksCreate),
             Self::UpdateTask => {
@@ -303,6 +334,8 @@ impl BoardTool {
             Self::GetChanges => schema_get_changes(),
             Self::GetTask => schema_get_task(),
             Self::GetAttachment => schema_get_attachment(),
+            Self::ListDrafts => schema_list_drafts(),
+            Self::GetDraft => schema_get_draft(),
             Self::CreateTask => schema_create_task(principal),
             Self::UpdateTask => schema_update_task(principal),
             Self::MoveTaskStatus => schema_move_task_status(principal),
@@ -348,7 +381,13 @@ enum ToolCallError {
     InvalidTrack(TaskTrackParseError),
     InvalidEvidenceKind(TaskEvidenceKindParseError),
     InvalidDraftKind(DraftKindParseError),
+    InvalidDraftStatus(DraftStatusParseError),
     InvalidRelationKind(TaskRelationKindParseError),
+    ConflictingDraftTargetFilters,
+    InvalidDraftMaxBytes,
+    DraftOffsetOutOfRange { offset_bytes: u64, size_bytes: u64 },
+    DraftOffsetNotCharBoundary { offset_bytes: u64 },
+    DraftMaxBytesTooSmall { max_bytes: usize, offset_bytes: u64 },
     Title(BoardTextRejection),
     Description(BoardTextRejection),
     Author(AuthorLabelRejection),
@@ -357,6 +396,8 @@ enum ToolCallError {
     Request(TaskRequestRejection),
     Draft(BoardDraftRejection),
     DraftFile(attach_draft::DraftFileError),
+    OpenDraftFile(OpenDraftFileError),
+    DraftReadIo(io::Error),
     DraftRequiresManagerSession,
     Schedule(schedule::ScheduleToolError),
     NoFieldsToUpdate,
@@ -365,6 +406,8 @@ enum ToolCallError {
     CreateStatusNotAllowed(TaskStatus),
     TargetStatusNotAllowed(TaskStatus),
     TaskNotFound,
+    MilestoneNotFound,
+    DraftNotFound,
     AttachmentNotFound,
     AttachmentIo(io::Error),
     RelationNotFound,
@@ -387,6 +430,23 @@ impl ToolCallError {
             }
             Self::DraftFile(attach_draft::DraftFileError::WriteIo(err)) => {
                 error!(%err, "failed to write managed draft file");
+            }
+            Self::OpenDraftFile(OpenDraftFileError::LoadProject { project_id, source }) => {
+                error!(
+                    %source,
+                    project_id = project_id.as_str(),
+                    "failed to load project while opening board draft file"
+                );
+            }
+            Self::OpenDraftFile(
+                err @ (OpenDraftFileError::LoadDraft(_)
+                | OpenDraftFileError::Io(_)
+                | OpenDraftFileError::Managed(OpenManagedDraftError::Io(_))),
+            ) => {
+                error!(%err, "failed to open board draft file");
+            }
+            Self::DraftReadIo(err) => {
+                error!(%err, "failed to read board draft file");
             }
             Self::AttachmentIo(err) => {
                 error!(%err, "failed to read board comment attachment");
@@ -437,40 +497,40 @@ impl fmt::Display for ToolCallError {
                 formatter,
                 "{err}. Status must be one of: recorded, ready, in_progress, in_review, done."
             ),
-            Self::InvalidTrack(err) => {
-                write!(
-                    formatter,
-                    "{err}. Track must be one of: manual, orchestrated."
-                )
-            }
+            Self::InvalidTrack(err) => write!(
+                formatter,
+                "{err}. Track must be one of: manual, orchestrated."
+            ),
             Self::InvalidEvidenceKind(err) => write!(
                 formatter,
                 "{err}. Evidence kind must be one of: command, file, link, note."
             ),
-            Self::InvalidDraftKind(err) => write!(
+            Self::InvalidDraftKind(err) => format_allowed_values(
                 formatter,
-                "{err}. Draft kind must be one of: design, technical."
+                err,
+                "Draft kind",
+                DraftKind::ALL.iter().map(|kind| kind.as_str()),
             ),
-            Self::InvalidRelationKind(err) => {
-                let allowed = TaskRelationKind::ALL
-                    .iter()
-                    .map(|kind| kind.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                write!(formatter, "{err}. Relation kind must be one of: {allowed}.")
-            }
-            Self::Title(BoardTextRejection::Empty) => formatter.write_str("Title cannot be empty."),
-            Self::Title(BoardTextRejection::TooLong { max_chars }) => {
-                write!(formatter, "Title must be at most {max_chars} characters.")
-            }
-            Self::Description(BoardTextRejection::Empty) => {
-                formatter.write_str("Description cannot be empty.")
-            }
-            Self::Description(BoardTextRejection::TooLong { max_chars }) => {
-                write!(
-                    formatter,
-                    "Description must be at most {max_chars} characters."
-                )
+            Self::InvalidDraftStatus(err) => format_allowed_values(
+                formatter,
+                err,
+                "Draft status",
+                DraftStatus::ALL.iter().map(|status| status.as_str()),
+            ),
+            Self::InvalidRelationKind(err) => format_allowed_values(
+                formatter,
+                err,
+                "Relation kind",
+                TaskRelationKind::ALL.iter().map(|kind| kind.as_str()),
+            ),
+            Self::ConflictingDraftTargetFilters
+            | Self::InvalidDraftMaxBytes
+            | Self::DraftOffsetOutOfRange { .. }
+            | Self::DraftOffsetNotCharBoundary { .. }
+            | Self::DraftMaxBytesTooSmall { .. } => self.format_draft_arg_error(formatter),
+            Self::Title(rejection) => format_text_rejection(formatter, "Title", *rejection),
+            Self::Description(rejection) => {
+                format_text_rejection(formatter, "Description", *rejection)
             }
             Self::Author(err) => err.fmt(formatter),
             Self::Comment(err) => err.fmt(formatter),
@@ -478,6 +538,8 @@ impl fmt::Display for ToolCallError {
             Self::Request(err) => err.fmt(formatter),
             Self::Draft(err) => err.fmt(formatter),
             Self::DraftFile(err) => err.fmt(formatter),
+            Self::OpenDraftFile(err) => err.fmt(formatter),
+            Self::DraftReadIo(_) => formatter.write_str("Failed to read draft file."),
             Self::DraftRequiresManagerSession => formatter.write_str(
                 "Permission denied: draft attachment is only available in Project Manager sessions.",
             ),
@@ -499,12 +561,70 @@ impl fmt::Display for ToolCallError {
                 "Your session is not allowed to move tasks to status '{status}'."
             ),
             Self::TaskNotFound => formatter.write_str("Task not found."),
+            Self::MilestoneNotFound => formatter.write_str("Milestone not found."),
+            Self::DraftNotFound => formatter.write_str("Draft not found."),
             Self::AttachmentNotFound => formatter.write_str("Attachment not found."),
             Self::AttachmentIo(_) => formatter.write_str("Failed to read comment attachment."),
             Self::RelationNotFound => formatter.write_str("Task relation not found."),
             Self::Store(err) => format_store_error(err, formatter),
             Self::StorageJoin(_) => formatter.write_str("Storage task failed."),
             Self::SerializeOutput(_) => formatter.write_str("Failed to format tool output."),
+        }
+    }
+}
+
+impl ToolCallError {
+    fn format_draft_arg_error(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConflictingDraftTargetFilters => {
+                formatter.write_str("Specify either task_id or milestone_id, not both.")
+            }
+            Self::InvalidDraftMaxBytes => write!(
+                formatter,
+                "Invalid tool arguments: max_bytes must be between 1 and {MAX_MCP_TEXT_BYTES}."
+            ),
+            Self::DraftOffsetOutOfRange {
+                offset_bytes,
+                size_bytes,
+            } => write!(
+                formatter,
+                "Invalid tool arguments: offset_bytes ({offset_bytes}) exceeds draft size ({size_bytes} bytes)."
+            ),
+            Self::DraftOffsetNotCharBoundary { offset_bytes } => write!(
+                formatter,
+                "Invalid tool arguments: offset_bytes ({offset_bytes}) is not on a UTF-8 character boundary; use next_offset_bytes from a prior page."
+            ),
+            Self::DraftMaxBytesTooSmall {
+                max_bytes,
+                offset_bytes,
+            } => write!(
+                formatter,
+                "Invalid tool arguments: max_bytes ({max_bytes}) is too small to fit the next UTF-8 character at offset_bytes ({offset_bytes})."
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn format_allowed_values<'a>(
+    formatter: &mut fmt::Formatter<'_>,
+    err: &impl fmt::Display,
+    label: &str,
+    values: impl Iterator<Item = &'a str>,
+) -> fmt::Result {
+    let allowed = values.collect::<Vec<_>>().join(", ");
+    write!(formatter, "{err}. {label} must be one of: {allowed}.")
+}
+
+fn format_text_rejection(
+    formatter: &mut fmt::Formatter<'_>,
+    label: &str,
+    rejection: BoardTextRejection,
+) -> fmt::Result {
+    match rejection {
+        BoardTextRejection::Empty => write!(formatter, "{label} cannot be empty."),
+        BoardTextRejection::TooLong { max_chars } => {
+            write!(formatter, "{label} must be at most {max_chars} characters.")
         }
     }
 }
@@ -517,6 +637,7 @@ impl Error for ToolCallError {
             Self::InvalidTrack(err) => Some(err),
             Self::InvalidEvidenceKind(err) => Some(err),
             Self::InvalidDraftKind(err) => Some(err),
+            Self::InvalidDraftStatus(err) => Some(err),
             Self::InvalidRelationKind(err) => Some(err),
             Self::Author(err) => Some(err),
             Self::Comment(err) => Some(err),
@@ -524,12 +645,18 @@ impl Error for ToolCallError {
             Self::Request(err) => Some(err),
             Self::Draft(err) => Some(err),
             Self::DraftFile(err) => Some(err),
+            Self::OpenDraftFile(err) => Some(err),
+            Self::DraftReadIo(err) | Self::AttachmentIo(err) => Some(err),
             Self::Schedule(err) => Some(err),
-            Self::AttachmentIo(err) => Some(err),
             Self::Store(err) => Some(err),
             Self::StorageJoin(err) => Some(err),
             Self::ToolNotAllowed(_)
             | Self::MissingPermission(_)
+            | Self::ConflictingDraftTargetFilters
+            | Self::InvalidDraftMaxBytes
+            | Self::DraftOffsetOutOfRange { .. }
+            | Self::DraftOffsetNotCharBoundary { .. }
+            | Self::DraftMaxBytesTooSmall { .. }
             | Self::Title(_)
             | Self::Description(_)
             | Self::DraftRequiresManagerSession
@@ -539,6 +666,8 @@ impl Error for ToolCallError {
             | Self::CreateStatusNotAllowed(_)
             | Self::TargetStatusNotAllowed(_)
             | Self::TaskNotFound
+            | Self::MilestoneNotFound
+            | Self::DraftNotFound
             | Self::AttachmentNotFound
             | Self::RelationNotFound => None,
         }
@@ -632,6 +761,10 @@ pub async fn call_tool(
             get_attachment::handle_get_attachment(ctx.store, ctx.data_dir, principal, arguments)
                 .await
         }
+        BoardTool::ListDrafts => drafts::handle_list_drafts(ctx.store, principal, arguments).await,
+        BoardTool::GetDraft => {
+            drafts::handle_get_draft(ctx.store, ctx.data_dir, principal, arguments).await
+        }
         BoardTool::CreateTask => handle_create_task(ctx.store, principal, arguments).await,
         BoardTool::UpdateTask => handle_update_task(ctx.store, principal, arguments).await,
         BoardTool::MoveTaskStatus => handle_move_task_status(ctx.store, principal, arguments).await,
@@ -691,9 +824,19 @@ async fn handle_get_overview(
     let board = run_store(move || store.load_board(&project_id)).await?;
     let latest_cursor = board.latest_cursor;
     let keys = compute_task_keys(&board.tasks);
-    let counts = compute_task_counts(&board, principal);
+    let (counts, milestone_draft_counts) = compute_board_counts(&board, principal);
 
-    let milestones = board.milestones.iter().map(MilestoneOutput::from).collect();
+    let milestones = board
+        .milestones
+        .iter()
+        .map(|milestone| {
+            let draft_count = milestone_draft_counts
+                .get(&milestone.id)
+                .copied()
+                .unwrap_or(0);
+            MilestoneOutput::from_milestone(milestone, Some(draft_count))
+        })
+        .collect();
     let tasks = board
         .tasks
         .iter()
@@ -720,6 +863,7 @@ async fn handle_get_overview(
                 milestone_id: task.milestone_id.map(MilestoneId::as_i64),
                 parent_task_id: task.parent_task_id.map(TaskId::as_i64),
                 subtask_count: count.subtasks,
+                draft_count: count.drafts,
                 comment_count: count.comments,
                 evidence_count: count.evidence,
                 open_request_count: count.open_requests,
@@ -836,12 +980,7 @@ async fn handle_get_task(
         .filter(|snippet| snippet.task_id == task_id)
         .map(SnippetOutput::from)
         .collect();
-    let drafts = board
-        .drafts
-        .iter()
-        .filter(|draft| draft.target.task_id() == Some(task_id))
-        .map(DraftOutput::from)
-        .collect();
+    let drafts = drafts::visible_task_drafts(&board, task_id, principal);
     let comments = principal
         .has_permission(McpPermission::BoardCommentsRead)
         .then(|| {
@@ -1160,7 +1299,7 @@ async fn handle_create_milestone(
     let actor = principal.event_actor();
     let created = run_store(move || store.create_milestone(&input, &actor)).await?;
 
-    encode_json_result(&MilestoneOutput::from(&created))
+    encode_json_result(&MilestoneOutput::from_milestone(&created, None))
 }
 
 async fn handle_update_milestone(
@@ -1195,7 +1334,7 @@ async fn handle_update_milestone(
     })
     .await?;
 
-    encode_json_result(&MilestoneOutput::from(&updated))
+    encode_json_result(&MilestoneOutput::from_milestone(&updated, None))
 }
 
 async fn handle_create_task_relation(
@@ -1323,6 +1462,7 @@ enum TrackFilter {
 #[derive(Default, Clone, Copy)]
 struct TaskCounts {
     subtasks: usize,
+    drafts: usize,
     comments: usize,
     evidence: usize,
     open_requests: usize,
@@ -1351,14 +1491,32 @@ fn compute_task_keys(tasks: &[Task]) -> HashMap<TaskId, String> {
     keys
 }
 
-fn compute_task_counts(
+fn compute_board_counts(
     board: &ProjectBoard,
     principal: &McpPrincipal,
-) -> HashMap<TaskId, TaskCounts> {
+) -> (HashMap<TaskId, TaskCounts>, HashMap<MilestoneId, usize>) {
     let mut counts: HashMap<TaskId, TaskCounts> = HashMap::with_capacity(board.tasks.len());
+    let mut milestone_drafts: HashMap<MilestoneId, usize> =
+        HashMap::with_capacity(board.milestones.len());
     for task in &board.tasks {
         if let Some(parent_id) = task.parent_task_id {
             counts.entry(parent_id).or_default().subtasks += 1;
+        }
+    }
+    if principal.has_permission(McpPermission::BoardDraftsRead) {
+        let tasks_by_id = index_task_scopes(&board.tasks, &principal.project_id);
+        for draft in &board.drafts {
+            if !is_draft_authorized_in_snapshot(draft, principal, &tasks_by_id) {
+                continue;
+            }
+            match draft.target {
+                DraftTarget::Task(task_id) => {
+                    counts.entry(task_id).or_default().drafts += 1;
+                }
+                DraftTarget::Milestone(milestone_id) => {
+                    *milestone_drafts.entry(milestone_id).or_insert(0) += 1;
+                }
+            }
         }
     }
     if principal.has_permission(McpPermission::BoardCommentsRead) {
@@ -1382,5 +1540,5 @@ fn compute_task_counts(
         counts.entry(relation.from_task_id).or_default().relations += 1;
         counts.entry(relation.to_task_id).or_default().relations += 1;
     }
-    counts
+    (counts, milestone_drafts)
 }

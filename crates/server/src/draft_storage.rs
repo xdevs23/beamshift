@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::error::Error;
+use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use axum::http::StatusCode;
 use beamshift_confined_fs::{ConfinedOpenError, ConfinedPathError, ConfinedRoot};
 use beamshift_core::board_draft::validate_stored_file_name;
 use beamshift_core::project::ProjectId;
@@ -155,39 +156,73 @@ pub fn is_draft_inline_asset(path: &Path) -> bool {
     matches!(ext.as_deref(), Some("md" | "txt"))
 }
 
+#[derive(Debug)]
+pub enum OpenManagedDraftError {
+    InvalidFileName,
+    InvalidProjectDir,
+    NotFound,
+    Symlink,
+    OutsideRoot,
+    NotRegular,
+    PermissionDenied(io::Error),
+    Io(io::Error),
+}
+
+impl fmt::Display for OpenManagedDraftError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidFileName => formatter.write_str("Invalid draft file name."),
+            Self::InvalidProjectDir => formatter.write_str("Invalid draft project directory."),
+            Self::NotFound => formatter.write_str("Draft file not found."),
+            Self::Symlink => formatter.write_str("Draft file cannot be a symbolic link."),
+            Self::OutsideRoot => {
+                formatter.write_str("Draft file is outside the managed drafts directory.")
+            }
+            Self::NotRegular => formatter.write_str("Path is not a regular file."),
+            Self::PermissionDenied(_) => formatter.write_str("File cannot be read."),
+            Self::Io(_) => formatter.write_str("Failed to read file."),
+        }
+    }
+}
+
+impl Error for OpenManagedDraftError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::PermissionDenied(err) | Self::Io(err) => Some(err),
+            Self::InvalidFileName
+            | Self::InvalidProjectDir
+            | Self::NotFound
+            | Self::Symlink
+            | Self::OutsideRoot
+            | Self::NotRegular => None,
+        }
+    }
+}
+
 pub fn open_managed_draft_file(
     data_dir: &Path,
     project_id: &ProjectId,
     stored_file: &str,
-) -> Result<(File, Metadata, PathBuf), (StatusCode, &'static str)> {
+) -> Result<(File, Metadata, PathBuf), OpenManagedDraftError> {
     let safe_name = validate_stored_file_name(stored_file)
-        .map_err(|_| (StatusCode::FORBIDDEN, "Invalid draft file name."))?;
-    let project_dir = project_drafts_dir(data_dir, project_id)
-        .ok_or((StatusCode::FORBIDDEN, "Invalid draft project directory."))?;
-    let root = ConfinedRoot::open(&project_dir)
-        .map_err(|_| (StatusCode::NOT_FOUND, "Draft file not found."))?;
+        .map_err(|_| OpenManagedDraftError::InvalidFileName)?;
+    let project_dir =
+        project_drafts_dir(data_dir, project_id).ok_or(OpenManagedDraftError::InvalidProjectDir)?;
+    let root = ConfinedRoot::open(&project_dir).map_err(|_| OpenManagedDraftError::NotFound)?;
     let (file, metadata) = root
         .open_regular_file_within(Path::new(safe_name))
         .map_err(|err| match err {
-            ConfinedOpenError::Symlink => (
-                StatusCode::FORBIDDEN,
-                "Draft file cannot be a symbolic link.",
-            ),
-            ConfinedOpenError::InvalidPath => (
-                StatusCode::FORBIDDEN,
-                "Draft file is outside the managed drafts directory.",
-            ),
-            ConfinedOpenError::NotRegular => {
-                (StatusCode::BAD_REQUEST, "Path is not a regular file.")
-            }
-            ConfinedOpenError::NotFound => (StatusCode::NOT_FOUND, "Draft file not found."),
+            ConfinedOpenError::Symlink => OpenManagedDraftError::Symlink,
+            ConfinedOpenError::InvalidPath => OpenManagedDraftError::OutsideRoot,
+            ConfinedOpenError::NotRegular => OpenManagedDraftError::NotRegular,
+            ConfinedOpenError::NotFound => OpenManagedDraftError::NotFound,
             ConfinedOpenError::Io(io_err) if io_err.kind() == io::ErrorKind::PermissionDenied => {
                 warn!(%io_err, stored_file = safe_name, "managed draft file access denied");
-                (StatusCode::FORBIDDEN, "File cannot be read.")
+                OpenManagedDraftError::PermissionDenied(io_err)
             }
             ConfinedOpenError::Io(io_err) => {
                 warn!(%io_err, stored_file = safe_name, "failed to open managed draft file");
-                (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file.")
+                OpenManagedDraftError::Io(io_err)
             }
         })?;
     Ok((file, metadata, PathBuf::from(safe_name)))

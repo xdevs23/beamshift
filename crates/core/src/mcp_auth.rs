@@ -79,6 +79,7 @@ pub enum McpPermission {
     BoardEvidenceWrite,
     BoardRequestsRead,
     BoardRequestsCreate,
+    BoardDraftsRead,
     BoardDraftsWrite,
     SchedulesManageOwn,
 }
@@ -101,6 +102,7 @@ impl McpPermission {
             Self::BoardEvidenceWrite => "board:evidence:write",
             Self::BoardRequestsRead => "board:requests:read",
             Self::BoardRequestsCreate => "board:requests:create",
+            Self::BoardDraftsRead => "board:drafts:read",
             Self::BoardDraftsWrite => "board:drafts:write",
             Self::SchedulesManageOwn => "schedules:manage_own",
         }
@@ -157,6 +159,7 @@ impl FromStr for McpPermission {
             "board:evidence:write" => Ok(Self::BoardEvidenceWrite),
             "board:requests:read" => Ok(Self::BoardRequestsRead),
             "board:requests:create" => Ok(Self::BoardRequestsCreate),
+            "board:drafts:read" => Ok(Self::BoardDraftsRead),
             "board:drafts:write" => Ok(Self::BoardDraftsWrite),
             "schedules:manage_own" => Ok(Self::SchedulesManageOwn),
             other => Err(McpPermissionParseError {
@@ -181,6 +184,7 @@ const MANUAL_SESSION_PERMISSIONS: &[McpPermission] = &[
     McpPermission::BoardEvidenceWrite,
     McpPermission::BoardRequestsRead,
     McpPermission::BoardRequestsCreate,
+    McpPermission::BoardDraftsRead,
 ];
 
 const PROJECT_MANAGER_PERMISSIONS: &[McpPermission] = &[
@@ -197,6 +201,7 @@ const PROJECT_MANAGER_PERMISSIONS: &[McpPermission] = &[
     McpPermission::BoardEvidenceRead,
     McpPermission::BoardRequestsRead,
     McpPermission::BoardRequestsCreate,
+    McpPermission::BoardDraftsRead,
     McpPermission::BoardDraftsWrite,
     McpPermission::SchedulesManageOwn,
 ];
@@ -211,6 +216,7 @@ const ORCHESTRATED_AGENT_PERMISSIONS: &[McpPermission] = &[
     McpPermission::BoardEvidenceWrite,
     McpPermission::BoardRequestsRead,
     McpPermission::BoardRequestsCreate,
+    McpPermission::BoardDraftsRead,
 ];
 
 const ORCHESTRATED_TRACKS: &[TaskTrack] = &[TaskTrack::Orchestrated];
@@ -604,6 +610,27 @@ mod tests {
         let orchestrated = principal_for(McpRole::OrchestratedAgent);
         assert!(!orchestrated.allows_create_subtask(None));
         assert!(!orchestrated.allows_create_subtask(Some(TaskStatus::Recorded)));
+    }
+
+    #[test]
+    fn board_drafts_read_is_granted_to_all_roles_and_round_trips()
+    -> Result<(), super::McpPermissionParseError> {
+        let parsed: McpPermission = McpPermission::BoardDraftsRead.as_str().parse()?;
+        assert_eq!(parsed, McpPermission::BoardDraftsRead);
+        assert_eq!(
+            McpPermission::BoardDraftsRead.to_string(),
+            "board:drafts:read"
+        );
+
+        for role in [
+            McpRole::ProjectManager,
+            McpRole::ManualSession,
+            McpRole::OrchestratedAgent,
+        ] {
+            let principal = principal_for(role);
+            assert!(principal.has_permission(McpPermission::BoardDraftsRead));
+        }
+        Ok(())
     }
 
     #[test]

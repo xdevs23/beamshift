@@ -5,7 +5,7 @@ use beamshift_core::board::{
     TaskTrack,
 };
 use beamshift_core::board_comment::{CommentBlock, TaskComment, TaskCommentId};
-use beamshift_core::board_draft::{BoardDraft, DraftKind};
+use beamshift_core::board_draft::{BoardDraft, DraftKind, DraftStatus};
 use beamshift_core::board_event::BoardChangesPage;
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
 use beamshift_core::board_request::TaskRequest;
@@ -16,6 +16,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::board_events_api::{MAX_CHANGES_LIMIT, board_event_to_wire, changes_status_to_wire};
+
+use super::media::MAX_MCP_TEXT_BYTES;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -128,6 +130,23 @@ pub(crate) struct GetAttachmentArgs {
     pub attachment_id: String,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListDraftsArgs {
+    pub task_id: Option<i64>,
+    pub milestone_id: Option<i64>,
+    pub status: Option<String>,
+    pub kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GetDraftArgs {
+    pub draft_id: i64,
+    pub offset_bytes: Option<u64>,
+    pub max_bytes: Option<usize>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateTaskArgs {
@@ -229,15 +248,18 @@ pub(crate) struct MilestoneOutput {
     pub key: String,
     pub title: String,
     pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_count: Option<usize>,
 }
 
-impl From<&Milestone> for MilestoneOutput {
-    fn from(milestone: &Milestone) -> Self {
+impl MilestoneOutput {
+    pub(crate) fn from_milestone(milestone: &Milestone, draft_count: Option<usize>) -> Self {
         Self {
             id: milestone.id.as_i64(),
             key: milestone.id.display_key(),
             title: milestone.title.clone(),
             description: milestone.description.clone(),
+            draft_count,
         }
     }
 }
@@ -254,6 +276,7 @@ pub(crate) struct OverviewTaskOutput {
     pub milestone_id: Option<i64>,
     pub parent_task_id: Option<i64>,
     pub subtask_count: usize,
+    pub draft_count: usize,
     pub comment_count: usize,
     pub evidence_count: usize,
     pub open_request_count: usize,
@@ -359,8 +382,8 @@ impl From<&TaskSnippet> for SnippetOutput {
 #[derive(Serialize)]
 pub(crate) struct DraftOutput {
     pub id: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<i64>,
+    pub milestone_id: Option<i64>,
     pub kind: &'static str,
     pub title: String,
     pub file_path: String,
@@ -368,6 +391,7 @@ pub(crate) struct DraftOutput {
     pub status: &'static str,
     pub feedback: String,
     pub created_at: i64,
+    pub updated_at: i64,
     pub decided_at: Option<i64>,
 }
 
@@ -376,6 +400,7 @@ impl From<&BoardDraft> for DraftOutput {
         Self {
             id: draft.id.as_i64(),
             task_id: draft.target.task_id().map(TaskId::as_i64),
+            milestone_id: draft.target.milestone_id().map(MilestoneId::as_i64),
             kind: draft.kind.as_str(),
             title: draft.title.clone(),
             file_path: draft.file_path.clone(),
@@ -383,9 +408,15 @@ impl From<&BoardDraft> for DraftOutput {
             status: draft.status.as_str(),
             feedback: draft.feedback.clone(),
             created_at: draft.created_at,
+            updated_at: draft.updated_at,
             decided_at: draft.decided_at,
         }
     }
+}
+
+#[derive(Serialize)]
+pub(crate) struct ListDraftsOutput {
+    pub drafts: Vec<DraftOutput>,
 }
 
 #[derive(Serialize)]
@@ -520,7 +551,8 @@ pub(crate) struct TaskDetailOutput {
     pub subtasks: Vec<SubtaskOutput>,
     pub relations: Vec<RelationOutput>,
     pub snippets: Vec<SnippetOutput>,
-    pub drafts: Vec<DraftOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drafts: Option<Vec<DraftOutput>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comments: Option<Vec<CommentOutput>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -586,8 +618,15 @@ fn allowed_create_status_names(principal: &McpPrincipal) -> Vec<&'static str> {
         .collect()
 }
 
-fn draft_kind_names() -> [&'static str; 2] {
-    [DraftKind::Design.as_str(), DraftKind::Technical.as_str()]
+fn draft_kind_names() -> Vec<&'static str> {
+    DraftKind::ALL.iter().map(|kind| kind.as_str()).collect()
+}
+
+fn draft_status_names() -> Vec<&'static str> {
+    DraftStatus::ALL
+        .iter()
+        .map(|status| status.as_str())
+        .collect()
 }
 
 fn allowed_track_names(principal: &McpPrincipal) -> Vec<&'static str> {
@@ -663,6 +702,38 @@ pub(crate) fn schema_get_attachment() -> Value {
             "attachment_id": { "type": "string" }
         },
         "required": ["attachment_id"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_list_drafts() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "task_id": { "type": "integer" },
+            "milestone_id": { "type": "integer" },
+            "status": {
+                "type": "string",
+                "enum": draft_status_names()
+            },
+            "kind": {
+                "type": "string",
+                "enum": draft_kind_names()
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_get_draft() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "draft_id": { "type": "integer" },
+            "offset_bytes": { "type": "integer", "minimum": 0 },
+            "max_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_MCP_TEXT_BYTES }
+        },
+        "required": ["draft_id"],
         "additionalProperties": false
     })
 }

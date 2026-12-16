@@ -587,6 +587,8 @@ fn classify_tool(
             | BoardTool::GetChanges
             | BoardTool::GetTask
             | BoardTool::GetAttachment
+            | BoardTool::ListDrafts
+            | BoardTool::GetDraft
             | BoardTool::ScheduleList => ManagerToolKind::BoardRead,
             BoardTool::CreateTask
             | BoardTool::UpdateTask
@@ -945,6 +947,15 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
                     Some(filename) => format!("Attachment {filename}"),
                     None => String::from("Board attachment"),
                 },
+                (Some(BoardTool::ListDrafts), Some(key)) => format!("Board drafts · {key}"),
+                (Some(BoardTool::ListDrafts), None) => match ctx.status_label {
+                    Some(status) => format!("Board drafts · {status}"),
+                    None => String::from("Board drafts"),
+                },
+                (Some(BoardTool::GetDraft), _) => match ctx.title {
+                    Some(title) => format!("Draft {title}"),
+                    None => String::from("Board draft"),
+                },
                 (Some(BoardTool::ScheduleList), _) => String::from("Schedules"),
                 _ => String::from("Board overview"),
             }
@@ -1039,6 +1050,8 @@ fn build_milestone_label(ctx: &PresentationContext<'_>) -> String {
                 | BoardTool::GetChanges
                 | BoardTool::GetTask
                 | BoardTool::GetAttachment
+                | BoardTool::ListDrafts
+                | BoardTool::GetDraft
                 | BoardTool::ScheduleList,
             )
             | None,
@@ -1069,6 +1082,15 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
                 (Some(BoardTool::GetAttachment), _) => match ctx.title {
                     Some(filename) => format!("Attachment {filename}"),
                     None => String::from("Board attachment"),
+                },
+                (Some(BoardTool::ListDrafts), Some(key)) => format!("Board drafts · {key}"),
+                (Some(BoardTool::ListDrafts), None) => match ctx.status_label {
+                    Some(status) => format!("Board drafts · {status}"),
+                    None => String::from("Board drafts"),
+                },
+                (Some(BoardTool::GetDraft), _) => match ctx.title {
+                    Some(title) => format!("Draft {title}"),
+                    None => String::from("Board draft"),
                 },
                 (Some(BoardTool::GetChanges), Some(key)) => format!("Board changes · {key}"),
                 (Some(BoardTool::GetChanges), None) => String::from("Board changes"),

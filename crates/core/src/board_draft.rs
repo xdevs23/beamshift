@@ -41,6 +41,8 @@ pub enum DraftKind {
 }
 
 impl DraftKind {
+    pub const ALL: &'static [Self] = &[Self::Design, Self::Technical];
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -92,6 +94,13 @@ pub enum DraftStatus {
 }
 
 impl DraftStatus {
+    pub const ALL: &'static [Self] = &[
+        Self::Waiting,
+        Self::Approved,
+        Self::Rejected,
+        Self::Dismissed,
+    ];
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {

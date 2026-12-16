@@ -841,7 +841,7 @@ async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), S
         .as_deref()
         .ok_or_else(|| String::from("missing managed draft filename"))?;
     let (mut file, meta, rel_path) = open_managed_draft_file(&dir.path, &project_id, stored_name)
-        .map_err(|(_, msg)| msg.to_owned())?;
+        .map_err(|err| err.to_string())?;
     assert_eq!(
         meta.len(),
         u64::try_from(expected_body.len()).map_err(|err| err.to_string())?

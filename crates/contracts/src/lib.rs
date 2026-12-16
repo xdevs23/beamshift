@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 pub use attachments::{
     AttachmentBlockDto, MODEL_INLINE_IMAGE_MEDIA_TYPES, SAFE_INLINE_IMAGE_MEDIA_TYPES,
     SNIFF_HEADER_BYTES, is_model_inline_image, is_safe_inline_image, sniff_attachment_media_type,
+    sniff_draft_media_type,
 };
 pub use dashboard::{
     DashboardSnapshot, HostCpuVitals, HostDiskVitals, HostMemoryVitals, HostNetworkVitals,

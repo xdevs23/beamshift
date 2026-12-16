@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::error::Error;
+use std::fmt;
 use std::fs::{File as StdFile, Metadata};
 use std::io;
 use std::path::{Path as FsPath, PathBuf};
@@ -21,17 +23,20 @@ use beamshift_core::board_draft::{
     DraftStatus, DraftTarget, NewBoardDraft,
 };
 use beamshift_core::board_event::BoardEventActor;
-use beamshift_core::project::{ProjectSourceKind, ProjectStore};
-use beamshift_store::SqliteStore;
+use beamshift_core::project::{ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_store::{SqliteStore, StoreError};
 use tokio::task;
 use tracing::{error, warn};
 
 use crate::board_api::BoardApiError;
 use crate::board_relations_api::storage_task_failed;
 use crate::draft_storage::{
-    is_draft_inline_asset, open_managed_draft_file, remove_managed_draft_file,
+    OpenManagedDraftError, is_draft_inline_asset, open_managed_draft_file,
+    remove_managed_draft_file,
 };
-use crate::files_api::{stream_opened_local_file, text_response, validate_relative_file_path};
+use crate::files_api::{
+    RelativeFilePathError, stream_opened_local_file, text_response, validate_relative_file_path,
+};
 use crate::http_ranges::set_header;
 use crate::routes::ServerContext;
 
@@ -89,7 +94,24 @@ pub async fn serve_draft_content(
     })
     .await
     {
-        Ok(result) => result,
+        Ok(Ok(draft_file)) => Ok(draft_file),
+        Ok(Err(err)) => {
+            match &err {
+                OpenDraftFileError::LoadDraft(store_err) => {
+                    error!(%store_err, draft_id = id, "failed to load draft for content serving");
+                }
+                OpenDraftFileError::LoadProject { project_id, source } => {
+                    error!(
+                        %source,
+                        draft_id = id,
+                        project_id = project_id.as_str(),
+                        "failed to load project for draft content serving"
+                    );
+                }
+                _ => {}
+            }
+            Err(err.to_http_response())
+        }
         Err(err) => {
             error!(%err, draft_id = id, "draft content open task failed");
             Err((
@@ -155,28 +177,135 @@ pub async fn delete_draft(
     Ok(StatusCode::NO_CONTENT)
 }
 
-struct OpenedDraftFile {
-    file: StdFile,
-    metadata: Metadata,
-    display_path: PathBuf,
+pub(crate) struct OpenedDraftFile {
+    pub(crate) file: StdFile,
+    pub(crate) metadata: Metadata,
+    pub(crate) display_path: PathBuf,
 }
 
-fn open_draft_content_file(
+#[derive(Debug)]
+pub(crate) enum OpenDraftFileError {
+    DraftNotFound,
+    LoadDraft(Box<StoreError>),
+    LoadProject {
+        project_id: ProjectId,
+        source: Box<StoreError>,
+    },
+    ProjectNotFound,
+    ProjectDirUnavailable,
+    NonLocalProject,
+    Managed(OpenManagedDraftError),
+    EmptyPath,
+    InvalidPath,
+    OutsideProject,
+    Symlink,
+    NotRegular,
+    FileNotFound,
+    PermissionDenied(io::Error),
+    Io(io::Error),
+}
+
+impl OpenDraftFileError {
+    pub(crate) const fn to_http_response(&self) -> (StatusCode, &'static str) {
+        match self {
+            Self::DraftNotFound => (StatusCode::NOT_FOUND, "Draft not found."),
+            Self::LoadDraft(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load draft."),
+            Self::LoadProject { .. } => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load project.")
+            }
+            Self::ProjectNotFound => (StatusCode::NOT_FOUND, "Project not found."),
+            Self::ProjectDirUnavailable => (
+                StatusCode::NOT_FOUND,
+                "Project directory is not available on the server.",
+            ),
+            Self::NonLocalProject => (StatusCode::NOT_FOUND, "Draft file not found."),
+            Self::Managed(OpenManagedDraftError::InvalidFileName) => {
+                (StatusCode::FORBIDDEN, "Invalid draft file name.")
+            }
+            Self::Managed(OpenManagedDraftError::InvalidProjectDir) => {
+                (StatusCode::FORBIDDEN, "Invalid draft project directory.")
+            }
+            Self::Managed(OpenManagedDraftError::NotFound) => {
+                (StatusCode::NOT_FOUND, "Draft file not found.")
+            }
+            Self::Managed(OpenManagedDraftError::Symlink) => (
+                StatusCode::FORBIDDEN,
+                "Draft file cannot be a symbolic link.",
+            ),
+            Self::Managed(OpenManagedDraftError::OutsideRoot) => (
+                StatusCode::FORBIDDEN,
+                "Draft file is outside the managed drafts directory.",
+            ),
+            Self::Managed(OpenManagedDraftError::NotRegular) | Self::NotRegular => {
+                (StatusCode::BAD_REQUEST, "Path is not a regular file.")
+            }
+            Self::Managed(OpenManagedDraftError::PermissionDenied(_))
+            | Self::PermissionDenied(_) => (StatusCode::FORBIDDEN, "File cannot be read."),
+            Self::Managed(OpenManagedDraftError::Io(_)) | Self::Io(_) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file.")
+            }
+            Self::EmptyPath => (StatusCode::BAD_REQUEST, "File path cannot be empty."),
+            Self::InvalidPath => (StatusCode::FORBIDDEN, "Invalid file path."),
+            Self::OutsideProject => (
+                StatusCode::FORBIDDEN,
+                "File is outside the project directory.",
+            ),
+            Self::Symlink => (
+                StatusCode::FORBIDDEN,
+                "Draft path cannot be a symbolic link.",
+            ),
+            Self::FileNotFound => (StatusCode::NOT_FOUND, "File not found."),
+        }
+    }
+}
+
+impl fmt::Display for OpenDraftFileError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.to_http_response().1)
+    }
+}
+
+impl Error for OpenDraftFileError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::LoadDraft(err) | Self::LoadProject { source: err, .. } => Some(err.as_ref()),
+            Self::Managed(err) => Some(err),
+            Self::PermissionDenied(err) | Self::Io(err) => Some(err),
+            Self::DraftNotFound
+            | Self::ProjectNotFound
+            | Self::ProjectDirUnavailable
+            | Self::NonLocalProject
+            | Self::EmptyPath
+            | Self::InvalidPath
+            | Self::OutsideProject
+            | Self::Symlink
+            | Self::NotRegular
+            | Self::FileNotFound => None,
+        }
+    }
+}
+
+pub(crate) fn open_draft_content_file(
     store: &SqliteStore,
     data_dir: &FsPath,
     draft_id: DraftId,
-) -> Result<OpenedDraftFile, (StatusCode, &'static str)> {
+) -> Result<OpenedDraftFile, OpenDraftFileError> {
     let draft = store
         .get_board_draft(draft_id)
-        .map_err(|err| {
-            error!(%err, draft_id = draft_id.as_i64(), "failed to load draft for content serving");
-            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load draft.")
-        })?
-        .ok_or((StatusCode::NOT_FOUND, "Draft not found."))?;
+        .map_err(|err| OpenDraftFileError::LoadDraft(Box::new(err)))?
+        .ok_or(OpenDraftFileError::DraftNotFound)?;
+    open_draft_file(store, data_dir, &draft)
+}
 
+pub(crate) fn open_draft_file(
+    store: &SqliteStore,
+    data_dir: &FsPath,
+    draft: &BoardDraft,
+) -> Result<OpenedDraftFile, OpenDraftFileError> {
     if let Some(stored_file) = draft.stored_file.as_deref() {
         let (file, metadata, display_path) =
-            open_managed_draft_file(data_dir, &draft.project_id, stored_file)?;
+            open_managed_draft_file(data_dir, &draft.project_id, stored_file)
+                .map_err(OpenDraftFileError::Managed)?;
         return Ok(OpenedDraftFile {
             file,
             metadata,
@@ -186,47 +315,34 @@ fn open_draft_content_file(
 
     let project = store
         .get_project(&draft.project_id)
-        .map_err(|err| {
-            error!(
-                %err,
-                project_id = draft.project_id.as_str(),
-                "failed to load project for draft content serving"
-            );
-            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load project.")
+        .map_err(|source| OpenDraftFileError::LoadProject {
+            project_id: draft.project_id.clone(),
+            source: Box::new(source),
         })?
-        .ok_or((StatusCode::NOT_FOUND, "Project not found."))?;
+        .ok_or(OpenDraftFileError::ProjectNotFound)?;
     if project.source_kind != ProjectSourceKind::Local {
-        return Err((StatusCode::NOT_FOUND, "Draft file not found."));
+        return Err(OpenDraftFileError::NonLocalProject);
     }
-    let rel = validate_relative_file_path(&draft.file_path)?;
-    let root = ConfinedRoot::open(FsPath::new(&project.root_path)).map_err(|_| {
-        (
-            StatusCode::NOT_FOUND,
-            "Project directory is not available on the server.",
-        )
+    let rel = validate_relative_file_path(&draft.file_path).map_err(|err| match err {
+        RelativeFilePathError::EmptyPath => OpenDraftFileError::EmptyPath,
+        RelativeFilePathError::InvalidPath => OpenDraftFileError::InvalidPath,
     })?;
+    let root = ConfinedRoot::open(FsPath::new(&project.root_path))
+        .map_err(|_| OpenDraftFileError::ProjectDirUnavailable)?;
     let (file, metadata) = root
         .open_regular_file_within(rel)
         .map_err(|err| match err {
-            ConfinedOpenError::InvalidPath => (
-                StatusCode::FORBIDDEN,
-                "File is outside the project directory.",
-            ),
-            ConfinedOpenError::Symlink => (
-                StatusCode::FORBIDDEN,
-                "Draft path cannot be a symbolic link.",
-            ),
-            ConfinedOpenError::NotRegular => {
-                (StatusCode::BAD_REQUEST, "Path is not a regular file.")
-            }
-            ConfinedOpenError::NotFound => (StatusCode::NOT_FOUND, "File not found."),
+            ConfinedOpenError::InvalidPath => OpenDraftFileError::OutsideProject,
+            ConfinedOpenError::Symlink => OpenDraftFileError::Symlink,
+            ConfinedOpenError::NotRegular => OpenDraftFileError::NotRegular,
+            ConfinedOpenError::NotFound => OpenDraftFileError::FileNotFound,
             ConfinedOpenError::Io(io_err) if io_err.kind() == io::ErrorKind::PermissionDenied => {
                 warn!(%io_err, path = %rel.display(), "local draft file access denied");
-                (StatusCode::FORBIDDEN, "File cannot be read.")
+                OpenDraftFileError::PermissionDenied(io_err)
             }
             ConfinedOpenError::Io(io_err) => {
                 warn!(%io_err, path = %rel.display(), "failed to open local draft file");
-                (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file.")
+                OpenDraftFileError::Io(io_err)
             }
         })?;
     Ok(OpenedDraftFile {

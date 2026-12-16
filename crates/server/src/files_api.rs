@@ -924,17 +924,30 @@ fn resolve_project_redirect(
     }
 }
 
-pub(crate) fn validate_relative_file_path(
-    rel_path: &str,
-) -> Result<&Path, (StatusCode, &'static str)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelativeFilePathError {
+    EmptyPath,
+    InvalidPath,
+}
+
+impl RelativeFilePathError {
+    const fn to_http_response(self) -> (StatusCode, &'static str) {
+        match self {
+            Self::EmptyPath => (StatusCode::BAD_REQUEST, "File path cannot be empty."),
+            Self::InvalidPath => (StatusCode::FORBIDDEN, "Invalid file path."),
+        }
+    }
+}
+
+pub(crate) fn validate_relative_file_path(rel_path: &str) -> Result<&Path, RelativeFilePathError> {
     let trimmed = rel_path.trim_start_matches('/');
     if trimmed.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "File path cannot be empty."));
+        return Err(RelativeFilePathError::EmptyPath);
     }
     let rel = Path::new(trimmed);
     for component in rel.components() {
         if !matches!(component, Component::Normal(_)) {
-            return Err((StatusCode::FORBIDDEN, "Invalid file path."));
+            return Err(RelativeFilePathError::InvalidPath);
         }
     }
     Ok(rel)
@@ -972,7 +985,8 @@ pub(crate) fn resolve_project_file_path(
 
     match project.source_kind {
         ProjectSourceKind::Local => {
-            let rel = validate_relative_file_path(rel_path)?;
+            let rel = validate_relative_file_path(rel_path)
+                .map_err(RelativeFilePathError::to_http_response)?;
             resolve_file_under_root(&project.root_path, rel)
         }
         ProjectSourceKind::ManagedGit => Err((
@@ -1007,7 +1021,8 @@ pub(crate) fn resolve_worktree_file_path(
         .filter(|item| item.project_id == pid)
         .ok_or((StatusCode::NOT_FOUND, "Worktree not found."))?;
 
-    let rel = validate_relative_file_path(rel_path)?;
+    let rel =
+        validate_relative_file_path(rel_path).map_err(RelativeFilePathError::to_http_response)?;
     resolve_file_under_root(&worktree.path, rel)
 }
 

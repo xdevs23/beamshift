@@ -44,7 +44,10 @@ Role permissions:
 - Subtasks can be marked `done` (or reopened while their parent is `in_progress`) by the Project Manager, manual sessions, and the user, so completed parents can move to `in_review`. Orchestrated agents move subtasks up to `in_review`.
 
 Change polling:
-- Use `board_get_changes` with `after_cursor` (from `board_get_overview.latest_cursor` or a prior `next_cursor`) to poll updates; check `status` (`bootstrap`, `up_to_date`, `changes_available`, `filtered_empty`) so empty events are never misread.";
+- Use `board_get_changes` with `after_cursor` (from `board_get_overview.latest_cursor` or a prior `next_cursor`) to poll updates; check `status` (`bootstrap`, `up_to_date`, `changes_available`, `filtered_empty`) so empty events are never misread.
+
+Drafts:
+- Use `board_list_drafts` to discover task or milestone drafts and `board_get_draft` to read their contents (`offset_bytes`/`max_bytes` paginate text drafts).";
 
 const JSONRPC_PARSE_ERROR: i32 = -32700;
 const JSONRPC_INVALID_REQUEST: i32 = -32600;
@@ -354,6 +357,8 @@ mod tests {
         assert!(role_section.contains("out of `recorded` (promoting to `ready`)"));
         assert!(role_section.contains("into `recorded` (shelving)"));
         assert!(role_section.contains("user-only and not permitted via MCP"));
+        assert!(decoded.instructions.contains("board_list_drafts"));
+        assert!(decoded.instructions.contains("board_get_draft"));
         let line_count = decoded.instructions.lines().count();
         assert!((15..=30).contains(&line_count));
         Ok(())

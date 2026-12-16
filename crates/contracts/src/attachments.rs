@@ -49,25 +49,35 @@ pub fn is_model_inline_image(media_type: &str) -> bool {
 
 #[must_use]
 pub fn sniff_attachment_media_type(file_name: &str, header: &[u8]) -> &'static str {
+    sniff_magic_media_type(header)
+        .unwrap_or_else(|| fallback_non_image_media_type(file_name, false))
+}
+
+#[must_use]
+pub fn sniff_draft_media_type(file_name: &str, header: &[u8]) -> &'static str {
+    sniff_magic_media_type(header).unwrap_or_else(|| fallback_non_image_media_type(file_name, true))
+}
+
+fn sniff_magic_media_type(header: &[u8]) -> Option<&'static str> {
     if header.starts_with(&PNG_MAGIC) {
-        return "image/png";
+        return Some("image/png");
     }
     if header.starts_with(&JPEG_MAGIC) {
-        return "image/jpeg";
+        return Some("image/jpeg");
     }
     if header.starts_with(GIF87A_MAGIC) || header.starts_with(GIF89A_MAGIC) {
-        return "image/gif";
+        return Some("image/gif");
     }
     if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP" {
-        return "image/webp";
+        return Some("image/webp");
     }
     if is_avif_header(header) {
-        return "image/avif";
+        return Some("image/avif");
     }
     if header.starts_with(PDF_MAGIC) {
-        return "application/pdf";
+        return Some("application/pdf");
     }
-    fallback_non_image_media_type(file_name)
+    None
 }
 
 fn is_avif_header(header: &[u8]) -> bool {
@@ -120,7 +130,7 @@ fn is_avif_brand(brand: &[u8]) -> bool {
     brand == b"avif" || brand == b"avis"
 }
 
-fn fallback_non_image_media_type(file_name: &str) -> &'static str {
+fn fallback_non_image_media_type(file_name: &str, include_document_types: bool) -> &'static str {
     let ext = Path::new(file_name)
         .extension()
         .and_then(|value| value.to_str())
@@ -128,6 +138,9 @@ fn fallback_non_image_media_type(file_name: &str) -> &'static str {
     match ext.as_deref() {
         Some("pdf") => "application/pdf",
         Some("json") => "application/json",
+        Some("html" | "htm") if include_document_types => "text/html",
+        Some("svg") if include_document_types => "image/svg+xml",
+        Some("md" | "markdown") if include_document_types => "text/markdown",
         Some(
             "txt" | "md" | "markdown" | "log" | "csv" | "tsv" | "toml" | "yaml" | "yml" | "rs"
             | "py" | "go" | "c" | "cc" | "cpp" | "h" | "hpp" | "java" | "kt" | "nix" | "sql" | "sh"
@@ -139,7 +152,10 @@ fn fallback_non_image_media_type(file_name: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_model_inline_image, is_safe_inline_image, sniff_attachment_media_type};
+    use super::{
+        is_model_inline_image, is_safe_inline_image, sniff_attachment_media_type,
+        sniff_draft_media_type,
+    };
 
     #[test]
     fn model_inline_image_excludes_avif_while_browser_safe_allows_it() {
@@ -289,5 +305,38 @@ mod tests {
         let real_svg = sniff_attachment_media_type("vector.svg", b"\x3csvg\x3e\x3c/svg\x3e");
         assert_eq!(real_svg, "application/octet-stream");
         assert!(!is_safe_inline_image(real_svg));
+    }
+
+    #[test]
+    fn sniffs_draft_document_types_while_keeping_magic_precedence() {
+        assert_eq!(
+            sniff_draft_media_type("page.html", b"<!doctype html>"),
+            "text/html"
+        );
+        assert_eq!(
+            sniff_draft_media_type("page.HTM", b"<h1>Hi</h1>"),
+            "text/html"
+        );
+        assert_eq!(
+            sniff_draft_media_type("diagram.svg", b"\x3csvg\x3e\x3c/svg\x3e"),
+            "image/svg+xml"
+        );
+        assert_eq!(
+            sniff_draft_media_type("spec.md", b"# Spec"),
+            "text/markdown"
+        );
+        assert_eq!(sniff_draft_media_type("notes.txt", b"hello"), "text/plain");
+        assert_eq!(
+            sniff_draft_media_type("spoof.html", b"\x89PNG\r\n\x1a\npayload"),
+            "image/png"
+        );
+        assert_eq!(
+            sniff_attachment_media_type("page.html", b"<!doctype html>"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sniff_attachment_media_type("spec.md", b"# Spec"),
+            "text/plain"
+        );
     }
 }

@@ -1,0 +1,1150 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent, TurnAttachment};
+use beamshift_contracts::{HarnessId, InvalidHarnessId, ReasoningEffortLevel};
+use beamshift_harness::{
+    DriverError, DriverTurnEvent, ForkSupport, HarnessDriver, HarnessLayer, HarnessLayerError,
+    HarnessManifest, HarnessManifestEntry, HarnessManifestError, ImagePromptSupport,
+    SessionCommand, SessionStartSpec, TurnEventSink, TurnRequest, prepare_turn_local_images,
+};
+use beamshift_registry::Registry;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+use crate::approvals::encode_server_request_reply;
+use crate::descriptor::{CODEX_DESCRIPTOR, CodexDriver};
+use crate::discovery::parse_discovered_models;
+use crate::events::{ActiveCodexTurn, TurnNotificationOutcome};
+use crate::mcp::{build_thread_config_from_path, parse_mcp_servers_json};
+use crate::protocol::{
+    CodexModel, CodexReasoningEffortOption, CodexUserInput, RpcRequestId, build_turn_input,
+    format_effort,
+};
+use crate::register::register;
+
+#[derive(Debug)]
+enum TestError {
+    Io(std::io::Error),
+    Json(serde_json::Error),
+    Driver(DriverError),
+    Layer(HarnessLayerError),
+    Manifest(HarnessManifestError),
+    InvalidId(InvalidHarnessId),
+    ChannelClosed,
+}
+
+impl fmt::Display for TestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => err.fmt(formatter),
+            Self::Json(err) => err.fmt(formatter),
+            Self::Driver(err) => err.fmt(formatter),
+            Self::Layer(err) => err.fmt(formatter),
+            Self::Manifest(err) => err.fmt(formatter),
+            Self::InvalidId(err) => err.fmt(formatter),
+            Self::ChannelClosed => formatter.write_str("channel closed before expected event"),
+        }
+    }
+}
+
+impl Error for TestError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Json(err) => Some(err),
+            Self::Driver(err) => Some(err),
+            Self::Layer(err) => Some(err),
+            Self::Manifest(err) => Some(err),
+            Self::InvalidId(err) => Some(err),
+            Self::ChannelClosed => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for TestError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<serde_json::Error> for TestError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err)
+    }
+}
+
+impl From<DriverError> for TestError {
+    fn from(err: DriverError) -> Self {
+        Self::Driver(err)
+    }
+}
+
+impl From<HarnessLayerError> for TestError {
+    fn from(err: HarnessLayerError) -> Self {
+        Self::Layer(err)
+    }
+}
+
+impl From<HarnessManifestError> for TestError {
+    fn from(err: HarnessManifestError) -> Self {
+        Self::Manifest(err)
+    }
+}
+
+impl From<InvalidHarnessId> for TestError {
+    fn from(err: InvalidHarnessId) -> Self {
+        Self::InvalidId(err)
+    }
+}
+
+struct TempWorkspace {
+    root: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(label: &str) -> Result<Self, std::io::Error> {
+        let root = std::env::temp_dir().join(format!("beamshift-codex-{label}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        Ok(Self { root })
+    }
+
+    fn write_script(&self, name: &str, body: &str) -> Result<PathBuf, std::io::Error> {
+        let path = self.root.join(name);
+        fs::write(&path, body)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        Ok(path)
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.root)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup failed for {}: {err}", self.root.display());
+        }
+    }
+}
+
+struct ChannelSink(mpsc::UnboundedSender<DriverTurnEvent>);
+
+impl TurnEventSink for ChannelSink {
+    fn emit(&self, event: DriverTurnEvent) {
+        if self.0.send(event).is_err() {
+            eprintln!("test sink receiver dropped");
+        }
+    }
+}
+
+fn drain_events(rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>) -> Vec<HarnessTurnEvent> {
+    let mut out = Vec::new();
+    while let Ok(item) = rx.try_recv() {
+        out.push(item.event);
+    }
+    out
+}
+
+fn manifest_for_binary(binary: &std::path::Path) -> Result<HarnessManifest, TestError> {
+    let codex_id = HarnessId::parse("codex")?;
+    Ok(HarnessManifest::new(
+        BTreeMap::from([(
+            codex_id,
+            HarnessManifestEntry {
+                nonfree: false,
+                binary: Some(binary.to_string_lossy().into_owned()),
+            },
+        )]),
+        BTreeMap::new(),
+    )?)
+}
+
+fn default_session_spec(
+    ws: &TempWorkspace,
+    resume_session_id: Option<String>,
+) -> Result<SessionStartSpec, TestError> {
+    Ok(SessionStartSpec {
+        harness: HarnessId::parse("codex")?,
+        cwd: ws.root.to_string_lossy().into_owned(),
+        session_dir: ws.root.to_string_lossy().into_owned(),
+        resume_session_id,
+        model: "gpt-6.1-sol".to_owned(),
+        reasoning_effort: ReasoningEffortLevel::High,
+        system_prompt_append: Some("Be concise.".to_owned()),
+        mcp_config_path: None,
+        disable_subagents: true,
+    })
+}
+
+fn assert_continue(
+    turn: &mut ActiveCodexTurn,
+    method: &str,
+    params: Value,
+    thread_id: &str,
+    sink: &dyn TurnEventSink,
+) {
+    let outcome = turn.handle_notification(method, Some(params), thread_id, sink);
+    assert!(matches!(outcome, TurnNotificationOutcome::Continue));
+}
+
+fn feed_notification(
+    turn: &mut ActiveCodexTurn,
+    method: &str,
+    params: Value,
+    thread_id: &str,
+    sink: &dyn TurnEventSink,
+) -> TurnNotificationOutcome {
+    turn.handle_notification(method, Some(params), thread_id, sink)
+}
+
+#[test]
+fn descriptor_metadata_and_registration_expose_codex_driver() -> Result<(), TestError> {
+    let mut registry = Registry::new();
+    register(&mut registry);
+    let layer = HarnessLayer::from_registry(&registry, HarnessManifest::default())?;
+    let codex_id = HarnessId::parse("codex")?;
+    let driver = layer.get(&codex_id).ok_or(TestError::ChannelClosed)?;
+    let desc = driver.descriptor();
+
+    assert_eq!(desc, &CODEX_DESCRIPTOR);
+    assert_eq!(desc.id, "codex");
+    assert_eq!(desc.display_name, "Codex");
+    assert_eq!(desc.short_label, "Codex");
+    assert_eq!(desc.vendor, Some("OpenAI"));
+    assert_eq!(desc.package_name, "codex");
+    assert_eq!(desc.binary_name, "codex");
+    assert_eq!(desc.mcp_config_env_var, Some("BEAMSHIFT_CC_MCP_CONFIG"));
+    assert_eq!(desc.mcp_schema_path_prefix, None);
+    assert_eq!(desc.accent_css_var, "--review");
+    assert_eq!(desc.sort_order, 40);
+    assert_eq!(
+        desc.capabilities.fork,
+        ForkSupport::Session {
+            session_dir_copy: false,
+        }
+    );
+    assert!(desc.capabilities.native_compact);
+    assert!(desc.capabilities.native_session_resume);
+    assert_eq!(
+        desc.capabilities.image_prompt_support,
+        ImagePromptSupport::Always
+    );
+    assert!(desc.matches_entrypoint("codex"));
+    Ok(())
+}
+
+#[test]
+fn mcp_config_and_disable_subagents_serialize_to_dotted_config_keys_and_reject_invalid()
+-> Result<(), TestError> {
+    let raw = r#"{
+        "mcpServers": {
+            "beamshift": {
+                "command": "/usr/bin/beamshift-mcp",
+                "args": ["--project", "demo"],
+                "env": {"TOKEN": "abc"},
+                "cwd": "/srv/work"
+            },
+            "remote": {
+                "url": "https://example.invalid/mcp",
+                "headers": {"Authorization": "Bearer secret"}
+            }
+        }
+    }"#;
+    let parsed = parse_mcp_servers_json(raw)?;
+    assert_eq!(parsed.len(), 2);
+    assert!(parsed.contains_key("beamshift"));
+    assert!(parsed.contains_key("remote"));
+
+    let ws = TempWorkspace::new("mcp-config")?;
+    let cfg_path = ws.root.join("mcp.json");
+    fs::write(&cfg_path, raw)?;
+
+    let combined = build_thread_config_from_path(cfg_path.to_str(), true)?;
+    let encoded = serde_json::to_value(combined)?;
+    assert_eq!(encoded["features.multi_agent"], false);
+    assert!(encoded.get("features").is_none());
+    assert!(encoded.get("mcp_servers").is_none());
+    assert_eq!(
+        encoded["mcp_servers.beamshift"]["command"],
+        "/usr/bin/beamshift-mcp"
+    );
+    assert_eq!(encoded["mcp_servers.beamshift"]["args"][0], "--project");
+    assert_eq!(encoded["mcp_servers.beamshift"]["env"]["TOKEN"], "abc");
+    assert_eq!(encoded["mcp_servers.beamshift"]["cwd"], "/srv/work");
+    assert_eq!(
+        encoded["mcp_servers.remote"]["url"],
+        "https://example.invalid/mcp"
+    );
+    assert_eq!(
+        encoded["mcp_servers.remote"]["http_headers"]["Authorization"],
+        "Bearer secret"
+    );
+
+    let both_err = parse_mcp_servers_json(
+        r#"{"mcpServers":{"bad":{"command":"/bin/x","url":"https://example.invalid"}}}"#,
+    );
+    assert!(matches!(both_err, Err(DriverError::Protocol { .. })));
+
+    let neither_err = parse_mcp_servers_json(r#"{"mcpServers":{"empty":{}}}"#);
+    assert!(matches!(neither_err, Err(DriverError::Protocol { .. })));
+
+    let none_cfg = build_thread_config_from_path(None, false)?;
+    assert_eq!(none_cfg, None);
+    Ok(())
+}
+
+#[test]
+fn parse_discovered_models_filters_hidden_orders_defaults_and_avoids_fabricating_none_effort() {
+    let raw = vec![
+        CodexModel {
+            id: "hidden-id".to_owned(),
+            model: "hidden-model".to_owned(),
+            display_name: "Hidden".to_owned(),
+            hidden: true,
+            is_default: true,
+            default_reasoning_effort: Some("high".to_owned()),
+            supported_reasoning_efforts: vec![CodexReasoningEffortOption {
+                reasoning_effort: "high".to_owned(),
+            }],
+        },
+        CodexModel {
+            id: "alpha".to_owned(),
+            model: "alpha".to_owned(),
+            display_name: "Alpha".to_owned(),
+            hidden: false,
+            is_default: false,
+            default_reasoning_effort: Some("medium".to_owned()),
+            supported_reasoning_efforts: vec![
+                CodexReasoningEffortOption {
+                    reasoning_effort: "xhigh".to_owned(),
+                },
+                CodexReasoningEffortOption {
+                    reasoning_effort: "low".to_owned(),
+                },
+                CodexReasoningEffortOption {
+                    reasoning_effort: "max".to_owned(),
+                },
+                CodexReasoningEffortOption {
+                    reasoning_effort: "ultra".to_owned(),
+                },
+            ],
+        },
+        CodexModel {
+            id: "no-efforts".to_owned(),
+            model: "no-efforts".to_owned(),
+            display_name: "No Efforts".to_owned(),
+            hidden: false,
+            is_default: false,
+            default_reasoning_effort: None,
+            supported_reasoning_efforts: Vec::new(),
+        },
+        CodexModel {
+            id: "primary".to_owned(),
+            model: "primary".to_owned(),
+            display_name: "Primary".to_owned(),
+            hidden: false,
+            is_default: true,
+            default_reasoning_effort: Some("high".to_owned()),
+            supported_reasoning_efforts: vec![
+                CodexReasoningEffortOption {
+                    reasoning_effort: "high".to_owned(),
+                },
+                CodexReasoningEffortOption {
+                    reasoning_effort: "medium".to_owned(),
+                },
+            ],
+        },
+    ];
+
+    let parsed = parse_discovered_models(raw);
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].id, "primary");
+    assert_eq!(parsed[0].name, "Primary");
+    assert_eq!(parsed[0].default_effort, ReasoningEffortLevel::High);
+    assert_eq!(
+        parsed[0].supported_efforts,
+        vec![ReasoningEffortLevel::Medium, ReasoningEffortLevel::High]
+    );
+    assert_eq!(parsed[1].id, "alpha");
+    assert_eq!(parsed[1].default_effort, ReasoningEffortLevel::Low);
+    assert_eq!(
+        parsed[1].supported_efforts,
+        vec![
+            ReasoningEffortLevel::Low,
+            ReasoningEffortLevel::XHigh,
+            ReasoningEffortLevel::Maximum,
+        ]
+    );
+    assert_eq!(parsed[2].id, "no-efforts");
+    assert!(parsed[2].supported_efforts.is_empty());
+    assert_eq!(parsed[2].default_effort, ReasoningEffortLevel::Unknown);
+    assert_eq!(format_effort(ReasoningEffortLevel::Maximum), Some("max"));
+    assert_eq!(format_effort(ReasoningEffortLevel::XHigh), Some("xhigh"));
+    assert_eq!(format_effort(ReasoningEffortLevel::Unknown), None);
+}
+
+#[tokio::test]
+async fn discover_models_paginates_and_answers_server_requests() -> Result<(), TestError> {
+    let ws = TempWorkspace::new("discover-pages")?;
+    let script = ws.write_script(
+        "fake-codex",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"userAgent":"fake-codex"}}'
+      ;;
+    *'"method":"model/list"'*'"cursor":"p2"'*)
+      printf '%s\n' '{"id":3,"result":{"data":[{"id":"m-default","model":"m-default","displayName":"Model Default","hidden":false,"isDefault":true,"defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"low","description":"l"},{"reasoningEffort":"high","description":"h"}]}],"nextCursor":null}}'
+      ;;
+    *'"method":"model/list"'*)
+      printf '%s\n' '{"id":"srv-1","method":"item/commandExecution/requestApproval","params":{}}'
+      IFS= read -r _reply
+      printf '%s\n' '{"id":2,"result":{"data":[{"id":"m-1","model":"m-1","displayName":"Model One","hidden":false,"isDefault":false,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium","description":"m"}]}],"nextCursor":"p2"}}'
+      ;;
+  esac
+done
+"#,
+    )?;
+
+    let manifest = manifest_for_binary(&script)?;
+    let models = CodexDriver::new().discover_models(&manifest).await?;
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, "m-default");
+    assert_eq!(models[1].id, "m-1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn discover_models_rejects_repeated_pagination_cursor() -> Result<(), TestError> {
+    let ws = TempWorkspace::new("discover-cursor-loop")?;
+    let script = ws.write_script(
+        "fake-codex",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"userAgent":"fake-codex"}}'
+      ;;
+    *'"method":"model/list"'*'"cursor":"p2"'*)
+      printf '%s\n' '{"id":3,"result":{"data":[],"nextCursor":"p2"}}'
+      ;;
+    *'"method":"model/list"'*)
+      printf '%s\n' '{"id":2,"result":{"data":[{"id":"m-1","model":"m-1","displayName":"Model One","supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}],"nextCursor":"p2"}}'
+      ;;
+  esac
+done
+"#,
+    )?;
+
+    let manifest = manifest_for_binary(&script)?;
+    let result = CodexDriver::new().discover_models(&manifest).await;
+    assert!(matches!(result, Err(DriverError::Protocol { .. })));
+    Ok(())
+}
+
+#[test]
+fn server_request_decline_responses_match_schema_for_every_request_type() -> Result<(), TestError> {
+    let cases = [
+        (
+            RpcRequestId::Number(1),
+            "item/commandExecution/requestApproval",
+            json!({"id": 1, "result": {"decision": "decline"}}),
+        ),
+        (
+            RpcRequestId::Number(2),
+            "item/fileChange/requestApproval",
+            json!({"id": 2, "result": {"decision": "decline"}}),
+        ),
+        (
+            RpcRequestId::Text("req-3".to_owned()),
+            "item/permissions/requestApproval",
+            json!({"id": "req-3", "result": {"permissions": {}, "scope": "turn"}}),
+        ),
+        (
+            RpcRequestId::Number(4),
+            "item/tool/requestUserInput",
+            json!({"id": 4, "result": {"answers": {}}}),
+        ),
+        (
+            RpcRequestId::Number(5),
+            "mcpServer/elicitation/request",
+            json!({"id": 5, "result": {"action": "decline", "content": null}}),
+        ),
+        (
+            RpcRequestId::Number(6),
+            "item/tool/call",
+            json!({"id": 6, "result": {"contentItems": [], "success": false}}),
+        ),
+        (
+            RpcRequestId::Number(7),
+            "execCommandApproval",
+            json!({"id": 7, "result": {"decision": {"denied": {"rejection": "Approval requests are declined in non-interactive mode."}}}}),
+        ),
+        (
+            RpcRequestId::Number(8),
+            "applyPatchApproval",
+            json!({"id": 8, "result": {"decision": {"denied": {"rejection": "Approval requests are declined in non-interactive mode."}}}}),
+        ),
+        (
+            RpcRequestId::Text("unknown-9".to_owned()),
+            "future/unknownRequest",
+            json!({"id": "unknown-9", "error": {"code": -32601, "message": "unsupported server request"}}),
+        ),
+    ];
+
+    for (id, method, expected) in cases {
+        let encoded = encode_server_request_reply(id, method)?;
+        let decoded: Value = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, expected, "mismatch for {method}");
+    }
+    Ok(())
+}
+
+#[test]
+fn event_translation_keeps_summary_and_raw_reasoning_strictly_separated_in_both_orders() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink = ChannelSink(tx);
+    let mut turn = ActiveCodexTurn::new("turn-1".to_owned(), 10);
+
+    assert_continue(
+        &mut turn,
+        "item/reasoning/summaryTextDelta",
+        json!({"threadId": "th-1", "turnId": "ct-1", "itemId": "r-sum", "summaryIndex": 0, "delta": "Plan"}),
+        "th-1",
+        &sink,
+    );
+    assert_continue(
+        &mut turn,
+        "item/reasoning/textDelta",
+        json!({"threadId": "th-1", "turnId": "ct-1", "itemId": "r-sum", "contentIndex": 0, "delta": "Raw ignored"}),
+        "th-1",
+        &sink,
+    );
+    assert_continue(
+        &mut turn,
+        "item/reasoning/summaryTextDelta",
+        json!({"threadId": "th-1", "turnId": "ct-1", "itemId": "r-sum", "summaryIndex": 1, "delta": "Execute"}),
+        "th-1",
+        &sink,
+    );
+    assert_continue(
+        &mut turn,
+        "item/completed",
+        json!({"threadId": "th-1", "turnId": "ct-1", "item": {"type": "reasoning", "id": "r-sum", "summary": ["Plan", "Execute"], "content": ["Raw"]}}),
+        "th-1",
+        &sink,
+    );
+
+    assert_continue(
+        &mut turn,
+        "item/reasoning/textDelta",
+        json!({"threadId": "th-1", "turnId": "ct-1", "itemId": "r-raw", "contentIndex": 0, "delta": "Step A"}),
+        "th-1",
+        &sink,
+    );
+    assert_continue(
+        &mut turn,
+        "item/reasoning/summaryTextDelta",
+        json!({"threadId": "th-1", "turnId": "ct-1", "itemId": "r-raw", "summaryIndex": 1, "delta": "Summary ignored"}),
+        "th-1",
+        &sink,
+    );
+    assert_continue(
+        &mut turn,
+        "item/reasoning/textDelta",
+        json!({"threadId": "th-1", "turnId": "ct-1", "itemId": "r-raw", "contentIndex": 1, "delta": "Step B"}),
+        "th-1",
+        &sink,
+    );
+    assert_continue(
+        &mut turn,
+        "item/completed",
+        json!({"threadId": "th-1", "turnId": "ct-1", "item": {"type": "reasoning", "id": "r-raw", "summary": ["Summary"], "content": ["Step A", "Step B"]}}),
+        "th-1",
+        &sink,
+    );
+
+    let outcome = feed_notification(
+        &mut turn,
+        "turn/completed",
+        json!({"threadId": "th-1", "turn": {"id": "ct-1", "status": "completed"}}),
+        "th-1",
+        &sink,
+    );
+    assert!(matches!(outcome, TurnNotificationOutcome::TurnEnded));
+
+    let events = drain_events(&mut rx);
+    assert!(events.contains(&HarnessTurnEvent::ThinkingEnd {
+        stream_id: "r-sum".to_owned(),
+        content: "Plan\n\nExecute".to_owned(),
+    }));
+    assert!(events.contains(&HarnessTurnEvent::ThinkingEnd {
+        stream_id: "r-raw".to_owned(),
+        content: "Step A\n\nStep B".to_owned(),
+    }));
+    assert!(!events.iter().any(|ev| matches!(
+        ev,
+        HarnessTurnEvent::ThinkingDelta { delta, .. }
+            if delta.contains("Summary ignored") || delta.contains("Raw ignored")
+    )));
+}
+
+#[test]
+fn event_translation_handles_multiple_compactions_stale_turn_ids_and_empty_tool_ids() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink = ChannelSink(tx);
+    let mut turn = ActiveCodexTurn::new("turn-tools".to_owned(), 10);
+
+    let discovered = feed_notification(
+        &mut turn,
+        "turn/started",
+        json!({"threadId": "th-1", "turn": {"id": "ct-active"}}),
+        "th-1",
+        &sink,
+    );
+    assert!(matches!(
+        discovered,
+        TurnNotificationOutcome::TurnIdDiscovered(ref id) if id == "ct-active"
+    ));
+
+    assert_continue(
+        &mut turn,
+        "item/started",
+        json!({"threadId": "th-1", "item": {"type": "commandExecution", "id": "", "command": "noop", "cwd": "/work", "status": "inProgress"}}),
+        "th-1",
+        &sink,
+    );
+    assert_continue(
+        &mut turn,
+        "item/completed",
+        json!({"threadId": "th-1", "item": {"type": "commandExecution", "id": "   ", "command": "noop", "cwd": "/work", "status": "completed", "aggregatedOutput": "ignored", "exitCode": 0}}),
+        "th-1",
+        &sink,
+    );
+
+    assert_continue(
+        &mut turn,
+        "item/completed",
+        json!({"threadId": "th-1", "item": {"type": "contextCompaction", "id": "cc-1"}}),
+        "th-1",
+        &sink,
+    );
+    assert_continue(
+        &mut turn,
+        "thread/compacted",
+        json!({"threadId": "th-1", "turnId": "ct-active"}),
+        "th-1",
+        &sink,
+    );
+    assert_continue(
+        &mut turn,
+        "item/completed",
+        json!({"threadId": "th-1", "item": {"type": "contextCompaction", "id": "cc-2"}}),
+        "th-1",
+        &sink,
+    );
+
+    assert_continue(
+        &mut turn,
+        "turn/completed",
+        json!({"threadId": "th-1", "turn": {"id": "ct-stale", "status": "completed"}}),
+        "th-1",
+        &sink,
+    );
+    assert_continue(
+        &mut turn,
+        "turn/completed",
+        json!({"threadId": "", "turn": {"id": "ct-active", "status": "completed"}}),
+        "th-1",
+        &sink,
+    );
+
+    let outcome = feed_notification(
+        &mut turn,
+        "turn/completed",
+        json!({"threadId": "th-1", "turn": {"id": "ct-active", "status": "completed"}}),
+        "th-1",
+        &sink,
+    );
+    assert!(matches!(outcome, TurnNotificationOutcome::TurnEnded));
+
+    let events = drain_events(&mut rx);
+    assert!(!events.iter().any(|ev| matches!(
+        ev,
+        HarnessTurnEvent::ToolCallStart { .. }
+            | HarnessTurnEvent::ToolResult { .. }
+            | HarnessTurnEvent::ToolError { .. }
+    )));
+    let compaction_count = events
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                HarnessTurnEvent::ContextCompacted {
+                    reason: CompactionReason::Automatic
+                }
+            )
+        })
+        .count();
+    assert_eq!(compaction_count, 2);
+    assert_eq!(
+        events.last(),
+        Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+    );
+}
+
+#[test]
+fn open_streams_and_tool_calls_close_cleanly_on_interrupt_and_failure() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink = ChannelSink(tx);
+    let mut turn = ActiveCodexTurn::new("turn-int".to_owned(), 11);
+
+    assert_continue(
+        &mut turn,
+        "item/agentMessage/delta",
+        json!({"threadId": "th-1", "itemId": "m-open", "delta": "partial"}),
+        "th-1",
+        &sink,
+    );
+    assert_continue(
+        &mut turn,
+        "item/started",
+        json!({"threadId": "th-1", "item": {"type": "commandExecution", "id": "cmd-open", "command": "sleep 60", "cwd": "/work", "status": "inProgress"}}),
+        "th-1",
+        &sink,
+    );
+    let outcome = feed_notification(
+        &mut turn,
+        "turn/completed",
+        json!({"threadId": "th-1", "turn": {"id": "ct-2", "status": "interrupted"}}),
+        "th-1",
+        &sink,
+    );
+    assert!(matches!(outcome, TurnNotificationOutcome::TurnEnded));
+
+    let events = drain_events(&mut rx);
+    assert!(events.contains(&HarnessTurnEvent::TextEnd {
+        stream_id: "m-open".to_owned(),
+        content: "partial".to_owned(),
+    }));
+    assert!(events.contains(&HarnessTurnEvent::ToolError {
+        call_id: "cmd-open".to_owned(),
+        message: "Cancelled.".to_owned(),
+    }));
+    assert_eq!(
+        events.last(),
+        Some(&HarnessTurnEvent::TurnCompleted { cancelled: true })
+    );
+
+    let mut failed_turn = ActiveCodexTurn::new("turn-fail".to_owned(), 12);
+    assert_continue(
+        &mut failed_turn,
+        "item/started",
+        json!({"threadId": "th-1", "item": {"type": "fileChange", "id": "fc-open", "changes": [{"path": "a.rs", "kind": {"type": "update"}, "diff": "+x"}], "status": "inProgress"}}),
+        "th-1",
+        &sink,
+    );
+    let outcome = feed_notification(
+        &mut failed_turn,
+        "turn/completed",
+        json!({"threadId": "th-1", "turn": {"id": "ct-3", "status": "failed", "error": {"message": "rate limited"}}}),
+        "th-1",
+        &sink,
+    );
+    assert!(matches!(outcome, TurnNotificationOutcome::TurnEnded));
+
+    let failed_events = drain_events(&mut rx);
+    assert!(failed_events.contains(&HarnessTurnEvent::ToolError {
+        call_id: "fc-open".to_owned(),
+        message: "Tool call did not complete before turn ended.".to_owned(),
+    }));
+    assert_eq!(
+        failed_events.last(),
+        Some(&HarnessTurnEvent::TurnFailed {
+            message: "rate limited".to_owned(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn build_turn_input_uses_local_image_for_confined_rasters_and_projects_file_references()
+-> Result<(), TestError> {
+    let ws = TempWorkspace::new("attachments")?;
+    let att_dir = ws.root.join("attachments");
+    fs::create_dir_all(&att_dir)?;
+    let png_path = att_dir.join("shot.png");
+    let png_bytes = b"\x89PNG\r\n\x1a\npayload";
+    fs::write(&png_path, png_bytes)?;
+    let pdf_path = att_dir.join("spec.pdf");
+    fs::write(&pdf_path, b"%PDF-1.7\n")?;
+
+    let attachments = vec![
+        TurnAttachment {
+            path: png_path.to_string_lossy().into_owned(),
+            display_name: "shot.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            size_bytes: u64::try_from(png_bytes.len()).unwrap_or(0),
+        },
+        TurnAttachment {
+            path: pdf_path.to_string_lossy().into_owned(),
+            display_name: "spec.pdf".to_owned(),
+            media_type: "application/pdf".to_owned(),
+            size_bytes: 9,
+        },
+    ];
+    let prepared = prepare_turn_local_images(&ws.root, &attachments).await;
+    let input = build_turn_input("inspect this", prepared);
+    assert_eq!(input.len(), 2);
+    assert_eq!(
+        input[0],
+        CodexUserInput::LocalImage {
+            path: png_path.to_string_lossy().into_owned(),
+        }
+    );
+    let encoded_img = serde_json::to_value(&input[0])?;
+    assert_eq!(encoded_img["type"], "localImage");
+    assert_eq!(encoded_img["path"], png_path.to_string_lossy().as_ref());
+    assert!(matches!(
+        &input[1],
+        CodexUserInput::Text { text } if text.contains("spec.pdf") && text.ends_with("inspect this")
+    ));
+    Ok(())
+}
+
+fn write_session_actor_mock_script(
+    ws: &TempWorkspace,
+    log_path: &std::path::Path,
+) -> Result<PathBuf, std::io::Error> {
+    ws.write_script(
+        "fake-codex",
+        &format!(
+            r#"#!/bin/sh
+LOG="{}"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"id":1,"result":{{"userAgent":"fake-codex"}}}}'
+      ;;
+    *'"method":"thread/resume"'*)
+      printf '%s\n' '{{"id":2,"result":{{"thread":{{"id":"th-resumed"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*'"text":"cancel-me"'*)
+      printf '%s\n' '{{"id":3,"result":{{"turn":{{}}}}}}'
+      printf '\377invalid-utf8\n'
+      printf '%s\n' '{{"method":"turn/started","params":{{"threadId":"th-resumed","turn":{{"id":"codex-turn-cancel"}}}}}}'
+      ;;
+    *'"method":"turn/interrupt"'*'"turnId":"codex-turn-cancel"'*)
+      printf '%s\n' '{{"id":4,"result":{{}}}}'
+      printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"th-resumed","turn":{{"id":"codex-turn-cancel","status":"interrupted"}}}}}}'
+      ;;
+    *'"method":"thread/fork"'*'"lastTurnId":"turn-anchor"'*)
+      printf '%s\n' '{{"id":5,"result":{{"thread":{{"id":"th-forked"}}}}}}'
+      ;;
+    *'"method":"thread/compact/start"'*'"threadId":"th-forked"'*)
+      printf '%s\n' '{{"id":6,"result":{{}}}}'
+      printf '%s\n' '{{"method":"item/completed","params":{{"threadId":"th-forked","item":{{"type":"contextCompaction","id":"cmp-direct"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*'Summarize handoff'*'"type":"readOnly"'*)
+      printf '%s\n' '{{"id":7,"result":{{"turn":{{"id":"summary-turn"}}}}}}'
+      printf '%s\n' '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-forked","itemId":"sum-1","delta":"Handoff "}}}}'
+      printf '%s\n' '{{"method":"item/completed","params":{{"threadId":"th-forked","item":{{"type":"agentMessage","id":"sum-1","text":"Handoff summary ready."}}}}}}'
+      printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"th-forked","turn":{{"id":"summary-turn","status":"completed"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*'Empty summary'*'"type":"readOnly"'*)
+      printf '%s\n' '{{"id":8,"result":{{"turn":{{"id":"empty-sum-turn"}}}}}}'
+      printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"th-forked","turn":{{"id":"empty-sum-turn","status":"completed"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*'"text":"crash-mid-turn"'*)
+      printf '%s\n' '{{"id":9,"result":{{"turn":{{"id":"codex-turn-crash"}}}}}}'
+      printf '%s\n' '{{"id":99,"method":"item/commandExecution/requestApproval","params":{{}}}}'
+      IFS= read -r approval_reply
+      printf '%s\n' "$approval_reply" >> "$LOG"
+      printf '%s\n' '{{"method":"item/started","params":{{"threadId":"th-forked","item":{{"type":"commandExecution","id":"orphan-cmd","command":"boom","cwd":"/tmp","status":"inProgress"}}}}}}'
+      exit 1
+      ;;
+  esac
+done
+"#,
+            log_path.display()
+        ),
+    )
+}
+
+#[tokio::test]
+async fn session_actor_handles_resume_deferred_cancel_fork_both_compactions_and_crash()
+-> Result<(), TestError> {
+    let ws = TempWorkspace::new("session-actor")?;
+    let log_path = ws.root.join("wire.log");
+    let script = write_session_actor_mock_script(&ws, &log_path)?;
+
+    let manifest = manifest_for_binary(&script)?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+    let spec = default_session_spec(&ws, Some("th-resumed".to_owned()))?;
+
+    let started = CodexDriver::new()
+        .start_session(spec, &manifest, sink)
+        .await?;
+    assert_eq!(started.session_id, "th-resumed");
+
+    started
+        .handle
+        .run_turn(TurnRequest {
+            turn_id: "t-cancel".to_owned(),
+            prompt: "cancel-me".to_owned(),
+            attachments: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await?;
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    started
+        .handle
+        .commands_sender()
+        .send(SessionCommand::CancelTurn {
+            turn_id: "t-cancel".to_owned(),
+            reply: cancel_tx,
+        })
+        .map_err(|_| TestError::ChannelClosed)?;
+    cancel_rx.await.map_err(|_| TestError::ChannelClosed)??;
+
+    let cancelled_event = rx.recv().await.ok_or(TestError::ChannelClosed)?;
+    assert_eq!(cancelled_event.turn_id, "t-cancel");
+    assert_eq!(
+        cancelled_event.event,
+        HarnessTurnEvent::TurnCompleted { cancelled: true }
+    );
+
+    let forked_id = started
+        .handle
+        .fork_session("th-resumed".to_owned(), Some("turn-anchor".to_owned()))
+        .await?;
+    assert_eq!(forked_id, "th-forked");
+
+    let native_compact = started.handle.compact_session(None).await?;
+    assert!(native_compact.is_empty());
+
+    let handoff_summary = started
+        .handle
+        .compact_session(Some("Summarize handoff".to_owned()))
+        .await?;
+    assert_eq!(handoff_summary, "Handoff summary ready.");
+
+    let empty_summary = started
+        .handle
+        .compact_session(Some("Empty summary".to_owned()))
+        .await;
+    assert!(matches!(empty_summary, Err(DriverError::Protocol { .. })));
+
+    started
+        .handle
+        .run_turn(TurnRequest {
+            turn_id: "t-crash".to_owned(),
+            prompt: "crash-mid-turn".to_owned(),
+            attachments: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await?;
+
+    let mut crash_events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        let done = matches!(ev.event, HarnessTurnEvent::TurnFailed { .. });
+        crash_events.push(ev.event);
+        if done {
+            break;
+        }
+    }
+    assert!(crash_events.contains(&HarnessTurnEvent::ToolError {
+        call_id: "orphan-cmd".to_owned(),
+        message: "Tool call did not complete before turn ended.".to_owned(),
+    }));
+    assert_eq!(
+        crash_events.last(),
+        Some(&HarnessTurnEvent::TurnFailed {
+            message: "Codex app-server exited unexpectedly.".to_owned(),
+        })
+    );
+
+    started.handle.close().await?;
+    let wire_log = fs::read_to_string(&log_path)?;
+    assert!(wire_log.contains(r#""method":"thread/resume""#));
+    assert!(wire_log.contains(r#""excludeTurns":true"#));
+    assert!(wire_log.contains(r#""features.multi_agent":false"#));
+    assert!(wire_log.contains(r#""id":99,"result":{"decision":"decline"}"#));
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_during_active_turn_closes_open_streams_and_tools_cleanly() -> Result<(), TestError> {
+    let ws = TempWorkspace::new("close-active")?;
+    let script = ws.write_script(
+        "fake-codex",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"userAgent":"fake-codex"}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"id":2,"result":{"thread":{"id":"th-close"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"id":3,"result":{"turn":{"id":"ct-open"}}}'
+      printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"th-close","itemId":"m-1","delta":"in flight"}}'
+      printf '%s\n' '{"method":"item/started","params":{"threadId":"th-close","item":{"type":"commandExecution","id":"cmd-1","command":"sleep 99","cwd":"/tmp","status":"inProgress"}}}'
+      ;;
+  esac
+done
+"#,
+    )?;
+
+    let manifest = manifest_for_binary(&script)?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+    let started = CodexDriver::new()
+        .start_session(default_session_spec(&ws, None)?, &manifest, sink)
+        .await?;
+
+    started
+        .handle
+        .run_turn(TurnRequest {
+            turn_id: "t-open".to_owned(),
+            prompt: "start work".to_owned(),
+            attachments: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await?;
+
+    let mut seen_tool_end = false;
+    while !seen_tool_end {
+        let ev = rx.recv().await.ok_or(TestError::ChannelClosed)?;
+        if matches!(ev.event, HarnessTurnEvent::ToolCallEnd { .. }) {
+            seen_tool_end = true;
+        }
+    }
+
+    started.handle.close().await?;
+
+    let mut closing_events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        closing_events.push(ev.event);
+    }
+    assert!(closing_events.contains(&HarnessTurnEvent::TextEnd {
+        stream_id: "m-1".to_owned(),
+        content: "in flight".to_owned(),
+    }));
+    assert!(closing_events.contains(&HarnessTurnEvent::ToolError {
+        call_id: "cmd-1".to_owned(),
+        message: "Cancelled.".to_owned(),
+    }));
+    assert_eq!(
+        closing_events.last(),
+        Some(&HarnessTurnEvent::TurnCompleted { cancelled: true })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_turn_propagates_interrupt_rpc_error_and_aborts_pending_compaction()
+-> Result<(), TestError> {
+    let ws = TempWorkspace::new("cancel-errors")?;
+    let script = ws.write_script(
+        "fake-codex",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"userAgent":"fake-codex"}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"id":2,"result":{"thread":{"id":"th-err"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"id":3,"result":{"turn":{"id":"ct-err"}}}'
+      ;;
+    *'"method":"turn/interrupt"'*'"turnId":"ct-err"'*)
+      printf '%s\n' '{"id":4,"error":{"code":-32000,"message":"interrupt failed"}}'
+      printf '%s\n' '{"method":"turn/completed","params":{"threadId":"th-err","turn":{"id":"ct-err","status":"completed"}}}'
+      ;;
+    *'"method":"thread/compact/start"'*)
+      printf '%s\n' '{"id":5,"result":{}}'
+      ;;
+  esac
+done
+"#,
+    )?;
+
+    let manifest = manifest_for_binary(&script)?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+    let started = CodexDriver::new()
+        .start_session(default_session_spec(&ws, None)?, &manifest, sink)
+        .await?;
+
+    started
+        .handle
+        .run_turn(TurnRequest {
+            turn_id: "t-err".to_owned(),
+            prompt: "work".to_owned(),
+            attachments: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await?;
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    started
+        .handle
+        .commands_sender()
+        .send(SessionCommand::CancelTurn {
+            turn_id: "t-err".to_owned(),
+            reply: cancel_tx,
+        })
+        .map_err(|_| TestError::ChannelClosed)?;
+    let cancel_result = cancel_rx.await.map_err(|_| TestError::ChannelClosed)?;
+    assert!(matches!(cancel_result, Err(DriverError::Protocol { .. })));
+
+    let done = rx.recv().await.ok_or(TestError::ChannelClosed)?;
+    assert_eq!(
+        done.event,
+        HarnessTurnEvent::TurnCompleted { cancelled: false }
+    );
+
+    let (compact_tx, compact_rx) = oneshot::channel();
+    started
+        .handle
+        .commands_sender()
+        .send(SessionCommand::CompactSession {
+            instructions: None,
+            reply: compact_tx,
+        })
+        .map_err(|_| TestError::ChannelClosed)?;
+
+    let (abort_tx, abort_rx) = oneshot::channel();
+    started
+        .handle
+        .commands_sender()
+        .send(SessionCommand::CancelTurn {
+            turn_id: "any".to_owned(),
+            reply: abort_tx,
+        })
+        .map_err(|_| TestError::ChannelClosed)?;
+    abort_rx.await.map_err(|_| TestError::ChannelClosed)??;
+    let compact_result = compact_rx.await.map_err(|_| TestError::ChannelClosed)?;
+    assert!(matches!(compact_result, Err(DriverError::Protocol { .. })));
+
+    started.handle.close().await?;
+    Ok(())
+}

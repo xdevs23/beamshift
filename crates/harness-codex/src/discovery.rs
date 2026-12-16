@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+
+use beamshift_contracts::ReasoningEffortLevel;
+use beamshift_harness::{
+    ChildProcess, DriverError, HarnessModel, parse_effort_token, pick_preferred_effort,
+    sort_and_dedup_efforts,
+};
+
+use crate::protocol::{
+    CodexModel, JsonRpcRequestOut, ModelListParams, ModelListResponse, initialize_app_server,
+    non_empty_trimmed, spawn_codex_app_server, wait_for_rpc_response,
+};
+
+pub(crate) async fn discover_codex_models(
+    program: OsString,
+) -> Result<Vec<HarnessModel>, DriverError> {
+    let mut child = spawn_codex_app_server(&program, None)?;
+    let outcome = discover_codex_models_from_child(&mut child).await;
+    child.terminate().await;
+    outcome
+}
+
+async fn discover_codex_models_from_child(
+    child: &mut ChildProcess,
+) -> Result<Vec<HarnessModel>, DriverError> {
+    let mut next_id = 1_u64;
+    initialize_app_server(child, next_id).await?;
+    next_id += 1;
+
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = BTreeSet::new();
+    let mut raw_models = Vec::new();
+
+    loop {
+        let request_id = next_id;
+        next_id += 1;
+        let request = JsonRpcRequestOut {
+            id: request_id,
+            method: "model/list",
+            params: ModelListParams {
+                cursor: cursor.clone(),
+            },
+        };
+        child.send_json(&request)?;
+        let value = wait_for_rpc_response(child, request_id).await?;
+        let page: ModelListResponse =
+            serde_json::from_value(value).map_err(|source| DriverError::Deserialize { source })?;
+        raw_models.extend(page.data);
+
+        match page.next_cursor.and_then(|next| non_empty_trimmed(&next)) {
+            Some(next) => {
+                if !seen_cursors.insert(next.clone()) {
+                    return Err(DriverError::Protocol {
+                        message: format!("codex model/list repeated pagination cursor '{next}'"),
+                    });
+                }
+                cursor = Some(next);
+            }
+            None => break,
+        }
+    }
+
+    Ok(parse_discovered_models(raw_models))
+}
+
+#[must_use]
+pub(crate) fn parse_discovered_models(models: Vec<CodexModel>) -> Vec<HarnessModel> {
+    let mut seen_ids = BTreeSet::new();
+    let mut defaults = Vec::new();
+    let mut others = Vec::new();
+
+    for entry in models {
+        if entry.hidden {
+            continue;
+        }
+        let Some(id) = non_empty_trimmed(&entry.model).or_else(|| non_empty_trimmed(&entry.id))
+        else {
+            continue;
+        };
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        let name = non_empty_trimmed(&entry.display_name).unwrap_or_else(|| id.clone());
+        let preferred = entry
+            .default_reasoning_effort
+            .as_deref()
+            .and_then(parse_effort_token);
+        let mut supported_efforts: Vec<ReasoningEffortLevel> = entry
+            .supported_reasoning_efforts
+            .iter()
+            .filter_map(|option| parse_effort_token(&option.reasoning_effort))
+            .collect();
+        if supported_efforts.is_empty()
+            && let Some(level) = preferred
+        {
+            supported_efforts.push(level);
+        }
+        sort_and_dedup_efforts(&mut supported_efforts);
+        let default_effort = if supported_efforts.is_empty() {
+            ReasoningEffortLevel::Unknown
+        } else {
+            pick_preferred_effort(&supported_efforts, preferred)
+        };
+        let model = HarnessModel {
+            id,
+            name,
+            context: None,
+            default_effort,
+            supported_efforts,
+        };
+        if entry.is_default {
+            defaults.push(model);
+        } else {
+            others.push(model);
+        }
+    }
+
+    defaults.extend(others);
+    defaults
+}

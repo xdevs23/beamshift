@@ -11,8 +11,9 @@ mod manifest;
 mod process;
 
 pub use attachments::{
-    EncodedImageAttachment, MAX_INLINE_IMAGE_BYTES, PreparedTurnAttachments, compose_turn_text,
-    prepare_turn_attachments,
+    EncodedImageAttachment, LocalImageAttachment, MAX_INLINE_IMAGE_BYTES,
+    PreparedLocalTurnAttachments, PreparedTurnAttachments, compose_turn_text,
+    compose_turn_text_from_references, prepare_turn_attachments, prepare_turn_local_images,
 };
 pub use beamshift_contracts::{HarnessId, InvalidHarnessId, MAX_HARNESS_ID_LEN};
 pub use child_io::ChildProcess;

@@ -35,6 +35,7 @@
         "harness"
         "harness-agy"
         "harness-cc"
+        "harness-codex"
         "harness-pi"
         "harnesses"
         "host-memory"
@@ -188,6 +189,7 @@
           beamshift_harness beamshift-harness \
           beamshift_harness_agy beamshift-harness-agy \
           beamshift_harness_cc beamshift-harness-cc \
+          beamshift_harness_codex beamshift-harness-codex \
           beamshift_harness_pi beamshift-harness-pi \
           beamshift_harnesses beamshift-harnesses \
           beamshift_isolated_vm beamshift-isolated-vm \

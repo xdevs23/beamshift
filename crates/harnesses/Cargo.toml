@@ -12,6 +12,7 @@ beamshift-registry-build.workspace = true
 beamshift-harness.workspace = true
 beamshift-harness-agy.workspace = true
 beamshift-harness-cc.workspace = true
+beamshift-harness-codex.workspace = true
 beamshift-harness-pi.workspace = true
 beamshift-registry.workspace = true
 

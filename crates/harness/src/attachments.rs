@@ -21,14 +21,25 @@ pub struct EncodedImageAttachment {
     pub data_base64: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalImageAttachment {
+    pub path: String,
+    pub media_type: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreparedTurnAttachments {
     pub images: Vec<EncodedImageAttachment>,
     pub file_references: Vec<String>,
 }
 
-enum InlineImageRead {
-    Encoded(EncodedImageAttachment),
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreparedLocalTurnAttachments {
+    pub images: Vec<LocalImageAttachment>,
+    pub file_references: Vec<String>,
+}
+
+enum InlineImageRejection {
     OutsideAttachmentsDir,
     NotRegularOrMissing,
     NotSafeImage { sniffed: &'static str },
@@ -36,6 +47,13 @@ enum InlineImageRead {
     Oversized,
     Confined(ConfinedPathError),
     Io(io::Error),
+}
+
+struct ValidatedInlineImage {
+    file: std::fs::File,
+    header: [u8; SNIFF_HEADER_BYTES],
+    header_len: usize,
+    sniffed: &'static str,
 }
 
 pub async fn prepare_turn_attachments(
@@ -49,64 +67,11 @@ pub async fn prepare_turn_attachments(
             let cwd_buf = cwd.to_path_buf();
             let raw_path = attachment.path.clone();
             match read_confined_inline_image(cwd_buf, raw_path).await {
-                InlineImageRead::Encoded(encoded) => {
+                Ok(encoded) => {
                     prepared.images.push(encoded);
                     continue;
                 }
-                InlineImageRead::OutsideAttachmentsDir => {
-                    warn!(
-                        path = %attachment.path,
-                        display_name = %attachment.display_name,
-                        "image attachment path is outside workspace attachments directory; projecting path reference only"
-                    );
-                }
-                InlineImageRead::NotRegularOrMissing => {
-                    warn!(
-                        path = %attachment.path,
-                        display_name = %attachment.display_name,
-                        "image attachment is missing, a symlink, or not a regular file; projecting path reference only"
-                    );
-                }
-                InlineImageRead::NotSafeImage { sniffed } => {
-                    warn!(
-                        path = %attachment.path,
-                        display_name = %attachment.display_name,
-                        claimed = %attachment.media_type,
-                        sniffed,
-                        "image attachment magic bytes did not match a safe raster format; projecting path reference only"
-                    );
-                }
-                InlineImageRead::Empty => {
-                    warn!(
-                        path = %attachment.path,
-                        display_name = %attachment.display_name,
-                        "image attachment was empty; projecting path reference only"
-                    );
-                }
-                InlineImageRead::Oversized => {
-                    warn!(
-                        path = %attachment.path,
-                        display_name = %attachment.display_name,
-                        max_bytes = MAX_INLINE_IMAGE_BYTES,
-                        "image attachment exceeds inline size cap; projecting path reference only"
-                    );
-                }
-                InlineImageRead::Confined(err) => {
-                    warn!(
-                        path = %attachment.path,
-                        display_name = %attachment.display_name,
-                        error = %err,
-                        "image attachment failed workspace confinement check; projecting path reference only"
-                    );
-                }
-                InlineImageRead::Io(err) => {
-                    warn!(
-                        path = %attachment.path,
-                        display_name = %attachment.display_name,
-                        error = %err,
-                        "failed to read image attachment for multimodal prompt; projecting path reference only"
-                    );
-                }
+                Err(rejection) => log_inline_image_rejection(attachment, &rejection),
             }
         }
         prepared
@@ -116,14 +81,87 @@ pub async fn prepare_turn_attachments(
     prepared
 }
 
+pub async fn prepare_turn_local_images(
+    cwd: &Path,
+    attachments: &[TurnAttachment],
+) -> PreparedLocalTurnAttachments {
+    let mut prepared = PreparedLocalTurnAttachments::default();
+    for attachment in attachments {
+        if is_model_inline_image(&attachment.media_type) {
+            let cwd_buf = cwd.to_path_buf();
+            let raw_path = attachment.path.clone();
+            match validate_confined_local_image(cwd_buf, raw_path).await {
+                Ok(local) => {
+                    prepared.images.push(local);
+                    continue;
+                }
+                Err(rejection) => log_inline_image_rejection(attachment, &rejection),
+            }
+        }
+        prepared
+            .file_references
+            .push(format_file_reference(attachment));
+    }
+    prepared
+}
+
+fn log_inline_image_rejection(attachment: &TurnAttachment, rejection: &InlineImageRejection) {
+    match rejection {
+        InlineImageRejection::NotSafeImage { sniffed } => warn!(
+            path = %attachment.path,
+            display_name = %attachment.display_name,
+            claimed = %attachment.media_type,
+            sniffed,
+            "image attachment magic bytes did not match a safe raster format; projecting path reference only"
+        ),
+        InlineImageRejection::Oversized => warn!(
+            path = %attachment.path,
+            display_name = %attachment.display_name,
+            max_bytes = MAX_INLINE_IMAGE_BYTES,
+            "image attachment exceeds inline size cap; projecting path reference only"
+        ),
+        InlineImageRejection::Confined(err) => warn!(
+            path = %attachment.path,
+            display_name = %attachment.display_name,
+            error = %err,
+            "image attachment failed workspace confinement check; projecting path reference only"
+        ),
+        InlineImageRejection::Io(err) => warn!(
+            path = %attachment.path,
+            display_name = %attachment.display_name,
+            error = %err,
+            "failed to read image attachment for multimodal prompt; projecting path reference only"
+        ),
+        InlineImageRejection::OutsideAttachmentsDir
+        | InlineImageRejection::NotRegularOrMissing
+        | InlineImageRejection::Empty => {
+            let reason = match rejection {
+                InlineImageRejection::OutsideAttachmentsDir => {
+                    "image attachment path is outside workspace attachments directory; projecting path reference only"
+                }
+                InlineImageRejection::NotRegularOrMissing => {
+                    "image attachment is missing, a symlink, or not a regular file; projecting path reference only"
+                }
+                _ => "image attachment was empty; projecting path reference only",
+            };
+            warn!(path = %attachment.path, display_name = %attachment.display_name, "{reason}");
+        }
+    }
+}
+
 #[must_use]
 pub fn compose_turn_text(prompt: &str, prepared: &PreparedTurnAttachments) -> String {
-    if prepared.file_references.is_empty() {
+    compose_turn_text_from_references(prompt, &prepared.file_references)
+}
+
+#[must_use]
+pub fn compose_turn_text_from_references(prompt: &str, file_references: &[String]) -> String {
+    if file_references.is_empty() {
         return prompt.to_owned();
     }
     let header = format!(
         "Attached files available in your workspace:\n{}",
-        prepared.file_references.join("\n")
+        file_references.join("\n")
     );
     if prompt.trim().is_empty() {
         header
@@ -172,42 +210,73 @@ fn extract_attachment_file_name(cwd: &Path, raw_path: &str) -> Option<OsString> 
     Some(file_name.to_os_string())
 }
 
-async fn read_confined_inline_image(cwd: PathBuf, raw_path: String) -> InlineImageRead {
+async fn read_confined_inline_image(
+    cwd: PathBuf,
+    raw_path: String,
+) -> Result<EncodedImageAttachment, InlineImageRejection> {
     let Some(file_name) = extract_attachment_file_name(&cwd, &raw_path) else {
-        return InlineImageRead::OutsideAttachmentsDir;
+        return Err(InlineImageRejection::OutsideAttachmentsDir);
     };
     match task::spawn_blocking(move || read_confined_inline_image_sync(&cwd, &file_name)).await {
         Ok(outcome) => outcome,
-        Err(err) => InlineImageRead::Io(io::Error::other(err)),
+        Err(err) => Err(InlineImageRejection::Io(io::Error::other(err))),
     }
 }
 
-fn read_confined_inline_image_sync(cwd: &Path, file_name: &OsStr) -> InlineImageRead {
+async fn validate_confined_local_image(
+    cwd: PathBuf,
+    raw_path: String,
+) -> Result<LocalImageAttachment, InlineImageRejection> {
+    let Some(file_name) = extract_attachment_file_name(&cwd, &raw_path) else {
+        return Err(InlineImageRejection::OutsideAttachmentsDir);
+    };
+    match task::spawn_blocking(move || {
+        let validated = open_validated_inline_image_sync(&cwd, &file_name)?;
+        let resolved_path = cwd
+            .join(WORKSPACE_ATTACHMENTS_DIR)
+            .join(&file_name)
+            .to_string_lossy()
+            .into_owned();
+        Ok(LocalImageAttachment {
+            path: resolved_path,
+            media_type: validated.sniffed.to_owned(),
+        })
+    })
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => Err(InlineImageRejection::Io(io::Error::other(err))),
+    }
+}
+
+fn open_validated_inline_image_sync(
+    cwd: &Path,
+    file_name: &OsStr,
+) -> Result<ValidatedInlineImage, InlineImageRejection> {
     let workspace = match ConfinedDir::open_nofollow(cwd) {
         Ok(dir) => dir,
-        Err(ConfinedPathError::NotFound) => return InlineImageRead::NotRegularOrMissing,
-        Err(err) => return InlineImageRead::Confined(err),
+        Err(ConfinedPathError::NotFound) => return Err(InlineImageRejection::NotRegularOrMissing),
+        Err(err) => return Err(InlineImageRejection::Confined(err)),
     };
     let attachments_dir =
         match workspace.open_subdir_nofollow(OsStr::new(WORKSPACE_ATTACHMENTS_DIR)) {
             Ok(dir) => dir,
-            Err(ConfinedPathError::NotFound) => return InlineImageRead::NotRegularOrMissing,
-            Err(err) => return InlineImageRead::Confined(err),
+            Err(ConfinedPathError::NotFound) => {
+                return Err(InlineImageRejection::NotRegularOrMissing);
+            }
+            Err(err) => return Err(InlineImageRejection::Confined(err)),
         };
     let mut file = match attachments_dir.open_regular_file_nofollow(file_name) {
         Ok(Some(file)) => file,
-        Ok(None) => return InlineImageRead::NotRegularOrMissing,
-        Err(err) => return InlineImageRead::Io(err),
+        Ok(None) => return Err(InlineImageRejection::NotRegularOrMissing),
+        Err(err) => return Err(InlineImageRejection::Io(err)),
     };
-    let file_len = match file.metadata() {
-        Ok(meta) => meta.len(),
-        Err(err) => return InlineImageRead::Io(err),
-    };
+    let file_len = file.metadata().map_err(InlineImageRejection::Io)?.len();
     if file_len == 0 {
-        return InlineImageRead::Empty;
+        return Err(InlineImageRejection::Empty);
     }
     if file_len > MAX_INLINE_IMAGE_BYTES {
-        return InlineImageRead::Oversized;
+        return Err(InlineImageRejection::Oversized);
     }
 
     let mut header = [0_u8; SNIFF_HEADER_BYTES];
@@ -217,41 +286,53 @@ fn read_confined_inline_image_sync(cwd: &Path, file_name: &OsStr) -> InlineImage
             Ok(0) => break,
             Ok(read_now) => header_len += read_now,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => return InlineImageRead::Io(err),
+            Err(err) => return Err(InlineImageRejection::Io(err)),
         }
     }
     if header_len == 0 {
-        return InlineImageRead::Empty;
+        return Err(InlineImageRejection::Empty);
     }
 
     let name_str = file_name.to_str().unwrap_or("");
     let sniffed = sniff_attachment_media_type(name_str, &header[..header_len]);
     if !is_model_inline_image(sniffed) {
-        return InlineImageRead::NotSafeImage { sniffed };
+        return Err(InlineImageRejection::NotSafeImage { sniffed });
     }
 
+    Ok(ValidatedInlineImage {
+        file,
+        header,
+        header_len,
+        sniffed,
+    })
+}
+
+fn read_confined_inline_image_sync(
+    cwd: &Path,
+    file_name: &OsStr,
+) -> Result<EncodedImageAttachment, InlineImageRejection> {
+    let mut validated = open_validated_inline_image_sync(cwd, file_name)?;
     let mut encoder = EncoderStringWriter::new(&STANDARD);
-    if let Err(err) = encoder.write_all(&header[..header_len]) {
-        return InlineImageRead::Io(err);
-    }
-    let header_u64 = u64::try_from(header_len).unwrap_or(MAX_INLINE_IMAGE_BYTES);
+    encoder
+        .write_all(&validated.header[..validated.header_len])
+        .map_err(InlineImageRejection::Io)?;
+    let header_u64 = u64::try_from(validated.header_len).unwrap_or(MAX_INLINE_IMAGE_BYTES);
     let remaining_cap = MAX_INLINE_IMAGE_BYTES.saturating_sub(header_u64);
-    let mut bounded = Read::by_ref(&mut file).take(remaining_cap);
-    if let Err(err) = io::copy(&mut bounded, &mut encoder) {
-        return InlineImageRead::Io(err);
-    }
+    let mut bounded = Read::by_ref(&mut validated.file).take(remaining_cap);
+    let copied = io::copy(&mut bounded, &mut encoder).map_err(InlineImageRejection::Io)?;
+    debug_assert!(copied <= remaining_cap);
     let mut overflow_probe = [0_u8; 1];
     loop {
-        match file.read(&mut overflow_probe) {
+        match validated.file.read(&mut overflow_probe) {
             Ok(0) => break,
-            Ok(_) => return InlineImageRead::Oversized,
+            Ok(_) => return Err(InlineImageRejection::Oversized),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => return InlineImageRead::Io(err),
+            Err(err) => return Err(InlineImageRejection::Io(err)),
         }
     }
 
-    InlineImageRead::Encoded(EncodedImageAttachment {
-        media_type: sniffed.to_owned(),
+    Ok(EncodedImageAttachment {
+        media_type: validated.sniffed.to_owned(),
         data_base64: encoder.into_inner(),
     })
 }
@@ -266,7 +347,10 @@ mod tests {
     use beamshift_agent_protocol::TurnAttachment;
     use uuid::Uuid;
 
-    use super::{MAX_INLINE_IMAGE_BYTES, compose_turn_text, prepare_turn_attachments};
+    use super::{
+        MAX_INLINE_IMAGE_BYTES, compose_turn_text, compose_turn_text_from_references,
+        prepare_turn_attachments, prepare_turn_local_images,
+    };
 
     struct AttachmentTestWorkspace {
         cwd: PathBuf,
@@ -423,6 +507,16 @@ mod tests {
             assert!(text.contains(expected), "missing {expected} in {text}");
         }
         assert!(text.ends_with("\n\nLook at these"));
+
+        let local = prepare_turn_local_images(&ws.cwd, &mixed).await;
+        assert_eq!(local.images.len(), 1);
+        assert_eq!(local.images[0].media_type, "image/png");
+        assert_eq!(local.images[0].path, ws.png_att.path);
+        assert_eq!(local.file_references.len(), 9);
+        assert_eq!(
+            compose_turn_text_from_references("Look at these", &local.file_references),
+            text
+        );
         Ok(())
     }
 }

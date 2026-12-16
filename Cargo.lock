@@ -498,6 +498,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "beamshift-harness-codex"
+version = "0.1.0"
+dependencies = [
+ "beamshift-agent-protocol",
+ "beamshift-contracts",
+ "beamshift-harness",
+ "beamshift-registry",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "beamshift-harness-pi"
 version = "0.1.0"
 dependencies = [
@@ -520,6 +535,7 @@ dependencies = [
  "beamshift-harness",
  "beamshift-harness-agy",
  "beamshift-harness-cc",
+ "beamshift-harness-codex",
  "beamshift-harness-pi",
  "beamshift-registry",
  "beamshift-registry-build",

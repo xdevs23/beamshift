@@ -19,8 +19,8 @@ use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCat
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::schedule::{
     AUTO_PAUSE_FAILURE_THRESHOLD, MisfirePolicy, NewSchedule, OverlapPolicy, ScheduleAction,
-    ScheduleOutcome, ScheduleOutcomeKind, ScheduleOwner, SchedulePatch, ScheduleStatus,
-    ScheduleStatusChange, ScheduleStore, ScheduleTrigger,
+    ScheduleActionPatch, ScheduleOutcome, ScheduleOutcomeKind, ScheduleOwner, SchedulePatch,
+    ScheduleStatus, ScheduleStatusChange, ScheduleStore, ScheduleTrigger,
 };
 use beamshift_harness::HarnessLayerError;
 use beamshift_isolated_vm::VmToolchain;
@@ -1300,10 +1300,7 @@ async fn pending_wake_delivers_updated_prompt_and_label_after_schedule_edit()
             sched.id,
             &SchedulePatch {
                 label: FieldPatch::Set(String::from("Updated label")),
-                action: Some(ScheduleAction::WakeManagerConversation {
-                    conversation_id: conv_id,
-                    prompt: String::from("Updated prompt"),
-                }),
+                action: ScheduleActionPatch::UpdatePrompt(String::from("Updated prompt")),
                 ..SchedulePatch::default()
             },
         )?

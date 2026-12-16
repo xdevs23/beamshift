@@ -328,38 +328,15 @@ impl ManagerApiError {
 const fn selection_error_details(
     err: CatalogSelectionError,
 ) -> (StatusCode, &'static str, &'static str) {
-    match err {
-        CatalogSelectionError::CatalogUnavailable => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "catalog_unavailable",
-            "No manager models are available yet. Start a VM or refresh the model catalog.",
-        ),
-        CatalogSelectionError::UnknownHarness => (
-            StatusCode::BAD_REQUEST,
-            "unknown_harness",
-            "Unknown manager harness.",
-        ),
-        CatalogSelectionError::UnknownModel => (
-            StatusCode::BAD_REQUEST,
-            "unknown_model",
-            "Unknown manager model.",
-        ),
-        CatalogSelectionError::ModelHarnessMismatch => (
-            StatusCode::BAD_REQUEST,
-            "model_harness_mismatch",
-            "Selected model does not belong to the selected harness.",
-        ),
-        CatalogSelectionError::UnknownReasoningEffort => (
-            StatusCode::BAD_REQUEST,
-            "unknown_reasoning_effort",
-            "Unknown reasoning effort level.",
-        ),
-        CatalogSelectionError::UnsupportedReasoningEffort => (
-            StatusCode::BAD_REQUEST,
-            "unsupported_reasoning_effort",
-            "Selected model does not support the requested reasoning effort.",
-        ),
-    }
+    let status = match err {
+        CatalogSelectionError::CatalogUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        CatalogSelectionError::UnknownHarness
+        | CatalogSelectionError::UnknownModel
+        | CatalogSelectionError::ModelHarnessMismatch
+        | CatalogSelectionError::UnknownReasoningEffort
+        | CatalogSelectionError::UnsupportedReasoningEffort => StatusCode::BAD_REQUEST,
+    };
+    (status, err.api_code(), err.user_message())
 }
 
 pub async fn get_catalog(
@@ -1028,6 +1005,7 @@ async fn delete_project_conversation(
     }
 
     bus.push(ChangeTopic::Ledger);
+    bus.push(ChangeTopic::Schedules);
     Ok(())
 }
 
@@ -2445,6 +2423,7 @@ pub(super) mod delete_conversation_tests {
         pub(in crate::manager_api) store: Arc<SqliteStore>,
         pub(in crate::manager_api) harnesses: Arc<HarnessPolicy>,
         pub(in crate::manager_api) bus: Arc<ChangeHub>,
+        pub(in crate::manager_api) schedule_notify: Arc<tokio::sync::Notify>,
         pub(in crate::manager_api) agentd: Arc<AgentdBroker>,
         pub(in crate::manager_api) mcp_auth: Arc<McpTokenBroker>,
         pub(in crate::manager_api) pool: Arc<ManagerVmPool>,
@@ -2497,13 +2476,14 @@ pub(super) mod delete_conversation_tests {
                 shutdown: shutdown.clone(),
             }));
             let attachments = Arc::new(ManagerAttachmentStore::open_under_data_dir(&dir.path)?);
+            let schedule_notify = Arc::new(tokio::sync::Notify::new());
             let (runner, wake_rx) = ManagerRunner::new(
                 Arc::clone(&store),
                 Arc::clone(&harnesses),
                 Arc::clone(&bus),
                 Arc::clone(&agentd),
                 Arc::clone(&pool),
-                Arc::new(tokio::sync::Notify::new()),
+                Arc::clone(&schedule_notify),
                 shutdown.clone(),
             );
             Ok(Self {
@@ -2511,6 +2491,7 @@ pub(super) mod delete_conversation_tests {
                 store,
                 harnesses,
                 bus,
+                schedule_notify,
                 agentd,
                 mcp_auth,
                 pool,
@@ -2650,12 +2631,16 @@ pub(super) mod delete_conversation_tests {
         assert!(sibling_workspace.join("keep.txt").exists());
 
         let mut ledger_events = 0_usize;
+        let mut schedule_events = 0_usize;
         while let Ok(envelope) = bus_rx.try_recv() {
             if envelope.event.topic == ChangeTopic::Ledger {
                 ledger_events += 1;
+            } else if envelope.event.topic == ChangeTopic::Schedules {
+                schedule_events += 1;
             }
         }
         assert_eq!(ledger_events, 2);
+        assert_eq!(schedule_events, 1);
 
         fixture.finish().await;
         Ok(())

@@ -73,6 +73,7 @@ pub struct RevSignals {
     pub catalog: WriteSignal<u64>,
     pub hostdo: WriteSignal<u64>,
     pub voice: WriteSignal<u64>,
+    pub schedules: WriteSignal<u64>,
     pub terminal_sync: WriteSignal<u64>,
 }
 
@@ -647,6 +648,7 @@ impl RevSignals {
         bump_rev(self.catalog);
         bump_rev(self.hostdo);
         bump_rev(self.voice);
+        bump_rev(self.schedules);
     }
 
     fn bump_topic(self, topic: ChangeTopic) {
@@ -659,7 +661,8 @@ impl RevSignals {
             ChangeTopic::Catalog => bump_rev(self.catalog),
             ChangeTopic::Hostdo => bump_rev(self.hostdo),
             ChangeTopic::Voice => bump_rev(self.voice),
-            ChangeTopic::Schedules | ChangeTopic::Unknown => {}
+            ChangeTopic::Schedules => bump_rev(self.schedules),
+            ChangeTopic::Unknown => {}
         }
     }
 }

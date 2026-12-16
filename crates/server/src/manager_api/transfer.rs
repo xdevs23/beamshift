@@ -17,7 +17,7 @@ use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{Conversation, ConversationId, DemotedQueuedMessage, LedgerStore};
 use beamshift_core::project::ProjectId;
 use beamshift_store::SqliteStore;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task;
 use tracing::{error, warn};
 
@@ -50,6 +50,7 @@ pub(super) struct TransferRuntime<'a> {
     pub(super) manager_vms: &'a Arc<ManagerVmPool>,
     pub(super) manager_attachments: &'a Arc<ManagerAttachmentStore>,
     pub(super) bus: &'a ChangeHub,
+    pub(super) schedule_notify: &'a Notify,
     pub(super) project_lifecycle_lock: &'a Arc<Mutex<()>>,
 }
 
@@ -78,6 +79,7 @@ pub async fn transfer_conversation(
         manager_vms: &context.manager_vms,
         manager_attachments: &context.manager_attachments,
         bus: &context.bus,
+        schedule_notify: &context.schedule_notify,
         project_lifecycle_lock: &context.project_lifecycle_lock,
     };
     let request = TransferRequest {
@@ -193,6 +195,8 @@ async fn move_project_conversation_runtime(
     .await;
 
     runtime.bus.push(ChangeTopic::Ledger);
+    runtime.bus.push(ChangeTopic::Schedules);
+    runtime.schedule_notify.notify_one();
     Ok(TransferOutcome {
         status: StatusCode::OK,
         conversation: moved.conversation,

@@ -14,8 +14,9 @@ use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpSubject};
 use beamshift_core::schedule::{
     MisfirePolicy, MisfirePolicyParseError, NewSchedule, OverlapPolicy, OverlapPolicyParseError,
-    ScheduleAction, ScheduleFilter, ScheduleId, ScheduleOwner, ScheduleOwnerKind, SchedulePatch,
-    ScheduleStatus, ScheduleStatusChange, ScheduleStatusParseError, ScheduleStore,
+    ScheduleAction, ScheduleActionPatch, ScheduleFilter, ScheduleId, ScheduleOwner,
+    ScheduleOwnerKind, SchedulePatch, ScheduleStatus, ScheduleStatusChange,
+    ScheduleStatusParseError, ScheduleStore,
 };
 use serde_json::Value;
 
@@ -211,12 +212,10 @@ pub(super) async fn handle_schedule_update(
         .as_deref()
         .map(parse_status_change)
         .transpose()?;
-    let action = args
-        .prompt
-        .map(|prompt| ScheduleAction::WakeManagerConversation {
-            conversation_id,
-            prompt,
-        });
+    let action = args.prompt.map_or(
+        ScheduleActionPatch::Unchanged,
+        ScheduleActionPatch::UpdatePrompt,
+    );
     let patch = SchedulePatch {
         label: args.label.into_field_patch(),
         trigger: args.trigger.map(TriggerInput::into_domain),

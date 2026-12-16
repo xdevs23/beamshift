@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Query, Request, State};
+use axum::extract::{FromRef, Query, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, REFERRER_POLICY, SET_COOKIE,
 };
@@ -12,6 +12,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::ApiErrorResponse;
 use beamshift_core::auth::{AuthStore, SESSION_TTL_SECS, SecretToken};
+use beamshift_store::SqliteStore;
 use serde::Deserialize;
 use tokio::task;
 use tracing::error;
@@ -20,19 +21,34 @@ use crate::routes::{self, ServerContext};
 
 const SESSION_COOKIE_NAME: &str = "beamshift_session";
 
+#[derive(Clone)]
+pub struct BrowserAuthState {
+    pub store: Arc<SqliteStore>,
+    pub tls_enabled: bool,
+}
+
+impl FromRef<Arc<ServerContext>> for BrowserAuthState {
+    fn from_ref(context: &Arc<ServerContext>) -> Self {
+        Self {
+            store: Arc::clone(&context.store),
+            tls_enabled: context.tls_enabled,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RedeemQuery {
     pub token: Option<String>,
 }
 
 pub async fn require_browser_auth(
-    State(context): State<Arc<ServerContext>>,
+    State(state): State<BrowserAuthState>,
     request: Request,
     next: Next,
 ) -> Response {
     let cookie_token = extract_session_cookie(request.headers());
     let authenticated = if let Some(token) = cookie_token {
-        let store = Arc::clone(&context.store);
+        let store = Arc::clone(&state.store);
         match task::spawn_blocking(move || store.is_valid_session(&token)).await {
             Ok(Ok(valid)) => valid,
             Ok(Err(err)) => {
@@ -53,7 +69,7 @@ pub async fn require_browser_auth(
     }
 
     if routes::is_browser_page_path(request.uri().path()) {
-        locked_page_response(&context, false)
+        locked_page_response(state.tls_enabled, false)
     } else {
         unauthorized_json_response()
     }
@@ -65,7 +81,7 @@ pub async fn redeem(
     Query(query): Query<RedeemQuery>,
 ) -> Response {
     let Some(raw_token) = query.token.filter(|value| !value.is_empty()) else {
-        return locked_page_response(&context, true);
+        return locked_page_response(context.tls_enabled, true);
     };
 
     let token = SecretToken::new(raw_token);
@@ -75,14 +91,14 @@ pub async fn redeem(
 
     let grant = match outcome {
         Ok(Ok(Some(grant))) => grant,
-        Ok(Ok(None)) => return locked_page_response(&context, true),
+        Ok(Ok(None)) => return locked_page_response(context.tls_enabled, true),
         Ok(Err(err)) => {
             error!(%err, "failed to redeem authorization token");
-            return locked_page_response(&context, true);
+            return locked_page_response(context.tls_enabled, true);
         }
         Err(_) => {
             error!("authorization redeem task failed");
-            return locked_page_response(&context, true);
+            return locked_page_response(context.tls_enabled, true);
         }
     };
 
@@ -278,8 +294,8 @@ fn authorize_command(tls_enabled: bool) -> &'static str {
     }
 }
 
-fn locked_page_response(context: &ServerContext, invalid_link: bool) -> Response {
-    let authorize_command = authorize_command(context.tls_enabled);
+fn locked_page_response(tls_enabled: bool, invalid_link: bool) -> Response {
+    let authorize_command = authorize_command(tls_enabled);
     let notice = if invalid_link {
         r#"<div class="notice">That sign-in link is invalid, expired, or was already used. Generate a fresh link and open it again.</div>"#
     } else {

@@ -8,19 +8,20 @@ use beamshift_contracts::{
     CreateBoardDraftRequest, CreateDirectoryRequest, CreateDirectoryResponse,
     CreateFileShareLinkRequest, CreateManagerConversationRequest,
     CreateManagerConversationResponse, CreateMilestoneDependencyRequest, CreateMilestoneRequest,
-    CreateProjectRequest, CreateTaskCommentRequest, CreateTaskRelationRequest, CreateTaskRequest,
-    CreateTaskSnippetRequest, CreateWorktreeRequest, DashboardSnapshot, DecideBoardDraftRequest,
-    DecideHostCommandRequest, FileShareLinkResponse, ForkManagerContinuationRequest,
-    ForkManagerConversationResponse, FsBrowseResponse, HarnessConsentResponse, HarnessId,
-    HealthStatus, HostCommandRecord, HostCommandSnapshotRecord, ManagerCatalogResponse,
-    ManagerConversationResponse, ManagerConversationSettingsDto, MilestoneDependencyRecord,
-    MilestoneRecord, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
-    ProjectWorktreeRecord, ResolveTaskRequestRequest, SendManagerMessageRequest,
-    SendManagerMessageResponse, SetHarnessConsentRequest, StopManagerConversationResponse,
-    StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
-    TaskRequestRecord, TaskSnippetRecord, TransferManagerConversationRequest,
-    TransferManagerConversationResponse, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
-    UpdateProjectRequest, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
+    CreateProjectRequest, CreateScheduleRequest, CreateTaskCommentRequest,
+    CreateTaskRelationRequest, CreateTaskRequest, CreateTaskSnippetRequest, CreateWorktreeRequest,
+    DashboardSnapshot, DecideBoardDraftRequest, DecideHostCommandRequest, FileShareLinkResponse,
+    ForkManagerContinuationRequest, ForkManagerConversationResponse, FsBrowseResponse,
+    HarnessConsentResponse, HarnessId, HealthStatus, HostCommandRecord, HostCommandSnapshotRecord,
+    ManagerCatalogResponse, ManagerConversationResponse, ManagerConversationSettingsDto,
+    MilestoneDependencyRecord, MilestoneRecord, OpenScratchTabRequest, OpenTabRequest,
+    OpenTabResponse, ProjectRecord, ProjectWorktreeRecord, ResolveTaskRequestRequest, ScheduleDto,
+    ScheduleListResponse, SendManagerMessageRequest, SendManagerMessageResponse,
+    SetHarnessConsentRequest, StopManagerConversationResponse, StopVmResponse, TabSummary,
+    TaskCommentRecord, TaskRecord, TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord,
+    TransferManagerConversationRequest, TransferManagerConversationResponse,
+    UpdateManagerSettingsRequest, UpdateMilestoneRequest, UpdateProjectRequest,
+    UpdateScheduleRequest, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
 };
 use http::StatusCode;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -540,6 +541,36 @@ pub fn project_file_url(project_id: &str, relative_path: &str) -> String {
 
 pub fn draft_content_url(draft_id: i64) -> String {
     format!("/api/drafts/{draft_id}/content")
+}
+
+pub async fn list_project_schedules(
+    project_id: &str,
+) -> Result<ScheduleListResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/schedules");
+    get_json(&url).await
+}
+
+pub async fn create_project_schedule(
+    project_id: &str,
+    request: &CreateScheduleRequest,
+) -> Result<ScheduleDto, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/schedules");
+    receive_json("POST", &url, request).await
+}
+
+pub async fn update_schedule(
+    schedule_id: i64,
+    request: &UpdateScheduleRequest,
+) -> Result<ScheduleDto, ClientApiError> {
+    let url = format!("/api/schedules/{schedule_id}");
+    receive_json("PATCH", &url, request).await
+}
+
+pub async fn delete_schedule(schedule_id: i64) -> Result<(), ClientApiError> {
+    let url = format!("/api/schedules/{schedule_id}");
+    send_json::<()>("DELETE", &url, None).await
 }
 
 async fn receive_json<B: Serialize, R: DeserializeOwned>(

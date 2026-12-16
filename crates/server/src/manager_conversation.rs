@@ -18,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
-    CatalogSelectionError, config_block, filter_allowed_models, resolve_config, validate_selection,
+    CatalogSelectionError, ConversationConfig, config_block, filter_allowed_models, resolve_config,
+    validate_selection,
 };
 
 pub(crate) const MAX_CAS_ATTEMPTS: usize = 8;
@@ -173,10 +174,10 @@ pub(crate) fn validate_selection_override(
     .map_err(ConversationServiceError::InvalidSelection)
 }
 
-pub(crate) fn resolve_initial_config_block(
+pub(crate) fn resolve_initial_config(
     catalog: &AllowedCatalog<'_>,
     selection: &SelectionOverride,
-) -> Result<NewBlock, ConversationServiceError> {
+) -> Result<ConversationConfig, ConversationServiceError> {
     validate_selection_override(catalog, selection)?;
     let initial_config = resolve_config(
         catalog.harnesses,
@@ -188,7 +189,30 @@ pub(crate) fn resolve_initial_config_block(
     )
     .map_err(ConversationServiceError::InvalidSelection)?;
     ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &initial_config.harness)?;
-    Ok(config_block(initial_config))
+    Ok(initial_config)
+}
+
+pub(crate) fn resolve_initial_config_block(
+    catalog: &AllowedCatalog<'_>,
+    selection: &SelectionOverride,
+) -> Result<NewBlock, ConversationServiceError> {
+    resolve_initial_config(catalog, selection).map(config_block)
+}
+
+pub(crate) fn resolve_project_conversation_config(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    project_id: &ProjectId,
+    selection: &SelectionOverride,
+) -> Result<ConversationConfig, ConversationServiceError> {
+    ensure_project_exists(store, project_id)?;
+    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
+    let catalog = AllowedCatalog {
+        harnesses,
+        allowed: &allowed,
+        models: &models,
+    };
+    resolve_initial_config(&catalog, selection)
 }
 
 pub(crate) fn prepare_project_conversation_config(
@@ -197,14 +221,7 @@ pub(crate) fn prepare_project_conversation_config(
     project_id: &ProjectId,
     selection: &SelectionOverride,
 ) -> Result<NewBlock, ConversationServiceError> {
-    ensure_project_exists(store, project_id)?;
-    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
-    let catalog = AllowedCatalog {
-        harnesses,
-        allowed: &allowed,
-        models: &models,
-    };
-    resolve_initial_config_block(&catalog, selection)
+    resolve_project_conversation_config(store, harnesses, project_id, selection).map(config_block)
 }
 
 pub(crate) fn commit_create_conversation(

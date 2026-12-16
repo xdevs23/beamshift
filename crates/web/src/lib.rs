@@ -149,6 +149,7 @@ fn App() -> impl IntoView {
     let (catalog_rev, set_catalog_rev) = signal(1_u64);
     let (hostdo_rev, set_hostdo_rev) = signal(1_u64);
     let (voice_rev, set_voice_rev) = signal(1_u64);
+    let (schedules_rev, set_schedules_rev) = signal(1_u64);
     let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
     let (projects, set_projects) = signal(Vec::<ProjectRecord>::new());
     let (projects_loaded, set_projects_loaded) = signal(false);
@@ -180,6 +181,7 @@ fn App() -> impl IntoView {
             catalog: set_catalog_rev,
             hostdo: set_hostdo_rev,
             voice: set_voice_rev,
+            schedules: set_schedules_rev,
             terminal_sync: set_terminal_sync_rev,
         },
     ));
@@ -607,6 +609,7 @@ fn App() -> impl IntoView {
         board,
         ledger_rev,
         catalog_rev,
+        schedules_rev,
         terminal_sync_rev,
         theme,
         host_commands,
@@ -678,6 +681,7 @@ struct WorkspaceStageDeps {
     board: ReadSignal<Option<BoardSnapshot>>,
     ledger_rev: ReadSignal<u64>,
     catalog_rev: ReadSignal<u64>,
+    schedules_rev: ReadSignal<u64>,
     terminal_sync_rev: ReadSignal<u64>,
     theme: ReadSignal<ThemeMode>,
     host_commands: HostCommandsCtx,
@@ -728,6 +732,7 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
                         active_project=deps.active_project
                         ledger_rev=deps.ledger_rev
                         catalog_rev=deps.catalog_rev
+                        schedules_rev=deps.schedules_rev
                         set_url_state=deps.set_url_state
                         show_toast=deps.show_toast
                         voice_model=deps.voice.model

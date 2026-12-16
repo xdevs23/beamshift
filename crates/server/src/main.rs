@@ -51,6 +51,7 @@ mod opening_tabs;
 mod private_files;
 mod routes;
 mod scheduler;
+mod schedules_api;
 mod scratch;
 mod scratch_cleanup;
 mod staged_attachment_store;

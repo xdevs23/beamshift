@@ -14,8 +14,8 @@ use crate::schedule::enums::{
 };
 use crate::schedule::error::InvalidScheduleRunId;
 
-pub const MIN_RECURRING_INTERVAL_SECS: u64 = 60;
-pub const DEFAULT_VM_TIMEZONE: &str = "UTC";
+pub use beamshift_contracts::{DEFAULT_VM_TIMEZONE, MIN_RECURRING_INTERVAL_SECS};
+
 pub const AUTO_PAUSE_FAILURE_THRESHOLD: u32 = 5;
 pub const MAX_ACTIVE_SCHEDULES_PER_CONVERSATION: usize = 16;
 
@@ -211,10 +211,17 @@ pub enum ScheduleStatusChange {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ScheduleActionPatch {
+    #[default]
+    Unchanged,
+    UpdatePrompt(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SchedulePatch {
     pub label: FieldPatch<String>,
     pub trigger: Option<ScheduleTrigger>,
-    pub action: Option<ScheduleAction>,
+    pub action: ScheduleActionPatch,
     pub misfire_policy: Option<MisfirePolicy>,
     pub overlap_policy: Option<OverlapPolicy>,
     pub max_fires: FieldPatch<u32>,

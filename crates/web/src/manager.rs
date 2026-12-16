@@ -7,8 +7,10 @@ mod dictate;
 mod exploration;
 mod new_chat;
 mod pickers;
+mod schedules;
 mod spine;
 mod thread_switcher;
+mod time_format;
 mod tool_view;
 mod transfer_modal;
 
@@ -50,6 +52,7 @@ use crate::manager::new_chat::{
     merge_failed_send_draft, migrate_new_chat_draft_storage, plan_materialization_completion,
     plan_unmounted_send_persistence, should_materialize_on_blur,
 };
+use crate::manager::schedules::SchedulesControlCtx;
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
 use crate::manager::thread_switcher::ThreadSwitcherBar;
 use crate::manager::transfer_modal::{
@@ -158,6 +161,7 @@ struct ResetTargets {
     attachments: StagedAttachmentController,
     open_popover: RwSignal<ComposerPopover>,
     thread_menu_open: RwSignal<bool>,
+    schedules_menu_open: RwSignal<bool>,
     transfer_modal_conv_id: RwSignal<Option<i64>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
@@ -178,6 +182,7 @@ struct ActionCtx {
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
     thread_menu_open: RwSignal<bool>,
+    schedules_menu_open: RwSignal<bool>,
     transfer_modal_conv_id: RwSignal<Option<i64>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
@@ -284,7 +289,6 @@ impl ActionCtx {
             stopping,
             deleting_active: conversation_busy,
         };
-        let consent = use_context::<HarnessConsentCtx>();
         let ctx = Self {
             project_root,
             thread,
@@ -296,6 +300,7 @@ impl ActionCtx {
             thread_target,
             thread_epoch,
             thread_menu_open: RwSignal::new(false),
+            schedules_menu_open: RwSignal::new(false),
             transfer_modal_conv_id: RwSignal::new(None),
             quote_popover: RwSignal::new(None),
             pinned_to_bottom: RwSignal::new(true),
@@ -312,7 +317,7 @@ impl ActionCtx {
             set_catalog_load_seq,
             set_catalog_refreshing,
             set_local_refresh,
-            consent,
+            consent: use_context::<HarnessConsentCtx>(),
             show_toast,
         };
         ctx.wire_effects(
@@ -341,6 +346,7 @@ impl ActionCtx {
             attachments: self.composer.attachments,
             open_popover: self.composer.open_popover,
             thread_menu_open: self.thread_menu_open,
+            schedules_menu_open: self.schedules_menu_open,
             transfer_modal_conv_id: self.transfer_modal_conv_id,
             quote_popover: self.quote_popover,
             pinned_to_bottom: self.pinned_to_bottom,
@@ -398,6 +404,22 @@ impl ActionCtx {
             join_in_flight_materialization(self, &initial_pid);
         }
     }
+
+    fn build_schedules_ctx(&self, schedules_rev: ReadSignal<u64>) -> SchedulesControlCtx {
+        let thread_menu_open = self.thread_menu_open;
+        let schedules_menu_open = self.schedules_menu_open;
+        SchedulesControlCtx {
+            project_id: self.thread.project_id,
+            active_conversation: self.thread.active_conversation,
+            catalog: self.composer.catalog,
+            schedules_rev,
+            open: schedules_menu_open,
+            on_open_toggle: Callback::new(move |()| {
+                thread_menu_open.set(false);
+                schedules_menu_open.update(|open| *open = !*open);
+            }),
+        }
+    }
 }
 
 #[component]
@@ -406,6 +428,7 @@ pub fn ManagerChatView(
     active_project: Memo<Option<ProjectRecord>>,
     ledger_rev: ReadSignal<u64>,
     catalog_rev: ReadSignal<u64>,
+    schedules_rev: ReadSignal<u64>,
     set_url_state: WriteSignal<UrlState>,
     show_toast: Callback<(String, bool)>,
     voice_model: VoiceModelStatus,
@@ -459,31 +482,33 @@ pub fn ManagerChatView(
         on_transferred,
     };
 
+    let schedules_ctx = ctx.build_schedules_ctx(schedules_rev);
+
     view! {
         <div
             class="flex-1 min-h-0 flex flex-col pt-20 max-md:pt-16 min-w-0"
             on:click=move |_| {
                 ctx.composer.open_popover.set(ComposerPopover::None);
                 ctx.thread_menu_open.set(false);
+                ctx.schedules_menu_open.set(false);
                 ctx.spine_ui.fork_menu_block.set(None);
                 if !has_active_prose_selection() {
                     ctx.quote_popover.set(None);
                 }
             }
         >
-            <Show when=move || !ctx.thread.conversations.with(Vec::is_empty)>
-                <ThreadSwitcherBar
-                    conversations=ctx.thread.conversations
-                    active_conversation=ctx.thread.active_conversation
-                    menu_open=ctx.thread_menu_open
-                    deleting_conversation_id=deleting_conversation_id
-                    transferring_conversation_id=transferring_conversation_id
-                    on_select=on_select_conversation
-                    on_new_chat=on_new_chat
-                    on_transfer=on_open_transfer
-                    on_delete=on_delete_conversation
-                />
-            </Show>
+            <ThreadSwitcherBar
+                conversations=ctx.thread.conversations
+                active_conversation=ctx.thread.active_conversation
+                menu_open=ctx.thread_menu_open
+                schedules=schedules_ctx
+                deleting_conversation_id=deleting_conversation_id
+                transferring_conversation_id=transferring_conversation_id
+                on_select=on_select_conversation
+                on_new_chat=on_new_chat
+                on_transfer=on_open_transfer
+                on_delete=on_delete_conversation
+            />
             <ScrollableThreadPane
                 active_project=active_project
                 thread=ctx.thread
@@ -773,6 +798,7 @@ fn setup_project_reset(ctx: &ActionCtx, dictation: ManagerDictation, targets: &R
             targets.attachments.reset_for_project_switch(&pid);
             targets.open_popover.set(ComposerPopover::None);
             targets.thread_menu_open.set(false);
+            targets.schedules_menu_open.set(false);
             targets.transfer_modal_conv_id.set(None);
             targets.quote_popover.set(None);
             targets.pinned_to_bottom.set(true);

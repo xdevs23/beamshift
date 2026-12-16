@@ -22,8 +22,8 @@ pub use eval::{
 pub use model::{
     AUTO_PAUSE_FAILURE_THRESHOLD, ClaimDueResult, ClaimedSchedule, DEFAULT_VM_TIMEZONE,
     MAX_ACTIVE_SCHEDULES_PER_CONVERSATION, MIN_RECURRING_INTERVAL_SECS, NewSchedule,
-    NextFireResolution, RecordOutcomeResult, Schedule, ScheduleAction, ScheduleFilter, ScheduleId,
-    ScheduleOutcome, ScheduleOwner, SchedulePatch, ScheduleRunId, ScheduleStatusChange,
-    ScheduleTrigger, ScheduleUpdate,
+    NextFireResolution, RecordOutcomeResult, Schedule, ScheduleAction, ScheduleActionPatch,
+    ScheduleFilter, ScheduleId, ScheduleOutcome, ScheduleOwner, SchedulePatch, ScheduleRunId,
+    ScheduleStatusChange, ScheduleTrigger, ScheduleUpdate,
 };
 pub use store::ScheduleStore;

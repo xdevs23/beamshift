@@ -6,6 +6,7 @@ mod dashboard;
 mod harness;
 mod harness_consent;
 mod manager;
+mod schedules;
 
 use std::fmt;
 use std::str::FromStr;
@@ -39,6 +40,13 @@ pub use manager::{
     SendManagerMessageResponse, StopManagerConversationResponse,
     TransferManagerConversationRequest, TransferManagerConversationResponse,
     UpdateManagerSettingsRequest, first_non_empty_line,
+};
+pub use schedules::{
+    CreateScheduleActionRequest, CreateScheduleRequest, CreateScheduleTriggerRequest,
+    DEFAULT_VM_TIMEZONE, MIN_RECURRING_INTERVAL_SECS, MisfirePolicyWire, OverlapPolicyWire,
+    ScheduleActionWire, ScheduleDto, ScheduleListResponse, ScheduleOutcomeDto,
+    ScheduleOutcomeKindWire, ScheduleOwnerWire, ScheduleStatusChangeWire, ScheduleStatusWire,
+    ScheduleTriggerWire, UpdateScheduleRequest,
 };
 
 // Product contract: bumped whenever wire messages change incompatibly between server and web client.

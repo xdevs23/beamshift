@@ -4,10 +4,10 @@ use beamshift_core::board::FieldPatch;
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::{
-    MAX_ACTIVE_SCHEDULES_PER_CONVERSATION, NewSchedule, Schedule, ScheduleFilter, ScheduleId,
-    ScheduleOwner, ScheduleOwnerKind, SchedulePatch, ScheduleStatus, ScheduleStatusChange,
-    ScheduleTrigger, ScheduleUpdate, ScheduleValidationError, compute_initial_next_fire,
-    validate_schedule_action, validate_trigger,
+    MAX_ACTIVE_SCHEDULES_PER_CONVERSATION, NewSchedule, Schedule, ScheduleAction,
+    ScheduleActionPatch, ScheduleFilter, ScheduleId, ScheduleOwner, ScheduleOwnerKind,
+    SchedulePatch, ScheduleStatus, ScheduleStatusChange, ScheduleTrigger, ScheduleUpdate,
+    ScheduleValidationError, compute_initial_next_fire, validate_schedule_action, validate_trigger,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -123,10 +123,7 @@ pub(crate) fn apply_schedule_patch(
         .clone()
         .unwrap_or_else(|| current.trigger.clone());
     let trigger_changed = trigger != current.trigger;
-    let action = patch
-        .action
-        .clone()
-        .unwrap_or_else(|| current.action.clone());
+    let action = resolve_patched_action(&current.action, &patch.action);
     let misfire_policy = patch.misfire_policy.unwrap_or(current.misfire_policy);
     let overlap_policy = patch.overlap_policy.unwrap_or(current.overlap_policy);
     let max_fires = match patch.max_fires {
@@ -138,7 +135,7 @@ pub(crate) fn apply_schedule_patch(
         return Err(ScheduleStoreError::from(ScheduleValidationError::ZeroMaxFires).into());
     }
     validate_schedule_action(&current.owner, &action).map_err(ScheduleStoreError::from)?;
-    if patch.action.is_some() {
+    if !matches!(patch.action, ScheduleActionPatch::Unchanged) {
         ensure_owner_exists(tx, &current.owner)?;
     }
 
@@ -475,4 +472,31 @@ pub(crate) fn normalize_optional_text(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
+}
+
+fn resolve_patched_action(current: &ScheduleAction, patch: &ScheduleActionPatch) -> ScheduleAction {
+    match patch {
+        ScheduleActionPatch::Unchanged => current.clone(),
+        ScheduleActionPatch::UpdatePrompt(next_prompt) => match current {
+            ScheduleAction::WakeManagerConversation {
+                conversation_id, ..
+            } => ScheduleAction::WakeManagerConversation {
+                conversation_id: *conversation_id,
+                prompt: next_prompt.clone(),
+            },
+            ScheduleAction::StartManagerConversation {
+                project_id,
+                harness,
+                model,
+                reasoning_effort,
+                ..
+            } => ScheduleAction::StartManagerConversation {
+                project_id: project_id.clone(),
+                prompt: next_prompt.clone(),
+                harness: harness.clone(),
+                model: model.clone(),
+                reasoning_effort: *reasoning_effort,
+            },
+        },
+    }
 }

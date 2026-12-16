@@ -1158,7 +1158,7 @@ impl ModelSections {
     }
 }
 
-fn is_harness_locked_in_picker(
+pub(in crate::manager) fn is_harness_locked_in_picker(
     nonfree: bool,
     catalog_allowed: bool,
     harness_id: &HarnessId,

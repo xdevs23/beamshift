@@ -10,13 +10,14 @@ use crate::icons::{
     IconMessageSquare, IconPlus, IconTrash,
 };
 use crate::manager::pickers::attach_window_escape;
+use crate::manager::schedules::{SchedulesControl, SchedulesControlCtx};
 use crate::styles::{BTN_DANGER, POP_SHEET};
 
-fn focus_button_ref(button_ref: &NodeRef<Button>) {
+pub(super) fn focus_button_ref(button_ref: &NodeRef<Button>) {
     if let Some(el) = button_ref.try_get_untracked().flatten() {
         let html_el: &HtmlElement = el.as_ref();
         if let Err(err) = html_el.focus() {
-            web_sys::console::warn_2(&"thread switcher focus failed".into(), &err);
+            web_sys::console::warn_2(&"button focus failed".into(), &err);
         }
     }
 }
@@ -26,6 +27,7 @@ pub(super) fn ThreadSwitcherBar(
     conversations: Memo<Vec<ManagerConversationDto>>,
     active_conversation: Memo<Option<ManagerConversationDto>>,
     menu_open: RwSignal<bool>,
+    schedules: SchedulesControlCtx,
     deleting_conversation_id: Memo<Option<i64>>,
     transferring_conversation_id: Memo<Option<i64>>,
     on_select: Callback<i64>,
@@ -34,6 +36,7 @@ pub(super) fn ThreadSwitcherBar(
     on_delete: Callback<i64>,
 ) -> impl IntoView {
     let trigger_ref = NodeRef::<Button>::new();
+    let has_conversations = Memo::new(move |_| !conversations.with(Vec::is_empty));
 
     view! {
         <div
@@ -54,61 +57,73 @@ pub(super) fn ThreadSwitcherBar(
                 }}
             </span>
             <div class="relative inline-flex items-center min-w-0">
-                <button
-                    node_ref=trigger_ref
-                    data-thread-switcher-trigger="true"
-                    type="button"
-                    aria-haspopup="dialog"
-                    aria-expanded=move || if menu_open.get() { "true" } else { "false" }
-                    class="h-7 px-2.5 rounded-[8px] bg-surface/80 hover:bg-surface-hi shadow-[inset_0_0_0_1px_var(--border)] inline-flex items-center gap-1.5 text-[12px] font-medium text-text hover:text-text-strong cursor-pointer transition-colors min-w-0"
-                    on:click=move |_| menu_open.update(|open| *open = !*open)
-                >
-                    <IconMessageSquare class="!w-3.5 !h-3.5 text-text-muted flex-none" />
-                    <span class="truncate">
-                        {move || match active_conversation.get() {
-                            Some(conv) => format!("Chat #{}", conv.id),
-                            None => String::from("New chat"),
+                <Show when=move || has_conversations.get()>
+                    <button
+                        node_ref=trigger_ref
+                        data-thread-switcher-trigger="true"
+                        type="button"
+                        aria-haspopup="dialog"
+                        aria-expanded=move || if menu_open.get() { "true" } else { "false" }
+                        class="h-7 px-2.5 rounded-[8px] bg-surface/80 hover:bg-surface-hi shadow-[inset_0_0_0_1px_var(--border)] inline-flex items-center gap-1.5 text-[12px] font-medium text-text hover:text-text-strong cursor-pointer transition-colors min-w-0"
+                        on:click=move |_| {
+                            schedules.open.set(false);
+                            menu_open.update(|open| *open = !*open);
+                        }
+                    >
+                        <IconMessageSquare class="!w-3.5 !h-3.5 text-text-muted flex-none" />
+                        <span class="truncate">
+                            {move || match active_conversation.get() {
+                                Some(conv) => format!("Chat #{}", conv.id),
+                                None => String::from("New chat"),
+                            }}
+                        </span>
+                        {move || {
+                            active_conversation
+                                .get()
+                                .and_then(|conv| conv.parent_id)
+                                .map(|parent_id| {
+                                    view! {
+                                        <span class="h-[18px] px-1.5 rounded-[5px] bg-hover text-[11px] font-mono text-text-muted inline-flex items-center gap-1 flex-none">
+                                            <IconGitFork class="!w-2.5 !h-2.5" />
+                                            <span>{format!("#{parent_id}")}</span>
+                                        </span>
+                                    }
+                                })
                         }}
-                    </span>
-                    {move || {
-                        active_conversation
-                            .get()
-                            .and_then(|conv| conv.parent_id)
-                            .map(|parent_id| {
-                                view! {
-                                    <span class="h-[18px] px-1.5 rounded-[5px] bg-hover text-[11px] font-mono text-text-muted inline-flex items-center gap-1 flex-none">
-                                        <IconGitFork class="!w-2.5 !h-2.5" />
-                                        <span>{format!("#{parent_id}")}</span>
-                                    </span>
-                                }
-                            })
-                    }}
-                    <IconChevronDown class="!w-3 !h-3 text-text-muted flex-none" />
-                </button>
+                        <IconChevronDown class="!w-3 !h-3 text-text-muted flex-none" />
+                    </button>
 
-                <Show when=move || menu_open.get()>
-                    <ThreadSwitcherMenu
-                        conversations=conversations
-                        active_conversation=active_conversation
-                        menu_open=menu_open
-                        trigger_ref=trigger_ref
-                        deleting_conversation_id=deleting_conversation_id
-                        transferring_conversation_id=transferring_conversation_id
-                        on_select=on_select
-                        on_transfer=on_transfer
-                        on_delete=on_delete
-                    />
+                    <Show when=move || menu_open.get()>
+                        <ThreadSwitcherMenu
+                            conversations=conversations
+                            active_conversation=active_conversation
+                            menu_open=menu_open
+                            trigger_ref=trigger_ref
+                            deleting_conversation_id=deleting_conversation_id
+                            transferring_conversation_id=transferring_conversation_id
+                            on_select=on_select
+                            on_transfer=on_transfer
+                            on_delete=on_delete
+                        />
+                    </Show>
                 </Show>
             </div>
 
-            <button
-                type="button"
-                class="h-7 px-2.5 rounded-[8px] bg-surface/80 hover:bg-surface-hi shadow-[inset_0_0_0_1px_var(--border)] inline-flex items-center gap-1.5 text-[12px] font-medium text-text-muted hover:text-text-strong cursor-pointer transition-colors flex-none"
-                on:click=move |_| on_new_chat.run(())
-            >
-                <IconPlus class="!w-3 !h-3 [stroke-width:2]" />
-                <span>"New chat"</span>
-            </button>
+            <div class="inline-flex items-center gap-1.5 flex-none">
+                <SchedulesControl ctx=schedules />
+                <button
+                    type="button"
+                    class="h-7 px-2.5 rounded-[8px] bg-surface/80 hover:bg-surface-hi shadow-[inset_0_0_0_1px_var(--border)] inline-flex items-center gap-1.5 text-[12px] font-medium text-text-muted hover:text-text-strong cursor-pointer transition-colors flex-none"
+                    on:click=move |_| {
+                        schedules.open.set(false);
+                        menu_open.set(false);
+                        on_new_chat.run(());
+                    }
+                >
+                    <IconPlus class="!w-3 !h-3 [stroke-width:2]" />
+                    <span>"New chat"</span>
+                </button>
+            </div>
         </div>
     }
 }

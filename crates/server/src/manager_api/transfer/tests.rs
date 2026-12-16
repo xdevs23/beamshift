@@ -106,6 +106,7 @@ async fn run_fixture_transfer(
         manager_vms: &fixture.pool,
         manager_attachments: &fixture.attachments,
         bus: &fixture.bus,
+        schedule_notify: &fixture.schedule_notify,
         project_lifecycle_lock: &lifecycle_lock,
     };
     transfer_project_conversation(
@@ -155,18 +156,59 @@ async fn start_turn_until_launching(
     Ok(loop_handle)
 }
 
+fn assert_exact_topics(
+    bus_rx: &mut mpsc::Receiver<
+        beamshift_ledger::bus::PushEnvelope<beamshift_core::change::ChangeSignal>,
+    >,
+    expected: &[ChangeTopic],
+) -> Result<(), DeleteTestError> {
+    for expected_topic in expected {
+        let Ok(envelope) = bus_rx.try_recv() else {
+            return Err(DeleteTestError::BusClosed);
+        };
+        assert_eq!(envelope.event.topic, *expected_topic);
+    }
+    assert!(bus_rx.try_recv().is_err());
+    Ok(())
+}
+
 fn assert_exact_ledger_signals(
     bus_rx: &mut mpsc::Receiver<
         beamshift_ledger::bus::PushEnvelope<beamshift_core::change::ChangeSignal>,
     >,
     expected_count: usize,
 ) -> Result<(), DeleteTestError> {
-    for _ in 0..expected_count {
-        let envelope = bus_rx.try_recv().map_err(|_| DeleteTestError::BusClosed)?;
-        assert_eq!(envelope.event.topic, ChangeTopic::Ledger);
-    }
-    assert!(bus_rx.try_recv().is_err());
-    Ok(())
+    let expected = vec![ChangeTopic::Ledger; expected_count];
+    assert_exact_topics(bus_rx, &expected)
+}
+
+fn stage_queued_followups_and_files(
+    fixture: &TestManagerFixture,
+    conv_id: ConversationId,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), DeleteTestError> {
+    let queued_ids = fixture.store.append_blocks(
+        conv_id,
+        &[
+            NewBlock::hidden(BlockPayload::QueuedUserMessage {
+                content: String::from("queued followup 1"),
+                attachments: vec![beamshift_core::attachment::StoredAttachment {
+                    storage_name: String::from("spec.txt"),
+                    display_name: String::from("spec.txt"),
+                    media_type: String::from("text/plain"),
+                    size_bytes: 15,
+                }],
+            }),
+            queued_block("queued followup 2"),
+        ],
+    )?;
+    assert_eq!(queued_ids.len(), 2);
+
+    let attachments_dir = fixture.pool.workspace_dir(conv_id).join("attachments");
+    let session_dir = fixture.pool.session_dir(conv_id);
+    fs::create_dir_all(&attachments_dir)?;
+    fs::write(attachments_dir.join("spec.txt"), "keep attachment")?;
+    fs::write(session_dir.join("state.json"), "{}")?;
+    Ok((attachments_dir, session_dir))
 }
 
 #[tokio::test]
@@ -193,31 +235,13 @@ async fn move_conversation_stops_active_turn_demotes_queue_keeps_attachments_and
     )?;
     assert_eq!(ids.len(), 1);
     let loop_handle = start_turn_until_launching(&mut fixture, conv.id).await?;
-    let queued_ids = fixture.store.append_blocks(
-        conv.id,
-        &[
-            NewBlock::hidden(BlockPayload::QueuedUserMessage {
-                content: String::from("queued followup 1"),
-                attachments: vec![beamshift_core::attachment::StoredAttachment {
-                    storage_name: String::from("spec.txt"),
-                    display_name: String::from("spec.txt"),
-                    media_type: String::from("text/plain"),
-                    size_bytes: 15,
-                }],
-            }),
-            queued_block("queued followup 2"),
-        ],
-    )?;
-    assert_eq!(queued_ids.len(), 2);
-
-    let attachments_dir = fixture.pool.workspace_dir(conv.id).join("attachments");
-    let session_dir = fixture.pool.session_dir(conv.id);
-    fs::create_dir_all(&attachments_dir)?;
-    fs::write(attachments_dir.join("spec.txt"), "keep attachment")?;
-    fs::write(session_dir.join("state.json"), "{}")?;
+    let (attachments_dir, session_dir) = stage_queued_followups_and_files(&fixture, conv.id)?;
 
     let (mut transfer_rx, transfer_attach) = fixture.bus.attach(None);
     assert_eq!(transfer_attach, AttachOutcome::Replayed { count: 0 });
+    let mut schedule_notified = Box::pin(Arc::clone(&fixture.schedule_notify).notified_owned());
+    let pre_armed = schedule_notified.as_mut().enable();
+    assert!(!pre_armed);
     let outcome = run_fixture_transfer(
         &fixture,
         source_project,
@@ -269,7 +293,16 @@ async fn move_conversation_stops_active_turn_demotes_queue_keeps_attachments_and
         outcome.conversation.inherited_block_count,
         last_block.id.as_i64()
     );
-    assert_exact_ledger_signals(&mut transfer_rx, 3)?;
+    assert_exact_topics(
+        &mut transfer_rx,
+        &[
+            ChangeTopic::Ledger,
+            ChangeTopic::Ledger,
+            ChangeTopic::Ledger,
+            ChangeTopic::Schedules,
+        ],
+    )?;
+    schedule_notified.await;
 
     fixture.finish().await;
     loop_handle.await?;
@@ -331,13 +364,14 @@ async fn move_conversation_aborts_without_mutating_db_when_vm_eviction_fails()
         memory_samples: mem_rx,
         shutdown: shutdown.clone(),
     }));
+    let schedule_notify = Arc::new(tokio::sync::Notify::new());
     let (runner, wake_rx) = ManagerRunner::new(
         Arc::clone(&store),
         Arc::clone(&harnesses),
         Arc::clone(&bus),
         Arc::clone(&agentd),
         Arc::clone(&pool),
-        Arc::new(tokio::sync::Notify::new()),
+        Arc::clone(&schedule_notify),
         shutdown.clone(),
     );
 
@@ -349,6 +383,7 @@ async fn move_conversation_aborts_without_mutating_db_when_vm_eviction_fails()
         manager_vms: &pool,
         manager_attachments: &attachments,
         bus: &bus,
+        schedule_notify: &schedule_notify,
         project_lifecycle_lock: &lifecycle_lock,
     };
     let outcome = transfer_project_conversation(

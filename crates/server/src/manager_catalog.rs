@@ -42,6 +42,36 @@ pub enum CatalogSelectionError {
     UnsupportedReasoningEffort,
 }
 
+impl CatalogSelectionError {
+    #[must_use]
+    pub const fn api_code(self) -> &'static str {
+        match self {
+            Self::CatalogUnavailable => "catalog_unavailable",
+            Self::UnknownHarness => "unknown_harness",
+            Self::UnknownModel => "unknown_model",
+            Self::ModelHarnessMismatch => "model_harness_mismatch",
+            Self::UnknownReasoningEffort => "unknown_reasoning_effort",
+            Self::UnsupportedReasoningEffort => "unsupported_reasoning_effort",
+        }
+    }
+
+    #[must_use]
+    pub const fn user_message(self) -> &'static str {
+        match self {
+            Self::CatalogUnavailable => {
+                "No manager models are available yet. Start a VM or refresh the model catalog."
+            }
+            Self::UnknownHarness => "Unknown manager harness.",
+            Self::UnknownModel => "Unknown manager model.",
+            Self::ModelHarnessMismatch => "Selected model does not belong to the selected harness.",
+            Self::UnknownReasoningEffort => "Unknown reasoning effort level.",
+            Self::UnsupportedReasoningEffort => {
+                "Selected model does not support the requested reasoning effort."
+            }
+        }
+    }
+}
+
 impl fmt::Display for CatalogSelectionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {

@@ -26,6 +26,7 @@ use crate::manager::COPY_FEEDBACK_MS;
 use crate::manager::attachments::manager_conversation_attachments_base_url;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
 use crate::manager::exploration::ExplorationGroupRow;
+use crate::manager::time_format::{UtcSecondsFormat, format_timestamp_utc};
 use crate::manager::tool_view::{
     ExpandKey, MilestoneToolRow, ShimmerPace, ToolExecution, ToolRunStatus, ToolStableId,
     is_expanded, spine_item_class, toggle_expand, working_spine_dot_node,
@@ -522,7 +523,7 @@ fn ScheduledWakeDivider(
         .filter(|text| !text.is_empty())
         .map_or_else(|| String::from("Scheduled wake"), str::to_owned);
     let schedule_ref = schedule_id.map(|id| format!("#{id}"));
-    let fired_label = format_scheduled_wake_time(fired_at);
+    let fired_label = format_timestamp_utc(fired_at, UtcSecondsFormat::Always);
     let has_prompt = !prompt.trim().is_empty();
     let aria_label = match (&schedule_ref, &fired_label) {
         (Some(id_ref), Some(time_text)) => format!("{title} ({id_ref}) at {time_text}"),
@@ -539,13 +540,13 @@ fn ScheduledWakeDivider(
         >
             <div class="w-full flex items-center gap-3 min-w-0 select-none">
                 <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
-                <span class="inline-flex items-center gap-1.5 max-w-full min-w-0 px-2.5 py-1 rounded-full bg-well/80 shadow-[inset_0_0_0_1px_var(--border)] text-[11.5px] leading-[1.3] text-text-muted">
-                    <IconClock class="!w-3 !h-3 text-text-muted/80 flex-none" />
-                    <span class="font-medium text-text truncate min-w-0">
+                <span class="inline-flex items-center gap-1.5 max-w-full min-w-0 px-2.5 py-1 rounded-full bg-info-bg/75 shadow-[inset_0_0_0_1px_var(--info-ring)] text-[11.5px] leading-[1.3] text-text-muted">
+                    <IconClock class="!w-3 !h-3 text-info flex-none" />
+                    <span class="font-medium text-text-strong truncate min-w-0">
                         {title}
                     </span>
                     {schedule_ref.map(|id_ref| view! {
-                        <span class="font-mono tabular-nums text-text-muted/80 flex-none">
+                        <span class="font-mono tabular-nums text-info flex-none">
                             {id_ref}
                         </span>
                     })}
@@ -559,35 +560,12 @@ fn ScheduledWakeDivider(
                 <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
             </div>
             {has_prompt.then(|| view! {
-                <div class="w-full max-w-[640px] px-3.5 py-2.5 rounded-[12px] bg-well/60 shadow-[inset_0_0_0_1px_var(--border)] text-[13px] leading-[1.55] text-text whitespace-pre-wrap break-words">
+                <div class="w-full max-w-[640px] px-3.5 py-2.5 rounded-[12px] bg-well/65 border-l-2 border-info shadow-[inset_0_0_0_1px_var(--border)] text-[13px] leading-[1.55] text-text whitespace-pre-wrap break-words">
                     {prompt}
                 </div>
             })}
         </div>
     }
-}
-
-const MILLIS_PER_SECOND: i64 = 1_000;
-const JS_DATE_MAX_MILLIS: i64 = 8_640_000_000_000_000;
-const SECONDS_CHUNK: i64 = 1_000_000;
-
-fn scheduled_wake_seconds_as_js_millis(fired_at_ms: i64) -> Option<f64> {
-    if !(-JS_DATE_MAX_MILLIS..=JS_DATE_MAX_MILLIS).contains(&fired_at_ms) {
-        return None;
-    }
-    let secs = fired_at_ms.div_euclid(MILLIS_PER_SECOND);
-    let hi = i32::try_from(secs.div_euclid(SECONDS_CHUNK)).ok()?;
-    let lo = i32::try_from(secs.rem_euclid(SECONDS_CHUNK)).ok()?;
-    Some((f64::from(hi) * 1_000_000.0 + f64::from(lo)) * 1_000.0)
-}
-
-fn format_scheduled_wake_time(fired_at_ms: i64) -> Option<String> {
-    let millis_f64 = scheduled_wake_seconds_as_js_millis(fired_at_ms)?;
-    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(millis_f64));
-    date.to_iso_string().as_string().map(|iso| {
-        let base = iso.trim_end_matches(".000Z").replace('T', " ");
-        format!("{base} UTC")
-    })
 }
 
 fn format_compaction_reason<F>(reason: &ManagerCompactionReason, harness_name: F) -> Option<String>
@@ -2662,45 +2640,5 @@ mod tests {
         assert_eq!(*fired_at, 1_765_827_758_000);
         assert!(matches!(turns[2], TurnItem::Assistant { .. }));
         Ok(())
-    }
-
-    #[test]
-    fn scheduled_wake_seconds_as_js_millis_handles_pre_1970_post_2106_and_bounds() {
-        use super::{JS_DATE_MAX_MILLIS, scheduled_wake_seconds_as_js_millis};
-
-        assert_eq!(
-            scheduled_wake_seconds_as_js_millis(0).map(f64::to_bits),
-            Some(0.0_f64.to_bits())
-        );
-        assert_eq!(
-            scheduled_wake_seconds_as_js_millis(1_765_831_358_789).map(f64::to_bits),
-            Some(1_765_831_358_000.0_f64.to_bits())
-        );
-        assert_eq!(
-            scheduled_wake_seconds_as_js_millis(5_000_000_000_456).map(f64::to_bits),
-            Some(5_000_000_000_000.0_f64.to_bits())
-        );
-        assert_eq!(
-            scheduled_wake_seconds_as_js_millis(-1_500).map(f64::to_bits),
-            Some((-2_000.0_f64).to_bits())
-        );
-        assert_eq!(
-            scheduled_wake_seconds_as_js_millis(JS_DATE_MAX_MILLIS).map(f64::to_bits),
-            Some(8_640_000_000_000_000.0_f64.to_bits())
-        );
-        assert_eq!(
-            scheduled_wake_seconds_as_js_millis(-JS_DATE_MAX_MILLIS).map(f64::to_bits),
-            Some((-8_640_000_000_000_000.0_f64).to_bits())
-        );
-        assert_eq!(
-            scheduled_wake_seconds_as_js_millis(JS_DATE_MAX_MILLIS + 1),
-            None
-        );
-        assert_eq!(
-            scheduled_wake_seconds_as_js_millis(-JS_DATE_MAX_MILLIS - 1),
-            None
-        );
-        assert_eq!(scheduled_wake_seconds_as_js_millis(i64::MAX), None);
-        assert_eq!(scheduled_wake_seconds_as_js_millis(i64::MIN), None);
     }
 }

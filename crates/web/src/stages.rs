@@ -30,6 +30,7 @@ pub fn ManagerStage(
     active_project: Memo<Option<ProjectRecord>>,
     ledger_rev: ReadSignal<u64>,
     catalog_rev: ReadSignal<u64>,
+    schedules_rev: ReadSignal<u64>,
     set_url_state: WriteSignal<UrlState>,
     show_toast: Callback<(String, bool)>,
     voice_model: VoiceModelStatus,
@@ -86,6 +87,7 @@ pub fn ManagerStage(
                     active_project=active_project
                     ledger_rev=ledger_rev
                     catalog_rev=catalog_rev
+                    schedules_rev=schedules_rev
                     set_url_state=set_url_state
                     show_toast=show_toast
                     voice_model=voice_model

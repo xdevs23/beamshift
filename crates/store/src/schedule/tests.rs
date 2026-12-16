@@ -13,9 +13,9 @@ use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectS
 use beamshift_core::schedule::{
     AUTO_PAUSE_FAILURE_THRESHOLD, DEFAULT_VM_TIMEZONE, MAX_ACTIVE_SCHEDULES_PER_CONVERSATION,
     MisfirePolicy, NewSchedule, OverlapPolicy, RecordOutcomeResult, ScheduleAction,
-    ScheduleActionKind, ScheduleFilter, ScheduleId, ScheduleOutcome, ScheduleOutcomeKind,
-    ScheduleOwner, ScheduleOwnerKind, SchedulePatch, ScheduleRunId, ScheduleStatus,
-    ScheduleStatusChange, ScheduleStore, ScheduleTrigger, ScheduleValidationError,
+    ScheduleActionKind, ScheduleActionPatch, ScheduleFilter, ScheduleId, ScheduleOutcome,
+    ScheduleOutcomeKind, ScheduleOwner, ScheduleOwnerKind, SchedulePatch, ScheduleRunId,
+    ScheduleStatus, ScheduleStatusChange, ScheduleStore, ScheduleTrigger, ScheduleValidationError,
 };
 use beamshift_core::store::{Database, SchemaVersion};
 use beamshift_core::{HarnessId, InvalidHarnessId};
@@ -1168,5 +1168,84 @@ fn schedule_noop_updates_skip_write_and_preserve_updated_at() -> Result<(), Sche
         .ok_or(ScheduleTestError::MissingSchedule)?;
     assert!(!noop_pause.changed);
     assert_eq!(noop_pause.schedule.updated_at, pinned_updated_at);
+    Ok(())
+}
+
+#[test]
+fn update_prompt_patch_preserves_action_variant_and_rejects_blank() -> Result<(), ScheduleTestError>
+{
+    let dir = TempDirGuard::new("beamshift-schedule-prompt-patch")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-prompt")?;
+    let conv = store.create_conversation(&project_id)?;
+
+    let wake = store.create_schedule(&wake_schedule_input(
+        &project_id,
+        conv.id,
+        ScheduleTrigger::Interval { every_secs: 60 },
+        MisfirePolicy::FireOnce,
+    ))?;
+    let updated_wake = expect_changed_update(store.update_schedule(
+        wake.id,
+        &SchedulePatch {
+            action: ScheduleActionPatch::UpdatePrompt(String::from("New wake prompt")),
+            ..SchedulePatch::default()
+        },
+    )?)?;
+    assert_eq!(
+        updated_wake.action,
+        ScheduleAction::WakeManagerConversation {
+            conversation_id: conv.id,
+            prompt: String::from("New wake prompt"),
+        }
+    );
+
+    let harness = HarnessId::parse("pi")?;
+    let start = store.create_schedule(&NewSchedule {
+        owner: ScheduleOwner::Project(project_id.clone()),
+        label: Some(String::from("Daily")),
+        trigger: ScheduleTrigger::Interval { every_secs: 120 },
+        action: ScheduleAction::StartManagerConversation {
+            project_id: project_id.clone(),
+            prompt: String::from("Initial project prompt"),
+            harness: Some(harness.clone()),
+            model: Some(String::from("pi-pro")),
+            reasoning_effort: Some(ReasoningEffort::High),
+        },
+        misfire_policy: MisfirePolicy::Skip,
+        overlap_policy: OverlapPolicy::Coalesce,
+        max_fires: None,
+    })?;
+    let updated_start = expect_changed_update(store.update_schedule(
+        start.id,
+        &SchedulePatch {
+            action: ScheduleActionPatch::UpdatePrompt(String::from("Refined project prompt")),
+            ..SchedulePatch::default()
+        },
+    )?)?;
+    assert_eq!(
+        updated_start.action,
+        ScheduleAction::StartManagerConversation {
+            project_id,
+            prompt: String::from("Refined project prompt"),
+            harness: Some(harness),
+            model: Some(String::from("pi-pro")),
+            reasoning_effort: Some(ReasoningEffort::High),
+        }
+    );
+
+    let blank_err = store.update_schedule(
+        start.id,
+        &SchedulePatch {
+            action: ScheduleActionPatch::UpdatePrompt(String::from("   ")),
+            ..SchedulePatch::default()
+        },
+    );
+    assert!(matches!(
+        blank_err,
+        Err(StoreError::Schedule(ScheduleStoreError::Validation(
+            ScheduleValidationError::BlankPrompt
+        )))
+    ));
     Ok(())
 }

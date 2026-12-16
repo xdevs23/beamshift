@@ -56,6 +56,7 @@ use crate::manager_vm::ManagerVmPool;
 use crate::mcp_auth::McpTokenBroker;
 use crate::mcp_server;
 use crate::opening_tabs::OpeningTabs;
+use crate::schedules_api;
 use crate::scratch_cleanup::ScratchCleanup;
 use crate::term_ws;
 use crate::vm_files::{self, VmFileBroker};
@@ -148,6 +149,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/api/files/share", post(file_share::create_file_share_link))
         .merge(board_routes())
         .merge(manager_routes())
+        .merge(schedules_api::routes())
         .route(
             "/api/harnesses/consent",
             get(harness_consent_api::list_consents),

@@ -19,6 +19,8 @@ use crate::markdown::{render_inline_markdown, safe_project_file_href};
 const SHIMMER_FAST_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-shimmer-fast";
 const SHIMMER_CALM_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_20%,var(--text-strong)_50%,var(--text-muted)_80%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-shimmer-calm";
 const SPINE_LIVE_RING_CLASS: &str = "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-live-bg shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--live)_34%,transparent)] flex-none";
+const WORKING_DOT_MIN_PX: f64 = 8.0;
+const WORKING_DOT_MAX_PX: f64 = 18.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShimmerPace {
@@ -613,10 +615,18 @@ fn milestone_node_icon(is_error: bool) -> AnyView {
     }
 }
 
+fn working_dot_scale(progress_bps: Option<u16>) -> f64 {
+    let bps = progress_bps
+        .unwrap_or(0)
+        .min(ManagerRunStatusDto::MAX_PROGRESS_BPS);
+    let progress = f64::from(bps) / f64::from(ManagerRunStatusDto::MAX_PROGRESS_BPS);
+    (WORKING_DOT_MIN_PX + progress * (WORKING_DOT_MAX_PX - WORKING_DOT_MIN_PX)) / WORKING_DOT_MAX_PX
+}
+
 pub fn running_spine_dot_node() -> impl IntoView {
     view! {
         <span class=SPINE_LIVE_RING_CLASS aria-hidden="true">
-            <span class="w-[7px] h-[7px] rounded-full bg-live motion-safe:animate-live-pulse"></span>
+            <span class="w-[8px] h-[8px] rounded-full bg-live motion-safe:animate-live-pulse"></span>
         </span>
     }
 }
@@ -625,14 +635,7 @@ pub fn working_spine_dot_node(
     progress_bps: Memo<Option<u16>>,
     label: Memo<String>,
 ) -> impl IntoView {
-    let dot_size = move || {
-        let bps = progress_bps
-            .get()
-            .unwrap_or(0)
-            .min(ManagerRunStatusDto::MAX_PROGRESS_BPS);
-        let px = 7.0 + (f64::from(bps) / f64::from(ManagerRunStatusDto::MAX_PROGRESS_BPS)) * 11.0;
-        format!("{px:.2}px")
-    };
+    let dot_transform = move || format!("scale({:.4})", working_dot_scale(progress_bps.get()));
     view! {
         <span
             class=SPINE_LIVE_RING_CLASS
@@ -644,9 +647,8 @@ pub fn working_spine_dot_node(
             aria-hidden=move || progress_bps.get().is_none().then_some("true")
         >
             <span
-                class="rounded-full bg-live transition-[width,height] duration-300 ease-out motion-reduce:transition-none motion-safe:animate-live-pulse"
-                style:width=dot_size
-                style:height=dot_size
+                class="w-[18px] h-[18px] rounded-full bg-live origin-center transition-transform duration-300 ease-out motion-reduce:transition-none motion-safe:animate-live-pulse"
+                style:transform=dot_transform
             ></span>
         </span>
     }
@@ -676,11 +678,11 @@ pub fn pretty_json(raw: &str) -> String {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use beamshift_contracts::{DraftKindWire, ManagerToolKind};
+    use beamshift_contracts::{DraftKindWire, ManagerRunStatusDto, ManagerToolKind};
 
     use super::{
         ShimmerPace, ToolExecution, ToolRunStatus, draft_card_href, draft_card_subtitle,
-        milestone_classes, running_shimmer_pace,
+        milestone_classes, running_shimmer_pace, working_dot_scale,
     };
 
     pub(in crate::manager) fn sample_tool(
@@ -883,5 +885,19 @@ pub(super) mod tests {
             draft_card_subtitle(None, Some(148)),
             "Draft · attached to #148"
         );
+    }
+
+    #[test]
+    fn working_dot_scale_interpolates_from_min_to_full_and_clamps() {
+        let eps = 1e-12;
+        assert!((working_dot_scale(None) - (8.0 / 18.0)).abs() < eps);
+        assert!((working_dot_scale(Some(0)) - (8.0 / 18.0)).abs() < eps);
+        assert!(
+            (working_dot_scale(Some(ManagerRunStatusDto::MAX_PROGRESS_BPS / 2)) - (13.0 / 18.0))
+                .abs()
+                < eps
+        );
+        assert!((working_dot_scale(Some(ManagerRunStatusDto::MAX_PROGRESS_BPS)) - 1.0).abs() < eps);
+        assert!((working_dot_scale(Some(u16::MAX)) - 1.0).abs() < eps);
     }
 }

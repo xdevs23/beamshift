@@ -175,6 +175,7 @@ pub(super) fn apply_materialized_conversation_to_snapshot(
             resp.queued_parked_by_stop = false;
             resp.settings = settings;
             resp.is_running = false;
+            resp.has_background_work = false;
             resp.run_status = None;
         }
         None => {
@@ -187,6 +188,7 @@ pub(super) fn apply_materialized_conversation_to_snapshot(
                 queued_parked_by_stop: false,
                 settings,
                 is_running: false,
+                has_background_work: false,
                 run_status: None,
             });
         }
@@ -963,6 +965,7 @@ mod tests {
             queued_parked_by_stop: false,
             settings: None,
             is_running: true,
+            has_background_work: true,
             run_status: None,
         });
         append_conversation_to_snapshot(&mut snapshot, sample_conversation(77));
@@ -970,12 +973,14 @@ mod tests {
             resp.active_conversation.as_ref().map(|c| c.id) == Some(10)
                 && resp.conversations.iter().any(|c| c.id == 77)
                 && resp.is_running
+                && resp.has_background_work
         }));
         apply_materialized_conversation_to_snapshot(&mut snapshot, sample_conversation(77), None);
         assert!(snapshot.as_ref().is_some_and(|resp| {
             resp.active_conversation.as_ref().map(|c| c.id) == Some(77)
                 && resp.conversations.iter().filter(|c| c.id == 77).count() == 1
                 && !resp.is_running
+                && !resp.has_background_work
         }));
     }
 }

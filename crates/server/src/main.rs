@@ -114,7 +114,7 @@ use guest_credentials::GuestCredentials;
 use harness_policy::HarnessPolicy;
 use local_attachments::LocalAttachmentStore;
 use manager_attachments::ManagerAttachmentStore;
-use manager_runner::{ManagerRunner, ManagerRunnerConfig};
+use manager_runner::{ManagerRunner, ManagerRunnerConfig, NoBackgroundWork};
 use manager_vm::{CatalogRefreshError, ManagerVmPool, ManagerVmPoolConfig};
 use mcp_auth::{McpTokenBroker, load_or_create_signing_key};
 use opening_tabs::OpeningTabs;
@@ -658,6 +658,7 @@ async fn start_manager_runtime(
         board_notify: Arc::clone(board_notify),
         shutdown: shutdown.clone(),
     });
+    runner.register_background_work(Arc::new(NoBackgroundWork));
     pool.reconcile_startup().await;
     if shutdown.is_cancelled() {
         return Ok(None);

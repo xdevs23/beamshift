@@ -33,7 +33,8 @@ use crate::clock::current_unix_millis;
 use crate::dashboard::HostMemorySample;
 use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
 use crate::harness_policy::test_support::test_harness_policy;
-use crate::manager_runner::{ManagerRunner, ManagerRunnerConfig};
+use crate::manager_runner::liveness_tests::FakeBackgroundWork;
+use crate::manager_runner::{BackgroundWorkController, ManagerRunner, ManagerRunnerConfig};
 use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
 use crate::mcp_auth::{McpAuthError, McpTokenBroker, load_or_create_signing_key};
 
@@ -170,6 +171,12 @@ struct NotifierFixture {
 
 impl NotifierFixture {
     async fn new(prefix: &str) -> Result<Self, BoardNotifierTestError> {
+        let fixture = Self::new_latched(prefix).await?;
+        fixture.runner.unlatch();
+        Ok(fixture)
+    }
+
+    async fn new_latched(prefix: &str) -> Result<Self, BoardNotifierTestError> {
         let dir = TempDirGuard::new(prefix)?;
         let store = Arc::new(SqliteStore::open(&dir.path)?);
         let harnesses = test_harness_policy()?;
@@ -422,7 +429,7 @@ async fn comment_while_running_is_deferred_until_idle_notification()
 
     fx.runner.wake(conv.id);
     assert_eq!(fx.recv_wake().await?, conv.id);
-    assert!(fx.runner.is_running(conv.id));
+    assert!(fx.runner.is_turn_running(conv.id));
 
     fx.spawn_notifier();
     fx.post_user_comment(task_id, "Posted mid-turn")?;
@@ -437,7 +444,7 @@ async fn comment_while_running_is_deferred_until_idle_notification()
     assert!(fx.store.list_blocks(conv.id)?.is_empty());
 
     fx.runner.forget_conversation(conv.id);
-    assert!(!fx.runner.is_running(conv.id));
+    assert!(!fx.runner.is_turn_running(conv.id));
     fx.board_notify.notify_one();
 
     let woken = fx.recv_wake().await?;
@@ -625,6 +632,79 @@ async fn burst_over_fifty_events_advances_to_latest_cursor_without_double_delive
     assert!(markdown.contains(&format!(
         "5 more board change(s) up to cursor #{latest_cursor}; call board_get_changes(after_cursor:"
     )));
+
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn background_work_does_not_block_board_notification_wake()
+-> Result<(), BoardNotifierTestError> {
+    let mut fx = NotifierFixture::new("bn-bg-work").await?;
+    let background = Arc::new(FakeBackgroundWork::default());
+    fx.runner
+        .register_background_work(Arc::clone(&background) as Arc<dyn BackgroundWorkController>);
+    let (project_id, task_id) = fx.create_project_and_task("proj-bg", "Background job")?;
+    let conv = fx.store.create_conversation(&project_id)?;
+
+    background.set_active(conv.id, true);
+    assert!(fx.runner.has_background_work(conv.id));
+    assert!(!fx.runner.is_turn_running(conv.id));
+
+    fx.spawn_notifier();
+    fx.post_user_comment(task_id, "Update while subagent active")?;
+    fx.bus.push(ChangeTopic::Board);
+
+    let woken = fx.recv_wake().await?;
+    assert_eq!(woken, conv.id);
+    let blocks = fx.store.list_blocks(conv.id)?;
+    assert_eq!(blocks.len(), 1);
+    let BlockPayload::BoardNotification { markdown, .. } = &blocks[0].payload else {
+        return Err(BoardNotifierTestError::UnexpectedBlock(
+            "expected BoardNotification block while background work active",
+        ));
+    };
+    assert!(markdown.contains("Update while subagent active"));
+
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn latched_runner_skips_board_notification_delivery() -> Result<(), BoardNotifierTestError> {
+    let mut fx = NotifierFixture::new_latched("bn-latched").await?;
+    let (project_id, task_id) = fx.create_project_and_task("proj-latched", "Latched")?;
+    let conv = fx.store.create_conversation(&project_id)?;
+    let initial_cursor = conv.board_notifications_cursor;
+
+    let notifier = BoardNotifier::new(BoardNotifierConfig {
+        store: Arc::clone(&fx.store),
+        manager_runner: Arc::clone(&fx.runner),
+        bus: Arc::clone(&fx.bus),
+        board_notify: Arc::clone(&fx.board_notify),
+        shutdown: fx.shutdown.clone(),
+        debounce: Duration::ZERO,
+    });
+
+    fx.post_user_comment(task_id, "Comment while latched")?;
+    notifier.deliver_for_conversation(conv.id).await;
+
+    let still_latched = fx
+        .store
+        .get_conversation(conv.id)?
+        .ok_or(BoardNotifierTestError::MissingConversation(conv.id))?;
+    assert_eq!(still_latched.board_notifications_cursor, initial_cursor);
+    assert!(fx.store.list_blocks(conv.id)?.is_empty());
+    assert!(fx.wake_rx.try_recv().is_err());
+
+    fx.runner.unlatch();
+    notifier.deliver_for_conversation(conv.id).await;
+
+    assert_eq!(fx.recv_wake().await?, conv.id);
+    let updated = fx
+        .store
+        .get_conversation(conv.id)?
+        .ok_or(BoardNotifierTestError::MissingConversation(conv.id))?;
+    assert!(updated.board_notifications_cursor > initial_cursor);
+    assert_eq!(fx.store.list_blocks(conv.id)?.len(), 1);
 
     fx.finish().await
 }

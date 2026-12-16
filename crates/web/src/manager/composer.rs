@@ -36,6 +36,18 @@ pub enum ComposerPopover {
     Effort,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ComposerActivity {
+    pub turn_running: bool,
+    pub background_work: bool,
+}
+
+impl ComposerActivity {
+    pub const fn is_active(self) -> bool {
+        self.turn_running || self.background_work
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct ComposerSignals {
     pub catalog: ReadSignal<Option<ManagerCatalogResponse>>,
@@ -49,7 +61,7 @@ pub struct ComposerSignals {
     pub quotes: RwSignal<Vec<String>>,
     pub attachments: StagedAttachmentController,
     pub open_popover: RwSignal<ComposerPopover>,
-    pub is_running: Memo<bool>,
+    pub activity: Memo<ComposerActivity>,
     pub sending: Memo<bool>,
     pub stopping: ReadSignal<bool>,
     pub deleting_active: Memo<bool>,
@@ -322,7 +334,7 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
                     textarea_ref=textarea_ref
                 />
                 <ComposerRightBar
-                    is_running=signals.is_running
+                    activity=signals.activity
                     has_payload=has_payload
                     has_model=has_model
                     send_block=send_block
@@ -1016,7 +1028,7 @@ fn EffortTriggerButton(
 
 #[component]
 fn ComposerRightBar(
-    is_running: Memo<bool>,
+    activity: Memo<ComposerActivity>,
     has_payload: Memo<bool>,
     has_model: Memo<bool>,
     send_block: Memo<Option<&'static str>>,
@@ -1026,46 +1038,50 @@ fn ComposerRightBar(
     on_send: Callback<()>,
     on_stop: Callback<()>,
 ) -> impl IntoView {
+    let stop_label = move || {
+        if activity.get().turn_running {
+            "Stop response"
+        } else {
+            "Stop background work"
+        }
+    };
+
     view! {
-        <div class="flex items-center flex-none">
-            <Show
-                when=move || is_running.get()
-                fallback=move || {
-                    view! {
-                        <button
-                            type="button"
-                            disabled=move || {
-                                !has_payload.get()
-                                    || !has_model.get()
-                                    || sending.get()
-                                    || send_block.get().is_some()
-                                    || deleting_active.get()
-                            }
-                            aria-label=move || send_block.get().unwrap_or("Send message")
-                            title=move || send_block.get().unwrap_or("Send message")
-                            class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] hover:bg-surface-hi disabled:bg-hover disabled:text-text-muted disabled:shadow-none disabled:opacity-55 flex-none cursor-pointer disabled:cursor-default transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-                            on:mousedown=move |event| event.prevent_default()
-                            on:click=move |_| on_send.run(())
-                        >
-                            <Show
-                                when=move || sending.get()
-                                fallback=|| view! { <IconSendHorizontal class="!w-3.5 !h-3.5" /> }
-                            >
-                                <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" />
-                            </Show>
-                        </button>
-                    }
-                }
-            >
+        <div class="flex items-center gap-1.5 flex-none">
+            <Show when=move || activity.get().is_active()>
                 <button
                     type="button"
                     disabled=move || stopping.get() || deleting_active.get()
-                    aria-label="Stop response"
-                    title="Stop response"
+                    aria-label=stop_label
+                    title=stop_label
                     class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] hover:bg-danger-bg hover:text-danger-text hover:shadow-[inset_0_0_0_1px_var(--danger-ring)] disabled:opacity-50 disabled:cursor-default flex-none cursor-pointer transition-colors"
                     on:click=move |_| on_stop.run(())
                 >
                     <IconStop class="!w-3 !h-3 fill-current" />
+                </button>
+            </Show>
+            <Show when=move || !activity.get().turn_running>
+                <button
+                    type="button"
+                    disabled=move || {
+                        !has_payload.get()
+                            || !has_model.get()
+                            || sending.get()
+                            || send_block.get().is_some()
+                            || deleting_active.get()
+                    }
+                    aria-label=move || send_block.get().unwrap_or("Send message")
+                    title=move || send_block.get().unwrap_or("Send message")
+                    class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] hover:bg-surface-hi disabled:bg-hover disabled:text-text-muted disabled:shadow-none disabled:opacity-55 flex-none cursor-pointer disabled:cursor-default transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                    on:mousedown=move |event| event.prevent_default()
+                    on:click=move |_| on_send.run(())
+                >
+                    <Show
+                        when=move || sending.get()
+                        fallback=|| view! { <IconSendHorizontal class="!w-3.5 !h-3.5" /> }
+                    >
+                        <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" />
+                    </Show>
                 </button>
             </Show>
         </div>

@@ -38,7 +38,8 @@ use crate::dashboard::HostMemorySample;
 use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
 use crate::harness_policy::test_support::test_harness_policy;
 use crate::harness_policy::{ConsentPolicyError, HarnessPolicy};
-use crate::manager_runner::{ManagerRunner, ManagerRunnerConfig};
+use crate::manager_runner::liveness_tests::FakeBackgroundWork;
+use crate::manager_runner::{BackgroundWorkController, ManagerRunner, ManagerRunnerConfig};
 use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
 use crate::mcp_auth::{McpAuthError, McpTokenBroker, load_or_create_signing_key};
 
@@ -213,6 +214,12 @@ struct SchedulerFixture {
 
 impl SchedulerFixture {
     async fn new(prefix: &str) -> Result<Self, SchedulerTestError> {
+        let fixture = Self::new_latched(prefix).await?;
+        fixture.runner.unlatch();
+        Ok(fixture)
+    }
+
+    async fn new_latched(prefix: &str) -> Result<Self, SchedulerTestError> {
         let temp_dir = TempDirGuard::new(prefix)?;
         let store = Arc::new(SqliteStore::open(&temp_dir.path)?);
         let harnesses = test_harness_policy()?;
@@ -1336,7 +1343,7 @@ async fn manager_runner_tick_notifies_scheduler_to_drain_pending_wake()
     let mut fx = SchedulerFixture::new("beamshift-sched-runner-notify").await?;
     let conv_id = fx.create_idle_conversation()?;
     fx.runner.wake(conv_id);
-    assert!(fx.runner.is_running(conv_id));
+    assert!(fx.runner.is_turn_running(conv_id));
 
     let base_now = fx.clock.now_ms();
     let fire_at = base_now + 60_000;
@@ -1365,10 +1372,15 @@ async fn manager_runner_tick_notifies_scheduler_to_drain_pending_wake()
     fx.start_runner_loop()?;
     fx.recv_expected_topic(ChangeTopic::Schedules).await?;
 
-    let blocks = fx.store.list_blocks(conv_id)?;
-    assert_eq!(blocks.len(), 1);
+    let wakes: Vec<_> = fx
+        .store
+        .list_blocks(conv_id)?
+        .into_iter()
+        .filter(|block| matches!(block.payload, BlockPayload::ScheduledWake { .. }))
+        .collect();
+    assert_eq!(wakes.len(), 1);
     assert_eq!(
-        blocks[0].payload,
+        wakes[0].payload,
         BlockPayload::ScheduledWake {
             schedule_id: Some(sched.id),
             label: Some(String::from("Runner handoff")),
@@ -1384,6 +1396,95 @@ async fn manager_runner_tick_notifies_scheduler_to_drain_pending_wake()
     assert_eq!(
         final_state.last_outcome,
         Some(ScheduleOutcome::new(ScheduleOutcomeKind::Succeeded, None))
+    );
+
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn background_work_does_not_block_scheduled_wake() -> Result<(), SchedulerTestError> {
+    let mut fx = SchedulerFixture::new("beamshift-sched-bg-work").await?;
+    let background = Arc::new(FakeBackgroundWork::default());
+    fx.runner
+        .register_background_work(Arc::clone(&background) as Arc<dyn BackgroundWorkController>);
+    let conv_id = fx.create_idle_conversation()?;
+    background.set_active(conv_id, true);
+    assert!(fx.runner.has_background_work(conv_id));
+    assert!(!fx.runner.is_turn_running(conv_id));
+
+    let fire_at = fx.clock.now_ms() + 60_000;
+    let sched = fx.store.create_schedule(&wake_schedule(
+        &fx.project_id,
+        conv_id,
+        "Background wake",
+        "Check subagent progress",
+        ScheduleTrigger::Once { fire_at },
+        MisfirePolicy::FireOnce,
+        OverlapPolicy::SkipIfBusy,
+    ))?;
+
+    fx.start_scheduler();
+    let fire_now = fire_at + 1_000;
+    fx.advance_and_notify(fire_now);
+    assert_eq!(fx.recv_wake().await?, conv_id);
+    fx.recv_expected_topic(ChangeTopic::Schedules).await?;
+
+    let blocks = fx.store.list_blocks(conv_id)?;
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        blocks[0].payload,
+        BlockPayload::ScheduledWake {
+            schedule_id: Some(sched.id),
+            label: Some(String::from("Background wake")),
+            prompt: String::from("Check subagent progress"),
+            fired_at: fire_now,
+        }
+    );
+    let final_state = fx
+        .store
+        .get_schedule(sched.id)?
+        .ok_or(SchedulerTestError::MissingSchedule)?;
+    assert_eq!(
+        final_state.last_outcome,
+        Some(ScheduleOutcome::new(ScheduleOutcomeKind::Succeeded, None))
+    );
+
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn latched_runner_skips_scheduled_wake_without_incrementing_failures()
+-> Result<(), SchedulerTestError> {
+    let mut fx = SchedulerFixture::new_latched("beamshift-sched-latched").await?;
+    let conv_id = fx.create_idle_conversation()?;
+
+    let fire_at = fx.clock.now_ms() + 60_000;
+    let sched = fx.store.create_schedule(&wake_schedule(
+        &fx.project_id,
+        conv_id,
+        "Latched wake",
+        "Should skip while latched",
+        ScheduleTrigger::Once { fire_at },
+        MisfirePolicy::FireOnce,
+        OverlapPolicy::Coalesce,
+    ))?;
+
+    fx.start_scheduler();
+    fx.advance_and_notify(fire_at + 1_000);
+    fx.recv_expected_topic(ChangeTopic::Schedules).await?;
+
+    assert!(fx.store.list_blocks(conv_id)?.is_empty());
+    let final_state = fx
+        .store
+        .get_schedule(sched.id)?
+        .ok_or(SchedulerTestError::MissingSchedule)?;
+    assert_eq!(final_state.consecutive_failures, 0);
+    assert_eq!(
+        final_state.last_outcome,
+        Some(ScheduleOutcome::new(
+            ScheduleOutcomeKind::SkippedStopped,
+            Some(String::from("conversation latched")),
+        ))
     );
 
     fx.finish().await

@@ -217,23 +217,29 @@ async fn fork_project_conversation_runtime(
     let lifecycle_guard = Arc::clone(runtime.project_lifecycle_lock)
         .lock_owned()
         .await;
-    if runtime.manager_runner.is_running(conv_id) {
-        drop(lifecycle_guard);
-        return Err(ManagerApiError::ConversationBusy {
-            id: conv_id.as_i64(),
-        });
-    }
     let fork_source = source_project_id.clone();
     let fork_target = target_project_id.clone();
-    let forked = run_storage(runtime.store, move |store| {
-        ensure_project_exists(store, &fork_source)?;
-        ensure_project_exists(store, &fork_target)?;
-        let source = load_project_conversation(store, &fork_source, conv_id)?;
-        store
-            .fork_conversation_to_project(&fork_source, source.id, &fork_target)
-            .map_err(|err| ManagerApiError::from_store(&err))
-    })
-    .await?;
+    let store = Arc::clone(runtime.store);
+    let runner_for_check = Arc::clone(runtime.manager_runner);
+    let forked = runtime
+        .manager_runner
+        .with_conversation_stop_lock(conv_id, || async move {
+            if runner_for_check.is_busy(conv_id) {
+                return Err(ManagerApiError::ConversationBusy {
+                    id: conv_id.as_i64(),
+                });
+            }
+            run_storage(&store, move |store| {
+                ensure_project_exists(store, &fork_source)?;
+                ensure_project_exists(store, &fork_target)?;
+                let source = load_project_conversation(store, &fork_source, conv_id)?;
+                store
+                    .fork_conversation_to_project(&fork_source, source.id, &fork_target)
+                    .map_err(|err| ManagerApiError::from_store(&err))
+            })
+            .await
+        })
+        .await?;
     drop(lifecycle_guard);
 
     if let Err(err) = runtime

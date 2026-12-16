@@ -1,0 +1,653 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::HashSet;
+use std::error::Error;
+use std::fmt;
+use std::fs;
+use std::future::ready;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use beamshift_actor::lock_unpoison;
+use beamshift_contracts::{HarnessId, InvalidHarnessId};
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
+use beamshift_core::ledger::{
+    BlockPayload, ConversationId, LedgerStore, NewBlock, Role, StatusKind, StreamId,
+    StreamingDelta, StreamingKind,
+};
+use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
+use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, TurnId, VmId};
+use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_harness::HarnessLayerError;
+use beamshift_isolated_vm::VmToolchain;
+use beamshift_ledger::bus::{AttachOutcome, PushEnvelope};
+use beamshift_ledger::reactivity::DeferSignal;
+use beamshift_store::{SqliteStore, StoreError};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::agentd_bridge::AgentdBroker;
+use crate::bus::ChangeHub;
+use crate::dashboard::HostMemorySample;
+use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
+use crate::harness_policy::test_support::test_harness_policy;
+use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
+use crate::mcp_auth::{McpAuthError, McpTokenBroker, load_or_create_signing_key};
+
+use super::error::ManagerRunnerError;
+use super::liveness::BackgroundWorkFuture;
+use super::prompt::resolve_turn_config;
+use super::{
+    ActiveTurnHandle, BackgroundWorkController, ManagerRunner, ManagerRunnerConfig,
+    StartedPeerSession, WakeEligibility, WakeEligibilityError,
+};
+
+#[derive(Default)]
+pub(crate) struct FakeBackgroundWork {
+    active: StdMutex<HashSet<ConversationId>>,
+    stopped: StdMutex<Vec<ConversationId>>,
+    shutdown_count: AtomicUsize,
+}
+
+impl FakeBackgroundWork {
+    pub(crate) fn set_active(&self, conv_id: ConversationId, active: bool) {
+        let mut guard = lock_unpoison(&self.active);
+        let changed = if active {
+            guard.insert(conv_id)
+        } else {
+            guard.remove(&conv_id)
+        };
+        tracing::debug!(
+            conversation_id = conv_id.as_i64(),
+            active,
+            changed,
+            "updated fake background work state"
+        );
+    }
+
+    pub(crate) fn stopped_conversations(&self) -> Vec<ConversationId> {
+        lock_unpoison(&self.stopped).clone()
+    }
+
+    pub(crate) fn shutdown_count(&self) -> usize {
+        self.shutdown_count.load(Ordering::SeqCst)
+    }
+}
+
+impl BackgroundWorkController for FakeBackgroundWork {
+    fn has_active_work(&self, conv_id: ConversationId) -> bool {
+        lock_unpoison(&self.active).contains(&conv_id)
+    }
+
+    fn stop_conversation(&self, conv_id: ConversationId) -> BackgroundWorkFuture<'_> {
+        let removed = lock_unpoison(&self.active).remove(&conv_id);
+        tracing::debug!(
+            conversation_id = conv_id.as_i64(),
+            removed,
+            "fake background work stopped conversation"
+        );
+        lock_unpoison(&self.stopped).push(conv_id);
+        Box::pin(ready(()))
+    }
+
+    fn shutdown(&self) -> BackgroundWorkFuture<'_> {
+        lock_unpoison(&self.active).clear();
+        let previous = self.shutdown_count.fetch_add(1, Ordering::SeqCst);
+        tracing::debug!(previous, "fake background work shutdown invoked");
+        Box::pin(ready(()))
+    }
+}
+
+#[derive(Debug)]
+enum LivenessTestError {
+    Io(io::Error),
+    Store(StoreError),
+    Credentials(GuestCredentialsError),
+    McpAuth(McpAuthError),
+    Layer(HarnessLayerError),
+    InvalidHarness(InvalidHarnessId),
+    WakeEligibility(WakeEligibilityError),
+    Runner(Box<ManagerRunnerError>),
+    MissingTurnContext,
+    BusClosed,
+}
+
+impl fmt::Display for LivenessTestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => err.fmt(formatter),
+            Self::Store(err) => err.fmt(formatter),
+            Self::Credentials(err) => err.fmt(formatter),
+            Self::McpAuth(err) => err.fmt(formatter),
+            Self::Layer(err) => err.fmt(formatter),
+            Self::InvalidHarness(err) => err.fmt(formatter),
+            Self::WakeEligibility(err) => err.fmt(formatter),
+            Self::Runner(err) => err.fmt(formatter),
+            Self::MissingTurnContext => formatter.write_str("missing turn context"),
+            Self::BusClosed => formatter.write_str("change bus closed unexpectedly"),
+        }
+    }
+}
+
+impl Error for LivenessTestError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Store(err) => Some(err),
+            Self::Credentials(err) => Some(err),
+            Self::McpAuth(err) => Some(err),
+            Self::Layer(err) => Some(err),
+            Self::InvalidHarness(err) => Some(err),
+            Self::WakeEligibility(err) => Some(err),
+            Self::Runner(err) => Some(err.as_ref()),
+            Self::MissingTurnContext | Self::BusClosed => None,
+        }
+    }
+}
+
+impl From<io::Error> for LivenessTestError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<StoreError> for LivenessTestError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<GuestCredentialsError> for LivenessTestError {
+    fn from(err: GuestCredentialsError) -> Self {
+        Self::Credentials(err)
+    }
+}
+
+impl From<McpAuthError> for LivenessTestError {
+    fn from(err: McpAuthError) -> Self {
+        Self::McpAuth(err)
+    }
+}
+
+impl From<HarnessLayerError> for LivenessTestError {
+    fn from(err: HarnessLayerError) -> Self {
+        Self::Layer(err)
+    }
+}
+
+impl From<InvalidHarnessId> for LivenessTestError {
+    fn from(err: InvalidHarnessId) -> Self {
+        Self::InvalidHarness(err)
+    }
+}
+
+impl From<WakeEligibilityError> for LivenessTestError {
+    fn from(err: WakeEligibilityError) -> Self {
+        Self::WakeEligibility(err)
+    }
+}
+
+impl From<ManagerRunnerError> for LivenessTestError {
+    fn from(err: ManagerRunnerError) -> Self {
+        Self::Runner(Box::new(err))
+    }
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, io::Error> {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %self.path.display(),
+                %err,
+                "failed to clean up liveness test temp dir"
+            );
+        }
+    }
+}
+
+struct LivenessFixture {
+    temp_dir: TempDirGuard,
+    store: Arc<SqliteStore>,
+    bus: Arc<ChangeHub>,
+    pool: Arc<ManagerVmPool>,
+    runner: Arc<ManagerRunner>,
+    background: Arc<FakeBackgroundWork>,
+    credentials: GuestCredentials,
+    shutdown: CancellationToken,
+    mem_tx: watch::Sender<Option<HostMemorySample>>,
+    tabs_signal: DeferSignal,
+    wake_rx: mpsc::UnboundedReceiver<ConversationId>,
+}
+
+impl LivenessFixture {
+    async fn new(prefix: &str) -> Result<Self, LivenessTestError> {
+        let temp_dir = TempDirGuard::new(prefix)?;
+        let store = Arc::new(SqliteStore::open(&temp_dir.path)?);
+        let harnesses = test_harness_policy()?;
+        let (bus, tabs_signal) = ChangeHub::new();
+        let bus = Arc::new(bus);
+        let credentials = GuestCredentials::start(temp_dir.path.join("guest-credentials")).await?;
+        let cred_handle = credentials.handle();
+        let agentd = Arc::new(AgentdBroker::new(
+            String::from("ws://127.0.0.1:0/agentd"),
+            cred_handle.clone(),
+        ));
+        let signing_key = load_or_create_signing_key(&temp_dir.path)?;
+        let mcp_auth = Arc::new(McpTokenBroker::new(
+            String::from("http://127.0.0.1:0/mcp"),
+            signing_key,
+            cred_handle,
+        ));
+        let (mem_tx, mem_rx) = watch::channel(None);
+        let shutdown = CancellationToken::new();
+        let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
+            data_dir: temp_dir.path.clone(),
+            toolchain: VmToolchain::with_default_nix(),
+            store: Arc::clone(&store),
+            harnesses: Arc::clone(&harnesses),
+            bus: Arc::clone(&bus),
+            agentd: Arc::clone(&agentd),
+            mcp_auth: Arc::clone(&mcp_auth),
+            memory_samples: mem_rx,
+            shutdown: shutdown.clone(),
+        }));
+        let (runner, wake_rx) = ManagerRunner::new(ManagerRunnerConfig {
+            store: Arc::clone(&store),
+            harnesses,
+            bus: Arc::clone(&bus),
+            agentd,
+            manager_vms: Arc::clone(&pool),
+            schedule_notify: Arc::new(Notify::new()),
+            board_notify: Arc::new(Notify::new()),
+            shutdown: shutdown.clone(),
+        });
+        let background = Arc::new(FakeBackgroundWork::default());
+        runner
+            .register_background_work(Arc::clone(&background) as Arc<dyn BackgroundWorkController>);
+        Ok(Self {
+            temp_dir,
+            store,
+            bus,
+            pool,
+            runner,
+            background,
+            credentials,
+            shutdown,
+            mem_tx,
+            tabs_signal,
+            wake_rx,
+        })
+    }
+
+    fn create_project(&self, id: &str) -> Result<ProjectId, LivenessTestError> {
+        let project_id = ProjectId::new(id);
+        let root_path = self.temp_dir.path.join(id);
+        fs::create_dir_all(&root_path)?;
+        let project = self.store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: id.to_owned(),
+            root_path: root_path.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(project.id, project_id);
+        Ok(project_id)
+    }
+
+    async fn finish(self) {
+        self.shutdown.cancel();
+        self.runner.shutdown().await;
+        self.pool.shutdown_all().await;
+        self.credentials.shutdown().await;
+        drop(self.mem_tx);
+        drop(self.tabs_signal);
+        drop(self.wake_rx);
+        drop(self.temp_dir);
+    }
+}
+
+fn active_turn_handle(turn_id: &TurnId) -> (ActiveTurnHandle, watch::Sender<bool>) {
+    let (done_tx, done_rx) = watch::channel(false);
+    (
+        ActiveTurnHandle {
+            turn_id: turn_id.clone(),
+            harness: None,
+            peer_id: None,
+            turn_accepted: false,
+            did_cold_boot: false,
+            run_status: None,
+            cancel: CancellationToken::new(),
+            cancel_sent: false,
+            done_rx,
+        },
+        done_tx,
+    )
+}
+
+#[tokio::test]
+async fn can_be_woken_up_reports_all_states_and_permits_background_work()
+-> Result<(), LivenessTestError> {
+    let fixture = LivenessFixture::new("beamshift-liveness-wake").await?;
+    let project_id = fixture.create_project("proj-wake")?;
+
+    assert_eq!(
+        fixture
+            .runner
+            .can_be_woken_up(ConversationId::new(999_999))
+            .await?,
+        WakeEligibility::Missing
+    );
+
+    let conv = fixture.store.create_conversation(&project_id)?;
+    assert_eq!(
+        fixture.runner.can_be_woken_up(conv.id).await?,
+        WakeEligibility::Latched
+    );
+
+    fixture.runner.unlatch();
+    assert_eq!(
+        fixture.runner.can_be_woken_up(conv.id).await?,
+        WakeEligibility::Ready
+    );
+
+    fixture.background.set_active(conv.id, true);
+    assert!(!fixture.runner.is_turn_running(conv.id));
+    assert!(fixture.runner.has_background_work(conv.id));
+    assert!(fixture.runner.is_busy(conv.id));
+    assert_eq!(
+        fixture.runner.can_be_woken_up(conv.id).await?,
+        WakeEligibility::Ready
+    );
+
+    fixture.runner.wake(conv.id);
+    assert!(fixture.runner.is_turn_running(conv.id));
+    assert_eq!(
+        fixture.runner.can_be_woken_up(conv.id).await?,
+        WakeEligibility::BusyTurn
+    );
+    fixture.runner.forget_conversation(conv.id);
+
+    let turn_id = TurnId::new(String::from("turn-busy"));
+    let (handle, done_tx) = active_turn_handle(&turn_id);
+    let inserted = lock_unpoison(&fixture.runner.active_turns).insert(conv.id, handle);
+    assert!(inserted.is_none());
+    assert_eq!(
+        fixture.runner.can_be_woken_up(conv.id).await?,
+        WakeEligibility::BusyTurn
+    );
+    let removed = lock_unpoison(&fixture.runner.active_turns).remove(&conv.id);
+    assert!(removed.is_some());
+    drop(done_tx);
+
+    let tail = fixture.store.upsert_streaming_tail(
+        conv.id,
+        &StreamingDelta {
+            stream_id: StreamId::new("stream-live"),
+            kind: StreamingKind::Text,
+            delta: String::from("partial"),
+        },
+    )?;
+    assert_eq!(tail.conversation_id, conv.id);
+    assert_eq!(
+        fixture.runner.can_be_woken_up(conv.id).await?,
+        WakeEligibility::BusyTurn
+    );
+    fixture.store.clear_streaming_tails(conv.id)?;
+    assert_eq!(
+        fixture.runner.can_be_woken_up(conv.id).await?,
+        WakeEligibility::Ready
+    );
+
+    let stopped_ids = fixture.store.append_blocks(
+        conv.id,
+        &[NewBlock::visible(BlockPayload::Status {
+            kind: StatusKind::Interrupted { detail: None },
+        })],
+    )?;
+    assert_eq!(stopped_ids.len(), 1);
+    assert_eq!(
+        fixture.runner.can_be_woken_up(conv.id).await?,
+        WakeEligibility::StoppedByUser
+    );
+
+    fixture.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn vm_stays_pinned_while_background_work_active_and_releases_on_notify()
+-> Result<(), LivenessTestError> {
+    let fixture = LivenessFixture::new("beamshift-liveness-pin").await?;
+    let project_id = fixture.create_project("proj-pin")?;
+    let conv = fixture.store.create_conversation(&project_id)?;
+
+    let (mut bus_rx, attach) = fixture.bus.attach(None);
+    assert_eq!(attach, AttachOutcome::Replayed { count: 0 });
+
+    crate::manager_vm::test_support::insert_tracked_vm(&fixture.pool, conv.id, true).await;
+    fixture.background.set_active(conv.id, true);
+
+    fixture.runner.sync_vm_busy_state(conv.id).await;
+    assert_eq!(
+        crate::manager_vm::test_support::is_vm_busy(&fixture.pool, conv.id).await,
+        Some(true)
+    );
+    assert!(!fixture.pool.evict_if_idle(conv.id).await);
+
+    fixture.background.set_active(conv.id, false);
+    fixture.runner.notify_background_work_changed(conv.id).await;
+
+    assert_eq!(
+        crate::manager_vm::test_support::is_vm_busy(&fixture.pool, conv.id).await,
+        Some(false)
+    );
+    let envelope: PushEnvelope<ChangeSignal> =
+        bus_rx.recv().await.ok_or(LivenessTestError::BusClosed)?;
+    assert_eq!(envelope.event.topic, ChangeTopic::Ledger);
+    assert!(fixture.pool.evict_if_idle(conv.id).await);
+
+    fixture.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_and_commit_tears_down_background_work_and_unpins_vm() -> Result<(), LivenessTestError>
+{
+    let fixture = LivenessFixture::new("beamshift-liveness-stop").await?;
+    let project_id = fixture.create_project("proj-stop")?;
+    let conv = fixture.store.create_conversation(&project_id)?;
+
+    crate::manager_vm::test_support::insert_tracked_vm(&fixture.pool, conv.id, true).await;
+    fixture.background.set_active(conv.id, true);
+    assert!(fixture.runner.has_background_work(conv.id));
+    assert!(!fixture.pool.evict_if_idle(conv.id).await);
+
+    let bg_inside = Arc::clone(&fixture.background);
+    let runner_inside = Arc::clone(&fixture.runner);
+    let conv_id = conv.id;
+    fixture
+        .runner
+        .stop_and_commit(conv_id, || async move {
+            assert!(!runner_inside.has_background_work(conv_id));
+            assert_eq!(bg_inside.stopped_conversations(), vec![conv_id]);
+        })
+        .await;
+
+    assert_eq!(
+        crate::manager_vm::test_support::is_vm_busy(&fixture.pool, conv.id).await,
+        Some(false)
+    );
+    assert!(fixture.pool.evict_if_idle(conv.id).await);
+
+    fixture.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_tears_down_registered_background_work() -> Result<(), LivenessTestError> {
+    let fixture = LivenessFixture::new("beamshift-liveness-shutdown").await?;
+    let project_id = fixture.create_project("proj-shut")?;
+    let conv = fixture.store.create_conversation(&project_id)?;
+
+    fixture.background.set_active(conv.id, true);
+    assert!(fixture.runner.has_background_work(conv.id));
+
+    fixture.runner.shutdown().await;
+    assert_eq!(fixture.background.shutdown_count(), 1);
+    assert!(!fixture.runner.has_background_work(conv.id));
+
+    fixture.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepare_fork_session_copy_skips_parent_with_background_work()
+-> Result<(), LivenessTestError> {
+    let fixture = LivenessFixture::new("beamshift-liveness-fork-copy").await?;
+    let project_id = fixture.create_project("proj-fork-copy")?;
+    let pi = HarnessId::parse("pi")?;
+    let catalog = [CatalogModel {
+        id: String::from("pi-model"),
+        name: String::from("Pi Model"),
+        harness: pi.clone(),
+        context: None,
+        default_effort: beamshift_core::ledger::ReasoningEffort::Medium,
+        supported_efforts: vec![beamshift_core::ledger::ReasoningEffort::Medium],
+    }];
+    let written = fixture.store.replace_harness_models_if_allowed(
+        &pi,
+        CatalogWriteGate::Unconditional,
+        &catalog,
+    )?;
+    assert!(written);
+
+    let (parent, parent_ids) = fixture.store.create_conversation_with_blocks(
+        &project_id,
+        &[
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("start"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("done"),
+                queued_from: None,
+            }),
+        ],
+    )?;
+    assert_eq!(parent_ids.len(), 2);
+    let session = fixture.store.upsert_manager_session(
+        parent.id,
+        &pi,
+        Some(&HarnessSessionId::new("pi-session-1")),
+        Some(&VmId::new("vm-1")),
+    )?;
+    assert_eq!(session.conversation_id, parent.id);
+    let (child, child_ids) = fixture.store.fork_continuation(
+        parent.id,
+        beamshift_core::ledger::ForkContinuation::Edit {
+            up_to_block_id: Some(parent_ids[1]),
+            blocks: vec![NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("fork followup"),
+                queued_from: None,
+            })],
+        },
+    )?;
+    assert_eq!(child_ids.len(), 1);
+
+    let parent_session_dir = fixture.pool.session_dir(parent.id);
+    fs::create_dir_all(&parent_session_dir)?;
+    let marker_name = "session-marker.txt";
+    fs::write(
+        parent_session_dir.join(marker_name),
+        b"parent-session-state",
+    )?;
+    let child_marker = fixture.pool.session_dir(child.id).join(marker_name);
+
+    fixture.background.set_active(parent.id, true);
+    let ctx = fixture
+        .runner
+        .load_turn_context(child.id)
+        .await?
+        .ok_or(LivenessTestError::MissingTurnContext)?;
+    let config = resolve_turn_config(&fixture.runner.harnesses, &ctx)?;
+    let copied_while_active = fixture
+        .runner
+        .prepare_fork_session_copy(&ctx, &config, &CancellationToken::new())
+        .await?;
+    assert!(!copied_while_active);
+    assert!(!child_marker.exists());
+
+    fixture.background.set_active(parent.id, false);
+    let copied_when_idle = fixture
+        .runner
+        .prepare_fork_session_copy(&ctx, &config, &CancellationToken::new())
+        .await?;
+    assert!(copied_when_idle);
+    assert_eq!(fs::read(&child_marker)?, b"parent-session-state");
+
+    fixture.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_turns_for_harness_stops_background_work_and_clears_stale_peer_without_active_turn()
+-> Result<(), LivenessTestError> {
+    let fixture = LivenessFixture::new("beamshift-liveness-revoke-bg").await?;
+    let project_id = fixture.create_project("proj-revoke-bg")?;
+    let conv = fixture.store.create_conversation(&project_id)?;
+    let cc = HarnessId::parse("cc")?;
+    let peer_id = Uuid::new_v4();
+
+    crate::manager_vm::test_support::insert_tracked_vm(&fixture.pool, conv.id, true).await;
+    fixture.background.set_active(conv.id, true);
+    {
+        let mut peers = lock_unpoison(&fixture.runner.peer_sessions);
+        assert!(
+            peers
+                .insert(
+                    peer_id,
+                    StartedPeerSession {
+                        conv_id: conv.id,
+                        harness: cc.clone(),
+                    },
+                )
+                .is_none()
+        );
+    }
+
+    assert!(!fixture.runner.is_turn_running(conv.id));
+    assert!(fixture.runner.has_background_work(conv.id));
+
+    fixture.runner.cancel_turns_for_harness(&cc).await;
+
+    assert!(!fixture.runner.has_background_work(conv.id));
+    assert_eq!(fixture.background.stopped_conversations(), vec![conv.id]);
+    assert!(lock_unpoison(&fixture.runner.peer_sessions).is_empty());
+    assert_eq!(
+        crate::manager_vm::test_support::is_vm_busy(&fixture.pool, conv.id).await,
+        None
+    );
+
+    fixture.finish().await;
+    Ok(())
+}

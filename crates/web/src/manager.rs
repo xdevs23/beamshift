@@ -41,7 +41,7 @@ use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote};
 use crate::manager::attachments::new_manager_attachments;
 use crate::manager::composer::{
-    ComposerActions, ComposerPopover, ComposerSignals, ManagerComposer,
+    ComposerActions, ComposerActivity, ComposerPopover, ComposerSignals, ManagerComposer,
 };
 use crate::manager::dictate::ManagerDictation;
 pub use crate::manager::new_chat::ManagerMaterializerCtx;
@@ -146,7 +146,7 @@ struct ThreadSignals {
     streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
     queued_messages: Memo<Vec<ManagerQueuedMessageDto>>,
     queued_parked_by_stop: Memo<bool>,
-    is_running: Memo<bool>,
+    activity: Memo<ComposerActivity>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
     active_working: Memo<bool>,
     has_messages: Memo<bool>,
@@ -226,7 +226,7 @@ struct ComposerSignalsInit {
     catalog_refreshing: ReadSignal<bool>,
     model: ManagerModelState,
     draft_text: RwSignal<String>,
-    is_running: Memo<bool>,
+    activity: Memo<ComposerActivity>,
     sending: Memo<bool>,
     stopping: ReadSignal<bool>,
     deleting_active: Memo<bool>,
@@ -247,7 +247,7 @@ fn build_composer_signals(init: ComposerSignalsInit) -> ComposerSignals {
         quotes: RwSignal::new(Vec::new()),
         attachments,
         open_popover: RwSignal::new(ComposerPopover::None),
-        is_running: init.is_running,
+        activity: init.activity,
         sending: init.sending,
         stopping: init.stopping,
         deleting_active: init.deleting_active,
@@ -314,7 +314,7 @@ impl ActionCtx {
             catalog_refreshing,
             model,
             draft_text,
-            is_running: thread.is_running,
+            activity: thread.activity,
             sending,
             stopping,
             deleting_active: conversation_busy,
@@ -1384,6 +1384,24 @@ fn setup_draft_sync(
     on_cleanup(move || sync_draft.stop());
 }
 
+fn derive_composer_activity(
+    thread_target: RwSignal<ThreadTarget>,
+    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
+) -> Memo<ComposerActivity> {
+    Memo::new(move |_| {
+        if thread_target.get() == ThreadTarget::NewChat {
+            return ComposerActivity::default();
+        }
+        snapshot.with(|snap| {
+            snap.as_ref()
+                .map_or_else(ComposerActivity::default, |resp| ComposerActivity {
+                    turn_running: resp.is_running,
+                    background_work: resp.has_background_work,
+                })
+        })
+    })
+}
+
 fn derive_thread_signals(
     project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
@@ -1437,10 +1455,7 @@ fn derive_thread_signals(
         thread_target.get() != ThreadTarget::NewChat
             && snapshot.with(|snap| snap.as_ref().is_some_and(|resp| resp.queued_parked_by_stop))
     });
-    let is_running = Memo::new(move |_| {
-        thread_target.get() != ThreadTarget::NewChat
-            && snapshot.with(|snap| snap.as_ref().is_some_and(|resp| resp.is_running))
-    });
+    let activity = derive_composer_activity(thread_target, snapshot);
     let run_status = Memo::new(move |_| {
         let target = thread_target.get();
         if target == ThreadTarget::NewChat {
@@ -1468,7 +1483,7 @@ fn derive_thread_signals(
         })
     });
     let active_working =
-        Memo::new(move |_| is_running.get() || sending.get() || awaiting_snapshot.get());
+        Memo::new(move |_| activity.get().is_active() || sending.get() || awaiting_snapshot.get());
     let has_messages =
         Memo::new(move |_| !blocks.with(Vec::is_empty) || !streaming_tails.with(Vec::is_empty));
     ThreadSignals {
@@ -1479,7 +1494,7 @@ fn derive_thread_signals(
         streaming_tails,
         queued_messages,
         queued_parked_by_stop,
-        is_running,
+        activity,
         run_status,
         active_working,
         has_messages,
@@ -2168,6 +2183,7 @@ fn clear_snapshot_active_fields(resp: &mut ManagerConversationResponse) {
     resp.queued_parked_by_stop = false;
     resp.settings = None;
     resp.is_running = false;
+    resp.has_background_work = false;
     resp.run_status = None;
 }
 

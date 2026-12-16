@@ -18,12 +18,14 @@ use crate::manager_conversation::{
     SelectionOverride, WakeAppendAttempt, append_scheduled_wake_cas,
     create_conversation_with_initial_wake,
 };
+use crate::manager_runner::WakeEligibility;
 
 use super::pending::PendingBufferMode;
 use super::{PendingWake, Scheduler, scheduled_wake_block};
 
 const CONVERSATION_NOT_FOUND_DETAIL: &str = "conversation not found";
 pub(super) const CONVERSATION_STOPPED_DETAIL: &str = "conversation stopped";
+pub(super) const CONVERSATION_LATCHED_DETAIL: &str = "conversation latched";
 const CONVERSATION_BUSY_DETAIL: &str = "conversation busy";
 const STORAGE_FAILED_DETAIL: &str = "failed to access manager conversation storage";
 
@@ -37,6 +39,7 @@ pub(super) enum PendingWakeCommit {
     Committed,
     ConversationDeleted,
     ConversationStopped,
+    ConversationLatched,
     Busy,
     TransientRetry,
 }
@@ -46,6 +49,7 @@ enum WakeAppendOutcome {
     Busy,
     ConversationMissing,
     ConversationStopped,
+    ConversationLatched,
     Conflict,
     StorageFailed,
 }
@@ -132,30 +136,28 @@ impl Scheduler {
                     .await
             }
             WakeAppendOutcome::ConversationMissing => {
-                self.record_and_publish_outcome(
-                    claimed.schedule.id,
-                    &claimed.run_id,
+                self.finish_wake_outcome(
+                    &claimed,
                     ScheduleOutcomeKind::Failed,
                     Some(CONVERSATION_NOT_FOUND_DETAIL),
                 )
-                .await;
-                DispatchOutcome {
-                    published_schedules: true,
-                    needs_retry: false,
-                }
+                .await
             }
             WakeAppendOutcome::ConversationStopped => {
-                self.record_and_publish_outcome(
-                    claimed.schedule.id,
-                    &claimed.run_id,
+                self.finish_wake_outcome(
+                    &claimed,
                     ScheduleOutcomeKind::SkippedStopped,
                     Some(CONVERSATION_STOPPED_DETAIL),
                 )
-                .await;
-                DispatchOutcome {
-                    published_schedules: true,
-                    needs_retry: false,
-                }
+                .await
+            }
+            WakeAppendOutcome::ConversationLatched => {
+                self.finish_wake_outcome(
+                    &claimed,
+                    ScheduleOutcomeKind::SkippedStopped,
+                    Some(CONVERSATION_LATCHED_DETAIL),
+                )
+                .await
             }
             WakeAppendOutcome::Conflict => {
                 warn!(
@@ -185,18 +187,27 @@ impl Scheduler {
                 }
             }
             WakeAppendOutcome::StorageFailed => {
-                self.record_and_publish_outcome(
-                    claimed.schedule.id,
-                    &claimed.run_id,
+                self.finish_wake_outcome(
+                    &claimed,
                     ScheduleOutcomeKind::Failed,
                     Some(STORAGE_FAILED_DETAIL),
                 )
-                .await;
-                DispatchOutcome {
-                    published_schedules: true,
-                    needs_retry: false,
-                }
+                .await
             }
+        }
+    }
+
+    async fn finish_wake_outcome(
+        &self,
+        claimed: &ClaimedSchedule,
+        kind: ScheduleOutcomeKind,
+        detail: Option<&str>,
+    ) -> DispatchOutcome {
+        self.record_and_publish_outcome(claimed.schedule.id, &claimed.run_id, kind, detail)
+            .await;
+        DispatchOutcome {
+            published_schedules: true,
+            needs_retry: false,
         }
     }
 
@@ -213,6 +224,7 @@ impl Scheduler {
             WakeAppendOutcome::Appended => PendingWakeCommit::Committed,
             WakeAppendOutcome::ConversationMissing => PendingWakeCommit::ConversationDeleted,
             WakeAppendOutcome::ConversationStopped => PendingWakeCommit::ConversationStopped,
+            WakeAppendOutcome::ConversationLatched => PendingWakeCommit::ConversationLatched,
             WakeAppendOutcome::Busy => PendingWakeCommit::Busy,
             WakeAppendOutcome::Conflict | WakeAppendOutcome::StorageFailed => {
                 PendingWakeCommit::TransientRetry
@@ -232,6 +244,28 @@ impl Scheduler {
         let manager_runner = Arc::clone(&self.manager_runner);
         self.manager_runner
             .with_conversation_stop_lock(conversation_id, || async move {
+                match self.manager_runner.can_be_woken_up(conversation_id).await {
+                    Ok(WakeEligibility::Ready) => {}
+                    Ok(WakeEligibility::BusyTurn) => return WakeAppendOutcome::Busy,
+                    Ok(WakeEligibility::Missing) => {
+                        return WakeAppendOutcome::ConversationMissing;
+                    }
+                    Ok(WakeEligibility::StoppedByUser) => {
+                        return WakeAppendOutcome::ConversationStopped;
+                    }
+                    Ok(WakeEligibility::Latched) => {
+                        return WakeAppendOutcome::ConversationLatched;
+                    }
+                    Err(err) => {
+                        error!(
+                            schedule_id = schedule_id.as_i64(),
+                            conversation_id = conversation_id.as_i64(),
+                            error = &err as &dyn Error,
+                            "failed to evaluate manager conversation wake eligibility"
+                        );
+                        return WakeAppendOutcome::StorageFailed;
+                    }
+                }
                 let result = self
                     .run_store("append_scheduled_wake", move |store| {
                         append_scheduled_wake_cas(
@@ -239,7 +273,7 @@ impl Scheduler {
                             conversation_id,
                             &append_block,
                             defer_if_busy,
-                            || manager_runner.is_running(conversation_id),
+                            || manager_runner.is_turn_running(conversation_id),
                         )
                     })
                     .await;

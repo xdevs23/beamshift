@@ -678,6 +678,14 @@ impl ManagerVmPool {
         })
     }
 
+    pub async fn mark_busy(&self, conv_id: ConversationId) {
+        let mut guard = self.vms.lock().await;
+        if let Some(entry) = guard.get_mut(&conv_id) {
+            entry.busy = true;
+            entry.last_active_at = Instant::now();
+        }
+    }
+
     pub async fn mark_idle(&self, conv_id: ConversationId) {
         let mut guard = self.vms.lock().await;
         if let Some(entry) = guard.get_mut(&conv_id) {
@@ -2408,4 +2416,44 @@ fn copy_confined_attachments(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::time::Instant;
+
+    use beamshift_core::ledger::ConversationId;
+
+    use super::{ManagedVmEntry, ManagerVmPool};
+
+    pub(crate) async fn insert_tracked_vm(
+        pool: &ManagerVmPool,
+        conv_id: ConversationId,
+        busy: bool,
+    ) {
+        let mut guard = pool.vms.lock().await;
+        let replaced = guard.insert(
+            conv_id,
+            ManagedVmEntry {
+                vm_id: None,
+                child: None,
+                stderr_drain: None,
+                mounted_git_dir: None,
+                mounted_project_dir: None,
+                busy,
+                last_active_at: Instant::now(),
+            },
+        );
+        tracing::debug!(
+            conversation_id = conv_id.as_i64(),
+            busy,
+            replaced = replaced.is_some(),
+            "inserted tracked manager VM entry for test"
+        );
+    }
+
+    pub(crate) async fn is_vm_busy(pool: &ManagerVmPool, conv_id: ConversationId) -> Option<bool> {
+        let guard = pool.vms.lock().await;
+        guard.get(&conv_id).map(|entry| entry.busy)
+    }
 }

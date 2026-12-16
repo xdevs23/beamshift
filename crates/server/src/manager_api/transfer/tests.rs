@@ -274,7 +274,7 @@ async fn move_conversation_stops_active_turn_demotes_queue_keeps_attachments_and
             )
             .is_ok()
     );
-    assert!(!fixture.runner.is_running(conv.id));
+    assert!(!fixture.runner.is_turn_running(conv.id));
     assert!(fixture.store.get_manager_session(conv.id)?.is_none());
     assert!(!session_dir.exists());
     assert_eq!(
@@ -719,6 +719,87 @@ async fn fork_conversation_without_attachments_succeeds_without_creating_workspa
     assert_eq!(outcome.status, StatusCode::CREATED);
     assert!(!fixture.pool.workspace_dir(outcome.conversation.id).exists());
     assert_exact_ledger_signals(&mut bus_rx, 1)?;
+
+    fixture.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fork_conversation_rejects_background_work_without_active_turn()
+-> Result<(), DeleteTestError> {
+    use std::sync::Arc;
+
+    use crate::manager_runner::BackgroundWorkController;
+    use crate::manager_runner::liveness_tests::FakeBackgroundWork;
+
+    let fixture = TestManagerFixture::new("beamshift-fork-bg").await?;
+    let background = Arc::new(FakeBackgroundWork::default());
+    fixture
+        .runner
+        .register_background_work(Arc::clone(&background) as Arc<dyn BackgroundWorkController>);
+    let source_project = create_test_project(&fixture.store, "proj-src", &fixture.dir.path)?;
+    let target_project = create_test_project(&fixture.store, "proj-dst", &fixture.dir.path)?;
+    let (conv_id, _) =
+        create_settled_conversation(&fixture.store, &source_project, "active bg", "done")?;
+
+    background.set_active(conv_id, true);
+    assert!(!fixture.runner.is_turn_running(conv_id));
+    assert!(fixture.runner.has_background_work(conv_id));
+
+    let fork_result = run_fixture_transfer(
+        &fixture,
+        source_project,
+        conv_id,
+        target_project.clone(),
+        ConversationTransferMode::Fork,
+    )
+    .await;
+    assert!(matches!(
+        fork_result,
+        Err(ManagerApiError::ConversationBusy { id }) if id == conv_id.as_i64()
+    ));
+    assert!(
+        fixture
+            .store
+            .list_conversations(&target_project)?
+            .is_empty()
+    );
+
+    fixture.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn move_conversation_stops_background_work() -> Result<(), DeleteTestError> {
+    use std::sync::Arc;
+
+    use crate::manager_runner::BackgroundWorkController;
+    use crate::manager_runner::liveness_tests::FakeBackgroundWork;
+
+    let fixture = TestManagerFixture::new("beamshift-move-bg").await?;
+    let background = Arc::new(FakeBackgroundWork::default());
+    fixture
+        .runner
+        .register_background_work(Arc::clone(&background) as Arc<dyn BackgroundWorkController>);
+    let source_project = create_test_project(&fixture.store, "proj-src", &fixture.dir.path)?;
+    let target_project = create_test_project(&fixture.store, "proj-dst", &fixture.dir.path)?;
+    let (conv_id, _) =
+        create_settled_conversation(&fixture.store, &source_project, "move bg", "done")?;
+
+    background.set_active(conv_id, true);
+    assert!(fixture.runner.has_background_work(conv_id));
+
+    let outcome = run_fixture_transfer(
+        &fixture,
+        source_project,
+        conv_id,
+        target_project,
+        ConversationTransferMode::Move,
+    )
+    .await?;
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert!(!fixture.runner.has_background_work(conv_id));
+    assert_eq!(background.stopped_conversations(), vec![conv_id]);
 
     fixture.finish().await;
     Ok(())

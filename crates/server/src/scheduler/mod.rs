@@ -13,13 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use beamshift_core::change::ChangeTopic;
-use beamshift_core::ledger::{
-    Block, BlockPayload, Conversation, ConversationId, LedgerStore, NewBlock,
-};
+use beamshift_core::ledger::{BlockPayload, ConversationId, NewBlock};
 use beamshift_core::schedule::{
     ClaimDueResult, ScheduleId, ScheduleOutcome, ScheduleOutcomeKind, ScheduleStore,
 };
-use beamshift_ledger::agency::{send_admissible, unresumed_interrupt};
 use beamshift_store::{SqliteStore, StoreError};
 use tokio::sync::futures::Notified;
 use tokio::sync::{Mutex, Notify};
@@ -59,22 +56,6 @@ pub struct SchedulerConfig {
     pub schedule_notify: Arc<Notify>,
     pub shutdown: CancellationToken,
     pub clock: Arc<dyn ScheduleClock>,
-}
-
-pub(super) struct ConversationSnapshot {
-    conversation: Conversation,
-    blocks: Vec<Block>,
-    has_streaming_tails: bool,
-}
-
-impl ConversationSnapshot {
-    pub(super) fn is_stopped(&self) -> bool {
-        unresumed_interrupt(&self.conversation, &self.blocks).is_some()
-    }
-
-    pub(super) fn is_busy(&self) -> bool {
-        self.has_streaming_tails || !send_admissible(&self.conversation, &self.blocks)
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -302,25 +283,6 @@ impl Scheduler {
     async fn claim_due_batch(&self, now_ms: i64) -> Result<ClaimDueResult, SchedulerStoreError> {
         self.run_store("claim_due_schedules", move |store| {
             store.claim_due_schedules(now_ms, CLAIM_BATCH_SIZE)
-        })
-        .await
-    }
-
-    pub(super) async fn load_conversation_snapshot(
-        &self,
-        conv_id: ConversationId,
-    ) -> Result<Option<ConversationSnapshot>, SchedulerStoreError> {
-        self.run_store("load_conversation_snapshot", move |store| {
-            let Some(conversation) = store.get_conversation(conv_id)? else {
-                return Ok(None);
-            };
-            let blocks = store.list_blocks(conv_id)?;
-            let streaming_tails = store.list_streaming_tails(conv_id)?;
-            Ok(Some(ConversationSnapshot {
-                conversation,
-                blocks,
-                has_streaming_tails: !streaming_tails.is_empty(),
-            }))
         })
         .await
     }

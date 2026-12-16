@@ -404,6 +404,8 @@ pub struct ManagerConversationResponse {
     pub queued_parked_by_stop: bool,
     pub settings: Option<ManagerConversationSettingsDto>,
     pub is_running: bool,
+    #[serde(default)]
+    pub has_background_work: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_status: Option<ManagerRunStatusDto>,
 }
@@ -548,4 +550,35 @@ pub struct ManagerCatalogResponse {
     pub models: Vec<ManagerModelDto>,
     #[serde(default)]
     pub discovering_harnesses: Vec<HarnessId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ManagerConversationResponse;
+
+    #[test]
+    fn conversation_response_defaults_has_background_work_to_false() -> Result<(), serde_json::Error>
+    {
+        let json = r#"{
+            "conversations": [],
+            "active_conversation": null,
+            "blocks": [],
+            "streaming_tails": [],
+            "queued_messages": [],
+            "queued_parked_by_stop": false,
+            "settings": null,
+            "is_running": false
+        }"#;
+        let parsed: ManagerConversationResponse = serde_json::from_str(json)?;
+        assert!(!parsed.is_running);
+        assert!(!parsed.has_background_work);
+
+        let mut active = parsed;
+        active.has_background_work = true;
+        let serialized = serde_json::to_string(&active)?;
+        let round_tripped: ManagerConversationResponse = serde_json::from_str(&serialized)?;
+        assert!(!round_tripped.is_running);
+        assert!(round_tripped.has_background_work);
+        Ok(())
+    }
 }

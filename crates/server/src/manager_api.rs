@@ -405,11 +405,27 @@ pub async fn get_conversation(
     Path(project_id): Path<String>,
     Query(query): Query<ManagerConversationQuery>,
 ) -> Result<Json<ManagerConversationResponse>, ManagerApiError> {
-    let project_id = ProjectId::new(project_id);
-    let requested_conversation_id = query.conversation_id;
-    let manager_runner = Arc::clone(&context.manager_runner);
-    let harnesses = Arc::clone(&context.harnesses);
-    let response = run_storage(&context.store, move |store| {
+    let response = load_conversation_response(
+        &context.store,
+        &context.manager_runner,
+        &context.harnesses,
+        ProjectId::new(project_id),
+        query.conversation_id,
+    )
+    .await?;
+    Ok(Json(response))
+}
+
+async fn load_conversation_response(
+    store: &Arc<SqliteStore>,
+    manager_runner: &Arc<ManagerRunner>,
+    harnesses: &Arc<HarnessPolicy>,
+    project_id: ProjectId,
+    requested_conversation_id: Option<i64>,
+) -> Result<ManagerConversationResponse, ManagerApiError> {
+    let manager_runner = Arc::clone(manager_runner);
+    let harnesses = Arc::clone(harnesses);
+    run_storage(store, move |store| {
         ensure_project_exists(store, &project_id)?;
         let conversations = store
             .list_conversations(&project_id)
@@ -430,6 +446,7 @@ pub async fn get_conversation(
             queued_parked_by_stop,
             settings,
             is_running,
+            has_background_work,
             run_status,
         ) = match &active {
             Some(conv) => {
@@ -439,7 +456,8 @@ pub async fn get_conversation(
                 let raw_tails = store
                     .list_streaming_tails(conv.id)
                     .map_err(|err| ManagerApiError::from_store(&err))?;
-                let running = !raw_tails.is_empty() || manager_runner.is_running(conv.id);
+                let running = !raw_tails.is_empty() || manager_runner.is_turn_running(conv.id);
+                let background_work = manager_runner.has_background_work(conv.id);
                 let run_status = if running {
                     manager_runner.run_status(conv.id)
                 } else {
@@ -466,10 +484,20 @@ pub async fn get_conversation(
                     queued_parked_by_stop,
                     settings,
                     running,
+                    background_work,
                     run_status,
                 )
             }
-            None => (Vec::new(), Vec::new(), Vec::new(), false, None, false, None),
+            None => (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                None,
+                false,
+                false,
+                None,
+            ),
         };
         Ok(ManagerConversationResponse {
             conversations: conversations.into_iter().map(conversation_to_dto).collect(),
@@ -480,12 +508,11 @@ pub async fn get_conversation(
             queued_parked_by_stop,
             settings,
             is_running,
+            has_background_work,
             run_status,
         })
     })
-    .await?;
-
-    Ok(Json(response))
+    .await
 }
 
 pub async fn create_conversation(
@@ -855,13 +882,33 @@ pub async fn fork_conversation(
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
     Json(payload): Json<ForkManagerContinuationRequest>,
 ) -> Result<(StatusCode, Json<ForkManagerConversationResponse>), ManagerApiError> {
+    let response = fork_project_conversation_continuation(
+        &context.store,
+        &context.harnesses,
+        &context.manager_runner,
+        &context.manager_vms,
+        ProjectId::new(project_id),
+        ConversationId::new(raw_conv_id),
+        payload,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+async fn fork_project_conversation_continuation(
+    store: &Arc<SqliteStore>,
+    harnesses: &Arc<HarnessPolicy>,
+    manager_runner: &Arc<ManagerRunner>,
+    manager_vms: &Arc<ManagerVmPool>,
+    project_id: ProjectId,
+    conv_id: ConversationId,
+    payload: ForkManagerContinuationRequest,
+) -> Result<ForkManagerConversationResponse, ManagerApiError> {
     let fork_plan = parse_fork_request(payload.kind)?;
     let should_wake = match &fork_plan {
         ParsedForkPlan::Rerun { .. } | ParsedForkPlan::Edit { .. } => true,
         ParsedForkPlan::NewThread { content, .. } => content.is_some(),
     };
-    let project_id = ProjectId::new(project_id);
-    let conv_id = ConversationId::new(raw_conv_id);
     let selection = SelectionOverride {
         harness: payload.harness,
         model: payload.model,
@@ -869,39 +916,49 @@ pub async fn fork_conversation(
     };
 
     let fork_project_id = project_id.clone();
-    let harnesses = Arc::clone(&context.harnesses);
-    let (forked, appended_ids) = run_storage(&context.store, move |store| {
-        let (allowed, models) = load_allowed_catalog_models(store, &harnesses)?;
-        let catalog = AllowedCatalog {
-            harnesses: &harnesses,
-            allowed: &allowed,
-            models: &models,
-        };
-        validate_selection_override(&catalog, &selection)?;
-        ensure_project_exists(store, &fork_project_id)?;
-        let parent = load_project_conversation(store, &fork_project_id, conv_id)?;
-        let parent_blocks = store
-            .list_blocks(parent.id)
-            .map_err(|err| ManagerApiError::from_store(&err))?;
-        let parent_session = store
-            .get_manager_session(parent.id)
-            .map_err(|err| ManagerApiError::from_store(&err))?;
-        let continuation = build_fork_continuation(
-            &catalog,
-            parent.id,
-            &parent_blocks,
-            parent_session.as_ref().map(|session| &session.harness),
-            fork_plan,
-            &selection,
-        )?;
-        store
-            .fork_continuation(parent.id, continuation)
-            .map_err(|err| ManagerApiError::from_store(&err))
-    })
-    .await?;
+    let harnesses = Arc::clone(harnesses);
+    let store_for_fork = Arc::clone(store);
+    let runner_for_check = Arc::clone(manager_runner);
+    let (forked, appended_ids) = manager_runner
+        .with_conversation_stop_lock(conv_id, || async move {
+            if runner_for_check.has_background_work(conv_id) {
+                return Err(ManagerApiError::ConversationBusy {
+                    id: conv_id.as_i64(),
+                });
+            }
+            run_storage(&store_for_fork, move |store| {
+                let (allowed, models) = load_allowed_catalog_models(store, &harnesses)?;
+                let catalog = AllowedCatalog {
+                    harnesses: &harnesses,
+                    allowed: &allowed,
+                    models: &models,
+                };
+                validate_selection_override(&catalog, &selection)?;
+                ensure_project_exists(store, &fork_project_id)?;
+                let parent = load_project_conversation(store, &fork_project_id, conv_id)?;
+                let parent_blocks = store
+                    .list_blocks(parent.id)
+                    .map_err(|err| ManagerApiError::from_store(&err))?;
+                let parent_session = store
+                    .get_manager_session(parent.id)
+                    .map_err(|err| ManagerApiError::from_store(&err))?;
+                let continuation = build_fork_continuation(
+                    &catalog,
+                    parent.id,
+                    &parent_blocks,
+                    parent_session.as_ref().map(|session| &session.harness),
+                    fork_plan,
+                    &selection,
+                )?;
+                store
+                    .fork_continuation(parent.id, continuation)
+                    .map_err(|err| ManagerApiError::from_store(&err))
+            })
+            .await
+        })
+        .await?;
 
-    if let Err(err) = context
-        .manager_vms
+    if let Err(err) = manager_vms
         .copy_conversation_attachments(conv_id, forked.id)
         .await
     {
@@ -911,21 +968,18 @@ pub async fn fork_conversation(
             %err,
             "failed to copy manager conversation attachments after fork; rolling back fork"
         );
-        rollback_failed_fork(&context.store, &context.manager_vms, &project_id, forked.id).await;
+        rollback_failed_fork(store, manager_vms, &project_id, forked.id).await;
         return Err(ManagerApiError::AttachmentCopyFailed);
     }
 
     if should_wake {
-        context.manager_runner.wake(forked.id);
+        manager_runner.wake(forked.id);
     }
 
-    Ok((
-        StatusCode::CREATED,
-        Json(ForkManagerConversationResponse {
-            conversation: conversation_to_dto(forked),
-            appended_block_ids: appended_ids.into_iter().map(BlockId::as_i64).collect(),
-        }),
-    ))
+    Ok(ForkManagerConversationResponse {
+        conversation: conversation_to_dto(forked),
+        appended_block_ids: appended_ids.into_iter().map(BlockId::as_i64).collect(),
+    })
 }
 
 pub async fn stop_conversation(
@@ -2939,7 +2993,7 @@ pub(super) mod delete_conversation_tests {
 
         let workspace_dir = fixture.pool.workspace_dir(conv.id);
         let session_dir = fixture.pool.session_dir(conv.id);
-        assert!(fixture.runner.is_running(conv.id));
+        assert!(fixture.runner.is_turn_running(conv.id));
         assert!(workspace_dir.exists());
         assert!(session_dir.exists());
 
@@ -2955,7 +3009,7 @@ pub(super) mod delete_conversation_tests {
         )
         .await?;
 
-        assert!(!fixture.runner.is_running(conv.id));
+        assert!(!fixture.runner.is_turn_running(conv.id));
         assert!(fixture.store.get_conversation(conv.id)?.is_none());
         assert!(!workspace_dir.exists());
         assert!(!session_dir.exists());
@@ -2977,7 +3031,7 @@ pub(super) mod delete_conversation_tests {
                 break;
             }
         }
-        assert!(!fixture.runner.is_running(conv.id));
+        assert!(!fixture.runner.is_turn_running(conv.id));
         assert!(fixture.store.get_conversation(conv.id)?.is_none());
         assert!(!workspace_dir.exists());
 
@@ -3499,6 +3553,223 @@ mod create_conversation_tests {
             ));
         };
         assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_project_fork_rejects_background_work_without_active_turn()
+    -> Result<(), DeleteTestError> {
+        use beamshift_contracts::{ForkManagerContinuationKind, ForkManagerContinuationRequest};
+        use beamshift_core::ledger::NewBlock;
+
+        use crate::manager_runner::BackgroundWorkController;
+        use crate::manager_runner::liveness_tests::FakeBackgroundWork;
+
+        let fixture = TestManagerFixture::new("beamshift-fork-same-bg").await?;
+        let background = Arc::new(FakeBackgroundWork::default());
+        fixture
+            .runner
+            .register_background_work(Arc::clone(&background) as Arc<dyn BackgroundWorkController>);
+        let project_id = create_test_project(&fixture.store, "proj-fork-bg", &fixture.dir.path)?;
+        let (conv, ids) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("hello"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("world"),
+                    queued_from: None,
+                }),
+            ],
+        )?;
+        assert_eq!(ids.len(), 2);
+
+        background.set_active(conv.id, true);
+        assert!(!fixture.runner.is_turn_running(conv.id));
+        assert!(fixture.runner.has_background_work(conv.id));
+
+        let result = super::fork_project_conversation_continuation(
+            &fixture.store,
+            &fixture.harnesses,
+            &fixture.runner,
+            &fixture.pool,
+            project_id.clone(),
+            conv.id,
+            ForkManagerContinuationRequest {
+                kind: ForkManagerContinuationKind::NewThread {
+                    up_to_block_id: Some(ids[1].as_i64()),
+                    content: None,
+                },
+                harness: None,
+                model: None,
+                reasoning_effort: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ManagerApiError::ConversationBusy { id }) if id == conv.id.as_i64()
+        ));
+        assert_eq!(fixture.store.list_conversations(&project_id)?.len(), 1);
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_project_fork_succeeds_during_ordinary_turn_without_background_work()
+    -> Result<(), DeleteTestError> {
+        use beamshift_contracts::{ForkManagerContinuationKind, ForkManagerContinuationRequest};
+        use beamshift_core::ledger::NewBlock;
+
+        let fixture = TestManagerFixture::new("beamshift-fork-same-turn").await?;
+        let project_id = create_test_project(&fixture.store, "proj-fork-turn", &fixture.dir.path)?;
+        let (conv, ids) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("hello"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("world"),
+                    queued_from: None,
+                }),
+            ],
+        )?;
+        assert_eq!(ids.len(), 2);
+
+        fixture.runner.wake(conv.id);
+        assert!(fixture.runner.is_turn_running(conv.id));
+        assert!(!fixture.runner.has_background_work(conv.id));
+
+        let response = super::fork_project_conversation_continuation(
+            &fixture.store,
+            &fixture.harnesses,
+            &fixture.runner,
+            &fixture.pool,
+            project_id.clone(),
+            conv.id,
+            ForkManagerContinuationRequest {
+                kind: ForkManagerContinuationKind::NewThread {
+                    up_to_block_id: Some(ids[1].as_i64()),
+                    content: None,
+                },
+                harness: None,
+                model: None,
+                reasoning_effort: None,
+            },
+        )
+        .await?;
+        assert_ne!(response.conversation.id, conv.id.as_i64());
+        assert_eq!(fixture.store.list_conversations(&project_id)?.len(), 2);
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_conversation_stops_background_work() -> Result<(), DeleteTestError> {
+        use crate::manager_runner::BackgroundWorkController;
+        use crate::manager_runner::liveness_tests::FakeBackgroundWork;
+
+        let fixture = TestManagerFixture::new("beamshift-del-bg").await?;
+        let background = Arc::new(FakeBackgroundWork::default());
+        fixture
+            .runner
+            .register_background_work(Arc::clone(&background) as Arc<dyn BackgroundWorkController>);
+        let project_id = create_test_project(&fixture.store, "proj-del-bg", &fixture.dir.path)?;
+        let conv = fixture.store.create_conversation(&project_id)?;
+
+        background.set_active(conv.id, true);
+        assert!(fixture.runner.has_background_work(conv.id));
+
+        super::delete_project_conversation(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.pool,
+            &fixture.bus,
+            project_id,
+            conv.id,
+        )
+        .await?;
+
+        assert!(!fixture.runner.has_background_work(conv.id));
+        assert_eq!(background.stopped_conversations(), vec![conv.id]);
+        assert!(fixture.store.get_conversation(conv.id)?.is_none());
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conversation_snapshot_reports_turn_running_and_background_work_independently()
+    -> Result<(), DeleteTestError> {
+        use crate::manager_runner::BackgroundWorkController;
+        use crate::manager_runner::liveness_tests::FakeBackgroundWork;
+
+        let fixture = TestManagerFixture::new("beamshift-snap-liveness").await?;
+        let background = Arc::new(FakeBackgroundWork::default());
+        fixture
+            .runner
+            .register_background_work(Arc::clone(&background) as Arc<dyn BackgroundWorkController>);
+        let project_id = create_test_project(&fixture.store, "proj-snap", &fixture.dir.path)?;
+        let conv = fixture.store.create_conversation(&project_id)?;
+
+        let idle = super::load_conversation_response(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.harnesses,
+            project_id.clone(),
+            Some(conv.id.as_i64()),
+        )
+        .await?;
+        assert!(!idle.is_running);
+        assert!(!idle.has_background_work);
+
+        background.set_active(conv.id, true);
+        let bg_only = super::load_conversation_response(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.harnesses,
+            project_id.clone(),
+            Some(conv.id.as_i64()),
+        )
+        .await?;
+        assert!(!bg_only.is_running);
+        assert!(bg_only.has_background_work);
+
+        fixture.runner.wake(conv.id);
+        let both = super::load_conversation_response(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.harnesses,
+            project_id.clone(),
+            Some(conv.id.as_i64()),
+        )
+        .await?;
+        assert!(both.is_running);
+        assert!(both.has_background_work);
+
+        background.set_active(conv.id, false);
+        let turn_only = super::load_conversation_response(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.harnesses,
+            project_id,
+            Some(conv.id.as_i64()),
+        )
+        .await?;
+        assert!(turn_only.is_running);
+        assert!(!turn_only.has_background_work);
 
         fixture.finish().await;
         Ok(())

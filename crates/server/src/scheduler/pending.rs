@@ -10,7 +10,11 @@ use beamshift_core::schedule::{
 };
 use tracing::{debug, error};
 
-use super::dispatch::{CONVERSATION_STOPPED_DETAIL, PendingWakeCommit};
+use crate::manager_runner::WakeEligibility;
+
+use super::dispatch::{
+    CONVERSATION_LATCHED_DETAIL, CONVERSATION_STOPPED_DETAIL, PendingWakeCommit,
+};
 use super::{Scheduler, SchedulerStoreError, scheduled_wake_block};
 
 #[derive(Debug)]
@@ -48,12 +52,29 @@ impl Scheduler {
     }
 
     async fn drain_conversation_pending_wakes(&mut self, conv_id: ConversationId) -> bool {
-        if self.manager_runner.is_running(conv_id) {
-            return false;
-        }
-
-        let snapshot = match self.load_conversation_snapshot(conv_id).await {
-            Ok(snapshot) => snapshot,
+        match self.manager_runner.can_be_woken_up(conv_id).await {
+            Ok(WakeEligibility::Ready) => {}
+            Ok(WakeEligibility::BusyTurn) => return false,
+            Ok(WakeEligibility::Missing) => {
+                if let Some(discarded) = self.pending_wakes.remove(&conv_id) {
+                    debug!(
+                        conversation_id = conv_id.as_i64(),
+                        count = discarded.len(),
+                        "discarded pending wakes for deleted conversation"
+                    );
+                }
+                return false;
+            }
+            Ok(WakeEligibility::StoppedByUser) => {
+                self.discard_skipped_pending_wakes(conv_id, CONVERSATION_STOPPED_DETAIL)
+                    .await;
+                return false;
+            }
+            Ok(WakeEligibility::Latched) => {
+                self.discard_skipped_pending_wakes(conv_id, CONVERSATION_LATCHED_DETAIL)
+                    .await;
+                return false;
+            }
             Err(err) => {
                 error!(
                     conversation_id = conv_id.as_i64(),
@@ -62,26 +83,6 @@ impl Scheduler {
                 );
                 return true;
             }
-        };
-
-        let Some(snapshot) = snapshot else {
-            if let Some(discarded) = self.pending_wakes.remove(&conv_id) {
-                debug!(
-                    conversation_id = conv_id.as_i64(),
-                    count = discarded.len(),
-                    "discarded pending wakes for deleted conversation"
-                );
-            }
-            return false;
-        };
-
-        if snapshot.is_stopped() {
-            self.discard_stopped_pending_wakes(conv_id).await;
-            return false;
-        }
-
-        if snapshot.is_busy() {
-            return false;
         }
 
         self.drain_ready_conversation_wakes(conv_id).await
@@ -153,7 +154,14 @@ impl Scheduler {
                 }
                 PendingWakeCommit::ConversationStopped => {
                     self.push_front_pending_wake(conv_id, pending);
-                    self.discard_stopped_pending_wakes(conv_id).await;
+                    self.discard_skipped_pending_wakes(conv_id, CONVERSATION_STOPPED_DETAIL)
+                        .await;
+                    return false;
+                }
+                PendingWakeCommit::ConversationLatched => {
+                    self.push_front_pending_wake(conv_id, pending);
+                    self.discard_skipped_pending_wakes(conv_id, CONVERSATION_LATCHED_DETAIL)
+                        .await;
                     return false;
                 }
                 PendingWakeCommit::Busy => {
@@ -199,7 +207,7 @@ impl Scheduler {
         }
     }
 
-    async fn discard_stopped_pending_wakes(&mut self, conv_id: ConversationId) {
+    async fn discard_skipped_pending_wakes(&mut self, conv_id: ConversationId, detail: &str) {
         let Some(wakes) = self.pending_wakes.remove(&conv_id) else {
             return;
         };
@@ -208,10 +216,7 @@ impl Scheduler {
             self.record_outcome(
                 wake.schedule_id,
                 &wake.run_id,
-                ScheduleOutcome::new(
-                    ScheduleOutcomeKind::SkippedStopped,
-                    Some(String::from(CONVERSATION_STOPPED_DETAIL)),
-                ),
+                ScheduleOutcome::new(ScheduleOutcomeKind::SkippedStopped, Some(detail.to_owned())),
             )
             .await;
         }

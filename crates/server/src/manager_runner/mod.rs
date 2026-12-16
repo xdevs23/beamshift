@@ -2,8 +2,15 @@
 
 mod error;
 mod events;
+mod liveness;
+#[cfg(test)]
+pub(crate) mod liveness_tests;
 mod prompt;
 mod session;
+
+pub use liveness::{
+    BackgroundWorkController, NoBackgroundWork, WakeEligibility, WakeEligibilityError,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -27,7 +34,7 @@ use beamshift_core::manager_session::{
 use beamshift_core::project::ProjectStore;
 use beamshift_ledger::agency::{
     SessionActor, SessionError, WorkRequest, interrupted_recovery_batch, ratchet, turn_error_batch,
-    unresolved_tool_error_batch,
+    unresolved_tool_error_batch, unresumed_interrupt,
 };
 use beamshift_store::{SqliteStore, StoreError};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
@@ -130,6 +137,8 @@ pub struct ManagerRunner {
     session: Arc<SessionActor<SqliteStore>>,
     active_turns: Arc<StdMutex<HashMap<ConversationId, ActiveTurnHandle>>>,
     pending_wakes: StdMutex<HashSet<ConversationId>>,
+    background_work: StdMutex<Vec<Arc<dyn BackgroundWorkController>>>,
+    vm_liveness_lock: AsyncMutex<()>,
     stop_locks: StdMutex<HashMap<ConversationId, Arc<AsyncMutex<()>>>>,
     peer_sessions: Arc<StdMutex<HashMap<Uuid, StartedPeerSession>>>,
     waker_tx: mpsc::UnboundedSender<ConversationId>,
@@ -155,6 +164,8 @@ impl ManagerRunner {
             session,
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
             pending_wakes: StdMutex::new(HashSet::new()),
+            background_work: StdMutex::new(Vec::new()),
+            vm_liveness_lock: AsyncMutex::new(()),
             stop_locks: StdMutex::new(HashMap::new()),
             peer_sessions: Arc::new(StdMutex::new(HashMap::new())),
             waker_tx,
@@ -245,10 +256,89 @@ impl ManagerRunner {
         }
     }
 
+    pub fn register_background_work(&self, controller: Arc<dyn BackgroundWorkController>) {
+        lock_unpoison(&self.background_work).push(controller);
+    }
+
     #[must_use]
-    pub fn is_running(&self, conv_id: ConversationId) -> bool {
+    pub fn is_turn_running(&self, conv_id: ConversationId) -> bool {
         lock_unpoison(&self.active_turns).contains_key(&conv_id)
             || lock_unpoison(&self.pending_wakes).contains(&conv_id)
+    }
+
+    #[must_use]
+    pub fn has_background_work(&self, conv_id: ConversationId) -> bool {
+        self.background_work_controllers()
+            .iter()
+            .any(|controller| controller.has_active_work(conv_id))
+    }
+
+    #[must_use]
+    pub fn is_busy(&self, conv_id: ConversationId) -> bool {
+        self.is_turn_running(conv_id) || self.has_background_work(conv_id)
+    }
+
+    pub async fn notify_background_work_changed(&self, conv_id: ConversationId) {
+        self.sync_vm_busy_state(conv_id).await;
+        self.bus.push(ChangeTopic::Ledger);
+    }
+
+    pub async fn can_be_woken_up(
+        &self,
+        conv_id: ConversationId,
+    ) -> Result<WakeEligibility, WakeEligibilityError> {
+        let store = Arc::clone(&self.store);
+        let snapshot = task::spawn_blocking(move || -> Result<_, StoreError> {
+            let Some(conversation) = store.get_conversation(conv_id)? else {
+                return Ok(None);
+            };
+            let blocks = store.list_blocks(conv_id)?;
+            let has_streaming_tails = !store.list_streaming_tails(conv_id)?.is_empty();
+            Ok(Some((conversation, blocks, has_streaming_tails)))
+        })
+        .await
+        .map_err(|source| WakeEligibilityError::Task { source })?
+        .map_err(|source| WakeEligibilityError::Store { source })?;
+
+        let Some((conversation, blocks, has_streaming_tails)) = snapshot else {
+            return Ok(WakeEligibility::Missing);
+        };
+        if self.session.is_latched() {
+            return Ok(WakeEligibility::Latched);
+        }
+        if unresumed_interrupt(&conversation, &blocks).is_some() {
+            return Ok(WakeEligibility::StoppedByUser);
+        }
+        if self.is_turn_running(conv_id) || has_streaming_tails {
+            return Ok(WakeEligibility::BusyTurn);
+        }
+        Ok(WakeEligibility::Ready)
+    }
+
+    fn background_work_controllers(&self) -> Vec<Arc<dyn BackgroundWorkController>> {
+        lock_unpoison(&self.background_work).clone()
+    }
+
+    async fn stop_background_work(&self, conv_id: ConversationId) {
+        for controller in self.background_work_controllers() {
+            controller.stop_conversation(conv_id).await;
+        }
+    }
+
+    async fn shutdown_background_work(&self) {
+        for controller in self.background_work_controllers() {
+            controller.shutdown().await;
+        }
+    }
+
+    async fn sync_vm_busy_state(&self, conv_id: ConversationId) {
+        let guard = self.vm_liveness_lock.lock().await;
+        if self.is_busy(conv_id) {
+            self.manager_vms.mark_busy(conv_id).await;
+        } else {
+            self.manager_vms.mark_idle(conv_id).await;
+        }
+        drop(guard);
     }
 
     #[must_use]
@@ -389,8 +479,9 @@ impl ManagerRunner {
             }
         }
 
+        self.stop_background_work(conv_id).await;
         self.clear_streaming_tails(conv_id).await;
-        self.bus.push(ChangeTopic::Ledger);
+        self.notify_background_work_changed(conv_id).await;
     }
 
     fn conversation_stop_lock(&self, conv_id: ConversationId) -> Arc<AsyncMutex<()>> {
@@ -553,6 +644,10 @@ impl ManagerRunner {
                         .collect()
                 };
                 let had_stale_peer = !stale_peers.is_empty();
+                if had_stale_peer && self.has_background_work(conv_id) {
+                    self.stop_background_work(conv_id).await;
+                    self.notify_background_work_changed(conv_id).await;
+                }
                 for peer_id in stale_peers {
                     self.abort_cancelled_peer_session(peer_id);
                 }
@@ -606,6 +701,7 @@ impl ManagerRunner {
             debug!("manager runner task tracker was already closed");
         }
         self.tasks.wait().await;
+        self.shutdown_background_work().await;
     }
 
     async fn handle_tick(self: &Arc<Self>, conv_id: ConversationId) {
@@ -649,8 +745,9 @@ impl ManagerRunner {
             }
         }
         let cleared_wake = lock_unpoison(&self.pending_wakes).remove(&conv_id);
-        let notify_idle = cleared_wake && !turn_registered && !self.is_running(conv_id);
+        let notify_idle = cleared_wake && !turn_registered && !self.is_turn_running(conv_id);
         if notify_idle {
+            self.sync_vm_busy_state(conv_id).await;
             self.bus.push(ChangeTopic::Ledger);
         }
         drop(stop_guard);
@@ -698,7 +795,6 @@ impl ManagerRunner {
                     .await;
             }
 
-            self.manager_vms.mark_idle(conv_id).await;
             drop_guard.disarm();
             if !remove_active_turn_if_matching(&self.active_turns, conv_id, &turn_id) {
                 debug!(
@@ -706,6 +802,7 @@ impl ManagerRunner {
                     "active manager turn handle already removed before cleanup"
                 );
             }
+            self.sync_vm_busy_state(conv_id).await;
             self.session.mark_turn_finished(conv_id).await;
             if done_tx.send(true).is_err() {
                 debug!(
@@ -1067,7 +1164,7 @@ impl ManagerRunner {
         {
             return Ok(false);
         }
-        if self.is_running(parent_id) {
+        if self.is_busy(parent_id) {
             debug!(
                 parent_id = parent_id.as_i64(),
                 conversation_id = conv_id.as_i64(),
@@ -2175,7 +2272,7 @@ mod tests {
             );
         }
         fixture.runner.wake(conv.id);
-        assert!(fixture.runner.is_running(conv.id));
+        assert!(fixture.runner.is_turn_running(conv.id));
 
         let turn_finished = Arc::new(AtomicBool::new(false));
         let turn_finished_task = Arc::clone(&turn_finished);
@@ -2210,13 +2307,13 @@ mod tests {
         assert!(deleted);
         fake_turn.await?;
 
-        assert!(!fixture.runner.is_running(conv_id));
+        assert!(!fixture.runner.is_turn_running(conv_id));
         assert!(beamshift_actor::lock_unpoison(&fixture.runner.peer_sessions).is_empty());
         assert!(fixture.store.get_conversation(conv_id)?.is_none());
 
         fixture.runner.unlatch();
         fixture.runner.handle_tick(conv_id).await;
-        assert!(!fixture.runner.is_running(conv_id));
+        assert!(!fixture.runner.is_turn_running(conv_id));
         assert!(fixture.store.get_conversation(conv_id)?.is_none());
 
         fixture.finish().await;

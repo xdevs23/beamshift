@@ -22,7 +22,7 @@ use crate::board_events_api::bus_wait::{
 use crate::board_events_api::pm_flush::{FlushOutcome, flush_board_notifications_for_conversation};
 use crate::bus::ChangeHub;
 use crate::clock::current_unix_millis;
-use crate::manager_runner::ManagerRunner;
+use crate::manager_runner::{ManagerRunner, WakeEligibility, WakeEligibilityError};
 
 pub struct BoardNotifierConfig {
     pub store: Arc<SqliteStore>,
@@ -43,6 +43,9 @@ enum BoardNotifierError {
         operation: &'static str,
         source: JoinError,
     },
+    WakeEligibility {
+        source: WakeEligibilityError,
+    },
 }
 
 impl fmt::Display for BoardNotifierError {
@@ -60,6 +63,9 @@ impl fmt::Display for BoardNotifierError {
                     "board notifier blocking task `{operation}` ended"
                 )
             }
+            Self::WakeEligibility { .. } => {
+                formatter.write_str("board notifier wake eligibility check failed")
+            }
         }
     }
 }
@@ -69,6 +75,7 @@ impl Error for BoardNotifierError {
         match self {
             Self::Store { source, .. } => Some(source),
             Self::Task { source, .. } => Some(source),
+            Self::WakeEligibility { source } => Some(source),
         }
     }
 }
@@ -168,14 +175,24 @@ impl BoardNotifier {
     }
 
     async fn deliver_for_conversation(&self, conv_id: ConversationId) {
-        if self.manager_runner.is_running(conv_id) {
+        if self.manager_runner.is_turn_running(conv_id) {
             return;
         }
         let outcome = self
             .manager_runner
             .with_conversation_stop_lock(conv_id, || async move {
-                if self.shutdown.is_cancelled() || self.manager_runner.is_running(conv_id) {
+                if self.shutdown.is_cancelled() {
                     return Ok(FlushOutcome::None);
+                }
+                match self.manager_runner.can_be_woken_up(conv_id).await {
+                    Ok(WakeEligibility::Ready) => {}
+                    Ok(
+                        WakeEligibility::BusyTurn
+                        | WakeEligibility::StoppedByUser
+                        | WakeEligibility::Latched
+                        | WakeEligibility::Missing,
+                    ) => return Ok(FlushOutcome::None),
+                    Err(source) => return Err(BoardNotifierError::WakeEligibility { source }),
                 }
                 let shutdown = self.shutdown.clone();
                 let now_ms = current_unix_millis();

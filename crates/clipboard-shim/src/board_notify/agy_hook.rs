@@ -69,12 +69,6 @@ struct AgyInjectStep {
 #[serde(rename_all = "camelCase")]
 struct AgySystemMessageStep {
     system_message: String,
-    metadata: AgySystemMessageMetadata,
-}
-
-#[derive(Serialize)]
-struct AgySystemMessageMetadata {
-    user_markdown: String,
 }
 
 #[derive(Serialize)]
@@ -138,9 +132,6 @@ pub fn run_agy_hook_io<R: Read, W: Write>(
                 inject_steps: vec![AgyInjectStep {
                     system_message: AgySystemMessageStep {
                         system_message: format!("Beamshift board notification:\n\n{markdown}"),
-                        metadata: AgySystemMessageMetadata {
-                            user_markdown: markdown,
-                        },
                     },
                 }],
             };

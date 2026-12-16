@@ -196,13 +196,11 @@ fn agy_hook_session_start_and_pre_invocation_lifecycle() -> Result<(), NotifyTes
         .get("systemMessage")
         .and_then(Value::as_str)
         .ok_or(NotifyTestError::Assertion("missing systemMessage text"))?;
-    let user_md = step
-        .get("metadata")
-        .and_then(|meta| meta.get("user_markdown"))
-        .and_then(Value::as_str)
-        .ok_or(NotifyTestError::Assertion("missing metadata.user_markdown"))?;
+    assert!(step.get("metadata").is_none());
+    assert_eq!(step.as_object().map(serde_json::Map::len), Some(1));
+    assert!(model_msg.starts_with("Beamshift board notification:\n\n"));
     assert!(model_msg.contains("User answered request on #34"));
-    assert!(user_md.contains("cursor #6"));
+    assert!(model_msg.contains("cursor #6"));
 
     let pre_after_seen = run_hook(
         &events_dir.path,

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
-use beamshift_agent_protocol::HarnessTurnEvent;
+use beamshift_agent_protocol::{HarnessTurnEvent, SessionKey};
 use beamshift_contracts::{HarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto};
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
@@ -364,7 +364,9 @@ impl ManagerRunner {
         };
 
         if let Some((turn_id, peer_id)) = cancel_target
-            && let Err(err) = self.agentd.cancel_turn(peer_id, &turn_id)
+            && let Err(err) = self
+                .agentd
+                .cancel_turn(peer_id, &SessionKey::primary(), &turn_id)
         {
             debug!(
                 conversation_id = conv_id.as_i64(),
@@ -474,7 +476,11 @@ impl ManagerRunner {
                 }
             })
         };
-        if should_send_cancel && let Err(err) = self.agentd.cancel_turn(peer_id, turn_id) {
+        if should_send_cancel
+            && let Err(err) = self
+                .agentd
+                .cancel_turn(peer_id, &SessionKey::primary(), turn_id)
+        {
             debug!(
                 conversation_id = conv_id.as_i64(),
                 %peer_id,
@@ -585,7 +591,10 @@ impl ManagerRunner {
                 .collect()
         };
         for (turn_id, peer_id) in active {
-            if let Err(err) = self.agentd.cancel_turn(peer_id, &turn_id) {
+            if let Err(err) = self
+                .agentd
+                .cancel_turn(peer_id, &SessionKey::primary(), &turn_id)
+            {
                 debug!(
                     %peer_id,
                     error = &err as &dyn Error,
@@ -760,7 +769,8 @@ impl ManagerRunner {
             .and_then(|handle| handle.peer_id);
         if let Some(peer_id) = peer_id {
             self.send_cancel_turn_once(conv_id, turn_id, peer_id);
-            self.agentd.unsubscribe_turn(peer_id, turn_id);
+            self.agentd
+                .unsubscribe_turn(peer_id, &SessionKey::primary(), turn_id);
             self.forget_peer_session(peer_id);
         }
         self.clear_streaming_tails(conv_id).await;
@@ -985,6 +995,7 @@ impl ManagerRunner {
             .agentd
             .run_turn(
                 lease.peer_id,
+                &SessionKey::primary(),
                 turn_id,
                 RunTurnParams {
                     prompt,

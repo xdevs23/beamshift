@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 
-use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
+use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent, SessionKey};
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
     BlockId, BlockPayload, BlockRef, CompactionCause, ConversationId, NewBlock, RenderVersion,
@@ -163,7 +163,8 @@ impl ManagerRunner {
 
     fn abort_cancelled_turn(&self, conv_id: ConversationId, turn_id: &TurnId, peer_id: Uuid) {
         self.send_cancel_turn_once(conv_id, turn_id, peer_id);
-        self.agentd.unsubscribe_turn(peer_id, turn_id);
+        self.agentd
+            .unsubscribe_turn(peer_id, &SessionKey::primary(), turn_id);
         self.forget_peer_session(peer_id);
     }
 

@@ -3,7 +3,7 @@
 use std::error::Error;
 
 use beamshift_actor::lock_unpoison;
-use beamshift_agent_protocol::StartSessionSpec;
+use beamshift_agent_protocol::{SessionKey, StartSessionSpec};
 use beamshift_contracts::HarnessId;
 use beamshift_core::ledger::{CompactionCause, ConversationId};
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
@@ -203,7 +203,12 @@ impl ManagerRunner {
         let resume_spec = build_start_session_spec(config, launch.paths, Some(prev_sid));
         match self
             .agentd
-            .start_session(launch.peer_id, resume_spec, launch.cancel)
+            .start_session(
+                launch.peer_id,
+                &SessionKey::primary(),
+                resume_spec,
+                launch.cancel,
+            )
             .await
         {
             Ok(session_id) => Ok(PreparedPeerSession {
@@ -281,7 +286,12 @@ impl ManagerRunner {
             build_start_session_spec(&old_config, launch.paths, Some(source.session_id));
         match self
             .agentd
-            .start_session(launch.peer_id, resume_spec, launch.cancel)
+            .start_session(
+                launch.peer_id,
+                &SessionKey::primary(),
+                resume_spec,
+                launch.cancel,
+            )
             .await
         {
             Ok(resumed_sid) => {
@@ -340,6 +350,7 @@ impl ManagerRunner {
             .agentd
             .compact_session(
                 launch.peer_id,
+                &SessionKey::primary(),
                 Some(HANDOFF_COMPACT_INSTRUCTIONS.to_owned()),
                 launch.cancel,
             )
@@ -395,12 +406,23 @@ impl ManagerRunner {
             let resume_spec = build_start_session_spec(config, launch.paths, Some(parent_sid));
             let native_fork = match self
                 .agentd
-                .start_session(launch.peer_id, resume_spec, launch.cancel)
+                .start_session(
+                    launch.peer_id,
+                    &SessionKey::primary(),
+                    resume_spec,
+                    launch.cancel,
+                )
                 .await
             {
                 Ok(_) => {
                     self.agentd
-                        .fork_session(launch.peer_id, parent_sid, None, launch.cancel)
+                        .fork_session(
+                            launch.peer_id,
+                            &SessionKey::primary(),
+                            parent_sid,
+                            None,
+                            launch.cancel,
+                        )
                         .await
                 }
                 Err(err) => Err(err),
@@ -437,7 +459,7 @@ impl ManagerRunner {
         turn_cancel: &CancellationToken,
     ) -> Result<HarnessSessionId, ManagerRunnerError> {
         self.agentd
-            .start_session(peer_id, spec, turn_cancel)
+            .start_session(peer_id, &SessionKey::primary(), spec, turn_cancel)
             .await
             .map_err(|source| match source {
                 AgentdBridgeError::Cancelled => {
@@ -453,7 +475,10 @@ impl ManagerRunner {
 
     pub(super) fn abort_cancelled_peer_session(&self, peer_id: Uuid) {
         self.forget_peer_session(peer_id);
-        if let Err(err) = self.agentd.send_close_session_nowait(peer_id) {
+        if let Err(err) = self
+            .agentd
+            .send_close_session_nowait(peer_id, &SessionKey::primary())
+        {
             debug!(
                 %peer_id,
                 error = &err as &dyn Error,
@@ -1004,20 +1029,28 @@ mod tests {
                 };
                 let command: HostToAgentd = serde_json::from_str(text.as_str())?;
                 let reply = match command {
-                    HostToAgentd::StartSession { request_id, spec } => {
+                    HostToAgentd::StartSession {
+                        request_id,
+                        session_key,
+                        spec,
+                    } => {
                         session_seq += 1;
                         AgentdToHost::SessionReady {
                             request_id,
+                            session_key,
                             session_id: format!("sess-{session_seq}"),
                             harness: spec.harness,
                         }
                     }
-                    HostToAgentd::CompactSession { request_id, .. } => {
-                        AgentdToHost::CompactResult {
-                            request_id,
-                            summary: compact_summary.clone(),
-                        }
-                    }
+                    HostToAgentd::CompactSession {
+                        request_id,
+                        session_key,
+                        ..
+                    } => AgentdToHost::CompactResult {
+                        request_id,
+                        session_key,
+                        summary: compact_summary.clone(),
+                    },
                     _ => return Err(SessionTestError::Protocol("unexpected command")),
                 };
                 let encoded = serde_json::to_string(&reply)?;

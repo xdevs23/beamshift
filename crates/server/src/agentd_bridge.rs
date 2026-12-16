@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::hash::Hash;
@@ -13,9 +13,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{
-    AGENT_PROTOCOL_VERSION, AgentErrorCode, AgentdClientConfig, AgentdToHost, AgentdToken,
-    DiscoveredHarness, HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd, StartSessionSpec,
-    TurnAttachment,
+    AGENT_PROTOCOL_VERSION, AgentCapability, AgentErrorCode, AgentdClientConfig, AgentdToHost,
+    AgentdToken, DiscoveredHarness, HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd,
+    SessionKey, StartSessionSpec, TurnAttachment, extract_request_id,
 };
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::ledger::ConversationId;
@@ -54,6 +54,7 @@ pub enum AgentdBridgeError {
     Credentials(GuestCredentialsError),
     Cancelled,
     ConnectionClosed,
+    MultiplexUnsupported,
     CommandFailed {
         code: AgentErrorCode,
         message: String,
@@ -77,6 +78,9 @@ impl fmt::Display for AgentdBridgeError {
             }
             Self::Cancelled => formatter.write_str("agentd request cancelled"),
             Self::ConnectionClosed => formatter.write_str("agentd websocket connection closed"),
+            Self::MultiplexUnsupported => {
+                formatter.write_str("agentd peer does not support multiplexed sessions")
+            }
             Self::CommandFailed { code, message } => {
                 write!(formatter, "agentd command failed ({code:?}): {message}")
             }
@@ -99,6 +103,7 @@ impl Error for AgentdBridgeError {
             Self::StorageTaskFailed { source } => Some(source),
             Self::Cancelled
             | Self::ConnectionClosed
+            | Self::MultiplexUnsupported
             | Self::CommandFailed { .. }
             | Self::UnexpectedReply => None,
         }
@@ -175,11 +180,33 @@ pub struct RunTurnParams {
     pub reasoning_effort: Option<ReasoningEffortLevel>,
 }
 
+enum PendingReply {
+    Message(AgentdToHost),
+    MalformedFrame,
+}
+
 struct PeerHandle {
     owner: PeerOwner,
+    capabilities: BTreeSet<AgentCapability>,
     outbound_tx: mpsc::UnboundedSender<HostToAgentd>,
-    pending_requests: HashMap<String, oneshot::Sender<AgentdToHost>>,
-    turn_subscribers: HashMap<String, mpsc::Sender<HarnessTurnEvent>>,
+    pending_requests: HashMap<String, oneshot::Sender<PendingReply>>,
+    turn_subscribers: HashMap<(SessionKey, String), mpsc::Sender<HarnessTurnEvent>>,
+}
+
+impl PeerHandle {
+    fn supports_multiplex(&self) -> bool {
+        self.capabilities.contains(&AgentCapability::Multiplex)
+    }
+
+    fn ensure_session_key_supported(
+        &self,
+        session_key: &SessionKey,
+    ) -> Result<(), AgentdBridgeError> {
+        if !session_key.is_primary() && !self.supports_multiplex() {
+            return Err(AgentdBridgeError::MultiplexUnsupported);
+        }
+        Ok(())
+    }
 }
 
 struct RegisteredToken {
@@ -731,19 +758,25 @@ impl AgentdBroker {
     pub async fn start_session(
         &self,
         peer_id: Uuid,
+        session_key: &SessionKey,
         spec: StartSessionSpec,
         cancel: &CancellationToken,
     ) -> Result<HarnessSessionId, AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::StartSession {
             request_id: request_id.clone(),
+            session_key: session_key.clone(),
             spec,
         };
         match self
             .send_request(peer_id, request_id, command, cancel)
             .await?
         {
-            AgentdToHost::SessionReady { session_id, .. } => Ok(HarnessSessionId::new(session_id)),
+            AgentdToHost::SessionReady {
+                session_key: reply_key,
+                session_id,
+                ..
+            } if reply_key == *session_key => Ok(HarnessSessionId::new(session_id)),
             _ => Err(AgentdBridgeError::UnexpectedReply),
         }
     }
@@ -751,33 +784,38 @@ impl AgentdBroker {
     pub async fn run_turn(
         &self,
         peer_id: Uuid,
+        session_key: &SessionKey,
         turn_id: &TurnId,
         params: RunTurnParams,
         cancel: &CancellationToken,
     ) -> Result<mpsc::Receiver<HarnessTurnEvent>, AgentdBridgeError> {
         let (event_tx, event_rx) = mpsc::channel(TURN_EVENT_CHANNEL_CAPACITY);
+        let subscriber_key = (session_key.clone(), turn_id.as_str().to_owned());
         {
             let mut guard = lock_unpoison(&self.state);
             let Some(peer) = guard.peers.get_mut(&peer_id) else {
                 return Err(AgentdBridgeError::ConnectionClosed);
             };
+            peer.ensure_session_key_supported(session_key)?;
             if peer
                 .turn_subscribers
-                .insert(turn_id.as_str().to_owned(), event_tx)
+                .insert(subscriber_key, event_tx)
                 .is_some()
             {
-                warn!(%peer_id, %turn_id, "replaced existing turn event subscriber");
+                warn!(%peer_id, %session_key, %turn_id, "replaced existing turn event subscriber");
             }
         }
         let cleanup = TurnSubscriberGuard {
             broker: self,
             peer_id,
+            session_key: session_key.clone(),
             turn_id: turn_id.clone(),
             armed: true,
         };
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::RunTurn {
             request_id: request_id.clone(),
+            session_key: session_key.clone(),
             turn_id: turn_id.as_str().to_owned(),
             prompt: params.prompt,
             attachments: params.attachments,
@@ -788,7 +826,10 @@ impl AgentdBroker {
             .send_request(peer_id, request_id, command, cancel)
             .await?
         {
-            AgentdToHost::TurnAccepted { .. } => {
+            AgentdToHost::TurnAccepted {
+                session_key: reply_key,
+                ..
+            } if reply_key == *session_key => {
                 cleanup.disarm();
                 Ok(event_rx)
             }
@@ -796,33 +837,42 @@ impl AgentdBroker {
         }
     }
 
-    pub fn cancel_turn(&self, peer_id: Uuid, turn_id: &TurnId) -> Result<(), AgentdBridgeError> {
+    pub fn cancel_turn(
+        &self,
+        peer_id: Uuid,
+        session_key: &SessionKey,
+        turn_id: &TurnId,
+    ) -> Result<(), AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::CancelTurn {
             request_id,
+            session_key: session_key.clone(),
             turn_id: turn_id.as_str().to_owned(),
         };
         let guard = lock_unpoison(&self.state);
         let Some(peer) = guard.peers.get(&peer_id) else {
             return Err(AgentdBridgeError::ConnectionClosed);
         };
+        peer.ensure_session_key_supported(session_key)?;
         peer.outbound_tx
             .send(command)
             .map_err(|_| AgentdBridgeError::ConnectionClosed)
     }
 
-    pub fn unsubscribe_turn(&self, peer_id: Uuid, turn_id: &TurnId) {
+    pub fn unsubscribe_turn(&self, peer_id: Uuid, session_key: &SessionKey, turn_id: &TurnId) {
         let mut guard = lock_unpoison(&self.state);
+        let subscriber_key = (session_key.clone(), turn_id.as_str().to_owned());
         if let Some(peer) = guard.peers.get_mut(&peer_id)
-            && peer.turn_subscribers.remove(turn_id.as_str()).is_some()
+            && peer.turn_subscribers.remove(&subscriber_key).is_some()
         {
-            debug!(%peer_id, %turn_id, "unsubscribed from agentd turn events");
+            debug!(%peer_id, %session_key, %turn_id, "unsubscribed from agentd turn events");
         }
     }
 
     pub async fn fork_session(
         &self,
         peer_id: Uuid,
+        session_key: &SessionKey,
         source_session_id: &HarnessSessionId,
         target_entry_id: Option<String>,
         cancel: &CancellationToken,
@@ -830,6 +880,7 @@ impl AgentdBroker {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::ForkSession {
             request_id: request_id.clone(),
+            session_key: session_key.clone(),
             source_session_id: source_session_id.as_str().to_owned(),
             target_entry_id,
         };
@@ -837,7 +888,11 @@ impl AgentdBroker {
             .send_request(peer_id, request_id, command, cancel)
             .await?
         {
-            AgentdToHost::ForkResult { session_id, .. } => Ok(HarnessSessionId::new(session_id)),
+            AgentdToHost::ForkResult {
+                session_key: reply_key,
+                session_id,
+                ..
+            } if reply_key == *session_key => Ok(HarnessSessionId::new(session_id)),
             _ => Err(AgentdBridgeError::UnexpectedReply),
         }
     }
@@ -845,30 +900,44 @@ impl AgentdBroker {
     pub async fn compact_session(
         &self,
         peer_id: Uuid,
+        session_key: &SessionKey,
         instructions: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<String, AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::CompactSession {
             request_id: request_id.clone(),
+            session_key: session_key.clone(),
             instructions,
         };
         match self
             .send_request(peer_id, request_id, command, cancel)
             .await?
         {
-            AgentdToHost::CompactResult { summary, .. } => Ok(summary),
+            AgentdToHost::CompactResult {
+                session_key: reply_key,
+                summary,
+                ..
+            } if reply_key == *session_key => Ok(summary),
             _ => Err(AgentdBridgeError::UnexpectedReply),
         }
     }
 
-    pub fn send_close_session_nowait(&self, peer_id: Uuid) -> Result<(), AgentdBridgeError> {
+    pub fn send_close_session_nowait(
+        &self,
+        peer_id: Uuid,
+        session_key: &SessionKey,
+    ) -> Result<(), AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
-        let command = HostToAgentd::CloseSession { request_id };
+        let command = HostToAgentd::CloseSession {
+            request_id,
+            session_key: session_key.clone(),
+        };
         let guard = lock_unpoison(&self.state);
         let Some(peer) = guard.peers.get(&peer_id) else {
             return Err(AgentdBridgeError::ConnectionClosed);
         };
+        peer.ensure_session_key_supported(session_key)?;
         peer.outbound_tx
             .send(command)
             .map_err(|_| AgentdBridgeError::ConnectionClosed)
@@ -941,6 +1010,7 @@ impl AgentdBroker {
         &self,
         verified: &VerifiedPeer,
         conn_id: Uuid,
+        capabilities: BTreeSet<AgentCapability>,
         outbound_tx: mpsc::UnboundedSender<HostToAgentd>,
     ) -> bool {
         {
@@ -975,6 +1045,7 @@ impl AgentdBroker {
                     conn_id,
                     PeerHandle {
                         owner,
+                        capabilities,
                         outbound_tx,
                         pending_requests: HashMap::new(),
                         turn_subscribers: HashMap::new(),
@@ -1011,20 +1082,25 @@ impl AgentdBroker {
             AgentdToHost::Hello { .. } => {
                 debug!(peer = peer_label, "ignoring duplicate agentd hello message");
             }
-            AgentdToHost::TurnEvent { turn_id, event } => {
+            AgentdToHost::TurnEvent {
+                session_key,
+                turn_id,
+                event,
+            } => {
                 let terminal = matches!(
                     event,
                     HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. }
                 );
+                let subscriber_key = (session_key, turn_id);
                 let subscriber = {
                     let mut guard = lock_unpoison(&self.state);
                     let Some(peer) = guard.peers.get_mut(&conn_id) else {
                         return;
                     };
                     if terminal {
-                        peer.turn_subscribers.remove(&turn_id)
+                        peer.turn_subscribers.remove(&subscriber_key)
                     } else {
-                        peer.turn_subscribers.get(&turn_id).cloned()
+                        peer.turn_subscribers.get(&subscriber_key).cloned()
                     }
                 };
                 if let Some(tx) = subscriber {
@@ -1037,14 +1113,24 @@ impl AgentdBroker {
                         if let Some(peer) = guard.peers.get_mut(&conn_id)
                             && peer
                                 .turn_subscribers
-                                .get(&turn_id)
+                                .get(&subscriber_key)
                                 .is_some_and(|current| current.same_channel(&tx))
-                            && peer.turn_subscribers.remove(&turn_id).is_some()
+                            && peer.turn_subscribers.remove(&subscriber_key).is_some()
                         {
-                            debug!(peer = peer_label, %turn_id, "removed turn event subscriber");
+                            debug!(
+                                peer = peer_label,
+                                session_key = %subscriber_key.0,
+                                turn_id = %subscriber_key.1,
+                                "removed turn event subscriber"
+                            );
                         }
                     } else if terminal {
-                        debug!(peer = peer_label, %turn_id, "removed terminal turn event subscriber");
+                        debug!(
+                            peer = peer_label,
+                            session_key = %subscriber_key.0,
+                            turn_id = %subscriber_key.1,
+                            "removed terminal turn event subscriber"
+                        );
                     }
                 }
             }
@@ -1069,7 +1155,7 @@ impl AgentdBroker {
                     return;
                 };
                 if let Some(waiter) = peer.pending_requests.remove(request_id)
-                    && waiter.send(reply).is_err()
+                    && waiter.send(PendingReply::Message(reply)).is_err()
                 {
                     debug!(
                         peer = peer_label,
@@ -1077,6 +1163,22 @@ impl AgentdBroker {
                     );
                 }
             }
+        }
+    }
+
+    fn fail_pending_request(&self, peer_label: &str, conn_id: Uuid, request_id: &str) {
+        let mut guard = lock_unpoison(&self.state);
+        let Some(peer) = guard.peers.get_mut(&conn_id) else {
+            return;
+        };
+        if let Some(waiter) = peer.pending_requests.remove(request_id)
+            && waiter.send(PendingReply::MalformedFrame).is_err()
+        {
+            debug!(
+                peer = peer_label,
+                %request_id,
+                "malformed agentd reply arrived after caller stopped waiting"
+            );
         }
     }
 
@@ -1111,6 +1213,9 @@ impl AgentdBroker {
             if !owner_matches(&peer.owner) {
                 return Err(AgentdBridgeError::ConnectionClosed);
             }
+            if let Some(session_key) = command.session_key() {
+                peer.ensure_session_key_supported(session_key)?;
+            }
             if peer.outbound_tx.send(command).is_err() {
                 return Err(AgentdBridgeError::ConnectionClosed);
             }
@@ -1136,10 +1241,14 @@ impl AgentdBroker {
         };
         cleanup.disarm();
 
-        if let AgentdToHost::CommandError { code, message, .. } = received {
+        let message = match received {
+            PendingReply::Message(message) => message,
+            PendingReply::MalformedFrame => return Err(AgentdBridgeError::UnexpectedReply),
+        };
+        if let AgentdToHost::CommandError { code, message, .. } = message {
             return Err(AgentdBridgeError::CommandFailed { code, message });
         }
-        Ok(received)
+        Ok(message)
     }
 }
 
@@ -1177,6 +1286,7 @@ impl Drop for PendingRequestGuard<'_> {
 struct TurnSubscriberGuard<'a> {
     broker: &'a AgentdBroker,
     peer_id: Uuid,
+    session_key: SessionKey,
     turn_id: TurnId,
     armed: bool,
 }
@@ -1192,7 +1302,8 @@ impl Drop for TurnSubscriberGuard<'_> {
         if !self.armed {
             return;
         }
-        self.broker.unsubscribe_turn(self.peer_id, &self.turn_id);
+        self.broker
+            .unsubscribe_turn(self.peer_id, &self.session_key, &self.turn_id);
     }
 }
 
@@ -1245,20 +1356,20 @@ async fn serve_agentd_socket(
     let peer_label = verified.identity.to_string();
     let (mut sink, mut stream) = socket.split();
 
-    let hello_ok = tokio::select! {
-        () = shutdown.cancelled() => false,
+    let capabilities = tokio::select! {
+        () = shutdown.cancelled() => None,
         outcome = read_hello(&mut stream, &peer_label) => outcome,
     };
-    if !hello_ok {
+    let Some(capabilities) = capabilities else {
         if let Err(err) = sink.send(Message::Close(None)).await {
             debug!(peer = %peer_label, %err, "failed to send close frame after agentd handshake failure");
         }
         return;
-    }
+    };
 
     let conn_id = Uuid::new_v4();
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<HostToAgentd>();
-    if !agentd.register_connection(&verified, conn_id, outbound_tx) {
+    if !agentd.register_connection(&verified, conn_id, capabilities, outbound_tx) {
         debug!(
             peer = %peer_label,
             "rejecting agentd connection whose token was revoked during handshake"
@@ -1375,6 +1486,9 @@ async fn handle_socket_frame(
                 }
                 Err(err) => {
                     warn!(peer = peer_label, %err, "ignoring invalid JSON frame from agentd");
+                    if let Some(request_id) = extract_request_id(text.as_str()) {
+                        agentd.fail_pending_request(peer_label, conn_id, &request_id);
+                    }
                 }
             }
             true
@@ -1398,26 +1512,35 @@ async fn handle_socket_frame(
 async fn read_hello(
     stream: &mut futures_util::stream::SplitStream<WebSocket>,
     peer_label: &str,
-) -> bool {
+) -> Option<BTreeSet<AgentCapability>> {
     let Some(Ok(frame)) = stream.next().await else {
         warn!(peer = peer_label, "agentd closed before hello");
-        return false;
+        return None;
     };
     let Message::Text(text) = frame else {
         warn!(peer = peer_label, "agentd sent non-text frame before hello");
-        return false;
+        return None;
     };
     let Ok(message) = serde_json::from_str::<AgentdToHost>(text.as_str()) else {
         warn!(peer = peer_label, "agentd sent malformed hello payload");
-        return false;
+        return None;
     };
     match message {
         AgentdToHost::Hello {
             protocol_version,
             capabilities,
         } if protocol_version == AGENT_PROTOCOL_VERSION => {
-            debug!(peer = peer_label, ?capabilities, "validated agentd hello");
-            true
+            let parsed: BTreeSet<AgentCapability> = capabilities
+                .iter()
+                .filter_map(|raw| raw.parse::<AgentCapability>().ok())
+                .collect();
+            debug!(
+                peer = peer_label,
+                ?capabilities,
+                ?parsed,
+                "validated agentd hello"
+            );
+            Some(parsed)
         }
         AgentdToHost::Hello {
             protocol_version, ..
@@ -1428,14 +1551,14 @@ async fn read_hello(
                 expected = AGENT_PROTOCOL_VERSION,
                 "rejecting agentd with incompatible protocol version"
             );
-            false
+            None
         }
         _ => {
             warn!(
                 peer = peer_label,
                 "rejecting agentd that did not send hello first"
             );
-            false
+            None
         }
     }
 }
@@ -1539,7 +1662,7 @@ fn reply_request_id(message: &AgentdToHost) -> Option<&str> {
         | AgentdToHost::TurnAccepted { request_id, .. }
         | AgentdToHost::ForkResult { request_id, .. }
         | AgentdToHost::CompactResult { request_id, .. }
-        | AgentdToHost::SessionClosed { request_id }
+        | AgentdToHost::SessionClosed { request_id, .. }
         | AgentdToHost::CommandError { request_id, .. } => Some(request_id.as_str()),
         AgentdToHost::Hello { .. } | AgentdToHost::TurnEvent { .. } => None,
     }
@@ -1558,10 +1681,278 @@ fn decode_persisted_token(bytes: &[u8]) -> Result<Option<AgentdToken>, serde_jso
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::error::Error;
+    use std::fmt;
+    use std::fs;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::sync::Arc;
 
-    use beamshift_agent_protocol::AgentdToken;
+    use axum::Router;
+    use axum::extract::WebSocketUpgrade;
+    use axum::http::HeaderMap;
+    use axum::routing::get;
+    use beamshift_agent_protocol::{
+        AGENT_PROTOCOL_VERSION, AgentCapability, AgentErrorCode, AgentdClientConfig, AgentdToHost,
+        AgentdToken, HarnessTurnEvent, HostToAgentd, InvalidSessionKey, SessionKey,
+        StartSessionSpec,
+    };
+    use beamshift_contracts::{HarnessId, InvalidHarnessId, ReasoningEffortLevel};
+    use beamshift_core::ledger::ConversationId;
+    use beamshift_core::manager_session::{HarnessSessionId, TurnId};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
 
-    use super::{RegisteredToken, TokenInsertOutcome, upsert_token};
+    use super::{
+        AgentdBridgeError, AgentdBroker, RegisteredToken, RunTurnParams, TokenInsertOutcome,
+        handle_agentd_ws, upsert_token,
+    };
+    use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
+
+    #[derive(Debug)]
+    enum BridgeTestError {
+        Io(std::io::Error),
+        Credentials(GuestCredentialsError),
+        Bridge(Box<AgentdBridgeError>),
+        Json(serde_json::Error),
+        Ws(Box<tokio_tungstenite::tungstenite::Error>),
+        InvalidHeader(axum::http::header::InvalidHeaderValue),
+        InvalidHarness(InvalidHarnessId),
+        InvalidSessionKey(InvalidSessionKey),
+        Join(tokio::task::JoinError),
+        Protocol(&'static str),
+    }
+
+    impl fmt::Display for BridgeTestError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Io(err) => err.fmt(formatter),
+                Self::Credentials(err) => err.fmt(formatter),
+                Self::Bridge(err) => err.fmt(formatter),
+                Self::Json(err) => err.fmt(formatter),
+                Self::Ws(err) => err.fmt(formatter),
+                Self::InvalidHeader(err) => err.fmt(formatter),
+                Self::InvalidHarness(err) => err.fmt(formatter),
+                Self::InvalidSessionKey(err) => err.fmt(formatter),
+                Self::Join(err) => err.fmt(formatter),
+                Self::Protocol(msg) => formatter.write_str(msg),
+            }
+        }
+    }
+
+    impl Error for BridgeTestError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            match self {
+                Self::Io(err) => Some(err),
+                Self::Credentials(err) => Some(err),
+                Self::Bridge(err) => Some(err),
+                Self::Json(err) => Some(err),
+                Self::Ws(err) => Some(err),
+                Self::InvalidHeader(err) => Some(err),
+                Self::InvalidHarness(err) => Some(err),
+                Self::InvalidSessionKey(err) => Some(err),
+                Self::Join(err) => Some(err),
+                Self::Protocol(_) => None,
+            }
+        }
+    }
+
+    impl From<std::io::Error> for BridgeTestError {
+        fn from(err: std::io::Error) -> Self {
+            Self::Io(err)
+        }
+    }
+
+    impl From<GuestCredentialsError> for BridgeTestError {
+        fn from(err: GuestCredentialsError) -> Self {
+            Self::Credentials(err)
+        }
+    }
+
+    impl From<AgentdBridgeError> for BridgeTestError {
+        fn from(err: AgentdBridgeError) -> Self {
+            Self::Bridge(Box::new(err))
+        }
+    }
+
+    impl From<serde_json::Error> for BridgeTestError {
+        fn from(err: serde_json::Error) -> Self {
+            Self::Json(err)
+        }
+    }
+
+    impl From<tokio_tungstenite::tungstenite::Error> for BridgeTestError {
+        fn from(err: tokio_tungstenite::tungstenite::Error) -> Self {
+            Self::Ws(Box::new(err))
+        }
+    }
+
+    impl From<axum::http::header::InvalidHeaderValue> for BridgeTestError {
+        fn from(err: axum::http::header::InvalidHeaderValue) -> Self {
+            Self::InvalidHeader(err)
+        }
+    }
+
+    impl From<InvalidHarnessId> for BridgeTestError {
+        fn from(err: InvalidHarnessId) -> Self {
+            Self::InvalidHarness(err)
+        }
+    }
+
+    impl From<InvalidSessionKey> for BridgeTestError {
+        fn from(err: InvalidSessionKey) -> Self {
+            Self::InvalidSessionKey(err)
+        }
+    }
+
+    impl From<tokio::task::JoinError> for BridgeTestError {
+        fn from(err: tokio::task::JoinError) -> Self {
+            Self::Join(err)
+        }
+    }
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(path = %self.path.display(), %err, "failed to clean up bridge test dir");
+            }
+        }
+    }
+
+    struct BridgeTestServer {
+        temp_dir: TempDirGuard,
+        credentials: GuestCredentials,
+        broker: Arc<AgentdBroker>,
+        ws_addr: SocketAddr,
+        shutdown: CancellationToken,
+        server_task: JoinHandle<()>,
+    }
+
+    impl BridgeTestServer {
+        async fn start(prefix: &str) -> Result<Self, BridgeTestError> {
+            let temp_dir = TempDirGuard::new(prefix)?;
+            let credentials =
+                GuestCredentials::start(temp_dir.path.join("guest-credentials")).await?;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let ws_addr = listener.local_addr()?;
+            let broker = Arc::new(AgentdBroker::new(
+                format!("ws://{ws_addr}/agentd"),
+                credentials.handle(),
+            ));
+            let shutdown = CancellationToken::new();
+            let ws_broker = Arc::clone(&broker);
+            let ws_shutdown = shutdown.clone();
+            let app = Router::new().route(
+                "/agentd",
+                get(move |headers: HeaderMap, ws: WebSocketUpgrade| {
+                    let broker_inner = Arc::clone(&ws_broker);
+                    let shutdown_inner = ws_shutdown.clone();
+                    async move { handle_agentd_ws(&headers, ws, broker_inner, shutdown_inner) }
+                }),
+            );
+            let serve_shutdown = shutdown.clone();
+            let server_task = tokio::spawn(async move {
+                let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+                    serve_shutdown.cancelled().await;
+                });
+                if let Err(err) = server.await {
+                    tracing::warn!(%err, "bridge test server exited with error");
+                }
+            });
+            Ok(Self {
+                temp_dir,
+                credentials,
+                broker,
+                ws_addr,
+                shutdown,
+                server_task,
+            })
+        }
+
+        async fn connect_peer(
+            &self,
+            conv_id: ConversationId,
+            capabilities: Vec<String>,
+        ) -> Result<
+            (
+                Uuid,
+                tokio_tungstenite::WebSocketStream<
+                    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+                >,
+            ),
+            BridgeTestError,
+        > {
+            let token_path = self.broker.provision_conversation(conv_id).await?;
+            let client_cfg: AgentdClientConfig = serde_json::from_slice(&fs::read(token_path)?)?;
+            let mut request = format!("ws://{}/agentd", self.ws_addr).into_client_request()?;
+            let auth_val = axum::http::HeaderValue::from_str(&format!(
+                "Bearer {}",
+                client_cfg.token.as_str()
+            ))?;
+            assert!(
+                request
+                    .headers_mut()
+                    .insert("authorization", auth_val)
+                    .is_none()
+            );
+
+            let (mut ws_stream, _) = tokio_tungstenite::connect_async(request).await?;
+            let hello = serde_json::to_string(&AgentdToHost::Hello {
+                protocol_version: AGENT_PROTOCOL_VERSION,
+                capabilities,
+            })?;
+            ws_stream.send(ClientMessage::Text(hello.into())).await?;
+
+            let cancel = CancellationToken::new();
+            let peer_id = self
+                .broker
+                .wait_for_conversation_peer(conv_id, &cancel)
+                .await?;
+            Ok((peer_id, ws_stream))
+        }
+
+        async fn finish(self) -> Result<(), BridgeTestError> {
+            self.shutdown.cancel();
+            self.broker.shutdown();
+            self.credentials.shutdown().await;
+            self.server_task.await?;
+            drop(self.temp_dir);
+            Ok(())
+        }
+    }
+
+    fn test_start_spec(cwd: &str) -> Result<StartSessionSpec, BridgeTestError> {
+        Ok(StartSessionSpec {
+            harness: HarnessId::parse("pi")?,
+            cwd: cwd.to_owned(),
+            session_dir: format!("{cwd}/sessions"),
+            resume_session_id: None,
+            model: String::from("test-model"),
+            reasoning_effort: ReasoningEffortLevel::High,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            disable_subagents: true,
+        })
+    }
 
     #[test]
     fn stale_write_seq_does_not_clobber_newer_agentd_token() {
@@ -1592,5 +1983,439 @@ mod tests {
             tokens.get("vm-1").map(|entry| entry.token.as_str()),
             Some("token-newer")
         );
+    }
+
+    type TestWsStream = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    struct MultiplexPeerReport {
+        cancelled_keys: Vec<SessionKey>,
+        closed_keys: Vec<SessionKey>,
+    }
+
+    fn test_turn_params(prompt: &str) -> RunTurnParams {
+        RunTurnParams {
+            prompt: prompt.to_owned(),
+            attachments: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+        }
+    }
+
+    async fn send_agentd_frame(
+        sink: &mut futures_util::stream::SplitSink<TestWsStream, ClientMessage>,
+        message: &AgentdToHost,
+    ) -> Result<(), BridgeTestError> {
+        let encoded = serde_json::to_string(message)?;
+        sink.send(ClientMessage::Text(encoded.into())).await?;
+        Ok(())
+    }
+
+    async fn handle_multiplex_echo_command(
+        sink: &mut futures_util::stream::SplitSink<TestWsStream, ClientMessage>,
+        command: HostToAgentd,
+        active_turns: &mut Vec<(SessionKey, String)>,
+        cancelled_keys: &mut Vec<SessionKey>,
+        closed_keys: &mut Vec<SessionKey>,
+    ) -> Result<bool, BridgeTestError> {
+        match command {
+            HostToAgentd::StartSession {
+                request_id,
+                session_key,
+                spec,
+            } => {
+                let reply = AgentdToHost::SessionReady {
+                    request_id,
+                    session_id: format!("sess-{}", session_key.as_str()),
+                    session_key,
+                    harness: spec.harness,
+                };
+                send_agentd_frame(sink, &reply).await?;
+            }
+            HostToAgentd::RunTurn {
+                request_id,
+                session_key,
+                turn_id,
+                ..
+            } => {
+                if closed_keys.contains(&session_key) {
+                    let err = AgentdToHost::CommandError {
+                        request_id,
+                        code: AgentErrorCode::SessionNotActive,
+                        message: String::from("session closed"),
+                    };
+                    send_agentd_frame(sink, &err).await?;
+                    return Ok(true);
+                }
+                let reply = AgentdToHost::TurnAccepted {
+                    request_id,
+                    session_key: session_key.clone(),
+                    turn_id: turn_id.clone(),
+                };
+                send_agentd_frame(sink, &reply).await?;
+                active_turns.push((session_key, turn_id));
+                if active_turns.len() == 2 {
+                    for (key, tid) in active_turns.iter() {
+                        let delta = AgentdToHost::TurnEvent {
+                            session_key: key.clone(),
+                            turn_id: tid.clone(),
+                            event: HarnessTurnEvent::TextDelta {
+                                stream_id: String::from("s1"),
+                                delta: format!("chunk-for-{}", key.as_str()),
+                            },
+                        };
+                        send_agentd_frame(sink, &delta).await?;
+                    }
+                }
+            }
+            HostToAgentd::CancelTurn {
+                session_key,
+                turn_id,
+                ..
+            } => {
+                cancelled_keys.push(session_key.clone());
+                let cancelled_evt = AgentdToHost::TurnEvent {
+                    session_key,
+                    turn_id,
+                    event: HarnessTurnEvent::TurnCompleted { cancelled: true },
+                };
+                send_agentd_frame(sink, &cancelled_evt).await?;
+                for (key, tid) in active_turns.iter() {
+                    if !cancelled_keys.contains(key) {
+                        let done_evt = AgentdToHost::TurnEvent {
+                            session_key: key.clone(),
+                            turn_id: tid.clone(),
+                            event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+                        };
+                        send_agentd_frame(sink, &done_evt).await?;
+                    }
+                }
+            }
+            HostToAgentd::CloseSession {
+                request_id,
+                session_key,
+            } => {
+                closed_keys.push(session_key.clone());
+                let reply = AgentdToHost::SessionClosed {
+                    request_id,
+                    session_key,
+                };
+                send_agentd_frame(sink, &reply).await?;
+            }
+            _ => return Err(BridgeTestError::Protocol("unexpected host command")),
+        }
+        Ok(false)
+    }
+
+    fn spawn_multiplex_echo_peer(
+        ws_stream: TestWsStream,
+    ) -> JoinHandle<Result<MultiplexPeerReport, BridgeTestError>> {
+        tokio::spawn(async move {
+            let (mut sink, mut stream) = ws_stream.split();
+            let mut active_turns: Vec<(SessionKey, String)> = Vec::new();
+            let mut closed_keys: Vec<SessionKey> = Vec::new();
+            let mut cancelled_keys: Vec<SessionKey> = Vec::new();
+
+            while let Some(frame) = stream.next().await {
+                let ClientMessage::Text(text) = frame? else {
+                    continue;
+                };
+                let command: HostToAgentd = serde_json::from_str(text.as_str())?;
+                if handle_multiplex_echo_command(
+                    &mut sink,
+                    command,
+                    &mut active_turns,
+                    &mut cancelled_keys,
+                    &mut closed_keys,
+                )
+                .await?
+                {
+                    break;
+                }
+            }
+            Ok(MultiplexPeerReport {
+                cancelled_keys,
+                closed_keys,
+            })
+        })
+    }
+
+    fn spawn_legacy_peer(
+        ws_stream: TestWsStream,
+    ) -> JoinHandle<Result<Vec<SessionKey>, BridgeTestError>> {
+        tokio::spawn(async move {
+            let (mut sink, mut stream) = ws_stream.split();
+            let mut seen_keys = Vec::new();
+            while let Some(frame) = stream.next().await {
+                let ClientMessage::Text(text) = frame? else {
+                    continue;
+                };
+                let cmd: HostToAgentd = serde_json::from_str(text.as_str())?;
+                if let Some(key) = cmd.session_key() {
+                    seen_keys.push(key.clone());
+                }
+                match cmd {
+                    HostToAgentd::StartSession {
+                        request_id, spec, ..
+                    } => {
+                        let legacy_reply = format!(
+                            r#"{{"type":"session_ready","request_id":"{request_id}","session_id":"legacy-1","harness":"{}"}}"#,
+                            spec.harness
+                        );
+                        sink.send(ClientMessage::Text(legacy_reply.into())).await?;
+                    }
+                    HostToAgentd::CloseSession { request_id, .. } => {
+                        let legacy_reply =
+                            format!(r#"{{"type":"session_closed","request_id":"{request_id}"}}"#);
+                        sink.send(ClientMessage::Text(legacy_reply.into())).await?;
+                        break;
+                    }
+                    _ => return Err(BridgeTestError::Protocol("unexpected legacy command")),
+                }
+            }
+            Ok(seen_keys)
+        })
+    }
+
+    #[tokio::test]
+    async fn multiplex_bridge_isolates_interleaved_turns_cancel_and_close()
+    -> Result<(), BridgeTestError> {
+        let server = BridgeTestServer::start("beamshift-bridge-mux").await?;
+        let conv_id = ConversationId::new(101);
+        let (peer_id, ws_stream) = server
+            .connect_peer(
+                conv_id,
+                vec![AgentCapability::Multiplex.as_str().to_owned()],
+            )
+            .await?;
+
+        let primary = SessionKey::primary();
+        let sub1 = SessionKey::parse("subagent-1")?;
+        let shared_turn_id = TurnId::new(String::from("shared-turn-id"));
+        let cancel = CancellationToken::new();
+        let peer_task = spawn_multiplex_echo_peer(ws_stream);
+
+        let primary_sid = server
+            .broker
+            .start_session(peer_id, &primary, test_start_spec("/w/p")?, &cancel)
+            .await?;
+        let subagent_sid = server
+            .broker
+            .start_session(peer_id, &sub1, test_start_spec("/w/s1")?, &cancel)
+            .await?;
+        assert_eq!(primary_sid.as_str(), "sess-primary");
+        assert_eq!(subagent_sid.as_str(), "sess-subagent-1");
+
+        let mut primary_rx = server
+            .broker
+            .run_turn(
+                peer_id,
+                &primary,
+                &shared_turn_id,
+                test_turn_params("p"),
+                &cancel,
+            )
+            .await?;
+        let mut subagent_rx = server
+            .broker
+            .run_turn(
+                peer_id,
+                &sub1,
+                &shared_turn_id,
+                test_turn_params("s"),
+                &cancel,
+            )
+            .await?;
+
+        assert_eq!(
+            primary_rx.recv().await,
+            Some(HarnessTurnEvent::TextDelta {
+                stream_id: String::from("s1"),
+                delta: String::from("chunk-for-primary"),
+            })
+        );
+        assert_eq!(
+            subagent_rx.recv().await,
+            Some(HarnessTurnEvent::TextDelta {
+                stream_id: String::from("s1"),
+                delta: String::from("chunk-for-subagent-1"),
+            })
+        );
+
+        server
+            .broker
+            .cancel_turn(peer_id, &primary, &shared_turn_id)?;
+        assert_eq!(
+            primary_rx.recv().await,
+            Some(HarnessTurnEvent::TurnCompleted { cancelled: true })
+        );
+        assert_eq!(
+            subagent_rx.recv().await,
+            Some(HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+
+        server.broker.send_close_session_nowait(peer_id, &sub1)?;
+        let closed_turn_err = server
+            .broker
+            .run_turn(
+                peer_id,
+                &sub1,
+                &TurnId::new(String::from("turn-after-close")),
+                test_turn_params("after-close"),
+                &cancel,
+            )
+            .await;
+        assert!(matches!(
+            closed_turn_err,
+            Err(AgentdBridgeError::CommandFailed {
+                code: AgentErrorCode::SessionNotActive,
+                ..
+            })
+        ));
+        let report = peer_task.await??;
+        assert_eq!(report.cancelled_keys, vec![primary]);
+        assert_eq!(report.closed_keys, vec![sub1]);
+
+        server.finish().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_peer_without_multiplex_capability_rejects_non_primary_session_keys()
+    -> Result<(), BridgeTestError> {
+        let server = BridgeTestServer::start("beamshift-bridge-legacy").await?;
+        let conv_id = ConversationId::new(202);
+        let (peer_id, ws_stream) = server
+            .connect_peer(conv_id, vec![AgentCapability::Session.as_str().to_owned()])
+            .await?;
+
+        let primary = SessionKey::primary();
+        let sub1 = SessionKey::parse("subagent-legacy")?;
+        let turn_id = TurnId::new(String::from("turn-1"));
+        let source_sid = HarnessSessionId::new(String::from("sess-src"));
+        let cancel = CancellationToken::new();
+        let peer_task = spawn_legacy_peer(ws_stream);
+
+        assert!(matches!(
+            server
+                .broker
+                .start_session(peer_id, &sub1, test_start_spec("/w/sub")?, &cancel)
+                .await,
+            Err(AgentdBridgeError::MultiplexUnsupported)
+        ));
+        assert!(matches!(
+            server
+                .broker
+                .run_turn(peer_id, &sub1, &turn_id, test_turn_params("hi"), &cancel)
+                .await,
+            Err(AgentdBridgeError::MultiplexUnsupported)
+        ));
+        assert!(matches!(
+            server.broker.cancel_turn(peer_id, &sub1, &turn_id),
+            Err(AgentdBridgeError::MultiplexUnsupported)
+        ));
+        assert!(matches!(
+            server
+                .broker
+                .fork_session(peer_id, &sub1, &source_sid, None, &cancel)
+                .await,
+            Err(AgentdBridgeError::MultiplexUnsupported)
+        ));
+        assert!(matches!(
+            server
+                .broker
+                .compact_session(peer_id, &sub1, None, &cancel)
+                .await,
+            Err(AgentdBridgeError::MultiplexUnsupported)
+        ));
+        assert!(matches!(
+            server.broker.send_close_session_nowait(peer_id, &sub1),
+            Err(AgentdBridgeError::MultiplexUnsupported)
+        ));
+
+        let sid = server
+            .broker
+            .start_session(peer_id, &primary, test_start_spec("/w/p")?, &cancel)
+            .await?;
+        assert_eq!(sid.as_str(), "legacy-1");
+        server.broker.send_close_session_nowait(peer_id, &primary)?;
+
+        let seen_keys = peer_task.await??;
+        assert_eq!(seen_keys, vec![primary.clone(), primary]);
+
+        server.finish().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn malformed_reply_with_request_id_fails_pending_waiter_immediately()
+    -> Result<(), BridgeTestError> {
+        let server = BridgeTestServer::start("beamshift-bridge-malformed").await?;
+        let conv_id = ConversationId::new(303);
+        let (peer_id, ws_stream) = server
+            .connect_peer(
+                conv_id,
+                vec![AgentCapability::Multiplex.as_str().to_owned()],
+            )
+            .await?;
+
+        let peer_task: JoinHandle<Result<(), BridgeTestError>> = tokio::spawn(async move {
+            let (mut sink, mut stream) = ws_stream.split();
+            let mut reply_count = 0usize;
+            while let Some(frame) = stream.next().await {
+                let ClientMessage::Text(text) = frame? else {
+                    continue;
+                };
+                match serde_json::from_str::<HostToAgentd>(text.as_str())? {
+                    HostToAgentd::StartSession {
+                        request_id,
+                        session_key,
+                        spec,
+                    } => {
+                        reply_count += 1;
+                        if reply_count == 1 {
+                            let malformed = format!(
+                                r#"{{"type":"session_ready","request_id":"{request_id}","session_key":"","session_id":"bad","harness":"{}"}}"#,
+                                spec.harness
+                            );
+                            sink.send(ClientMessage::Text(malformed.into())).await?;
+                        } else {
+                            let valid = AgentdToHost::SessionReady {
+                                request_id,
+                                session_key,
+                                session_id: String::from("sess-ok"),
+                                harness: spec.harness,
+                            };
+                            send_agentd_frame(&mut sink, &valid).await?;
+                            break;
+                        }
+                    }
+                    _ => return Err(BridgeTestError::Protocol("unexpected command")),
+                }
+            }
+            Ok(())
+        });
+
+        let primary = SessionKey::primary();
+        let cancel = CancellationToken::new();
+        let malformed_err = server
+            .broker
+            .start_session(peer_id, &primary, test_start_spec("/w/bad")?, &cancel)
+            .await;
+        assert!(matches!(
+            malformed_err,
+            Err(AgentdBridgeError::UnexpectedReply)
+        ));
+
+        let sid = server
+            .broker
+            .start_session(peer_id, &primary, test_start_spec("/w/ok")?, &cancel)
+            .await?;
+        assert_eq!(sid.as_str(), "sess-ok");
+
+        peer_task.await??;
+        server.finish().await?;
+        Ok(())
     }
 }

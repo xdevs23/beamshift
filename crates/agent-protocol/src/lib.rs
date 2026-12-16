@@ -1,12 +1,211 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+use std::borrow::Borrow;
+use std::error::Error;
 use std::fmt;
+use std::str::FromStr;
 
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const AGENT_PROTOCOL_VERSION: u32 = 1;
+
+const PRIMARY_SESSION_KEY: &str = "primary";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownAgentCapability {
+    raw: String,
+}
+
+impl UnknownAgentCapability {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+}
+
+impl fmt::Display for UnknownAgentCapability {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "unknown agent capability '{}'", self.raw)
+    }
+}
+
+impl Error for UnknownAgentCapability {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AgentCapability {
+    Discover,
+    Session,
+    Fork,
+    Compact,
+    Multiplex,
+}
+
+impl AgentCapability {
+    pub const ALL: [Self; 5] = [
+        Self::Discover,
+        Self::Session,
+        Self::Fork,
+        Self::Compact,
+        Self::Multiplex,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Discover => "discover",
+            Self::Session => "session",
+            Self::Fork => "fork",
+            Self::Compact => "compact",
+            Self::Multiplex => "multiplex",
+        }
+    }
+}
+
+impl fmt::Display for AgentCapability {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AgentCapability {
+    type Err = UnknownAgentCapability;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "discover" => Ok(Self::Discover),
+            "session" => Ok(Self::Session),
+            "fork" => Ok(Self::Fork),
+            "compact" => Ok(Self::Compact),
+            "multiplex" => Ok(Self::Multiplex),
+            other => Err(UnknownAgentCapability {
+                raw: other.to_owned(),
+            }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RequestIdHeader {
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+#[must_use]
+pub fn extract_request_id(raw_json: &str) -> Option<String> {
+    serde_json::from_str::<RequestIdHeader>(raw_json)
+        .ok()
+        .and_then(|header| header.request_id)
+        .filter(|id| !id.is_empty())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidSessionKey {
+    Empty,
+    InvalidCharacter { raw: String, ch: char },
+}
+
+impl fmt::Display for InvalidSessionKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("session key cannot be empty"),
+            Self::InvalidCharacter { raw, ch } => {
+                write!(
+                    formatter,
+                    "session key '{raw}' contains invalid character '{}'",
+                    ch.escape_default()
+                )
+            }
+        }
+    }
+}
+
+impl Error for InvalidSessionKey {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct SessionKey(String);
+
+impl SessionKey {
+    #[must_use]
+    pub fn primary() -> Self {
+        Self(String::from(PRIMARY_SESSION_KEY))
+    }
+
+    pub fn parse(raw: impl Into<String>) -> Result<Self, InvalidSessionKey> {
+        let raw = raw.into();
+        if raw.trim().is_empty() {
+            return Err(InvalidSessionKey::Empty);
+        }
+        if let Some(ch) = raw.chars().find(|ch| ch.is_control() || ch.is_whitespace()) {
+            return Err(InvalidSessionKey::InvalidCharacter { raw, ch });
+        }
+        Ok(Self(raw))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn is_primary(&self) -> bool {
+        self.0 == PRIMARY_SESSION_KEY
+    }
+}
+
+impl fmt::Display for SessionKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for SessionKey {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for SessionKey {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for SessionKey {
+    type Err = InvalidSessionKey;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for SessionKey {
+    type Error = InvalidSessionKey;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for SessionKey {
+    type Error = InvalidSessionKey;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -183,10 +382,14 @@ pub enum HostToAgentd {
     },
     StartSession {
         request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
         spec: StartSessionSpec,
     },
     RunTurn {
         request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
         turn_id: String,
         prompt: String,
         #[serde(default)]
@@ -198,22 +401,45 @@ pub enum HostToAgentd {
     },
     CancelTurn {
         request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
         turn_id: String,
     },
     ForkSession {
         request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
         source_session_id: String,
         #[serde(default)]
         target_entry_id: Option<String>,
     },
     CompactSession {
         request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
         #[serde(default)]
         instructions: Option<String>,
     },
     CloseSession {
         request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
     },
+}
+
+impl HostToAgentd {
+    #[must_use]
+    pub const fn session_key(&self) -> Option<&SessionKey> {
+        match self {
+            Self::DiscoverCatalog { .. } => None,
+            Self::StartSession { session_key, .. }
+            | Self::RunTurn { session_key, .. }
+            | Self::CancelTurn { session_key, .. }
+            | Self::ForkSession { session_key, .. }
+            | Self::CompactSession { session_key, .. }
+            | Self::CloseSession { session_key, .. } => Some(session_key),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,31 +456,355 @@ pub enum AgentdToHost {
     },
     SessionReady {
         request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
         session_id: String,
         harness: HarnessId,
     },
     TurnAccepted {
         request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
         turn_id: String,
     },
     TurnEvent {
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
         turn_id: String,
         event: HarnessTurnEvent,
     },
     ForkResult {
         request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
         session_id: String,
     },
     CompactResult {
         request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
         summary: String,
     },
     SessionClosed {
         request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
     },
     CommandError {
         request_id: String,
         code: AgentErrorCode,
         message: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::error::Error;
+    use std::fmt;
+
+    use beamshift_contracts::{HarnessId, InvalidHarnessId, ReasoningEffortLevel};
+
+    use super::{
+        AgentCapability, AgentdToHost, HarnessTurnEvent, HostToAgentd, InvalidSessionKey,
+        SessionKey, StartSessionSpec, TurnAttachment, UnknownAgentCapability, extract_request_id,
+    };
+
+    #[derive(Debug)]
+    enum ProtocolTestError {
+        InvalidKey(InvalidSessionKey),
+        UnknownCapability(UnknownAgentCapability),
+        InvalidHarness(InvalidHarnessId),
+        Json(serde_json::Error),
+    }
+
+    impl fmt::Display for ProtocolTestError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::InvalidKey(err) => err.fmt(formatter),
+                Self::UnknownCapability(err) => err.fmt(formatter),
+                Self::InvalidHarness(err) => err.fmt(formatter),
+                Self::Json(err) => err.fmt(formatter),
+            }
+        }
+    }
+
+    impl Error for ProtocolTestError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            match self {
+                Self::InvalidKey(err) => Some(err),
+                Self::UnknownCapability(err) => Some(err),
+                Self::InvalidHarness(err) => Some(err),
+                Self::Json(err) => Some(err),
+            }
+        }
+    }
+
+    impl From<InvalidSessionKey> for ProtocolTestError {
+        fn from(err: InvalidSessionKey) -> Self {
+            Self::InvalidKey(err)
+        }
+    }
+
+    impl From<UnknownAgentCapability> for ProtocolTestError {
+        fn from(err: UnknownAgentCapability) -> Self {
+            Self::UnknownCapability(err)
+        }
+    }
+
+    impl From<InvalidHarnessId> for ProtocolTestError {
+        fn from(err: InvalidHarnessId) -> Self {
+            Self::InvalidHarness(err)
+        }
+    }
+
+    impl From<serde_json::Error> for ProtocolTestError {
+        fn from(err: serde_json::Error) -> Self {
+            Self::Json(err)
+        }
+    }
+
+    #[test]
+    fn session_key_parses_valid_and_rejects_invalid_values() -> Result<(), ProtocolTestError> {
+        let primary = SessionKey::primary();
+        assert_eq!(primary.as_str(), "primary");
+        assert!(primary.is_primary());
+        assert_eq!(primary.to_string(), "primary");
+
+        let sub = SessionKey::parse("subagent:worker-1_a")?;
+        assert_eq!(sub.as_str(), "subagent:worker-1_a");
+        assert!(!sub.is_primary());
+        assert_eq!(sub.to_string(), "subagent:worker-1_a");
+
+        assert_eq!(SessionKey::parse(""), Err(InvalidSessionKey::Empty));
+        assert_eq!(SessionKey::parse("   \t "), Err(InvalidSessionKey::Empty));
+        assert_eq!(
+            SessionKey::parse("bad key"),
+            Err(InvalidSessionKey::InvalidCharacter {
+                raw: String::from("bad key"),
+                ch: ' ',
+            })
+        );
+        assert_eq!(
+            SessionKey::parse("bad\nkey"),
+            Err(InvalidSessionKey::InvalidCharacter {
+                raw: String::from("bad\nkey"),
+                ch: '\n',
+            })
+        );
+        assert_eq!(
+            SessionKey::parse("bad\0key"),
+            Err(InvalidSessionKey::InvalidCharacter {
+                raw: String::from("bad\0key"),
+                ch: '\0',
+            })
+        );
+
+        let encoded = serde_json::to_string(&sub)?;
+        assert_eq!(encoded, r#""subagent:worker-1_a""#);
+        let decoded: SessionKey = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, sub);
+        assert!(serde_json::from_str::<SessionKey>(r#""""#).is_err());
+        assert!(serde_json::from_str::<SessionKey>(r#""   ""#).is_err());
+        assert!(serde_json::from_str::<SessionKey>(r#""bad\u0000key""#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn round_trips_multiplexed_host_messages() -> Result<(), ProtocolTestError> {
+        let harness = HarnessId::parse("pi")?;
+        let sub_key = SessionKey::parse("subagent-42")?;
+        let spec = StartSessionSpec {
+            harness,
+            cwd: String::from("/workspace/sub"),
+            session_dir: String::from("/sessions/sub"),
+            resume_session_id: Some(String::from("sess-prev")),
+            model: String::from("model-x"),
+            reasoning_effort: ReasoningEffortLevel::High,
+            system_prompt_append: Some(String::from("subagent instructions")),
+            mcp_config_path: Some(String::from("/run/mcp-sub.json")),
+            disable_subagents: true,
+        };
+
+        let host_messages = vec![
+            HostToAgentd::StartSession {
+                request_id: String::from("r1"),
+                session_key: sub_key.clone(),
+                spec,
+            },
+            HostToAgentd::RunTurn {
+                request_id: String::from("r2"),
+                session_key: sub_key.clone(),
+                turn_id: String::from("t1"),
+                prompt: String::from("hello"),
+                attachments: vec![TurnAttachment {
+                    path: String::from("/tmp/a.txt"),
+                    display_name: String::from("a.txt"),
+                    media_type: String::from("text/plain"),
+                    size_bytes: 5,
+                }],
+                model: Some(String::from("model-x")),
+                reasoning_effort: Some(ReasoningEffortLevel::Medium),
+            },
+            HostToAgentd::CancelTurn {
+                request_id: String::from("r3"),
+                session_key: sub_key.clone(),
+                turn_id: String::from("t1"),
+            },
+            HostToAgentd::ForkSession {
+                request_id: String::from("r4"),
+                session_key: sub_key.clone(),
+                source_session_id: String::from("sess-1"),
+                target_entry_id: Some(String::from("entry-9")),
+            },
+            HostToAgentd::CompactSession {
+                request_id: String::from("r5"),
+                session_key: sub_key.clone(),
+                instructions: Some(String::from("brief")),
+            },
+            HostToAgentd::CloseSession {
+                request_id: String::from("r6"),
+                session_key: sub_key.clone(),
+            },
+        ];
+
+        for msg in host_messages {
+            assert_eq!(msg.session_key(), Some(&sub_key));
+            let json = serde_json::to_string(&msg)?;
+            let decoded: HostToAgentd = serde_json::from_str(&json)?;
+            assert_eq!(decoded, msg);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn round_trips_multiplexed_agentd_messages() -> Result<(), ProtocolTestError> {
+        let harness = HarnessId::parse("pi")?;
+        let sub_key = SessionKey::parse("subagent-42")?;
+        let agentd_messages = vec![
+            AgentdToHost::SessionReady {
+                request_id: String::from("r1"),
+                session_key: sub_key.clone(),
+                session_id: String::from("sess-1"),
+                harness,
+            },
+            AgentdToHost::TurnAccepted {
+                request_id: String::from("r2"),
+                session_key: sub_key.clone(),
+                turn_id: String::from("t1"),
+            },
+            AgentdToHost::TurnEvent {
+                session_key: sub_key.clone(),
+                turn_id: String::from("t1"),
+                event: HarnessTurnEvent::TextDelta {
+                    stream_id: String::from("s1"),
+                    delta: String::from("chunk"),
+                },
+            },
+            AgentdToHost::ForkResult {
+                request_id: String::from("r4"),
+                session_key: sub_key.clone(),
+                session_id: String::from("sess-2"),
+            },
+            AgentdToHost::CompactResult {
+                request_id: String::from("r5"),
+                session_key: sub_key.clone(),
+                summary: String::from("summary"),
+            },
+            AgentdToHost::SessionClosed {
+                request_id: String::from("r6"),
+                session_key: sub_key,
+            },
+        ];
+
+        for msg in agentd_messages {
+            let json = serde_json::to_string(&msg)?;
+            let decoded: AgentdToHost = serde_json::from_str(&json)?;
+            assert_eq!(decoded, msg);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn omitted_session_key_defaults_to_primary_for_legacy_wire_frames()
+    -> Result<(), ProtocolTestError> {
+        let primary = SessionKey::primary();
+
+        let host_frames = [
+            r#"{"type":"start_session","request_id":"r1","spec":{"harness":"pi","cwd":"/w","session_dir":"/s","model":"m","reasoning_effort":"high"}}"#,
+            r#"{"type":"run_turn","request_id":"r2","turn_id":"t1","prompt":"hi"}"#,
+            r#"{"type":"cancel_turn","request_id":"r3","turn_id":"t1"}"#,
+            r#"{"type":"fork_session","request_id":"r4","source_session_id":"s1"}"#,
+            r#"{"type":"compact_session","request_id":"r5"}"#,
+            r#"{"type":"close_session","request_id":"r6"}"#,
+        ];
+        for frame in host_frames {
+            let decoded: HostToAgentd = serde_json::from_str(frame)?;
+            assert_eq!(decoded.session_key(), Some(&primary));
+        }
+
+        let agentd_frames = [
+            r#"{"type":"session_ready","request_id":"r1","session_id":"s1","harness":"pi"}"#,
+            r#"{"type":"turn_accepted","request_id":"r2","turn_id":"t1"}"#,
+            r#"{"type":"turn_event","turn_id":"t1","event":{"type":"turn_completed","cancelled":false}}"#,
+            r#"{"type":"fork_result","request_id":"r4","session_id":"s2"}"#,
+            r#"{"type":"compact_result","request_id":"r5","summary":"ok"}"#,
+            r#"{"type":"session_closed","request_id":"r6"}"#,
+        ];
+        for frame in agentd_frames {
+            let decoded: AgentdToHost = serde_json::from_str(frame)?;
+            match decoded {
+                AgentdToHost::SessionReady { session_key, .. }
+                | AgentdToHost::TurnAccepted { session_key, .. }
+                | AgentdToHost::TurnEvent { session_key, .. }
+                | AgentdToHost::ForkResult { session_key, .. }
+                | AgentdToHost::CompactResult { session_key, .. }
+                | AgentdToHost::SessionClosed { session_key, .. } => {
+                    assert_eq!(session_key, primary);
+                }
+                other => assert!(matches!(other, AgentdToHost::SessionClosed { .. })),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn agent_capability_round_trips_and_ignores_unknown_hello_entries()
+    -> Result<(), ProtocolTestError> {
+        for capability in AgentCapability::ALL {
+            let parsed: AgentCapability = capability.as_str().parse()?;
+            assert_eq!(parsed, capability);
+            let from_display: AgentCapability = capability.to_string().parse()?;
+            assert_eq!(from_display, capability);
+        }
+
+        assert!(matches!(
+            "future_capability".parse::<AgentCapability>(),
+            Err(ref err) if err.as_str() == "future_capability"
+        ));
+
+        let hello_frame = r#"{"type":"hello","protocol_version":1,"capabilities":["discover","multiplex","future_capability"]}"#;
+        let decoded: AgentdToHost = serde_json::from_str(hello_frame)?;
+        match decoded {
+            AgentdToHost::Hello { capabilities, .. } => {
+                let parsed: BTreeSet<AgentCapability> = capabilities
+                    .iter()
+                    .filter_map(|raw| raw.parse::<AgentCapability>().ok())
+                    .collect();
+                assert_eq!(
+                    parsed,
+                    BTreeSet::from([AgentCapability::Discover, AgentCapability::Multiplex])
+                );
+            }
+            other => assert!(matches!(other, AgentdToHost::Hello { .. })),
+        }
+
+        assert_eq!(
+            extract_request_id(r#"{"type":"run_turn","request_id":"req-42","session_key":""}"#),
+            Some(String::from("req-42"))
+        );
+        assert_eq!(extract_request_id(r#"{"request_id":""}"#), None);
+        assert_eq!(extract_request_id("not-json"), None);
+        Ok(())
+    }
 }

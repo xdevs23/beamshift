@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 
 mod client;
+#[cfg(test)]
+mod multiplex_tests;
+mod session_worker;
 
 use std::error::Error;
 use std::io::{self, IsTerminal};

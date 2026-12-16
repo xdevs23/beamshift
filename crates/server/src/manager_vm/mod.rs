@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use beamshift_actor::lock_unpoison;
+use beamshift_agent_protocol::SessionKey;
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError, ConfinedRoot};
 use beamshift_contracts::HarnessId;
 use beamshift_contracts::{ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto};
@@ -1567,7 +1568,9 @@ impl ManagerVmPool {
 
         if !self.shutdown.is_cancelled()
             && let Some(peer_id) = self.agentd.connected_peer_for_conversation(conv_id)
-            && let Err(err) = self.agentd.send_close_session_nowait(peer_id)
+            && let Err(err) = self
+                .agentd
+                .send_close_session_nowait(peer_id, &SessionKey::primary())
         {
             debug!(
                 conversation_id = conv_id.as_i64(),

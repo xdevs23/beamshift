@@ -1,0 +1,31 @@
+{"expect":"initialize"}
+{"send":{"id":1,"result":{"userAgent":"beamshift/0.162.1 (Linux; x86_64) dumb (beamshift; 0.1.0)","codexHome":"/workspace/.codex","platformFamily":"unix","platformOs":"linux"}}}
+{"expect":"initialized"}
+{"expect":"thread/start"}
+{"send":{"id":2,"result":{"thread":{"id":"01941234-5678-7000-8000-000000000050","sessionId":"01941234-5678-7000-8000-000000000050","forkedFromId":null,"parentThreadId":null,"preview":"","ephemeral":false,"section":null,"sectionEnteredAt":null,"projectId":null,"historyMode":"paginated","modelProvider":"openai","model":"gpt-6.1-sol","reasoningEffort":null,"createdAt":1700000005,"updatedAt":1700000005,"recencyAt":1700000005,"status":{"type":"idle"},"path":"/workspace/.codex/sessions/2026/01/01/rollout-01941234-5678-7000-8000-000000000050.jsonl","cwd":"/workspace/project","cliVersion":"0.162.1","originator":"beamshift","source":"vscode","threadSource":null,"agentNickname":null,"agentRole":null,"gitInfo":null,"name":null,"turns":[]},"model":"gpt-6.1-sol","modelProvider":"openai","serviceTier":null,"disabledPluginIds":[],"cwd":"/workspace/project","instructionSources":[],"approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"},"reasoningEffort":null}}}
+{"send":{"method":"thread/started","params":{"thread":{"id":"01941234-5678-7000-8000-000000000050","sessionId":"01941234-5678-7000-8000-000000000050","forkedFromId":null,"parentThreadId":null,"preview":"","ephemeral":false,"section":null,"sectionEnteredAt":null,"projectId":null,"historyMode":"paginated","modelProvider":"openai","model":"gpt-6.1-sol","reasoningEffort":null,"createdAt":1700000005,"updatedAt":1700000005,"recencyAt":1700000005,"status":{"type":"idle"},"path":"/workspace/.codex/sessions/2026/01/01/rollout-01941234-5678-7000-8000-000000000050.jsonl","cwd":"/workspace/project","cliVersion":"0.162.1","originator":"beamshift","source":"vscode","threadSource":null,"agentNickname":null,"agentRole":null,"gitInfo":null,"name":null,"turns":[]}},"emittedAtMs":1700000005001}}
+{"expect":"turn/start"}
+{"send":{"id":3,"result":{"turn":{"id":"01941234-5678-7000-8000-000000000501","items":[],"status":"inProgress","error":null,"startedAt":1700000005,"completedAt":null,"durationMs":null}}}}
+{"send":{"method":"turn/started","params":{"threadId":"01941234-5678-7000-8000-000000000050","turn":{"id":"01941234-5678-7000-8000-000000000501","items":[],"status":"inProgress","error":null,"startedAt":1700000005,"completedAt":null,"durationMs":null}},"emittedAtMs":1700000005010}}
+{"send":{"id":101,"method":"item/commandExecution/requestApproval","params":{"threadId":"01941234-5678-7000-8000-000000000050","turnId":"01941234-5678-7000-8000-000000000501","itemId":"cmd-ap-1","startedAtMs":1700000005011,"command":"rm -rf build","cwd":"/workspace/project","reason":"Unexpected command approval"}}}
+{"expectReply":101}
+{"send":{"id":102,"method":"item/fileChange/requestApproval","params":{"threadId":"01941234-5678-7000-8000-000000000050","turnId":"01941234-5678-7000-8000-000000000501","itemId":"fc-ap-1","startedAtMs":1700000005012,"reason":"Unexpected file change approval","grantRoot":null}}}
+{"expectReply":102}
+{"send":{"id":103,"method":"item/permissions/requestApproval","params":{"threadId":"01941234-5678-7000-8000-000000000050","turnId":"01941234-5678-7000-8000-000000000501","itemId":"perm-ap-1","startedAtMs":1700000005013,"cwd":"/workspace/project","permissions":{"network":{"enabled":true}},"reason":"Unexpected permissions request"}}}
+{"expectReply":103}
+{"send":{"id":104,"method":"item/tool/requestUserInput","params":{"threadId":"01941234-5678-7000-8000-000000000050","turnId":"01941234-5678-7000-8000-000000000501","itemId":"ui-ap-1","isBlocking":true,"questions":[{"id":"q-1","header":"Confirm","question":"Continue?","isOther":false,"isSecret":false,"options":[{"label":"Yes","description":"Proceed"}]}]}}}
+{"expectReply":104}
+{"send":{"id":"elicit-1","method":"mcpServer/elicitation/request","params":{"threadId":"01941234-5678-7000-8000-000000000050","serverName":"beamshift","mode":"url","elicitationId":"el-1","message":"Authenticate external service","url":"https://example.invalid/auth"}}}
+{"expectReply":"elicit-1"}
+{"send":{"id":106,"method":"item/tool/call","params":{"threadId":"01941234-5678-7000-8000-000000000050","turnId":"01941234-5678-7000-8000-000000000501","callId":"dyn-1","tool":"custom_tool","arguments":{"flag":true}}}}
+{"expectReply":106}
+{"send":{"id":"exec-1","method":"execCommandApproval","params":{"conversationId":"01941234-5678-7000-8000-000000000050","callId":"legacy-cmd-1","command":["echo","hi"],"cwd":"/workspace/project","parsedCmd":[{"type":"unknown","cmd":"echo hi"}],"reason":"Legacy exec approval"}}}
+{"expectReply":"exec-1"}
+{"send":{"id":"patch-1","method":"applyPatchApproval","params":{"conversationId":"01941234-5678-7000-8000-000000000050","callId":"legacy-patch-1","fileChanges":{"src/lib.rs":{"type":"update","unified_diff":"@@ -1 +1 @@\n-a\n+b\n","move_path":null}},"reason":"Legacy patch approval"}}}
+{"expectReply":"patch-1"}
+{"send":{"id":"unknown-1","method":"beamshift/unknownServerRequest","params":{"detail":"unsupported"}}}
+{"expectReply":"unknown-1"}
+{"send":{"method":"item/started","params":{"threadId":"01941234-5678-7000-8000-000000000050","turnId":"01941234-5678-7000-8000-000000000501","startedAtMs":1700000005045,"item":{"type":"agentMessage","id":"msg-ap-1","text":"","phase":null,"memoryCitation":null}},"emittedAtMs":1700000005045}}
+{"send":{"method":"item/agentMessage/delta","params":{"threadId":"01941234-5678-7000-8000-000000000050","turnId":"01941234-5678-7000-8000-000000000501","itemId":"msg-ap-1","delta":"Recovered after declining approvals."},"emittedAtMs":1700000005050}}
+{"send":{"method":"item/completed","params":{"threadId":"01941234-5678-7000-8000-000000000050","turnId":"01941234-5678-7000-8000-000000000501","completedAtMs":1700000005055,"item":{"type":"agentMessage","id":"msg-ap-1","text":"Recovered after declining approvals.","phase":"final_answer","memoryCitation":null}},"emittedAtMs":1700000005055}}
+{"send":{"method":"turn/completed","params":{"threadId":"01941234-5678-7000-8000-000000000050","turn":{"id":"01941234-5678-7000-8000-000000000501","items":[],"status":"completed","error":null,"startedAt":1700000005,"completedAt":1700000006,"durationMs":60}},"emittedAtMs":1700000005060}}

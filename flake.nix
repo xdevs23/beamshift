@@ -254,7 +254,8 @@
       setupCargoEnv = pkgs: src: ''
         mkdir -p /build/cargo-home /build/src
         cp "${cargoConfigFor pkgs}" /build/cargo-home/config.toml
-        cp -r --no-preserve=mode "${src}/." /build/src/
+        cp -r "${src}/." /build/src/
+        chmod -R u+w /build/src
         cd /build/src
       '';
 

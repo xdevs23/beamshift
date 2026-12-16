@@ -29,6 +29,7 @@ path = "src/bin/beamshift_board_notify.rs"
 beamshift-confined-fs.workspace = true
 beamshift-guest-wire.workspace = true
 beamshift-http-range.workspace = true
+nix = { workspace = true, features = ["fs"] }
 percent-encoding.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }

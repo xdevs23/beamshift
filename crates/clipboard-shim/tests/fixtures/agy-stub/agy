@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+set -eu
+if [ -n "${TEST_AGY_STUB_LOG-}" ]; then
+  {
+    printf 'LS_ADDRESS=%s\n' "${ANTIGRAVITY_LS_ADDRESS-}"
+    printf 'CSRF_TOKEN=%s\n' "${ANTIGRAVITY_CSRF_TOKEN-}"
+    printf 'ARGC=%s\n' "$#"
+    for arg in "$@"; do
+      printf 'ARG=%s\n' "$arg"
+    done
+    printf -- '---END---\n'
+  } >> "$TEST_AGY_STUB_LOG"
+fi
+if [ -n "${TEST_AGY_STUB_HOOK_BIN-}" ] && [ -n "${TEST_AGY_STUB_HOOK_OUT-}" ]; then
+  printf '%s\n' "${TEST_AGY_STUB_HOOK_PAYLOAD-}" | \
+    "$TEST_AGY_STUB_HOOK_BIN" agy-hook --events-dir "${TEST_AGY_STUB_EVENTS_DIR-}" \
+    > "$TEST_AGY_STUB_HOOK_OUT"
+fi
+exit "${TEST_AGY_STUB_EXIT_CODE:-0}"

@@ -373,6 +373,7 @@ dependencies = [
  "beamshift-confined-fs",
  "beamshift-guest-wire",
  "beamshift-http-range",
+ "nix",
  "percent-encoding",
  "serde",
  "serde_json",

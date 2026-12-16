@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::env;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -9,15 +8,15 @@ use serde::{Deserialize, Serialize};
 use crate::write_stderr_line;
 
 use super::{
-    CursorState, EVENTS_FILE_NAME, MAX_NOTIFICATION_MARKDOWN_CHARS, combine_batch_markdown_bounded,
-    read_cursor_file, read_head_cursor, read_head_cursor_fast, read_unseen_batches,
-    write_json_atomic,
+    StoppedPolicy, claim_unseen_markdown, ensure_private_dir, initialize_cursor_if_missing,
+    mark_cursor_stopped_by_user, validate_cursor_path,
 };
 
-const FALLBACK_CURSORS_DIR_NAME: &str = "beamshift-board-cursors";
-const SCRATCH_DIR_NAME: &str = "scratch";
-const AGY_CURSOR_FILE_NAME: &str = "beamshift_board_cursor.json";
+pub(crate) const FALLBACK_CURSORS_DIR_NAME: &str = "agy-cursors";
+pub(crate) const SCRATCH_DIR_NAME: &str = "scratch";
+pub(crate) const AGY_CURSOR_FILE_NAME: &str = "beamshift_board_cursor.json";
 const AGY_NORMAL_TERMINATION_REASON: &str = "NO_TOOL_CALL";
+const AGY_USER_CANCELED_TERMINATION_REASON: &str = "USER_CANCELED";
 const MAX_HOOK_STDIN_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,8 +91,14 @@ pub fn run_agy_hook_io<R: Read, W: Write>(
         return write_empty_json(writer);
     }
 
-    let Ok(input) = serde_json::from_slice::<AgyHookInput>(&raw) else {
-        return write_empty_json(writer);
+    let input = match serde_json::from_slice::<AgyHookInput>(&raw) {
+        Ok(input) => input,
+        Err(err) => {
+            write_stderr_line(format_args!(
+                "beamshift-board-notify: failed to parse agy-hook stdin: {err}"
+            ));
+            return write_empty_json(writer);
+        }
     };
     let Some(event) = input
         .hook_event_name
@@ -102,141 +107,141 @@ pub fn run_agy_hook_io<R: Read, W: Write>(
     else {
         return write_empty_json(writer);
     };
-    let Some(cursor_path) = resolve_agy_cursor_path(&input) else {
+    let Some(cursor_path) = resolve_agy_cursor_path(events_dir, &input) else {
         return write_empty_json(writer);
     };
+    let fallback_dir = fallback_agy_cursor_dir(events_dir);
+    if cursor_path.parent() == Some(fallback_dir.as_path())
+        && let Err(err) = ensure_private_dir(&fallback_dir)
+    {
+        write_stderr_line(format_args!(
+            "beamshift-board-notify: failed to prepare fallback cursor dir {}: {err}",
+            fallback_dir.display()
+        ));
+        return write_empty_json(writer);
+    }
 
+    dispatch_agy_hook_event(events_dir, &cursor_path, event, &input, writer)
+}
+
+fn dispatch_agy_hook_event<W: Write>(
+    events_dir: &Path,
+    cursor_path: &Path,
+    event: AgyHookEvent,
+    input: &AgyHookInput,
+    writer: &mut W,
+) -> io::Result<()> {
     match event {
         AgyHookEvent::SessionStart => {
-            if !cursor_path.exists() {
-                let head_cursor = read_head_cursor(events_dir);
-                if let Err(err) = write_json_atomic(
-                    &cursor_path,
-                    &CursorState {
-                        cursor: head_cursor,
-                    },
-                ) {
-                    write_stderr_line(format_args!(
-                        "beamshift-board-notify: failed to save session cursor {}: {err}",
-                        cursor_path.display()
-                    ));
-                }
+            if let Err(err) = initialize_cursor_if_missing(events_dir, cursor_path) {
+                write_stderr_line(format_args!(
+                    "beamshift-board-notify: failed to save session cursor {}: {err}",
+                    cursor_path.display()
+                ));
             }
             write_empty_json(writer)
         }
         AgyHookEvent::PreInvocation => {
-            let Some(markdown) = take_unseen_markdown(events_dir, &cursor_path) else {
-                return write_empty_json(writer);
+            let claimed = match claim_unseen_markdown(events_dir, cursor_path, StoppedPolicy::Clear)
+            {
+                Ok(Some(claimed)) => claimed,
+                Ok(None) => return write_empty_json(writer),
+                Err(err) => {
+                    write_stderr_line(format_args!(
+                        "beamshift-board-notify: failed to claim board updates {}: {err}",
+                        cursor_path.display()
+                    ));
+                    return write_empty_json(writer);
+                }
             };
             let output = AgyPreInvocationOutput {
                 inject_steps: vec![AgyInjectStep {
                     system_message: AgySystemMessageStep {
-                        system_message: format!("Beamshift board notification:\n\n{markdown}"),
+                        system_message: format!(
+                            "Beamshift board notification:\n\n{}",
+                            claimed.markdown
+                        ),
                     },
                 }],
             };
             write_json_line(writer, &output)
         }
         AgyHookEvent::Stop => {
+            if input.termination_reason.as_deref() == Some(AGY_USER_CANCELED_TERMINATION_REASON) {
+                if let Err(err) = mark_cursor_stopped_by_user(events_dir, cursor_path) {
+                    write_stderr_line(format_args!(
+                        "beamshift-board-notify: failed to record user cancellation {}: {err}",
+                        cursor_path.display()
+                    ));
+                }
+                return write_empty_json(writer);
+            }
             if input.continuation_active == Some(true)
                 || input.termination_reason.as_deref() != Some(AGY_NORMAL_TERMINATION_REASON)
             {
                 return write_empty_json(writer);
             }
-            let Some(markdown) = take_unseen_markdown(events_dir, &cursor_path) else {
-                return write_empty_json(writer);
-            };
+            let claimed =
+                match claim_unseen_markdown(events_dir, cursor_path, StoppedPolicy::Ignore) {
+                    Ok(Some(claimed)) => claimed,
+                    Ok(None) => return write_empty_json(writer),
+                    Err(err) => {
+                        write_stderr_line(format_args!(
+                            "beamshift-board-notify: failed to claim board updates {}: {err}",
+                            cursor_path.display()
+                        ));
+                        return write_empty_json(writer);
+                    }
+                };
             let output = AgyStopContinueOutput {
                 decision: "continue",
-                reason: format!("Beamshift board updates arrived:\n\n{markdown}"),
+                reason: format!("Beamshift board updates arrived:\n\n{}", claimed.markdown),
             };
             write_json_line(writer, &output)
         }
     }
 }
 
-fn take_unseen_markdown(events_dir: &Path, cursor_path: &Path) -> Option<String> {
-    let head_cursor = read_head_cursor_fast(events_dir);
-    let Some(seen_cursor) = read_cursor_file(cursor_path) else {
-        let initial = head_cursor.unwrap_or(0);
-        if let Err(err) = write_json_atomic(cursor_path, &CursorState { cursor: initial }) {
-            write_stderr_line(format_args!(
-                "beamshift-board-notify: failed to initialize cursor {}: {err}",
-                cursor_path.display()
-            ));
-        }
-        return None;
-    };
-
-    if let Some(head) = head_cursor {
-        if head < seen_cursor {
-            if let Err(err) = write_json_atomic(cursor_path, &CursorState { cursor: head }) {
-                write_stderr_line(format_args!(
-                    "beamshift-board-notify: failed to reset cursor {}: {err}",
-                    cursor_path.display()
-                ));
-            }
-            return None;
-        }
-        if head <= seen_cursor {
-            return None;
-        }
-    }
-
-    let events_path = events_dir.join(EVENTS_FILE_NAME);
-    let unseen = read_unseen_batches(&events_path, seen_cursor);
-    let max_cursor = unseen.iter().map(|batch| batch.next_cursor).max()?;
-    let markdown =
-        combine_batch_markdown_bounded(&unseen, seen_cursor, MAX_NOTIFICATION_MARKDOWN_CHARS);
-    if markdown.is_empty() {
-        return None;
-    }
-    if let Err(err) = write_json_atomic(cursor_path, &CursorState { cursor: max_cursor }) {
-        write_stderr_line(format_args!(
-            "beamshift-board-notify: failed to advance cursor {}: {err}",
-            cursor_path.display()
-        ));
-        return None;
-    }
-    Some(markdown)
+pub(crate) fn fallback_agy_cursor_dir(events_dir: &Path) -> PathBuf {
+    events_dir.join(FALLBACK_CURSORS_DIR_NAME)
 }
 
-pub(crate) fn fallback_agy_cursor_dir() -> PathBuf {
-    env::var_os("XDG_RUNTIME_DIR")
-        .filter(|value| !value.is_empty())
-        .map_or_else(env::temp_dir, PathBuf::from)
-        .join(FALLBACK_CURSORS_DIR_NAME)
-}
-
-pub(crate) fn resolve_agy_cursor_path(input: &AgyHookInput) -> Option<PathBuf> {
-    if let Some(artifact_dir) = input
+pub(crate) fn resolve_agy_cursor_path(events_dir: &Path, input: &AgyHookInput) -> Option<PathBuf> {
+    let candidate = if let Some(artifact_dir) = input
         .artifact_directory_path
         .as_deref()
         .map(str::trim)
         .filter(|path| !path.is_empty())
     {
-        return Some(
-            Path::new(artifact_dir)
-                .join(SCRATCH_DIR_NAME)
-                .join(AGY_CURSOR_FILE_NAME),
-        );
+        Path::new(artifact_dir)
+            .join(SCRATCH_DIR_NAME)
+            .join(AGY_CURSOR_FILE_NAME)
+    } else {
+        let conversation_id = input
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?;
+        let sanitized: String = conversation_id
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        fallback_agy_cursor_dir(events_dir).join(format!("{sanitized}.json"))
+    };
+    if let Err(err) = validate_cursor_path(&candidate) {
+        write_stderr_line(format_args!(
+            "beamshift-board-notify: rejecting unsafe cursor path {}: {err}",
+            candidate.display()
+        ));
+        return None;
     }
-    let conversation_id = input
-        .conversation_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())?;
-    let sanitized: String = conversation_id
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    Some(fallback_agy_cursor_dir().join(format!("{sanitized}.json")))
+    Some(candidate)
 }
 
 fn write_empty_json<W: Write>(writer: &mut W) -> io::Result<()> {

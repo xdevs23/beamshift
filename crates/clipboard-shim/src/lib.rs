@@ -28,8 +28,8 @@ mod vm_file_stat;
 mod vm_telemetry;
 
 pub use board_notify::{
-    BOARD_EVENTS_DIR_ENV_VAR, DEFAULT_BOARD_EVENTS_DIR, default_board_events_dir, run_agy_hook_io,
-    run_board_notify_daemon,
+    AgyRegisterError, BOARD_EVENTS_DIR_ENV_VAR, CursorPathError, DEFAULT_BOARD_EVENTS_DIR,
+    default_board_events_dir, run_agy_hook_io, run_agy_register, run_board_notify_daemon,
 };
 pub use mcp_client::run_mcp_stdio;
 pub use vm_file_read::{VmFileRequest, VmReadMode, stream_file_to_bridge};

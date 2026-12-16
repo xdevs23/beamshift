@@ -9,12 +9,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use beamshift_clipboard_shim::{
-    default_board_events_dir, run_agy_hook_io, run_board_notify_daemon, write_stderr_line,
+    default_board_events_dir, run_agy_hook_io, run_agy_register, run_board_notify_daemon,
+    write_stderr_line,
 };
 
 enum Command {
     Daemon { out_dir: PathBuf },
     AgyHook { events_dir: PathBuf },
+    AgyRegister { events_dir: PathBuf },
 }
 
 #[derive(Debug)]
@@ -32,7 +34,7 @@ impl fmt::Display for CliArgError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingSubcommand => formatter.write_str(
-                "usage: beamshift-board-notify <daemon [--out-dir DIR] | agy-hook [--events-dir DIR]>",
+                "usage: beamshift-board-notify <daemon [--out-dir DIR] | agy-hook [--events-dir DIR] | agy-register [--events-dir DIR]>",
             ),
             Self::MissingFlagValue(flag) => write!(formatter, "{flag} requires a path"),
             Self::UnknownArgument { subcommand, flag } => {
@@ -47,46 +49,41 @@ impl fmt::Display for CliArgError {
 
 impl Error for CliArgError {}
 
+fn parse_dir_flag(
+    args: impl Iterator<Item = String>,
+    subcommand: &'static str,
+    expected_flag: &'static str,
+) -> Result<PathBuf, CliArgError> {
+    let mut args = args;
+    let mut dir = default_board_events_dir();
+    while let Some(flag) = args.next() {
+        if flag == expected_flag {
+            let value = args
+                .next()
+                .ok_or(CliArgError::MissingFlagValue(expected_flag))?;
+            dir = PathBuf::from(value);
+        } else {
+            return Err(CliArgError::UnknownArgument { subcommand, flag });
+        }
+    }
+    Ok(dir)
+}
+
 fn parse_args() -> Result<Command, CliArgError> {
     let mut args = env::args().skip(1);
     let Some(subcommand) = args.next() else {
         return Err(CliArgError::MissingSubcommand);
     };
     match subcommand.as_str() {
-        "daemon" => {
-            let mut out_dir = default_board_events_dir();
-            while let Some(flag) = args.next() {
-                if flag == "--out-dir" {
-                    let value = args
-                        .next()
-                        .ok_or(CliArgError::MissingFlagValue("--out-dir"))?;
-                    out_dir = PathBuf::from(value);
-                } else {
-                    return Err(CliArgError::UnknownArgument {
-                        subcommand: "daemon",
-                        flag,
-                    });
-                }
-            }
-            Ok(Command::Daemon { out_dir })
-        }
-        "agy-hook" => {
-            let mut events_dir = default_board_events_dir();
-            while let Some(flag) = args.next() {
-                if flag == "--events-dir" {
-                    let value = args
-                        .next()
-                        .ok_or(CliArgError::MissingFlagValue("--events-dir"))?;
-                    events_dir = PathBuf::from(value);
-                } else {
-                    return Err(CliArgError::UnknownArgument {
-                        subcommand: "agy-hook",
-                        flag,
-                    });
-                }
-            }
-            Ok(Command::AgyHook { events_dir })
-        }
+        "daemon" => Ok(Command::Daemon {
+            out_dir: parse_dir_flag(args, "daemon", "--out-dir")?,
+        }),
+        "agy-hook" => Ok(Command::AgyHook {
+            events_dir: parse_dir_flag(args, "agy-hook", "--events-dir")?,
+        }),
+        "agy-register" => Ok(Command::AgyRegister {
+            events_dir: parse_dir_flag(args, "agy-register", "--events-dir")?,
+        }),
         other => Err(CliArgError::UnknownSubcommand(other.to_owned())),
     }
 }
@@ -111,6 +108,15 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Ok(Command::AgyRegister { events_dir }) => match run_agy_register(&events_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                write_stderr_line(format_args!(
+                    "beamshift-board-notify: agy-register failed: {err}"
+                ));
+                ExitCode::FAILURE
+            }
+        },
         Err(err) => {
             write_stderr_line(format_args!("beamshift-board-notify: {err}"));
             ExitCode::FAILURE

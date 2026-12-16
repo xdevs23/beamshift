@@ -321,14 +321,16 @@
               ./Cargo.toml
               ./Cargo.lock
               ./LICENSE
+              ./guest/agy-board-bash-env.sh
             ] ++ map (c: ./crates + "/${c}") nativeCrates);
           };
         in
         pkgs.runCommand "beamshift-native-src" { } (''
-          mkdir -p "$out/crates"
+          mkdir -p "$out/crates" "$out/guest"
           cp ${realNativeCrates}/Cargo.toml "$out/Cargo.toml"
           cp ${realNativeCrates}/Cargo.lock "$out/Cargo.lock"
           cp ${realNativeCrates}/LICENSE "$out/LICENSE"
+          cp ${realNativeCrates}/guest/agy-board-bash-env.sh "$out/guest/agy-board-bash-env.sh"
           for c in ${pkgs.lib.escapeShellArgs nativeCrates}; do
             cp -r "${realNativeCrates}/crates/$c" "$out/crates/$c"
           done
@@ -1095,6 +1097,10 @@
             let
               mcpConfigPath = "${config.isolatedVm.runtimeDir}/${mcpConfigFile}";
               hasCc = builtins.hasAttr "cc" vmLib.harnesses;
+              hasAgy = builtins.hasAttr "agy" vmLib.harnesses;
+              agyBashEnvScript = pkgs.replaceVars ./guest/agy-board-bash-env.sh {
+                notifyBin = "${shim}/bin/beamshift-board-notify";
+              };
               ccCfg = config.agenticVm.cc;
               ccVmHostPlugin = pkgs.runCommand "beamshift-cc-vm-host-plugin" { } ''
                 cp -r ${agentic-vm}/harnesses/cc/vm-host $out
@@ -1121,6 +1127,9 @@
             {
               environment.variables = {
                 BEAMSHIFT_MCP_CONFIG = mcpConfigPath;
+              }
+              // lib.optionalAttrs hasAgy {
+                BASH_ENV = "${agyBashEnvScript}";
               };
               systemd.services.beamshift-board-notifyd = {
                 description = "Beamshift board notification daemon";
@@ -1130,6 +1139,7 @@
                 unitConfig.ConditionPathExists = mcpConfigPath;
                 environment = {
                   HOME = "/root";
+                  PATH = lib.mkForce "/run/wrappers/bin:/run/current-system/sw/bin";
                   BEAMSHIFT_MCP_CONFIG = mcpConfigPath;
                 };
                 serviceConfig = {

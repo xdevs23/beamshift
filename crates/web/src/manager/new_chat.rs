@@ -542,6 +542,7 @@ mod tests {
             inherited_block_count: 0,
             last_processed_block_id: 0,
             created_at: 100,
+            board_notifications_enabled: false,
         }
     }
 

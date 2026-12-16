@@ -73,6 +73,8 @@
     {"component": "IconPause", "lucide_name": "pause"},
     {"component": "IconRefreshCw", "lucide_name": "refresh-cw"},
     {"component": "IconCircleX", "lucide_name": "circle-x"},
+    {"component": "IconBell", "lucide_name": "bell"},
+    {"component": "IconBellOff", "lucide_name": "bell-off"},
     {"component": "IconStatusRecorded", "lucide_name": "circle-dashed", "fixed_class": "!w-3.5 !h-3.5 text-text-muted"},
     {"component": "IconStatusReady", "lucide_name": "circle-dot", "fixed_class": "!w-3.5 !h-3.5 text-info"},
     {"component": "IconStatusInProgress", "lucide_name": "loader-circle", "fixed_class": "!w-3.5 !h-3.5 text-warn"},

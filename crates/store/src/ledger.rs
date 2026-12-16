@@ -10,9 +10,9 @@ mod streaming;
 mod tests;
 
 use beamshift_core::ledger::{
-    Block, BlockId, CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation,
-    LedgerStore, MovedConversation, NewBlock, ObservedState, StandingGrant, StandingMode, StreamId,
-    StreamableBlockKind, StreamingDelta, StreamingTail,
+    Block, BlockId, BoardNotificationAppendOutcome, CasOutcome, Conversation, ConversationId,
+    CursorAdvance, ForkContinuation, LedgerStore, MovedConversation, NewBlock, ObservedState,
+    StandingGrant, StandingMode, StreamId, StreamableBlockKind, StreamingDelta, StreamingTail,
 };
 use beamshift_core::project::ProjectId;
 use beamshift_ledger::agency::{
@@ -25,6 +25,7 @@ pub use error::LedgerError;
 pub(crate) use spelling::StoredSpelling;
 
 use crate::board::ensure_project_exists;
+use crate::board_events::query_latest_board_event_cursor;
 use crate::ledger::rows::{execute, query_rows};
 use crate::{SqliteStore, StoreError, unix_millis_now};
 
@@ -104,7 +105,7 @@ impl LedgerStore for SqliteStore {
                 connection,
                 "list conversations",
                 "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
-                        created_at
+                        created_at, board_notifications_enabled, board_notifications_cursor
                  FROM conversations
                  WHERE project_id = ?1
                  ORDER BY id ASC;",
@@ -120,7 +121,7 @@ impl LedgerStore for SqliteStore {
                 connection,
                 "list all conversations",
                 "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
-                        created_at
+                        created_at, board_notifications_enabled, board_notifications_cursor
                  FROM conversations
                  ORDER BY id ASC;",
                 [],
@@ -477,6 +478,149 @@ impl LedgerStore for SqliteStore {
                 .transpose()
         })
     }
+
+    fn set_board_notifications_for_project(
+        &self,
+        project_id: &ProjectId,
+        id: ConversationId,
+        enabled: bool,
+    ) -> Result<Option<Conversation>, Self::Error> {
+        let project_id = project_id.clone();
+        self.transact(move |tx| {
+            let Some(mut conversation) =
+                query_conversation(tx, id)?.filter(|conv| conv.project_id == project_id)
+            else {
+                return Ok(None);
+            };
+            if enabled {
+                if !conversation.board_notifications_enabled {
+                    let disabled_others = execute(
+                        tx,
+                        "disable other project board notification conversations",
+                        "UPDATE conversations
+                         SET board_notifications_enabled = 0
+                         WHERE project_id = ?1
+                           AND id != ?2
+                           AND board_notifications_enabled = 1;",
+                        params![project_id.as_str(), id.as_i64()],
+                    )?;
+                    if disabled_others > 0 {
+                        debug!(
+                            project_id = project_id.as_str(),
+                            conversation_id = id.as_i64(),
+                            disabled_others,
+                            "disabled previous board notification conversation in project"
+                        );
+                    }
+                    let latest_cursor = query_latest_board_event_cursor(tx, &project_id)?;
+                    let updated = execute(
+                        tx,
+                        "enable conversation board notifications",
+                        "UPDATE conversations
+                         SET board_notifications_enabled = 1,
+                             board_notifications_cursor = ?2
+                         WHERE id = ?1;",
+                        params![id.as_i64(), latest_cursor],
+                    )?;
+                    verify_single_row("enable conversation board notifications", updated)?;
+                    conversation.board_notifications_enabled = true;
+                    conversation.board_notifications_cursor = latest_cursor;
+                }
+            } else if conversation.board_notifications_enabled {
+                let updated = execute(
+                    tx,
+                    "disable conversation board notifications",
+                    "UPDATE conversations
+                     SET board_notifications_enabled = 0
+                     WHERE id = ?1;",
+                    params![id.as_i64()],
+                )?;
+                verify_single_row("disable conversation board notifications", updated)?;
+                conversation.board_notifications_enabled = false;
+            }
+            Ok(Some(conversation))
+        })
+    }
+
+    fn list_board_notification_conversations(&self) -> Result<Vec<Conversation>, Self::Error> {
+        self.with_connection(|connection| {
+            query_rows(
+                connection,
+                "list board notification conversations",
+                "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+                        created_at, board_notifications_enabled, board_notifications_cursor
+                 FROM conversations
+                 WHERE board_notifications_enabled = 1
+                 ORDER BY id ASC;",
+                [],
+                map_conversation_row,
+            )
+        })
+    }
+
+    fn try_append_board_notification(
+        &self,
+        conv_id: ConversationId,
+        expected_cursor: i64,
+        new_cursor: i64,
+        block: &NewBlock,
+        skip_if_stopped: bool,
+    ) -> Result<BoardNotificationAppendOutcome, Self::Error> {
+        let block = block.clone();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let Some(conversation) = query_conversation(tx, conv_id)? else {
+                return Ok(BoardNotificationAppendOutcome::Missing);
+            };
+            if !conversation.board_notifications_enabled {
+                return Ok(BoardNotificationAppendOutcome::Disabled);
+            }
+            if conversation.board_notifications_cursor != expected_cursor
+                || new_cursor <= expected_cursor
+            {
+                return Ok(BoardNotificationAppendOutcome::AlreadyAdvanced);
+            }
+            if skip_if_stopped {
+                let blocks = block_read::read_blocks(tx, conv_id)?;
+                if unresumed_interrupt(&conversation, &blocks).is_some() {
+                    return Ok(BoardNotificationAppendOutcome::SkippedStopped);
+                }
+            }
+            let block_id = block_insert::insert_block(tx, conv_id, &block, &[], now)?;
+            let updated = execute(
+                tx,
+                "advance board notifications cursor on append",
+                "UPDATE conversations
+                 SET board_notifications_cursor = ?2
+                 WHERE id = ?1;",
+                params![conv_id.as_i64(), new_cursor],
+            )?;
+            verify_single_row("advance board notifications cursor on append", updated)?;
+            Ok(BoardNotificationAppendOutcome::Appended(block_id))
+        })
+    }
+
+    fn advance_board_notifications_cursor(
+        &self,
+        conv_id: ConversationId,
+        expected_cursor: i64,
+        new_cursor: i64,
+    ) -> Result<bool, Self::Error> {
+        self.transact(move |tx| {
+            let updated = execute(
+                tx,
+                "advance board notifications cursor",
+                "UPDATE conversations
+                 SET board_notifications_cursor = ?1
+                 WHERE id = ?2
+                   AND board_notifications_enabled = 1
+                   AND board_notifications_cursor = ?3
+                   AND ?1 > ?3;",
+                params![new_cursor, conv_id.as_i64(), expected_cursor],
+            )?;
+            Ok(updated == 1)
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -519,18 +663,21 @@ fn insert_fork(
         }
     };
     let child_parent_id = (!detach).then_some(parent_id);
+    let latest_cursor = query_latest_board_event_cursor(tx, &parent.project_id)?;
     let inserted = execute(
         tx,
         "insert forked conversation",
         "INSERT INTO conversations
-            (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5);",
+            (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at,
+             board_notifications_enabled, board_notifications_cursor)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6);",
         params![
             parent.project_id.as_str(),
             child_parent_id.map(ConversationId::as_i64),
             inherited_block_count,
             last_processed_block_id,
-            now
+            now,
+            latest_cursor
         ],
     )?;
     verify_single_row("insert forked conversation", inserted)?;
@@ -565,6 +712,8 @@ fn insert_fork(
         inherited_block_count,
         last_processed_block_id,
         created_at: now,
+        board_notifications_enabled: false,
+        board_notifications_cursor: latest_cursor,
     };
     Ok((child, appended_ids))
 }
@@ -592,13 +741,34 @@ fn insert_conversation(
     now: i64,
 ) -> Result<Conversation, StoreError> {
     ensure_project_exists(tx, &project_id)?;
+    let latest_cursor = query_latest_board_event_cursor(tx, &project_id)?;
+    let has_any_conversation: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM conversations
+                WHERE project_id = ?1
+            );",
+            params![project_id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "check existing project conversations",
+            source,
+        })?;
+    let board_notifications_enabled = !has_any_conversation;
     let inserted = execute(
         tx,
         "insert conversation",
         "INSERT INTO conversations
-            (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at)
-         VALUES (?1, NULL, 0, 0, ?2);",
-        params![project_id.as_str(), now],
+            (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at,
+             board_notifications_enabled, board_notifications_cursor)
+         VALUES (?1, NULL, 0, 0, ?2, ?3, ?4);",
+        params![
+            project_id.as_str(),
+            now,
+            board_notifications_enabled,
+            latest_cursor
+        ],
     )?;
     verify_single_row("insert conversation", inserted)?;
     Ok(Conversation {
@@ -608,6 +778,8 @@ fn insert_conversation(
         inherited_block_count: 0,
         last_processed_block_id: 0,
         created_at: now,
+        board_notifications_enabled,
+        board_notifications_cursor: latest_cursor,
     })
 }
 
@@ -704,15 +876,21 @@ fn move_project_conversation(
          WHERE parent_id = ?1;",
         params![id.as_i64()],
     )?;
+    let target_cursor = query_latest_board_event_cursor(tx, target_project_id)?;
     let updated = execute(
         tx,
         "move conversation to target project",
         "UPDATE conversations
-         SET project_id = ?1, parent_id = NULL, inherited_block_count = ?2
-         WHERE id = ?3 AND project_id = ?4;",
+         SET project_id = ?1,
+             parent_id = NULL,
+             inherited_block_count = ?2,
+             board_notifications_enabled = 0,
+             board_notifications_cursor = ?3
+         WHERE id = ?4 AND project_id = ?5;",
         params![
             target_project_id.as_str(),
             inherited_block_count,
+            target_cursor,
             id.as_i64(),
             source_project_id.as_str()
         ],
@@ -750,6 +928,8 @@ fn move_project_conversation(
             inherited_block_count,
             last_processed_block_id: conversation.last_processed_block_id,
             created_at: conversation.created_at,
+            board_notifications_enabled: false,
+            board_notifications_cursor: target_cursor,
         },
         demoted_messages,
     })
@@ -790,17 +970,20 @@ fn fork_project_conversation(
         .into());
     }
     let tail = blocks.last().map_or(0, |block| block.id.as_i64());
+    let target_cursor = query_latest_board_event_cursor(tx, target_project_id)?;
     let inserted = execute(
         tx,
         "insert forked project conversation",
         "INSERT INTO conversations
-            (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at)
-         VALUES (?1, NULL, ?2, ?3, ?4);",
+            (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at,
+             board_notifications_enabled, board_notifications_cursor)
+         VALUES (?1, NULL, ?2, ?3, ?4, 0, ?5);",
         params![
             target_project_id.as_str(),
             tail,
             source.last_processed_block_id,
-            now
+            now,
+            target_cursor
         ],
     )?;
     verify_single_row("insert forked project conversation", inserted)?;
@@ -830,6 +1013,8 @@ fn fork_project_conversation(
         inherited_block_count: tail,
         last_processed_block_id: source.last_processed_block_id,
         created_at: now,
+        board_notifications_enabled: false,
+        board_notifications_cursor: target_cursor,
     })
 }
 
@@ -881,7 +1066,7 @@ fn query_conversation(
     connection
         .query_row(
             "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
-                    created_at
+                    created_at, board_notifications_enabled, board_notifications_cursor
              FROM conversations
              WHERE id = ?1;",
             params![id.as_i64()],
@@ -936,5 +1121,7 @@ fn map_conversation_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         inherited_block_count: row.get(3)?,
         last_processed_block_id: row.get(4)?,
         created_at: row.get(5)?,
+        board_notifications_enabled: row.get(6)?,
+        board_notifications_cursor: row.get(7)?,
     })
 }

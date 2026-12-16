@@ -238,6 +238,13 @@ pub enum ManagerBlockPayloadDto {
         prompt: String,
         fired_at: i64,
     },
+    BoardNotification {
+        from_cursor: i64,
+        to_cursor: i64,
+        event_count: u32,
+        markdown: String,
+        delivered_at: i64,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -279,6 +286,11 @@ pub struct UpdateManagerSettingsRequest {
     pub reasoning_effort: ReasoningEffortLevel,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetManagerBoardNotificationsRequest {
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerConversationDto {
     pub id: i64,
@@ -287,6 +299,8 @@ pub struct ManagerConversationDto {
     pub inherited_block_count: i64,
     pub last_processed_block_id: i64,
     pub created_at: i64,
+    #[serde(default)]
+    pub board_notifications_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

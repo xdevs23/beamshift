@@ -35,6 +35,17 @@ pub struct Conversation {
     pub inherited_block_count: i64,
     pub last_processed_block_id: i64,
     pub created_at: i64,
+    pub board_notifications_enabled: bool,
+    pub board_notifications_cursor: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardNotificationAppendOutcome {
+    Appended(BlockId),
+    SkippedStopped,
+    Disabled,
+    AlreadyAdvanced,
+    Missing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -863,4 +863,23 @@ pub const MIGRATIONS: &[Migration] = &[
             WHERE schedule_id IS NOT NULL;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(27),
+        name: "add_conversation_board_notifications",
+        sql: "ALTER TABLE conversations ADD COLUMN board_notifications_enabled INTEGER NOT NULL DEFAULT 0 CHECK (board_notifications_enabled IN (0, 1));
+        ALTER TABLE conversations ADD COLUMN board_notifications_cursor INTEGER NOT NULL DEFAULT 0 CHECK (board_notifications_cursor >= 0);
+        CREATE UNIQUE INDEX idx_conversations_board_notifications_project
+            ON conversations(project_id)
+            WHERE board_notifications_enabled = 1;
+        CREATE TABLE block_board_notification (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            from_cursor INTEGER NOT NULL,
+            to_cursor INTEGER NOT NULL,
+            event_count INTEGER NOT NULL CHECK (event_count >= 1),
+            markdown TEXT NOT NULL,
+            delivered_at INTEGER NOT NULL,
+            CHECK (to_cursor > from_cursor)
+        ) STRICT;",
+        disables_foreign_keys: false,
+    },
 ];

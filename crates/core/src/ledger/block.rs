@@ -136,6 +136,7 @@ pub enum BlockKind {
     TurnRetry,
     ConversationConfig,
     ScheduledWake,
+    BoardNotification,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -173,7 +174,8 @@ impl StreamableBlockKind {
             | BlockKind::TurnError
             | BlockKind::TurnRetry
             | BlockKind::ConversationConfig
-            | BlockKind::ScheduledWake => None,
+            | BlockKind::ScheduledWake
+            | BlockKind::BoardNotification => None,
         }
     }
 }
@@ -254,6 +256,13 @@ pub enum BlockPayload<R = BlockId> {
         prompt: String,
         fired_at: i64,
     },
+    BoardNotification {
+        from_cursor: i64,
+        to_cursor: i64,
+        event_count: u32,
+        markdown: String,
+        delivered_at: i64,
+    },
 }
 
 impl<R> BlockPayload<R> {
@@ -276,6 +285,7 @@ impl<R> BlockPayload<R> {
             Self::TurnRetry { .. } => BlockKind::TurnRetry,
             Self::ConversationConfig { .. } => BlockKind::ConversationConfig,
             Self::ScheduledWake { .. } => BlockKind::ScheduledWake,
+            Self::BoardNotification { .. } => BlockKind::BoardNotification,
         }
     }
 
@@ -348,6 +358,19 @@ impl<R> BlockPayload<R> {
                 label,
                 prompt,
                 fired_at,
+            },
+            Self::BoardNotification {
+                from_cursor,
+                to_cursor,
+                event_count,
+                markdown,
+                delivered_at,
+            } => BlockPayload::BoardNotification {
+                from_cursor,
+                to_cursor,
+                event_count,
+                markdown,
+                delivered_at,
             },
             other => try_map_tool_and_approval_refs(other, resolve)?,
         })

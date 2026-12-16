@@ -38,7 +38,9 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker, RunTurnParams};
+use crate::board_events_api::pm_flush::{FlushOutcome, flush_board_notifications_for_conversation};
 use crate::bus::ChangeHub;
+use crate::clock::current_unix_millis;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::filter_allowed_models;
 use crate::manager_vm::{BootStatusSink, ManagerVmLease, ManagerVmLeaseError, ManagerVmPool};
@@ -46,8 +48,9 @@ use crate::manager_vm::{BootStatusSink, ManagerVmLease, ManagerVmLeaseError, Man
 use error::ManagerRunnerError;
 use events::CANCELLED_TOOL_ERROR;
 use prompt::{
-    ResolvedTurnConfig, build_turn_attachments, build_turn_prompt, extract_trailing_user_prompt,
-    resolve_project_dir, resolve_project_git_dir, resolve_turn_config,
+    ResolvedTurnConfig, TrailingUserPrompt, build_turn_attachments, build_turn_prompt,
+    extract_trailing_user_prompt, resolve_project_dir, resolve_project_git_dir,
+    resolve_turn_config,
 };
 use session::native_fork_source;
 
@@ -105,6 +108,17 @@ impl TurnContext {
     }
 }
 
+pub struct ManagerRunnerConfig {
+    pub store: Arc<SqliteStore>,
+    pub harnesses: Arc<HarnessPolicy>,
+    pub bus: Arc<ChangeHub>,
+    pub agentd: Arc<AgentdBroker>,
+    pub manager_vms: Arc<ManagerVmPool>,
+    pub schedule_notify: Arc<Notify>,
+    pub board_notify: Arc<Notify>,
+    pub shutdown: CancellationToken,
+}
+
 pub struct ManagerRunner {
     store: Arc<SqliteStore>,
     harnesses: Arc<HarnessPolicy>,
@@ -112,6 +126,7 @@ pub struct ManagerRunner {
     agentd: Arc<AgentdBroker>,
     manager_vms: Arc<ManagerVmPool>,
     schedule_notify: Arc<Notify>,
+    board_notify: Arc<Notify>,
     session: Arc<SessionActor<SqliteStore>>,
     active_turns: Arc<StdMutex<HashMap<ConversationId, ActiveTurnHandle>>>,
     pending_wakes: StdMutex<HashSet<ConversationId>>,
@@ -125,23 +140,18 @@ pub struct ManagerRunner {
 impl ManagerRunner {
     #[must_use]
     pub fn new(
-        store: Arc<SqliteStore>,
-        harnesses: Arc<HarnessPolicy>,
-        bus: Arc<ChangeHub>,
-        agentd: Arc<AgentdBroker>,
-        manager_vms: Arc<ManagerVmPool>,
-        schedule_notify: Arc<Notify>,
-        shutdown: CancellationToken,
+        config: ManagerRunnerConfig,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<ConversationId>) {
         let (waker_tx, wake_rx) = mpsc::unbounded_channel();
-        let session = Arc::new(SessionActor::new(Arc::clone(&store)));
+        let session = Arc::new(SessionActor::new(Arc::clone(&config.store)));
         let runner = Arc::new(Self {
-            store,
-            harnesses,
-            bus,
-            agentd,
-            manager_vms,
-            schedule_notify,
+            store: config.store,
+            harnesses: config.harnesses,
+            bus: config.bus,
+            agentd: config.agentd,
+            manager_vms: config.manager_vms,
+            schedule_notify: config.schedule_notify,
+            board_notify: config.board_notify,
             session,
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
             pending_wakes: StdMutex::new(HashSet::new()),
@@ -149,7 +159,7 @@ impl ManagerRunner {
             peer_sessions: Arc::new(StdMutex::new(HashMap::new())),
             waker_tx,
             tasks: TaskTracker::new(),
-            shutdown,
+            shutdown: config.shutdown,
         });
         (runner, wake_rx)
     }
@@ -639,6 +649,7 @@ impl ManagerRunner {
         self.prune_stop_lock(conv_id);
         if notify_idle {
             self.schedule_notify.notify_one();
+            self.board_notify.notify_one();
         }
     }
 
@@ -734,6 +745,7 @@ impl ManagerRunner {
             current = scheduled;
         }
         self.schedule_notify.notify_one();
+        self.board_notify.notify_one();
     }
 
     async fn cleanup_panicked_turn(
@@ -895,13 +907,16 @@ impl ManagerRunner {
         turn_id: &TurnId,
         turn_cancel: &CancellationToken,
     ) -> Result<Option<StartedTurn>, ManagerRunnerError> {
+        if turn_cancel.is_cancelled() {
+            return Err(ManagerRunnerError::Cancelled);
+        }
         self.set_run_status(conv_id, turn_id, preparing_session_status());
-        let Some(ctx) = self.load_turn_context(conv_id).await? else {
+        let Some(mut ctx) = self.load_turn_context(conv_id).await? else {
             return Ok(None);
         };
         let config = resolve_turn_config(&self.harnesses, &ctx)?;
         self.record_turn_harness(conv_id, turn_id, config.harness.clone());
-        let Some(trailing_prompt) = extract_trailing_user_prompt(&ctx.blocks) else {
+        let Some(mut trailing_prompt) = extract_trailing_user_prompt(&ctx.blocks) else {
             return Ok(None);
         };
         if turn_cancel.is_cancelled() {
@@ -942,6 +957,20 @@ impl ManagerRunner {
                 return Err(err);
             }
         };
+        if turn_cancel.is_cancelled() {
+            if prepared.commit_session_id.is_some() {
+                self.abort_cancelled_peer_session(lease.peer_id);
+            }
+            return Err(ManagerRunnerError::Cancelled);
+        }
+
+        self.flush_board_notifications_before_prompt(
+            conv_id,
+            &mut ctx,
+            &mut trailing_prompt,
+            turn_cancel,
+        )
+        .await?;
         if turn_cancel.is_cancelled() {
             if prepared.commit_session_id.is_some() {
                 self.abort_cancelled_peer_session(lease.peer_id);
@@ -1054,6 +1083,77 @@ impl ManagerRunner {
                 Ok(false)
             }
         }
+    }
+
+    async fn flush_board_notifications_before_prompt(
+        &self,
+        conv_id: ConversationId,
+        ctx: &mut TurnContext,
+        trailing_prompt: &mut TrailingUserPrompt,
+        turn_cancel: &CancellationToken,
+    ) -> Result<(), ManagerRunnerError> {
+        if !ctx.conversation.board_notifications_enabled || turn_cancel.is_cancelled() {
+            return Ok(());
+        }
+        let store = Arc::clone(&self.store);
+        let cancel = turn_cancel.clone();
+        let flushed = task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let Some(fresh_conv) = store
+                .get_conversation(conv_id)
+                .map_err(|source| ManagerRunnerError::LoadConversation { source })?
+            else {
+                return Ok(None);
+            };
+            if !fresh_conv.board_notifications_enabled {
+                return Ok(None);
+            }
+            match flush_board_notifications_for_conversation(
+                &store,
+                &fresh_conv,
+                false,
+                current_unix_millis(),
+            ) {
+                Ok(FlushOutcome::Appended(_)) => {
+                    let conversation = store
+                        .get_conversation(conv_id)
+                        .map_err(|source| ManagerRunnerError::LoadConversation { source })?
+                        .unwrap_or(fresh_conv);
+                    let blocks = store
+                        .list_blocks(conv_id)
+                        .map_err(|source| ManagerRunnerError::LoadBlocks { source })?;
+                    Ok(Some((conversation, blocks)))
+                }
+                Ok(
+                    FlushOutcome::AdvancedOnly | FlushOutcome::None | FlushOutcome::SkippedStopped,
+                ) => Ok(None),
+                Err(err) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to flush pending board notifications before manager turn"
+                    );
+                    Ok(None)
+                }
+            }
+        })
+        .await
+        .map_err(|source| ManagerRunnerError::BlockingTask {
+            operation: "flush board notifications",
+            source,
+        })??;
+
+        if let Some((conversation, blocks)) = flushed {
+            ctx.conversation = conversation;
+            ctx.blocks = blocks;
+            if let Some(updated_trailing) = extract_trailing_user_prompt(&ctx.blocks) {
+                *trailing_prompt = updated_trailing;
+            }
+            self.bus.push(ChangeTopic::Ledger);
+        }
+        Ok(())
     }
 
     async fn load_turn_context(
@@ -1971,15 +2071,16 @@ mod tests {
                 memory_samples: mem_rx,
                 shutdown: shutdown.clone(),
             }));
-            let (runner, wake_rx) = super::ManagerRunner::new(
-                Arc::clone(&store),
+            let (runner, wake_rx) = super::ManagerRunner::new(super::ManagerRunnerConfig {
+                store: Arc::clone(&store),
                 harnesses,
-                Arc::clone(&bus),
-                Arc::clone(&agentd),
-                Arc::clone(&pool),
-                Arc::new(tokio::sync::Notify::new()),
-                shutdown.clone(),
-            );
+                bus: Arc::clone(&bus),
+                agentd: Arc::clone(&agentd),
+                manager_vms: Arc::clone(&pool),
+                schedule_notify: Arc::new(tokio::sync::Notify::new()),
+                board_notify: Arc::new(tokio::sync::Notify::new()),
+                shutdown: shutdown.clone(),
+            });
             Ok(Self {
                 temp_dir,
                 store,

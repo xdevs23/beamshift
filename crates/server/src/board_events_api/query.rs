@@ -94,16 +94,18 @@ fn scan_changes_after(
         scan_after = last_scanned_seq;
     }
 
-    let (next_cursor, remaining_count, has_more) = if matched.len() == page_limit {
+    let (next_cursor, latest_cursor, remaining_count, has_more) = if matched.len() == page_limit {
         let tail = count_remaining_relevant(store, query, last_scanned_seq, chunk_size)?;
+        let max_cursor = latest_cursor.max(tail.last_seq);
         if tail.relevant == 0 {
             filtered_out_count = filtered_out_count.saturating_add(tail.filtered_out);
-            (latest_cursor.max(tail.last_seq), 0, false)
+            (max_cursor, max_cursor, 0, false)
         } else {
-            (last_scanned_seq, tail.relevant, true)
+            (last_scanned_seq, max_cursor, tail.relevant, true)
         }
     } else {
-        (latest_cursor.max(last_scanned_seq), 0, false)
+        let max_cursor = latest_cursor.max(last_scanned_seq);
+        (max_cursor, max_cursor, 0, false)
     };
 
     let returned_count = matched.len();

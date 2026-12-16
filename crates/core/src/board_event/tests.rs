@@ -8,7 +8,10 @@ use crate::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
 use crate::project::ProjectId;
 use crate::terminal::TabId;
 
-use super::{BoardChangesStatus, BoardEvent, BoardEventKind, format_board_notification_markdown};
+use super::{
+    BoardChangesStatus, BoardEvent, BoardEventKind, format_board_notification_items_markdown,
+    format_board_notification_markdown,
+};
 
 fn sample_event(
     project_id: &str,
@@ -273,6 +276,7 @@ fn orchestrated_agent_fails_closed_without_scoped_task() {
 
 #[test]
 fn formats_concise_markdown_notification() {
+    assert_eq!(format_board_notification_items_markdown(&[]), "");
     assert_eq!(format_board_notification_markdown(&[], 0), "");
 
     let mut first = sample_event("proj-1", Some(10), None, Some(TaskTrack::Manual), None);
@@ -284,6 +288,12 @@ fn formats_concise_markdown_notification() {
     second.seq = 13;
     second.actor_label = String::from("User");
     second.summary = String::from("Answered request on #10");
+
+    let items = format_board_notification_items_markdown(&[first.clone(), second.clone()]);
+    assert_eq!(
+        items,
+        "- [#12] Moved #10 \"Ship notifications\" from ready to in_progress (by Project Manager)\n- [#13] Answered request on #10 (by User)"
+    );
 
     let single = format_board_notification_markdown(std::slice::from_ref(&first), 12);
     assert!(single.contains("1 change, cursor #12"));

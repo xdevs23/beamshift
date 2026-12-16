@@ -15,12 +15,14 @@ mod board_attachments_api;
 mod board_comments_api;
 mod board_drafts_api;
 mod board_events_api;
+mod board_notifier;
 mod board_relations_api;
 mod board_requests_api;
 mod board_snippets_api;
 mod bus;
 mod change_bridge;
 mod clipboard;
+mod clock;
 mod daemon_events;
 mod dashboard;
 mod draft_storage;
@@ -73,6 +75,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use beamshift_core::manager_catalog::ManagerCatalogStore;
@@ -100,6 +103,7 @@ use uuid::Uuid;
 
 use agentd_bridge::AgentdBroker;
 use board_attachments::BoardAttachmentStore;
+use board_notifier::{BoardNotifier, BoardNotifierConfig};
 use bus::ChangeHub;
 use clipboard::ClipboardBroker;
 use daemon_events::DaemonEventHandler;
@@ -110,7 +114,7 @@ use guest_credentials::GuestCredentials;
 use harness_policy::HarnessPolicy;
 use local_attachments::LocalAttachmentStore;
 use manager_attachments::ManagerAttachmentStore;
-use manager_runner::ManagerRunner;
+use manager_runner::{ManagerRunner, ManagerRunnerConfig};
 use manager_vm::{CatalogRefreshError, ManagerVmPool, ManagerVmPoolConfig};
 use mcp_auth::{McpTokenBroker, load_or_create_signing_key};
 use opening_tabs::OpeningTabs;
@@ -272,6 +276,7 @@ async fn initialize_runtime(
     let dashboard = Arc::new(DashboardHub::new());
     dashboard.start_background_vitals(&shutdown);
     let schedule_notify = Arc::new(Notify::new());
+    let board_notify = Arc::new(Notify::new());
     let Some((manager_runtime, daemon_event_relay, shutdown_watcher)) = init_manager_or_cleanup(
         ManagerStartupInputs {
             data_dir: paths.data_dir.clone(),
@@ -282,6 +287,7 @@ async fn initialize_runtime(
             brokers: &brokers,
             dashboard: &dashboard,
             schedule_notify: &schedule_notify,
+            board_notify: &board_notify,
             shutdown: &shutdown,
         },
         connected.daemon_event_relay,
@@ -304,6 +310,7 @@ async fn initialize_runtime(
         scratch_cleanup: connected.scratch_cleanup,
         bus,
         schedule_notify,
+        board_notify,
         guest_credentials: brokers.guest_credentials,
         clipboard: brokers.clipboard,
         mcp_auth: brokers.mcp_auth,
@@ -479,6 +486,7 @@ struct ManagerStartupInputs<'a> {
     brokers: &'a VmBrokers,
     dashboard: &'a Arc<DashboardHub>,
     schedule_notify: &'a Arc<Notify>,
+    board_notify: &'a Arc<Notify>,
     shutdown: &'a CancellationToken,
 }
 
@@ -571,11 +579,21 @@ fn start_background_tasks(
         clock: Arc::new(SystemScheduleClock),
     })
     .spawn();
+    let board_notifier_loop = BoardNotifier::new(BoardNotifierConfig {
+        store: Arc::clone(&context.store),
+        manager_runner: Arc::clone(&context.manager_runner),
+        bus: Arc::clone(&context.bus),
+        board_notify: Arc::clone(&context.board_notify),
+        shutdown: shutdown.clone(),
+        debounce: Duration::from_millis(board_events_api::DEFAULT_DEBOUNCE_MS),
+    })
+    .spawn();
     BackgroundTasks {
         daemon_event_relay: inputs.daemon_event_relay,
         change_bridge,
         voice_reaper,
         scheduler_loop,
+        board_notifier_loop,
         manager_hostdo_deny: inputs.manager_tasks.hostdo_deny,
         manager_pressure_evictor: inputs.manager_tasks.pressure_evictor,
         manager_runner_loop: inputs.manager_tasks.runner_loop,
@@ -616,6 +634,7 @@ async fn start_manager_runtime(
         brokers,
         dashboard,
         schedule_notify,
+        board_notify,
         shutdown,
     } = inputs;
     let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
@@ -629,15 +648,16 @@ async fn start_manager_runtime(
         memory_samples: dashboard.subscribe_memory_samples(),
         shutdown: shutdown.clone(),
     }));
-    let (runner, wake_rx) = ManagerRunner::new(
-        Arc::clone(store),
-        Arc::clone(harnesses),
-        Arc::clone(bus),
-        Arc::clone(&brokers.agentd),
-        Arc::clone(&pool),
-        Arc::clone(schedule_notify),
-        shutdown.clone(),
-    );
+    let (runner, wake_rx) = ManagerRunner::new(ManagerRunnerConfig {
+        store: Arc::clone(store),
+        harnesses: Arc::clone(harnesses),
+        bus: Arc::clone(bus),
+        agentd: Arc::clone(&brokers.agentd),
+        manager_vms: Arc::clone(&pool),
+        schedule_notify: Arc::clone(schedule_notify),
+        board_notify: Arc::clone(board_notify),
+        shutdown: shutdown.clone(),
+    });
     pool.reconcile_startup().await;
     if shutdown.is_cancelled() {
         return Ok(None);
@@ -684,6 +704,7 @@ struct BackgroundTasks {
     change_bridge: task::JoinHandle<()>,
     voice_reaper: task::JoinHandle<()>,
     scheduler_loop: task::JoinHandle<()>,
+    board_notifier_loop: task::JoinHandle<()>,
     manager_hostdo_deny: task::JoinHandle<()>,
     manager_pressure_evictor: task::JoinHandle<()>,
     manager_runner_loop: task::JoinHandle<()>,
@@ -696,6 +717,7 @@ struct BackgroundTasks {
 async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTasks) {
     context.clipboard.clear_pending();
     join_background_task(tasks.scheduler_loop, "scheduler loop").await;
+    join_background_task(tasks.board_notifier_loop, "board notifier loop").await;
     context.manager_runner.shutdown().await;
     context.manager_vms.shutdown_all().await;
     context.agentd.shutdown();

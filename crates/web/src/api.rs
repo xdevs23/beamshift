@@ -17,11 +17,12 @@ use beamshift_contracts::{
     MilestoneDependencyRecord, MilestoneRecord, OpenScratchTabRequest, OpenTabRequest,
     OpenTabResponse, ProjectRecord, ProjectWorktreeRecord, ResolveTaskRequestRequest, ScheduleDto,
     ScheduleListResponse, SendManagerMessageRequest, SendManagerMessageResponse,
-    SetHarnessConsentRequest, StopManagerConversationResponse, StopVmResponse, TabSummary,
-    TaskCommentRecord, TaskRecord, TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord,
-    TransferManagerConversationRequest, TransferManagerConversationResponse,
-    UpdateManagerSettingsRequest, UpdateMilestoneRequest, UpdateProjectRequest,
-    UpdateScheduleRequest, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
+    SetHarnessConsentRequest, SetManagerBoardNotificationsRequest, StopManagerConversationResponse,
+    StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
+    TaskRequestRecord, TaskSnippetRecord, TransferManagerConversationRequest,
+    TransferManagerConversationResponse, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
+    UpdateProjectRequest, UpdateScheduleRequest, UpdateTaskRequest, VmCatalogResponse,
+    VoiceStatusResponse,
 };
 use http::StatusCode;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -527,6 +528,19 @@ pub async fn transfer_manager_conversation(
     let encoded_id = encode_path_segment(project_id);
     let url = format!("/api/projects/{encoded_id}/manager/conversations/{conv_id}/transfer");
     receive_json("POST", &url, payload).await
+}
+
+pub async fn set_manager_board_notifications(
+    project_id: &str,
+    conversation_id: i64,
+    enabled: bool,
+) -> Result<(), ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!(
+        "/api/projects/{encoded_id}/manager/conversations/{conversation_id}/board-notifications"
+    );
+    let payload = SetManagerBoardNotificationsRequest { enabled };
+    send_json("PUT", &url, Some(&payload)).await
 }
 
 pub fn project_file_url(project_id: &str, relative_path: &str) -> String {

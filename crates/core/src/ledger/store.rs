@@ -4,8 +4,8 @@ use std::error::Error;
 
 use crate::ledger::block::{Block, BlockId, NewBlock, StreamableBlockKind};
 use crate::ledger::conversation::{
-    CasOutcome, Conversation, ConversationId, CursorAdvance, ForkContinuation, MovedConversation,
-    ObservedState, StandingGrant, StandingMode,
+    BoardNotificationAppendOutcome, CasOutcome, Conversation, ConversationId, CursorAdvance,
+    ForkContinuation, MovedConversation, ObservedState, StandingGrant, StandingMode,
 };
 use crate::ledger::streaming::{StreamId, StreamingDelta, StreamingTail};
 use crate::project::ProjectId;
@@ -140,4 +140,29 @@ pub trait LedgerStore: Send + Sync {
         project_id: &ProjectId,
         scope_key: &str,
     ) -> Result<Option<StandingGrant>, Self::Error>;
+
+    fn set_board_notifications_for_project(
+        &self,
+        project_id: &ProjectId,
+        id: ConversationId,
+        enabled: bool,
+    ) -> Result<Option<Conversation>, Self::Error>;
+
+    fn list_board_notification_conversations(&self) -> Result<Vec<Conversation>, Self::Error>;
+
+    fn try_append_board_notification(
+        &self,
+        conv_id: ConversationId,
+        expected_cursor: i64,
+        new_cursor: i64,
+        block: &NewBlock,
+        skip_if_stopped: bool,
+    ) -> Result<BoardNotificationAppendOutcome, Self::Error>;
+
+    fn advance_board_notifications_cursor(
+        &self,
+        conv_id: ConversationId,
+        expected_cursor: i64,
+        new_cursor: i64,
+    ) -> Result<bool, Self::Error>;
 }

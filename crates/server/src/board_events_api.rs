@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(crate) mod bus_wait;
+pub(crate) mod pm_flush;
 mod query;
 mod wire;
 
@@ -11,15 +13,12 @@ use axum::extract::{FromRef, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use beamshift_core::board_event::BoardChangesPage;
-use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole};
 use beamshift_guest_wire::BoardNotificationBatch;
-use beamshift_ledger::bus::{AttachOutcome, PushEnvelope};
 use beamshift_store::{SqliteStore, StoreError};
 use serde::Deserialize;
-use tokio::sync::mpsc;
 use tokio::task;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
 
@@ -28,15 +27,18 @@ use crate::mcp_auth::McpTokenBroker;
 use crate::mcp_server::{extract_bearer_token, unauthorized};
 use crate::routes::ServerContext;
 
+pub(crate) use bus_wait::{
+    AttachedBus, SignalWait, attach_bus, coalesce_burst, wait_for_board_signal,
+};
 pub(crate) use query::{ChangesQuery, query_board_changes_page};
 pub(crate) use wire::{board_event_to_wire, changes_status_to_wire, page_to_notification_batch};
 
 pub(crate) const DEFAULT_CHANGES_LIMIT: usize = 50;
 pub(crate) const MAX_CHANGES_LIMIT: usize = 200;
 const MAX_WAIT_MS: u64 = 30_000;
-const DEFAULT_DEBOUNCE_MS: u64 = 1_500;
+pub(crate) const DEFAULT_DEBOUNCE_MS: u64 = 1_500;
 const MAX_DEBOUNCE_MS: u64 = 10_000;
-const MAX_COALESCE_MULTIPLIER: u32 = 3;
+pub(crate) const MAX_COALESCE_MULTIPLIER: u32 = 3;
 
 #[derive(Clone)]
 pub struct BoardEventsState {
@@ -147,11 +149,6 @@ struct PollConfig {
     limit: usize,
 }
 
-struct AttachedBus {
-    rx: mpsc::Receiver<PushEnvelope<ChangeSignal>>,
-    last_seq: Option<u64>,
-}
-
 async fn poll_debounced_board_events(
     store: &Arc<SqliteStore>,
     bus: &ChangeHub,
@@ -188,7 +185,7 @@ async fn poll_with_bus_receiver(
     if !found_match && !config.wait.is_zero() {
         let deadline = Instant::now() + config.wait;
         loop {
-            match wait_for_board_signal(bus, &mut attached, shutdown, deadline).await {
+            match wait_for_board_signal(bus, &mut attached, shutdown, Some(deadline), None).await {
                 SignalWait::BoardChanged => {
                     latest_page =
                         fetch_push_page(store, principal, Some(cursor), config.limit).await?;
@@ -200,7 +197,7 @@ async fn poll_with_bus_receiver(
                         cursor = latest_page.next_cursor;
                     }
                 }
-                SignalWait::Timeout | SignalWait::Shutdown => {
+                SignalWait::Immediate | SignalWait::Timeout | SignalWait::Shutdown => {
                     latest_page =
                         fetch_push_page(store, principal, Some(cursor), config.limit).await?;
                     found_match = !latest_page.events.is_empty();
@@ -210,72 +207,14 @@ async fn poll_with_bus_receiver(
         }
     }
 
-    if found_match && !config.debounce.is_zero() {
-        coalesce_burst(bus, &mut attached, shutdown, config.debounce).await;
+    if found_match
+        && !config.debounce.is_zero()
+        && coalesce_burst(bus, &mut attached, shutdown, config.debounce, None).await
+    {
         latest_page = fetch_push_page(store, principal, Some(cursor), config.limit).await?;
     }
 
     Ok(page_to_notification_batch(latest_page))
-}
-
-async fn coalesce_burst(
-    bus: &ChangeHub,
-    attached: &mut AttachedBus,
-    shutdown: &CancellationToken,
-    debounce: Duration,
-) {
-    let max_deadline = Instant::now() + debounce.saturating_mul(MAX_COALESCE_MULTIPLIER);
-    let mut quiet_deadline = (Instant::now() + debounce).min(max_deadline);
-    while let SignalWait::BoardChanged =
-        wait_for_board_signal(bus, attached, shutdown, quiet_deadline).await
-    {
-        let next_quiet = (Instant::now() + debounce).min(max_deadline);
-        if next_quiet <= Instant::now() {
-            break;
-        }
-        quiet_deadline = next_quiet;
-    }
-}
-
-enum SignalWait {
-    BoardChanged,
-    Timeout,
-    Shutdown,
-}
-
-fn attach_bus(bus: &ChangeHub, last_seq: Option<u64>) -> AttachedBus {
-    let (rx, outcome) = bus.attach(last_seq);
-    let seq = match outcome {
-        AttachOutcome::Gapped { latest_seq, .. } => Some(latest_seq),
-        AttachOutcome::Replayed { .. } | AttachOutcome::SinkClosed => last_seq,
-    };
-    AttachedBus { rx, last_seq: seq }
-}
-
-async fn wait_for_board_signal(
-    bus: &ChangeHub,
-    attached: &mut AttachedBus,
-    shutdown: &CancellationToken,
-    deadline: Instant,
-) -> SignalWait {
-    loop {
-        let timer = sleep_until(deadline);
-        tokio::select! {
-            () = shutdown.cancelled() => return SignalWait::Shutdown,
-            () = timer => return SignalWait::Timeout,
-            incoming = attached.rx.recv() => {
-                if let Some(envelope) = incoming {
-                    attached.last_seq = Some(envelope.seq);
-                    if envelope.event.topic == ChangeTopic::Board {
-                        return SignalWait::BoardChanged;
-                    }
-                } else {
-                    *attached = attach_bus(bus, attached.last_seq);
-                    return SignalWait::BoardChanged;
-                }
-            }
-        }
-    }
 }
 
 async fn fetch_push_page(

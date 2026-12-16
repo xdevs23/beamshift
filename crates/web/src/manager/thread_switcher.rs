@@ -6,8 +6,8 @@ use leptos::prelude::*;
 use web_sys::HtmlElement;
 
 use crate::icons::{
-    IconArrowUpRight, IconCheck, IconChevronDown, IconClose, IconGitFork, IconLoaderCircle,
-    IconMessageSquare, IconPlus, IconTrash,
+    IconArrowUpRight, IconBell, IconBellOff, IconCheck, IconChevronDown, IconClose, IconGitFork,
+    IconLoaderCircle, IconMessageSquare, IconPlus, IconTrash,
 };
 use crate::manager::pickers::attach_window_escape;
 use crate::manager::schedules::{SchedulesControl, SchedulesControlCtx};
@@ -22,21 +22,26 @@ pub(super) fn focus_button_ref(button_ref: &NodeRef<Button>) {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ThreadSwitcherCtx {
+    pub(super) conversations: Memo<Vec<ManagerConversationDto>>,
+    pub(super) active_conversation: Memo<Option<ManagerConversationDto>>,
+    pub(super) menu_open: RwSignal<bool>,
+    pub(super) schedules: SchedulesControlCtx,
+    pub(super) toggling_board_notifications_id: Memo<Option<i64>>,
+    pub(super) deleting_conversation_id: Memo<Option<i64>>,
+    pub(super) transferring_conversation_id: Memo<Option<i64>>,
+    pub(super) on_select: Callback<i64>,
+    pub(super) on_new_chat: Callback<()>,
+    pub(super) on_toggle_board_notifications: Callback<(i64, bool)>,
+    pub(super) on_transfer: Callback<i64>,
+    pub(super) on_delete: Callback<i64>,
+}
+
 #[component]
-pub(super) fn ThreadSwitcherBar(
-    conversations: Memo<Vec<ManagerConversationDto>>,
-    active_conversation: Memo<Option<ManagerConversationDto>>,
-    menu_open: RwSignal<bool>,
-    schedules: SchedulesControlCtx,
-    deleting_conversation_id: Memo<Option<i64>>,
-    transferring_conversation_id: Memo<Option<i64>>,
-    on_select: Callback<i64>,
-    on_new_chat: Callback<()>,
-    on_transfer: Callback<i64>,
-    on_delete: Callback<i64>,
-) -> impl IntoView {
+pub(super) fn ThreadSwitcherBar(ctx: ThreadSwitcherCtx) -> impl IntoView {
     let trigger_ref = NodeRef::<Button>::new();
-    let has_conversations = Memo::new(move |_| !conversations.with(Vec::is_empty));
+    let has_conversations = Memo::new(move |_| !ctx.conversations.with(Vec::is_empty));
 
     view! {
         <div
@@ -45,11 +50,11 @@ pub(super) fn ThreadSwitcherBar(
         >
             <span class="sr-only" role="status" aria-live="polite">
                 {move || {
-                    deleting_conversation_id
+                    ctx.deleting_conversation_id
                         .get()
                         .map(|cid| format!("Deleting Chat #{cid}…"))
                         .or_else(|| {
-                            transferring_conversation_id
+                            ctx.transferring_conversation_id
                                 .get()
                                 .map(|cid| format!("Transferring Chat #{cid}…"))
                         })
@@ -63,22 +68,22 @@ pub(super) fn ThreadSwitcherBar(
                         data-thread-switcher-trigger="true"
                         type="button"
                         aria-haspopup="dialog"
-                        aria-expanded=move || if menu_open.get() { "true" } else { "false" }
+                        aria-expanded=move || if ctx.menu_open.get() { "true" } else { "false" }
                         class="h-7 px-2.5 rounded-[8px] bg-surface/80 hover:bg-surface-hi shadow-[inset_0_0_0_1px_var(--border)] inline-flex items-center gap-1.5 text-[12px] font-medium text-text hover:text-text-strong cursor-pointer transition-colors min-w-0"
                         on:click=move |_| {
-                            schedules.open.set(false);
-                            menu_open.update(|open| *open = !*open);
+                            ctx.schedules.open.set(false);
+                            ctx.menu_open.update(|open| *open = !*open);
                         }
                     >
                         <IconMessageSquare class="!w-3.5 !h-3.5 text-text-muted flex-none" />
                         <span class="truncate">
-                            {move || match active_conversation.get() {
+                            {move || match ctx.active_conversation.get() {
                                 Some(conv) => format!("Chat #{}", conv.id),
                                 None => String::from("New chat"),
                             }}
                         </span>
                         {move || {
-                            active_conversation
+                            ctx.active_conversation
                                 .get()
                                 .and_then(|conv| conv.parent_id)
                                 .map(|parent_id| {
@@ -93,31 +98,32 @@ pub(super) fn ThreadSwitcherBar(
                         <IconChevronDown class="!w-3 !h-3 text-text-muted flex-none" />
                     </button>
 
-                    <Show when=move || menu_open.get()>
+                    <Show when=move || ctx.menu_open.get()>
                         <ThreadSwitcherMenu
-                            conversations=conversations
-                            active_conversation=active_conversation
-                            menu_open=menu_open
+                            conversations=ctx.conversations
+                            active_conversation=ctx.active_conversation
+                            menu_open=ctx.menu_open
                             trigger_ref=trigger_ref
-                            deleting_conversation_id=deleting_conversation_id
-                            transferring_conversation_id=transferring_conversation_id
-                            on_select=on_select
-                            on_transfer=on_transfer
-                            on_delete=on_delete
+                            deleting_conversation_id=ctx.deleting_conversation_id
+                            transferring_conversation_id=ctx.transferring_conversation_id
+                            on_select=ctx.on_select
+                            on_transfer=ctx.on_transfer
+                            on_delete=ctx.on_delete
                         />
                     </Show>
                 </Show>
             </div>
 
             <div class="inline-flex items-center gap-1.5 flex-none">
-                <SchedulesControl ctx=schedules />
+                <BoardNotificationsToggle ctx=ctx />
+                <SchedulesControl ctx=ctx.schedules />
                 <button
                     type="button"
                     class="h-7 px-2.5 rounded-[8px] bg-surface/80 hover:bg-surface-hi shadow-[inset_0_0_0_1px_var(--border)] inline-flex items-center gap-1.5 text-[12px] font-medium text-text-muted hover:text-text-strong cursor-pointer transition-colors flex-none"
                     on:click=move |_| {
-                        schedules.open.set(false);
-                        menu_open.set(false);
-                        on_new_chat.run(());
+                        ctx.schedules.open.set(false);
+                        ctx.menu_open.set(false);
+                        ctx.on_new_chat.run(());
                     }
                 >
                     <IconPlus class="!w-3 !h-3 [stroke-width:2]" />
@@ -125,6 +131,77 @@ pub(super) fn ThreadSwitcherBar(
                 </button>
             </div>
         </div>
+    }
+}
+
+#[component]
+fn BoardNotificationsToggle(ctx: ThreadSwitcherCtx) -> impl IntoView {
+    let active_state = Memo::new(move |_| {
+        ctx.active_conversation.with(|conv| {
+            conv.as_ref()
+                .map(|item| (item.id, item.board_notifications_enabled))
+        })
+    });
+    let is_enabled = Memo::new(move |_| active_state.get().is_some_and(|(_, enabled)| enabled));
+    let is_toggling = Memo::new(move |_| {
+        active_state
+            .get()
+            .is_some_and(|(cid, _)| ctx.toggling_board_notifications_id.get() == Some(cid))
+    });
+    let is_disabled = Memo::new(move |_| {
+        active_state.get().is_some_and(|(cid, _)| {
+            ctx.deleting_conversation_id.get() == Some(cid)
+                || ctx.transferring_conversation_id.get() == Some(cid)
+        })
+    });
+
+    let button_cls = move || {
+        if is_enabled.get() {
+            "h-7 w-7 rounded-[8px] inline-flex items-center justify-center cursor-pointer transition-colors flex-none focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50 disabled:cursor-default aria-[disabled=true]:opacity-50 aria-[disabled=true]:cursor-default bg-info-bg/75 hover:bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)]"
+        } else {
+            "h-7 w-7 rounded-[8px] inline-flex items-center justify-center cursor-pointer transition-colors flex-none focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50 disabled:cursor-default aria-[disabled=true]:opacity-50 aria-[disabled=true]:cursor-default bg-surface/80 hover:bg-surface-hi text-text-muted hover:text-text-strong shadow-[inset_0_0_0_1px_var(--border)]"
+        }
+    };
+
+    view! {
+        <Show when=move || active_state.with(Option::is_some)>
+            <button
+                type="button"
+                aria-label="Board notifications"
+                aria-pressed=move || if is_enabled.get() { "true" } else { "false" }
+                aria-disabled=move || if is_toggling.get() { "true" } else { "false" }
+                aria-busy=move || if is_toggling.get() { "true" } else { "false" }
+                title=move || {
+                    if is_enabled.get() {
+                        "Board notifications on — click to turn off"
+                    } else {
+                        "Board notifications off — click to turn on"
+                    }
+                }
+                class=button_cls
+                disabled=move || is_disabled.get()
+                on:click=move |_| {
+                    if is_toggling.get_untracked() || is_disabled.get_untracked() {
+                        return;
+                    }
+                    ctx.menu_open.set(false);
+                    ctx.schedules.open.set(false);
+                    if let Some((cid, enabled)) = active_state.get_untracked() {
+                        ctx.on_toggle_board_notifications.run((cid, !enabled));
+                    }
+                }
+            >
+                {move || {
+                    if is_toggling.get() {
+                        view! { <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" /> }.into_any()
+                    } else if is_enabled.get() {
+                        view! { <IconBell class="!w-3.5 !h-3.5" /> }.into_any()
+                    } else {
+                        view! { <IconBellOff class="!w-3.5 !h-3.5" /> }.into_any()
+                    }
+                }}
+            </button>
+        </Show>
     }
 }
 

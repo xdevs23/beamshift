@@ -83,6 +83,7 @@ pub fn conversation_to_dto(conversation: Conversation) -> ManagerConversationDto
         inherited_block_count: conversation.inherited_block_count,
         last_processed_block_id: conversation.last_processed_block_id,
         created_at: conversation.created_at,
+        board_notifications_enabled: conversation.board_notifications_enabled,
     }
 }
 
@@ -287,22 +288,58 @@ fn payload_to_dto(
         BlockPayload::TurnRetry { for_error_block_id } => ManagerBlockPayloadDto::TurnRetry {
             for_error_block_id: for_error_block_id.as_i64(),
         },
-        BlockPayload::ScheduledWake {
-            schedule_id,
-            label,
-            prompt,
-            fired_at,
-        } => ManagerBlockPayloadDto::ScheduledWake {
-            schedule_id: schedule_id.map(ScheduleId::as_i64),
-            label,
-            prompt,
-            fired_at,
-        },
+        BlockPayload::ScheduledWake { .. } | BlockPayload::BoardNotification { .. } => {
+            autonomous_trigger_to_dto(payload)?
+        }
         BlockPayload::GateResponse { .. }
         | BlockPayload::QueuedUserMessage { .. }
         | BlockPayload::QueuedRemoved { .. }
         | BlockPayload::ConversationConfig { .. } => return None,
     })
+}
+
+fn autonomous_trigger_to_dto(payload: BlockPayload) -> Option<ManagerBlockPayloadDto> {
+    match payload {
+        BlockPayload::ScheduledWake {
+            schedule_id,
+            label,
+            prompt,
+            fired_at,
+        } => Some(ManagerBlockPayloadDto::ScheduledWake {
+            schedule_id: schedule_id.map(ScheduleId::as_i64),
+            label,
+            prompt,
+            fired_at,
+        }),
+        BlockPayload::BoardNotification {
+            from_cursor,
+            to_cursor,
+            event_count,
+            markdown,
+            delivered_at,
+        } => Some(ManagerBlockPayloadDto::BoardNotification {
+            from_cursor,
+            to_cursor,
+            event_count,
+            markdown,
+            delivered_at,
+        }),
+        BlockPayload::Text { .. }
+        | BlockPayload::Attachment { .. }
+        | BlockPayload::Thinking { .. }
+        | BlockPayload::ToolCall { .. }
+        | BlockPayload::ToolResult { .. }
+        | BlockPayload::ToolError { .. }
+        | BlockPayload::GateResponse { .. }
+        | BlockPayload::ApprovalRequest { .. }
+        | BlockPayload::ApprovalDecision { .. }
+        | BlockPayload::QueuedUserMessage { .. }
+        | BlockPayload::QueuedRemoved { .. }
+        | BlockPayload::Status { .. }
+        | BlockPayload::TurnError { .. }
+        | BlockPayload::TurnRetry { .. }
+        | BlockPayload::ConversationConfig { .. } => None,
+    }
 }
 
 fn tool_call_to_dto(

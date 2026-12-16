@@ -5,10 +5,11 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+use beamshift_core::board::{BoardStore, NewTask, TaskStatus};
 use beamshift_core::ledger::{
-    BlockPayload, BlockRef, CompactionCause, ConversationId, CursorAdvance, DemotedQueuedMessage,
-    ForkContinuation, LedgerStore, NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind,
-    StreamId, StreamingDelta, StreamingKind,
+    BlockPayload, BlockRef, BoardNotificationAppendOutcome, CompactionCause, ConversationId,
+    CursorAdvance, DemotedQueuedMessage, ForkContinuation, LedgerStore, NewBlock, ReasoningEffort,
+    RenderVersion, Role, StatusKind, StreamId, StreamingDelta, StreamingKind,
 };
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
@@ -1068,7 +1069,7 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(26));
+    assert_eq!(status.schema_version, SchemaVersion::new(27));
     assert!(status.foreign_keys_enabled);
 
     let conv_id = ConversationId::new(7);
@@ -1192,7 +1193,7 @@ fn migration_26_upgrades_v25_db_and_scheduled_wake_preserves_history_on_schedule
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(26));
+    assert_eq!(status.schema_version, SchemaVersion::new(27));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v25");
@@ -1279,5 +1280,324 @@ fn migration_26_upgrades_v25_db_and_scheduled_wake_preserves_history_on_schedule
     let db = Connection::open(&db_path)?;
     assert_eq!(count_rows(&db, "block_scheduled_wake")?, 0);
     assert_eq!(count_rows(&db, "blocks")?, 0);
+    Ok(())
+}
+
+fn seed_v26_ledger_db(db_path: &std::path::Path) -> Result<(), LedgerTestError> {
+    use beamshift_core::store::SchemaVersion;
+
+    let mut conn = Connection::open(db_path)?;
+    crate::configure_connection(&conn)?;
+    let pre_v27: Vec<_> = crate::migrations::MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version < SchemaVersion::new(27))
+        .copied()
+        .collect();
+    crate::apply_migrations(&mut conn, &pre_v27)?;
+
+    let statements = [
+        "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+         VALUES ('proj-v26', 'Legacy', '/tmp/v26', 1, 1);",
+        "INSERT INTO conversations
+            (id, project_id, parent_id, inherited_block_count, last_processed_block_id, created_at)
+         VALUES (21, 'proj-v26', NULL, 0, 0, 1);",
+    ];
+    for sql in statements {
+        assert_eq!(conn.execute(sql, [])?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_27_upgrades_v26_db_and_board_notification_block_round_trips_and_cascades()
+-> Result<(), LedgerTestError> {
+    use beamshift_core::store::{Database, SchemaVersion};
+
+    let temp = TempDirGuard::new("beamshift-m27-upgrade")?;
+    let db_path = temp.path.join("state.db");
+    seed_v26_ledger_db(&db_path)?;
+
+    let store = SqliteStore::open(&temp.path)?;
+    let status = store.status()?;
+    assert_eq!(status.schema_version, SchemaVersion::new(27));
+    assert!(status.foreign_keys_enabled);
+
+    let project_id = ProjectId::new("proj-v26");
+    let conv_id = ConversationId::new(21);
+    let legacy = store
+        .get_conversation(conv_id)?
+        .ok_or(LedgerTestError::MissingConversation(conv_id))?;
+    assert!(!legacy.board_notifications_enabled);
+    assert_eq!(legacy.board_notifications_cursor, 0);
+
+    let delivered_at = 1_765_828_000_000;
+    let markdown = String::from("### Board update (3 changes, cursor #5)\n- [#5] Comment added");
+    let appended = store.append_blocks(
+        conv_id,
+        &[NewBlock::visible(BlockPayload::BoardNotification {
+            from_cursor: 2,
+            to_cursor: 5,
+            event_count: 3,
+            markdown: markdown.clone(),
+            delivered_at,
+        })],
+    )?;
+    assert_eq!(appended.len(), 1);
+
+    let blocks = store.list_blocks(conv_id)?;
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        blocks[0].payload,
+        BlockPayload::BoardNotification {
+            from_cursor: 2,
+            to_cursor: 5,
+            event_count: 3,
+            markdown,
+            delivered_at,
+        }
+    );
+
+    assert!(store.delete_conversation(&project_id, conv_id)?);
+    let db = Connection::open(&db_path)?;
+    assert_eq!(count_rows(&db, "block_board_notification")?, 0);
+    assert_eq!(count_rows(&db, "blocks")?, 0);
+    Ok(())
+}
+
+#[test]
+fn board_notifications_lifecycle_create_fork_toggle_and_move() -> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-board-notify-lifecycle")?;
+    let db_path = temp.path.join("beamshift.db");
+    let store = SqliteStore::open(&temp.path)?;
+    let proj_a = create_project(&store, "proj-a")?;
+    let proj_b = create_project(&store, "proj-b")?;
+
+    let first_cursor_a = create_recorded_task(&store, &proj_a, "Initial task A")?;
+    assert!(first_cursor_a > 0);
+
+    let first = store.create_conversation(&proj_a)?;
+    assert!(first.board_notifications_enabled);
+    assert_eq!(first.board_notifications_cursor, first_cursor_a);
+
+    let second = store.create_conversation(&proj_a)?;
+    assert!(!second.board_notifications_enabled);
+    assert_eq!(second.board_notifications_cursor, first_cursor_a);
+
+    let forked = store.fork_conversation(first.id)?;
+    assert!(!forked.board_notifications_enabled);
+    assert_eq!(forked.board_notifications_cursor, first_cursor_a);
+
+    let second_cursor_a = create_recorded_task(&store, &proj_a, "Follow-up task A")?;
+    assert!(second_cursor_a > first_cursor_a);
+
+    let unchanged = store
+        .set_board_notifications_for_project(&proj_a, first.id, true)?
+        .ok_or(LedgerTestError::MissingConversation(first.id))?;
+    assert!(unchanged.board_notifications_enabled);
+    assert_eq!(unchanged.board_notifications_cursor, first_cursor_a);
+
+    assert_eq!(
+        store.set_board_notifications_for_project(&proj_b, first.id, false)?,
+        None
+    );
+    let still_enabled_first = store
+        .get_conversation(first.id)?
+        .ok_or(LedgerTestError::MissingConversation(first.id))?;
+    assert!(still_enabled_first.board_notifications_enabled);
+
+    let enabled_second = store
+        .set_board_notifications_for_project(&proj_a, second.id, true)?
+        .ok_or(LedgerTestError::MissingConversation(second.id))?;
+    assert!(enabled_second.board_notifications_enabled);
+    assert_eq!(enabled_second.board_notifications_cursor, second_cursor_a);
+
+    let auto_disabled_first = store
+        .get_conversation(first.id)?
+        .ok_or(LedgerTestError::MissingConversation(first.id))?;
+    assert!(!auto_disabled_first.board_notifications_enabled);
+
+    let db = Connection::open(&db_path)?;
+    assert!(
+        db.execute(
+            "UPDATE conversations SET board_notifications_enabled = 1 WHERE id = ?1;",
+            [first.id.as_i64()],
+        )
+        .is_err()
+    );
+
+    let enabled_list = store.list_board_notification_conversations()?;
+    assert_eq!(enabled_list.len(), 1);
+    assert_eq!(enabled_list[0].id, second.id);
+
+    let disabled_second = store
+        .set_board_notifications_for_project(&proj_a, second.id, false)?
+        .ok_or(LedgerTestError::MissingConversation(second.id))?;
+    assert!(!disabled_second.board_notifications_enabled);
+    assert_eq!(
+        store.set_board_notifications_for_project(&proj_a, ConversationId::new(99_999), true)?,
+        None
+    );
+
+    let third = store.create_conversation(&proj_a)?;
+    assert!(!third.board_notifications_enabled);
+
+    let reenabled_first = store
+        .set_board_notifications_for_project(&proj_a, first.id, true)?
+        .ok_or(LedgerTestError::MissingConversation(first.id))?;
+    assert!(reenabled_first.board_notifications_enabled);
+
+    let target_project_cursor = create_recorded_task(&store, &proj_b, "Task B")?;
+    let target_conv = store.create_conversation(&proj_b)?;
+    assert!(target_conv.board_notifications_enabled);
+
+    let moved = store.move_conversation(&proj_a, first.id, &proj_b)?;
+    assert!(!moved.conversation.board_notifications_enabled);
+    assert_eq!(
+        moved.conversation.board_notifications_cursor,
+        target_project_cursor
+    );
+    let target_still_enabled = store
+        .get_conversation(target_conv.id)?
+        .ok_or(LedgerTestError::MissingConversation(target_conv.id))?;
+    assert!(target_still_enabled.board_notifications_enabled);
+    Ok(())
+}
+
+fn create_recorded_task(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    title: &str,
+) -> Result<i64, LedgerTestError> {
+    let task = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: title.to_owned(),
+            description: String::new(),
+            status: Some(TaskStatus::Recorded),
+            track: None,
+        },
+        None,
+    )?;
+    assert_eq!(task.project_id, *project_id);
+    Ok(store.latest_board_event_cursor(project_id)?)
+}
+
+fn board_notification_block(from: i64, to: i64) -> NewBlock {
+    NewBlock::visible(BlockPayload::BoardNotification {
+        from_cursor: from,
+        to_cursor: to,
+        event_count: 1,
+        markdown: format!("### Board update (1 change, cursor #{to})"),
+        delivered_at: 1_765_828_100_000,
+    })
+}
+
+#[test]
+fn board_notifications_conditional_append_and_cursor_advance() -> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-board-notify-append")?;
+    let store = SqliteStore::open(&temp.path)?;
+    let project_id = create_project(&store, "proj-append")?;
+
+    let cursor_before = create_recorded_task(&store, &project_id, "Task 1")?;
+    let enabled_conv = store.create_conversation(&project_id)?;
+    let disabled_conv = store.create_conversation(&project_id)?;
+    assert!(enabled_conv.board_notifications_enabled);
+    assert!(!disabled_conv.board_notifications_enabled);
+
+    let cursor_after = create_recorded_task(&store, &project_id, "Task 2")?;
+    let block = board_notification_block(cursor_before, cursor_after);
+
+    assert_eq!(
+        store.try_append_board_notification(
+            ConversationId::new(99_999),
+            cursor_before,
+            cursor_after,
+            &block,
+            true,
+        )?,
+        BoardNotificationAppendOutcome::Missing
+    );
+    assert_eq!(
+        store.try_append_board_notification(
+            disabled_conv.id,
+            cursor_before,
+            cursor_after,
+            &block,
+            true,
+        )?,
+        BoardNotificationAppendOutcome::Disabled
+    );
+    for (expected, next) in [
+        (cursor_before + 1, cursor_after + 1),
+        (cursor_before, cursor_before),
+    ] {
+        let candidate = board_notification_block(expected, next);
+        assert_eq!(
+            store.try_append_board_notification(
+                enabled_conv.id,
+                expected,
+                next,
+                &candidate,
+                true
+            )?,
+            BoardNotificationAppendOutcome::AlreadyAdvanced
+        );
+    }
+
+    let stopped_ids = store.append_blocks(
+        enabled_conv.id,
+        &[NewBlock::visible(BlockPayload::Status {
+            kind: StatusKind::Interrupted { detail: None },
+        })],
+    )?;
+    assert_eq!(stopped_ids.len(), 1);
+    assert_eq!(
+        store.try_append_board_notification(
+            enabled_conv.id,
+            cursor_before,
+            cursor_after,
+            &block,
+            true,
+        )?,
+        BoardNotificationAppendOutcome::SkippedStopped
+    );
+    let still_waiting = store
+        .get_conversation(enabled_conv.id)?
+        .ok_or(LedgerTestError::MissingConversation(enabled_conv.id))?;
+    assert_eq!(still_waiting.board_notifications_cursor, cursor_before);
+
+    let outcome = store.try_append_board_notification(
+        enabled_conv.id,
+        cursor_before,
+        cursor_after,
+        &block,
+        false,
+    )?;
+    assert!(matches!(
+        outcome,
+        BoardNotificationAppendOutcome::Appended(_)
+    ));
+    let after_append = store
+        .get_conversation(enabled_conv.id)?
+        .ok_or(LedgerTestError::MissingConversation(enabled_conv.id))?;
+    assert_eq!(after_append.board_notifications_cursor, cursor_after);
+
+    assert!(store.advance_board_notifications_cursor(
+        enabled_conv.id,
+        cursor_after,
+        cursor_after + 5
+    )?);
+    assert!(!store.advance_board_notifications_cursor(
+        enabled_conv.id,
+        cursor_after,
+        cursor_after + 6
+    )?);
+    assert!(!store.advance_board_notifications_cursor(
+        disabled_conv.id,
+        cursor_before,
+        cursor_after
+    )?);
     Ok(())
 }

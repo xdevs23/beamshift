@@ -8,6 +8,7 @@ pub enum LedgerError {
     ConversationNotFound { id: i64 },
     InvalidStoredValue { column: &'static str, raw: String },
     InvalidRenderVersion { raw: i64 },
+    InvalidBoardNotificationEventCount { raw: i64 },
     InvalidSizeBytes { raw: i64 },
     SizeBytesOverflow { raw: u64 },
     AttachmentPositionOverflow { raw: usize },
@@ -31,6 +32,12 @@ impl fmt::Display for LedgerError {
             }
             Self::InvalidRenderVersion { raw } => {
                 write!(formatter, "stored render version {raw} is out of u32 range")
+            }
+            Self::InvalidBoardNotificationEventCount { raw } => {
+                write!(
+                    formatter,
+                    "stored board notification event count {raw} is out of u32 range"
+                )
             }
             Self::InvalidSizeBytes { raw } => {
                 write!(formatter, "stored attachment size {raw} is negative")

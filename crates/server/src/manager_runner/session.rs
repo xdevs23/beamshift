@@ -809,15 +809,16 @@ mod tests {
                 memory_samples: mem_rx,
                 shutdown: shutdown.clone(),
             }));
-            let (runner, wake_rx) = ManagerRunner::new(
-                Arc::clone(&store),
+            let (runner, wake_rx) = ManagerRunner::new(super::super::ManagerRunnerConfig {
+                store: Arc::clone(&store),
                 harnesses,
-                Arc::clone(&bus),
-                Arc::clone(&agentd),
-                Arc::clone(&pool),
-                Arc::new(tokio::sync::Notify::new()),
-                shutdown.clone(),
-            );
+                bus: Arc::clone(&bus),
+                agentd: Arc::clone(&agentd),
+                manager_vms: Arc::clone(&pool),
+                schedule_notify: Arc::new(tokio::sync::Notify::new()),
+                board_notify: Arc::new(tokio::sync::Notify::new()),
+                shutdown: shutdown.clone(),
+            });
             let ws_agentd = Arc::clone(&agentd);
             let ws_shutdown = shutdown.clone();
             let app = Router::new().route(
@@ -1234,6 +1235,8 @@ mod tests {
                 inherited_block_count: 2,
                 last_processed_block_id: 2,
                 created_at: 2,
+                board_notifications_enabled: false,
+                board_notifications_cursor: 0,
             },
             blocks: vec![
                 Block {

@@ -77,6 +77,7 @@ pub struct ServerContext {
     pub scratch_cleanup: Arc<ScratchCleanup>,
     pub bus: Arc<ChangeHub>,
     pub schedule_notify: Arc<Notify>,
+    pub board_notify: Arc<Notify>,
     pub guest_credentials: Arc<GuestCredentials>,
     pub clipboard: Arc<ClipboardBroker>,
     pub mcp_auth: Arc<McpTokenBroker>,
@@ -426,6 +427,10 @@ fn manager_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/projects/{id}/manager/conversations/{conv_id}/queue/{block_id}",
             delete(manager_api::withdraw_queued_message),
+        )
+        .route(
+            "/api/projects/{id}/manager/conversations/{conv_id}/board-notifications",
+            put(manager_api::set_board_notifications),
         )
 }
 

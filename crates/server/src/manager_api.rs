@@ -15,7 +15,8 @@ use beamshift_contracts::{
     ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,
     HarnessId, ManagerCatalogResponse, ManagerConversationDto, ManagerConversationResponse,
     ManagerConversationSettingsDto, SendManagerMessageRequest, SendManagerMessageResponse,
-    StopManagerConversationResponse, UpdateManagerSettingsRequest,
+    SetManagerBoardNotificationsRequest, StopManagerConversationResponse,
+    UpdateManagerSettingsRequest,
 };
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::change::ChangeTopic;
@@ -766,6 +767,49 @@ pub async fn withdraw_queued_message(
     .await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn set_board_notifications(
+    State(context): State<Arc<ServerContext>>,
+    Path((project_id, raw_conv_id)): Path<(String, i64)>,
+    Json(payload): Json<SetManagerBoardNotificationsRequest>,
+) -> Result<StatusCode, ManagerApiError> {
+    set_conversation_board_notifications(
+        &context.store,
+        &context.bus,
+        &context.board_notify,
+        ProjectId::new(project_id),
+        ConversationId::new(raw_conv_id),
+        payload.enabled,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_conversation_board_notifications(
+    store: &Arc<SqliteStore>,
+    bus: &ChangeHub,
+    board_notify: &tokio::sync::Notify,
+    project_id: ProjectId,
+    conv_id: ConversationId,
+    enabled: bool,
+) -> Result<(), ManagerApiError> {
+    let updated = run_storage(store, move |store| {
+        store
+            .set_board_notifications_for_project(&project_id, conv_id, enabled)
+            .map_err(|err| ManagerApiError::from_store(&err))
+    })
+    .await?;
+    if updated.is_none() {
+        return Err(ManagerApiError::ConversationNotFound {
+            id: conv_id.as_i64(),
+        });
+    }
+    bus.push(ChangeTopic::Ledger);
+    if enabled {
+        board_notify.notify_one();
+    }
+    Ok(())
 }
 
 pub async fn update_settings(
@@ -2424,6 +2468,7 @@ pub(super) mod delete_conversation_tests {
         pub(in crate::manager_api) harnesses: Arc<HarnessPolicy>,
         pub(in crate::manager_api) bus: Arc<ChangeHub>,
         pub(in crate::manager_api) schedule_notify: Arc<tokio::sync::Notify>,
+        pub(in crate::manager_api) board_notify: Arc<tokio::sync::Notify>,
         pub(in crate::manager_api) agentd: Arc<AgentdBroker>,
         pub(in crate::manager_api) mcp_auth: Arc<McpTokenBroker>,
         pub(in crate::manager_api) pool: Arc<ManagerVmPool>,
@@ -2477,21 +2522,25 @@ pub(super) mod delete_conversation_tests {
             }));
             let attachments = Arc::new(ManagerAttachmentStore::open_under_data_dir(&dir.path)?);
             let schedule_notify = Arc::new(tokio::sync::Notify::new());
-            let (runner, wake_rx) = ManagerRunner::new(
-                Arc::clone(&store),
-                Arc::clone(&harnesses),
-                Arc::clone(&bus),
-                Arc::clone(&agentd),
-                Arc::clone(&pool),
-                Arc::clone(&schedule_notify),
-                shutdown.clone(),
-            );
+            let board_notify = Arc::new(tokio::sync::Notify::new());
+            let (runner, wake_rx) =
+                ManagerRunner::new(crate::manager_runner::ManagerRunnerConfig {
+                    store: Arc::clone(&store),
+                    harnesses: Arc::clone(&harnesses),
+                    bus: Arc::clone(&bus),
+                    agentd: Arc::clone(&agentd),
+                    manager_vms: Arc::clone(&pool),
+                    schedule_notify: Arc::clone(&schedule_notify),
+                    board_notify: Arc::clone(&board_notify),
+                    shutdown: shutdown.clone(),
+                });
             Ok(Self {
                 dir,
                 store,
                 harnesses,
                 bus,
                 schedule_notify,
+                board_notify,
                 agentd,
                 mcp_auth,
                 pool,
@@ -3312,5 +3361,146 @@ mod create_conversation_tests {
             rerun_err,
             Err(ManagerApiError::InvalidForkTarget { block_id }) if block_id == wake_id.as_i64()
         ));
+    }
+
+    #[tokio::test]
+    async fn set_board_notifications_updates_flag_emits_ledger_and_notifies()
+    -> Result<(), DeleteTestError> {
+        use super::set_conversation_board_notifications;
+
+        let fixture = TestManagerFixture::new("beamshift-board-notify-api").await?;
+        let project_id = create_test_project(&fixture.store, "proj-bn-api", &fixture.dir.path)?;
+        let conv = fixture.store.create_conversation(&project_id)?;
+        assert!(conv.board_notifications_enabled);
+
+        let (mut bus_rx, _) = fixture.bus.attach(None);
+
+        let disable_res = set_conversation_board_notifications(
+            &fixture.store,
+            &fixture.bus,
+            &fixture.board_notify,
+            project_id.clone(),
+            conv.id,
+            false,
+        )
+        .await;
+        assert!(disable_res.is_ok());
+        let after_disable =
+            fixture
+                .store
+                .get_conversation(conv.id)?
+                .ok_or(DeleteTestError::Api(
+                    ManagerApiError::ConversationNotFound {
+                        id: conv.id.as_i64(),
+                    },
+                ))?;
+        assert!(!after_disable.board_notifications_enabled);
+        let disabled_event = bus_rx.try_recv().map_err(|_| DeleteTestError::BusClosed)?;
+        assert_eq!(disabled_event.event.topic, ChangeTopic::Ledger);
+
+        let mut notified = Box::pin(Arc::clone(&fixture.board_notify).notified_owned());
+        assert!(!notified.as_mut().enable());
+
+        let enable_res = set_conversation_board_notifications(
+            &fixture.store,
+            &fixture.bus,
+            &fixture.board_notify,
+            project_id,
+            conv.id,
+            true,
+        )
+        .await;
+        assert!(enable_res.is_ok());
+        let after_enable = fixture
+            .store
+            .get_conversation(conv.id)?
+            .ok_or(DeleteTestError::Api(
+                ManagerApiError::ConversationNotFound {
+                    id: conv.id.as_i64(),
+                },
+            ))?;
+        assert!(after_enable.board_notifications_enabled);
+        let enabled_event = bus_rx.try_recv().map_err(|_| DeleteTestError::BusClosed)?;
+        assert_eq!(enabled_event.event.topic, ChangeTopic::Ledger);
+        notified.await;
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_board_notifications_returns_404_for_missing_wrong_or_moved_project()
+    -> Result<(), DeleteTestError> {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        use super::set_conversation_board_notifications;
+
+        let fixture = TestManagerFixture::new("beamshift-board-notify-404").await?;
+        let project_id = create_test_project(&fixture.store, "proj-bn-src", &fixture.dir.path)?;
+        let other_project_id =
+            create_test_project(&fixture.store, "proj-bn-dst", &fixture.dir.path)?;
+        let conv = fixture.store.create_conversation(&project_id)?;
+        let (mut bus_rx, _) = fixture.bus.attach(None);
+
+        let wrong_project = set_conversation_board_notifications(
+            &fixture.store,
+            &fixture.bus,
+            &fixture.board_notify,
+            other_project_id.clone(),
+            conv.id,
+            false,
+        )
+        .await;
+        let Err(err) = wrong_project else {
+            return Err(DeleteTestError::Api(
+                ManagerApiError::ConversationNotFound {
+                    id: conv.id.as_i64(),
+                },
+            ));
+        };
+        assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
+        assert!(bus_rx.try_recv().is_err());
+
+        let moved = fixture
+            .store
+            .move_conversation(&project_id, conv.id, &other_project_id)?;
+        assert!(!moved.conversation.board_notifications_enabled);
+        let moved_stale = set_conversation_board_notifications(
+            &fixture.store,
+            &fixture.bus,
+            &fixture.board_notify,
+            project_id.clone(),
+            conv.id,
+            true,
+        )
+        .await;
+        let Err(err) = moved_stale else {
+            return Err(DeleteTestError::Api(
+                ManagerApiError::ConversationNotFound {
+                    id: conv.id.as_i64(),
+                },
+            ));
+        };
+        assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
+
+        let missing = set_conversation_board_notifications(
+            &fixture.store,
+            &fixture.bus,
+            &fixture.board_notify,
+            project_id,
+            ConversationId::new(99_999),
+            true,
+        )
+        .await;
+        let Err(err) = missing else {
+            return Err(DeleteTestError::Api(
+                ManagerApiError::ConversationNotFound { id: 99_999 },
+            ));
+        };
+        assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
+
+        fixture.finish().await;
+        Ok(())
     }
 }

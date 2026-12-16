@@ -45,6 +45,7 @@ impl StoredSpelling for BlockKind {
         Self::TurnRetry,
         Self::ConversationConfig,
         Self::ScheduledWake,
+        Self::BoardNotification,
     ];
 
     fn spelling(self) -> &'static str {
@@ -65,6 +66,7 @@ impl StoredSpelling for BlockKind {
             Self::TurnRetry => "turn_retry",
             Self::ConversationConfig => "conversation_config",
             Self::ScheduledWake => "scheduled_wake",
+            Self::BoardNotification => "board_notification",
         }
     }
 }

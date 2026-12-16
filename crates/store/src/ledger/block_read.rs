@@ -18,7 +18,7 @@ use crate::ledger::spelling::{StoredSpelling, decode_status};
 type StoredContent = (i64, BlockPayload);
 type ContentReader = fn(&Connection, ConversationId) -> Result<Vec<StoredContent>, StoreError>;
 
-const CONTENT_READERS: [ContentReader; 16] = [
+const CONTENT_READERS: [ContentReader; 17] = [
     read_text,
     read_attachments,
     read_thinking,
@@ -35,6 +35,7 @@ const CONTENT_READERS: [ContentReader; 16] = [
     read_turn_retries,
     read_conversation_configs,
     read_scheduled_wakes,
+    read_board_notifications,
 ];
 
 pub fn find_attachment_display_name(
@@ -647,4 +648,47 @@ fn read_scheduled_wakes(
             ))
         },
     )
+}
+
+fn read_board_notifications(
+    connection: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Vec<StoredContent>, StoreError> {
+    query_rows(
+        connection,
+        "read board notification blocks",
+        "SELECT c.block_id, c.from_cursor, c.to_cursor, c.event_count, c.markdown, c.delivered_at
+         FROM block_board_notification AS c
+         JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
+         WHERE cb.conversation_id = ?1;",
+        params![conversation_id.as_i64()],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        },
+    )?
+    .into_iter()
+    .map(
+        |(id, from_cursor, to_cursor, raw_count, markdown, delivered_at)| {
+            let event_count = u32::try_from(raw_count)
+                .map_err(|_| LedgerError::InvalidBoardNotificationEventCount { raw: raw_count })?;
+            Ok((
+                id,
+                BlockPayload::BoardNotification {
+                    from_cursor,
+                    to_cursor,
+                    event_count,
+                    markdown,
+                    delivered_at,
+                },
+            ))
+        },
+    )
+    .collect()
 }

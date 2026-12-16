@@ -310,15 +310,118 @@ async fn move_conversation_stops_active_turn_demotes_queue_keeps_attachments_and
     Ok(())
 }
 
+struct InvalidPoolTransferFixture {
+    dir: TempDirGuard,
+    store: Arc<SqliteStore>,
+    bus: Arc<ChangeHub>,
+    credentials: GuestCredentials,
+    pool: Arc<ManagerVmPool>,
+    schedule_notify: Arc<tokio::sync::Notify>,
+    runner: Arc<ManagerRunner>,
+    attachments: Arc<ManagerAttachmentStore>,
+    lifecycle_lock: Arc<Mutex<()>>,
+    shutdown: CancellationToken,
+    mem_tx: watch::Sender<Option<crate::dashboard::HostMemorySample>>,
+    defer_signal: beamshift_ledger::reactivity::DeferSignal,
+    wake_rx: tokio::sync::mpsc::UnboundedReceiver<ConversationId>,
+}
+
+impl InvalidPoolTransferFixture {
+    async fn new(prefix: &str) -> Result<Self, DeleteTestError> {
+        let dir = TempDirGuard::new(prefix)?;
+        let store = Arc::new(SqliteStore::open(&dir.path)?);
+        let harnesses = test_harness_policy()?;
+        let (bus, defer_signal) = ChangeHub::new();
+        let bus = Arc::new(bus);
+        let credentials = GuestCredentials::start(dir.path.join("guest-credentials")).await?;
+        let cred_handle = credentials.handle();
+        let agentd = Arc::new(AgentdBroker::new(
+            String::from("ws://127.0.0.1:0/agentd"),
+            cred_handle.clone(),
+        ));
+        let mcp_auth = Arc::new(McpTokenBroker::new(
+            String::from("http://127.0.0.1:0/mcp"),
+            load_or_create_signing_key(&dir.path)?,
+            cred_handle,
+        ));
+        let (mem_tx, mem_rx) = watch::channel(None);
+        let shutdown = CancellationToken::new();
+        let invalid_pool_dir = dir
+            .path
+            .join(OsString::from_vec(vec![b'b', b'a', b'd', 0xff]));
+        let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
+            data_dir: invalid_pool_dir,
+            toolchain: VmToolchain::with_default_nix(),
+            store: Arc::clone(&store),
+            harnesses: Arc::clone(&harnesses),
+            bus: Arc::clone(&bus),
+            agentd: Arc::clone(&agentd),
+            mcp_auth: Arc::clone(&mcp_auth),
+            memory_samples: mem_rx,
+            shutdown: shutdown.clone(),
+        }));
+        let schedule_notify = Arc::new(tokio::sync::Notify::new());
+        let (runner, wake_rx) = ManagerRunner::new(crate::manager_runner::ManagerRunnerConfig {
+            store: Arc::clone(&store),
+            harnesses,
+            bus: Arc::clone(&bus),
+            agentd,
+            manager_vms: Arc::clone(&pool),
+            schedule_notify: Arc::clone(&schedule_notify),
+            board_notify: Arc::new(tokio::sync::Notify::new()),
+            shutdown: shutdown.clone(),
+        });
+        let attachments = Arc::new(ManagerAttachmentStore::open_under_data_dir(&dir.path)?);
+        let lifecycle_lock = Arc::new(Mutex::new(()));
+        Ok(Self {
+            dir,
+            store,
+            bus,
+            credentials,
+            pool,
+            schedule_notify,
+            runner,
+            attachments,
+            lifecycle_lock,
+            shutdown,
+            mem_tx,
+            defer_signal,
+            wake_rx,
+        })
+    }
+
+    fn runtime(&self) -> TransferRuntime<'_> {
+        TransferRuntime {
+            store: &self.store,
+            manager_runner: &self.runner,
+            manager_vms: &self.pool,
+            manager_attachments: &self.attachments,
+            bus: &self.bus,
+            schedule_notify: &self.schedule_notify,
+            project_lifecycle_lock: &self.lifecycle_lock,
+        }
+    }
+
+    async fn finish(self) {
+        self.shutdown.cancel();
+        self.runner.shutdown().await;
+        self.pool.shutdown_all().await;
+        self.credentials.shutdown().await;
+        drop(self.mem_tx);
+        drop(self.defer_signal);
+        drop(self.wake_rx);
+        drop(self.dir);
+    }
+}
+
 #[tokio::test]
 async fn move_conversation_aborts_without_mutating_db_when_vm_eviction_fails()
 -> Result<(), DeleteTestError> {
-    let dir = TempDirGuard::new("beamshift-move-evict-fail")?;
-    let store = Arc::new(SqliteStore::open(&dir.path)?);
-    let source_project = create_test_project(&store, "proj-src", &dir.path)?;
-    let target_project = create_test_project(&store, "proj-dst", &dir.path)?;
+    let fx = InvalidPoolTransferFixture::new("beamshift-move-evict-fail").await?;
+    let source_project = create_test_project(&fx.store, "proj-src", &fx.dir.path)?;
+    let target_project = create_test_project(&fx.store, "proj-dst", &fx.dir.path)?;
 
-    let (conv, ids) = store.create_conversation_with_blocks(
+    let (conv, ids) = fx.store.create_conversation_with_blocks(
         &source_project,
         &[
             text_block(Role::User, "must remain in source"),
@@ -327,7 +430,7 @@ async fn move_conversation_aborts_without_mutating_db_when_vm_eviction_fails()
     )?;
     assert_eq!(ids.len(), 2);
     let pi = HarnessId::parse("pi")?;
-    let session = store.upsert_manager_session(
+    let session = fx.store.upsert_manager_session(
         conv.id,
         &pi,
         Some(&HarnessSessionId::new("sess-1")),
@@ -335,57 +438,7 @@ async fn move_conversation_aborts_without_mutating_db_when_vm_eviction_fails()
     )?;
     assert_eq!(session.conversation_id, conv.id);
 
-    let harnesses = test_harness_policy()?;
-    let (bus, defer_signal) = ChangeHub::new();
-    let bus = Arc::new(bus);
-    let credentials = GuestCredentials::start(dir.path.join("guest-credentials")).await?;
-    let cred_handle = credentials.handle();
-    let agentd = Arc::new(AgentdBroker::new(
-        String::from("ws://127.0.0.1:0/agentd"),
-        cred_handle.clone(),
-    ));
-    let mcp_auth = Arc::new(McpTokenBroker::new(
-        String::from("http://127.0.0.1:0/mcp"),
-        load_or_create_signing_key(&dir.path)?,
-        cred_handle,
-    ));
-    let (mem_tx, mem_rx) = watch::channel(None);
-    let shutdown = CancellationToken::new();
-    let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
-        data_dir: dir
-            .path
-            .join(OsString::from_vec(vec![b'b', b'a', b'd', 0xff])),
-        toolchain: VmToolchain::with_default_nix(),
-        store: Arc::clone(&store),
-        harnesses: Arc::clone(&harnesses),
-        bus: Arc::clone(&bus),
-        agentd: Arc::clone(&agentd),
-        mcp_auth: Arc::clone(&mcp_auth),
-        memory_samples: mem_rx,
-        shutdown: shutdown.clone(),
-    }));
-    let schedule_notify = Arc::new(tokio::sync::Notify::new());
-    let (runner, wake_rx) = ManagerRunner::new(
-        Arc::clone(&store),
-        Arc::clone(&harnesses),
-        Arc::clone(&bus),
-        Arc::clone(&agentd),
-        Arc::clone(&pool),
-        Arc::clone(&schedule_notify),
-        shutdown.clone(),
-    );
-
-    let attachments = Arc::new(ManagerAttachmentStore::open_under_data_dir(&dir.path)?);
-    let lifecycle_lock = Arc::new(Mutex::new(()));
-    let runtime = TransferRuntime {
-        store: &store,
-        manager_runner: &runner,
-        manager_vms: &pool,
-        manager_attachments: &attachments,
-        bus: &bus,
-        schedule_notify: &schedule_notify,
-        project_lifecycle_lock: &lifecycle_lock,
-    };
+    let runtime = fx.runtime();
     let outcome = transfer_project_conversation(
         &runtime,
         TransferRequest {
@@ -396,27 +449,22 @@ async fn move_conversation_aborts_without_mutating_db_when_vm_eviction_fails()
         },
     )
     .await;
-
     assert!(matches!(
         outcome,
         Err(ManagerApiError::VmEvictionFailed { id }) if id == conv.id.as_i64()
     ));
     let unchanged =
-        store
+        fx.store
             .get_conversation(conv.id)?
             .ok_or(ManagerApiError::ConversationNotFound {
                 id: conv.id.as_i64(),
             })?;
     assert_eq!(unchanged.project_id, source_project);
-    assert_eq!(store.list_blocks(conv.id)?.len(), 2);
-    assert!(store.get_manager_session(conv.id)?.is_some());
-    assert!(store.list_conversations(&target_project)?.is_empty());
+    assert_eq!(fx.store.list_blocks(conv.id)?.len(), 2);
+    assert!(fx.store.get_manager_session(conv.id)?.is_some());
+    assert!(fx.store.list_conversations(&target_project)?.is_empty());
 
-    shutdown.cancel();
-    runner.shutdown().await;
-    pool.shutdown_all().await;
-    credentials.shutdown().await;
-    drop((mem_tx, defer_signal, wake_rx, dir));
+    fx.finish().await;
     Ok(())
 }
 

@@ -37,9 +37,9 @@ pub use manager::{
     ManagerRole, ManagerRunStage, ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind,
     ManagerStreamingTailDto, ManagerToolCategory, ManagerToolKind, ManagerToolPresentationDto,
     ManagerTransferModeWire, ReasoningEffortLevel, SendManagerMessageRequest,
-    SendManagerMessageResponse, StopManagerConversationResponse,
-    TransferManagerConversationRequest, TransferManagerConversationResponse,
-    UpdateManagerSettingsRequest, first_non_empty_line,
+    SendManagerMessageResponse, SetManagerBoardNotificationsRequest,
+    StopManagerConversationResponse, TransferManagerConversationRequest,
+    TransferManagerConversationResponse, UpdateManagerSettingsRequest, first_non_empty_line,
 };
 pub use schedules::{
     CreateScheduleActionRequest, CreateScheduleRequest, CreateScheduleTriggerRequest,

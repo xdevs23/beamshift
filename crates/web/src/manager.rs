@@ -54,7 +54,7 @@ use crate::manager::new_chat::{
 };
 use crate::manager::schedules::SchedulesControlCtx;
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
-use crate::manager::thread_switcher::ThreadSwitcherBar;
+use crate::manager::thread_switcher::{ThreadSwitcherBar, ThreadSwitcherCtx};
 use crate::manager::transfer_modal::{
     ConversationTransferModal, TransferCompleted, TransferModalCtx, TransferMode,
     focus_manager_post_transfer,
@@ -190,6 +190,7 @@ struct ActionCtx {
     awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     deleting_targets: RwSignal<HashSet<(String, i64)>>,
     transferring_targets: RwSignal<HashSet<(String, i64)>>,
+    toggling_board_notifications: RwSignal<HashSet<i64>>,
     deleted_conversations: RwSignal<HashSet<(String, i64)>>,
     loader_state: StoredValue<LoaderState>,
     materializer: ManagerMaterializerCtx,
@@ -218,6 +219,41 @@ fn derive_project_memos(
     (project_id, project_root)
 }
 
+#[derive(Clone, Copy)]
+struct ComposerSignalsInit {
+    project_id: Memo<String>,
+    catalog: ReadSignal<Option<ManagerCatalogResponse>>,
+    catalog_refreshing: ReadSignal<bool>,
+    model: ManagerModelState,
+    draft_text: RwSignal<String>,
+    is_running: Memo<bool>,
+    sending: Memo<bool>,
+    stopping: ReadSignal<bool>,
+    deleting_active: Memo<bool>,
+    show_toast: Callback<(String, bool)>,
+}
+
+fn build_composer_signals(init: ComposerSignalsInit) -> ComposerSignals {
+    let attachments = new_manager_attachments(init.project_id, init.show_toast);
+    ComposerSignals {
+        catalog: init.catalog,
+        catalog_refreshing: init.catalog_refreshing,
+        selected_harness: init.model.harness,
+        selected_model_id: init.model.model_id,
+        selected_effort: init.model.effort,
+        pending_select_harness: init.model.pending_select_harness,
+        model_prefs: init.model.prefs,
+        draft_text: init.draft_text,
+        quotes: RwSignal::new(Vec::new()),
+        attachments,
+        open_popover: RwSignal::new(ComposerPopover::None),
+        is_running: init.is_running,
+        sending: init.sending,
+        stopping: init.stopping,
+        deleting_active: init.deleting_active,
+    }
+}
+
 impl ActionCtx {
     fn init(
         active_project: Memo<Option<ProjectRecord>>,
@@ -237,6 +273,7 @@ impl ActionCtx {
         let awaiting_run_snapshot = RwSignal::new(HashSet::<(String, i64)>::new());
         let deleting_targets = RwSignal::new(HashSet::<(String, i64)>::new());
         let transferring_targets = RwSignal::new(HashSet::<(String, i64)>::new());
+        let toggling_board_notifications = RwSignal::new(HashSet::<i64>::new());
         let deleted_conversations = RwSignal::new(HashSet::<(String, i64)>::new());
         let loader_state = StoredValue::new(LoaderState::new());
         let materializer =
@@ -271,24 +308,18 @@ impl ActionCtx {
             sending,
             awaiting_run_snapshot,
         );
-        let attachments = new_manager_attachments(project_id, show_toast);
-        let composer = ComposerSignals {
+        let composer = build_composer_signals(ComposerSignalsInit {
+            project_id,
             catalog,
             catalog_refreshing,
-            selected_harness: model.harness,
-            selected_model_id: model.model_id,
-            selected_effort: model.effort,
-            pending_select_harness: model.pending_select_harness,
-            model_prefs: model.prefs,
+            model,
             draft_text,
-            quotes: RwSignal::new(Vec::new()),
-            attachments,
-            open_popover: RwSignal::new(ComposerPopover::None),
             is_running: thread.is_running,
             sending,
             stopping,
             deleting_active: conversation_busy,
-        };
+            show_toast,
+        });
         let ctx = Self {
             project_root,
             thread,
@@ -308,6 +339,7 @@ impl ActionCtx {
             awaiting_run_snapshot,
             deleting_targets,
             transferring_targets,
+            toggling_board_notifications,
             deleted_conversations,
             loader_state,
             materializer,
@@ -420,6 +452,57 @@ impl ActionCtx {
             }),
         }
     }
+    fn build_thread_switcher_ctx(
+        &self,
+        dictation: ManagerDictation,
+        schedules_rev: ReadSignal<u64>,
+    ) -> ThreadSwitcherCtx {
+        let ctx = *self;
+        let toggling_board_notifications_id = Memo::new(move |_| {
+            let active_id = ctx
+                .thread
+                .active_conversation
+                .with(|conv| conv.as_ref().map(|c| c.id))?;
+            ctx.toggling_board_notifications
+                .with(|pending| pending.contains(&active_id))
+                .then_some(active_id)
+        });
+        let deleting_conversation_id = Memo::new(move |_| {
+            let current_project = ctx.thread.project_id.get();
+            ctx.deleting_targets.with(|pending| {
+                pending
+                    .iter()
+                    .find(|(pid, _)| pid == &current_project)
+                    .map(|(_, cid)| *cid)
+            })
+        });
+        let transferring_conversation_id = Memo::new(move |_| {
+            let current_project = ctx.thread.project_id.get();
+            ctx.transferring_targets.with(|pending| {
+                pending
+                    .iter()
+                    .find(|(pid, _)| pid == &current_project)
+                    .map(|(_, cid)| *cid)
+            })
+        });
+        ThreadSwitcherCtx {
+            conversations: self.thread.conversations,
+            active_conversation: self.thread.active_conversation,
+            menu_open: self.thread_menu_open,
+            schedules: self.build_schedules_ctx(schedules_rev),
+            toggling_board_notifications_id,
+            deleting_conversation_id,
+            transferring_conversation_id,
+            on_select: self.build_select_conversation_callback(),
+            on_new_chat: self.build_new_chat_callback(),
+            on_toggle_board_notifications: self.build_toggle_board_notifications_callback(),
+            on_transfer: Callback::new(move |cid: i64| {
+                ctx.thread_menu_open.set(false);
+                ctx.transfer_modal_conv_id.set(Some(cid));
+            }),
+            on_delete: self.build_delete_conversation_callback(dictation),
+        }
+    }
 }
 
 #[component]
@@ -447,42 +530,15 @@ pub fn ManagerChatView(
     let spine_callbacks = ctx.build_spine_callbacks(set_url_state);
     let on_withdraw_queued =
         build_withdraw_callback(ctx.thread, ctx.set_local_refresh, ctx.show_toast);
-    let on_select_conversation = ctx.build_select_conversation_callback();
-    let on_new_chat = ctx.build_new_chat_callback();
-    let on_delete_conversation = ctx.build_delete_conversation_callback(dictation);
-    let on_open_transfer = Callback::new(move |cid: i64| {
-        ctx.thread_menu_open.set(false);
-        ctx.transfer_modal_conv_id.set(Some(cid));
-    });
-    let on_transferred = ctx.build_transferred_callback(dictation, on_select_project);
-    let deleting_conversation_id = Memo::new(move |_| {
-        let current_project = ctx.thread.project_id.get();
-        ctx.deleting_targets.with(|pending| {
-            pending
-                .iter()
-                .find(|(pid, _)| pid == &current_project)
-                .map(|(_, cid)| *cid)
-        })
-    });
-    let transferring_conversation_id = Memo::new(move |_| {
-        let current_project = ctx.thread.project_id.get();
-        ctx.transferring_targets.with(|pending| {
-            pending
-                .iter()
-                .find(|(pid, _)| pid == &current_project)
-                .map(|(_, cid)| *cid)
-        })
-    });
+    let switcher_ctx = ctx.build_thread_switcher_ctx(dictation, schedules_rev);
     let transfer_modal_ctx = TransferModalCtx {
         modal_conv_id: ctx.transfer_modal_conv_id,
         source_project_id: ctx.thread.project_id,
         projects,
         transferring_targets: ctx.transferring_targets,
         on_register_project,
-        on_transferred,
+        on_transferred: ctx.build_transferred_callback(dictation, on_select_project),
     };
-
-    let schedules_ctx = ctx.build_schedules_ctx(schedules_rev);
 
     view! {
         <div
@@ -497,18 +553,7 @@ pub fn ManagerChatView(
                 }
             }
         >
-            <ThreadSwitcherBar
-                conversations=ctx.thread.conversations
-                active_conversation=ctx.thread.active_conversation
-                menu_open=ctx.thread_menu_open
-                schedules=schedules_ctx
-                deleting_conversation_id=deleting_conversation_id
-                transferring_conversation_id=transferring_conversation_id
-                on_select=on_select_conversation
-                on_new_chat=on_new_chat
-                on_transfer=on_open_transfer
-                on_delete=on_delete_conversation
-            />
+            <ThreadSwitcherBar ctx=switcher_ctx />
             <ScrollableThreadPane
                 active_project=active_project
                 thread=ctx.thread
@@ -1948,6 +1993,54 @@ impl ActionCtx {
                     Err(err) => {
                         if same_project && !ctx.deleting_targets.is_disposed() {
                             ctx.show_toast.run((err.to_string(), true));
+                        }
+                    }
+                }
+            });
+        })
+    }
+
+    fn build_toggle_board_notifications_callback(&self) -> Callback<(i64, bool)> {
+        let thread = self.thread;
+        let toggling = self.toggling_board_notifications;
+        let deleting_targets = self.deleting_targets;
+        let transferring_targets = self.transferring_targets;
+        let deleted_conversations = self.deleted_conversations;
+        let set_local_refresh = self.set_local_refresh;
+        let show_toast = self.show_toast;
+
+        Callback::new(move |(cid, enabled): (i64, bool)| {
+            let pid = thread.project_id.get_untracked();
+            if pid.is_empty()
+                || toggling.with_untracked(|pending| pending.contains(&cid))
+                || is_conversation_deleting_or_deleted(
+                    deleting_targets,
+                    deleted_conversations,
+                    &pid,
+                    cid,
+                )
+                || transferring_targets
+                    .with_untracked(|pending| pending.iter().any(|(p, c)| p == &pid && *c == cid))
+            {
+                return;
+            }
+            toggling.maybe_update(|pending| pending.insert(cid));
+            spawn_local(async move {
+                let outcome = api::set_manager_board_notifications(&pid, cid, enabled).await;
+                if !toggling.is_disposed() {
+                    toggling.maybe_update(|pending| pending.remove(&cid));
+                }
+                let same_project =
+                    thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+                match outcome {
+                    Ok(()) => {
+                        if same_project && !set_local_refresh.is_disposed() {
+                            set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                        }
+                    }
+                    Err(err) => {
+                        if same_project && !toggling.is_disposed() {
+                            show_toast.run((err.to_string(), true));
                         }
                     }
                 }

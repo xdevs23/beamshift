@@ -37,11 +37,32 @@ pub(super) enum SessionSeed {
     HandoffSummary(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrailingTriggerFocus {
+    UserMessage,
+    ScheduledWake,
+    BoardNotification,
+    ScheduledWakeAndBoardNotification,
+}
+
+impl TrailingTriggerFocus {
+    const fn directive(self) -> &'static str {
+        match self {
+            Self::UserMessage => "respond to the latest user message",
+            Self::ScheduledWake => "handle the latest scheduled wake",
+            Self::BoardNotification => "handle the latest board update",
+            Self::ScheduledWakeAndBoardNotification => {
+                "handle the latest scheduled wake and board update"
+            }
+        }
+    }
+}
+
 pub(super) struct TrailingUserPrompt {
     split_idx: usize,
     latest_prompt: String,
     attachments: Vec<StoredAttachment>,
-    has_user_message: bool,
+    focus: TrailingTriggerFocus,
 }
 
 fn ensure_turn_harness_usable(
@@ -186,7 +207,7 @@ pub(super) fn resolve_project_dir(project: &Project) -> Option<PathBuf> {
 
 pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -> String {
     let mut prompt = format!(
-        "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. You may mark subtasks done after review; top-level tasks remain user-confirmed. You can also schedule future wakes for this conversation with schedule_create, schedule_list, schedule_update, and schedule_cancel (cron expressions default to {DEFAULT_VM_TIMEZONE} matching the VM, recurring intervals require at least {MIN_RECURRING_INTERVAL_SECS} seconds, and due schedules wake this conversation automatically). Do not run host commands or launch subagents.",
+        "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. You may mark subtasks done after review; top-level tasks remain user-confirmed. When board notifications are enabled for this conversation, project board updates (comments, task changes, requests, and drafts) arrive automatically; you can also call board_get_changes with after_cursor to poll incremental changes. You can also schedule future wakes for this conversation with schedule_create, schedule_list, schedule_update, and schedule_cancel (cron expressions default to {DEFAULT_VM_TIMEZONE} matching the VM, recurring intervals require at least {MIN_RECURRING_INTERVAL_SECS} seconds, and due schedules wake this conversation automatically). Do not run host commands or launch subagents.",
     );
     if has_project_dir {
         prompt.push_str(" A read-only view of the project's local working tree is mounted at ");
@@ -212,7 +233,7 @@ pub(super) fn extract_trailing_user_prompt(blocks: &[Block]) -> Option<TrailingU
         split_idx: trailing.split_idx,
         latest_prompt: trailing.segments.join("\n\n"),
         attachments: trailing.attachments,
-        has_user_message: trailing.has_user_message,
+        focus: trailing.focus,
     })
 }
 
@@ -274,14 +295,10 @@ pub(super) fn build_turn_prompt(
             }
             if trailing.latest_prompt.trim().is_empty() {
                 format!("Here is the prior conversation history for context:\n\n{transcript}")
-            } else if trailing.has_user_message {
-                format!(
-                    "Here is the prior conversation history for context:\n\n{transcript}\n\nContinue the conversation and respond to the latest user message:\n\n{}",
-                    trailing.latest_prompt
-                )
             } else {
                 format!(
-                    "Here is the prior conversation history for context:\n\n{transcript}\n\nContinue the conversation and handle the latest scheduled wake:\n\n{}",
+                    "Here is the prior conversation history for context:\n\n{transcript}\n\nContinue the conversation and {}:\n\n{}",
+                    trailing.focus.directive(),
                     trailing.latest_prompt
                 )
             }
@@ -291,14 +308,10 @@ pub(super) fn build_turn_prompt(
                 format!(
                     "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}"
                 )
-            } else if trailing.has_user_message {
-                format!(
-                    "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}\n\nContinue the conversation directly and respond to the latest user message:\n\n{}",
-                    trailing.latest_prompt
-                )
             } else {
                 format!(
-                    "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}\n\nContinue the conversation directly and handle the latest scheduled wake:\n\n{}",
+                    "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}\n\nContinue the conversation directly and {}:\n\n{}",
+                    trailing.focus.directive(),
                     trailing.latest_prompt
                 )
             }
@@ -310,7 +323,7 @@ struct TrailingTriggerSegments {
     split_idx: usize,
     segments: Vec<String>,
     attachments: Vec<StoredAttachment>,
-    has_user_message: bool,
+    focus: TrailingTriggerFocus,
 }
 
 enum TrailingTriggerItem {
@@ -326,6 +339,10 @@ enum TrailingTriggerItem {
         index: usize,
         formatted: String,
     },
+    BoardNotification {
+        index: usize,
+        formatted: String,
+    },
 }
 
 impl TrailingTriggerItem {
@@ -333,12 +350,20 @@ impl TrailingTriggerItem {
         match self {
             Self::UserText { index, .. }
             | Self::UserAttachment { index, .. }
-            | Self::ScheduledWake { index, .. } => *index,
+            | Self::ScheduledWake { index, .. }
+            | Self::BoardNotification { index, .. } => *index,
         }
+    }
+
+    const fn is_autonomous_trigger(&self) -> bool {
+        matches!(
+            self,
+            Self::ScheduledWake { .. } | Self::BoardNotification { .. }
+        )
     }
 }
 
-fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments> {
+fn collect_trailing_trigger_items(blocks: &[Block]) -> (Vec<TrailingTriggerItem>, bool) {
     let mut items = Vec::new();
     let mut preceded_by_interrupt = false;
     for (index, block) in blocks.iter().enumerate().rev() {
@@ -371,6 +396,22 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
                 index,
                 formatted: format_scheduled_wake(*schedule_id, label.as_deref(), prompt, *fired_at),
             }),
+            BlockPayload::BoardNotification {
+                from_cursor,
+                to_cursor,
+                event_count,
+                markdown,
+                delivered_at,
+            } => items.push(TrailingTriggerItem::BoardNotification {
+                index,
+                formatted: format_board_notification(
+                    *from_cursor,
+                    *to_cursor,
+                    *event_count,
+                    markdown,
+                    *delivered_at,
+                ),
+            }),
             BlockPayload::Status {
                 kind: StatusKind::Interrupted { .. },
             } => {
@@ -381,10 +422,15 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
         }
     }
     items.reverse();
+    (items, preceded_by_interrupt)
+}
+
+fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments> {
+    let (items, preceded_by_interrupt) = collect_trailing_trigger_items(blocks);
     let start = if preceded_by_interrupt {
         items
             .iter()
-            .position(|item| !matches!(item, TrailingTriggerItem::ScheduledWake { .. }))?
+            .position(|item| !item.is_autonomous_trigger())?
     } else {
         0
     };
@@ -393,6 +439,8 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
     let mut segments = Vec::new();
     let mut attachments = Vec::new();
     let mut has_user_message = false;
+    let mut has_scheduled_wake = false;
+    let mut has_board_notification = false;
     for item in iter {
         match item {
             TrailingTriggerItem::UserText { content, .. } => {
@@ -405,14 +453,28 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
             }
             TrailingTriggerItem::ScheduledWake { formatted, .. } => {
                 segments.push(formatted);
+                has_scheduled_wake = true;
+            }
+            TrailingTriggerItem::BoardNotification { formatted, .. } => {
+                segments.push(formatted);
+                has_board_notification = true;
             }
         }
     }
+    let focus = if has_user_message {
+        TrailingTriggerFocus::UserMessage
+    } else if has_scheduled_wake && has_board_notification {
+        TrailingTriggerFocus::ScheduledWakeAndBoardNotification
+    } else if has_board_notification {
+        TrailingTriggerFocus::BoardNotification
+    } else {
+        TrailingTriggerFocus::ScheduledWake
+    };
     Some(TrailingTriggerSegments {
         split_idx,
         segments,
         attachments,
-        has_user_message,
+        focus,
     })
 }
 
@@ -447,6 +509,25 @@ fn format_scheduled_wake(
         header
     } else {
         format!("{header}\n{trimmed}")
+    }
+}
+
+fn format_board_notification(
+    from_cursor: i64,
+    to_cursor: i64,
+    event_count: u32,
+    markdown: &str,
+    delivered_at: i64,
+) -> String {
+    let header = format!(
+        "[Board notification — {event_count} change(s), cursors #{from_cursor}..#{to_cursor} at {}]",
+        format_utc_timestamp(delivered_at)
+    );
+    let trimmed = markdown.trim();
+    if trimmed.is_empty() {
+        header
+    } else {
+        format!("{header}\n\n{trimmed}")
     }
 }
 
@@ -496,6 +577,21 @@ fn format_prior_transcript(blocks: &[Block]) -> String {
                     label.as_deref(),
                     prompt,
                     *fired_at,
+                ));
+            }
+            BlockPayload::BoardNotification {
+                from_cursor,
+                to_cursor,
+                event_count,
+                markdown,
+                delivered_at,
+            } => {
+                parts.push(format_board_notification(
+                    *from_cursor,
+                    *to_cursor,
+                    *event_count,
+                    markdown,
+                    *delivered_at,
                 ));
             }
             _ => {}
@@ -728,6 +824,8 @@ mod tests {
                 inherited_block_count: 0,
                 last_processed_block_id: 0,
                 created_at: 0,
+                board_notifications_enabled: false,
+                board_notifications_cursor: 0,
             },
             blocks: Vec::new(),
             git_dir: None,
@@ -975,7 +1073,7 @@ mod tests {
         use beamshift_core::attachment::StoredAttachment;
 
         use super::super::error::ManagerRunnerError;
-        use super::{TrailingUserPrompt, build_turn_attachments};
+        use super::{TrailingTriggerFocus, TrailingUserPrompt, build_turn_attachments};
 
         let make_trailing = |storage_name: &str| TrailingUserPrompt {
             split_idx: 0,
@@ -986,7 +1084,7 @@ mod tests {
                 media_type: String::from("image/png"),
                 size_bytes: 12,
             }],
-            has_user_message: true,
+            focus: TrailingTriggerFocus::UserMessage,
         };
 
         for bad in [
@@ -1137,7 +1235,7 @@ mod tests {
         use beamshift_core::ledger::{BlockId, BlockPayload, Role, StatusKind};
 
         use super::{
-            SessionSeed, build_turn_prompt, extract_trailing_user_prompt,
+            SessionSeed, TrailingTriggerFocus, build_turn_prompt, extract_trailing_user_prompt,
             first_trailing_user_block_id,
         };
 
@@ -1168,7 +1266,7 @@ mod tests {
         let trailing_resumed = extract_trailing_user_prompt(&resumed_after_suppressed_wake)
             .ok_or(PromptTestError::MissingTrailingPrompt)?;
         assert_eq!(trailing_resumed.split_idx, 3);
-        assert!(trailing_resumed.has_user_message);
+        assert_eq!(trailing_resumed.focus, TrailingTriggerFocus::UserMessage);
         assert_eq!(
             build_turn_prompt(
                 &resumed_after_suppressed_wake,
@@ -1186,7 +1284,7 @@ mod tests {
         use beamshift_core::ledger::{BlockId, BlockPayload, Role, StatusKind};
 
         use super::{
-            SessionSeed, build_turn_prompt, extract_trailing_user_prompt,
+            SessionSeed, TrailingTriggerFocus, build_turn_prompt, extract_trailing_user_prompt,
             first_trailing_user_block_id,
         };
 
@@ -1208,7 +1306,10 @@ mod tests {
         let trailing_post_resume = extract_trailing_user_prompt(&post_resume_wake)
             .ok_or(PromptTestError::MissingTrailingPrompt)?;
         assert_eq!(trailing_post_resume.split_idx, 2);
-        assert!(trailing_post_resume.has_user_message);
+        assert_eq!(
+            trailing_post_resume.focus,
+            TrailingTriggerFocus::UserMessage
+        );
         let post_resume_prompt = build_turn_prompt(
             &post_resume_wake,
             &trailing_post_resume,
@@ -1230,7 +1331,7 @@ mod tests {
         let trailing_both = extract_trailing_user_prompt(&wake_then_user_after_assistant)
             .ok_or(PromptTestError::MissingTrailingPrompt)?;
         assert_eq!(trailing_both.split_idx, 2);
-        assert!(trailing_both.has_user_message);
+        assert_eq!(trailing_both.focus, TrailingTriggerFocus::UserMessage);
         let both_prompt = build_turn_prompt(
             &wake_then_user_after_assistant,
             &trailing_both,
@@ -1259,5 +1360,126 @@ mod tests {
             "-70000000000000ms"
         );
         assert_eq!(format_utc_timestamp(i64::MAX), format!("{}ms", i64::MAX));
+    }
+
+    fn make_board_notification_block(
+        id: i64,
+        from_cursor: i64,
+        to_cursor: i64,
+        event_count: u32,
+        markdown: &str,
+        delivered_at: i64,
+    ) -> beamshift_core::ledger::Block {
+        make_visible_block(
+            id,
+            beamshift_core::ledger::BlockPayload::BoardNotification {
+                from_cursor,
+                to_cursor,
+                event_count,
+                markdown: markdown.to_owned(),
+                delivered_at,
+            },
+        )
+    }
+
+    #[test]
+    fn board_notification_builds_trailing_prompt_prior_transcript_and_respects_interrupts()
+    -> Result<(), PromptTestError> {
+        use beamshift_core::ledger::{BlockId, BlockPayload, Role, StatusKind};
+
+        use super::{
+            SessionSeed, TrailingTriggerFocus, build_turn_prompt, extract_trailing_user_prompt,
+            first_trailing_user_block_id,
+        };
+
+        let blocks = vec![
+            make_board_notification_block(
+                1,
+                1,
+                2,
+                1,
+                "### Board update (1 change, cursor #2)\n- [#2] Earlier comment",
+                1_765_827_758_000,
+            ),
+            make_text_block(2, Role::Assistant, "Reviewed earlier comment."),
+            make_board_notification_block(
+                3,
+                2,
+                5,
+                2,
+                "### Board update (2 changes, cursor #5)\n- [#5] Latest comment",
+                1_765_831_358_000,
+            ),
+        ];
+
+        assert_eq!(first_trailing_user_block_id(&blocks), Some(BlockId::new(3)));
+        let trailing =
+            extract_trailing_user_prompt(&blocks).ok_or(PromptTestError::MissingTrailingPrompt)?;
+        assert_eq!(trailing.focus, TrailingTriggerFocus::BoardNotification);
+
+        let native = build_turn_prompt(&blocks, &trailing, &SessionSeed::ContinueNative);
+        assert_eq!(
+            native,
+            "[Board notification — 2 change(s), cursors #2..#5 at 2025-12-15T20:42:38Z]\n\n### Board update (2 changes, cursor #5)\n- [#5] Latest comment"
+        );
+
+        let prior = build_turn_prompt(&blocks, &trailing, &SessionSeed::PriorTranscript);
+        assert!(prior.contains(
+            "[Board notification — 1 change(s), cursors #1..#2 at 2025-12-15T19:42:38Z]"
+        ));
+        assert!(prior.contains("Assistant:\nReviewed earlier comment."));
+        assert!(
+            prior.contains("Continue the conversation and handle the latest board update:\n\n")
+        );
+
+        let handoff = build_turn_prompt(
+            &blocks,
+            &trailing,
+            &SessionSeed::HandoffSummary(String::from("Summary")),
+        );
+        assert!(handoff.contains(
+            "Continue the conversation directly and handle the latest board update:\n\n"
+        ));
+
+        let combined = vec![
+            make_text_block(1, Role::Assistant, "Ready."),
+            make_text_block(2, Role::User, "Please check this too"),
+            make_board_notification_block(
+                3,
+                5,
+                6,
+                1,
+                "### Board update (1 change, cursor #6)",
+                1_765_831_358_000,
+            ),
+        ];
+        let trailing_combined = extract_trailing_user_prompt(&combined)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        assert_eq!(trailing_combined.focus, TrailingTriggerFocus::UserMessage);
+        let combined_prompt =
+            build_turn_prompt(&combined, &trailing_combined, &SessionSeed::ContinueNative);
+        assert!(combined_prompt.contains("Please check this too"));
+        assert!(combined_prompt.contains("[Board notification — 1 change(s), cursors #5..#6"));
+
+        let interrupted_only = vec![
+            make_text_block(1, Role::User, "initial"),
+            make_visible_block(
+                2,
+                BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                },
+            ),
+            make_board_notification_block(
+                3,
+                6,
+                7,
+                1,
+                "### Board update (1 change, cursor #7)",
+                1_765_831_358_000,
+            ),
+        ];
+        assert!(extract_trailing_user_prompt(&interrupted_only).is_none());
+        assert_eq!(first_trailing_user_block_id(&interrupted_only), None);
+        Ok(())
     }
 }

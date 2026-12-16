@@ -19,8 +19,8 @@ use crate::attachment_blocks::{AttachmentBlockItem, AttachmentBlockList};
 use crate::clipboard::write_text_to_clipboard;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
-    IconAlertCircle, IconArrowRight, IconBrain, IconCheck, IconChevronRight, IconClock, IconCopy,
-    IconGitFork, IconLayers, IconMessageSquare, IconPencil, IconShield, IconStop,
+    IconAlertCircle, IconArrowRight, IconBell, IconBrain, IconCheck, IconChevronRight, IconClock,
+    IconCopy, IconGitFork, IconLayers, IconMessageSquare, IconPencil, IconShield, IconStop,
 };
 use crate::manager::COPY_FEEDBACK_MS;
 use crate::manager::attachments::manager_conversation_attachments_base_url;
@@ -103,6 +103,14 @@ enum TurnItem {
         prompt: String,
         fired_at: i64,
     },
+    BoardNotification {
+        key: String,
+        from_cursor: i64,
+        to_cursor: i64,
+        event_count: u32,
+        markdown: String,
+        delivered_at: i64,
+    },
 }
 
 impl TurnItem {
@@ -112,7 +120,8 @@ impl TurnItem {
             | Self::Assistant { key, .. }
             | Self::ModelSwitch { key, .. }
             | Self::Compacted { key, .. }
-            | Self::ScheduledWake { key, .. } => key,
+            | Self::ScheduledWake { key, .. }
+            | Self::BoardNotification { key, .. } => key,
         }
     }
 }
@@ -381,6 +390,25 @@ fn KeyedTurnSlot(
                     />
                 }
                 .into_any(),
+                TurnItem::BoardNotification {
+                    from_cursor,
+                    to_cursor,
+                    event_count,
+                    markdown,
+                    delivered_at,
+                    ..
+                } => view! {
+                    <BoardNotificationDivider
+                        from_cursor=from_cursor
+                        to_cursor=to_cursor
+                        event_count=event_count
+                        markdown=markdown
+                        delivered_at=delivered_at
+                        project_id=project_id
+                        project_root=project_root
+                    />
+                }
+                .into_any(),
             })
         }}
     }
@@ -562,6 +590,82 @@ fn ScheduledWakeDivider(
             {has_prompt.then(|| view! {
                 <div class="w-full max-w-[640px] px-3.5 py-2.5 rounded-[12px] bg-well/65 border-l-2 border-info shadow-[inset_0_0_0_1px_var(--border)] text-[13px] leading-[1.55] text-text whitespace-pre-wrap break-words">
                     {prompt}
+                </div>
+            })}
+        </div>
+    }
+}
+
+#[component]
+fn BoardNotificationDivider(
+    from_cursor: i64,
+    to_cursor: i64,
+    event_count: u32,
+    markdown: String,
+    delivered_at: i64,
+    project_id: Memo<String>,
+    project_root: Memo<String>,
+) -> impl IntoView {
+    let change_label = if event_count == 1 {
+        String::from("1 change")
+    } else {
+        format!("{event_count} changes")
+    };
+    let cursor_title = if from_cursor < to_cursor {
+        format!("Cursor #{from_cursor} -> #{to_cursor}")
+    } else {
+        format!("Cursor #{to_cursor}")
+    };
+    let delivered_label = format_timestamp_utc(delivered_at, UtcSecondsFormat::Always);
+    let aria_label = match &delivered_label {
+        Some(time_text) => format!("Board update ({change_label}) at {time_text}"),
+        None => format!("Board update ({change_label})"),
+    };
+    let body = StoredValue::new(markdown);
+    let has_body = body.with_value(|text| !text.trim().is_empty());
+
+    view! {
+        <div
+            class="w-full flex flex-col items-center gap-2 min-w-0 py-0.5"
+            role="region"
+            aria-label=aria_label
+        >
+            <div class="w-full flex items-center gap-3 min-w-0 select-none">
+                <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
+                <span
+                    class="inline-flex items-center gap-1.5 max-w-full min-w-0 px-2.5 py-1 rounded-full bg-info-bg/75 shadow-[inset_0_0_0_1px_var(--info-ring)] text-[11.5px] leading-[1.3] text-text-muted"
+                    title=cursor_title
+                >
+                    <IconBell class="!w-3 !h-3 text-info flex-none" />
+                    <span class="font-medium text-text-strong whitespace-nowrap flex-none">
+                        "Board update"
+                    </span>
+                    <span class="font-mono tabular-nums text-info whitespace-nowrap flex-none">
+                        {change_label}
+                    </span>
+                    {delivered_label.map(|time_text| view! {
+                        <span class="text-text-muted/60 flex-none" aria-hidden="true">"·"</span>
+                        <span class="font-mono tabular-nums whitespace-nowrap flex-none">
+                            {time_text}
+                        </span>
+                    })}
+                </span>
+                <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
+            </div>
+            {has_body.then(|| view! {
+                <div class="w-full max-w-[640px] px-3.5 py-2.5 rounded-[12px] bg-well/65 border-l-2 border-info shadow-[inset_0_0_0_1px_var(--border)]">
+                    {move || {
+                        let pid = project_id.get();
+                        let root = project_root.get();
+                        body.with_value(|raw| {
+                            render_markdown(
+                                raw,
+                                &pid,
+                                &root,
+                                "text-[13px] leading-[1.55] text-text gap-1.5 [&_p]:leading-[1.55]",
+                            )
+                        })
+                    }}
                 </div>
             })}
         </div>
@@ -1556,6 +1660,20 @@ impl TurnBuilder {
                 prompt: prompt.clone(),
                 fired_at: *fired_at,
             }),
+            ManagerBlockPayloadDto::BoardNotification {
+                from_cursor,
+                to_cursor,
+                event_count,
+                markdown,
+                delivered_at,
+            } => self.push_boundary(TurnItem::BoardNotification {
+                key: format!("bn-{}", block.id),
+                from_cursor: *from_cursor,
+                to_cursor: *to_cursor,
+                event_count: *event_count,
+                markdown: markdown.clone(),
+                delivered_at: *delivered_at,
+            }),
             _ => self.push_assistant_block(block, index),
         }
     }
@@ -1637,6 +1755,7 @@ impl TurnBuilder {
             | ManagerBlockPayloadDto::ModelSwitch { .. }
             | ManagerBlockPayloadDto::Compacted { .. }
             | ManagerBlockPayloadDto::ScheduledWake { .. }
+            | ManagerBlockPayloadDto::BoardNotification { .. }
             | ManagerBlockPayloadDto::Unknown => {}
         }
     }
@@ -2638,6 +2757,68 @@ mod tests {
         assert_eq!(label.as_deref(), Some("CI pulse"));
         assert_eq!(prompt, "Inspect latest workflow run");
         assert_eq!(*fired_at, 1_765_827_758_000);
+        assert!(matches!(turns[2], TurnItem::Assistant { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn build_turns_projects_board_notification_as_distinct_turn_item() -> Result<(), &'static str> {
+        let markdown = String::from(
+            "- [#41] Task #7 moved to Ready (by alice)\n- [#42] Task #8 created (by bob)",
+        );
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 1,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::Assistant,
+                    content: String::from("Monitoring the board."),
+                    queued_from: None,
+                },
+            },
+            ManagerBlockDto {
+                id: 2,
+                created_at: 2,
+                payload: ManagerBlockPayloadDto::BoardNotification {
+                    from_cursor: 40,
+                    to_cursor: 42,
+                    event_count: 2,
+                    markdown: markdown.clone(),
+                    delivered_at: 1_765_827_758_000,
+                },
+            },
+            ManagerBlockDto {
+                id: 3,
+                created_at: 3,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::Assistant,
+                    content: String::from("Picked up Task #7."),
+                    queued_from: None,
+                },
+            },
+        ];
+
+        let turns = build_turns(&blocks, &[]);
+        assert_eq!(turns.len(), 3);
+        assert!(matches!(turns[0], TurnItem::Assistant { .. }));
+        assert!(!matches!(turns[1], TurnItem::User { .. }));
+        let TurnItem::BoardNotification {
+            key,
+            from_cursor,
+            to_cursor,
+            event_count,
+            markdown: rendered_markdown,
+            delivered_at,
+        } = &turns[1]
+        else {
+            return Err("expected TurnItem::BoardNotification");
+        };
+        assert_eq!(key, "bn-2");
+        assert_eq!(*from_cursor, 40);
+        assert_eq!(*to_cursor, 42);
+        assert_eq!(*event_count, 2);
+        assert_eq!(rendered_markdown, &markdown);
+        assert_eq!(*delivered_at, 1_765_827_758_000);
         assert!(matches!(turns[2], TurnItem::Assistant { .. }));
         Ok(())
     }

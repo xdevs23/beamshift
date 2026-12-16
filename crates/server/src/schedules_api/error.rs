@@ -109,6 +109,7 @@ impl SchedulesApiError {
             | StoreError::Ledger(
                 LedgerError::InvalidStoredValue { .. }
                 | LedgerError::InvalidRenderVersion { .. }
+                | LedgerError::InvalidBoardNotificationEventCount { .. }
                 | LedgerError::InvalidSizeBytes { .. }
                 | LedgerError::SizeBytesOverflow { .. }
                 | LedgerError::AttachmentPositionOverflow { .. }

@@ -20,7 +20,8 @@ impl Agency for Block {
             }
             | BlockPayload::ToolResult { .. }
             | BlockPayload::ToolError { .. }
-            | BlockPayload::ScheduledWake { .. } => Some(Awaiting::Model),
+            | BlockPayload::ScheduledWake { .. }
+            | BlockPayload::BoardNotification { .. } => Some(Awaiting::Model),
             BlockPayload::Text {
                 role: Role::Assistant,
                 ..
@@ -178,6 +179,8 @@ mod tests {
             inherited_block_count: 0,
             last_processed_block_id,
             created_at: 1,
+            board_notifications_enabled: false,
+            board_notifications_cursor: 0,
         }
     }
 
@@ -559,5 +562,73 @@ mod tests {
             }
         );
         assert!(!wake_plan.fires_model_turn());
+    }
+
+    #[test]
+    fn board_notification_triggers_model_turn_but_never_resumes_unresumed_interrupt() {
+        let notification = make_block(
+            2,
+            BlockPayload::BoardNotification {
+                from_cursor: 3,
+                to_cursor: 5,
+                event_count: 2,
+                markdown: String::from("### Board update (2 changes, cursor #5)"),
+                delivered_at: 1_765_827_758_000,
+            },
+        );
+        let active_blocks = vec![
+            make_block(
+                1,
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("All clear."),
+                    queued_from: None,
+                },
+            ),
+            notification.clone(),
+        ];
+        let active_conv = make_conversation(2);
+
+        assert!(!notification.frontier_transparent());
+        assert_eq!(notification.awaiting(&active_blocks), Some(Awaiting::Model));
+        assert_eq!(unresumed_interrupt(&active_conv, &active_blocks), None);
+        assert!(!send_admissible(&active_conv, &active_blocks));
+        assert!(ratchet::evaluate(&active_conv, &active_blocks).fires_model_turn());
+
+        let stopped_with_notification = vec![
+            make_block(
+                1,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("work"),
+                    queued_from: None,
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::BoardNotification {
+                    from_cursor: 5,
+                    to_cursor: 6,
+                    event_count: 1,
+                    markdown: String::from("### Board update (1 change, cursor #6)"),
+                    delivered_at: 1_765_827_800_000,
+                },
+            ),
+        ];
+        let stopped_conv = make_conversation(3);
+        let stopped_plan = ratchet::evaluate(&stopped_conv, &stopped_with_notification);
+        assert_eq!(
+            stopped_plan.position,
+            CursorPosition::AtTail {
+                frontier: Some(Awaiting::User)
+            }
+        );
+        assert!(!stopped_plan.fires_model_turn());
     }
 }

@@ -320,21 +320,13 @@ pub struct BoardChangesPage {
 }
 
 #[must_use]
-pub fn format_board_notification_markdown(events: &[BoardEvent], next_cursor: i64) -> String {
-    if events.is_empty() {
-        return String::new();
-    }
-    let noun = if events.len() == 1 {
-        "change"
-    } else {
-        "changes"
-    };
-    let mut out = format!(
-        "### Board update ({} {noun}, cursor #{next_cursor})",
-        events.len()
-    );
-    for event in events {
-        out.push_str("\n- [#");
+pub fn format_board_notification_items_markdown(events: &[BoardEvent]) -> String {
+    let mut out = String::new();
+    for (index, event) in events.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str("- [#");
         out.push_str(&event.seq.to_string());
         out.push_str("] ");
         out.push_str(&event.summary);
@@ -345,6 +337,23 @@ pub fn format_board_notification_markdown(events: &[BoardEvent], next_cursor: i6
         }
     }
     out
+}
+
+#[must_use]
+pub fn format_board_notification_markdown(events: &[BoardEvent], next_cursor: i64) -> String {
+    if events.is_empty() {
+        return String::new();
+    }
+    let noun = if events.len() == 1 {
+        "change"
+    } else {
+        "changes"
+    };
+    let items = format_board_notification_items_markdown(events);
+    format!(
+        "### Board update ({} {noun}, cursor #{next_cursor})\n{items}",
+        events.len()
+    )
 }
 
 #[cfg(test)]

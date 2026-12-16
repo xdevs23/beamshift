@@ -21,8 +21,6 @@ use beamshift_core::schedule::{
 };
 use beamshift_ledger::agency::{send_admissible, unresumed_interrupt};
 use beamshift_store::{SqliteStore, StoreError};
-use time::OffsetDateTime;
-use time::convert::{Millisecond, Second};
 use tokio::sync::futures::Notified;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::{self, JoinError};
@@ -30,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
 use crate::bus::ChangeHub;
+use crate::clock::current_unix_millis;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_conversation::SERVER_SHUTTING_DOWN_DETAIL;
 use crate::manager_runner::ManagerRunner;
@@ -47,11 +46,7 @@ pub struct SystemScheduleClock;
 
 impl ScheduleClock for SystemScheduleClock {
     fn now_ms(&self) -> i64 {
-        let now = OffsetDateTime::now_utc();
-        let millis_per_second = i64::from(Millisecond::per(Second));
-        now.unix_timestamp()
-            .saturating_mul(millis_per_second)
-            .saturating_add(i64::from(now.millisecond()))
+        current_unix_millis()
     }
 }
 

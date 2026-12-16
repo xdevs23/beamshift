@@ -142,6 +142,9 @@ const INSERT_CONVERSATION_CONFIG: &str = "INSERT INTO block_conversation_config
     (block_id, harness, model, reasoning_effort) VALUES (?1, ?2, ?3, ?4);";
 const INSERT_SCHEDULED_WAKE: &str = "INSERT INTO block_scheduled_wake
     (block_id, schedule_id, label, prompt, fired_at) VALUES (?1, ?2, ?3, ?4, ?5);";
+const INSERT_BOARD_NOTIFICATION: &str = "INSERT INTO block_board_notification
+    (block_id, from_cursor, to_cursor, event_count, markdown, delivered_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6);";
 
 fn insert_content(
     conn: &Connection,
@@ -201,6 +204,24 @@ fn insert_content(
                 label,
                 prompt,
                 fired_at,
+            ],
+        ),
+        BlockPayload::BoardNotification {
+            from_cursor,
+            to_cursor,
+            event_count,
+            markdown,
+            delivered_at,
+        } => insert_row(
+            conn,
+            INSERT_BOARD_NOTIFICATION,
+            &[
+                &id,
+                from_cursor,
+                to_cursor,
+                &i64::from(*event_count),
+                markdown,
+                delivered_at,
             ],
         ),
     }?;

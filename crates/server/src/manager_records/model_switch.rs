@@ -56,7 +56,8 @@ impl ModelSwitchTracker {
                 role: ManagerRole::User,
                 ..
             }
-            | ManagerBlockPayloadDto::ScheduledWake { .. } => {
+            | ManagerBlockPayloadDto::ScheduledWake { .. }
+            | ManagerBlockPayloadDto::BoardNotification { .. } => {
                 self.flush_pending(catalog_models, out);
                 false
             }

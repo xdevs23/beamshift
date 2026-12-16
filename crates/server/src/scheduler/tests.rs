@@ -38,7 +38,7 @@ use crate::dashboard::HostMemorySample;
 use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
 use crate::harness_policy::test_support::test_harness_policy;
 use crate::harness_policy::{ConsentPolicyError, HarnessPolicy};
-use crate::manager_runner::ManagerRunner;
+use crate::manager_runner::{ManagerRunner, ManagerRunnerConfig};
 use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
 use crate::mcp_auth::{McpAuthError, McpTokenBroker, load_or_create_signing_key};
 
@@ -247,15 +247,16 @@ impl SchedulerFixture {
             memory_samples: mem_rx,
             shutdown: shutdown.clone(),
         }));
-        let (runner, wake_rx) = ManagerRunner::new(
-            Arc::clone(&store),
-            Arc::clone(&harnesses),
-            Arc::clone(&bus),
-            Arc::clone(&agentd),
-            Arc::clone(&pool),
-            Arc::clone(&schedule_notify),
-            shutdown.clone(),
-        );
+        let (runner, wake_rx) = ManagerRunner::new(ManagerRunnerConfig {
+            store: Arc::clone(&store),
+            harnesses: Arc::clone(&harnesses),
+            bus: Arc::clone(&bus),
+            agentd: Arc::clone(&agentd),
+            manager_vms: Arc::clone(&pool),
+            schedule_notify: Arc::clone(&schedule_notify),
+            board_notify: Arc::new(Notify::new()),
+            shutdown: shutdown.clone(),
+        });
         let project_id = ProjectId::new("proj-sched");
         let root_path = temp_dir.path.join("repo");
         fs::create_dir_all(&root_path)?;

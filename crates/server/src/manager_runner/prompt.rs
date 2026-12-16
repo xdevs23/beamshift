@@ -207,7 +207,7 @@ pub(super) fn resolve_project_dir(project: &Project) -> Option<PathBuf> {
 
 pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -> String {
     let mut prompt = format!(
-        "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. You may mark subtasks done after review; top-level tasks remain user-confirmed. When board notifications are enabled for this conversation, project board updates (comments, task changes, requests, and drafts) arrive automatically; you can also call board_get_changes with after_cursor to poll incremental changes. You can also schedule future wakes for this conversation with schedule_create, schedule_list, schedule_update, and schedule_cancel (cron expressions default to {DEFAULT_VM_TIMEZONE} matching the VM, recurring intervals require at least {MIN_RECURRING_INTERVAL_SECS} seconds, and due schedules wake this conversation automatically). Do not run host commands or launch subagents.",
+        "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. You may mark subtasks done after review, but neither you nor other agents can move tasks out of `recorded` (e.g., `recorded` -> `ready`) or back into `recorded`: only the user promotes `recorded` tasks to `ready`, shelves tasks into `recorded`, or confirms top-level tasks `done`. Your working directory is scoped exclusively to this single conversation and is not visible to other Project Manager chats or coding agents; persist any design or technical draft, spec, or note meant to be shared across chats, with coding agents, or with the user on the board via task descriptions, comments, or `board_attach_draft`, never by referencing a local workspace file path alone. When board notifications are enabled for this conversation, project board updates (comments, task changes, requests, and drafts) arrive automatically; you can also call board_get_changes with after_cursor to poll incremental changes. You can also schedule future wakes for this conversation with schedule_create, schedule_list, schedule_update, and schedule_cancel (cron expressions default to {DEFAULT_VM_TIMEZONE} matching the VM, recurring intervals require at least {MIN_RECURRING_INTERVAL_SECS} seconds, and due schedules wake this conversation automatically). Do not run host commands or launch subagents.",
     );
     if has_project_dir {
         prompt.push_str(" A read-only view of the project's local working tree is mounted at ");
@@ -728,18 +728,32 @@ mod tests {
         assert!(!none.contains("/repo.git"));
         assert!(!none.contains("/home/"));
         assert!(!none.contains("/tmp/"));
+        assert!(none.contains("out of `recorded`"));
+        assert!(none.contains("back into `recorded`"));
+        assert!(none.contains("only the user promotes `recorded` tasks to `ready`"));
+        assert!(none.contains("shelves tasks into `recorded`"));
+        assert!(none.contains("scoped exclusively to this single conversation"));
+        assert!(none.contains("not visible to other Project Manager chats or coding agents"));
+        assert!(none.contains("board_attach_draft"));
+        assert!(none.contains("local workspace file path"));
 
         let git_only = manager_system_prompt(true, false);
         assert!(!git_only.contains("/project"));
         assert!(git_only.contains("/repo.git"));
+        assert!(!git_only.contains("/home/"));
+        assert!(!git_only.contains("/tmp/"));
 
         let project_only = manager_system_prompt(false, true);
         assert!(project_only.contains("/project"));
         assert!(!project_only.contains("/repo.git"));
+        assert!(!project_only.contains("/home/"));
+        assert!(!project_only.contains("/tmp/"));
 
         let both = manager_system_prompt(true, true);
         assert!(both.contains("/project"));
         assert!(both.contains("/repo.git"));
+        assert!(!both.contains("/home/"));
+        assert!(!both.contains("/tmp/"));
     }
 
     #[test]

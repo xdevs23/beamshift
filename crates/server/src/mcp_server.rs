@@ -35,12 +35,12 @@ Transition rules:
 - Create subtasks under parents in `recorded`, `ready`, or `in_progress` (omit `status` and `track` so they inherit from the parent).
 - Subtasks inherit their parent's `track`; change the parent task's `track` instead.
 - Subtasks can only change status (`ready`, `in_progress`, `in_review`, or `done` where permitted) while their parent task is `in_progress`. Moving a subtask back to `ready` clears `stored_status` to `null`.
-- Never set a subtask directly to `recorded`; shelve the parent task instead.
+- Moving a task out of `recorded` (promoting to `ready`) or into `recorded` (shelving) is user-only and not permitted via MCP. Never set a subtask directly to `recorded`; only the user shelves a parent task.
 - A parent task cannot move to `in_review` or `done` until every subtask is `done`.
-- A parent task with any started or completed subtask (`stored_status != null`) cannot move back to `ready`; keep it `in_progress` or move it to `recorded` to shelve it.
+- A parent task with any started or completed subtask (`stored_status != null`) cannot move back to `ready`; keep it `in_progress` or ask the user to shelve it into `recorded`.
 
 Role permissions:
-- Top-level tasks move between `ready`, `in_progress`, and `in_review` via MCP; only the user marks top-level tasks `done`.
+- Top-level tasks move between `ready`, `in_progress`, and `in_review` via MCP; moving out of `recorded` (promoting to `ready`), moving into `recorded` (shelving), and marking top-level tasks `done` are user-only and not permitted via MCP.
 - Subtasks can be marked `done` (or reopened while their parent is `in_progress`) by the Project Manager, manual sessions, and the user, so completed parents can move to `in_review`. Orchestrated agents move subtasks up to `in_review`.
 
 Change polling:
@@ -344,6 +344,16 @@ mod tests {
         assert!(decoded.instructions.contains("paused_by_parent"));
         assert!(decoded.instructions.contains("Project Manager"));
         assert!(decoded.instructions.contains("in_progress"));
+        let (transition_section, role_section) = decoded
+            .instructions
+            .split_once("Role permissions:")
+            .ok_or("missing Role permissions section")?;
+        assert!(transition_section.contains("out of `recorded` (promoting to `ready`)"));
+        assert!(transition_section.contains("into `recorded` (shelving)"));
+        assert!(transition_section.contains("user-only and not permitted via MCP"));
+        assert!(role_section.contains("out of `recorded` (promoting to `ready`)"));
+        assert!(role_section.contains("into `recorded` (shelving)"));
+        assert!(role_section.contains("user-only and not permitted via MCP"));
         let line_count = decoded.instructions.lines().count();
         assert!((15..=30).contains(&line_count));
         Ok(())

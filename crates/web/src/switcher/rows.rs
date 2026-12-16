@@ -85,9 +85,7 @@ pub fn ProjectRow(ctx: SwitcherCtx, project: ProjectRecord, fit: RowFit) -> impl
     let pinned_slot = Memo::new(move |_| hotbar.and_then(|bar| bar.slot_for(&slot_project_id)));
     let row_btn_cls = move || {
         if can_drag_from_row && hotbar.is_some_and(|bar| bar.can_drag_project(&drag_check_id)) {
-            format!(
-                "{ROW_BTN} select-none md:[@media(pointer:fine)]:cursor-grab md:[@media(pointer:fine)]:active:cursor-grabbing"
-            )
+            format!("{ROW_BTN} select-none")
         } else {
             String::from(ROW_BTN)
         }

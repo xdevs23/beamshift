@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent, TurnAttachment};
@@ -118,9 +118,14 @@ impl TempWorkspace {
     }
 
     fn write_script(&self, name: &str, body: &str) -> Result<PathBuf, std::io::Error> {
+        let body_path = self.root.join(format!("{name}.body"));
+        fs::write(&body_path, body)?;
         let path = self.root.join(name);
-        fs::write(&path, body)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        let dispatch = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("replay_support")
+            .join("script_dispatch.sh");
+        symlink(&dispatch, &path)?;
         Ok(path)
     }
 }

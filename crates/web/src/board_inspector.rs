@@ -42,7 +42,7 @@ pub fn BoardInspector(ctx: BoardCtx) -> impl IntoView {
                 on:click=move |_| ctx.close_inspector()
             ></div>
             <aside
-                class="fixed top-0 left-0 right-0 bottom-[var(--kb-inset,0px)] z-[75] flex flex-col bg-surface overflow-hidden motion-safe:animate-rise md:z-[70] md:inset-auto md:top-[76px] md:right-3 md:bottom-3 md:w-[min(420px,calc(100vw-24px))] md:rounded-[14px] md:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_30px_80px_-20px_var(--shade)] lg:z-[30] lg:w-[400px] lg:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)]"
+                class="fixed top-0 left-0 right-0 bottom-[var(--kb-inset,0px)] z-[75] flex flex-col bg-surface overflow-hidden motion-safe:animate-rise md:z-[70] md:inset-auto md:@max-top-islands:top-[calc(var(--mobile-top-bar-h)+4px)] md:@top-islands:top-[76px] md:right-3 md:bottom-3 md:w-[min(420px,calc(100vw-24px))] md:rounded-[14px] md:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_30px_80px_-20px_var(--shade)] lg:z-[30] lg:w-[400px] lg:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)]"
                 aria-label="Details"
                 on:click=move |_| ctx.close_menu()
                 on:keydown=move |event: KeyboardEvent| {

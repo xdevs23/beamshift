@@ -222,7 +222,7 @@ fn SchedulesPopover(
     view! {
         <div
             class=format!(
-                "{POP_SHEET} absolute top-[calc(100%+6px)] right-0 max-sm:fixed max-sm:top-[104px] max-sm:left-3 max-sm:right-3 w-[min(460px,calc(100vw-24px))] max-sm:w-auto max-h-[min(72vh,560px)] flex flex-col overflow-hidden z-[65]"
+                "{POP_SHEET} absolute top-[calc(100%+6px)] right-0 max-sm:fixed max-sm:top-[calc(var(--mobile-top-bar-h)+47px)] max-sm:left-3 max-sm:right-3 w-[min(460px,calc(100vw-24px))] max-sm:w-auto max-h-[min(72vh,560px)] flex flex-col overflow-hidden z-[65]"
             )
             role="dialog"
             aria-label="Schedules"

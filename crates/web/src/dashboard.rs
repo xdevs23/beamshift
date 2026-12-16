@@ -99,7 +99,7 @@ pub fn DashboardStage(deps: DashboardDeps) -> impl IntoView {
 
     view! {
         <main
-            class="fixed inset-0 z-[1] overflow-y-auto overflow-x-hidden px-6 pt-20 pb-20 max-md:px-3 max-md:pt-[66px] max-md:pb-7"
+            class="fixed inset-0 z-[1] overflow-y-auto overflow-x-hidden px-6 pt-20 @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+9px)] pb-20 max-md:px-3 max-md:pb-7"
             on:click=move |_| {
                 if armed_stop.with_untracked(Option::is_some) {
                     armed_stop.set(None);

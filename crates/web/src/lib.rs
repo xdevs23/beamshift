@@ -805,7 +805,7 @@ fn ToastBanner(
                 let is_terminal = url_state.with(UrlState::stage) == Stage::Terminal;
                 toast.get().map(|item| {
                     let placement = if is_terminal {
-                        "bottom-[72px] max-md:bottom-auto max-md:top-[66px]"
+                        "bottom-[72px] max-md:bottom-auto max-md:top-[calc(var(--mobile-top-bar-h)+7px)] [@media(pointer:coarse)]:bottom-auto [@media(pointer:coarse)]:top-[calc(var(--mobile-top-bar-h)+7px)]"
                     } else {
                         "bottom-6"
                     };

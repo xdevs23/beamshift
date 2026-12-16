@@ -486,7 +486,7 @@ pub fn ManagerChatView(
 
     view! {
         <div
-            class="flex-1 min-h-0 flex flex-col pt-20 max-md:pt-16 min-w-0"
+            class="flex-1 min-h-0 flex flex-col pt-20 @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+7px)] min-w-0"
             on:click=move |_| {
                 ctx.composer.open_popover.set(ComposerPopover::None);
                 ctx.thread_menu_open.set(false);

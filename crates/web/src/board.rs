@@ -110,7 +110,7 @@ pub fn BoardStage(
         <main
             class=move || {
                 let docked = if inspector_open.get() { "lg:pr-[424px]" } else { "" };
-                format!("fixed inset-0 z-[1] flex flex-col bg-board-canvas pt-[76px] px-[22px] max-md:pt-[68px] max-md:px-3 {docked}")
+                format!("fixed inset-0 z-[1] flex flex-col bg-board-canvas pt-[76px] @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+4px)] px-[22px] max-md:px-3 {docked}")
             }
             on:click=move |_| {
                 ctx.close_menu();

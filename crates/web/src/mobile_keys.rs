@@ -278,23 +278,21 @@ pub fn MobileKeysBar(
         set_collapsed.set(false);
     });
 
+    let new_tab_open = Memo::new(move |_| term_bar.open_popover.get() == PopoverKind::NewTab);
+
     view! {
         <div
             data-switcher-floor=""
-            class=move || dock_class(compact_row.get())
+            class=move || dock_class(compact_row.get(), new_tab_open.get())
             on:mousedown=move |event| handle_dock_mousedown(&event)
             on:click=move |event| event.stop_propagation()
         >
-            <div class=move || {
-                tab_bar_wrapper_class(
-                    compact_row.get(),
-                    term_bar.open_popover.get() == PopoverKind::NewTab,
-                )
-            }>
+            <div class=move || tab_bar_wrapper_class(compact_row.get(), new_tab_open.get())>
                 <div data-dock-interactive="">
                     <MobileTerminalBarIsland
                         ctx=term_bar
                         worktree_launcher=worktree_launcher
+                        shared_row=compact_row
                     />
                 </div>
             </div>
@@ -420,30 +418,34 @@ fn is_in_dock_interactive(event: &MouseEvent) -> bool {
     })
 }
 
-const fn dock_class(compact_row: bool) -> &'static str {
-    if compact_row {
-        "hidden max-md:flex [@media(pointer:coarse)]:flex flex-none relative z-20 bg-term-bg pt-1 pb-2.5 [[data-kb=open]_&]:py-1.5 flex-row-reverse flex-wrap-reverse items-center justify-end gap-y-2"
-    } else {
-        "hidden max-md:flex [@media(pointer:coarse)]:flex flex-none relative z-20 bg-term-bg flex-row-reverse flex-wrap-reverse items-center justify-end"
+const fn dock_class(compact_row: bool, new_tab_open: bool) -> &'static str {
+    match (compact_row, new_tab_open) {
+        (true, true) => {
+            "hidden max-md:flex [@media(pointer:coarse)]:flex flex-none relative z-20 bg-term-bg pt-1.5 flex-row-reverse flex-wrap-reverse items-center justify-end gap-y-1.5 @mobile-dock-row:pt-0 @mobile-dock-row:bg-glass-fill @mobile-dock-row:backdrop-blur-2xl @mobile-dock-row:border-t @mobile-dock-row:border-border @mobile-dock-row:pb-[env(safe-area-inset-bottom,0px)] [[data-kb=open]_&]:pb-0"
+        }
+        (true, false) => {
+            "hidden max-md:flex [@media(pointer:coarse)]:flex flex-none relative z-20 bg-term-bg pt-1.5 flex-row-reverse flex-wrap-reverse items-center justify-end gap-y-1.5 @mobile-dock-row:pt-0 @mobile-dock-row:bg-glass-fill @mobile-dock-row:backdrop-blur-2xl @mobile-dock-row:border-t @mobile-dock-row:border-border @mobile-dock-row:pb-[env(safe-area-inset-bottom,0px)] [[data-kb=open]_&]:py-1.5 [[data-kb=open]_&]:bg-term-bg [[data-kb=open]_&]:border-t-0 [[data-kb=open]_&]:backdrop-blur-none"
+        }
+        (false, _) => {
+            "hidden max-md:flex [@media(pointer:coarse)]:flex flex-none relative z-20 bg-term-bg flex-row-reverse flex-wrap-reverse items-center justify-end"
+        }
     }
 }
 
 const fn tab_bar_wrapper_class(compact_row: bool, new_tab_open: bool) -> &'static str {
     match (compact_row, new_tab_open) {
-        (true, true) => "relative z-20 flex-1 min-w-[min(100%,21.25rem)] max-w-full px-2.5",
+        (true, true) => "relative z-20 flex-1 min-w-full @mobile-dock-row:min-w-0 max-w-full",
         (true, false) => {
-            "relative z-20 flex-1 min-w-[min(100%,21.25rem)] max-w-full px-2.5 [[data-kb=open]_&]:hidden"
+            "relative z-20 flex-1 min-w-full @mobile-dock-row:min-w-0 max-w-full [[data-kb=open]_&]:hidden"
         }
-        (false, true) => "relative z-20 w-full flex-none px-2.5 pt-2 pb-2.5",
-        (false, false) => {
-            "relative z-20 w-full flex-none px-2.5 pt-2 pb-2.5 [[data-kb=open]_&]:hidden"
-        }
+        (false, true) => "relative z-20 w-full flex-none",
+        (false, false) => "relative z-20 w-full flex-none [[data-kb=open]_&]:hidden",
     }
 }
 
 const fn action_cluster_class(compact_row: bool) -> &'static str {
     if compact_row {
-        "relative z-10 flex-none flex items-center gap-2"
+        "relative z-10 flex-none flex items-center gap-2 @mobile-dock-row:pr-1.5"
     } else {
         "relative z-10 w-full flex-none"
     }
@@ -451,7 +453,9 @@ const fn action_cluster_class(compact_row: bool) -> &'static str {
 
 fn morph_slot_class(collapsed: bool, dragging: bool) -> String {
     if collapsed && !dragging {
-        return format!("relative w-[54px] h-11 flex-none {MORPH_SLOT_TRANSITION}");
+        return format!(
+            "relative w-[calc(44px+max(6px,env(safe-area-inset-left,0px)))] h-11 flex-none {MORPH_SLOT_TRANSITION}"
+        );
     }
     let motion = if dragging { "" } else { MORPH_SLOT_TRANSITION };
     format!(
@@ -462,7 +466,7 @@ fn morph_slot_class(collapsed: bool, dragging: bool) -> String {
 fn morph_shell_class(collapsed: bool, dragging: bool) -> String {
     if collapsed && !dragging {
         return format!(
-            "{MORPH_SHELL_BASE} w-11 h-11 left-[10px] bottom-0 rounded-[11px] {COLLAPSED_PILL_SURFACE} {MORPH_SHELL_TRANSITION}"
+            "{MORPH_SHELL_BASE} w-11 h-11 left-[max(6px,env(safe-area-inset-left,0px))] bottom-0 rounded-[11px] {COLLAPSED_PILL_SURFACE} {MORPH_SHELL_TRANSITION}"
         );
     }
     let motion = if dragging { "" } else { MORPH_SHELL_TRANSITION };
@@ -472,7 +476,7 @@ fn morph_shell_class(collapsed: bool, dragging: bool) -> String {
         EXPANDED_KEYS_SURFACE
     };
     format!(
-        "{MORPH_SHELL_BASE} w-[calc(44px_+_(100%_-_44px)_*_(1_-_var(--morph,0)))] h-[calc(90px_-_46px_*_var(--morph,0))] left-[calc(10px_*_var(--morph,0))] bottom-0 [[data-kb=open]_&]:bottom-[calc(6px_*_var(--morph,0))] rounded-[calc(11px_*_var(--morph,0))] {surface} {motion}"
+        "{MORPH_SHELL_BASE} w-[calc(44px_+_(100%_-_44px)_*_(1_-_var(--morph,0)))] h-[calc(90px_-_46px_*_var(--morph,0))] left-[calc(max(6px,env(safe-area-inset-left,0px))_*_var(--morph,0))] bottom-0 [[data-kb=open]_&]:bottom-[calc(6px_*_var(--morph,0))] rounded-[calc(11px_*_var(--morph,0))] {surface} {motion}"
     )
 }
 
@@ -536,30 +540,32 @@ fn ExtraKeysGrid(
                     "pointer-events-auto"
                 };
                 format!(
-                    "absolute left-0 bottom-0 w-[100cqw] h-[90px] pt-px bg-border-strong grid grid-cols-7 gap-px origin-left [-webkit-touch-callout:none] opacity-[clamp(0,calc(1_-_var(--morph,0)_*_1.65),1)] scale-[calc(1_-_0.1_*_var(--morph,0))] {interact} {motion}"
+                    "absolute left-0 bottom-0 w-[100cqw] h-[90px] border-t border-border-strong bg-surface pl-[env(safe-area-inset-left,0px)] pr-[env(safe-area-inset-right,0px)] origin-left [-webkit-touch-callout:none] opacity-[clamp(0,calc(1_-_var(--morph,0)_*_1.65),1)] scale-[calc(1_-_0.1_*_var(--morph,0))] {interact} {motion}"
                 )
             }
             on:pointerdown:capture=move |_| key_repeat.stop_for_new_press()
             on:contextmenu=|event| event.prevent_default()
         >
-            {GRID_SLOTS
-                .into_iter()
-                .map(|slot| match slot {
-                    Some(key) => view! {
-                        <ExtraKeyButton
-                            key=key
-                            modifiers=modifiers
-                            collapsed=collapsed
-                            key_repeat=key_repeat
-                            on_press=Callback::new(move |click| on_press.run((key, click)))
-                        />
-                    }
-                    .into_any(),
-                    None => {
-                        view! { <div class="h-[44px] bg-surface" aria-hidden="true" /> }.into_any()
-                    }
-                })
-                .collect_view()}
+            <div class="w-full h-full bg-border-strong grid grid-cols-7 gap-px">
+                {GRID_SLOTS
+                    .into_iter()
+                    .map(|slot| match slot {
+                        Some(key) => view! {
+                            <ExtraKeyButton
+                                key=key
+                                modifiers=modifiers
+                                collapsed=collapsed
+                                key_repeat=key_repeat
+                                on_press=Callback::new(move |click| on_press.run((key, click)))
+                            />
+                        }
+                        .into_any(),
+                        None => {
+                            view! { <div class="h-[44px] bg-surface" aria-hidden="true" /> }.into_any()
+                        }
+                    })
+                    .collect_view()}
+            </div>
         </div>
     }
 }
@@ -605,7 +611,7 @@ fn CollapsedModifierBadge(modifiers: MobileModifiers, visible: Memo<bool>) -> im
     view! {
         <Show when=move || visible.get() && badge_text().is_some()>
             <span
-                class="absolute left-[42px] bottom-[32px] z-20 min-w-4 h-4 px-1 rounded-[5px] bg-brand text-on-brand font-mono text-[10px] font-bold grid place-items-center pointer-events-none"
+                class="absolute left-[calc(32px+max(6px,env(safe-area-inset-left,0px)))] bottom-[32px] z-20 min-w-4 h-4 px-1 rounded-[5px] bg-brand text-on-brand font-mono text-[10px] font-bold grid place-items-center pointer-events-none"
                 aria-hidden="true"
             >
                 {move || badge_text().unwrap_or_default()}
@@ -837,4 +843,65 @@ fn KeyFace(key: MobileExtraKey) -> impl IntoView {
 fn set_morph_var(el: &web_sys::HtmlElement, progress: f64) {
     let style = el.style();
     let _set = style.set_property("--morph", &format!("{progress:.4}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{action_cluster_class, dock_class, tab_bar_wrapper_class};
+
+    #[test]
+    fn expanded_dock_and_tab_bar_wrapper_sit_flush_with_zero_outer_padding() {
+        let dock_idle = dock_class(false, false);
+        let dock_open = dock_class(false, true);
+        assert_eq!(dock_idle, dock_open);
+        assert!(!dock_idle.contains("pb-2.5"));
+        assert!(!dock_idle.contains("px-2.5"));
+
+        let wrapper_idle = tab_bar_wrapper_class(false, false);
+        assert!(wrapper_idle.contains("w-full"));
+        assert!(wrapper_idle.contains("[[data-kb=open]_&]:hidden"));
+        assert!(!wrapper_idle.contains("px-2.5"));
+        assert!(!wrapper_idle.contains("pt-2"));
+        assert!(!wrapper_idle.contains("pb-2.5"));
+
+        let wrapper_open = tab_bar_wrapper_class(false, true);
+        assert!(wrapper_open.contains("w-full"));
+        assert!(!wrapper_open.contains("[[data-kb=open]_&]:hidden"));
+        assert!(!wrapper_open.contains("px-2.5"));
+        assert!(!wrapper_open.contains("pb-2.5"));
+    }
+
+    #[test]
+    fn compact_dock_is_flush_on_phones_and_unified_single_row_on_wide_mobile() {
+        let dock_idle = dock_class(true, false);
+        assert!(!dock_idle.contains("pb-2.5"));
+        assert!(dock_idle.contains("@mobile-dock-row:pt-0"));
+        assert!(dock_idle.contains("@mobile-dock-row:bg-glass-fill"));
+        assert!(dock_idle.contains("@mobile-dock-row:border-t"));
+        assert!(dock_idle.contains("safe-area-inset-bottom"));
+        assert!(dock_idle.contains("[[data-kb=open]_&]:py-1.5"));
+        assert!(dock_idle.contains("[[data-kb=open]_&]:border-t-0"));
+
+        let dock_open = dock_class(true, true);
+        assert!(dock_open.contains("@mobile-dock-row:bg-glass-fill"));
+        assert!(dock_open.contains("[[data-kb=open]_&]:pb-0"));
+        assert!(!dock_open.contains("[[data-kb=open]_&]:border-t-0"));
+
+        let wrapper_idle = tab_bar_wrapper_class(true, false);
+        assert!(wrapper_idle.contains("min-w-full"));
+        assert!(wrapper_idle.contains("@mobile-dock-row:min-w-0"));
+        assert!(wrapper_idle.contains("[[data-kb=open]_&]:hidden"));
+        assert!(!wrapper_idle.contains("px-2.5"));
+
+        let wrapper_open = tab_bar_wrapper_class(true, true);
+        assert!(wrapper_open.contains("min-w-full"));
+        assert!(wrapper_open.contains("@mobile-dock-row:min-w-0"));
+        assert!(!wrapper_open.contains("[[data-kb=open]_&]:hidden"));
+
+        assert!(action_cluster_class(true).contains("@mobile-dock-row:pr-1.5"));
+        assert_eq!(
+            action_cluster_class(false),
+            "relative z-10 w-full flex-none"
+        );
+    }
 }

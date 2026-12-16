@@ -526,7 +526,7 @@ pub fn TerminalStage(
                 on_focus_change=on_focus_change
                 on_toast=on_toast
             />
-            <div class="flex-1 min-h-0 min-w-0 pt-[72px] px-6 pb-[86px] max-md:pt-[68px] max-md:px-2.5 max-md:pb-1 [@media(pointer:coarse)]:pt-[68px] [@media(pointer:coarse)]:px-2.5 [@media(pointer:coarse)]:pb-1">
+            <div class="flex-1 min-h-0 min-w-0 pt-[72px] @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+4px)] px-6 pb-[86px] max-md:px-2.5 max-md:pb-1 [@media(pointer:coarse)]:px-2.5 [@media(pointer:coarse)]:pb-1">
                 <div class="relative w-full h-full">
                     <TerminalCanvas
                         paste_ctx=paste_ctx

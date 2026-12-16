@@ -52,7 +52,7 @@ pub fn ManagerStage(
                 when=move || projects_loaded.get() && has_active_project.get()
                 fallback=move || {
                     view! {
-                        <div class="flex-1 flex flex-col items-center justify-between px-6 pt-20 pb-7 max-md:px-4 max-md:pt-18 max-md:pb-5 overflow-y-auto">
+                        <div class="flex-1 flex flex-col items-center justify-between px-6 pt-20 @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+7px)] pb-7 max-md:px-4 max-md:pb-5 overflow-y-auto">
                             {move || {
                                 if !projects_loaded.get() {
                                     view! {
@@ -227,7 +227,7 @@ pub fn SupervisionStage(on_backdrop_click: Callback<()>) -> impl IntoView {
 
     view! {
         <main
-            class="fixed inset-0 z-[1] flex flex-col items-center px-6 pt-20 pb-8 max-md:px-4 max-md:pt-18 max-md:pb-6 overflow-y-auto"
+            class="fixed inset-0 z-[1] flex flex-col items-center px-6 pt-20 @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+7px)] pb-8 max-md:px-4 max-md:pb-6 overflow-y-auto"
             on:click=move |_| on_backdrop_click.run(())
         >
             <div
@@ -292,7 +292,7 @@ pub fn TerminalEmptyStage(
 ) -> impl IntoView {
     view! {
         <main
-            class="fixed inset-0 z-[1] grid place-items-center px-6 pt-20 pb-24 max-md:px-4 max-md:pt-18 max-md:pb-20 overflow-y-auto"
+            class="fixed inset-0 z-[1] grid place-items-center px-6 pt-20 @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+7px)] pb-24 max-md:px-4 max-md:pb-[calc(56px+env(safe-area-inset-bottom,0px))] overflow-y-auto"
             on:click=move |_| on_backdrop_click.run(())
         >
             <Show

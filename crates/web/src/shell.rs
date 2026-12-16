@@ -128,6 +128,26 @@ pub fn WorkspaceSplit(host_commands: HostCommandsCtx, children: Children) -> imp
     }
 }
 
+const MOBILE_TOP_BAR_SURFACE: &str = "w-full flex items-center gap-0.5 pt-[max(0.25rem,env(safe-area-inset-top,0px))] pb-1 pl-[max(0.25rem,env(safe-area-inset-left,0px))] pr-[max(0.25rem,env(safe-area-inset-right,0px))] bg-glass-fill backdrop-blur-2xl border-b border-border";
+
+const STAGE_COUNT_BADGE: &str = "min-w-[18px] h-[18px] px-1 @max-top-islands:min-w-4 @max-top-islands:h-4 @max-top-islands:px-0.5 @max-compact-bar:min-w-[14px] @max-compact-bar:h-[14px] @max-compact-bar:px-1 rounded-md bg-active text-text text-[11px] @max-top-islands:text-[10px] @max-compact-bar:text-[9.5px] font-semibold font-mono grid place-items-center";
+
+const fn mobile_terminal_bar_class(new_tab_open: bool) -> &'static str {
+    if new_tab_open {
+        "hidden max-md:flex [@media(pointer:coarse)]:flex fixed inset-x-0 bottom-[var(--kb-inset,0px)] z-40"
+    } else {
+        "hidden max-md:flex [@media(pointer:coarse)]:flex fixed inset-x-0 bottom-0 z-40 [[data-kb=open]_&]:hidden"
+    }
+}
+
+const fn mobile_terminal_bar_surface_class(shared_row: bool) -> &'static str {
+    if shared_row {
+        "relative w-full flex items-center gap-1 pl-[max(0.375rem,env(safe-area-inset-left,0px))] pr-[max(0.375rem,env(safe-area-inset-right,0px))] pt-1 pb-[calc(0.25rem+env(safe-area-inset-bottom,0px))] [[data-kb=open]_&]:pb-1 bg-glass-fill backdrop-blur-2xl border-t border-border @mobile-dock-row:pl-1.5 @mobile-dock-row:bg-transparent @mobile-dock-row:backdrop-blur-none @mobile-dock-row:border-t-0 @mobile-dock-row:pb-1"
+    } else {
+        "relative w-full flex items-center gap-1 pl-[max(0.375rem,env(safe-area-inset-left,0px))] pr-[max(0.375rem,env(safe-area-inset-right,0px))] pt-1 pb-[calc(0.25rem+env(safe-area-inset-bottom,0px))] [[data-kb=open]_&]:pb-1 bg-glass-fill backdrop-blur-2xl border-t border-border"
+    }
+}
+
 #[component]
 pub fn TopIslands(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
     let active_vm_id = Memo::new(move |_| {
@@ -300,9 +320,9 @@ fn MobileTopIsland(
     view! {
         <div class=move || {
             let layer = ctx.open_popover.get().top_bar_layer();
-            format!("flex @top-islands:hidden fixed inset-x-2.5 @compact-bar:mx-auto @compact-bar:w-max top-2.5 {layer} items-center gap-1 p-1")
+            format!("flex @top-islands:hidden fixed inset-x-0 top-0 {layer}")
         }>
-            <div class=format!("w-full flex items-center gap-1 p-1 {ISLAND}")>
+            <div class=MOBILE_TOP_BAR_SURFACE>
                 <button
                     type="button"
                     aria-label="Overview"
@@ -310,9 +330,9 @@ fn MobileTopIsland(
                     aria-current=move || on_overview.get().then_some("page")
                     class=move || {
                         if on_overview.get() {
-                            "w-9 h-10 rounded-[10px] grid place-items-center flex-none cursor-pointer bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors"
+                            "w-8 @max-compact-bar:w-7 h-10 rounded-[10px] grid place-items-center flex-none cursor-pointer bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors"
                         } else {
-                            "w-9 h-10 rounded-[10px] grid place-items-center flex-none cursor-pointer text-text-muted hover:bg-hover hover:text-text-strong transition-colors"
+                            "w-8 @max-compact-bar:w-7 h-10 rounded-[10px] grid place-items-center flex-none cursor-pointer text-text-muted hover:bg-hover hover:text-text-strong transition-colors"
                         }
                     }
                     on:click=move |_| navigate_to_overview(ctx)
@@ -324,7 +344,7 @@ fn MobileTopIsland(
                     type="button"
                     aria-label="Switch project or session"
                     aria-expanded=move || if ctx.open_popover.get() == PopoverKind::Projects { "true" } else { "false" }
-                    class="h-10 px-1.5 rounded-[10px] bg-hover hover:bg-active aria-[expanded=true]:bg-active grid place-items-center flex-none cursor-pointer"
+                    class="h-10 px-1 rounded-[10px] bg-hover hover:bg-active aria-[expanded=true]:bg-active grid place-items-center flex-none cursor-pointer"
                     on:click=move |_| switcher.toggle()
                 >
                     {move || match ctx.workspace.get() {
@@ -340,7 +360,7 @@ fn MobileTopIsland(
                 <Show
                     when=move || !on_overview.get()
                     fallback=|| view! {
-                        <div class="flex-1 @compact-bar:flex-initial min-w-0 flex items-center px-1.5">
+                        <div class="flex-1 min-w-0 flex items-center px-1.5">
                             <span class="font-display text-[13px] font-semibold text-text-strong truncate">
                                 "Overview"
                             </span>
@@ -349,7 +369,7 @@ fn MobileTopIsland(
                 >
                     <nav
                         aria-label="Workspace views"
-                        class="flex-1 @compact-bar:flex-initial min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] pr-2 [mask-image:linear-gradient(to_right,#000_86%,transparent_100%)] @compact-bar:[mask-image:none]"
+                        class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] pr-1 [mask-image:linear-gradient(to_right,#000_calc(100%-12px),transparent_100%)] @compact-bar:[mask-image:none] @compact-bar:justify-center"
                     >
                         <StageNavButtons ctx=ctx />
                     </nav>
@@ -379,7 +399,7 @@ fn MobileTopIsland(
             <Show when=move || ctx.open_popover.get() == PopoverKind::Projects>
                 <Switcher
                     ctx=switcher
-                    placement="absolute left-0 top-[calc(100%-2px)] w-[min(420px,calc(100cqw-20px))] z-50"
+                    placement="absolute left-2.5 top-[calc(100%+6px)] w-[min(420px,calc(100cqw-20px))] z-50"
                 />
             </Show>
 
@@ -387,7 +407,7 @@ fn MobileTopIsland(
                 <ConnectionPopover
                     connection=ctx.connection
                     socket=ctx.socket
-                    placement="absolute right-0 top-[calc(100%-2px)] w-[min(300px,calc(100cqw-20px))] z-[60]"
+                    placement="absolute right-2.5 top-[calc(100%+6px)] w-[min(300px,calc(100cqw-20px))] z-[60]"
                 />
             </Show>
 
@@ -398,7 +418,7 @@ fn MobileTopIsland(
                     stopping_vm=ctx.stopping_vm
                     set_open_popover=ctx.set_open_popover
                     on_stop_vm=ctx.stop_vm
-                    placement="absolute right-0 top-[calc(100%-2px)] max-md:fixed max-md:right-2.5 max-md:top-auto max-md:bottom-[64px] w-[min(300px,calc(100cqw-20px))] z-[60]"
+                    placement="absolute right-2.5 top-[calc(100%+6px)] max-md:fixed max-md:right-2.5 max-md:top-auto max-md:bottom-[calc(56px+env(safe-area-inset-bottom,0px))] w-[min(300px,calc(100cqw-20px))] z-[60]"
                 />
             </Show>
         </div>
@@ -477,7 +497,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
             <IconColumns class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
             <span>"Board"</span>
             <Show when=move || ctx.open_task_count.get() != 0>
-                <span class="min-w-[18px] h-[18px] px-1 rounded-md bg-active text-text text-[11px] font-semibold font-mono grid place-items-center">
+                <span class=STAGE_COUNT_BADGE>
                     {move || ctx.open_task_count.get()}
                 </span>
             </Show>
@@ -493,7 +513,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
             <IconTerminal class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
             <span>"Terminal"</span>
             <Show when=move || terminal_count.get() != 0>
-                <span class="min-w-[18px] h-[18px] px-1 rounded-md bg-active text-text text-[11px] font-semibold font-mono grid place-items-center">
+                <span class=STAGE_COUNT_BADGE>
                     {move || terminal_count.get()}
                 </span>
             </Show>
@@ -622,13 +642,8 @@ pub fn BottomDock(
 
 #[component]
 fn MobileTerminalBar(ctx: TerminalBarCtx, worktree_launcher: WorktreeLauncherCtx) -> impl IntoView {
-    let mobile_bar_cls = move || {
-        if ctx.open_popover.get() == PopoverKind::NewTab {
-            "hidden max-md:flex [@media(pointer:coarse)]:flex fixed inset-x-2.5 bottom-[calc(0.625rem+var(--kb-inset,0px))] z-40"
-        } else {
-            "hidden max-md:flex [@media(pointer:coarse)]:flex fixed inset-x-2.5 bottom-2.5 z-40 [[data-kb=open]_&]:hidden"
-        }
-    };
+    let mobile_bar_cls =
+        move || mobile_terminal_bar_class(ctx.open_popover.get() == PopoverKind::NewTab);
 
     view! {
         <div data-switcher-floor="" class=mobile_bar_cls>
@@ -641,9 +656,10 @@ fn MobileTerminalBar(ctx: TerminalBarCtx, worktree_launcher: WorktreeLauncherCtx
 pub fn MobileTerminalBarIsland(
     ctx: TerminalBarCtx,
     worktree_launcher: WorktreeLauncherCtx,
+    #[prop(optional, into)] shared_row: Signal<bool>,
 ) -> impl IntoView {
     view! {
-        <div class=format!("relative w-full flex items-center gap-1 p-1 {ISLAND}")>
+        <div class=move || mobile_terminal_bar_surface_class(shared_row.get())>
             <Show when=move || ctx.open_popover.get() == PopoverKind::NewTab>
                 <NewTabLauncherPopover
                     is_managed_git_project=ctx.active_is_managed_git
@@ -651,13 +667,13 @@ pub fn MobileTerminalBarIsland(
                     vm_catalog=ctx.vm_catalog
                     vm_loading=ctx.vm_loading
                     on_open_tab=ctx.open_tab
-                    worktree_placement="absolute right-0 bottom-[calc(100%+8px)] w-[min(368px,calc(100cqw-20px))] max-h-[calc(100vh-150px-var(--kb-inset,0px))] z-50 !bg-surface"
-                    local_placement="absolute right-0 bottom-[calc(100%+10px)] w-[min(310px,calc(100cqw-20px))] z-50"
+                    worktree_placement="absolute right-2.5 bottom-[calc(100%+8px)] w-[min(368px,calc(100cqw-20px))] max-h-[calc(100vh-150px-var(--kb-inset,0px))] z-50 !bg-surface"
+                    local_placement="absolute right-2.5 bottom-[calc(100%+8px)] w-[min(310px,calc(100cqw-20px))] z-50"
                 />
             </Show>
 
             <div
-                class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] pr-2 [mask-image:linear-gradient(to_right,#000_86%,transparent_100%)]"
+                class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] pr-1 [mask-image:linear-gradient(to_right,#000_calc(100%-12px),transparent_100%)]"
                 role="tablist"
                 aria-label="Terminal tabs"
             >
@@ -991,7 +1007,7 @@ fn ConnectionTrigger(
             ),
         };
         let cls = if compact {
-            "w-9 h-10 rounded-[9px] grid place-items-center hover:bg-hover flex-none cursor-pointer"
+            "w-8 @max-compact-bar:w-7 h-10 rounded-[9px] grid place-items-center hover:bg-hover flex-none cursor-pointer"
         } else if is_warn {
             "h-9 px-2.5 rounded-[9px] inline-flex items-center gap-2 text-xs font-medium text-warn hover:bg-hover cursor-pointer"
         } else {
@@ -1021,7 +1037,7 @@ fn StopVmTrigger(
     class: &'static str,
 ) -> impl IntoView {
     let size = if compact {
-        "relative w-11 h-10 grid place-items-center flex-none after:absolute after:-inset-y-0.5 after:inset-x-0"
+        "relative w-8 h-10 grid place-items-center flex-none after:absolute after:-inset-y-0.5 after:inset-x-0"
     } else {
         "h-9 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium transition-colors"
     };
@@ -1043,16 +1059,17 @@ fn StopVmTrigger(
 #[component]
 fn HostCommandsTrigger(host_commands: HostCommandsCtx, compact: bool) -> impl IntoView {
     let open_count = Memo::new(move |_| host_commands.open_count());
-    let size = if compact {
-        "h-10 px-1.5 gap-1 flex-none"
-    } else {
-        "h-9 px-2 gap-1.5"
-    };
     view! {
         <button
             type="button"
             class=move || {
-                let tone = if open_count.get() > 0 {
+                let pending = open_count.get() > 0;
+                let size = match (compact, pending) {
+                    (true, true) => "h-10 px-1 gap-0.5 justify-center flex-none",
+                    (true, false) => "h-10 px-1 gap-0.5 @max-compact-bar:w-7 @max-compact-bar:px-0 justify-center flex-none",
+                    (false, _) => "h-9 px-2 gap-1.5",
+                };
+                let tone = if pending {
                     "text-warn"
                 } else {
                     "text-text-muted hover:text-text-strong"
@@ -1066,12 +1083,18 @@ fn HostCommandsTrigger(host_commands: HostCommandsCtx, compact: bool) -> impl In
         >
             <IconShield />
             <span class=move || {
-                let tone = if open_count.get() > 0 {
+                let pending = open_count.get() > 0;
+                let tone = if pending {
                     "bg-warn-bg text-warn shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--warn)_34%,transparent)]"
                 } else {
                     "bg-hover text-text-muted"
                 };
-                format!("min-w-[18px] h-[18px] px-1 rounded-full inline-flex items-center justify-center text-[11px] font-semibold tabular-nums {tone}")
+                let visibility = if compact && !pending {
+                    "@max-compact-bar:hidden"
+                } else {
+                    ""
+                };
+                format!("min-w-[18px] h-[18px] px-1 rounded-full inline-flex items-center justify-center text-[11px] font-semibold tabular-nums {tone} {visibility}")
             }>
                 {move || open_count.get()}
             </span>
@@ -1086,7 +1109,7 @@ fn ThemeToggleButton(
     compact: bool,
 ) -> impl IntoView {
     let cls = if compact {
-        "w-9 h-10 rounded-[9px] grid place-items-center text-text-muted hover:bg-hover flex-none cursor-pointer"
+        "w-8 @max-compact-bar:w-7 h-10 rounded-[9px] grid place-items-center text-text-muted hover:bg-hover flex-none cursor-pointer"
     } else {
         "w-9 h-9 rounded-[9px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer"
     };
@@ -1446,4 +1469,44 @@ fn ScratchMark(visible: bool) -> impl IntoView {
             </span>
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mobile_terminal_bar_class, mobile_terminal_bar_surface_class};
+
+    #[test]
+    fn mobile_terminal_bar_is_flush_and_handles_keyboard_and_shared_row() {
+        let idle = mobile_terminal_bar_class(false);
+        assert!(idle.contains("inset-x-0"));
+        assert!(idle.contains("bottom-0"));
+        assert!(idle.contains("[[data-kb=open]_&]:hidden"));
+        assert!(!idle.contains("inset-x-2.5"));
+        assert!(!idle.contains("bottom-2.5"));
+
+        let launcher_open = mobile_terminal_bar_class(true);
+        assert!(launcher_open.contains("inset-x-0"));
+        assert!(launcher_open.contains("bottom-[var(--kb-inset,0px)]"));
+        assert!(!launcher_open.contains("0.625rem"));
+
+        let standalone = mobile_terminal_bar_surface_class(false);
+        assert!(standalone.contains("bg-glass-fill"));
+        assert!(standalone.contains("backdrop-blur-2xl"));
+        assert!(standalone.contains("border-t"));
+        assert!(standalone.contains("border-border"));
+        assert!(standalone.contains("safe-area-inset-left"));
+        assert!(standalone.contains("safe-area-inset-right"));
+        assert!(standalone.contains("safe-area-inset-bottom"));
+        assert!(!standalone.contains("rounded-"));
+        assert!(!standalone.contains("@mobile-dock-row:border-t-0"));
+
+        let shared = mobile_terminal_bar_surface_class(true);
+        assert!(shared.contains("safe-area-inset-left"));
+        assert!(shared.contains("safe-area-inset-right"));
+        assert!(shared.contains("@mobile-dock-row:pl-1.5"));
+        assert!(shared.contains("@mobile-dock-row:bg-transparent"));
+        assert!(shared.contains("@mobile-dock-row:backdrop-blur-none"));
+        assert!(shared.contains("@mobile-dock-row:border-t-0"));
+        assert!(!shared.contains("rounded-"));
+    }
 }

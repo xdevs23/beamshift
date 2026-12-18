@@ -1498,4 +1498,65 @@ mod tests {
         assert_eq!(first_trailing_user_block_id(&interrupted_only), None);
         Ok(())
     }
+
+    #[test]
+    fn custom_model_slug_resolves_for_active_turn_and_prior_harness_handoff()
+    -> Result<(), PromptTestError> {
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_core::ledger::{
+            Block, BlockId, BlockPayload, Conversation, ConversationId, ReasoningEffort,
+        };
+
+        use super::super::TurnContext;
+        use super::{resolve_prior_harness_config, resolve_turn_config};
+
+        let harnesses = test_harness_policy()?;
+        let cc = HarnessId::parse("cc")?;
+        let slug = "deepseek/deepseek-v4.1-flash-1214";
+
+        let ctx = TurnContext {
+            conversation: Conversation {
+                id: ConversationId::new(1),
+                project_id: ProjectId::new("proj-test"),
+                parent_id: None,
+                inherited_block_count: 0,
+                last_processed_block_id: 0,
+                created_at: 0,
+                board_notifications_enabled: false,
+                board_notifications_cursor: 0,
+            },
+            blocks: vec![Block {
+                id: BlockId::new(1),
+                created_at: 1,
+                frontend_visible: false,
+                payload: BlockPayload::ConversationConfig {
+                    harness: cc.as_str().to_owned(),
+                    model: slug.to_owned(),
+                    reasoning_effort: ReasoningEffort::High,
+                },
+            }],
+            git_dir: None,
+            project_dir: None,
+            existing_session: None,
+            parent_session: None,
+            parent_last_block_id: None,
+            allowed_harnesses: vec![cc.clone()],
+            models: Vec::new(),
+        };
+
+        let turn_cfg = resolve_turn_config(&harnesses, &ctx)?;
+        assert_eq!(turn_cfg.harness, cc);
+        assert_eq!(turn_cfg.model, slug);
+        assert_eq!(turn_cfg.effort, ReasoningEffortLevel::High);
+
+        let prior_cfg = resolve_prior_harness_config(&harnesses, &ctx, &cc);
+        assert!(matches!(
+            prior_cfg,
+            Some(ref cfg)
+                if cfg.harness == cc
+                    && cfg.model == slug
+                    && cfg.effort == ReasoningEffortLevel::High
+        ));
+        Ok(())
+    }
 }

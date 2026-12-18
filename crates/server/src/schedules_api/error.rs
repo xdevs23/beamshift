@@ -202,7 +202,7 @@ const fn selection_status(err: CatalogSelectionError) -> StatusCode {
         CatalogSelectionError::CatalogUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         CatalogSelectionError::UnknownHarness
         | CatalogSelectionError::UnknownModel
-        | CatalogSelectionError::ModelHarnessMismatch
+        | CatalogSelectionError::InvalidModel
         | CatalogSelectionError::UnknownReasoningEffort
         | CatalogSelectionError::UnsupportedReasoningEffort => StatusCode::BAD_REQUEST,
     }

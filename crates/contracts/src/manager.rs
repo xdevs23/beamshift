@@ -77,6 +77,16 @@ pub enum ReasoningEffortLevel {
 }
 
 impl ReasoningEffortLevel {
+    pub const ALL: &'static [Self] = &[
+        Self::None,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Maximum,
+    ];
+
     #[must_use]
     pub const fn rank(self) -> u8 {
         match self {
@@ -151,6 +161,27 @@ pub struct ManagerToolPresentationDto {
     pub status_label: Option<String>,
     pub description: Option<String>,
     pub quotes: Vec<String>,
+}
+
+pub const MAX_CUSTOM_MODEL_SLUG_LEN: usize = 256;
+pub const CUSTOM_MODEL_DEFAULT_EFFORT: ReasoningEffortLevel = ReasoningEffortLevel::Medium;
+pub const CUSTOM_MODEL_FALLBACK_EFFORTS: &[ReasoningEffortLevel] = ReasoningEffortLevel::ALL;
+
+#[must_use]
+pub fn is_valid_custom_model_slug(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_CUSTOM_MODEL_SLUG_LEN
+        && !raw.starts_with('-')
+        && !raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
+#[must_use]
+pub fn normalize_custom_model_slug(raw: &str) -> Option<&str> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    is_valid_custom_model_slug(trimmed).then_some(trimmed)
 }
 
 #[must_use]
@@ -554,7 +585,60 @@ pub struct ManagerCatalogResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::ManagerConversationResponse;
+    use super::{
+        CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, MAX_CUSTOM_MODEL_SLUG_LEN,
+        ManagerConversationResponse, is_valid_custom_model_slug, normalize_custom_model_slug,
+    };
+
+    #[test]
+    fn custom_model_slug_validation_and_normalization_rules() {
+        assert!(CUSTOM_MODEL_FALLBACK_EFFORTS.contains(&CUSTOM_MODEL_DEFAULT_EFFORT));
+
+        let max_len = "a".repeat(MAX_CUSTOM_MODEL_SLUG_LEN);
+        for valid in [
+            "deepseek/deepseek-v4.1-flash-1214",
+            "openai/gpt-5:free",
+            "claude-opus-4-6[1m]",
+            "anthropic.claude-3-5-sonnet-20241022-v2:0",
+            max_len.as_str(),
+        ] {
+            assert!(is_valid_custom_model_slug(valid), "expected valid: {valid}");
+            assert_eq!(normalize_custom_model_slug(valid), Some(valid));
+        }
+
+        assert_eq!(
+            normalize_custom_model_slug("  deepseek/deepseek-v4.1-flash-1214  "),
+            Some("deepseek/deepseek-v4.1-flash-1214")
+        );
+        assert!(!is_valid_custom_model_slug(" leading-space"));
+
+        let over_len = "a".repeat(MAX_CUSTOM_MODEL_SLUG_LEN + 1);
+        for invalid in [
+            "",
+            "   ",
+            "-",
+            "-m",
+            "--system-prompt",
+            "  --model",
+            "deep seek/model",
+            "model\tname",
+            "model\nname",
+            "model\rname",
+            "model\0name",
+            "model\x1bname",
+            over_len.as_str(),
+        ] {
+            assert!(
+                !is_valid_custom_model_slug(invalid),
+                "expected invalid: {invalid:?}"
+            );
+            assert_eq!(
+                normalize_custom_model_slug(invalid),
+                None,
+                "expected normalized None: {invalid:?}"
+            );
+        }
+    }
 
     #[test]
     fn conversation_response_defaults_has_background_work_to_false() -> Result<(), serde_json::Error>

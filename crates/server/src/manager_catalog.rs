@@ -4,7 +4,8 @@ use std::error::Error;
 use std::fmt;
 
 use beamshift_contracts::{
-    HarnessId, ManagerCatalogResponse, ManagerModelDto, ReasoningEffortLevel,
+    CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, HarnessId, ManagerCatalogResponse,
+    ManagerModelDto, ReasoningEffortLevel, normalize_custom_model_slug,
 };
 use beamshift_core::ledger::{BlockPayload, NewBlock, ReasoningEffort};
 use beamshift_core::manager_catalog::CatalogModel;
@@ -37,7 +38,7 @@ pub enum CatalogSelectionError {
     CatalogUnavailable,
     UnknownHarness,
     UnknownModel,
-    ModelHarnessMismatch,
+    InvalidModel,
     UnknownReasoningEffort,
     UnsupportedReasoningEffort,
 }
@@ -49,7 +50,7 @@ impl CatalogSelectionError {
             Self::CatalogUnavailable => "catalog_unavailable",
             Self::UnknownHarness => "unknown_harness",
             Self::UnknownModel => "unknown_model",
-            Self::ModelHarnessMismatch => "model_harness_mismatch",
+            Self::InvalidModel => "invalid_model",
             Self::UnknownReasoningEffort => "unknown_reasoning_effort",
             Self::UnsupportedReasoningEffort => "unsupported_reasoning_effort",
         }
@@ -63,7 +64,7 @@ impl CatalogSelectionError {
             }
             Self::UnknownHarness => "Unknown manager harness.",
             Self::UnknownModel => "Unknown manager model.",
-            Self::ModelHarnessMismatch => "Selected model does not belong to the selected harness.",
+            Self::InvalidModel => "Invalid manager model identifier.",
             Self::UnknownReasoningEffort => "Unknown reasoning effort level.",
             Self::UnsupportedReasoningEffort => {
                 "Selected model does not support the requested reasoning effort."
@@ -78,7 +79,7 @@ impl fmt::Display for CatalogSelectionError {
             Self::CatalogUnavailable => "manager model catalog is unavailable",
             Self::UnknownHarness => "unknown manager harness",
             Self::UnknownModel => "unknown manager model",
-            Self::ModelHarnessMismatch => "selected model does not belong to the selected harness",
+            Self::InvalidModel => "invalid manager model identifier",
             Self::UnknownReasoningEffort => "unknown reasoning effort level",
             Self::UnsupportedReasoningEffort => "selected reasoning effort is not supported",
         };
@@ -145,6 +146,110 @@ pub fn catalog_response(
     }
 }
 
+const CUSTOM_MODEL_DEFAULT_EFFORT_CORE: ReasoningEffort =
+    match wire_to_effort(CUSTOM_MODEL_DEFAULT_EFFORT) {
+        Ok(effort) => effort,
+        Err(_) => ReasoningEffort::Medium,
+    };
+
+struct ResolvedModelSpec {
+    harness: HarnessId,
+    id: String,
+    default_effort: ReasoningEffort,
+    supported_efforts: Vec<ReasoningEffort>,
+}
+
+impl ResolvedModelSpec {
+    fn from_catalog(model: &CatalogModel) -> Self {
+        Self {
+            harness: model.harness.clone(),
+            id: model.id.clone(),
+            default_effort: model.default_effort,
+            supported_efforts: model.supported_efforts.clone(),
+        }
+    }
+}
+
+fn custom_model_spec(
+    models: &[CatalogModel],
+    harness_id: &HarnessId,
+    slug: &str,
+) -> ResolvedModelSpec {
+    let mut supported_efforts: Vec<ReasoningEffort> = ReasoningEffort::ALL
+        .iter()
+        .copied()
+        .filter(|effort| {
+            models
+                .iter()
+                .any(|spec| spec.harness == *harness_id && spec.supported_efforts.contains(effort))
+        })
+        .collect();
+    if supported_efforts.is_empty() {
+        supported_efforts = CUSTOM_MODEL_FALLBACK_EFFORTS
+            .iter()
+            .copied()
+            .filter_map(|effort| wire_to_effort(effort).ok())
+            .collect();
+    }
+    let default_effort = models
+        .iter()
+        .filter(|spec| spec.harness == *harness_id)
+        .map(|spec| spec.default_effort)
+        .find(|effort| supported_efforts.contains(effort))
+        .unwrap_or_else(|| {
+            if supported_efforts.contains(&CUSTOM_MODEL_DEFAULT_EFFORT_CORE) {
+                CUSTOM_MODEL_DEFAULT_EFFORT_CORE
+            } else {
+                supported_efforts
+                    .first()
+                    .copied()
+                    .unwrap_or(CUSTOM_MODEL_DEFAULT_EFFORT_CORE)
+            }
+        });
+    ResolvedModelSpec {
+        harness: harness_id.clone(),
+        id: slug.to_owned(),
+        default_effort,
+        supported_efforts,
+    }
+}
+
+fn resolve_model_spec(
+    models: &[CatalogModel],
+    harness: Option<&HarnessId>,
+    raw_model: &str,
+) -> Result<ResolvedModelSpec, CatalogSelectionError> {
+    if let Some(harness_id) = harness {
+        let slug =
+            normalize_custom_model_slug(raw_model).ok_or(CatalogSelectionError::InvalidModel)?;
+        if let Some(found) = models
+            .iter()
+            .find(|spec| spec.harness == *harness_id && spec.id == slug)
+        {
+            return Ok(ResolvedModelSpec::from_catalog(found));
+        }
+        Ok(custom_model_spec(models, harness_id, slug))
+    } else {
+        if models.is_empty() {
+            return Err(CatalogSelectionError::CatalogUnavailable);
+        }
+        let slug =
+            normalize_custom_model_slug(raw_model).ok_or(CatalogSelectionError::UnknownModel)?;
+        find_model(models, None, slug).map(ResolvedModelSpec::from_catalog)
+    }
+}
+
+fn resolve_existing_spec(
+    harnesses: &HarnessPolicy,
+    models: &[CatalogModel],
+    current: &ConversationConfig,
+) -> Result<ResolvedModelSpec, CatalogSelectionError> {
+    if !harnesses.is_registered(&current.harness) {
+        return Err(CatalogSelectionError::UnknownHarness);
+    }
+    resolve_model_spec(models, Some(&current.harness), &current.model)
+}
+
 pub fn validate_selection(
     harnesses: &HarnessPolicy,
     models: &[CatalogModel],
@@ -160,12 +265,9 @@ pub fn validate_selection(
     {
         return Err(CatalogSelectionError::UnknownHarness);
     }
-    if models.is_empty() {
-        return Err(CatalogSelectionError::CatalogUnavailable);
-    }
 
     let selected_model = match model {
-        Some(model_id) => Some(find_model(models, harness, model_id)?),
+        Some(model_id) => Some(resolve_model_spec(models, harness, model_id)?),
         None => None,
     };
 
@@ -189,22 +291,21 @@ pub fn resolve_config(
     model: Option<&str>,
     reasoning_effort: Option<ReasoningEffortLevel>,
 ) -> Result<ConversationConfig, CatalogSelectionError> {
-    if models.is_empty() {
-        return Err(CatalogSelectionError::CatalogUnavailable);
-    }
     validate_selection(harnesses, models, harness, model, reasoning_effort)?;
     let spec = match (model, harness) {
-        (Some(model_id), req_harness) => find_model(models, req_harness, model_id)?,
+        (Some(model_id), req_harness) => resolve_model_spec(models, req_harness, model_id)?,
         (None, Some(harness_id)) => existing
-            .and_then(|current| find_model(models, Some(&current.harness), &current.model).ok())
             .filter(|current| current.harness == *harness_id)
-            .or_else(|| default_model_for_harness(models, harness_id))
+            .and_then(|current| resolve_model_spec(models, Some(harness_id), &current.model).ok())
+            .or_else(|| {
+                default_model_for_harness(models, harness_id).map(ResolvedModelSpec::from_catalog)
+            })
             .ok_or(CatalogSelectionError::CatalogUnavailable)?,
         (None, None) => match existing {
-            Some(current) => find_model(models, Some(&current.harness), &current.model)
-                .map_err(|_| CatalogSelectionError::UnknownModel)?,
+            Some(current) => resolve_existing_spec(harnesses, models, current)?,
             None => models
                 .first()
+                .map(ResolvedModelSpec::from_catalog)
                 .ok_or(CatalogSelectionError::CatalogUnavailable)?,
         },
     };
@@ -219,8 +320,8 @@ pub fn resolve_config(
         return Err(CatalogSelectionError::UnsupportedReasoningEffort);
     }
     Ok(ConversationConfig {
-        harness: spec.harness.clone(),
-        model: spec.id.clone(),
+        harness: spec.harness,
+        model: spec.id,
         reasoning_effort: effort,
     })
 }
@@ -240,19 +341,10 @@ pub(crate) fn find_model<'a>(
     id: &str,
 ) -> Result<&'a CatalogModel, CatalogSelectionError> {
     match harness {
-        Some(harness_id) => {
-            if let Some(found) = models
-                .iter()
-                .find(|spec| spec.harness == *harness_id && spec.id == id)
-            {
-                return Ok(found);
-            }
-            if models.iter().any(|spec| spec.id == id) {
-                Err(CatalogSelectionError::ModelHarnessMismatch)
-            } else {
-                Err(CatalogSelectionError::UnknownModel)
-            }
-        }
+        Some(harness_id) => models
+            .iter()
+            .find(|spec| spec.harness == *harness_id && spec.id == id)
+            .ok_or(CatalogSelectionError::UnknownModel),
         None => models
             .iter()
             .find(|spec| spec.id == id)
@@ -265,4 +357,339 @@ fn default_model_for_harness<'a>(
     harness_id: &HarnessId,
 ) -> Option<&'a CatalogModel> {
     models.iter().find(|spec| spec.harness == *harness_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fmt;
+
+    use beamshift_contracts::{
+        CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, HarnessId, InvalidHarnessId,
+        ReasoningEffortLevel,
+    };
+    use beamshift_core::ledger::ReasoningEffort;
+    use beamshift_core::manager_catalog::CatalogModel;
+    use beamshift_harness::HarnessLayerError;
+
+    use super::{
+        CatalogSelectionError, ConversationConfig, resolve_config, validate_selection,
+        wire_to_effort,
+    };
+    use crate::harness_policy::test_support::test_harness_policy;
+
+    #[derive(Debug)]
+    enum CatalogTestError {
+        Layer(HarnessLayerError),
+        InvalidId(InvalidHarnessId),
+        Selection(CatalogSelectionError),
+    }
+
+    impl fmt::Display for CatalogTestError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Layer(err) => err.fmt(formatter),
+                Self::InvalidId(err) => err.fmt(formatter),
+                Self::Selection(err) => err.fmt(formatter),
+            }
+        }
+    }
+
+    impl Error for CatalogTestError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            match self {
+                Self::Layer(err) => Some(err),
+                Self::InvalidId(err) => Some(err),
+                Self::Selection(err) => Some(err),
+            }
+        }
+    }
+
+    impl From<HarnessLayerError> for CatalogTestError {
+        fn from(err: HarnessLayerError) -> Self {
+            Self::Layer(err)
+        }
+    }
+
+    impl From<InvalidHarnessId> for CatalogTestError {
+        fn from(err: InvalidHarnessId) -> Self {
+            Self::InvalidId(err)
+        }
+    }
+
+    impl From<CatalogSelectionError> for CatalogTestError {
+        fn from(err: CatalogSelectionError) -> Self {
+            Self::Selection(err)
+        }
+    }
+
+    fn make_model(
+        harness: &HarnessId,
+        id: &str,
+        default_effort: ReasoningEffort,
+        supported_efforts: Vec<ReasoningEffort>,
+    ) -> CatalogModel {
+        CatalogModel {
+            harness: harness.clone(),
+            id: id.to_owned(),
+            name: id.to_owned(),
+            context: None,
+            default_effort,
+            supported_efforts,
+        }
+    }
+
+    #[test]
+    fn explicit_harness_accepts_custom_slug_with_empty_catalog_or_cross_harness_overlap()
+    -> Result<(), CatalogTestError> {
+        let harnesses = test_harness_policy()?;
+        let cc = HarnessId::parse("cc")?;
+        let pi = HarnessId::parse("pi")?;
+        let custom_slug = "deepseek/deepseek-v4.1-flash-1214";
+
+        let empty_resolved =
+            resolve_config(&harnesses, &[], None, Some(&cc), Some(custom_slug), None)?;
+        assert_eq!(
+            empty_resolved,
+            ConversationConfig {
+                harness: cc.clone(),
+                model: custom_slug.to_owned(),
+                reasoning_effort: wire_to_effort(CUSTOM_MODEL_DEFAULT_EFFORT)?,
+            }
+        );
+
+        for &effort in CUSTOM_MODEL_FALLBACK_EFFORTS {
+            let resolved = resolve_config(
+                &harnesses,
+                &[],
+                None,
+                Some(&cc),
+                Some("  openai/gpt-5:free  "),
+                Some(effort),
+            )?;
+            assert_eq!(
+                resolved,
+                ConversationConfig {
+                    harness: cc.clone(),
+                    model: String::from("openai/gpt-5:free"),
+                    reasoning_effort: wire_to_effort(effort)?,
+                }
+            );
+        }
+
+        let models = vec![
+            make_model(
+                &pi,
+                custom_slug,
+                ReasoningEffort::Low,
+                vec![ReasoningEffort::Low, ReasoningEffort::Medium],
+            ),
+            make_model(
+                &cc,
+                "claude-sonnet-4-6",
+                ReasoningEffort::High,
+                vec![
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                ],
+            ),
+            make_model(
+                &cc,
+                "claude-opus-4-6",
+                ReasoningEffort::High,
+                vec![ReasoningEffort::High, ReasoningEffort::Maximum],
+            ),
+        ];
+
+        let cross_harness = resolve_config(
+            &harnesses,
+            &models,
+            None,
+            Some(&cc),
+            Some(custom_slug),
+            None,
+        )?;
+        assert_eq!(
+            cross_harness,
+            ConversationConfig {
+                harness: cc.clone(),
+                model: custom_slug.to_owned(),
+                reasoning_effort: ReasoningEffort::High,
+            }
+        );
+
+        let union_effort = resolve_config(
+            &harnesses,
+            &models,
+            None,
+            Some(&cc),
+            Some(custom_slug),
+            Some(ReasoningEffortLevel::Maximum),
+        )?;
+        assert_eq!(union_effort.reasoning_effort, ReasoningEffort::Maximum);
+
+        assert_eq!(
+            resolve_config(
+                &harnesses,
+                &models,
+                None,
+                Some(&cc),
+                Some(custom_slug),
+                Some(ReasoningEffortLevel::None),
+            ),
+            Err(CatalogSelectionError::UnsupportedReasoningEffort)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn existing_custom_model_is_preserved_across_effort_and_harness_reuse()
+    -> Result<(), CatalogTestError> {
+        let harnesses = test_harness_policy()?;
+        let cc = HarnessId::parse("cc")?;
+        let pi = HarnessId::parse("pi")?;
+        let models = vec![
+            make_model(
+                &cc,
+                "claude-sonnet-4-6",
+                ReasoningEffort::High,
+                vec![
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                ],
+            ),
+            make_model(
+                &pi,
+                "pi-default",
+                ReasoningEffort::Medium,
+                vec![ReasoningEffort::Medium, ReasoningEffort::High],
+            ),
+        ];
+        let existing = ConversationConfig {
+            harness: cc.clone(),
+            model: String::from("deepseek/deepseek-v4.1-flash-1214"),
+            reasoning_effort: ReasoningEffort::Medium,
+        };
+
+        let effort_update = resolve_config(
+            &harnesses,
+            &models,
+            Some(&existing),
+            None,
+            None,
+            Some(ReasoningEffortLevel::Low),
+        )?;
+        assert_eq!(
+            effort_update,
+            ConversationConfig {
+                harness: cc.clone(),
+                model: String::from("deepseek/deepseek-v4.1-flash-1214"),
+                reasoning_effort: ReasoningEffort::Low,
+            }
+        );
+
+        let same_harness =
+            resolve_config(&harnesses, &models, Some(&existing), Some(&cc), None, None)?;
+        assert_eq!(same_harness, existing);
+
+        let same_with_empty_catalog = resolve_config(
+            &harnesses,
+            &[],
+            Some(&existing),
+            None,
+            None,
+            Some(ReasoningEffortLevel::High),
+        )?;
+        assert_eq!(
+            same_with_empty_catalog,
+            ConversationConfig {
+                harness: cc,
+                model: String::from("deepseek/deepseek-v4.1-flash-1214"),
+                reasoning_effort: ReasoningEffort::High,
+            }
+        );
+
+        let switched_harness =
+            resolve_config(&harnesses, &models, Some(&existing), Some(&pi), None, None)?;
+        assert_eq!(
+            switched_harness,
+            ConversationConfig {
+                harness: pi,
+                model: String::from("pi-default"),
+                reasoning_effort: ReasoningEffort::Medium,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_slugs_unregistered_harnesses_and_harnessless_unknown_models()
+    -> Result<(), CatalogTestError> {
+        let harnesses = test_harness_policy()?;
+        let cc = HarnessId::parse("cc")?;
+        let unknown = HarnessId::parse("missing-harness")?;
+        let models = vec![make_model(
+            &cc,
+            "claude-sonnet-4-6",
+            ReasoningEffort::High,
+            vec![ReasoningEffort::Medium, ReasoningEffort::High],
+        )];
+
+        for invalid in [
+            "",
+            "   ",
+            "-",
+            "--system-prompt",
+            "  -m",
+            "bad model",
+            "bad\nslug",
+            "bad\0slug",
+        ] {
+            assert_eq!(
+                validate_selection(&harnesses, &models, Some(&cc), Some(invalid), None),
+                Err(CatalogSelectionError::InvalidModel)
+            );
+            assert_eq!(
+                resolve_config(&harnesses, &models, None, Some(&cc), Some(invalid), None),
+                Err(CatalogSelectionError::InvalidModel)
+            );
+        }
+
+        assert_eq!(
+            resolve_config(
+                &harnesses,
+                &models,
+                None,
+                None,
+                Some("deepseek/deepseek-v4.1-flash-1214"),
+                None,
+            ),
+            Err(CatalogSelectionError::UnknownModel)
+        );
+        assert_eq!(
+            resolve_config(
+                &harnesses,
+                &[],
+                None,
+                None,
+                Some("deepseek/deepseek-v4.1-flash-1214"),
+                None,
+            ),
+            Err(CatalogSelectionError::CatalogUnavailable)
+        );
+        assert_eq!(
+            resolve_config(
+                &harnesses,
+                &models,
+                None,
+                Some(&unknown),
+                Some("deepseek/deepseek-v4.1-flash-1214"),
+                None,
+            ),
+            Err(CatalogSelectionError::UnknownHarness)
+        );
+        Ok(())
+    }
 }

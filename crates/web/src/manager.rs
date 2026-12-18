@@ -22,6 +22,7 @@ use beamshift_contracts::{
     ManagerConversationResponse, ManagerConversationSettingsDto, ManagerModelDto,
     ManagerQueuedMessageDto, ManagerRunStatusDto, ManagerStreamingTailDto, ProjectRecord,
     ReasoningEffortLevel, SendManagerMessageRequest, UpdateManagerSettingsRequest,
+    normalize_custom_model_slug,
 };
 use leptos::html::Div;
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
@@ -52,6 +53,7 @@ use crate::manager::new_chat::{
     merge_failed_send_draft, migrate_new_chat_draft_storage, plan_materialization_completion,
     plan_unmounted_send_persistence, should_materialize_on_blur,
 };
+use crate::manager::pickers::derive_harness_efforts;
 use crate::manager::schedules::SchedulesControlCtx;
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
 use crate::manager::thread_switcher::{ThreadSwitcherBar, ThreadSwitcherCtx};
@@ -627,6 +629,13 @@ fn cancel_animation_frame(slot: StoredValue<Option<AnimationFrameRequestHandle>,
     }
 }
 
+fn is_allowed_loaded_harness(loaded: &ManagerCatalogResponse, harness: &HarnessId) -> bool {
+    loaded
+        .harnesses
+        .iter()
+        .any(|entry| entry.id == *harness && (!entry.nonfree || entry.allowed))
+}
+
 fn apply_loaded_catalog(
     loaded: ManagerCatalogResponse,
     set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
@@ -653,6 +662,16 @@ fn apply_loaded_catalog(
                 .set_effort
                 .try_set(matched.default_effort)
                 .is_some()
+        {
+            return;
+        }
+    } else if let Some(current) = current_harness.as_ref().filter(|harness| {
+        is_allowed_loaded_harness(&loaded, harness)
+            && normalize_custom_model_slug(&current_model).is_some()
+    }) {
+        let (default_effort, supported_efforts) = derive_harness_efforts(Some(&loaded), current);
+        if !supported_efforts.contains(&current_effort)
+            && model_state.set_effort.try_set(default_effort).is_some()
         {
             return;
         }

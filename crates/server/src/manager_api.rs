@@ -333,7 +333,7 @@ const fn selection_error_details(
         CatalogSelectionError::CatalogUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         CatalogSelectionError::UnknownHarness
         | CatalogSelectionError::UnknownModel
-        | CatalogSelectionError::ModelHarnessMismatch
+        | CatalogSelectionError::InvalidModel
         | CatalogSelectionError::UnknownReasoningEffort
         | CatalogSelectionError::UnsupportedReasoningEffort => StatusCode::BAD_REQUEST,
     };
@@ -3770,6 +3770,104 @@ mod create_conversation_tests {
         .await?;
         assert!(turn_only.is_running);
         assert!(!turn_only.has_background_work);
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_conversation_with_custom_model_slug_enforces_consent_and_persists_slug()
+    -> Result<(), DeleteTestError> {
+        let fixture = TestManagerFixture::new("beamshift-create-conv-custom-slug").await?;
+        let project_id = create_test_project(&fixture.store, "proj-custom", &fixture.dir.path)?;
+        let cc = HarnessId::parse("cc")?;
+        let unknown = HarnessId::parse("unknown-harness")?;
+        let lifecycle_lock = Arc::new(Mutex::new(()));
+
+        let unconsented = create_project_conversation(
+            &fixture.store,
+            &fixture.harnesses,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id.clone(),
+            SelectionOverride {
+                harness: Some(cc.clone()),
+                model: Some(String::from("deepseek/deepseek-v4.1-flash-1214")),
+                reasoning_effort: Some(ReasoningEffortLevel::High),
+            },
+        )
+        .await;
+        assert!(matches!(
+            unconsented,
+            Err(ManagerApiError::HarnessConsentRequired { ref harness, .. }) if harness == &cc
+        ));
+
+        let unregistered = create_project_conversation(
+            &fixture.store,
+            &fixture.harnesses,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id.clone(),
+            SelectionOverride {
+                harness: Some(unknown),
+                model: Some(String::from("deepseek/deepseek-v4.1-flash-1214")),
+                reasoning_effort: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            unregistered,
+            Err(ManagerApiError::InvalidSelection(
+                CatalogSelectionError::UnknownHarness
+            ))
+        ));
+
+        let (granted, _) = fixture.harnesses.set_consent(&fixture.store, &cc, true)?;
+        assert!(granted);
+
+        let malformed = create_project_conversation(
+            &fixture.store,
+            &fixture.harnesses,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id.clone(),
+            SelectionOverride {
+                harness: Some(cc.clone()),
+                model: Some(String::from("bad model slug")),
+                reasoning_effort: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            malformed,
+            Err(ManagerApiError::InvalidSelection(
+                CatalogSelectionError::InvalidModel
+            ))
+        ));
+
+        let created = create_project_conversation(
+            &fixture.store,
+            &fixture.harnesses,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id,
+            SelectionOverride {
+                harness: Some(cc.clone()),
+                model: Some(String::from("deepseek/deepseek-v4.1-flash-1214")),
+                reasoning_effort: Some(ReasoningEffortLevel::High),
+            },
+        )
+        .await?;
+        let blocks = fixture.store.list_blocks(ConversationId::new(created.id))?;
+        let active = active_conversation_config(&blocks);
+        assert_eq!(
+            active,
+            Some(crate::manager_catalog::ConversationConfig {
+                harness: cc,
+                model: String::from("deepseek/deepseek-v4.1-flash-1214"),
+                reasoning_effort: ReasoningEffort::High,
+            })
+        );
 
         fixture.finish().await;
         Ok(())

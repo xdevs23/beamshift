@@ -2,6 +2,7 @@
 
 use beamshift_contracts::{
     HarnessId, ManagerCatalogResponse, ManagerModelDto, ReasoningEffortLevel,
+    normalize_custom_model_slug,
 };
 use leptos::html::{Button, Div, Input, Textarea};
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
@@ -21,7 +22,8 @@ use crate::icons::{
 };
 use crate::manager::dictate::{DictatePhase, ManagerDictation, format_elapsed};
 use crate::manager::pickers::{
-    EffortMeter, EffortPickerPopover, ModelPickerPopover, effort_label, effort_short_label,
+    EffortMeter, EffortPickerPopover, ModelPickerPopover, custom_model_dto, effort_label,
+    effort_short_label,
 };
 use crate::staged_attachments::{
     StagedAttachmentController, attach_picked_files, handle_staged_drop, handle_staged_paste,
@@ -463,19 +465,35 @@ fn handle_composer_keydown(
     }
 }
 
+fn resolve_active_model(
+    catalog: Option<&ManagerCatalogResponse>,
+    selected_harness: Option<&HarnessId>,
+    selected_model_id: &str,
+) -> Option<ManagerModelDto> {
+    let wanted_harness = selected_harness?;
+    let trimmed_id = selected_model_id.trim();
+    if trimmed_id.is_empty() {
+        return None;
+    }
+    if let Some(found) = catalog.and_then(|cat| {
+        cat.models
+            .iter()
+            .find(|model| model.harness == *wanted_harness && model.id == trimmed_id)
+            .cloned()
+    }) {
+        return Some(found);
+    }
+    normalize_custom_model_slug(selected_model_id)
+        .map(|slug| custom_model_dto(catalog, wanted_harness, slug))
+}
+
 fn derive_active_model(signals: ComposerSignals) -> Memo<Option<ManagerModelDto>> {
     Memo::new(move |_| {
-        let wanted_harness = signals.selected_harness.get()?;
+        let wanted_harness = signals.selected_harness.get();
         let wanted_id = signals.selected_model_id.get();
-        signals.catalog.with(|cat| {
-            cat.as_ref().and_then(|catalog| {
-                catalog
-                    .models
-                    .iter()
-                    .find(|model| model.harness == wanted_harness && model.id == wanted_id)
-                    .cloned()
-            })
-        })
+        signals
+            .catalog
+            .with(|cat| resolve_active_model(cat.as_ref(), wanted_harness.as_ref(), &wanted_id))
     })
 }
 
@@ -1093,5 +1111,82 @@ const fn trigger_class(expanded: bool) -> &'static str {
         "h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center gap-1.5 max-sm:gap-1 text-[12.5px] max-sm:text-[12px] font-medium text-text-strong bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] whitespace-nowrap min-w-0 max-w-full cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
     } else {
         "h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center gap-1.5 max-sm:gap-1 text-[12.5px] max-sm:text-[12px] font-medium text-text bg-hover hover:bg-active hover:text-text-strong hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] whitespace-nowrap min-w-0 max-w-full cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::{
+        CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, HarnessId, InvalidHarnessId,
+        ManagerCatalogResponse, ManagerModelDto, ReasoningEffortLevel,
+    };
+
+    use super::resolve_active_model;
+
+    #[test]
+    fn resolves_custom_model_slug_with_harness_derived_efforts() -> Result<(), InvalidHarnessId> {
+        let cc = HarnessId::parse("cc")?;
+        let catalog = ManagerCatalogResponse {
+            harnesses: Vec::new(),
+            models: vec![ManagerModelDto {
+                id: String::from("claude-sonnet-4-6"),
+                name: String::from("Claude Sonnet 4.6"),
+                harness: cc.clone(),
+                context: Some(String::from("200k")),
+                default_effort: ReasoningEffortLevel::High,
+                supported_efforts: vec![
+                    ReasoningEffortLevel::Low,
+                    ReasoningEffortLevel::Medium,
+                    ReasoningEffortLevel::High,
+                ],
+            }],
+            discovering_harnesses: Vec::new(),
+        };
+
+        let custom = resolve_active_model(
+            Some(&catalog),
+            Some(&cc),
+            "deepseek/deepseek-v4.1-flash-1214",
+        );
+        assert_eq!(
+            custom,
+            Some(ManagerModelDto {
+                id: String::from("deepseek/deepseek-v4.1-flash-1214"),
+                name: String::from("deepseek/deepseek-v4.1-flash-1214"),
+                harness: cc.clone(),
+                context: None,
+                default_effort: ReasoningEffortLevel::High,
+                supported_efforts: vec![
+                    ReasoningEffortLevel::Low,
+                    ReasoningEffortLevel::Medium,
+                    ReasoningEffortLevel::High,
+                ],
+            })
+        );
+
+        let without_catalog =
+            resolve_active_model(None, Some(&cc), "deepseek/deepseek-v4.1-flash-1214");
+        assert_eq!(
+            without_catalog,
+            Some(ManagerModelDto {
+                id: String::from("deepseek/deepseek-v4.1-flash-1214"),
+                name: String::from("deepseek/deepseek-v4.1-flash-1214"),
+                harness: cc.clone(),
+                context: None,
+                default_effort: CUSTOM_MODEL_DEFAULT_EFFORT,
+                supported_efforts: CUSTOM_MODEL_FALLBACK_EFFORTS.to_vec(),
+            })
+        );
+
+        assert_eq!(resolve_active_model(Some(&catalog), Some(&cc), ""), None);
+        assert_eq!(
+            resolve_active_model(Some(&catalog), Some(&cc), "bad slug"),
+            None
+        );
+        assert_eq!(
+            resolve_active_model(Some(&catalog), None, "deepseek/deepseek-v4.1-flash-1214"),
+            None
+        );
+        Ok(())
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::hash::Hash;
 
-use beamshift_contracts::{HarnessId, ProjectRecord, TabSummary};
+use beamshift_contracts::{HarnessId, ManagerConversationSettingsDto, ProjectRecord, TabSummary};
 use leptos::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -136,6 +136,8 @@ pub struct ProjectUiState {
     manager_conversation_id: Option<i64>,
     #[serde(default, deserialize_with = "default_when_malformed")]
     manager_new_chat: bool,
+    #[serde(default, deserialize_with = "default_when_malformed")]
+    manager_selection: Option<ManagerConversationSettingsDto>,
 }
 
 impl ProjectUiState {
@@ -198,6 +200,17 @@ impl ProjectUiState {
     pub const fn set_manager_new_chat(&mut self) {
         self.manager_conversation_id = None;
         self.manager_new_chat = true;
+    }
+
+    pub const fn manager_selection(&self) -> Option<&ManagerConversationSettingsDto> {
+        self.manager_selection.as_ref()
+    }
+
+    pub fn set_manager_selection(&mut self, selection: ManagerConversationSettingsDto) {
+        if selection.model.trim().is_empty() {
+            return;
+        }
+        self.manager_selection = Some(selection);
     }
 
     pub fn pick_tab(&self, tabs: &[TabSummary], project_id: &str) -> Option<String> {
@@ -413,6 +426,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    use beamshift_contracts::{
+        HarnessId, InvalidHarnessId, ManagerConversationSettingsDto, ReasoningEffortLevel,
+    };
+
     use super::{PersistedManagerTarget, ProjectUiState};
 
     #[test]
@@ -443,6 +460,66 @@ mod tests {
 
         state.set_manager_conversation_id(None);
         assert_eq!(state.manager_target(), PersistedManagerTarget::Latest);
+        Ok(())
+    }
+
+    enum SelectionTestError {
+        Harness(InvalidHarnessId),
+        Json(serde_json::Error),
+    }
+
+    impl std::fmt::Debug for SelectionTestError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Harness(err) => write!(formatter, "invalid harness id: {err}"),
+                Self::Json(err) => write!(formatter, "json error: {err}"),
+            }
+        }
+    }
+
+    impl From<InvalidHarnessId> for SelectionTestError {
+        fn from(err: InvalidHarnessId) -> Self {
+            Self::Harness(err)
+        }
+    }
+
+    impl From<serde_json::Error> for SelectionTestError {
+        fn from(err: serde_json::Error) -> Self {
+            Self::Json(err)
+        }
+    }
+
+    #[test]
+    fn project_ui_state_round_trips_manager_selection_and_recovers_malformed_json()
+    -> Result<(), SelectionTestError> {
+        let cc = HarnessId::parse("cc")?;
+        let mut state = ProjectUiState::default();
+        assert_eq!(state.manager_selection(), None);
+
+        state.set_manager_selection(ManagerConversationSettingsDto {
+            harness: cc.clone(),
+            model: String::from("   "),
+            reasoning_effort: ReasoningEffortLevel::High,
+        });
+        assert_eq!(state.manager_selection(), None);
+
+        let selection = ManagerConversationSettingsDto {
+            harness: cc,
+            model: String::from("deepseek/deepseek-v4.1-flash-1214"),
+            reasoning_effort: ReasoningEffortLevel::XHigh,
+        };
+        state.set_manager_selection(selection.clone());
+        let encoded = serde_json::to_string(&state)?;
+        let decoded: ProjectUiState = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded.manager_selection(), Some(&selection));
+
+        let malformed = r#"{"stage":"manager","manager_conversation_id":11,"manager_selection":{"harness":"","model":123}}"#;
+        let parsed: ProjectUiState = serde_json::from_str(malformed)?;
+        assert_eq!(
+            parsed.manager_target(),
+            PersistedManagerTarget::Selected(11)
+        );
+        assert_eq!(parsed.manager_selection(), None);
         Ok(())
     }
 

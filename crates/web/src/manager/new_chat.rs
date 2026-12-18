@@ -173,6 +173,9 @@ pub(super) fn apply_materialized_conversation_to_snapshot(
             resp.streaming_tails.clear();
             resp.queued_messages.clear();
             resp.queued_parked_by_stop = false;
+            if let Some(updated) = settings.as_ref() {
+                resp.latest_project_settings = Some(updated.clone());
+            }
             resp.settings = settings;
             resp.is_running = false;
             resp.has_background_work = false;
@@ -186,6 +189,7 @@ pub(super) fn apply_materialized_conversation_to_snapshot(
                 streaming_tails: Vec::new(),
                 queued_messages: Vec::new(),
                 queued_parked_by_stop: false,
+                latest_project_settings: settings.clone(),
                 settings,
                 is_running: false,
                 has_background_work: false,
@@ -964,6 +968,7 @@ mod tests {
             queued_messages: Vec::new(),
             queued_parked_by_stop: false,
             settings: None,
+            latest_project_settings: None,
             is_running: true,
             has_background_work: true,
             run_status: None,

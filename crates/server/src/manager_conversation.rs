@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
-use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel, normalize_custom_model_slug};
 use beamshift_core::ledger::{
     Block, CasOutcome, Conversation, ConversationId, LedgerStore, NewBlock, ObservedState,
 };
@@ -21,6 +21,7 @@ use crate::manager_catalog::{
     CatalogSelectionError, ConversationConfig, config_block, filter_allowed_models, resolve_config,
     validate_selection,
 };
+use crate::manager_records::stored_config_to_conversation_config;
 
 pub(crate) const MAX_CAS_ATTEMPTS: usize = 8;
 pub(crate) const SERVER_SHUTTING_DOWN_DETAIL: &str = "server shutting down";
@@ -174,29 +175,64 @@ pub(crate) fn validate_selection_override(
     .map_err(ConversationServiceError::InvalidSelection)
 }
 
-pub(crate) fn resolve_initial_config(
+fn latest_allowed_project_config(
+    store: &SqliteStore,
     catalog: &AllowedCatalog<'_>,
+    project_id: &ProjectId,
+) -> Result<Option<ConversationConfig>, ConversationServiceError> {
+    let stored = store
+        .latest_project_conversation_config(project_id)
+        .map_err(ConversationServiceError::Store)?;
+    let Some(config) = stored.and_then(stored_config_to_conversation_config) else {
+        return Ok(None);
+    };
+    if ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &config.harness).is_err()
+        || normalize_custom_model_slug(&config.model).is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(config))
+}
+
+fn resolve_initial_config(
+    store: &SqliteStore,
+    catalog: &AllowedCatalog<'_>,
+    project_id: &ProjectId,
     selection: &SelectionOverride,
 ) -> Result<ConversationConfig, ConversationServiceError> {
     validate_selection_override(catalog, selection)?;
-    let initial_config = resolve_config(
-        catalog.harnesses,
-        catalog.models,
-        None,
-        selection.harness.as_ref(),
-        selection.model.as_deref(),
-        selection.reasoning_effort,
-    )
-    .map_err(ConversationServiceError::InvalidSelection)?;
+    let fallback = if selection.harness.is_none() && selection.model.is_none() {
+        latest_allowed_project_config(store, catalog, project_id)?
+    } else {
+        None
+    };
+    let resolve_with = |existing: Option<&ConversationConfig>| {
+        resolve_config(
+            catalog.harnesses,
+            catalog.models,
+            existing,
+            selection.harness.as_ref(),
+            selection.model.as_deref(),
+            selection.reasoning_effort,
+        )
+    };
+    let initial_config = match (fallback.as_ref(), resolve_with(fallback.as_ref())) {
+        (Some(_), Err(CatalogSelectionError::UnsupportedReasoningEffort)) => {
+            resolve_with(None).map_err(ConversationServiceError::InvalidSelection)?
+        }
+        (_, outcome) => outcome.map_err(ConversationServiceError::InvalidSelection)?,
+    };
     ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &initial_config.harness)?;
     Ok(initial_config)
 }
 
 pub(crate) fn resolve_initial_config_block(
+    store: &SqliteStore,
     catalog: &AllowedCatalog<'_>,
+    project_id: &ProjectId,
     selection: &SelectionOverride,
 ) -> Result<NewBlock, ConversationServiceError> {
-    resolve_initial_config(catalog, selection).map(config_block)
+    resolve_initial_config(store, catalog, project_id, selection).map(config_block)
 }
 
 pub(crate) fn resolve_project_conversation_config(
@@ -212,7 +248,7 @@ pub(crate) fn resolve_project_conversation_config(
         allowed: &allowed,
         models: &models,
     };
-    resolve_initial_config(&catalog, selection)
+    resolve_initial_config(store, &catalog, project_id, selection)
 }
 
 pub(crate) fn prepare_project_conversation_config(

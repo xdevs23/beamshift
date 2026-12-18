@@ -2,7 +2,9 @@
 
 use std::error::Error;
 
-use crate::ledger::block::{Block, BlockId, NewBlock, StreamableBlockKind};
+use crate::ledger::block::{
+    Block, BlockId, NewBlock, StoredConversationConfig, StreamableBlockKind,
+};
 use crate::ledger::conversation::{
     BoardNotificationAppendOutcome, CasOutcome, Conversation, ConversationId, CursorAdvance,
     ForkContinuation, MovedConversation, ObservedState, StandingGrant, StandingMode,
@@ -64,6 +66,11 @@ pub trait LedgerStore: Send + Sync {
     fn fork_conversation(&self, parent_id: ConversationId) -> Result<Conversation, Self::Error>;
 
     fn list_blocks(&self, id: ConversationId) -> Result<Vec<Block>, Self::Error>;
+
+    fn latest_project_conversation_config(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Option<StoredConversationConfig>, Self::Error>;
 
     fn find_conversation_attachment_display_name(
         &self,

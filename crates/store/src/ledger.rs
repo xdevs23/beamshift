@@ -12,8 +12,8 @@ mod tests;
 use beamshift_core::ledger::{
     Block, BlockId, BoardNotificationAppendOutcome, CasOutcome, Conversation, ConversationId,
     ConversationKind, CursorAdvance, DemotedQueuedMessage, ForkContinuation, LedgerStore,
-    MovedConversation, NewBlock, ObservedState, StandingGrant, StandingMode, StreamId,
-    StreamableBlockKind, StreamingDelta, StreamingTail,
+    MovedConversation, NewBlock, ObservedState, StandingGrant, StandingMode,
+    StoredConversationConfig, StreamId, StreamableBlockKind, StreamingDelta, StreamingTail,
 };
 use beamshift_core::project::ProjectId;
 use beamshift_ledger::agency::{
@@ -222,6 +222,16 @@ impl LedgerStore for SqliteStore {
         self.with_connection(move |connection| {
             ensure_conversation_exists(connection, id)?;
             block_read::read_blocks(connection, id)
+        })
+    }
+
+    fn latest_project_conversation_config(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Option<StoredConversationConfig>, Self::Error> {
+        let project_id = project_id.clone();
+        self.with_connection(move |connection| {
+            block_read::read_latest_project_conversation_config(connection, &project_id)
         })
     }
 

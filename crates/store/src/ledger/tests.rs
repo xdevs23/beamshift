@@ -9,10 +9,12 @@ use beamshift_core::board::{BoardStore, NewTask, TaskStatus};
 use beamshift_core::ledger::{
     BlockPayload, BlockRef, BoardNotificationAppendOutcome, CompactionCause, ConversationId,
     CursorAdvance, DemotedQueuedMessage, ForkContinuation, LedgerStore, NewBlock, ReasoningEffort,
-    RenderVersion, Role, StatusKind, StreamId, StreamingDelta, StreamingKind,
+    RenderVersion, Role, StatusKind, StoredConversationConfig, StreamId, StreamingDelta,
+    StreamingKind,
 };
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_core::subagent::{NewSubagentRun, SubagentStore};
 use beamshift_core::{HarnessId, InvalidHarnessId};
 use beamshift_ledger::agency::{queued_state, send_admissible};
 use rusqlite::Connection;
@@ -1599,5 +1601,131 @@ fn board_notifications_conditional_append_and_cursor_advance() -> Result<(), Led
         cursor_before,
         cursor_after
     )?);
+    Ok(())
+}
+
+fn config_block(harness: &str, model: &str, reasoning_effort: ReasoningEffort) -> NewBlock {
+    NewBlock::hidden(BlockPayload::ConversationConfig {
+        harness: harness.to_owned(),
+        model: model.to_owned(),
+        reasoning_effort,
+    })
+}
+
+fn stored_config(
+    harness: &str,
+    model: &str,
+    reasoning_effort: ReasoningEffort,
+) -> StoredConversationConfig {
+    StoredConversationConfig {
+        harness: harness.to_owned(),
+        model: model.to_owned(),
+        reasoning_effort,
+    }
+}
+
+#[test]
+fn latest_project_conversation_config_returns_most_recent_block_per_project()
+-> Result<(), LedgerTestError> {
+    let dir = TempDirGuard::new("beamshift-latest-project-cfg")?;
+    let store = SqliteStore::open(&dir.path.join("state.sqlite"))?;
+    let proj_a = create_project(&store, "proj-a")?;
+    let proj_b = create_project(&store, "proj-b")?;
+
+    assert_eq!(store.latest_project_conversation_config(&proj_a)?, None);
+
+    let (alpha_first, _) = store.create_conversation_with_settled_blocks(
+        &proj_a,
+        &[config_block("pi", "kimi-k3", ReasoningEffort::Medium)],
+    )?;
+    let (alpha_second, alpha_second_ids) = store.create_conversation_with_settled_blocks(
+        &proj_a,
+        &[config_block("cc", "claude-opus-4-6", ReasoningEffort::High)],
+    )?;
+    assert_ne!(alpha_second.id, alpha_first.id);
+    assert_eq!(alpha_second_ids.len(), 1);
+    let (beta_first, _) = store.create_conversation_with_settled_blocks(
+        &proj_b,
+        &[config_block("agy", "gemini-4-neon", ReasoningEffort::Low)],
+    )?;
+    assert_eq!(beta_first.project_id, proj_b);
+
+    let expected_beta = Some(stored_config("agy", "gemini-4-neon", ReasoningEffort::Low));
+    assert_eq!(
+        store.latest_project_conversation_config(&proj_a)?,
+        Some(stored_config(
+            "cc",
+            "claude-opus-4-6",
+            ReasoningEffort::High
+        ))
+    );
+    assert_eq!(
+        store.latest_project_conversation_config(&proj_b)?,
+        expected_beta
+    );
+
+    let appended = store.append_blocks(
+        alpha_first.id,
+        &[config_block(
+            "cc",
+            "custom/model-slug",
+            ReasoningEffort::XHigh,
+        )],
+    )?;
+    assert_eq!(appended.len(), 1);
+    let expected_alpha = Some(stored_config(
+        "cc",
+        "custom/model-slug",
+        ReasoningEffort::XHigh,
+    ));
+    assert_eq!(
+        store.latest_project_conversation_config(&proj_a)?,
+        expected_alpha
+    );
+    assert_eq!(
+        store.latest_project_conversation_config(&proj_b)?,
+        expected_beta
+    );
+
+    let subagent = store.create_subagent(&NewSubagentRun {
+        parent_conversation_id: alpha_first.id,
+        parent_subagent_id: None,
+        project_id: proj_a.clone(),
+        role: String::from("analyst"),
+        task_prompt: String::from("Inspect ledger"),
+        workspace_subdir: String::new(),
+        harness: HarnessId::parse("agy")?,
+        model: String::from("subagent-model"),
+        reasoning_effort: ReasoningEffort::Maximum,
+        depth: 1,
+    })?;
+    let subagent_blocks = store.append_blocks(
+        subagent.ledger_conversation_id,
+        &[config_block(
+            "agy",
+            "subagent-model",
+            ReasoningEffort::Maximum,
+        )],
+    )?;
+    assert_eq!(subagent_blocks.len(), 1);
+    assert_eq!(
+        store.latest_project_conversation_config(&proj_a)?,
+        expected_alpha
+    );
+
+    let (forked_older, forked_new_ids) = store.fork_continuation(
+        alpha_second.id,
+        ForkContinuation::NewThread {
+            up_to_block_id: Some(alpha_second_ids[0]),
+            blocks: Vec::new(),
+        },
+    )?;
+    assert_ne!(forked_older.id, alpha_second.id);
+    assert!(forked_new_ids.is_empty());
+    assert_eq!(store.list_blocks(forked_older.id)?.len(), 1);
+    assert_eq!(
+        store.latest_project_conversation_config(&proj_a)?,
+        expected_alpha
+    );
     Ok(())
 }

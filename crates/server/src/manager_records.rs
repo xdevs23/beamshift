@@ -14,7 +14,7 @@ use beamshift_contracts::{
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockPayload, CompactionCause, Conversation,
-    ConversationId, Role, StatusKind, StreamingKind, StreamingTail,
+    ConversationId, Role, StatusKind, StoredConversationConfig, StreamingKind, StreamingTail,
 };
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::schedule::ScheduleId;
@@ -55,6 +55,18 @@ fn config_from_block(block: &Block) -> Option<ConversationConfig> {
         }
         _ => None,
     }
+}
+
+#[must_use]
+pub fn stored_config_to_conversation_config(
+    stored: StoredConversationConfig,
+) -> Option<ConversationConfig> {
+    let harness = HarnessId::parse(&stored.harness).ok()?;
+    Some(ConversationConfig {
+        harness,
+        model: stored.model,
+        reasoning_effort: stored.reasoning_effort,
+    })
 }
 
 #[must_use]

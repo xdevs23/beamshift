@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockKind, BlockPayload, ConversationId, GateOutcome,
-    ReasoningEffort, RenderVersion, Role,
+    ReasoningEffort, RenderVersion, Role, StoredConversationConfig,
 };
+use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::ScheduleId;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -37,6 +38,38 @@ const CONTENT_READERS: [ContentReader; 17] = [
     read_scheduled_wakes,
     read_board_notifications,
 ];
+
+pub fn read_latest_project_conversation_config(
+    connection: &Connection,
+    project_id: &ProjectId,
+) -> Result<Option<StoredConversationConfig>, StoreError> {
+    let stored: Option<(String, String, String)> = connection
+        .query_row(
+            "SELECT c.harness, c.model, c.reasoning_effort
+             FROM conversations AS conv
+             JOIN conversation_blocks AS cb ON cb.conversation_id = conv.id
+             JOIN block_conversation_config AS c ON c.block_id = cb.block_id
+             WHERE conv.project_id = ?1 AND conv.conversation_kind = 'manager'
+             ORDER BY c.block_id DESC
+             LIMIT 1;",
+            params![project_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "read latest project conversation config",
+            source,
+        })?;
+    stored
+        .map(|(harness, model, reasoning_effort)| {
+            Ok(StoredConversationConfig {
+                harness,
+                model,
+                reasoning_effort: ReasoningEffort::parse_stored(&reasoning_effort)?,
+            })
+        })
+        .transpose()
+}
 
 pub fn find_attachment_display_name(
     connection: &Connection,

@@ -118,6 +118,13 @@ impl ReasoningEffort {
     ];
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StoredConversationConfig {
+    pub harness: String,
+    pub model: String,
+    pub reasoning_effort: ReasoningEffort,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockKind {
     Text,

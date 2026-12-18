@@ -5,6 +5,7 @@ mod boot_status;
 mod composer;
 mod dictate;
 mod exploration;
+mod model_selection;
 mod new_chat;
 mod pickers;
 mod schedules;
@@ -22,7 +23,6 @@ use beamshift_contracts::{
     ManagerConversationResponse, ManagerConversationSettingsDto, ManagerModelDto,
     ManagerQueuedMessageDto, ManagerRunStatusDto, ManagerStreamingTailDto, ProjectRecord,
     ReasoningEffortLevel, SendManagerMessageRequest, UpdateManagerSettingsRequest,
-    normalize_custom_model_slug,
 };
 use leptos::html::Div;
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
@@ -45,6 +45,10 @@ use crate::manager::composer::{
     ComposerActions, ComposerActivity, ComposerPopover, ComposerSignals, ManagerComposer,
 };
 use crate::manager::dictate::ManagerDictation;
+use crate::manager::model_selection::{
+    pick_allowed_catalog_fallback, plan_snapshot_selection, reconcile_catalog_selection,
+    resolve_candidate_selection, resolve_new_chat_selection, snapshot_fallback_for_project,
+};
 pub use crate::manager::new_chat::ManagerMaterializerCtx;
 use crate::manager::new_chat::{
     ComposerDraftContent, ComposerFocusTransition, MaterializationCompletion,
@@ -53,7 +57,6 @@ use crate::manager::new_chat::{
     merge_failed_send_draft, migrate_new_chat_draft_storage, plan_materialization_completion,
     plan_unmounted_send_persistence, should_materialize_on_blur,
 };
-use crate::manager::pickers::derive_harness_efforts;
 use crate::manager::schedules::SchedulesControlCtx;
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
 use crate::manager::thread_switcher::{ThreadSwitcherBar, ThreadSwitcherCtx};
@@ -180,6 +183,7 @@ struct ActionCtx {
     composer: ComposerSignals,
     draft_key: Memo<Option<DraftKey>>,
     spine_ui: SpineUiState,
+    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
@@ -282,10 +286,10 @@ impl ActionCtx {
             use_context::<ManagerMaterializerCtx>().unwrap_or_else(ManagerMaterializerCtx::new);
         let (stopping, set_stopping) = signal(false);
 
-        let initial_target = ThreadTarget::from_persisted(
-            ProjectUiState::load(&project_id.get_untracked()).manager_target(),
-        );
-        let thread_target = RwSignal::new(initial_target);
+        let consent = use_context::<HarnessConsentCtx>();
+        let initial_ui = load_project_ui_state(&project_id.get_untracked());
+        let thread_target =
+            RwSignal::new(ThreadTarget::from_persisted(initial_ui.manager_target()));
         let thread_epoch = RwSignal::new(0_u64);
         let sending = Memo::new(move |_| {
             let current_project = project_id.get();
@@ -299,7 +303,7 @@ impl ActionCtx {
             deleting_targets,
             transferring_targets,
         );
-        let model = ManagerModelState::new();
+        let model = ManagerModelState::new(initial_ui.manager_selection(), consent);
         let draft_text = RwSignal::new(String::new());
         let dictation = ManagerDictation::new(voice_model, draft_text, show_toast);
         let draft_key = derive_draft_key(project_id, thread_target, snapshot);
@@ -329,6 +333,7 @@ impl ActionCtx {
             composer,
             draft_key,
             spine_ui: SpineUiState::new(),
+            snapshot,
             set_snapshot,
             thread_target,
             thread_epoch,
@@ -351,7 +356,7 @@ impl ActionCtx {
             set_catalog_load_seq,
             set_catalog_refreshing,
             set_local_refresh,
-            consent: use_context::<HarnessConsentCtx>(),
+            consent,
             show_toast,
         };
         ctx.wire_effects(
@@ -402,10 +407,12 @@ impl ActionCtx {
             state: self.loader_state,
         };
         setup_catalog_loader(
+            self.thread.project_id,
             self.set_catalog,
             self.set_catalog_load_seq,
             catalog_rev,
             self.model,
+            self.consent,
             self.show_toast,
         );
         setup_pending_harness_selection(
@@ -584,11 +591,103 @@ pub fn ManagerChatView(
     }
 }
 
+fn consent_allows_untracked(
+    consent: Option<HarnessConsentCtx>,
+) -> impl Fn(&HarnessId) -> Option<bool> {
+    move |harness| {
+        consent.and_then(|ctx| {
+            ctx.is_loaded_untracked()
+                .then(|| ctx.is_allowed_untracked(harness))
+        })
+    }
+}
+
+fn load_project_ui_state(pid: &str) -> ProjectUiState {
+    if pid.is_empty() {
+        ProjectUiState::default()
+    } else {
+        ProjectUiState::load(pid)
+    }
+}
+
+fn load_project_selection(pid: &str) -> Option<ManagerConversationSettingsDto> {
+    load_project_ui_state(pid).manager_selection().cloned()
+}
+
+fn remember_project_selection(
+    pid: &str,
+    harness: &HarnessId,
+    model: &str,
+    reasoning_effort: ReasoningEffortLevel,
+) {
+    if pid.is_empty() {
+        return;
+    }
+    ProjectUiState::update(pid, |state| {
+        state.set_manager_selection(ManagerConversationSettingsDto {
+            harness: harness.clone(),
+            model: model.to_owned(),
+            reasoning_effort,
+        });
+    });
+}
+
+fn apply_model_selection(
+    model_state: ManagerModelState,
+    next: Option<ManagerConversationSettingsDto>,
+) -> bool {
+    let (Some(current_harness), Some(current_model), Some(current_effort)) = (
+        model_state.harness.try_get_untracked(),
+        model_state.model_id.try_get_untracked(),
+        model_state.effort.try_get_untracked(),
+    ) else {
+        return false;
+    };
+    let (next_harness, next_model, next_effort) = match next {
+        Some(selected) => (
+            Some(selected.harness),
+            selected.model,
+            selected.reasoning_effort,
+        ),
+        None => (None, String::new(), current_effort),
+    };
+    if (current_harness != next_harness && model_state.set_harness.try_set(next_harness).is_some())
+        || (current_model != next_model && model_state.set_model_id.try_set(next_model).is_some())
+        || (current_effort != next_effort && model_state.set_effort.try_set(next_effort).is_some())
+    {
+        return false;
+    }
+    true
+}
+
+fn apply_model_selection_if_alive(
+    model_state: ManagerModelState,
+    next: Option<ManagerConversationSettingsDto>,
+) {
+    if !apply_model_selection(model_state, next) {
+        web_sys::console::debug_1(&JsValue::from_str("manager model state disposed"));
+    }
+}
+
 impl ManagerModelState {
-    fn new() -> Self {
-        let (harness, set_harness) = signal(None);
-        let (model_id, set_model_id) = signal(String::new());
-        let (effort, set_effort) = signal(ReasoningEffortLevel::High);
+    fn new(
+        initial_selection: Option<&ManagerConversationSettingsDto>,
+        consent: Option<HarnessConsentCtx>,
+    ) -> Self {
+        let initial = initial_selection.and_then(|candidate| {
+            resolve_candidate_selection(candidate, None, consent_allows_untracked(consent))
+        });
+        let (initial_harness, initial_model, initial_effort) = match initial {
+            Some(selected) => (
+                Some(selected.harness),
+                selected.model,
+                selected.reasoning_effort,
+            ),
+            None => (None, String::new(), ReasoningEffortLevel::High),
+        };
+        let (harness, set_harness) = signal(initial_harness);
+        let (model_id, set_model_id) = signal(initial_model);
+        let (effort, set_effort) = signal(initial_effort);
         Self {
             harness,
             set_harness,
@@ -629,18 +728,13 @@ fn cancel_animation_frame(slot: StoredValue<Option<AnimationFrameRequestHandle>,
     }
 }
 
-fn is_allowed_loaded_harness(loaded: &ManagerCatalogResponse, harness: &HarnessId) -> bool {
-    loaded
-        .harnesses
-        .iter()
-        .any(|entry| entry.id == *harness && (!entry.nonfree || entry.allowed))
-}
-
 fn apply_loaded_catalog(
     loaded: ManagerCatalogResponse,
+    project_id: Memo<String>,
     set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
     set_catalog_load_seq: WriteSignal<u64>,
     model_state: ManagerModelState,
+    consent: Option<HarnessConsentCtx>,
 ) {
     let (Some(current_harness), Some(current_model), Some(current_effort)) = (
         model_state.harness.try_get_untracked(),
@@ -649,58 +743,17 @@ fn apply_loaded_catalog(
     ) else {
         return;
     };
-    let existing = current_harness.as_ref().and_then(|current| {
-        loaded
-            .models
-            .iter()
-            .find(|model| model.harness == *current && model.id == current_model)
-    });
-    if let Some(matched) = existing {
-        if !matched.supported_efforts.is_empty()
-            && !matched.supported_efforts.contains(&current_effort)
-            && model_state
-                .set_effort
-                .try_set(matched.default_effort)
-                .is_some()
-        {
-            return;
-        }
-    } else if let Some(current) = current_harness.as_ref().filter(|harness| {
-        is_allowed_loaded_harness(&loaded, harness)
-            && normalize_custom_model_slug(&current_model).is_some()
-    }) {
-        let (default_effort, supported_efforts) = derive_harness_efforts(Some(&loaded), current);
-        if !supported_efforts.contains(&current_effort)
-            && model_state.set_effort.try_set(default_effort).is_some()
-        {
-            return;
-        }
-    } else if let Some(replacement) = current_harness
-        .as_ref()
-        .and_then(|current| loaded.models.iter().find(|model| model.harness == *current))
-        .or_else(|| loaded.models.first())
-    {
-        let next_effort = if replacement.supported_efforts.contains(&current_effort) {
-            current_effort
-        } else {
-            replacement.default_effort
-        };
-        if model_state
-            .set_harness
-            .try_set(Some(replacement.harness.clone()))
-            .is_some()
-            || model_state
-                .set_model_id
-                .try_set(replacement.id.clone())
-                .is_some()
-            || model_state.set_effort.try_set(next_effort).is_some()
-        {
-            return;
-        }
-    } else if (!current_model.is_empty() || current_harness.is_some())
-        && (model_state.set_harness.try_set(None).is_some()
-            || model_state.set_model_id.try_set(String::new()).is_some())
-    {
+    let pid = project_id.try_get_untracked().unwrap_or_default();
+    let stored = load_project_selection(&pid);
+    let next = reconcile_catalog_selection(
+        current_harness.as_ref(),
+        &current_model,
+        current_effort,
+        stored.as_ref(),
+        &loaded,
+        consent_allows_untracked(consent),
+    );
+    if !apply_model_selection(model_state, next) {
         return;
     }
     if set_catalog.is_disposed() {
@@ -713,10 +766,12 @@ fn apply_loaded_catalog(
 }
 
 fn setup_catalog_loader(
+    project_id: Memo<String>,
     set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
     set_catalog_load_seq: WriteSignal<u64>,
     catalog_rev: ReadSignal<u64>,
     model_state: ManagerModelState,
+    consent: Option<HarnessConsentCtx>,
     show_toast: Callback<(String, bool)>,
 ) {
     let req_seq = RwSignal::new(0_u64);
@@ -731,7 +786,14 @@ fn setup_catalog_loader(
             }
             match outcome {
                 Ok(loaded) => {
-                    apply_loaded_catalog(loaded, set_catalog, set_catalog_load_seq, model_state);
+                    apply_loaded_catalog(
+                        loaded,
+                        project_id,
+                        set_catalog,
+                        set_catalog_load_seq,
+                        model_state,
+                        consent,
+                    );
                 }
                 Err(err) => {
                     if model_state.model_id.try_get_untracked().is_some() {
@@ -791,6 +853,8 @@ fn setup_pending_harness_selection(
             model
                 .prefs
                 .update(|prefs| prefs.record_recent(picked.harness.clone(), &picked.id));
+            let pid = thread.project_id.get_untracked();
+            remember_project_selection(&pid, &picked.harness, &picked.id, next_effort);
             persist_conversation_settings(
                 thread,
                 picked.harness,
@@ -867,7 +931,24 @@ fn setup_project_reset(ctx: &ActionCtx, dictation: ManagerDictation, targets: &R
             targets.quote_popover.set(None);
             targets.pinned_to_bottom.set(true);
             targets.spine_ui.reset();
-            let saved = ProjectUiState::load(&pid).manager_target();
+            ctx.model.pending_select_harness.set(None);
+            let next_ui = load_project_ui_state(&pid);
+            let next_model = if pid.is_empty() {
+                None
+            } else {
+                ctx.composer.catalog.with_untracked(|cat| {
+                    resolve_new_chat_selection(
+                        next_ui.manager_selection(),
+                        None,
+                        cat.as_ref(),
+                        consent_allows_untracked(ctx.consent),
+                    )
+                })
+            };
+            if !apply_model_selection(ctx.model, next_model) {
+                return pid;
+            }
+            let saved = next_ui.manager_target();
             switch_thread_target(
                 targets.thread_target,
                 targets.thread_epoch,
@@ -997,24 +1078,6 @@ fn clear_awaiting_snapshot(
     }
 }
 
-fn pick_allowed_fallback_model(
-    loaded: &ManagerCatalogResponse,
-    consent: Option<HarnessConsentCtx>,
-    current_effort: ReasoningEffortLevel,
-) -> Option<(HarnessId, String, ReasoningEffortLevel)> {
-    let first = loaded.models.iter().find(|model| {
-        consent.is_none_or(|consent_ctx| {
-            !consent_ctx.is_loaded_untracked() || consent_ctx.is_allowed_untracked(&model.harness)
-        })
-    })?;
-    let effort = if first.supported_efforts.contains(&current_effort) {
-        current_effort
-    } else {
-        first.default_effort
-    };
-    Some((first.harness.clone(), first.id.clone(), effort))
-}
-
 fn setup_consent_model_fallback(
     catalog: ReadSignal<Option<ManagerCatalogResponse>>,
     model: ManagerModelState,
@@ -1035,15 +1098,18 @@ fn setup_consent_model_fallback(
         }
         let current_effort = model.effort.get_untracked();
         let fallback = catalog.with(|cat| {
-            cat.as_ref()
-                .and_then(|loaded| pick_allowed_fallback_model(loaded, consent, current_effort))
+            cat.as_ref().and_then(|loaded| {
+                pick_allowed_catalog_fallback(
+                    loaded,
+                    consent_allows_untracked(consent),
+                    Some(current_effort),
+                )
+            })
         });
-        let Some((next_harness, next_model, next_effort)) = fallback else {
+        let Some(next) = fallback else {
             return;
         };
-        model.set_harness.set(Some(next_harness));
-        model.set_model_id.set(next_model);
-        model.set_effort.set(next_effort);
+        apply_model_selection_if_alive(model, Some(next));
     });
     on_cleanup(move || guard.stop());
 }
@@ -1078,53 +1144,29 @@ fn apply_conversation_snapshot(
         ProjectUiState::update(pid, |state| {
             state.set_manager_conversation_id(active_id);
         });
-        if let Some(settings) = &resp.settings {
-            let Some(current_harness) = ctx.model_state.harness.try_get_untracked() else {
-                return false;
-            };
-            let Some(current_model) = ctx.model_state.model_id.try_get_untracked() else {
-                return false;
-            };
-            let Some(current_effort) = ctx.model_state.effort.try_get_untracked() else {
-                return false;
-            };
-            let allowed = ctx.consent.is_none_or(|consent_ctx| {
-                !consent_ctx.is_loaded_untracked()
-                    || consent_ctx.is_allowed_untracked(&settings.harness)
-            });
-            let (next_harness, next_model, next_effort) = if allowed {
-                (
-                    Some(settings.harness.clone()),
-                    settings.model.clone(),
-                    settings.reasoning_effort,
-                )
-            } else {
-                let fallback = ctx
-                    .catalog
-                    .try_with_untracked(|cat| {
-                        cat.as_ref().and_then(|loaded| {
-                            pick_allowed_fallback_model(loaded, ctx.consent, current_effort)
-                        })
-                    })
-                    .flatten()
-                    .map(|(h, m, e)| (Some(h), m, e));
-                fallback.unwrap_or_else(|| {
-                    (
-                        current_harness.clone(),
-                        current_model.clone(),
-                        current_effort,
-                    )
-                })
-            };
-            if (current_harness != next_harness
-                && ctx.model_state.set_harness.try_set(next_harness).is_some())
-                || (current_model != next_model
-                    && ctx.model_state.set_model_id.try_set(next_model).is_some())
-                || (current_effort != next_effort
-                    && ctx.model_state.set_effort.try_set(next_effort).is_some())
-            {
-                return false;
-            }
+    }
+    let Some(current_effort) = ctx.model_state.effort.try_get_untracked() else {
+        return false;
+    };
+    let stored = load_project_selection(pid);
+    let Some(plan) = ctx.catalog.try_with_untracked(|cat| {
+        plan_snapshot_selection(
+            target,
+            &resp,
+            stored.as_ref(),
+            current_effort,
+            cat.as_ref(),
+            consent_allows_untracked(ctx.consent),
+        )
+    }) else {
+        return false;
+    };
+    if let Some(next) = plan.selection {
+        if plan.persist_to_project {
+            remember_project_selection(pid, &next.harness, &next.model, next.reasoning_effort);
+        }
+        if !apply_model_selection(ctx.model_state, Some(next)) {
+            return false;
         }
     }
     if ctx.set_snapshot.is_disposed() {
@@ -1584,6 +1626,8 @@ impl ActionCtx {
             model
                 .prefs
                 .update(|prefs| prefs.record_recent(picked.harness.clone(), &picked.id));
+            let pid = thread.project_id.get_untracked();
+            remember_project_selection(&pid, &picked.harness, &picked.id, next_effort);
             open_popover.set(ComposerPopover::None);
             persist_conversation_settings(
                 thread,
@@ -1604,6 +1648,8 @@ impl ActionCtx {
             if let Some(harness) = h
                 && !m.is_empty()
             {
+                let pid = thread.project_id.get_untracked();
+                remember_project_selection(&pid, &harness, &m, next_effort);
                 persist_conversation_settings(
                     thread,
                     harness,
@@ -1616,11 +1662,28 @@ impl ActionCtx {
             }
         });
 
+        ComposerActions {
+            dictation,
+            select_model,
+            select_effort,
+            refresh_catalog: self.build_refresh_catalog_callback(),
+            send: self.build_send_callback(),
+            stop: self.build_stop_callback(dictation),
+            composer_blur: self.build_composer_blur_callback(dictation),
+            show_toast,
+        }
+    }
+
+    fn build_refresh_catalog_callback(&self) -> Callback<()> {
+        let project_id = self.thread.project_id;
+        let model = self.model;
+        let consent = self.consent;
+        let show_toast = self.show_toast;
         let set_catalog = self.set_catalog;
         let set_catalog_load_seq = self.set_catalog_load_seq;
         let catalog_refreshing = self.composer.catalog_refreshing;
         let set_catalog_refreshing = self.set_catalog_refreshing;
-        let refresh_catalog = Callback::new(move |()| {
+        Callback::new(move |()| {
             if catalog_refreshing.get_untracked() {
                 return;
             }
@@ -1632,7 +1695,14 @@ impl ActionCtx {
                 }
                 match outcome {
                     Ok(loaded) => {
-                        apply_loaded_catalog(loaded, set_catalog, set_catalog_load_seq, model);
+                        apply_loaded_catalog(
+                            loaded,
+                            project_id,
+                            set_catalog,
+                            set_catalog_load_seq,
+                            model,
+                            consent,
+                        );
                     }
                     Err(err) => {
                         if !set_catalog.is_disposed() {
@@ -1641,18 +1711,7 @@ impl ActionCtx {
                     }
                 }
             });
-        });
-
-        ComposerActions {
-            dictation,
-            select_model,
-            select_effort,
-            refresh_catalog,
-            send: self.build_send_callback(),
-            stop: self.build_stop_callback(dictation),
-            composer_blur: self.build_composer_blur_callback(dictation),
-            show_toast,
-        }
+        })
     }
 
     fn build_composer_blur_callback(
@@ -1983,14 +2042,20 @@ impl ActionCtx {
             ctx.thread_menu_open.set(false);
             ctx.spine_ui.reset();
             switch_thread_target(ctx.thread_target, ctx.thread_epoch, ThreadTarget::NewChat);
-            if let Some(first) = ctx
-                .composer
-                .catalog
-                .with_untracked(|cat| cat.as_ref().and_then(|item| item.models.first().cloned()))
-            {
-                ctx.model.set_harness.set(Some(first.harness));
-                ctx.model.set_model_id.set(first.id);
-                ctx.model.set_effort.set(first.default_effort);
+            let stored = load_project_selection(&pid);
+            let next = ctx.snapshot.with_untracked(|snap| {
+                let snapshot_fallback = snapshot_fallback_for_project(snap.as_ref(), &pid);
+                ctx.composer.catalog.with_untracked(|cat| {
+                    resolve_new_chat_selection(
+                        stored.as_ref(),
+                        snapshot_fallback,
+                        cat.as_ref(),
+                        consent_allows_untracked(ctx.consent),
+                    )
+                })
+            });
+            if let Some(resolved) = next {
+                apply_model_selection_if_alive(ctx.model, Some(resolved));
             }
         })
     }

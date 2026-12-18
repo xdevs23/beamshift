@@ -434,6 +434,8 @@ pub struct ManagerConversationResponse {
     pub queued_messages: Vec<ManagerQueuedMessageDto>,
     pub queued_parked_by_stop: bool,
     pub settings: Option<ManagerConversationSettingsDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_project_settings: Option<ManagerConversationSettingsDto>,
     pub is_running: bool,
     #[serde(default)]
     pub has_background_work: bool,
@@ -656,6 +658,7 @@ mod tests {
         let parsed: ManagerConversationResponse = serde_json::from_str(json)?;
         assert!(!parsed.is_running);
         assert!(!parsed.has_background_work);
+        assert!(parsed.latest_project_settings.is_none());
 
         let mut active = parsed;
         active.has_background_work = true;
@@ -663,6 +666,7 @@ mod tests {
         let round_tripped: ManagerConversationResponse = serde_json::from_str(&serialized)?;
         assert!(!round_tripped.is_running);
         assert!(round_tripped.has_background_work);
+        assert!(round_tripped.latest_project_settings.is_none());
         Ok(())
     }
 }

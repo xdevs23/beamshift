@@ -53,7 +53,7 @@ use crate::manager_conversation::{
 };
 use crate::manager_records::{
     active_conversation_config, blocks_to_dtos, config_to_dto, conversation_to_dto,
-    queued_record_to_dto, streaming_tail_to_dto,
+    queued_record_to_dto, stored_config_to_conversation_config, streaming_tail_to_dto,
 };
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::{CatalogRefreshError, ConversationDirScope, ManagerVmPool};
@@ -500,6 +500,11 @@ async fn load_conversation_response(
                 None,
             ),
         };
+        let latest_project_settings = store
+            .latest_project_conversation_config(&project_id)
+            .map_err(|err| ManagerApiError::from_store(&err))?
+            .and_then(stored_config_to_conversation_config)
+            .map(config_to_dto);
         Ok(ManagerConversationResponse {
             conversations: conversations.into_iter().map(conversation_to_dto).collect(),
             active_conversation: active.map(conversation_to_dto),
@@ -508,6 +513,7 @@ async fn load_conversation_response(
             queued_messages,
             queued_parked_by_stop,
             settings,
+            latest_project_settings,
             is_running,
             has_background_work,
             run_status,
@@ -667,7 +673,8 @@ fn commit_new_conversation_send(
     trimmed: &str,
     claimed: ClaimedBatch,
 ) -> Result<SendManagerMessageResponse, ManagerApiError> {
-    let cfg_block = resolve_initial_config_block(catalog, input.selection)?;
+    let cfg_block =
+        resolve_initial_config_block(store, catalog, input.project_id, input.selection)?;
     if claimed.is_empty() {
         let batch = [
             cfg_block,
@@ -1173,10 +1180,12 @@ fn validate_selection_override(
 }
 
 fn resolve_initial_config_block(
+    store: &SqliteStore,
     catalog: &AllowedCatalog<'_>,
+    project_id: &ProjectId,
     selection: &SelectionOverride,
 ) -> Result<NewBlock, ManagerApiError> {
-    manager_conversation::resolve_initial_config_block(catalog, selection)
+    manager_conversation::resolve_initial_config_block(store, catalog, project_id, selection)
         .map_err(ManagerApiError::from_service)
 }
 
@@ -3946,6 +3955,289 @@ mod create_conversation_tests {
         let loaded_manager = load_project_conversation(&fixture.store, &project_id, manager.id)?;
         assert!(loaded_manager.board_notifications_enabled);
         assert!(fixture.store.get_subagent(sub.id)?.is_some());
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    fn seed_cc_opus_model(fixture: &TestManagerFixture) -> Result<HarnessId, DeleteTestError> {
+        let cc = HarnessId::parse("cc")?;
+        let (granted, _) = fixture.harnesses.set_consent(&fixture.store, &cc, true)?;
+        assert!(granted);
+        let seeded_cc = fixture.store.replace_harness_models_if_allowed(
+            &cc,
+            CatalogWriteGate::RequireStoredConsent,
+            &[CatalogModel {
+                harness: cc.clone(),
+                id: String::from("claude-opus-4-6"),
+                name: String::from("Claude Opus 4.6"),
+                context: None,
+                default_effort: ReasoningEffort::High,
+                supported_efforts: vec![
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::XHigh,
+                ],
+            }],
+        )?;
+        assert!(seeded_cc);
+        Ok(cc)
+    }
+
+    #[tokio::test]
+    async fn project_latest_settings_drive_response_and_empty_new_conversation_fallback()
+    -> Result<(), DeleteTestError> {
+        use beamshift_contracts::ManagerConversationSettingsDto;
+
+        use super::load_conversation_response;
+
+        let fixture = TestManagerFixture::new("beamshift-project-last-sel").await?;
+        let alpha_project = create_test_project(&fixture.store, "proj-a", &fixture.dir.path)?;
+        let beta_project = create_test_project(&fixture.store, "proj-b", &fixture.dir.path)?;
+        seed_pi_models(&fixture)?;
+        let pi = HarnessId::parse("pi")?;
+        let cc = seed_cc_opus_model(&fixture)?;
+        let lifecycle_lock = Arc::new(Mutex::new(()));
+        let empty = || SelectionOverride {
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        };
+
+        let alpha_first = create_project_conversation(
+            &fixture.store,
+            &fixture.harnesses,
+            &lifecycle_lock,
+            &fixture.bus,
+            alpha_project.clone(),
+            SelectionOverride {
+                harness: Some(cc.clone()),
+                model: Some(String::from("claude-opus-4-6")),
+                reasoning_effort: Some(ReasoningEffortLevel::XHigh),
+            },
+        )
+        .await?;
+
+        let alpha_resp = load_conversation_response(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.harnesses,
+            alpha_project.clone(),
+            Some(alpha_first.id),
+        )
+        .await?;
+        assert_eq!(
+            alpha_resp.latest_project_settings,
+            Some(ManagerConversationSettingsDto {
+                harness: cc.clone(),
+                model: String::from("claude-opus-4-6"),
+                reasoning_effort: ReasoningEffortLevel::XHigh,
+            })
+        );
+        let beta_resp = load_conversation_response(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.harnesses,
+            beta_project.clone(),
+            None,
+        )
+        .await?;
+        assert_eq!(beta_resp.latest_project_settings, None);
+
+        let alpha_inherited = create_project_conversation(
+            &fixture.store,
+            &fixture.harnesses,
+            &lifecycle_lock,
+            &fixture.bus,
+            alpha_project.clone(),
+            empty(),
+        )
+        .await?;
+        assert_eq!(
+            active_conversation_config(
+                &fixture
+                    .store
+                    .list_blocks(ConversationId::new(alpha_inherited.id))?
+            ),
+            Some(crate::manager_catalog::ConversationConfig {
+                harness: cc.clone(),
+                model: String::from("claude-opus-4-6"),
+                reasoning_effort: ReasoningEffort::XHigh,
+            })
+        );
+
+        let beta_fresh = create_project_conversation(
+            &fixture.store,
+            &fixture.harnesses,
+            &lifecycle_lock,
+            &fixture.bus,
+            beta_project,
+            empty(),
+        )
+        .await?;
+        assert_eq!(
+            active_conversation_config(
+                &fixture
+                    .store
+                    .list_blocks(ConversationId::new(beta_fresh.id))?
+            ),
+            Some(crate::manager_catalog::ConversationConfig {
+                harness: pi,
+                model: String::from("pi-default"),
+                reasoning_effort: ReasoningEffort::Medium,
+            })
+        );
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_new_conversation_falls_back_when_project_last_harness_consent_is_revoked()
+    -> Result<(), DeleteTestError> {
+        let fixture = TestManagerFixture::new("beamshift-project-last-revoked").await?;
+        let project_id = create_test_project(&fixture.store, "proj-revoked", &fixture.dir.path)?;
+        seed_pi_models(&fixture)?;
+        let pi = HarnessId::parse("pi")?;
+        let cc = seed_cc_opus_model(&fixture)?;
+        let lifecycle_lock = Arc::new(Mutex::new(()));
+
+        let initial = create_project_conversation(
+            &fixture.store,
+            &fixture.harnesses,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id.clone(),
+            SelectionOverride {
+                harness: Some(cc.clone()),
+                model: Some(String::from("claude-opus-4-6")),
+                reasoning_effort: Some(ReasoningEffortLevel::XHigh),
+            },
+        )
+        .await?;
+        assert!(initial.id > 0);
+
+        let (still_enabled, _) = fixture.harnesses.set_consent(&fixture.store, &cc, false)?;
+        assert!(!still_enabled);
+        let after_revoke = create_project_conversation(
+            &fixture.store,
+            &fixture.harnesses,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id,
+            SelectionOverride {
+                harness: None,
+                model: None,
+                reasoning_effort: None,
+            },
+        )
+        .await?;
+        assert_eq!(
+            active_conversation_config(
+                &fixture
+                    .store
+                    .list_blocks(ConversationId::new(after_revoke.id))?
+            ),
+            Some(crate::manager_catalog::ConversationConfig {
+                harness: pi,
+                model: String::from("pi-default"),
+                reasoning_effort: ReasoningEffort::Medium,
+            })
+        );
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_conversation_effort_only_falls_back_when_project_latest_rejects_effort()
+    -> Result<(), DeleteTestError> {
+        let fixture = TestManagerFixture::new("beamshift-effort-only-fallback").await?;
+        let project_id = create_test_project(&fixture.store, "proj-effort", &fixture.dir.path)?;
+        seed_pi_models(&fixture)?;
+        let pi = HarnessId::parse("pi")?;
+        let lifecycle_lock = Arc::new(Mutex::new(()));
+        let effort_only = |effort| SelectionOverride {
+            harness: None,
+            model: None,
+            reasoning_effort: Some(effort),
+        };
+
+        let initial = create_project_conversation(
+            &fixture.store,
+            &fixture.harnesses,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id.clone(),
+            SelectionOverride {
+                harness: Some(pi.clone()),
+                model: Some(String::from("pi-pro")),
+                reasoning_effort: Some(ReasoningEffortLevel::High),
+            },
+        )
+        .await?;
+        assert!(initial.id > 0);
+
+        let compatible = create_project_conversation(
+            &fixture.store,
+            &fixture.harnesses,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id.clone(),
+            effort_only(ReasoningEffortLevel::High),
+        )
+        .await?;
+        assert_eq!(
+            active_conversation_config(
+                &fixture
+                    .store
+                    .list_blocks(ConversationId::new(compatible.id))?
+            ),
+            Some(crate::manager_catalog::ConversationConfig {
+                harness: pi.clone(),
+                model: String::from("pi-pro"),
+                reasoning_effort: ReasoningEffort::High,
+            })
+        );
+
+        let fallback = create_project_conversation(
+            &fixture.store,
+            &fixture.harnesses,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id.clone(),
+            effort_only(ReasoningEffortLevel::Low),
+        )
+        .await?;
+        assert_eq!(
+            active_conversation_config(
+                &fixture
+                    .store
+                    .list_blocks(ConversationId::new(fallback.id))?
+            ),
+            Some(crate::manager_catalog::ConversationConfig {
+                harness: pi,
+                model: String::from("pi-default"),
+                reasoning_effort: ReasoningEffort::Low,
+            })
+        );
+
+        let unsupported = create_project_conversation(
+            &fixture.store,
+            &fixture.harnesses,
+            &lifecycle_lock,
+            &fixture.bus,
+            project_id,
+            effort_only(ReasoningEffortLevel::Maximum),
+        )
+        .await;
+        assert!(matches!(
+            unsupported,
+            Err(ManagerApiError::InvalidSelection(
+                CatalogSelectionError::UnsupportedReasoningEffort
+            ))
+        ));
 
         fixture.finish().await;
         Ok(())

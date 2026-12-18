@@ -305,3 +305,67 @@ fn formats_concise_markdown_notification() {
     assert!(multi.contains("2 changes, cursor #13"));
     assert!(multi.contains("[#13] Answered request on #10 (by User)"));
 }
+
+#[test]
+fn attenuated_project_manager_subagent_enforces_allowed_tracks_and_scoped_task()
+-> Result<(), crate::subagent::SubagentAttenuationError> {
+    use std::collections::BTreeSet;
+
+    use crate::subagent::{SubagentAttenuation, SubagentId};
+
+    let pm = principal_for(
+        "proj-1",
+        McpRole::ProjectManager,
+        McpSubject::ManagerConversation(ConversationId::new(1)),
+    );
+    let manual_only_sub = pm.attenuate_for_subagent(
+        String::from("jti-sub-track"),
+        SubagentId::new(10),
+        "ManualAnalyst",
+        &SubagentAttenuation {
+            allowed_tracks: Some(BTreeSet::from([TaskTrack::Manual])),
+            ..SubagentAttenuation::default()
+        },
+    )?;
+    let task_scoped_sub = pm.attenuate_for_subagent(
+        String::from("jti-sub-task"),
+        SubagentId::new(11),
+        "TaskAnalyst",
+        &SubagentAttenuation {
+            allowed_tracks: Some(BTreeSet::from([TaskTrack::Manual])),
+            scoped_task_id: Some(TaskId::new(10)),
+            ..SubagentAttenuation::default()
+        },
+    )?;
+
+    let manual_task_10 = sample_event("proj-1", Some(10), None, Some(TaskTrack::Manual), None);
+    let manual_subtask_of_10 =
+        sample_event("proj-1", Some(15), Some(10), Some(TaskTrack::Manual), None);
+    let manual_other_task = sample_event("proj-1", Some(20), None, Some(TaskTrack::Manual), None);
+    let orchestrated_task_10 = sample_event(
+        "proj-1",
+        Some(10),
+        None,
+        Some(TaskTrack::Orchestrated),
+        None,
+    );
+    let mut milestone = sample_event("proj-1", None, None, None, None);
+    milestone.milestone_id = Some(MilestoneId::new(4));
+    milestone.kind = BoardEventKind::MilestoneUpdated;
+
+    assert!(manual_task_10.is_relevant_to(&pm, None, false));
+    assert!(orchestrated_task_10.is_relevant_to(&pm, None, false));
+    assert!(milestone.is_relevant_to(&pm, None, false));
+
+    assert!(manual_task_10.is_relevant_to(&manual_only_sub, None, false));
+    assert!(manual_other_task.is_relevant_to(&manual_only_sub, None, false));
+    assert!(!orchestrated_task_10.is_relevant_to(&manual_only_sub, None, false));
+    assert!(milestone.is_relevant_to(&manual_only_sub, None, false));
+
+    assert!(manual_task_10.is_relevant_to(&task_scoped_sub, None, false));
+    assert!(manual_subtask_of_10.is_relevant_to(&task_scoped_sub, None, false));
+    assert!(!manual_other_task.is_relevant_to(&task_scoped_sub, None, false));
+    assert!(!orchestrated_task_10.is_relevant_to(&task_scoped_sub, None, false));
+    assert!(!milestone.is_relevant_to(&task_scoped_sub, None, false));
+    Ok(())
+}

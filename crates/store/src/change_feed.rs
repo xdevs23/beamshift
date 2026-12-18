@@ -44,9 +44,11 @@ impl TableChange {
             | "task_requests"
             | "board_events" => Some(ChangeTopic::Board),
             "host_command_requests" => Some(ChangeTopic::Hostdo),
-            "conversations" | "blocks" | "conversation_blocks" | "standing_grants" => {
-                Some(ChangeTopic::Ledger)
-            }
+            "conversations"
+            | "blocks"
+            | "conversation_blocks"
+            | "standing_grants"
+            | "subagents" => Some(ChangeTopic::Ledger),
             "manager_catalog_models" | "manager_catalog_model_efforts" | "harness_consent" => {
                 Some(ChangeTopic::Catalog)
             }

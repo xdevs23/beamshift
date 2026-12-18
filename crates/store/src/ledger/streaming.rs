@@ -140,6 +140,46 @@ pub fn clear_tails(
     Ok(())
 }
 
+pub fn clear_tails_for_owner(
+    connection: &Connection,
+    owner_conversation_id: ConversationId,
+) -> Result<(), StoreError> {
+    let id = owner_conversation_id.as_i64();
+    let text_deleted = execute(
+        connection,
+        "clear owned subagent streaming text tails",
+        "DELETE FROM block_streaming_text
+         WHERE conversation_id IN (
+             SELECT id FROM conversations WHERE owner_conversation_id = ?1
+         );",
+        params![id],
+    )?;
+    let thinking_deleted = execute(
+        connection,
+        "clear owned subagent streaming thinking tails",
+        "DELETE FROM block_streaming_thinking
+         WHERE conversation_id IN (
+             SELECT id FROM conversations WHERE owner_conversation_id = ?1
+         );",
+        params![id],
+    )?;
+    let tool_deleted = execute(
+        connection,
+        "clear owned subagent streaming tool call tails",
+        "DELETE FROM block_streaming_tool_call
+         WHERE conversation_id IN (
+             SELECT id FROM conversations WHERE owner_conversation_id = ?1
+         );",
+        params![id],
+    )?;
+    debug!(
+        owner_conversation_id = id,
+        deleted = text_deleted + thinking_deleted + tool_deleted,
+        "cleared owned subagent streaming tails"
+    );
+    Ok(())
+}
+
 pub fn clear_all_tails(connection: &Connection) -> Result<(), StoreError> {
     let text_deleted = execute(
         connection,

@@ -70,6 +70,7 @@ fn sample_claims(iss: &str) -> JwtClaims {
                 .collect(),
         ),
         task_id: None,
+        subagent_depth: 0,
         iat: 1_700_000_000,
     }
 }
@@ -489,6 +490,7 @@ fn stale_write_seq_does_not_clobber_newer_session_registration() {
             subject: McpSubject::Vm(vm_id.to_owned()),
             role: McpRole::ManualSession,
             scoped_task_id: None,
+            subagent_depth: 0,
             project_id: project_id.clone(),
             write_seq: 10,
         },
@@ -501,6 +503,7 @@ fn stale_write_seq_does_not_clobber_newer_session_registration() {
             subject: McpSubject::Vm(vm_id.to_owned()),
             role: McpRole::ManualSession,
             scoped_task_id: None,
+            subagent_depth: 0,
             project_id: project_id.clone(),
             write_seq: 4,
         },
@@ -520,6 +523,7 @@ fn stale_write_seq_does_not_clobber_newer_session_registration() {
             subject: McpSubject::ManagerConversation(conv_id),
             role: McpRole::ProjectManager,
             scoped_task_id: None,
+            subagent_depth: 0,
             project_id: project_id.clone(),
             write_seq: 12,
         },
@@ -531,6 +535,7 @@ fn stale_write_seq_does_not_clobber_newer_session_registration() {
             subject: McpSubject::ManagerConversation(conv_id),
             role: McpRole::ProjectManager,
             scoped_task_id: None,
+            subagent_depth: 0,
             project_id,
             write_seq: 9,
         },
@@ -540,4 +545,744 @@ fn stale_write_seq_does_not_clobber_newer_session_registration() {
         Some("mgr-newer")
     );
     assert!(!registry.by_jti.contains_key("mgr-stale"));
+}
+
+#[derive(Debug)]
+enum SubagentAuthTestError {
+    Io(std::io::Error),
+    Json(serde_json::Error),
+    Jwt(jsonwebtoken::errors::Error),
+    Credentials(crate::guest_credentials::GuestCredentialsError),
+    Auth(McpAuthError),
+}
+
+impl std::fmt::Display for SubagentAuthTestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => err.fmt(formatter),
+            Self::Json(err) => err.fmt(formatter),
+            Self::Jwt(err) => err.fmt(formatter),
+            Self::Credentials(err) => err.fmt(formatter),
+            Self::Auth(err) => err.fmt(formatter),
+        }
+    }
+}
+
+impl Error for SubagentAuthTestError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(source) => Some(source),
+            Self::Json(source) => Some(source),
+            Self::Jwt(source) => Some(source),
+            Self::Credentials(source) => Some(source),
+            Self::Auth(source) => Some(source),
+        }
+    }
+}
+
+impl From<std::io::Error> for SubagentAuthTestError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<serde_json::Error> for SubagentAuthTestError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
+}
+
+impl From<jsonwebtoken::errors::Error> for SubagentAuthTestError {
+    fn from(error: jsonwebtoken::errors::Error) -> Self {
+        Self::Jwt(error)
+    }
+}
+
+impl From<crate::guest_credentials::GuestCredentialsError> for SubagentAuthTestError {
+    fn from(error: crate::guest_credentials::GuestCredentialsError) -> Self {
+        Self::Credentials(error)
+    }
+}
+
+impl From<McpAuthError> for SubagentAuthTestError {
+    fn from(error: McpAuthError) -> Self {
+        Self::Auth(error)
+    }
+}
+
+#[tokio::test]
+async fn subagent_provision_authenticates_attenuated_principal_and_rejects_escalation()
+-> Result<(), SubagentAuthTestError> {
+    use std::collections::BTreeSet;
+
+    use beamshift_core::board::TaskTrack;
+    use beamshift_core::mcp_auth::{McpPermission, SubagentMcpBroker, SubagentTokenRequest};
+    use beamshift_core::subagent::{SubagentAttenuation, SubagentAttenuationError, SubagentId};
+
+    let temp = TempDirGuard::new("beamshift-mcp-subagent-attenuate")?;
+    let credentials = GuestCredentials::start(temp.path.join("guest-credentials")).await?;
+    let broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        test_signing_key(0x66),
+        credentials.handle(),
+    );
+
+    let project_id = ProjectId::new("proj-sub-auth");
+    let parent_conv = ConversationId::new(101);
+    let subagent_dir = temp.path.join("session-101-mcp");
+
+    let parent_file = broker
+        .provision_manager_conversation(parent_conv, &project_id)
+        .await?;
+    let parent_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&parent_file)?)?;
+    let parent_principal = broker.authenticate(&parent_cfg.token)?;
+
+    let escalation = broker
+        .provision_subagent_in_dir(
+            &SubagentTokenRequest {
+                parent: parent_principal.clone(),
+                parent_conversation_id: parent_conv,
+                subagent_id: SubagentId::new(999),
+                author_label: String::from("Escalated"),
+                attenuation: SubagentAttenuation {
+                    allowed_permissions: Some(BTreeSet::from([McpPermission::BoardEvidenceWrite])),
+                    ..SubagentAttenuation::default()
+                },
+            },
+            &subagent_dir,
+        )
+        .await;
+    assert!(matches!(
+        escalation,
+        Err(McpAuthError::Attenuation(
+            SubagentAttenuationError::PermissionEscalation(McpPermission::BoardEvidenceWrite)
+        ))
+    ));
+    assert!(!subagent_dir.join("subagent-999.json").exists());
+
+    let sub1_id = SubagentId::new(11);
+    let sub1_file = broker
+        .provision_subagent_in_dir(
+            &SubagentTokenRequest {
+                parent: parent_principal,
+                parent_conversation_id: parent_conv,
+                subagent_id: sub1_id,
+                author_label: String::from("Researcher"),
+                attenuation: SubagentAttenuation {
+                    allowed_permissions: Some(BTreeSet::from([
+                        McpPermission::BoardTasksRead,
+                        McpPermission::SubagentsManage,
+                    ])),
+                    allow_nested_subagents: true,
+                    allowed_tracks: Some(BTreeSet::from([TaskTrack::Manual])),
+                    allowed_target_statuses: Some(BTreeSet::from([TaskStatus::InReview])),
+                    allowed_subtask_target_statuses: Some(BTreeSet::from([TaskStatus::Done])),
+                    scoped_task_id: Some(TaskId::new(174)),
+                },
+            },
+            &subagent_dir,
+        )
+        .await?;
+    let sub1_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&sub1_file)?)?;
+    assert_eq!(sub1_cfg.notify_enabled, Some(false));
+
+    let sub1_principal = broker.authenticate(&sub1_cfg.token)?;
+    assert_eq!(sub1_principal.sub, McpSubject::Subagent(sub1_id));
+    assert_eq!(sub1_principal.project_id, project_id);
+    assert_eq!(sub1_principal.subagent_depth, 1);
+    assert_eq!(sub1_principal.scoped_task_id, Some(TaskId::new(174)));
+    assert_eq!(
+        sub1_principal.permissions,
+        BTreeSet::from([
+            McpPermission::BoardTasksRead,
+            McpPermission::SubagentsManage,
+            McpPermission::SubagentSubmitResult,
+        ])
+    );
+    assert!(!sub1_principal.has_permission(McpPermission::BoardTasksCreate));
+    assert!(!sub1_principal.has_permission(McpPermission::SchedulesManageOwn));
+    assert_eq!(
+        sub1_principal.allowed_tracks,
+        BTreeSet::from([TaskTrack::Manual])
+    );
+    assert_eq!(
+        sub1_principal.allowed_target_statuses,
+        BTreeSet::from([TaskStatus::InReview])
+    );
+    assert_eq!(
+        sub1_principal.allowed_subtask_target_statuses,
+        BTreeSet::from([TaskStatus::Done])
+    );
+
+    broker.revoke_manager_conversation(parent_conv).await;
+    credentials.shutdown().await;
+    Ok(())
+}
+
+async fn provision_manager_config(
+    broker: &McpTokenBroker,
+    conv_id: ConversationId,
+    project_id: &ProjectId,
+) -> Result<(PathBuf, McpBridgeConfig, McpPrincipal), SubagentAuthTestError> {
+    let path = broker
+        .provision_manager_conversation(conv_id, project_id)
+        .await?;
+    let cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&path)?)?;
+    let principal = broker.authenticate(&cfg.token)?;
+    Ok((path, cfg, principal))
+}
+
+async fn provision_subagent_config(
+    broker: &McpTokenBroker,
+    request: &beamshift_core::mcp_auth::SubagentTokenRequest,
+    dir: &std::path::Path,
+) -> Result<(PathBuf, McpBridgeConfig), SubagentAuthTestError> {
+    use beamshift_core::mcp_auth::SubagentMcpBroker;
+
+    let path = broker.provision_subagent_in_dir(request, dir).await?;
+    let cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&path)?)?;
+    Ok((path, cfg))
+}
+
+#[tokio::test]
+async fn subagent_revocation_and_parent_manager_cascade() -> Result<(), SubagentAuthTestError> {
+    use beamshift_core::mcp_auth::{McpPermission, SubagentMcpBroker, SubagentTokenRequest};
+    use beamshift_core::subagent::{SubagentAttenuation, SubagentId};
+
+    let temp = TempDirGuard::new("beamshift-mcp-subagent-revoke")?;
+    let credentials = GuestCredentials::start(temp.path.join("guest-credentials")).await?;
+    let broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        test_signing_key(0x67),
+        credentials.handle(),
+    );
+
+    let project_id = ProjectId::new("proj-sub-revoke");
+    let parent_conv = ConversationId::new(101);
+    let other_conv = ConversationId::new(202);
+    let subagent_dir = temp.path.join("session-101-mcp");
+    let other_dir = temp.path.join("session-202-mcp");
+
+    let (parent_file, parent_cfg, parent_principal) =
+        provision_manager_config(&broker, parent_conv, &project_id).await?;
+    let (other_file, other_cfg, other_principal) =
+        provision_manager_config(&broker, other_conv, &project_id).await?;
+
+    let (sub1_file, sub1_cfg) = provision_subagent_config(
+        &broker,
+        &SubagentTokenRequest {
+            parent: parent_principal.clone(),
+            parent_conversation_id: parent_conv,
+            subagent_id: SubagentId::new(11),
+            author_label: String::from("Lead"),
+            attenuation: SubagentAttenuation {
+                allow_nested_subagents: true,
+                ..SubagentAttenuation::default()
+            },
+        },
+        &subagent_dir,
+    )
+    .await?;
+    let sub1_principal = broker.authenticate(&sub1_cfg.token)?;
+    assert_eq!(sub1_principal.subagent_depth, 1);
+
+    let (sub2_file, sub2_cfg) = provision_subagent_config(
+        &broker,
+        &SubagentTokenRequest {
+            parent: sub1_principal,
+            parent_conversation_id: parent_conv,
+            subagent_id: SubagentId::new(12),
+            author_label: String::from("Leaf"),
+            attenuation: SubagentAttenuation::default(),
+        },
+        &subagent_dir,
+    )
+    .await?;
+    let sub2_principal = broker.authenticate(&sub2_cfg.token)?;
+    assert_eq!(sub2_principal.subagent_depth, 2);
+    assert!(!sub2_principal.has_permission(McpPermission::SubagentsManage));
+    assert!(sub2_principal.has_permission(McpPermission::SubagentSubmitResult));
+
+    let sub3_id = SubagentId::new(13);
+    let (sub3_file, sub3_cfg) = provision_subagent_config(
+        &broker,
+        &SubagentTokenRequest {
+            parent: parent_principal,
+            parent_conversation_id: parent_conv,
+            subagent_id: sub3_id,
+            author_label: String::from("ShortLived"),
+            attenuation: SubagentAttenuation::default(),
+        },
+        &subagent_dir,
+    )
+    .await?;
+    let (other_sub_file, other_sub_cfg) = provision_subagent_config(
+        &broker,
+        &SubagentTokenRequest {
+            parent: other_principal,
+            parent_conversation_id: other_conv,
+            subagent_id: SubagentId::new(21),
+            author_label: String::from("OtherConvWorker"),
+            attenuation: SubagentAttenuation::default(),
+        },
+        &other_dir,
+    )
+    .await?;
+
+    broker.revoke_subagent(sub3_id).await;
+    assert!(!sub3_file.exists());
+    assert!(matches!(
+        broker.authenticate(&sub3_cfg.token),
+        Err(McpAuthError::Revoked)
+    ));
+    assert!(broker.authenticate(&sub1_cfg.token).is_ok());
+
+    broker.revoke_manager_conversation(parent_conv).await;
+    assert!(!parent_file.exists() && !sub1_file.exists() && !sub2_file.exists());
+    for token in [&parent_cfg.token, &sub1_cfg.token, &sub2_cfg.token] {
+        assert!(matches!(
+            broker.authenticate(token),
+            Err(McpAuthError::Revoked)
+        ));
+    }
+
+    assert!(other_file.exists() && other_sub_file.exists());
+    assert!(broker.authenticate(&other_cfg.token).is_ok());
+    assert!(broker.authenticate(&other_sub_cfg.token).is_ok());
+
+    broker.revoke_manager_conversation(other_conv).await;
+    credentials.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn verify_jwt_rejects_forged_subagent_submit_result_and_subagent_escalations()
+-> Result<(), SubagentAuthTestError> {
+    let key = test_signing_key(0x88);
+
+    let mut non_subagent_submit = sample_claims(JWT_ISSUER);
+    non_subagent_submit
+        .perms
+        .push(String::from("subagents:submit_result"));
+    let forged_non_subagent = encode(
+        &Header::new(Algorithm::HS256),
+        &non_subagent_submit,
+        &EncodingKey::from_secret(&key.0),
+    )?;
+    assert!(matches!(
+        verify_jwt(&key, &forged_non_subagent),
+        Err(McpAuthError::InvalidClaims)
+    ));
+
+    let subagent_with_schedules = JwtClaims {
+        iss: String::from(JWT_ISSUER),
+        jti: String::from("jti-sub-sched"),
+        sub: String::from("subagent:5"),
+        project_id: String::from("proj-1"),
+        role: String::from("project_manager"),
+        author_label: String::from("Sub"),
+        perms: vec![
+            String::from("schedules:manage_own"),
+            String::from("subagents:submit_result"),
+        ],
+        tracks: vec![String::from("manual")],
+        target_statuses: vec![String::from("in_review")],
+        subtask_target_statuses: Some(vec![String::from("done")]),
+        task_id: None,
+        subagent_depth: 1,
+        iat: 1_700_000_000,
+    };
+    let token_with_schedules = encode(
+        &Header::new(Algorithm::HS256),
+        &subagent_with_schedules,
+        &EncodingKey::from_secret(&key.0),
+    )?;
+    assert!(matches!(
+        verify_jwt(&key, &token_with_schedules),
+        Err(McpAuthError::InvalidClaims)
+    ));
+
+    let subagent_missing_subtask_statuses = JwtClaims {
+        iss: String::from(JWT_ISSUER),
+        jti: String::from("jti-sub-missing"),
+        sub: String::from("subagent:6"),
+        project_id: String::from("proj-1"),
+        role: String::from("project_manager"),
+        author_label: String::from("Sub"),
+        perms: vec![String::from("subagents:submit_result")],
+        tracks: vec![String::from("manual")],
+        target_statuses: vec![String::from("in_review")],
+        subtask_target_statuses: None,
+        task_id: None,
+        subagent_depth: 1,
+        iat: 1_700_000_000,
+    };
+    let token_missing_subtask = encode(
+        &Header::new(Algorithm::HS256),
+        &subagent_missing_subtask_statuses,
+        &EncodingKey::from_secret(&key.0),
+    )?;
+    assert!(matches!(
+        verify_jwt(&key, &token_missing_subtask),
+        Err(McpAuthError::InvalidClaims)
+    ));
+
+    let subagent_outside_role = JwtClaims {
+        iss: String::from(JWT_ISSUER),
+        jti: String::from("jti-sub-role"),
+        sub: String::from("subagent:7"),
+        project_id: String::from("proj-1"),
+        role: String::from("project_manager"),
+        author_label: String::from("Sub"),
+        perms: vec![
+            String::from("board:evidence:write"),
+            String::from("subagents:submit_result"),
+        ],
+        tracks: vec![String::from("manual")],
+        target_statuses: vec![String::from("in_review")],
+        subtask_target_statuses: Some(vec![String::from("done")]),
+        task_id: None,
+        subagent_depth: 1,
+        iat: 1_700_000_000,
+    };
+    let token_outside_role = encode(
+        &Header::new(Algorithm::HS256),
+        &subagent_outside_role,
+        &EncodingKey::from_secret(&key.0),
+    )?;
+    assert!(matches!(
+        verify_jwt(&key, &token_outside_role),
+        Err(McpAuthError::InvalidClaims)
+    ));
+    Ok(())
+}
+
+fn subagent_claims(jti: &str, sub: &str, perms: Vec<&str>, subagent_depth: u32) -> JwtClaims {
+    JwtClaims {
+        iss: String::from(JWT_ISSUER),
+        jti: jti.to_owned(),
+        sub: sub.to_owned(),
+        project_id: String::from("proj-1"),
+        role: String::from("project_manager"),
+        author_label: String::from("Sub"),
+        perms: perms.into_iter().map(str::to_owned).collect(),
+        tracks: vec![String::from("manual")],
+        target_statuses: vec![String::from("in_review")],
+        subtask_target_statuses: Some(vec![String::from("done")]),
+        task_id: None,
+        subagent_depth,
+        iat: 1_700_000_000,
+    }
+}
+
+#[test]
+fn verify_jwt_enforces_subagent_depth_bounds_and_manage_cap() -> Result<(), SubagentAuthTestError> {
+    let key = test_signing_key(0x89);
+    let mut non_subagent_nonzero_depth = sample_claims(JWT_ISSUER);
+    non_subagent_nonzero_depth.subagent_depth = 1;
+
+    let cases = [
+        non_subagent_nonzero_depth,
+        subagent_claims(
+            "jti-sub-zero",
+            "subagent:8",
+            vec!["subagents:submit_result"],
+            0,
+        ),
+        subagent_claims(
+            "jti-sub-deep",
+            "subagent:9",
+            vec!["subagents:submit_result"],
+            beamshift_core::subagent::MAX_SUBAGENT_DEPTH + 1,
+        ),
+        subagent_claims(
+            "jti-sub-max-manage",
+            "subagent:10",
+            vec!["subagents:manage", "subagents:submit_result"],
+            beamshift_core::subagent::MAX_SUBAGENT_DEPTH,
+        ),
+    ];
+    for claims in &cases {
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            claims,
+            &EncodingKey::from_secret(&key.0),
+        )?;
+        assert!(matches!(
+            verify_jwt(&key, &token),
+            Err(McpAuthError::InvalidClaims)
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoking_depth_one_subagent_recursively_revokes_depth_two_child()
+-> Result<(), SubagentAuthTestError> {
+    use beamshift_core::mcp_auth::{SubagentMcpBroker, SubagentTokenRequest};
+    use beamshift_core::subagent::{SubagentAttenuation, SubagentId};
+
+    let temp = TempDirGuard::new("beamshift-mcp-subagent-recursive-revoke")?;
+    let credentials = GuestCredentials::start(temp.path.join("guest-credentials")).await?;
+    let broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        test_signing_key(0x68),
+        credentials.handle(),
+    );
+
+    let project_id = ProjectId::new("proj-sub-recursive");
+    let parent_conv = ConversationId::new(301);
+    let subagent_dir = temp.path.join("session-301-mcp");
+
+    let (_, parent_cfg, parent_principal) =
+        provision_manager_config(&broker, parent_conv, &project_id).await?;
+    let sub1_id = SubagentId::new(31);
+    let (sub1_file, sub1_cfg) = provision_subagent_config(
+        &broker,
+        &SubagentTokenRequest {
+            parent: parent_principal.clone(),
+            parent_conversation_id: parent_conv,
+            subagent_id: sub1_id,
+            author_label: String::from("Depth1"),
+            attenuation: SubagentAttenuation {
+                allow_nested_subagents: true,
+                ..SubagentAttenuation::default()
+            },
+        },
+        &subagent_dir,
+    )
+    .await?;
+    let sub1_principal = broker.authenticate(&sub1_cfg.token)?;
+
+    let (sub2_file, sub2_cfg) = provision_subagent_config(
+        &broker,
+        &SubagentTokenRequest {
+            parent: sub1_principal,
+            parent_conversation_id: parent_conv,
+            subagent_id: SubagentId::new(32),
+            author_label: String::from("Depth2"),
+            attenuation: SubagentAttenuation::default(),
+        },
+        &subagent_dir,
+    )
+    .await?;
+    let (sibling_file, sibling_cfg) = provision_subagent_config(
+        &broker,
+        &SubagentTokenRequest {
+            parent: parent_principal,
+            parent_conversation_id: parent_conv,
+            subagent_id: SubagentId::new(33),
+            author_label: String::from("Sibling"),
+            attenuation: SubagentAttenuation::default(),
+        },
+        &subagent_dir,
+    )
+    .await?;
+
+    broker.revoke_subagent(sub1_id).await;
+    assert!(!sub1_file.exists());
+    assert!(!sub2_file.exists());
+    assert!(matches!(
+        broker.authenticate(&sub1_cfg.token),
+        Err(McpAuthError::Revoked)
+    ));
+    assert!(matches!(
+        broker.authenticate(&sub2_cfg.token),
+        Err(McpAuthError::Revoked)
+    ));
+
+    assert!(sibling_file.exists());
+    assert!(broker.authenticate(&sibling_cfg.token).is_ok());
+    assert!(broker.authenticate(&parent_cfg.token).is_ok());
+
+    broker.revoke_manager_conversation(parent_conv).await;
+    credentials.shutdown().await;
+    Ok(())
+}
+
+fn default_subagent_request(
+    parent: McpPrincipal,
+    parent_conversation_id: ConversationId,
+    subagent_id: i64,
+    author_label: &str,
+) -> beamshift_core::mcp_auth::SubagentTokenRequest {
+    beamshift_core::mcp_auth::SubagentTokenRequest {
+        parent,
+        parent_conversation_id,
+        subagent_id: beamshift_core::subagent::SubagentId::new(subagent_id),
+        author_label: author_label.to_owned(),
+        attenuation: beamshift_core::subagent::SubagentAttenuation::default(),
+    }
+}
+
+#[tokio::test]
+async fn provision_subagent_rejects_revoked_parent_and_mismatched_parent_ownership()
+-> Result<(), SubagentAuthTestError> {
+    use beamshift_core::mcp_auth::{SubagentMcpBroker, SubagentTokenRequest};
+    use beamshift_core::subagent::{SubagentAttenuation, SubagentId};
+
+    let temp = TempDirGuard::new("beamshift-mcp-subagent-parent-check")?;
+    let credentials = GuestCredentials::start(temp.path.join("guest-credentials")).await?;
+    let broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        test_signing_key(0x69),
+        credentials.handle(),
+    );
+
+    let project_id = ProjectId::new("proj-sub-parent-check");
+    let conv_a = ConversationId::new(401);
+    let conv_b = ConversationId::new(402);
+    let subagent_dir = temp.path.join("session-401-mcp");
+
+    let (_, _, parent_a) = provision_manager_config(&broker, conv_a, &project_id).await?;
+    let (_, _, parent_b) = provision_manager_config(&broker, conv_b, &project_id).await?;
+    assert_eq!(parent_b.sub, McpSubject::ManagerConversation(conv_b));
+
+    let wrong_conv = broker
+        .provision_subagent_in_dir(
+            &default_subagent_request(parent_a.clone(), conv_b, 41, "WrongConv"),
+            &subagent_dir,
+        )
+        .await;
+    assert!(matches!(wrong_conv, Err(McpAuthError::InvalidClaims)));
+    assert!(!subagent_dir.join("subagent-41.json").exists());
+
+    let (_, sub1_cfg) = provision_subagent_config(
+        &broker,
+        &SubagentTokenRequest {
+            parent: parent_a.clone(),
+            parent_conversation_id: conv_a,
+            subagent_id: SubagentId::new(42),
+            author_label: String::from("LeadA"),
+            attenuation: SubagentAttenuation {
+                allow_nested_subagents: true,
+                ..SubagentAttenuation::default()
+            },
+        },
+        &subagent_dir,
+    )
+    .await?;
+    let sub1_principal = broker.authenticate(&sub1_cfg.token)?;
+    let wrong_sub_conv = broker
+        .provision_subagent_in_dir(
+            &default_subagent_request(sub1_principal, conv_b, 43, "WrongSubConv"),
+            &subagent_dir,
+        )
+        .await;
+    assert!(matches!(wrong_sub_conv, Err(McpAuthError::InvalidClaims)));
+    assert!(!subagent_dir.join("subagent-43.json").exists());
+
+    let tab_id = TabId::new("tab-not-manager");
+    let tab_file = broker
+        .provision_tab(
+            &tab_id,
+            &project_id,
+            McpTabScope::ManualSession,
+            String::from("manual"),
+        )
+        .await?;
+    let tab_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&tab_file)?)?;
+    let tab_principal = broker.authenticate(&tab_cfg.token)?;
+    let tab_parent = broker
+        .provision_subagent_in_dir(
+            &default_subagent_request(tab_principal, conv_a, 44, "TabParent"),
+            &subagent_dir,
+        )
+        .await;
+    assert!(matches!(tab_parent, Err(McpAuthError::InvalidClaims)));
+    assert!(!subagent_dir.join("subagent-44.json").exists());
+
+    broker.revoke_manager_conversation(conv_a).await;
+    let revoked_parent = broker
+        .provision_subagent_in_dir(
+            &default_subagent_request(parent_a, conv_a, 45, "AfterRevoke"),
+            &subagent_dir,
+        )
+        .await;
+    assert!(matches!(revoked_parent, Err(McpAuthError::Revoked)));
+    assert!(!subagent_dir.join("subagent-45.json").exists());
+
+    broker.release_tab(&tab_id).await;
+    broker.revoke_manager_conversation(conv_b).await;
+    credentials.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn provision_subagent_rejects_symlinked_config_dir_and_target_file()
+-> Result<(), SubagentAuthTestError> {
+    use std::os::unix::fs::symlink;
+
+    use beamshift_confined_fs::ConfinedPathError;
+    use beamshift_core::mcp_auth::{SubagentMcpBroker, SubagentTokenRequest};
+    use beamshift_core::subagent::{SubagentAttenuation, SubagentId};
+
+    let temp = TempDirGuard::new("beamshift-mcp-subagent-symlink")?;
+    let credentials = GuestCredentials::start(temp.path.join("guest-credentials")).await?;
+    let broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        test_signing_key(0x6A),
+        credentials.handle(),
+    );
+
+    let project_id = ProjectId::new("proj-sub-symlink");
+    let conv_id = ConversationId::new(501);
+    let (_, _, parent_principal) = provision_manager_config(&broker, conv_id, &project_id).await?;
+
+    let victim_dir = temp.path.join("victim-dir");
+    fs::create_dir_all(&victim_dir)?;
+    let symlink_dir = temp.path.join("symlink-config-dir");
+    symlink(&victim_dir, &symlink_dir)?;
+
+    let symlink_dir_outcome = broker
+        .provision_subagent_in_dir(
+            &SubagentTokenRequest {
+                parent: parent_principal.clone(),
+                parent_conversation_id: conv_id,
+                subagent_id: SubagentId::new(51),
+                author_label: String::from("SymlinkDir"),
+                attenuation: SubagentAttenuation::default(),
+            },
+            &symlink_dir,
+        )
+        .await;
+    assert!(matches!(
+        symlink_dir_outcome,
+        Err(McpAuthError::SubagentConfigDir {
+            source: ConfinedPathError::Symlink,
+            ..
+        })
+    ));
+    assert!(!victim_dir.join("subagent-51.json").exists());
+
+    let real_dir = temp.path.join("real-config-dir");
+    fs::create_dir_all(&real_dir)?;
+    let victim_file = temp.path.join("victim.txt");
+    fs::write(&victim_file, b"original")?;
+    symlink(&victim_file, real_dir.join("subagent-52.json"))?;
+
+    let symlink_target_outcome = broker
+        .provision_subagent_in_dir(
+            &SubagentTokenRequest {
+                parent: parent_principal,
+                parent_conversation_id: conv_id,
+                subagent_id: SubagentId::new(52),
+                author_label: String::from("SymlinkTarget"),
+                attenuation: SubagentAttenuation::default(),
+            },
+            &real_dir,
+        )
+        .await;
+    assert!(matches!(
+        symlink_target_outcome,
+        Err(McpAuthError::SubagentConfigTarget {
+            source: ConfinedPathError::Symlink,
+            ..
+        })
+    ));
+    assert_eq!(fs::read(&victim_file)?, b"original");
+
+    broker.revoke_manager_conversation(conv_id).await;
+    credentials.shutdown().await;
+    Ok(())
 }

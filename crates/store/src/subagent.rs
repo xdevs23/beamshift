@@ -1,0 +1,779 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod error;
+#[cfg(test)]
+mod tests;
+
+use std::str::FromStr;
+
+use beamshift_core::HarnessId;
+use beamshift_core::ledger::{ConversationId, ConversationKind, ReasoningEffort};
+use beamshift_core::project::ProjectId;
+use beamshift_core::subagent::{
+    NewSubagentRun, SubagentId, SubagentResult, SubagentRun, SubagentStatus, SubagentStore,
+    ValidatedNewSubagentRun, validate_error_message, validate_result_submission,
+};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+
+pub use error::SubagentStoreError;
+
+use crate::ledger::StoredSpelling;
+use crate::{SqliteStore, StoreError, unix_millis_now};
+
+const SUBAGENT_SELECT_COLUMNS: &str = "id, parent_conversation_id, parent_subagent_id, project_id,
+    ledger_conversation_id, role, task_prompt, workspace_subdir, harness, model, reasoning_effort,
+    status, depth, nudge_count, result_summary, result_content, result_submitted_at, error_message,
+    created_at, updated_at, finished_at";
+
+impl SubagentStore for SqliteStore {
+    type Error = StoreError;
+
+    fn create_subagent(&self, new_run: &NewSubagentRun) -> Result<SubagentRun, Self::Error> {
+        let validated = new_run.validate().map_err(SubagentStoreError::from)?;
+        let now = unix_millis_now()?;
+        self.transact(move |tx| insert_subagent(tx, &validated, now))
+    }
+
+    fn get_subagent(&self, id: SubagentId) -> Result<Option<SubagentRun>, Self::Error> {
+        self.with_connection(move |connection| query_subagent(connection, id))
+    }
+
+    fn list_subagents_for_conversation(
+        &self,
+        parent_conversation_id: ConversationId,
+    ) -> Result<Vec<SubagentRun>, Self::Error> {
+        self.with_connection(move |connection| {
+            query_subagent_list(
+                connection,
+                "list subagents for conversation",
+                &format!(
+                    "SELECT {SUBAGENT_SELECT_COLUMNS}
+                     FROM subagents
+                     WHERE parent_conversation_id = ?1
+                     ORDER BY id ASC;"
+                ),
+                params![parent_conversation_id.as_i64()],
+            )
+        })
+    }
+
+    fn list_running_subagents(&self) -> Result<Vec<SubagentRun>, Self::Error> {
+        self.with_connection(|connection| {
+            query_subagent_list(
+                connection,
+                "list running subagents",
+                &format!(
+                    "SELECT {SUBAGENT_SELECT_COLUMNS}
+                     FROM subagents
+                     WHERE status = ?1
+                     ORDER BY id ASC;"
+                ),
+                params![SubagentStatus::Running.as_str()],
+            )
+        })
+    }
+
+    fn increment_subagent_nudge(&self, id: SubagentId) -> Result<SubagentRun, Self::Error> {
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let updated = tx
+                .execute(
+                    "UPDATE subagents
+                     SET nudge_count = nudge_count + 1, updated_at = ?2
+                     WHERE id = ?1 AND status = ?3 AND nudge_count < ?4;",
+                    params![
+                        id.as_i64(),
+                        now,
+                        SubagentStatus::Running.as_str(),
+                        i64::from(u32::MAX)
+                    ],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "increment subagent nudge",
+                    source,
+                })?;
+            if updated == 0 {
+                return Err(diagnose_non_running_or_overflow(tx, id)?);
+            }
+            require_subagent_row(tx, id)
+        })
+    }
+
+    fn complete_subagent(
+        &self,
+        id: SubagentId,
+        summary: &str,
+        content: &str,
+    ) -> Result<SubagentRun, Self::Error> {
+        let (summary, content) =
+            validate_result_submission(summary, content).map_err(SubagentStoreError::from)?;
+        let summary = summary.to_owned();
+        let content = content.to_owned();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let updated = tx
+                .execute(
+                    "UPDATE subagents
+                     SET status = ?2,
+                         result_summary = ?3,
+                         result_content = ?4,
+                         result_submitted_at = ?5,
+                         updated_at = ?5,
+                         finished_at = ?5
+                     WHERE id = ?1 AND status = ?6;",
+                    params![
+                        id.as_i64(),
+                        SubagentStatus::Completed.as_str(),
+                        summary,
+                        content,
+                        now,
+                        SubagentStatus::Running.as_str()
+                    ],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "complete subagent",
+                    source,
+                })?;
+            if updated == 0 {
+                return Err(diagnose_non_running(tx, id)?);
+            }
+            require_subagent_row(tx, id)
+        })
+    }
+
+    fn fail_subagent(
+        &self,
+        id: SubagentId,
+        error_message: &str,
+    ) -> Result<SubagentRun, Self::Error> {
+        let error_message = validate_error_message(error_message)
+            .map_err(SubagentStoreError::from)?
+            .to_owned();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let updated = tx
+                .execute(
+                    "UPDATE subagents
+                     SET status = ?2,
+                         error_message = ?3,
+                         updated_at = ?4,
+                         finished_at = ?4
+                     WHERE id = ?1 AND status = ?5;",
+                    params![
+                        id.as_i64(),
+                        SubagentStatus::Failed.as_str(),
+                        error_message,
+                        now,
+                        SubagentStatus::Running.as_str()
+                    ],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "fail subagent",
+                    source,
+                })?;
+            if updated == 0 {
+                return Err(diagnose_non_running(tx, id)?);
+            }
+            require_subagent_row(tx, id)
+        })
+    }
+
+    fn stop_subagent(&self, id: SubagentId) -> Result<SubagentRun, Self::Error> {
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let updated = tx
+                .execute(
+                    "UPDATE subagents
+                     SET status = ?2,
+                         updated_at = ?3,
+                         finished_at = ?3
+                     WHERE id = ?1 AND status = ?4;",
+                    params![
+                        id.as_i64(),
+                        SubagentStatus::Stopped.as_str(),
+                        now,
+                        SubagentStatus::Running.as_str()
+                    ],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "stop subagent",
+                    source,
+                })?;
+            if updated == 0 {
+                return Err(diagnose_non_running(tx, id)?);
+            }
+            require_subagent_row(tx, id)
+        })
+    }
+
+    fn mark_running_subagents_failed_on_startup(
+        &self,
+        reason: &str,
+    ) -> Result<Vec<SubagentRun>, Self::Error> {
+        let reason = validate_error_message(reason)
+            .map_err(SubagentStoreError::from)?
+            .to_owned();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let running_ids = query_running_subagent_ids(tx)?;
+            if running_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let updated = tx
+                .execute(
+                    "UPDATE subagents
+                     SET status = ?1,
+                         error_message = ?2,
+                         updated_at = ?3,
+                         finished_at = ?3
+                     WHERE status = ?4;",
+                    params![
+                        SubagentStatus::Failed.as_str(),
+                        reason,
+                        now,
+                        SubagentStatus::Running.as_str()
+                    ],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "mark running subagents failed on startup",
+                    source,
+                })?;
+            if updated != running_ids.len() {
+                return Err(StoreError::UnexpectedRowCount {
+                    operation: "mark running subagents failed on startup",
+                    expected: running_ids.len(),
+                    actual: updated,
+                });
+            }
+            let mut failed = Vec::with_capacity(running_ids.len());
+            for id in running_ids {
+                failed.push(require_subagent_row(tx, id)?);
+            }
+            Ok(failed)
+        })
+    }
+}
+
+pub(crate) fn move_conversation_subagents(
+    tx: &Transaction<'_>,
+    conversation_id: ConversationId,
+    source_project_id: &ProjectId,
+    target_project_id: &ProjectId,
+    now: i64,
+) -> Result<usize, StoreError> {
+    let moved_subagents = tx
+        .execute(
+            "UPDATE subagents
+             SET project_id = ?1, updated_at = ?2
+             WHERE parent_conversation_id = ?3 AND project_id = ?4;",
+            params![
+                target_project_id.as_str(),
+                now,
+                conversation_id.as_i64(),
+                source_project_id.as_str()
+            ],
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "move conversation subagents to target project",
+            source,
+        })?;
+    let moved_ledgers = tx
+        .execute(
+            "UPDATE conversations
+             SET project_id = ?1,
+                 board_notifications_enabled = 0,
+                 board_notifications_cursor = 0
+             WHERE owner_conversation_id = ?2
+               AND project_id = ?3
+               AND conversation_kind = 'subagent';",
+            params![
+                target_project_id.as_str(),
+                conversation_id.as_i64(),
+                source_project_id.as_str()
+            ],
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "move subagent ledger conversations to target project",
+            source,
+        })?;
+    if moved_ledgers != moved_subagents {
+        return Err(StoreError::UnexpectedRowCount {
+            operation: "move subagent ledger conversations to target project",
+            expected: moved_subagents,
+            actual: moved_ledgers,
+        });
+    }
+    Ok(moved_subagents)
+}
+
+fn insert_subagent_ledger_conversation(
+    tx: &Transaction<'_>,
+    project_id: &ProjectId,
+    parent_conversation_id: ConversationId,
+    now: i64,
+) -> Result<ConversationId, StoreError> {
+    let inserted = tx
+        .execute(
+            "INSERT INTO conversations (
+                project_id,
+                parent_id,
+                inherited_block_count,
+                last_processed_block_id,
+                created_at,
+                board_notifications_enabled,
+                board_notifications_cursor,
+                conversation_kind,
+                owner_conversation_id
+            ) VALUES (?1, NULL, 0, 0, ?2, 0, 0, 'subagent', ?3);",
+            params![project_id.as_str(), now, parent_conversation_id.as_i64()],
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "insert subagent ledger conversation",
+            source,
+        })?;
+    verify_single_row("insert subagent ledger conversation", inserted)?;
+    Ok(ConversationId::new(tx.last_insert_rowid()))
+}
+
+fn insert_subagent(
+    tx: &Transaction<'_>,
+    run: &ValidatedNewSubagentRun,
+    now: i64,
+) -> Result<SubagentRun, StoreError> {
+    verify_parent_conversation(tx, run.parent_conversation_id, &run.project_id)?;
+    if let Some(parent_subagent_id) = run.parent_subagent_id {
+        verify_parent_subagent(
+            tx,
+            parent_subagent_id,
+            run.parent_conversation_id,
+            run.depth,
+        )?;
+    }
+
+    let ledger_conversation_id =
+        insert_subagent_ledger_conversation(tx, &run.project_id, run.parent_conversation_id, now)?;
+
+    let inserted_subagent = tx
+        .execute(
+            "INSERT INTO subagents (
+                parent_conversation_id,
+                parent_subagent_id,
+                project_id,
+                ledger_conversation_id,
+                role,
+                task_prompt,
+                workspace_subdir,
+                harness,
+                model,
+                reasoning_effort,
+                status,
+                depth,
+                nudge_count,
+                result_summary,
+                result_content,
+                result_submitted_at,
+                error_message,
+                created_at,
+                updated_at,
+                finished_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, 0, NULL, NULL, NULL, NULL, ?13, ?13, NULL
+            );",
+            params![
+                run.parent_conversation_id.as_i64(),
+                run.parent_subagent_id.map(SubagentId::as_i64),
+                run.project_id.as_str(),
+                ledger_conversation_id.as_i64(),
+                run.role.as_str(),
+                run.task_prompt.as_str(),
+                run.workspace_subdir.as_str(),
+                run.harness.as_str(),
+                run.model.as_str(),
+                run.reasoning_effort.spelling(),
+                SubagentStatus::Running.as_str(),
+                i64::from(run.depth),
+                now
+            ],
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "insert subagent",
+            source,
+        })?;
+    verify_single_row("insert subagent", inserted_subagent)?;
+    let id = SubagentId::new(tx.last_insert_rowid());
+
+    Ok(SubagentRun {
+        id,
+        parent_conversation_id: run.parent_conversation_id,
+        parent_subagent_id: run.parent_subagent_id,
+        project_id: run.project_id.clone(),
+        ledger_conversation_id,
+        role: run.role.clone(),
+        task_prompt: run.task_prompt.clone(),
+        workspace_subdir: run.workspace_subdir.clone(),
+        harness: run.harness.clone(),
+        model: run.model.clone(),
+        reasoning_effort: run.reasoning_effort,
+        status: SubagentStatus::Running,
+        depth: run.depth,
+        nudge_count: 0,
+        result: None,
+        error_message: None,
+        created_at: now,
+        updated_at: now,
+        finished_at: None,
+    })
+}
+
+fn verify_parent_conversation(
+    connection: &Connection,
+    parent_conversation_id: ConversationId,
+    expected_project_id: &ProjectId,
+) -> Result<(), StoreError> {
+    let row: Option<(String, String)> = connection
+        .query_row(
+            "SELECT project_id, conversation_kind
+             FROM conversations
+             WHERE id = ?1;",
+            params![parent_conversation_id.as_i64()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "verify subagent parent conversation",
+            source,
+        })?;
+    let Some((raw_project_id, raw_kind)) = row else {
+        return Err(SubagentStoreError::ParentConversationNotFound {
+            id: parent_conversation_id,
+        }
+        .into());
+    };
+    let kind = ConversationKind::parse_stored(&raw_kind)?;
+    if kind != ConversationKind::Manager {
+        return Err(SubagentStoreError::ParentConversationNotManager {
+            id: parent_conversation_id,
+        }
+        .into());
+    }
+    let actual_project_id = ProjectId::new(raw_project_id);
+    if actual_project_id != *expected_project_id {
+        return Err(SubagentStoreError::ParentConversationProjectMismatch {
+            conversation_id: parent_conversation_id,
+            expected_project_id: expected_project_id.clone(),
+            actual_project_id,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn verify_parent_subagent(
+    connection: &Connection,
+    parent_subagent_id: SubagentId,
+    expected_parent_conversation_id: ConversationId,
+    child_depth: u32,
+) -> Result<(), StoreError> {
+    let row: Option<(i64, i64, String)> = connection
+        .query_row(
+            "SELECT parent_conversation_id, depth, status
+             FROM subagents
+             WHERE id = ?1;",
+            params![parent_subagent_id.as_i64()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "verify parent subagent",
+            source,
+        })?;
+    let Some((raw_parent_conv_id, raw_parent_depth, raw_status)) = row else {
+        return Err(SubagentStoreError::ParentSubagentNotFound {
+            id: parent_subagent_id,
+        }
+        .into());
+    };
+    let status = SubagentStatus::from_str(&raw_status).map_err(|source| {
+        SubagentStoreError::InvalidStoredStatus {
+            id: parent_subagent_id,
+            source,
+        }
+    })?;
+    if status != SubagentStatus::Running {
+        return Err(SubagentStoreError::ParentSubagentNotRunning {
+            id: parent_subagent_id,
+            status,
+        }
+        .into());
+    }
+    let actual_parent_conversation_id = ConversationId::new(raw_parent_conv_id);
+    let actual_parent_depth = u32::try_from(raw_parent_depth).map_err(|source| {
+        SubagentStoreError::InvalidStoredCounter {
+            column: "depth",
+            id: parent_subagent_id,
+            raw: raw_parent_depth,
+            source,
+        }
+    })?;
+    if actual_parent_conversation_id != expected_parent_conversation_id
+        || actual_parent_depth.checked_add(1) != Some(child_depth)
+    {
+        return Err(SubagentStoreError::ParentSubagentMismatch {
+            parent_subagent_id,
+            expected_parent_conversation_id,
+            actual_parent_conversation_id,
+            expected_depth: child_depth,
+            actual_parent_depth,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn diagnose_non_running(connection: &Connection, id: SubagentId) -> Result<StoreError, StoreError> {
+    let raw_status: Option<String> = connection
+        .query_row(
+            "SELECT status FROM subagents WHERE id = ?1;",
+            params![id.as_i64()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "read subagent status after conditional update",
+            source,
+        })?;
+    let Some(raw_status) = raw_status else {
+        return Ok(SubagentStoreError::NotFound { id }.into());
+    };
+    let status = SubagentStatus::from_str(&raw_status)
+        .map_err(|source| SubagentStoreError::InvalidStoredStatus { id, source })?;
+    Ok(SubagentStoreError::AlreadyTerminal { id, status }.into())
+}
+
+fn diagnose_non_running_or_overflow(
+    connection: &Connection,
+    id: SubagentId,
+) -> Result<StoreError, StoreError> {
+    let row: Option<(String, i64)> = connection
+        .query_row(
+            "SELECT status, nudge_count FROM subagents WHERE id = ?1;",
+            params![id.as_i64()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "read subagent state after nudge update",
+            source,
+        })?;
+    let Some((raw_status, raw_nudge_count)) = row else {
+        return Ok(SubagentStoreError::NotFound { id }.into());
+    };
+    let status = SubagentStatus::from_str(&raw_status)
+        .map_err(|source| SubagentStoreError::InvalidStoredStatus { id, source })?;
+    if status.is_terminal() {
+        return Ok(SubagentStoreError::AlreadyTerminal { id, status }.into());
+    }
+    let current = u32::try_from(raw_nudge_count).map_err(|source| {
+        SubagentStoreError::InvalidStoredCounter {
+            column: "nudge_count",
+            id,
+            raw: raw_nudge_count,
+            source,
+        }
+    })?;
+    Ok(SubagentStoreError::NudgeCountOverflow { id, current }.into())
+}
+
+fn query_running_subagent_ids(connection: &Connection) -> Result<Vec<SubagentId>, StoreError> {
+    let mut statement = connection
+        .prepare("SELECT id FROM subagents WHERE status = ?1 ORDER BY id ASC;")
+        .map_err(|source| StoreError::Query {
+            operation: "prepare running subagent ids",
+            source,
+        })?;
+    let rows = statement
+        .query_map(params![SubagentStatus::Running.as_str()], |row| {
+            row.get::<_, i64>(0).map(SubagentId::new)
+        })
+        .map_err(|source| StoreError::Query {
+            operation: "query running subagent ids",
+            source,
+        })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|source| StoreError::Query {
+            operation: "read running subagent id",
+            source,
+        })
+}
+
+fn require_subagent_row(
+    connection: &Connection,
+    id: SubagentId,
+) -> Result<SubagentRun, StoreError> {
+    query_subagent(connection, id)?.ok_or_else(|| SubagentStoreError::NotFound { id }.into())
+}
+
+fn query_subagent(
+    connection: &Connection,
+    id: SubagentId,
+) -> Result<Option<SubagentRun>, StoreError> {
+    let sql = format!("SELECT {SUBAGENT_SELECT_COLUMNS} FROM subagents WHERE id = ?1;");
+    let raw = connection
+        .query_row(&sql, params![id.as_i64()], read_raw_subagent_row)
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "get subagent",
+            source,
+        })?;
+    raw.map(parse_raw_subagent).transpose()
+}
+
+fn query_subagent_list(
+    connection: &Connection,
+    operation: &'static str,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<SubagentRun>, StoreError> {
+    let mut statement = connection
+        .prepare(sql)
+        .map_err(|source| StoreError::Query { operation, source })?;
+    let rows = statement
+        .query_map(params, read_raw_subagent_row)
+        .map_err(|source| StoreError::Query { operation, source })?;
+    let mut runs = Vec::new();
+    for row in rows {
+        let raw = row.map_err(|source| StoreError::Query { operation, source })?;
+        runs.push(parse_raw_subagent(raw)?);
+    }
+    Ok(runs)
+}
+
+struct RawSubagentRow {
+    id: i64,
+    parent_conversation_id: i64,
+    parent_subagent_id: Option<i64>,
+    project_id: String,
+    ledger_conversation_id: i64,
+    role: String,
+    task_prompt: String,
+    workspace_subdir: String,
+    harness: String,
+    model: String,
+    reasoning_effort: String,
+    status: String,
+    depth: i64,
+    nudge_count: i64,
+    result_summary: Option<String>,
+    result_content: Option<String>,
+    result_submitted_at: Option<i64>,
+    error_message: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+    finished_at: Option<i64>,
+}
+
+fn read_raw_subagent_row(row: &Row<'_>) -> rusqlite::Result<RawSubagentRow> {
+    Ok(RawSubagentRow {
+        id: row.get(0)?,
+        parent_conversation_id: row.get(1)?,
+        parent_subagent_id: row.get(2)?,
+        project_id: row.get(3)?,
+        ledger_conversation_id: row.get(4)?,
+        role: row.get(5)?,
+        task_prompt: row.get(6)?,
+        workspace_subdir: row.get(7)?,
+        harness: row.get(8)?,
+        model: row.get(9)?,
+        reasoning_effort: row.get(10)?,
+        status: row.get(11)?,
+        depth: row.get(12)?,
+        nudge_count: row.get(13)?,
+        result_summary: row.get(14)?,
+        result_content: row.get(15)?,
+        result_submitted_at: row.get(16)?,
+        error_message: row.get(17)?,
+        created_at: row.get(18)?,
+        updated_at: row.get(19)?,
+        finished_at: row.get(20)?,
+    })
+}
+
+fn parse_raw_subagent(raw: RawSubagentRow) -> Result<SubagentRun, StoreError> {
+    let id = SubagentId::new(raw.id);
+    let status = SubagentStatus::from_str(&raw.status)
+        .map_err(|source| SubagentStoreError::InvalidStoredStatus { id, source })?;
+    let harness = HarnessId::from_str(&raw.harness)
+        .map_err(|source| SubagentStoreError::InvalidStoredHarnessId { id, source })?;
+    let reasoning_effort = ReasoningEffort::parse_stored(&raw.reasoning_effort)
+        .map_err(|source| SubagentStoreError::InvalidStoredReasoningEffort { id, source })?;
+    let depth =
+        u32::try_from(raw.depth).map_err(|source| SubagentStoreError::InvalidStoredCounter {
+            column: "depth",
+            id,
+            raw: raw.depth,
+            source,
+        })?;
+    let nudge_count = u32::try_from(raw.nudge_count).map_err(|source| {
+        SubagentStoreError::InvalidStoredCounter {
+            column: "nudge_count",
+            id,
+            raw: raw.nudge_count,
+            source,
+        }
+    })?;
+    let result = match (
+        status,
+        raw.result_summary,
+        raw.result_content,
+        raw.result_submitted_at,
+    ) {
+        (SubagentStatus::Completed, Some(summary), Some(content), Some(submitted_at)) => {
+            Some(SubagentResult {
+                summary,
+                content,
+                submitted_at,
+            })
+        }
+        (
+            SubagentStatus::Running | SubagentStatus::Failed | SubagentStatus::Stopped,
+            None,
+            None,
+            None,
+        ) => None,
+        _ => return Err(SubagentStoreError::InvalidStoredResultState { id, status }.into()),
+    };
+    Ok(SubagentRun {
+        id,
+        parent_conversation_id: ConversationId::new(raw.parent_conversation_id),
+        parent_subagent_id: raw.parent_subagent_id.map(SubagentId::new),
+        project_id: ProjectId::new(raw.project_id),
+        ledger_conversation_id: ConversationId::new(raw.ledger_conversation_id),
+        role: raw.role,
+        task_prompt: raw.task_prompt,
+        workspace_subdir: raw.workspace_subdir,
+        harness,
+        model: raw.model,
+        reasoning_effort,
+        status,
+        depth,
+        nudge_count,
+        result,
+        error_message: raw.error_message,
+        created_at: raw.created_at,
+        updated_at: raw.updated_at,
+        finished_at: raw.finished_at,
+    })
+}
+
+fn verify_single_row(operation: &'static str, affected: usize) -> Result<(), StoreError> {
+    if affected == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::UnexpectedRowCount {
+            operation,
+            expected: 1,
+            actual: affected,
+        })
+    }
+}

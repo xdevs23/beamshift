@@ -1069,7 +1069,7 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(27));
+    assert_eq!(status.schema_version, SchemaVersion::new(28));
     assert!(status.foreign_keys_enabled);
 
     let conv_id = ConversationId::new(7);
@@ -1193,7 +1193,7 @@ fn migration_26_upgrades_v25_db_and_scheduled_wake_preserves_history_on_schedule
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(27));
+    assert_eq!(status.schema_version, SchemaVersion::new(28));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v25");
@@ -1319,7 +1319,7 @@ fn migration_27_upgrades_v26_db_and_board_notification_block_round_trips_and_cas
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(27));
+    assert_eq!(status.schema_version, SchemaVersion::new(28));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v26");

@@ -106,6 +106,7 @@ impl SchedulesApiError {
             | StoreError::RandomSource { .. }
             | StoreError::Writer(_)
             | StoreError::Catalog(_)
+            | StoreError::Subagent(_)
             | StoreError::Ledger(
                 LedgerError::InvalidStoredValue { .. }
                 | LedgerError::InvalidRenderVersion { .. }

@@ -218,6 +218,18 @@ impl BoardEvent {
     }
 
     #[must_use]
+    fn matches_allowed_tracks(&self, principal: &McpPrincipal) -> bool {
+        if self.track.is_none() && self.previous_track.is_none() {
+            return true;
+        }
+        self.track
+            .is_some_and(|track| principal.allows_track(track))
+            || self
+                .previous_track
+                .is_some_and(|track| principal.allows_track(track))
+    }
+
+    #[must_use]
     pub fn is_relevant_to(
         &self,
         principal: &McpPrincipal,
@@ -240,12 +252,18 @@ impl BoardEvent {
         {
             return false;
         }
+        if let Some(scoped_tid) = principal.scoped_task_id
+            && !self.matches_task(scoped_tid)
+        {
+            return false;
+        }
+        if !self.matches_allowed_tracks(principal) {
+            return false;
+        }
         match principal.role {
             McpRole::ProjectManager => true,
             McpRole::ManualSession => self.matches_manual_session(),
-            McpRole::OrchestratedAgent => principal
-                .scoped_task_id
-                .is_some_and(|tid| self.matches_task(tid)),
+            McpRole::OrchestratedAgent => principal.scoped_task_id.is_some(),
         }
     }
 }

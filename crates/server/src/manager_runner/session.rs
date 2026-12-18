@@ -1264,6 +1264,7 @@ mod tests {
             conversation: Conversation {
                 id: ConversationId::new(2),
                 project_id: ProjectId::new("proj-fork"),
+                kind: beamshift_core::ledger::ConversationKind::Manager,
                 parent_id: Some(ConversationId::new(1)),
                 inherited_block_count: 2,
                 last_processed_block_id: 2,

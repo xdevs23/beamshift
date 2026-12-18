@@ -882,4 +882,86 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(28),
+        name: "create_subagents_tables",
+        sql: "ALTER TABLE conversations ADD COLUMN conversation_kind TEXT NOT NULL DEFAULT 'manager' CHECK (conversation_kind IN ('manager', 'subagent'));
+        ALTER TABLE conversations ADD COLUMN owner_conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE;
+        CREATE INDEX idx_conversations_owner
+            ON conversations(owner_conversation_id)
+            WHERE owner_conversation_id IS NOT NULL;
+        CREATE TRIGGER conversations_kind_owner_insert
+        BEFORE INSERT ON conversations
+        WHEN NOT (
+            (NEW.conversation_kind = 'manager' AND NEW.owner_conversation_id IS NULL)
+            OR (NEW.conversation_kind = 'subagent' AND NEW.owner_conversation_id IS NOT NULL)
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'invalid conversation_kind and owner_conversation_id combination');
+        END;
+        CREATE TRIGGER conversations_kind_owner_update
+        BEFORE UPDATE ON conversations
+        WHEN NOT (
+            (NEW.conversation_kind = 'manager' AND NEW.owner_conversation_id IS NULL)
+            OR (NEW.conversation_kind = 'subagent' AND NEW.owner_conversation_id IS NOT NULL)
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'invalid conversation_kind and owner_conversation_id combination');
+        END;
+        CREATE TABLE subagents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            parent_conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            parent_subagent_id INTEGER REFERENCES subagents(id) ON DELETE SET NULL,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            ledger_conversation_id INTEGER NOT NULL UNIQUE REFERENCES conversations(id) ON DELETE CASCADE,
+            role TEXT NOT NULL CHECK (length(trim(role)) > 0),
+            task_prompt TEXT NOT NULL CHECK (length(trim(task_prompt)) > 0),
+            workspace_subdir TEXT NOT NULL,
+            harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
+            model TEXT NOT NULL CHECK (length(trim(model)) > 0),
+            reasoning_effort TEXT NOT NULL CHECK (reasoning_effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum')),
+            status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'stopped')),
+            depth INTEGER NOT NULL CHECK (depth >= 1),
+            nudge_count INTEGER NOT NULL DEFAULT 0 CHECK (nudge_count >= 0),
+            result_summary TEXT CHECK (result_summary IS NULL OR length(trim(result_summary)) > 0),
+            result_content TEXT CHECK (result_content IS NULL OR length(trim(result_content)) > 0),
+            result_submitted_at INTEGER,
+            error_message TEXT CHECK (error_message IS NULL OR length(trim(error_message)) > 0),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            finished_at INTEGER,
+            CHECK (parent_subagent_id IS NULL OR parent_subagent_id <> id),
+            CHECK (parent_conversation_id <> ledger_conversation_id),
+            CHECK (
+                (status = 'running'
+                    AND finished_at IS NULL
+                    AND result_summary IS NULL
+                    AND result_content IS NULL
+                    AND result_submitted_at IS NULL
+                    AND error_message IS NULL)
+                OR (status = 'completed'
+                    AND finished_at IS NOT NULL
+                    AND result_summary IS NOT NULL
+                    AND result_content IS NOT NULL
+                    AND result_submitted_at IS NOT NULL
+                    AND error_message IS NULL)
+                OR (status = 'failed'
+                    AND finished_at IS NOT NULL
+                    AND result_summary IS NULL
+                    AND result_content IS NULL
+                    AND result_submitted_at IS NULL
+                    AND error_message IS NOT NULL)
+                OR (status = 'stopped'
+                    AND finished_at IS NOT NULL
+                    AND result_summary IS NULL
+                    AND result_content IS NULL
+                    AND result_submitted_at IS NULL
+                    AND error_message IS NULL)
+            )
+        ) STRICT;
+        CREATE INDEX idx_subagents_parent_conversation ON subagents(parent_conversation_id, id);
+        CREATE INDEX idx_subagents_project ON subagents(project_id);
+        CREATE INDEX idx_subagents_running ON subagents(status) WHERE status = 'running';",
+        disables_foreign_keys: false,
+    },
 ];

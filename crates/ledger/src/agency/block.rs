@@ -154,7 +154,7 @@ impl Agency for Block {
 mod tests {
     use beamshift_core::ledger::{
         Awaiting, Block, BlockId, BlockPayload, CompactionCause, Conversation, ConversationId,
-        Role, StatusKind,
+        ConversationKind, Role, StatusKind,
     };
     use beamshift_core::project::ProjectId;
 
@@ -175,6 +175,7 @@ mod tests {
         Conversation {
             id: ConversationId::new(1),
             project_id: ProjectId::new("proj-test"),
+            kind: ConversationKind::Manager,
             parent_id: None,
             inherited_block_count: 0,
             last_processed_block_id,

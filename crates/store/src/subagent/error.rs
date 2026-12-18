@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::error::Error;
+use std::fmt;
+use std::num::TryFromIntError;
+
+use beamshift_core::InvalidHarnessId;
+use beamshift_core::ledger::ConversationId;
+use beamshift_core::project::ProjectId;
+use beamshift_core::subagent::{
+    SubagentId, SubagentStatus, SubagentStatusParseError, SubagentValidationError,
+};
+
+use crate::ledger::LedgerError;
+
+#[derive(Debug)]
+pub enum SubagentStoreError {
+    Validation(SubagentValidationError),
+    NotFound {
+        id: SubagentId,
+    },
+    AlreadyTerminal {
+        id: SubagentId,
+        status: SubagentStatus,
+    },
+    ParentConversationNotFound {
+        id: ConversationId,
+    },
+    ParentConversationNotManager {
+        id: ConversationId,
+    },
+    ParentConversationProjectMismatch {
+        conversation_id: ConversationId,
+        expected_project_id: ProjectId,
+        actual_project_id: ProjectId,
+    },
+    ParentSubagentNotFound {
+        id: SubagentId,
+    },
+    ParentSubagentNotRunning {
+        id: SubagentId,
+        status: SubagentStatus,
+    },
+    ParentSubagentMismatch {
+        parent_subagent_id: SubagentId,
+        expected_parent_conversation_id: ConversationId,
+        actual_parent_conversation_id: ConversationId,
+        expected_depth: u32,
+        actual_parent_depth: u32,
+    },
+    NudgeCountOverflow {
+        id: SubagentId,
+        current: u32,
+    },
+    InvalidStoredStatus {
+        id: SubagentId,
+        source: SubagentStatusParseError,
+    },
+    InvalidStoredHarnessId {
+        id: SubagentId,
+        source: InvalidHarnessId,
+    },
+    InvalidStoredReasoningEffort {
+        id: SubagentId,
+        source: LedgerError,
+    },
+    InvalidStoredCounter {
+        column: &'static str,
+        id: SubagentId,
+        raw: i64,
+        source: TryFromIntError,
+    },
+    InvalidStoredResultState {
+        id: SubagentId,
+        status: SubagentStatus,
+    },
+}
+
+impl fmt::Display for SubagentStoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Validation(err) => err.fmt(formatter),
+            Self::NotFound { id } => write!(formatter, "subagent {id} not found"),
+            Self::AlreadyTerminal { id, status } => {
+                write!(
+                    formatter,
+                    "subagent {id} is already in terminal state '{status}'"
+                )
+            }
+            Self::ParentConversationNotFound { id } => {
+                write!(formatter, "parent conversation {id} not found")
+            }
+            Self::ParentConversationNotManager { id } => {
+                write!(formatter, "conversation {id} is not a manager conversation")
+            }
+            Self::ParentConversationProjectMismatch {
+                conversation_id,
+                expected_project_id,
+                actual_project_id,
+            } => write!(
+                formatter,
+                "parent conversation {conversation_id} belongs to project {actual_project_id}, expected {expected_project_id}"
+            ),
+            Self::ParentSubagentNotFound { id } => {
+                write!(formatter, "parent subagent {id} not found")
+            }
+            Self::ParentSubagentNotRunning { id, status } => write!(
+                formatter,
+                "parent subagent {id} is in terminal state '{status}' and cannot spawn nested subagents"
+            ),
+            Self::ParentSubagentMismatch {
+                parent_subagent_id,
+                expected_parent_conversation_id,
+                actual_parent_conversation_id,
+                expected_depth,
+                actual_parent_depth,
+            } => write!(
+                formatter,
+                "parent subagent {parent_subagent_id} belongs to conversation {actual_parent_conversation_id} at depth {actual_parent_depth}, expected conversation {expected_parent_conversation_id} for child depth {expected_depth}"
+            ),
+            Self::NudgeCountOverflow { id, current } => {
+                write!(
+                    formatter,
+                    "subagent {id} nudge_count overflowed at {current}"
+                )
+            }
+            Self::InvalidStoredStatus { id, source } => {
+                write!(
+                    formatter,
+                    "stored subagent {id} has invalid status: {source}"
+                )
+            }
+            Self::InvalidStoredHarnessId { id, source } => {
+                write!(
+                    formatter,
+                    "stored subagent {id} has invalid harness: {source}"
+                )
+            }
+            Self::InvalidStoredReasoningEffort { id, source } => write!(
+                formatter,
+                "stored subagent {id} has invalid reasoning effort: {source}"
+            ),
+            Self::InvalidStoredCounter {
+                column, id, raw, ..
+            } => write!(
+                formatter,
+                "stored subagent {id} has out-of-range {column}: {raw}"
+            ),
+            Self::InvalidStoredResultState { id, status } => write!(
+                formatter,
+                "stored subagent {id} has inconsistent result/error columns for status '{status}'"
+            ),
+        }
+    }
+}
+
+impl Error for SubagentStoreError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Validation(source) => Some(source),
+            Self::InvalidStoredStatus { source, .. } => Some(source),
+            Self::InvalidStoredHarnessId { source, .. } => Some(source),
+            Self::InvalidStoredReasoningEffort { source, .. } => Some(source),
+            Self::InvalidStoredCounter { source, .. } => Some(source),
+            Self::NotFound { .. }
+            | Self::AlreadyTerminal { .. }
+            | Self::ParentConversationNotFound { .. }
+            | Self::ParentConversationNotManager { .. }
+            | Self::ParentConversationProjectMismatch { .. }
+            | Self::ParentSubagentNotFound { .. }
+            | Self::ParentSubagentNotRunning { .. }
+            | Self::ParentSubagentMismatch { .. }
+            | Self::NudgeCountOverflow { .. }
+            | Self::InvalidStoredResultState { .. } => None,
+        }
+    }
+}
+
+impl From<SubagentValidationError> for SubagentStoreError {
+    fn from(error: SubagentValidationError) -> Self {
+        Self::Validation(error)
+    }
+}

@@ -11,8 +11,9 @@ mod tests;
 
 use beamshift_core::ledger::{
     Block, BlockId, BoardNotificationAppendOutcome, CasOutcome, Conversation, ConversationId,
-    CursorAdvance, ForkContinuation, LedgerStore, MovedConversation, NewBlock, ObservedState,
-    StandingGrant, StandingMode, StreamId, StreamableBlockKind, StreamingDelta, StreamingTail,
+    ConversationKind, CursorAdvance, DemotedQueuedMessage, ForkContinuation, LedgerStore,
+    MovedConversation, NewBlock, ObservedState, StandingGrant, StandingMode, StreamId,
+    StreamableBlockKind, StreamingDelta, StreamingTail,
 };
 use beamshift_core::project::ProjectId;
 use beamshift_ledger::agency::{
@@ -85,6 +86,7 @@ impl LedgerStore for SqliteStore {
                 "delete empty conversation",
                 "DELETE FROM conversations
                  WHERE id = ?1
+                   AND conversation_kind = 'manager'
                    AND NOT EXISTS (
                        SELECT 1 FROM conversation_blocks WHERE conversation_id = ?1
                    );",
@@ -101,31 +103,33 @@ impl LedgerStore for SqliteStore {
     fn list_conversations(&self, project_id: &ProjectId) -> Result<Vec<Conversation>, Self::Error> {
         let project_id = project_id.clone();
         self.with_connection(move |connection| {
-            query_rows(
+            query_conversation_list(
                 connection,
                 "list conversations",
                 "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
-                        created_at, board_notifications_enabled, board_notifications_cursor
+                        created_at, board_notifications_enabled, board_notifications_cursor,
+                        conversation_kind
                  FROM conversations
                  WHERE project_id = ?1
+                   AND conversation_kind = 'manager'
                  ORDER BY id ASC;",
                 params![project_id.as_str()],
-                map_conversation_row,
             )
         })
     }
 
     fn list_all_conversations(&self) -> Result<Vec<Conversation>, Self::Error> {
         self.with_connection(|connection| {
-            query_rows(
+            query_conversation_list(
                 connection,
                 "list all conversations",
                 "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
-                        created_at, board_notifications_enabled, board_notifications_cursor
+                        created_at, board_notifications_enabled, board_notifications_cursor,
+                        conversation_kind
                  FROM conversations
+                 WHERE conversation_kind = 'manager'
                  ORDER BY id ASC;",
                 [],
-                map_conversation_row,
             )
         })
     }
@@ -487,9 +491,9 @@ impl LedgerStore for SqliteStore {
     ) -> Result<Option<Conversation>, Self::Error> {
         let project_id = project_id.clone();
         self.transact(move |tx| {
-            let Some(mut conversation) =
-                query_conversation(tx, id)?.filter(|conv| conv.project_id == project_id)
-            else {
+            let Some(mut conversation) = query_conversation(tx, id)?.filter(|conv| {
+                conv.project_id == project_id && conv.kind == ConversationKind::Manager
+            }) else {
                 return Ok(None);
             };
             if enabled {
@@ -544,16 +548,17 @@ impl LedgerStore for SqliteStore {
 
     fn list_board_notification_conversations(&self) -> Result<Vec<Conversation>, Self::Error> {
         self.with_connection(|connection| {
-            query_rows(
+            query_conversation_list(
                 connection,
                 "list board notification conversations",
                 "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
-                        created_at, board_notifications_enabled, board_notifications_cursor
+                        created_at, board_notifications_enabled, board_notifications_cursor,
+                        conversation_kind
                  FROM conversations
                  WHERE board_notifications_enabled = 1
+                   AND conversation_kind = 'manager'
                  ORDER BY id ASC;",
                 [],
-                map_conversation_row,
             )
         })
     }
@@ -569,7 +574,9 @@ impl LedgerStore for SqliteStore {
         let block = block.clone();
         let now = unix_millis_now()?;
         self.transact(move |tx| {
-            let Some(conversation) = query_conversation(tx, conv_id)? else {
+            let Some(conversation) = query_conversation(tx, conv_id)?
+                .filter(|conv| conv.kind == ConversationKind::Manager)
+            else {
                 return Ok(BoardNotificationAppendOutcome::Missing);
             };
             if !conversation.board_notifications_enabled {
@@ -613,6 +620,7 @@ impl LedgerStore for SqliteStore {
                 "UPDATE conversations
                  SET board_notifications_cursor = ?1
                  WHERE id = ?2
+                   AND conversation_kind = 'manager'
                    AND board_notifications_enabled = 1
                    AND board_notifications_cursor = ?3
                    AND ?1 > ?3;",
@@ -638,9 +646,11 @@ fn insert_fork(
     blocks: &[NewBlock],
     now: i64,
 ) -> Result<(Conversation, Vec<BlockId>), StoreError> {
-    let parent = query_conversation(tx, parent_id)?.ok_or(LedgerError::ConversationNotFound {
-        id: parent_id.as_i64(),
-    })?;
+    let parent = query_conversation(tx, parent_id)?
+        .filter(|conv| conv.kind == ConversationKind::Manager)
+        .ok_or(LedgerError::ConversationNotFound {
+            id: parent_id.as_i64(),
+        })?;
     let (copy_cutoff, inherited_block_count, last_processed_block_id) = match prefix {
         ForkPrefix::Empty => (None, 0, 0),
         ForkPrefix::FullParent => {
@@ -708,6 +718,7 @@ fn insert_fork(
     let child = Conversation {
         id: child_id,
         project_id: parent.project_id,
+        kind: ConversationKind::Manager,
         parent_id: child_parent_id,
         inherited_block_count,
         last_processed_block_id,
@@ -747,6 +758,7 @@ fn insert_conversation(
             "SELECT EXISTS(
                 SELECT 1 FROM conversations
                 WHERE project_id = ?1
+                  AND conversation_kind = 'manager'
             );",
             params![project_id.as_str()],
             |row| row.get(0),
@@ -774,6 +786,7 @@ fn insert_conversation(
     Ok(Conversation {
         id: ConversationId::new(tx.last_insert_rowid()),
         project_id,
+        kind: ConversationKind::Manager,
         parent_id: None,
         inherited_block_count: 0,
         last_processed_block_id: 0,
@@ -792,7 +805,7 @@ fn delete_project_conversation(
         .query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM conversations
-                WHERE id = ?1 AND project_id = ?2
+                WHERE id = ?1 AND project_id = ?2 AND conversation_kind = 'manager'
             );",
             params![id.as_i64(), project_id.as_str()],
             |row| row.get(0),
@@ -807,13 +820,18 @@ fn delete_project_conversation(
     let detached_blocks = execute(
         tx,
         "delete conversation blocks",
-        "DELETE FROM conversation_blocks WHERE conversation_id = ?1;",
+        "DELETE FROM conversation_blocks
+         WHERE conversation_id = ?1
+            OR conversation_id IN (
+                SELECT id FROM conversations WHERE owner_conversation_id = ?1
+            );",
         params![id.as_i64()],
     )?;
     let deleted = execute(
         tx,
         "delete conversation",
-        "DELETE FROM conversations WHERE id = ?1 AND project_id = ?2;",
+        "DELETE FROM conversations
+         WHERE id = ?1 AND project_id = ?2 AND conversation_kind = 'manager';",
         params![id.as_i64(), project_id.as_str()],
     )?;
     verify_single_row("delete conversation", deleted)?;
@@ -822,6 +840,34 @@ fn delete_project_conversation(
         detached_blocks, "deleted manager conversation"
     );
     Ok(true)
+}
+
+fn stop_conversation_for_move(
+    tx: &Transaction<'_>,
+    conversation: &Conversation,
+    now: i64,
+) -> Result<Vec<DemotedQueuedMessage>, StoreError> {
+    let id = conversation.id;
+    let blocks = block_read::read_blocks(tx, id)?;
+    let queued = queued_state(conversation, &blocks);
+    let has_streaming_tails = !streaming::list_tails(tx, id)?.is_empty();
+    let needs_stop = !queued.records().is_empty()
+        || has_streaming_tails
+        || (!send_admissible(conversation, &blocks)
+            && unresumed_interrupt(conversation, &blocks).is_none());
+    if !needs_stop {
+        return Ok(Vec::new());
+    }
+    let (batch, demoted) = queued.stop_batch();
+    let inserted = block_insert::insert_blocks(tx, id, &batch, now)?;
+    if inserted.len() != batch.len() {
+        return Err(StoreError::UnexpectedRowCount {
+            operation: "insert stop blocks during conversation move",
+            expected: batch.len(),
+            actual: inserted.len(),
+        });
+    }
+    Ok(demoted)
 }
 
 fn move_project_conversation(
@@ -840,30 +886,12 @@ fn move_project_conversation(
     ensure_project_exists(tx, source_project_id)?;
     ensure_project_exists(tx, target_project_id)?;
     let conversation = query_conversation(tx, id)?
-        .filter(|conv| conv.project_id == *source_project_id)
+        .filter(|conv| {
+            conv.project_id == *source_project_id && conv.kind == ConversationKind::Manager
+        })
         .ok_or(LedgerError::ConversationNotFound { id: id.as_i64() })?;
 
-    let blocks = block_read::read_blocks(tx, id)?;
-    let queued = queued_state(&conversation, &blocks);
-    let has_streaming_tails = !streaming::list_tails(tx, id)?.is_empty();
-    let needs_stop = !queued.records().is_empty()
-        || has_streaming_tails
-        || (!send_admissible(&conversation, &blocks)
-            && unresumed_interrupt(&conversation, &blocks).is_none());
-    let demoted_messages = if needs_stop {
-        let (batch, demoted) = queued.stop_batch();
-        let inserted = block_insert::insert_blocks(tx, id, &batch, now)?;
-        if inserted.len() != batch.len() {
-            return Err(StoreError::UnexpectedRowCount {
-                operation: "insert stop blocks during conversation move",
-                expected: batch.len(),
-                actual: inserted.len(),
-            });
-        }
-        demoted
-    } else {
-        Vec::new()
-    };
+    let demoted_messages = stop_conversation_for_move(tx, &conversation, now)?;
 
     let tail = conversation_tail(tx, id)?;
     let inherited_block_count = conversation.inherited_block_count.max(tail);
@@ -903,6 +931,13 @@ fn move_project_conversation(
         target_project_id,
         now,
     )?;
+    let moved_subagents = crate::subagent::move_conversation_subagents(
+        tx,
+        id,
+        source_project_id,
+        target_project_id,
+        now,
+    )?;
     let removed_sessions = execute(
         tx,
         "delete manager session on conversation move",
@@ -910,12 +945,14 @@ fn move_project_conversation(
         params![id.as_i64()],
     )?;
     streaming::clear_tails(tx, id)?;
+    streaming::clear_tails_for_owner(tx, id)?;
     debug!(
         conversation_id = id.as_i64(),
         source_project_id = source_project_id.as_str(),
         target_project_id = target_project_id.as_str(),
         detached_children,
         moved_schedules,
+        moved_subagents,
         removed_sessions,
         demoted_count = demoted_messages.len(),
         "moved manager conversation between projects"
@@ -924,6 +961,7 @@ fn move_project_conversation(
         conversation: Conversation {
             id: conversation.id,
             project_id: target_project_id.clone(),
+            kind: ConversationKind::Manager,
             parent_id: None,
             inherited_block_count,
             last_processed_block_id: conversation.last_processed_block_id,
@@ -951,7 +989,9 @@ fn fork_project_conversation(
     ensure_project_exists(tx, source_project_id)?;
     ensure_project_exists(tx, target_project_id)?;
     let source = query_conversation(tx, id)?
-        .filter(|conv| conv.project_id == *source_project_id)
+        .filter(|conv| {
+            conv.project_id == *source_project_id && conv.kind == ConversationKind::Manager
+        })
         .ok_or(LedgerError::ConversationNotFound { id: id.as_i64() })?;
     let blocks = block_read::read_blocks(tx, id)?;
     if let Some(unsettled_id) = is_prefix_settled(&blocks) {
@@ -1009,6 +1049,7 @@ fn fork_project_conversation(
     Ok(Conversation {
         id: new_id,
         project_id: target_project_id.clone(),
+        kind: ConversationKind::Manager,
         parent_id: None,
         inherited_block_count: tail,
         last_processed_block_id: source.last_processed_block_id,
@@ -1063,20 +1104,38 @@ fn query_conversation(
     connection: &Connection,
     id: ConversationId,
 ) -> Result<Option<Conversation>, StoreError> {
-    connection
+    let raw = connection
         .query_row(
             "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
-                    created_at, board_notifications_enabled, board_notifications_cursor
+                    created_at, board_notifications_enabled, board_notifications_cursor,
+                    conversation_kind
              FROM conversations
              WHERE id = ?1;",
             params![id.as_i64()],
-            map_conversation_row,
+            read_raw_conversation_row,
         )
         .optional()
         .map_err(|source| StoreError::Query {
             operation: "get conversation",
             source,
-        })
+        })?;
+    raw.map(parse_raw_conversation).transpose()
+}
+
+fn query_conversation_list(
+    connection: &Connection,
+    operation: &'static str,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Conversation>, StoreError> {
+    let raw_rows = query_rows(
+        connection,
+        operation,
+        sql,
+        params,
+        read_raw_conversation_row,
+    )?;
+    raw_rows.into_iter().map(parse_raw_conversation).collect()
 }
 
 pub(crate) fn ensure_conversation_exists(
@@ -1113,15 +1172,43 @@ fn conversation_tail(connection: &Connection, id: ConversationId) -> Result<i64,
         })
 }
 
-fn map_conversation_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
-    Ok(Conversation {
-        id: ConversationId::new(row.get(0)?),
-        project_id: ProjectId::new(row.get::<_, String>(1)?),
-        parent_id: row.get::<_, Option<i64>>(2)?.map(ConversationId::new),
+struct RawConversationRow {
+    id: i64,
+    project_id: String,
+    parent_id: Option<i64>,
+    inherited_block_count: i64,
+    last_processed_block_id: i64,
+    created_at: i64,
+    board_notifications_enabled: bool,
+    board_notifications_cursor: i64,
+    conversation_kind: String,
+}
+
+fn read_raw_conversation_row(row: &Row<'_>) -> rusqlite::Result<RawConversationRow> {
+    Ok(RawConversationRow {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        parent_id: row.get(2)?,
         inherited_block_count: row.get(3)?,
         last_processed_block_id: row.get(4)?,
         created_at: row.get(5)?,
         board_notifications_enabled: row.get(6)?,
         board_notifications_cursor: row.get(7)?,
+        conversation_kind: row.get(8)?,
+    })
+}
+
+fn parse_raw_conversation(raw: RawConversationRow) -> Result<Conversation, StoreError> {
+    let kind = ConversationKind::parse_stored(&raw.conversation_kind)?;
+    Ok(Conversation {
+        id: ConversationId::new(raw.id),
+        project_id: ProjectId::new(raw.project_id),
+        kind,
+        parent_id: raw.parent_id.map(ConversationId::new),
+        inherited_block_count: raw.inherited_block_count,
+        last_processed_block_id: raw.last_processed_block_id,
+        created_at: raw.created_at,
+        board_notifications_enabled: raw.board_notifications_enabled,
+        board_notifications_cursor: raw.board_notifications_cursor,
     })
 }

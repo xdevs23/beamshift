@@ -2,8 +2,8 @@
 
 use beamshift_core::HarnessId;
 use beamshift_core::ledger::{
-    ApprovalDecisionKind, BlockKind, CompactionCause, GateOutcome, ReasoningEffort, Role,
-    StandingMode, StatusKind,
+    ApprovalDecisionKind, BlockKind, CompactionCause, ConversationKind, GateOutcome,
+    ReasoningEffort, Role, StandingMode, StatusKind,
 };
 
 use crate::ledger::LedgerError;
@@ -192,5 +192,14 @@ impl StoredSpelling for StandingMode {
             Self::Manual => "manual",
             Self::Auto => "auto",
         }
+    }
+}
+
+impl StoredSpelling for ConversationKind {
+    const COLUMN: &'static str = "conversations.conversation_kind";
+    const ALL: &'static [Self] = Self::ALL;
+
+    fn spelling(self) -> &'static str {
+        self.as_str()
     }
 }

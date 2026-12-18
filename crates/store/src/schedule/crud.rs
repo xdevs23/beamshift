@@ -400,7 +400,9 @@ fn ensure_conversation_in_project(
 ) -> Result<(), StoreError> {
     let actual_project_id: Option<String> = tx
         .query_row(
-            "SELECT project_id FROM conversations WHERE id = ?1;",
+            "SELECT project_id FROM conversations
+             WHERE id = ?1
+               AND conversation_kind = 'manager';",
             params![conversation_id.as_i64()],
             |row| row.get(0),
         )

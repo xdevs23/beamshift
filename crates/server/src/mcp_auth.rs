@@ -2,16 +2,23 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use beamshift_actor::lock_unpoison;
+use beamshift_confined_fs::{ConfinedDir, ConfinedFileMoveError, ConfinedPathError};
 use beamshift_core::board::{TaskId, TaskStatus, TaskTrack};
 use beamshift_core::ledger::ConversationId;
-use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject, McpTabScope};
+use beamshift_core::mcp_auth::{
+    McpPermission, McpPrincipal, McpRole, McpSubject, McpTabScope, SubagentMcpBroker,
+    SubagentTokenRequest,
+};
 use beamshift_core::project::ProjectId;
+use beamshift_core::subagent::{MAX_SUBAGENT_DEPTH, SubagentAttenuationError, SubagentId};
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner, TabState};
 use beamshift_guest_wire::{MCP_API_PATH, MCP_BOARD_EVENTS_API_PATH, McpBridgeConfig};
 use jsonwebtoken::errors::ErrorKind as JwtErrorKind;
@@ -60,13 +67,47 @@ impl fmt::Debug for SignedMcpToken {
 
 #[derive(Debug)]
 pub enum McpAuthError {
-    ReadSigningKey { path: PathBuf, source: io::Error },
-    WriteSigningKey { path: PathBuf, source: io::Error },
-    InvalidSigningKey { path: PathBuf },
-    RandomKey { source: getrandom::Error },
-    EncodeToken { source: jsonwebtoken::errors::Error },
-    EncodeConfig { source: serde_json::Error },
+    ReadSigningKey {
+        path: PathBuf,
+        source: io::Error,
+    },
+    WriteSigningKey {
+        path: PathBuf,
+        source: io::Error,
+    },
+    InvalidSigningKey {
+        path: PathBuf,
+    },
+    RandomKey {
+        source: getrandom::Error,
+    },
+    EncodeToken {
+        source: jsonwebtoken::errors::Error,
+    },
+    EncodeConfig {
+        source: serde_json::Error,
+    },
     Credentials(GuestCredentialsError),
+    Attenuation(SubagentAttenuationError),
+    SubagentConfigDir {
+        path: PathBuf,
+        source: ConfinedPathError,
+    },
+    SubagentConfigTarget {
+        path: PathBuf,
+        source: ConfinedPathError,
+    },
+    WriteSubagentConfig {
+        path: PathBuf,
+        source: io::Error,
+    },
+    ReplaceSubagentConfig {
+        path: PathBuf,
+        source: ConfinedFileMoveError,
+    },
+    BlockingTask {
+        source: task::JoinError,
+    },
     InvalidTokenFormat,
     InvalidSignature,
     InvalidHeader,
@@ -98,6 +139,38 @@ impl fmt::Display for McpAuthError {
             Self::EncodeToken { .. } => formatter.write_str("failed to encode MCP JWT"),
             Self::EncodeConfig { .. } => formatter.write_str("failed to encode MCP config"),
             Self::Credentials(err) => write!(formatter, "MCP credential storage failed: {err}"),
+            Self::Attenuation(err) => write!(formatter, "subagent MCP attenuation failed: {err}"),
+            Self::SubagentConfigDir { path, source } => {
+                write!(
+                    formatter,
+                    "invalid subagent MCP config directory {}: {source}",
+                    path.display()
+                )
+            }
+            Self::SubagentConfigTarget { path, source } => {
+                write!(
+                    formatter,
+                    "invalid subagent MCP config target {}: {source}",
+                    path.display()
+                )
+            }
+            Self::WriteSubagentConfig { path, .. } => {
+                write!(
+                    formatter,
+                    "failed to write subagent MCP config {}",
+                    path.display()
+                )
+            }
+            Self::ReplaceSubagentConfig { path, source } => {
+                write!(
+                    formatter,
+                    "failed to replace subagent MCP config {}: {source}",
+                    path.display()
+                )
+            }
+            Self::BlockingTask { .. } => {
+                formatter.write_str("MCP credential I/O task terminated abnormally")
+            }
             Self::InvalidTokenFormat => formatter.write_str("invalid MCP token format"),
             Self::InvalidSignature => formatter.write_str("invalid MCP token signature"),
             Self::InvalidHeader => formatter.write_str("invalid MCP token header"),
@@ -117,6 +190,13 @@ impl Error for McpAuthError {
             Self::EncodeToken { source } => Some(source),
             Self::EncodeConfig { source } => Some(source),
             Self::Credentials(source) => Some(source),
+            Self::Attenuation(source) => Some(source),
+            Self::SubagentConfigDir { source, .. } | Self::SubagentConfigTarget { source, .. } => {
+                Some(source)
+            }
+            Self::WriteSubagentConfig { source, .. } => Some(source),
+            Self::ReplaceSubagentConfig { source, .. } => Some(source),
+            Self::BlockingTask { source } => Some(source),
             Self::InvalidSigningKey { .. }
             | Self::InvalidTokenFormat
             | Self::InvalidSignature
@@ -179,6 +259,8 @@ struct JwtClaims {
     subtask_target_statuses: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_id: Option<i64>,
+    #[serde(default)]
+    subagent_depth: u32,
     iat: i64,
 }
 
@@ -187,6 +269,7 @@ struct ActiveSession {
     subject: McpSubject,
     role: McpRole,
     scoped_task_id: Option<TaskId>,
+    subagent_depth: u32,
     active_tab: Option<TabId>,
     vm_id: Option<String>,
     write_seq: u64,
@@ -197,6 +280,7 @@ struct SessionRegistration {
     subject: McpSubject,
     role: McpRole,
     scoped_task_id: Option<TaskId>,
+    subagent_depth: u32,
     project_id: ProjectId,
     write_seq: u64,
 }
@@ -206,12 +290,22 @@ struct PendingProjectTab {
     author_label: String,
 }
 
+struct SubagentSessionEntry {
+    parent_conversation_id: ConversationId,
+    parent_subagent: Option<SubagentId>,
+    jti: String,
+    config_path: PathBuf,
+}
+
 #[derive(Default)]
 struct SessionRegistry {
     by_jti: HashMap<String, ActiveSession>,
     jti_by_tab: HashMap<TabId, String>,
     jti_by_vm: HashMap<String, String>,
     jti_by_manager: HashMap<ConversationId, String>,
+    jti_by_subagent: HashMap<SubagentId, SubagentSessionEntry>,
+    subagents_by_manager: HashMap<ConversationId, HashSet<SubagentId>>,
+    children_by_subagent: HashMap<SubagentId, HashSet<SubagentId>>,
     pending_project_tabs: HashMap<TabId, PendingProjectTab>,
 }
 
@@ -243,6 +337,7 @@ impl SessionRegistry {
             subject: reg.subject,
             role: reg.role,
             scoped_task_id: reg.scoped_task_id,
+            subagent_depth: reg.subagent_depth,
             active_tab: Some(tab_id.clone()),
             vm_id: None,
             write_seq: reg.write_seq,
@@ -284,6 +379,7 @@ impl SessionRegistry {
             subject: reg.subject,
             role: reg.role,
             scoped_task_id: reg.scoped_task_id,
+            subagent_depth: reg.subagent_depth,
             active_tab: Some(tab_id.clone()),
             vm_id: Some(vm_id.to_owned()),
             write_seq: reg.write_seq,
@@ -326,6 +422,7 @@ impl SessionRegistry {
             subject: reg.subject,
             role: reg.role,
             scoped_task_id: reg.scoped_task_id,
+            subagent_depth: reg.subagent_depth,
             active_tab: None,
             vm_id: None,
             write_seq: reg.write_seq,
@@ -338,16 +435,192 @@ impl SessionRegistry {
         }
     }
 
-    fn revoke_manager_conversation(&mut self, conv_id: ConversationId) {
-        let Some(jti) = self.jti_by_manager.remove(&conv_id) else {
-            return;
-        };
-        if self.by_jti.remove(&jti).is_none() {
+    fn revoke_manager_conversation(&mut self, conv_id: ConversationId) -> Vec<PathBuf> {
+        if let Some(jti) = self.jti_by_manager.remove(&conv_id)
+            && self.by_jti.remove(&jti).is_none()
+        {
             debug!(
                 conversation_id = conv_id.as_i64(),
                 "MCP manager session already removed"
             );
         }
+        let mut config_paths = Vec::new();
+        if let Some(subagent_ids) = self.subagents_by_manager.remove(&conv_id) {
+            for subagent_id in subagent_ids {
+                config_paths.extend(self.revoke_subagent(subagent_id));
+            }
+        }
+        config_paths
+    }
+
+    fn ensure_subagent_parent_active(
+        &self,
+        parent: &McpPrincipal,
+        parent_conversation_id: ConversationId,
+    ) -> Result<(), McpAuthError> {
+        let parent_subagent = self.validate_subagent_parent(parent, parent_conversation_id)?;
+        debug!(
+            parent_conversation_id = parent_conversation_id.as_i64(),
+            parent_subagent_id = parent_subagent.map(SubagentId::as_i64),
+            "verified active parent principal before provisioning subagent MCP token"
+        );
+        Ok(())
+    }
+
+    fn validate_subagent_parent(
+        &self,
+        parent: &McpPrincipal,
+        parent_conversation_id: ConversationId,
+    ) -> Result<Option<SubagentId>, McpAuthError> {
+        let Some(session) = self.by_jti.get(&parent.jti) else {
+            return Err(McpAuthError::Revoked);
+        };
+        if session.project_id != parent.project_id
+            || session.subject != parent.sub
+            || session.role != parent.role
+            || session.scoped_task_id != parent.scoped_task_id
+            || session.subagent_depth != parent.subagent_depth
+        {
+            return Err(McpAuthError::InvalidClaims);
+        }
+        match &parent.sub {
+            McpSubject::ManagerConversation(conv_id) => {
+                if *conv_id != parent_conversation_id {
+                    return Err(McpAuthError::InvalidClaims);
+                }
+                Ok(None)
+            }
+            McpSubject::Subagent(parent_subagent_id) => {
+                let Some(entry) = self.jti_by_subagent.get(parent_subagent_id) else {
+                    return Err(McpAuthError::Revoked);
+                };
+                if entry.jti != parent.jti {
+                    return Err(McpAuthError::Revoked);
+                }
+                if entry.parent_conversation_id != parent_conversation_id {
+                    return Err(McpAuthError::InvalidClaims);
+                }
+                Ok(Some(*parent_subagent_id))
+            }
+            McpSubject::Tab(_) | McpSubject::Vm(_) => Err(McpAuthError::InvalidClaims),
+        }
+    }
+
+    fn unlink_subagent_from_parents(
+        &mut self,
+        subagent_id: SubagentId,
+        parent_conversation_id: ConversationId,
+        parent_subagent: Option<SubagentId>,
+    ) {
+        if let Some(children) = self.subagents_by_manager.get_mut(&parent_conversation_id) {
+            children.retain(|&id| id != subagent_id);
+            if children.is_empty() {
+                self.subagents_by_manager
+                    .retain(|&conv_id, _| conv_id != parent_conversation_id);
+            }
+        }
+        if let Some(parent_sid) = parent_subagent
+            && let Some(siblings) = self.children_by_subagent.get_mut(&parent_sid)
+        {
+            siblings.retain(|&id| id != subagent_id);
+            if siblings.is_empty() {
+                self.children_by_subagent
+                    .retain(|&sid, _| sid != parent_sid);
+            }
+        }
+    }
+
+    fn register_subagent_if_parent_active(
+        &mut self,
+        parent: &McpPrincipal,
+        parent_conversation_id: ConversationId,
+        subagent_id: SubagentId,
+        config_path: PathBuf,
+        reg: SessionRegistration,
+    ) -> Result<Option<PathBuf>, McpAuthError> {
+        let parent_subagent = self.validate_subagent_parent(parent, parent_conversation_id)?;
+        let mut replaced_path = None;
+        if let Some(previous) = self.jti_by_subagent.remove(&subagent_id) {
+            if previous.jti != reg.jti && self.by_jti.remove(&previous.jti).is_some() {
+                debug!(
+                    subagent_id = subagent_id.as_i64(),
+                    "replaced previous MCP subagent session"
+                );
+            }
+            self.unlink_subagent_from_parents(
+                subagent_id,
+                previous.parent_conversation_id,
+                previous.parent_subagent,
+            );
+            if previous.config_path != config_path {
+                replaced_path = Some(previous.config_path);
+            }
+        }
+        self.subagents_by_manager
+            .entry(parent_conversation_id)
+            .or_default()
+            .extend([subagent_id]);
+        if let Some(parent_sid) = parent_subagent {
+            self.children_by_subagent
+                .entry(parent_sid)
+                .or_default()
+                .extend([subagent_id]);
+        }
+        self.jti_by_subagent.extend([(
+            subagent_id,
+            SubagentSessionEntry {
+                parent_conversation_id,
+                parent_subagent,
+                jti: reg.jti.clone(),
+                config_path,
+            },
+        )]);
+        let session = ActiveSession {
+            project_id: reg.project_id,
+            subject: reg.subject,
+            role: reg.role,
+            scoped_task_id: reg.scoped_task_id,
+            subagent_depth: reg.subagent_depth,
+            active_tab: None,
+            vm_id: None,
+            write_seq: reg.write_seq,
+        };
+        if self.by_jti.insert(reg.jti, session).is_some() {
+            warn!(
+                subagent_id = subagent_id.as_i64(),
+                "replaced an existing MCP subagent session binding"
+            );
+        }
+        Ok(replaced_path)
+    }
+
+    fn revoke_subagent(&mut self, root_id: SubagentId) -> Vec<PathBuf> {
+        let mut stack = vec![root_id];
+        let mut visited = HashSet::new();
+        let mut config_paths = Vec::new();
+        while let Some(current_id) = stack.pop() {
+            if !visited.insert(current_id) {
+                continue;
+            }
+            if let Some(children) = self.children_by_subagent.remove(&current_id) {
+                stack.extend(children);
+            }
+            if let Some(entry) = self.jti_by_subagent.remove(&current_id) {
+                self.unlink_subagent_from_parents(
+                    current_id,
+                    entry.parent_conversation_id,
+                    entry.parent_subagent,
+                );
+                if self.by_jti.remove(&entry.jti).is_none() {
+                    debug!(
+                        subagent_id = current_id.as_i64(),
+                        "MCP subagent session already removed"
+                    );
+                }
+                config_paths.push(entry.config_path);
+            }
+        }
+        config_paths
     }
 
     fn remember_pending_project_tab(
@@ -416,6 +689,7 @@ impl SessionRegistry {
             .values()
             .chain(self.jti_by_vm.values())
             .chain(self.jti_by_manager.values())
+            .chain(self.jti_by_subagent.values().map(|entry| &entry.jti))
             .collect();
         self.by_jti.retain(|jti, _| referenced.contains(jti));
     }
@@ -465,7 +739,7 @@ impl McpTokenBroker {
             principal = principal.with_scoped_task(task_id);
         }
         let token = mint_jwt(&self.signing_key, &principal)?;
-        let payload = encode_config_json(&self.mcp_url, role, &token)?;
+        let payload = encode_config_json(&self.mcp_url, role != McpRole::ProjectManager, &token)?;
         let provisioned = self
             .credentials
             .provision_host_file(
@@ -482,6 +756,7 @@ impl McpTokenBroker {
                 subject,
                 role,
                 scoped_task_id,
+                subagent_depth: 0,
                 project_id: project_id.clone(),
                 write_seq: provisioned.write_seq,
             },
@@ -505,7 +780,7 @@ impl McpTokenBroker {
             String::from("Project Manager"),
         );
         let token = mint_jwt(&self.signing_key, &principal)?;
-        let payload = encode_config_json(&self.mcp_url, role, &token)?;
+        let payload = encode_config_json(&self.mcp_url, role != McpRole::ProjectManager, &token)?;
         let provisioned = self
             .credentials
             .provision_host_file(
@@ -522,6 +797,7 @@ impl McpTokenBroker {
                 subject,
                 role,
                 scoped_task_id: None,
+                subagent_depth: 0,
                 project_id: project_id.clone(),
                 write_seq: provisioned.write_seq,
             },
@@ -610,7 +886,7 @@ impl McpTokenBroker {
             principal = principal.with_scoped_task(task_id);
         }
         let token = mint_jwt(&self.signing_key, &principal)?;
-        let payload = encode_config_json(&self.mcp_url, role, &token)?;
+        let payload = encode_config_json(&self.mcp_url, role != McpRole::ProjectManager, &token)?;
 
         let provisioned = self
             .credentials
@@ -632,6 +908,7 @@ impl McpTokenBroker {
                 subject,
                 role,
                 scoped_task_id,
+                subagent_depth: 0,
                 project_id: project_id.clone(),
                 write_seq: provisioned.write_seq,
             },
@@ -732,7 +1009,9 @@ impl McpTokenBroker {
     }
 
     pub async fn revoke_manager_conversation(&self, conv_id: ConversationId) {
-        lock_unpoison(&self.registry).revoke_manager_conversation(conv_id);
+        let subagent_config_paths =
+            lock_unpoison(&self.registry).revoke_manager_conversation(conv_id);
+        remove_subagent_config_files(subagent_config_paths).await;
         self.credentials
             .revoke_owner(
                 GuestService::Mcp,
@@ -819,12 +1098,168 @@ impl McpTokenBroker {
                     && session.subject == principal.sub
                     && session.role == principal.role
                     && session.scoped_task_id == principal.scoped_task_id
+                    && session.subagent_depth == principal.subagent_depth
             })
         };
         if !active {
             return Err(McpAuthError::Revoked);
         }
         Ok(principal)
+    }
+}
+
+impl SubagentMcpBroker for McpTokenBroker {
+    type Error = McpAuthError;
+
+    fn provision_subagent_in_dir(
+        &self,
+        request: &SubagentTokenRequest,
+        dir: &Path,
+    ) -> impl Future<Output = Result<PathBuf, Self::Error>> + Send {
+        let request = request.clone();
+        let dir = dir.to_path_buf();
+        async move {
+            lock_unpoison(&self.registry)
+                .ensure_subagent_parent_active(&request.parent, request.parent_conversation_id)?;
+            let jti = Uuid::new_v4().to_string();
+            let principal = request
+                .parent
+                .attenuate_for_subagent(
+                    jti.clone(),
+                    request.subagent_id,
+                    &request.author_label,
+                    &request.attenuation,
+                )
+                .map_err(McpAuthError::Attenuation)?;
+            let token = mint_jwt(&self.signing_key, &principal)?;
+            let payload = encode_config_json(&self.mcp_url, false, &token)?;
+            let file_name = format!("subagent-{}.json", request.subagent_id.as_i64());
+            let config_path = task::spawn_blocking(move || {
+                write_subagent_config_file(&dir, &file_name, &payload)
+            })
+            .await
+            .map_err(|source| McpAuthError::BlockingTask { source })??;
+
+            let registration = lock_unpoison(&self.registry).register_subagent_if_parent_active(
+                &request.parent,
+                request.parent_conversation_id,
+                request.subagent_id,
+                config_path.clone(),
+                SessionRegistration {
+                    jti,
+                    subject: principal.sub,
+                    role: principal.role,
+                    scoped_task_id: principal.scoped_task_id,
+                    subagent_depth: principal.subagent_depth,
+                    project_id: principal.project_id,
+                    write_seq: 0,
+                },
+            );
+            match registration {
+                Ok(Some(old_path)) => {
+                    remove_subagent_config_files(vec![old_path]).await;
+                    Ok(config_path)
+                }
+                Ok(None) => Ok(config_path),
+                Err(err) => {
+                    remove_subagent_config_files(vec![config_path]).await;
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    async fn revoke_subagent(&self, subagent_id: SubagentId) {
+        let config_paths = lock_unpoison(&self.registry).revoke_subagent(subagent_id);
+        remove_subagent_config_files(config_paths).await;
+    }
+}
+
+fn write_subagent_config_file(
+    dir: &Path,
+    file_name: &str,
+    payload: &[u8],
+) -> Result<PathBuf, McpAuthError> {
+    let confined_dir =
+        ConfinedDir::ensure_private(dir).map_err(|source| McpAuthError::SubagentConfigDir {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+    let target_path = confined_dir.as_path().join(file_name);
+    match confined_dir.verify_regular_file_nofollow(OsStr::new(file_name)) {
+        Ok(()) | Err(ConfinedPathError::NotFound) => {}
+        Err(source) => {
+            return Err(McpAuthError::SubagentConfigTarget {
+                path: target_path,
+                source,
+            });
+        }
+    }
+    let temp_name = format!(".{file_name}.{}.tmp", Uuid::new_v4());
+    let written = confined_dir
+        .write_new_private_file(OsStr::new(&temp_name), &mut &payload[..])
+        .map_err(|source| McpAuthError::WriteSubagentConfig {
+            path: target_path.clone(),
+            source,
+        })?;
+    debug!(
+        path = %target_path.display(),
+        bytes = written,
+        "staged subagent MCP config file"
+    );
+    if let Err(source) = confined_dir.move_regular_file_replacing(
+        OsStr::new(&temp_name),
+        &confined_dir,
+        OsStr::new(file_name),
+    ) {
+        if let Err(cleanup_err) = confined_dir.remove_file_nofollow(OsStr::new(&temp_name)) {
+            warn!(
+                path = %confined_dir.as_path().join(&temp_name).display(),
+                error = %cleanup_err,
+                "failed to clean up staged subagent MCP config file"
+            );
+        }
+        return Err(McpAuthError::ReplaceSubagentConfig {
+            path: target_path,
+            source,
+        });
+    }
+    Ok(target_path)
+}
+
+async fn remove_subagent_config_files(paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    if let Err(err) = task::spawn_blocking(move || {
+        for path in paths {
+            let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
+            match ConfinedDir::open_nofollow(parent) {
+                Ok(confined_dir) => {
+                    if let Err(remove_err) = confined_dir.remove_file_nofollow(file_name) {
+                        warn!(
+                            path = %path.display(),
+                            error = %remove_err,
+                            "failed to remove revoked subagent MCP config file"
+                        );
+                    }
+                }
+                Err(ConfinedPathError::NotFound) => {}
+                Err(open_err) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %open_err,
+                        "failed to open confined directory for revoked subagent MCP config file"
+                    );
+                }
+            }
+        }
+    })
+    .await
+    {
+        warn!(%err, "subagent MCP config cleanup task ended abnormally");
     }
 }
 
@@ -863,6 +1298,7 @@ fn mint_jwt(
                 .collect(),
         ),
         task_id: principal.scoped_task_id.map(TaskId::as_i64),
+        subagent_depth: principal.subagent_depth,
         iat: OffsetDateTime::now_utc().unix_timestamp(),
     };
     let encoding_key = EncodingKey::from_secret(&signing_key.0);
@@ -922,12 +1358,43 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
             .map(|raw| raw.parse::<TaskStatus>())
             .collect::<Result<_, _>>()
             .map_err(|_| McpAuthError::InvalidClaims)?,
+        None if matches!(sub, McpSubject::Subagent(_)) => {
+            return Err(McpAuthError::InvalidClaims);
+        }
         None => role
             .default_allowed_subtask_target_statuses()
             .iter()
             .copied()
             .collect(),
     };
+
+    if permissions.contains(&McpPermission::SubagentSubmitResult)
+        && !matches!(sub, McpSubject::Subagent(_))
+    {
+        return Err(McpAuthError::InvalidClaims);
+    }
+
+    if matches!(sub, McpSubject::Subagent(_)) {
+        if claims.subagent_depth == 0 || claims.subagent_depth > MAX_SUBAGENT_DEPTH {
+            return Err(McpAuthError::InvalidClaims);
+        }
+        if claims.subagent_depth >= MAX_SUBAGENT_DEPTH
+            && permissions.contains(&McpPermission::SubagentsManage)
+        {
+            return Err(McpAuthError::InvalidClaims);
+        }
+        if !subagent_claims_within_role_bounds(
+            role,
+            &permissions,
+            &allowed_tracks,
+            &allowed_target_statuses,
+            &allowed_subtask_target_statuses,
+        ) {
+            return Err(McpAuthError::InvalidClaims);
+        }
+    } else if claims.subagent_depth != 0 {
+        return Err(McpAuthError::InvalidClaims);
+    }
 
     Ok(McpPrincipal {
         jti: claims.jti,
@@ -936,11 +1403,41 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
         role,
         author_label: claims.author_label,
         scoped_task_id: claims.task_id.map(TaskId::new),
+        subagent_depth: claims.subagent_depth,
         permissions,
         allowed_tracks,
         allowed_target_statuses,
         allowed_subtask_target_statuses,
     })
+}
+
+fn subagent_claims_within_role_bounds(
+    role: McpRole,
+    permissions: &BTreeSet<McpPermission>,
+    allowed_tracks: &BTreeSet<TaskTrack>,
+    allowed_target_statuses: &BTreeSet<TaskStatus>,
+    allowed_subtask_target_statuses: &BTreeSet<TaskStatus>,
+) -> bool {
+    if permissions.contains(&McpPermission::SchedulesManageOwn) {
+        return false;
+    }
+    let role_permissions = role.default_permissions();
+    let permissions_valid = permissions.iter().all(|perm| {
+        *perm == McpPermission::SubagentSubmitResult || role_permissions.contains(perm)
+    });
+    let role_tracks = role.default_allowed_tracks();
+    let tracks_valid = allowed_tracks
+        .iter()
+        .all(|track| role_tracks.contains(track));
+    let role_targets = role.default_allowed_target_statuses();
+    let targets_valid = allowed_target_statuses
+        .iter()
+        .all(|status| role_targets.contains(status));
+    let role_subtask_targets = role.default_allowed_subtask_target_statuses();
+    let subtask_targets_valid = allowed_subtask_target_statuses
+        .iter()
+        .all(|status| role_subtask_targets.contains(status));
+    permissions_valid && tracks_valid && targets_valid && subtask_targets_valid
 }
 
 fn map_jwt_header_error(err: &jsonwebtoken::errors::Error) -> McpAuthError {
@@ -1012,14 +1509,14 @@ fn derive_events_url(mcp_url: &str) -> String {
 
 fn encode_config_json(
     url: &str,
-    role: McpRole,
+    notify_enabled: bool,
     token: &SignedMcpToken,
 ) -> Result<Vec<u8>, McpAuthError> {
     serde_json::to_vec(&McpBridgeConfig {
         url: url.to_owned(),
         token: token.as_str().to_owned(),
         events_url: Some(derive_events_url(url)),
-        notify_enabled: Some(role != McpRole::ProjectManager),
+        notify_enabled: Some(notify_enabled),
     })
     .map_err(|source| McpAuthError::EncodeConfig { source })
 }

@@ -819,7 +819,8 @@ mod tests {
     fn harness_consent_revoked_pinned_session_returns_consent_required()
     -> Result<(), PromptTestError> {
         use beamshift_core::ledger::{
-            Block, BlockId, BlockPayload, Conversation, ConversationId, ReasoningEffort,
+            Block, BlockId, BlockPayload, Conversation, ConversationId, ConversationKind,
+            ReasoningEffort,
         };
         use beamshift_core::manager_catalog::CatalogModel;
         use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionRecord};
@@ -836,6 +837,7 @@ mod tests {
             conversation: Conversation {
                 id: ConversationId::new(1),
                 project_id: ProjectId::new("proj-test"),
+                kind: ConversationKind::Manager,
                 parent_id: None,
                 inherited_block_count: 0,
                 last_processed_block_id: 0,
@@ -1504,7 +1506,8 @@ mod tests {
     -> Result<(), PromptTestError> {
         use beamshift_contracts::ReasoningEffortLevel;
         use beamshift_core::ledger::{
-            Block, BlockId, BlockPayload, Conversation, ConversationId, ReasoningEffort,
+            Block, BlockId, BlockPayload, Conversation, ConversationId, ConversationKind,
+            ReasoningEffort,
         };
 
         use super::super::TurnContext;
@@ -1518,6 +1521,7 @@ mod tests {
             conversation: Conversation {
                 id: ConversationId::new(1),
                 project_id: ProjectId::new("proj-test"),
+                kind: ConversationKind::Manager,
                 parent_id: None,
                 inherited_block_count: 0,
                 last_processed_block_id: 0,

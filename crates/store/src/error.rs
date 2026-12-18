@@ -16,6 +16,7 @@ use crate::board_transition_error::BoardTransitionError;
 use crate::host_command_error::HostCommandStoreError;
 use crate::ledger::LedgerError;
 use crate::schedule::ScheduleStoreError;
+use crate::subagent::SubagentStoreError;
 use crate::writer::WriterError;
 
 #[derive(Debug)]
@@ -401,6 +402,7 @@ pub enum StoreError {
     Ledger(LedgerError),
     Catalog(CatalogStoreError),
     Schedule(ScheduleStoreError),
+    Subagent(SubagentStoreError),
 }
 
 impl fmt::Display for StoreError {
@@ -489,6 +491,7 @@ impl fmt::Display for StoreError {
             Self::HostCommand(err) => err.fmt(f),
             Self::Catalog(err) => err.fmt(f),
             Self::Schedule(err) => err.fmt(f),
+            Self::Subagent(err) => err.fmt(f),
         }
     }
 }
@@ -560,6 +563,7 @@ impl Error for StoreError {
             Self::Ledger(source) => Some(source),
             Self::Catalog(source) => Some(source),
             Self::Schedule(source) => Some(source),
+            Self::Subagent(source) => Some(source),
             Self::ForeignKeyViolation(source) => Some(source),
             Self::TaskWriteRefused(source) => Some(source),
             Self::InvalidStoredValue(source) => Some(source),
@@ -647,5 +651,11 @@ impl From<CatalogStoreError> for StoreError {
 impl From<ScheduleStoreError> for StoreError {
     fn from(error: ScheduleStoreError) -> Self {
         Self::Schedule(error)
+    }
+}
+
+impl From<SubagentStoreError> for StoreError {
+    fn from(error: SubagentStoreError) -> Self {
+        Self::Subagent(error)
     }
 }

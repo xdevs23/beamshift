@@ -22,7 +22,8 @@ use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, BlockRef, CasOutcome, Conversation, ConversationId,
-    DemotedQueuedMessage, ForkContinuation, LedgerStore, NewBlock, ObservedState, Role,
+    ConversationKind, DemotedQueuedMessage, ForkContinuation, LedgerStore, NewBlock, ObservedState,
+    Role,
 };
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::ManagerSessionStore;
@@ -1513,7 +1514,7 @@ fn load_project_conversation(
     let conversation = store
         .get_conversation(conv_id)
         .map_err(|err| ManagerApiError::from_store(&err))?
-        .filter(|conv| conv.project_id == *project_id)
+        .filter(|conv| conv.project_id == *project_id && conv.kind == ConversationKind::Manager)
         .ok_or(ManagerApiError::ConversationNotFound {
             id: conv_id.as_i64(),
         })?;
@@ -3868,6 +3869,83 @@ mod create_conversation_tests {
                 reasoning_effort: ReasoningEffort::High,
             })
         );
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manager_routes_reject_subagent_ledger_conversations() -> Result<(), DeleteTestError> {
+        use beamshift_core::ledger::ReasoningEffort;
+        use beamshift_core::subagent::{NewSubagentRun, SubagentStore};
+
+        use super::{
+            delete_project_conversation, load_conversation_response, load_project_conversation,
+            set_conversation_board_notifications,
+        };
+
+        let fixture = TestManagerFixture::new("beamshift-pm-reject-subagent").await?;
+        let project_id = create_test_project(&fixture.store, "proj-pm-sub", &fixture.dir.path)?;
+        let manager = fixture.store.create_conversation(&project_id)?;
+        assert!(manager.board_notifications_enabled);
+
+        let sub = fixture.store.create_subagent(&NewSubagentRun {
+            parent_conversation_id: manager.id,
+            parent_subagent_id: None,
+            project_id: project_id.clone(),
+            role: String::from("analyst"),
+            task_prompt: String::from("Inspect ledger"),
+            workspace_subdir: String::new(),
+            harness: HarnessId::parse("cc")?,
+            model: String::from("claude-opus-4-6"),
+            reasoning_effort: ReasoningEffort::High,
+            depth: 1,
+        })?;
+        let sub_conv_id = sub.ledger_conversation_id;
+
+        assert!(matches!(
+            load_project_conversation(&fixture.store, &project_id, sub_conv_id),
+            Err(ManagerApiError::ConversationNotFound { id }) if id == sub_conv_id.as_i64()
+        ));
+        assert!(matches!(
+            load_conversation_response(
+                &fixture.store,
+                &fixture.runner,
+                &fixture.harnesses,
+                project_id.clone(),
+                Some(sub_conv_id.as_i64()),
+            )
+            .await,
+            Err(ManagerApiError::ConversationNotFound { id }) if id == sub_conv_id.as_i64()
+        ));
+        assert!(matches!(
+            delete_project_conversation(
+                &fixture.store,
+                &fixture.runner,
+                &fixture.pool,
+                &fixture.bus,
+                project_id.clone(),
+                sub_conv_id,
+            )
+            .await,
+            Err(ManagerApiError::ConversationNotFound { id }) if id == sub_conv_id.as_i64()
+        ));
+        assert!(matches!(
+            set_conversation_board_notifications(
+                &fixture.store,
+                &fixture.bus,
+                &fixture.board_notify,
+                project_id.clone(),
+                sub_conv_id,
+                true,
+            )
+            .await,
+            Err(ManagerApiError::ConversationNotFound { id }) if id == sub_conv_id.as_i64()
+        ));
+
+        let loaded_manager = load_project_conversation(&fixture.store, &project_id, manager.id)?;
+        assert!(loaded_manager.board_notifications_enabled);
+        assert!(fixture.store.get_subagent(sub.id)?.is_some());
 
         fixture.finish().await;
         Ok(())

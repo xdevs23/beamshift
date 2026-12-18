@@ -889,3 +889,34 @@ async fn schedule_tools_enforce_interval_cron_timezone_past_once_and_cap_guardra
     fx.assert_no_bus_signal();
     Ok(())
 }
+
+#[tokio::test]
+async fn schedule_tools_reject_subagent_subject() -> Result<(), ScheduleMcpTestError> {
+    let fx = ScheduleFixture::new("beamshift-mcp-sched-subagent")?;
+    let subagent = McpPrincipal::for_role(
+        String::from("jti-subagent"),
+        McpSubject::Subagent(beamshift_core::subagent::SubagentId::new(9)),
+        fx.project_id.clone(),
+        McpRole::ProjectManager,
+        String::from("Subagent"),
+    );
+    let visible_names: Vec<&str> = list_tools(&subagent)
+        .into_iter()
+        .map(|def| def.name)
+        .collect();
+    for tool in SCHEDULE_TOOLS {
+        assert!(!tool.is_visible_to(&subagent));
+        assert!(!visible_names.contains(&tool.as_str()));
+        let err = fx.call_err(&subagent, tool, json!({})).await?;
+        assert!(err.contains("Permission denied"));
+    }
+    let ctx = fx.ctx();
+    let direct = handle_schedule_list(&ctx, &subagent, Some(json!({}))).await;
+    assert!(matches!(
+        direct,
+        Err(ToolCallError::Schedule(
+            ScheduleToolError::RequiresManagerSession
+        ))
+    ));
+    Ok(())
+}

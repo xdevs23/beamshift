@@ -1,10 +1,63 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::error::Error;
 use std::fmt;
+use std::str::FromStr;
 
 use crate::attachment::StoredAttachment;
 use crate::ledger::block::{BlockId, NewBlock};
 use crate::project::ProjectId;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConversationKind {
+    Manager,
+    Subagent,
+}
+
+impl ConversationKind {
+    pub const ALL: &'static [Self] = &[Self::Manager, Self::Subagent];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manager => "manager",
+            Self::Subagent => "subagent",
+        }
+    }
+}
+
+impl fmt::Display for ConversationKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationKindParseError {
+    pub raw: String,
+}
+
+impl fmt::Display for ConversationKindParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "unknown conversation kind: {}", self.raw)
+    }
+}
+
+impl Error for ConversationKindParseError {}
+
+impl FromStr for ConversationKind {
+    type Err = ConversationKindParseError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "manager" => Ok(Self::Manager),
+            "subagent" => Ok(Self::Subagent),
+            other => Err(ConversationKindParseError {
+                raw: other.to_owned(),
+            }),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConversationId(i64);
@@ -31,6 +84,7 @@ impl fmt::Display for ConversationId {
 pub struct Conversation {
     pub id: ConversationId,
     pub project_id: ProjectId,
+    pub kind: ConversationKind,
     pub parent_id: Option<ConversationId>,
     pub inherited_block_count: i64,
     pub last_processed_block_id: i64,

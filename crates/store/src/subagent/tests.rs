@@ -1,0 +1,898 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::error::Error;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use beamshift_core::ledger::{
+    BlockPayload, BlockRef, ConversationId, ConversationKind, ForkContinuation, LedgerStore,
+    NewBlock, ReasoningEffort, RenderVersion, Role, StreamId, StreamingDelta, StreamingKind,
+};
+use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_core::store::{Database, SchemaVersion};
+use beamshift_core::subagent::{
+    NewSubagentRun, SubagentId, SubagentStatus, SubagentStore, SubagentValidationError,
+};
+use beamshift_core::{HarnessId, InvalidHarnessId};
+use rusqlite::{Connection, ErrorCode, ffi, params};
+use uuid::Uuid;
+
+use crate::{LedgerError, SqliteStore, StoreError, SubagentStoreError};
+
+#[derive(Debug)]
+enum SubagentTestError {
+    Io(io::Error),
+    Store(StoreError),
+    Sqlite(rusqlite::Error),
+    Harness(InvalidHarnessId),
+    MissingSubagent(SubagentId),
+    MissingConversation(ConversationId),
+}
+
+impl fmt::Display for SubagentTestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => err.fmt(formatter),
+            Self::Store(err) => err.fmt(formatter),
+            Self::Sqlite(err) => err.fmt(formatter),
+            Self::Harness(err) => err.fmt(formatter),
+            Self::MissingSubagent(id) => write!(formatter, "missing expected subagent {id}"),
+            Self::MissingConversation(id) => {
+                write!(formatter, "missing expected conversation {id}")
+            }
+        }
+    }
+}
+
+impl Error for SubagentTestError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(source) => Some(source),
+            Self::Store(source) => Some(source),
+            Self::Sqlite(source) => Some(source),
+            Self::Harness(source) => Some(source),
+            Self::MissingSubagent(_) | Self::MissingConversation(_) => None,
+        }
+    }
+}
+
+impl From<io::Error> for SubagentTestError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<StoreError> for SubagentTestError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<rusqlite::Error> for SubagentTestError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+impl From<InvalidHarnessId> for SubagentTestError {
+    fn from(error: InvalidHarnessId) -> Self {
+        Self::Harness(error)
+    }
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, io::Error> {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.path) {
+            tracing::warn!(
+                path = %self.path.display(),
+                %err,
+                "failed to clean up subagent store test temp dir"
+            );
+        }
+    }
+}
+
+fn create_project(store: &SqliteStore, id: &str, root: &str) -> Result<ProjectId, StoreError> {
+    let project_id = ProjectId::new(id);
+    let created = store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: format!("Project {id}"),
+        root_path: root.to_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(created.id, project_id);
+    Ok(project_id)
+}
+
+fn sample_new_subagent(
+    parent_conversation_id: ConversationId,
+    project_id: &ProjectId,
+    role: &str,
+) -> Result<NewSubagentRun, InvalidHarnessId> {
+    Ok(NewSubagentRun {
+        parent_conversation_id,
+        parent_subagent_id: None,
+        project_id: project_id.clone(),
+        role: role.to_owned(),
+        task_prompt: String::from("Investigate subagent storage"),
+        workspace_subdir: String::from("work/research"),
+        harness: "claude".parse::<HarnessId>()?,
+        model: String::from("claude-opus-4-6"),
+        reasoning_effort: ReasoningEffort::High,
+        depth: 1,
+    })
+}
+
+fn assert_check_constraint_failed(result: &rusqlite::Result<usize>) {
+    assert!(
+        matches!(
+            result,
+            Err(rusqlite::Error::SqliteFailure(err, Some(message)))
+                if err.code == ErrorCode::ConstraintViolation
+                    && err.extended_code == ffi::SQLITE_CONSTRAINT_CHECK
+                    && message.contains("CHECK constraint failed")
+        ),
+        "expected SQLite CHECK constraint failure, got {result:?}"
+    );
+}
+
+fn assert_trigger_abort(result: &rusqlite::Result<usize>, expected_message: &str) {
+    assert!(
+        matches!(
+            result,
+            Err(rusqlite::Error::SqliteFailure(err, Some(message)))
+                if err.code == ErrorCode::ConstraintViolation
+                    && err.extended_code == ffi::SQLITE_CONSTRAINT_TRIGGER
+                    && message.contains(expected_message)
+        ),
+        "expected SQLite trigger abort containing {expected_message:?}, got {result:?}"
+    );
+}
+
+fn assert_migration_28_constraints(conn: &Connection, run: &beamshift_core::subagent::SubagentRun) {
+    let expected_trigger_msg = "invalid conversation_kind and owner_conversation_id combination";
+    for sql in [
+        "INSERT INTO conversations
+            (project_id, parent_id, inherited_block_count, last_processed_block_id,
+             created_at, board_notifications_enabled, board_notifications_cursor,
+             conversation_kind, owner_conversation_id)
+         VALUES ('proj-v27', NULL, 0, 0, 2, 0, 0, 'manager', 31);",
+        "INSERT INTO conversations
+            (project_id, parent_id, inherited_block_count, last_processed_block_id,
+             created_at, board_notifications_enabled, board_notifications_cursor,
+             conversation_kind, owner_conversation_id)
+         VALUES ('proj-v27', NULL, 0, 0, 2, 0, 0, 'subagent', NULL);",
+        "UPDATE conversations SET owner_conversation_id = 31 WHERE id = 31;",
+    ] {
+        assert_trigger_abort(&conn.execute(sql, []), expected_trigger_msg);
+    }
+    for sql in [
+        "UPDATE conversations SET conversation_kind = 'manager' WHERE id = ?1;",
+        "UPDATE conversations SET owner_conversation_id = NULL WHERE id = ?1;",
+    ] {
+        assert_trigger_abort(
+            &conn.execute(sql, params![run.ledger_conversation_id.as_i64()]),
+            expected_trigger_msg,
+        );
+    }
+    for sql in [
+        "UPDATE subagents SET status = 'paused' WHERE id = ?1;",
+        "UPDATE subagents SET finished_at = 99 WHERE id = ?1;",
+        "UPDATE subagents SET status = 'completed', finished_at = 99 WHERE id = ?1;",
+        "UPDATE subagents SET status = 'failed', finished_at = 99 WHERE id = ?1;",
+        "UPDATE subagents SET status = 'stopped', finished_at = 99, error_message = 'nope' WHERE id = ?1;",
+    ] {
+        assert_check_constraint_failed(&conn.execute(sql, params![run.id.as_i64()]));
+    }
+}
+
+fn seed_v27_database(db_path: &Path) -> Result<(), SubagentTestError> {
+    let mut conn = Connection::open(db_path)?;
+    crate::configure_connection(&conn)?;
+    let pre_v28: Vec<_> = crate::migrations::MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version < SchemaVersion::new(28))
+        .copied()
+        .collect();
+    crate::apply_migrations(&mut conn, &pre_v28)?;
+
+    let statements = [
+        "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+         VALUES ('proj-v27', 'Legacy', '/tmp/v27', 1, 1);",
+        "INSERT INTO conversations
+            (id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+             created_at, board_notifications_enabled, board_notifications_cursor)
+         VALUES (31, 'proj-v27', NULL, 0, 101, 1, 1, 42);",
+        "INSERT INTO blocks (id, block_type, frontend_visible, created_at)
+         VALUES (101, 'text', 1, 1);",
+        "INSERT INTO block_text (block_id, role, content, queued_from)
+         VALUES (101, 'user', 'existing pre-v28 message', NULL);",
+        "INSERT INTO conversation_blocks (conversation_id, block_id)
+         VALUES (31, 101);",
+    ];
+    for sql in statements {
+        assert_eq!(conn.execute(sql, [])?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_28_upgrades_v27_db_and_enforces_subagent_constraints() -> Result<(), SubagentTestError>
+{
+    let dir = TempDirGuard::new("beamshift-m28-upgrade")?;
+    let db_path = dir.path.join("state.db");
+    seed_v27_database(&db_path)?;
+
+    let store = SqliteStore::open(&dir.path)?;
+    let status = store.status()?;
+    assert_eq!(status.schema_version, SchemaVersion::new(28));
+    assert!(status.foreign_keys_enabled);
+
+    let project_id = ProjectId::new("proj-v27");
+    let conv_id = ConversationId::new(31);
+    let conversations = store.list_conversations(&project_id)?;
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].id, conv_id);
+    assert_eq!(conversations[0].kind, ConversationKind::Manager);
+    assert!(conversations[0].board_notifications_enabled);
+    assert_eq!(conversations[0].board_notifications_cursor, 42);
+    assert_eq!(conversations[0].last_processed_block_id, 101);
+    let blocks = store.list_blocks(conv_id)?;
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        blocks[0].payload,
+        BlockPayload::Text {
+            role: Role::User,
+            content: String::from("existing pre-v28 message"),
+            queued_from: None,
+        }
+    );
+
+    let run = store.create_subagent(&sample_new_subagent(conv_id, &project_id, "analyst")?)?;
+    assert_eq!(run.status, SubagentStatus::Running);
+    assert_eq!(store.list_conversations(&project_id)?.len(), 1);
+    drop(store);
+
+    let conn = Connection::open(&db_path)?;
+    crate::configure_connection(&conn)?;
+    let (legacy_kind, legacy_owner): (String, Option<i64>) = conn.query_row(
+        "SELECT conversation_kind, owner_conversation_id FROM conversations WHERE id = 31;",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(legacy_kind, "manager");
+    assert_eq!(legacy_owner, None);
+
+    let (sub_kind, sub_owner): (String, Option<i64>) = conn.query_row(
+        "SELECT conversation_kind, owner_conversation_id FROM conversations WHERE id = ?1;",
+        params![run.ledger_conversation_id.as_i64()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(sub_kind, "subagent");
+    assert_eq!(sub_owner, Some(31));
+
+    assert_migration_28_constraints(&conn, &run);
+    Ok(())
+}
+
+#[test]
+fn subagent_ledger_isolation_and_nudging() -> Result<(), SubagentTestError> {
+    let dir = TempDirGuard::new("beamshift-subagent-ledger")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-sub-1", "/tmp/proj-sub-1")?;
+    let parent = store.create_conversation(&project_id)?;
+
+    let mut run_input = sample_new_subagent(parent.id, &project_id, "  designer  ")?;
+    run_input.workspace_subdir = String::from("./drafts/v2/");
+    let run = store.create_subagent(&run_input)?;
+    assert_eq!(run.role, "designer");
+    assert_eq!(run.workspace_subdir, "drafts/v2");
+    assert_eq!(run.status, SubagentStatus::Running);
+    assert_eq!(run.nudge_count, 0);
+    assert!(run.result.is_none());
+    assert!(run.finished_at.is_none());
+
+    assert_eq!(store.list_conversations(&project_id)?.len(), 1);
+    assert_eq!(store.list_all_conversations()?.len(), 1);
+    let ledger_conv = store.get_conversation(run.ledger_conversation_id)?.ok_or(
+        SubagentTestError::MissingConversation(run.ledger_conversation_id),
+    )?;
+    assert_eq!(ledger_conv.project_id, project_id);
+    assert_eq!(ledger_conv.kind, ConversationKind::Subagent);
+
+    let block_ids = store.append_blocks(
+        run.ledger_conversation_id,
+        &[NewBlock::visible(BlockPayload::Text {
+            role: Role::Assistant,
+            content: String::from("Working on draft"),
+            queued_from: None,
+        })],
+    )?;
+    assert_eq!(block_ids.len(), 1);
+    assert_eq!(store.list_blocks(run.ledger_conversation_id)?.len(), 1);
+
+    let tail = store.upsert_streaming_tail(
+        run.ledger_conversation_id,
+        &StreamingDelta {
+            stream_id: StreamId::new("stream-1"),
+            kind: StreamingKind::Text,
+            delta: String::from("streaming..."),
+        },
+    )?;
+    assert_eq!(tail.content, "streaming...");
+    assert_eq!(
+        store
+            .list_streaming_tails(run.ledger_conversation_id)?
+            .len(),
+        1
+    );
+
+    let nudged = store.increment_subagent_nudge(run.id)?;
+    assert_eq!(nudged.nudge_count, 1);
+    let nudged_again = store.increment_subagent_nudge(run.id)?;
+    assert_eq!(nudged_again.nudge_count, 2);
+    Ok(())
+}
+
+#[test]
+fn subagent_terminal_immutability_and_result_retention() -> Result<(), SubagentTestError> {
+    let dir = TempDirGuard::new("beamshift-subagent-terminal")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-sub-2", "/tmp/proj-sub-2")?;
+    let parent = store.create_conversation(&project_id)?;
+    let run = store.create_subagent(&sample_new_subagent(parent.id, &project_id, "designer")?)?;
+
+    assert!(matches!(
+        store.complete_subagent(run.id, "   ", "body"),
+        Err(StoreError::Subagent(SubagentStoreError::Validation(
+            SubagentValidationError::BlankResultSummary
+        )))
+    ));
+    assert!(matches!(
+        store.complete_subagent(run.id, "ok", "   "),
+        Err(StoreError::Subagent(SubagentStoreError::Validation(
+            SubagentValidationError::BlankResultContent
+        )))
+    ));
+
+    let completed =
+        store.complete_subagent(run.id, "  Draft ready  ", "# Detailed Report\nBody")?;
+    assert_eq!(completed.status, SubagentStatus::Completed);
+    assert!(completed.finished_at.is_some());
+    let expected_result = completed.result.clone();
+    assert_eq!(
+        expected_result.as_ref().map(|res| res.summary.as_str()),
+        Some("Draft ready")
+    );
+    assert_eq!(
+        expected_result.as_ref().map(|res| res.content.as_str()),
+        Some("# Detailed Report\nBody")
+    );
+
+    for _ in 0..3 {
+        let fetched = store
+            .get_subagent(run.id)?
+            .ok_or(SubagentTestError::MissingSubagent(run.id))?;
+        assert_eq!(fetched.result, expected_result);
+    }
+
+    assert!(matches!(
+        store.complete_subagent(run.id, "again", "overwrite"),
+        Err(StoreError::Subagent(SubagentStoreError::AlreadyTerminal {
+            id,
+            status: SubagentStatus::Completed
+        })) if id == run.id
+    ));
+    assert!(matches!(
+        store.fail_subagent(run.id, "late error"),
+        Err(StoreError::Subagent(SubagentStoreError::AlreadyTerminal {
+            id,
+            status: SubagentStatus::Completed
+        })) if id == run.id
+    ));
+    assert!(matches!(
+        store.stop_subagent(run.id),
+        Err(StoreError::Subagent(SubagentStoreError::AlreadyTerminal {
+            id,
+            status: SubagentStatus::Completed
+        })) if id == run.id
+    ));
+    assert!(matches!(
+        store.increment_subagent_nudge(run.id),
+        Err(StoreError::Subagent(SubagentStoreError::AlreadyTerminal {
+            id,
+            status: SubagentStatus::Completed
+        })) if id == run.id
+    ));
+
+    let second = store.create_subagent(&sample_new_subagent(parent.id, &project_id, "auditor")?)?;
+    let failed = store.fail_subagent(second.id, "  process exited  ")?;
+    assert_eq!(failed.status, SubagentStatus::Failed);
+    assert_eq!(failed.error_message.as_deref(), Some("process exited"));
+    assert!(failed.finished_at.is_some());
+    assert!(matches!(
+        store.stop_subagent(second.id),
+        Err(StoreError::Subagent(SubagentStoreError::AlreadyTerminal {
+            id,
+            status: SubagentStatus::Failed
+        })) if id == second.id
+    ));
+
+    let third = store.create_subagent(&sample_new_subagent(parent.id, &project_id, "explorer")?)?;
+    let stopped = store.stop_subagent(third.id)?;
+    assert_eq!(stopped.status, SubagentStatus::Stopped);
+    assert!(stopped.finished_at.is_some());
+    assert!(stopped.error_message.is_none());
+    assert!(matches!(
+        store.fail_subagent(third.id, "too late"),
+        Err(StoreError::Subagent(SubagentStoreError::AlreadyTerminal {
+            id,
+            status: SubagentStatus::Stopped
+        })) if id == third.id
+    ));
+
+    assert!(matches!(
+        store.stop_subagent(SubagentId::new(999_999)),
+        Err(StoreError::Subagent(SubagentStoreError::NotFound { .. }))
+    ));
+    Ok(())
+}
+
+#[test]
+fn create_subagent_validates_parent_conversation_and_nested_subagent()
+-> Result<(), SubagentTestError> {
+    let dir = TempDirGuard::new("beamshift-subagent-parents")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let proj_a = create_project(&store, "proj-a", "/tmp/proj-a")?;
+    let proj_b = create_project(&store, "proj-b", "/tmp/proj-b")?;
+    let conv_a = store.create_conversation(&proj_a)?;
+
+    assert!(matches!(
+        store.create_subagent(&sample_new_subagent(
+            ConversationId::new(888),
+            &proj_a,
+            "worker"
+        )?),
+        Err(StoreError::Subagent(
+            SubagentStoreError::ParentConversationNotFound { .. }
+        ))
+    ));
+    assert!(matches!(
+        store.create_subagent(&sample_new_subagent(conv_a.id, &proj_b, "worker")?),
+        Err(StoreError::Subagent(
+            SubagentStoreError::ParentConversationProjectMismatch { .. }
+        ))
+    ));
+
+    let depth1 = store.create_subagent(&sample_new_subagent(conv_a.id, &proj_a, "lead")?)?;
+    assert!(matches!(
+        store.create_subagent(&sample_new_subagent(
+            depth1.ledger_conversation_id,
+            &proj_a,
+            "nested-bad-parent-conv"
+        )?),
+        Err(StoreError::Subagent(
+            SubagentStoreError::ParentConversationNotManager { .. }
+        ))
+    ));
+
+    let mut depth2_input = sample_new_subagent(conv_a.id, &proj_a, "leaf")?;
+    depth2_input.parent_subagent_id = Some(depth1.id);
+    depth2_input.depth = 2;
+    let depth2 = store.create_subagent(&depth2_input)?;
+    assert_eq!(depth2.parent_subagent_id, Some(depth1.id));
+    assert_eq!(depth2.depth, 2);
+
+    let listed = store.list_subagents_for_conversation(conv_a.id)?;
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, depth1.id);
+    assert_eq!(listed[1].id, depth2.id);
+
+    let completed_parent = store.complete_subagent(depth1.id, "done", "result")?;
+    assert_eq!(completed_parent.status, SubagentStatus::Completed);
+    let mut under_completed = sample_new_subagent(conv_a.id, &proj_a, "late-child")?;
+    under_completed.parent_subagent_id = Some(depth1.id);
+    under_completed.depth = 2;
+    assert!(matches!(
+        store.create_subagent(&under_completed),
+        Err(StoreError::Subagent(
+            SubagentStoreError::ParentSubagentNotRunning {
+                id,
+                status: SubagentStatus::Completed,
+            }
+        )) if id == depth1.id
+    ));
+
+    let failed_parent = store.create_subagent(&sample_new_subagent(conv_a.id, &proj_a, "f")?)?;
+    let failed_parent = store.fail_subagent(failed_parent.id, "boom")?;
+    let mut under_failed = sample_new_subagent(conv_a.id, &proj_a, "late-child-f")?;
+    under_failed.parent_subagent_id = Some(failed_parent.id);
+    under_failed.depth = 2;
+    assert!(matches!(
+        store.create_subagent(&under_failed),
+        Err(StoreError::Subagent(
+            SubagentStoreError::ParentSubagentNotRunning {
+                id,
+                status: SubagentStatus::Failed,
+            }
+        )) if id == failed_parent.id
+    ));
+
+    let stopped_parent = store.create_subagent(&sample_new_subagent(conv_a.id, &proj_a, "s")?)?;
+    let stopped_parent = store.stop_subagent(stopped_parent.id)?;
+    let mut under_stopped = sample_new_subagent(conv_a.id, &proj_a, "late-child-s")?;
+    under_stopped.parent_subagent_id = Some(stopped_parent.id);
+    under_stopped.depth = 2;
+    assert!(matches!(
+        store.create_subagent(&under_stopped),
+        Err(StoreError::Subagent(
+            SubagentStoreError::ParentSubagentNotRunning {
+                id,
+                status: SubagentStatus::Stopped,
+            }
+        )) if id == stopped_parent.id
+    ));
+    Ok(())
+}
+
+fn append_text_block(
+    store: &SqliteStore,
+    conversation_id: ConversationId,
+    role: Role,
+    content: &str,
+) -> Result<(), StoreError> {
+    let ids = store.append_blocks(
+        conversation_id,
+        &[NewBlock::visible(BlockPayload::Text {
+            role,
+            content: content.to_owned(),
+            queued_from: None,
+        })],
+    )?;
+    assert_eq!(ids.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn deleting_parent_conversation_cascades_subagents_ledgers_and_releases_blocks()
+-> Result<(), SubagentTestError> {
+    let dir = TempDirGuard::new("beamshift-subagent-cascade-delete")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-del", "/tmp/proj-del")?;
+    let doomed_parent = store.create_conversation(&project_id)?;
+    let surviving_parent = store.create_conversation(&project_id)?;
+    append_text_block(&store, doomed_parent.id, Role::User, "Spawn subagents")?;
+
+    let sub1 =
+        store.create_subagent(&sample_new_subagent(doomed_parent.id, &project_id, "one")?)?;
+    let sub1_blocks = store.append_blocks(
+        sub1.ledger_conversation_id,
+        &[
+            NewBlock::visible(BlockPayload::ToolCall {
+                call_id: String::from("call-1"),
+                name: String::from("read_file"),
+                input: String::from("{}"),
+                interactive: false,
+            }),
+            NewBlock::visible(BlockPayload::ToolResult {
+                call_id: String::from("call-1"),
+                source_block_id: BlockRef::InBatch(0),
+                content: String::from("file contents"),
+                render_version: RenderVersion::new(1),
+            }),
+        ],
+    )?;
+    assert_eq!(sub1_blocks.len(), 2);
+
+    let mut sub2_input = sample_new_subagent(doomed_parent.id, &project_id, "two")?;
+    sub2_input.parent_subagent_id = Some(sub1.id);
+    sub2_input.depth = 2;
+    let sub2 = store.create_subagent(&sub2_input)?;
+    let completed = store.complete_subagent(sub1.id, "finished", "full stored result")?;
+    assert_eq!(completed.status, SubagentStatus::Completed);
+    append_text_block(
+        &store,
+        sub2.ledger_conversation_id,
+        Role::Assistant,
+        "nested work",
+    )?;
+
+    let surviving_sub = store.create_subagent(&sample_new_subagent(
+        surviving_parent.id,
+        &project_id,
+        "keep",
+    )?)?;
+    append_text_block(
+        &store,
+        surviving_sub.ledger_conversation_id,
+        Role::Assistant,
+        "still alive",
+    )?;
+
+    assert!(store.delete_conversation(&project_id, doomed_parent.id)?);
+    assert!(store.get_subagent(sub1.id)?.is_none());
+    assert!(store.get_subagent(sub2.id)?.is_none());
+    assert!(
+        store
+            .list_subagents_for_conversation(doomed_parent.id)?
+            .is_empty()
+    );
+    assert!(
+        store
+            .get_conversation(sub1.ledger_conversation_id)?
+            .is_none()
+    );
+    assert!(
+        store
+            .get_conversation(sub2.ledger_conversation_id)?
+            .is_none()
+    );
+    assert!(store.get_subagent(surviving_sub.id)?.is_some());
+    assert_eq!(
+        store
+            .list_blocks(surviving_sub.ledger_conversation_id)?
+            .len(),
+        1
+    );
+
+    let db_path = store.path().to_path_buf();
+    drop(store);
+
+    let conn = Connection::open(&db_path)?;
+    let orphan_blocks: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM blocks
+         WHERE id NOT IN (SELECT block_id FROM conversation_blocks);",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(orphan_blocks, 0);
+    let total_blocks: i64 = conn.query_row("SELECT COUNT(*) FROM blocks;", [], |row| row.get(0))?;
+    assert_eq!(total_blocks, 1);
+    Ok(())
+}
+
+#[test]
+fn moving_parent_conversation_updates_subagents_and_ledger_project_ids()
+-> Result<(), SubagentTestError> {
+    let dir = TempDirGuard::new("beamshift-subagent-move")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let source = create_project(&store, "proj-src", "/tmp/proj-src")?;
+    let target = create_project(&store, "proj-dst", "/tmp/proj-dst")?;
+    let parent = store.create_conversation(&source)?;
+
+    let sub1 = store.create_subagent(&sample_new_subagent(parent.id, &source, "researcher")?)?;
+    let mut sub2_input = sample_new_subagent(parent.id, &source, "writer")?;
+    sub2_input.parent_subagent_id = Some(sub1.id);
+    sub2_input.depth = 2;
+    let sub2 = store.create_subagent(&sub2_input)?;
+    let appended = store.append_blocks(
+        sub1.ledger_conversation_id,
+        &[NewBlock::visible(BlockPayload::Text {
+            role: Role::Assistant,
+            content: String::from("notes"),
+            queued_from: None,
+        })],
+    )?;
+    assert_eq!(appended.len(), 1);
+    let sub_tail = store.upsert_streaming_tail(
+        sub1.ledger_conversation_id,
+        &StreamingDelta {
+            stream_id: StreamId::new("sub-stream-1"),
+            kind: StreamingKind::Text,
+            delta: String::from("partial output"),
+        },
+    )?;
+    assert_eq!(sub_tail.content, "partial output");
+
+    let moved = store.move_conversation(&source, parent.id, &target)?;
+    assert_eq!(moved.conversation.project_id, target);
+    assert!(
+        store
+            .list_streaming_tails(sub1.ledger_conversation_id)?
+            .is_empty()
+    );
+
+    let moved_sub1 = store
+        .get_subagent(sub1.id)?
+        .ok_or(SubagentTestError::MissingSubagent(sub1.id))?;
+    let moved_sub2 = store
+        .get_subagent(sub2.id)?
+        .ok_or(SubagentTestError::MissingSubagent(sub2.id))?;
+    assert_eq!(moved_sub1.project_id, target);
+    assert_eq!(moved_sub2.project_id, target);
+
+    let ledger1 = store.get_conversation(sub1.ledger_conversation_id)?.ok_or(
+        SubagentTestError::MissingConversation(sub1.ledger_conversation_id),
+    )?;
+    let ledger2 = store.get_conversation(sub2.ledger_conversation_id)?.ok_or(
+        SubagentTestError::MissingConversation(sub2.ledger_conversation_id),
+    )?;
+    assert_eq!(ledger1.project_id, target);
+    assert_eq!(ledger2.project_id, target);
+
+    assert!(store.list_conversations(&source)?.is_empty());
+    let target_convs = store.list_conversations(&target)?;
+    assert_eq!(target_convs.len(), 1);
+    assert_eq!(target_convs[0].id, parent.id);
+    assert_eq!(store.list_blocks(sub1.ledger_conversation_id)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn startup_recovery_marks_only_running_subagents_failed() -> Result<(), SubagentTestError> {
+    let dir = TempDirGuard::new("beamshift-subagent-startup")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-boot", "/tmp/proj-boot")?;
+    let parent = store.create_conversation(&project_id)?;
+
+    let running_a = store.create_subagent(&sample_new_subagent(parent.id, &project_id, "r1")?)?;
+    let completed = store.create_subagent(&sample_new_subagent(parent.id, &project_id, "done")?)?;
+    let completed = store.complete_subagent(completed.id, "done", "result body")?;
+    let stopped = store.create_subagent(&sample_new_subagent(parent.id, &project_id, "stop")?)?;
+    let stopped = store.stop_subagent(stopped.id)?;
+    let running_b = store.create_subagent(&sample_new_subagent(parent.id, &project_id, "r2")?)?;
+
+    assert_eq!(store.list_running_subagents()?.len(), 2);
+
+    let recovered = store.mark_running_subagents_failed_on_startup("  server restarted  ")?;
+    assert_eq!(recovered.len(), 2);
+    assert_eq!(recovered[0].id, running_a.id);
+    assert_eq!(recovered[1].id, running_b.id);
+    for run in &recovered {
+        assert_eq!(run.status, SubagentStatus::Failed);
+        assert_eq!(run.error_message.as_deref(), Some("server restarted"));
+        assert!(run.finished_at.is_some());
+    }
+    assert!(store.list_running_subagents()?.is_empty());
+
+    let still_completed = store
+        .get_subagent(completed.id)?
+        .ok_or(SubagentTestError::MissingSubagent(completed.id))?;
+    assert_eq!(still_completed, completed);
+    let still_stopped = store
+        .get_subagent(stopped.id)?
+        .ok_or(SubagentTestError::MissingSubagent(stopped.id))?;
+    assert_eq!(still_stopped, stopped);
+
+    assert!(
+        store
+            .mark_running_subagents_failed_on_startup("second pass")?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn manager_only_ledger_mutations_reject_subagent_conversations() -> Result<(), SubagentTestError> {
+    let dir = TempDirGuard::new("beamshift-subagent-ledger-guards")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let proj_a = create_project(&store, "proj-guard-a", "/tmp/proj-guard-a")?;
+    let proj_b = create_project(&store, "proj-guard-b", "/tmp/proj-guard-b")?;
+    let manager = store.create_conversation(&proj_a)?;
+    assert!(manager.board_notifications_enabled);
+
+    let sub = store.create_subagent(&sample_new_subagent(manager.id, &proj_a, "worker")?)?;
+    let sub_conv_id = sub.ledger_conversation_id;
+
+    assert!(!store.delete_conversation(&proj_a, sub_conv_id)?);
+    assert!(!store.delete_empty_conversation(sub_conv_id)?);
+    assert!(matches!(
+        store.move_conversation(&proj_a, sub_conv_id, &proj_b),
+        Err(StoreError::Ledger(LedgerError::ConversationNotFound { id }))
+            if id == sub_conv_id.as_i64()
+    ));
+    assert!(matches!(
+        store.fork_conversation(sub_conv_id),
+        Err(StoreError::Ledger(LedgerError::ConversationNotFound { id }))
+            if id == sub_conv_id.as_i64()
+    ));
+    assert!(matches!(
+        store.fork_continuation(
+            sub_conv_id,
+            ForkContinuation::NewThread {
+                up_to_block_id: None,
+                blocks: Vec::new(),
+            },
+        ),
+        Err(StoreError::Ledger(LedgerError::ConversationNotFound { id }))
+            if id == sub_conv_id.as_i64()
+    ));
+    assert!(matches!(
+        store.fork_conversation_to_project(&proj_a, sub_conv_id, &proj_b),
+        Err(StoreError::Ledger(LedgerError::ConversationNotFound { id }))
+            if id == sub_conv_id.as_i64()
+    ));
+    assert_eq!(
+        store.set_board_notifications_for_project(&proj_a, sub_conv_id, true)?,
+        None
+    );
+
+    let still_manager = store
+        .get_conversation(manager.id)?
+        .ok_or(SubagentTestError::MissingConversation(manager.id))?;
+    assert_eq!(still_manager.kind, ConversationKind::Manager);
+    assert!(still_manager.board_notifications_enabled);
+
+    let still_sub_conv = store
+        .get_conversation(sub_conv_id)?
+        .ok_or(SubagentTestError::MissingConversation(sub_conv_id))?;
+    assert_eq!(still_sub_conv.kind, ConversationKind::Subagent);
+    assert!(!still_sub_conv.board_notifications_enabled);
+    assert!(store.get_subagent(sub.id)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn deleting_project_cascades_subagents_and_releases_all_blocks() -> Result<(), SubagentTestError> {
+    let dir = TempDirGuard::new("beamshift-subagent-delete-project")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let doomed_proj = create_project(&store, "proj-doomed", "/tmp/proj-doomed")?;
+    let keep_proj = create_project(&store, "proj-keep", "/tmp/proj-keep")?;
+
+    let doomed_conv = store.create_conversation(&doomed_proj)?;
+    append_text_block(&store, doomed_conv.id, Role::User, "manager message")?;
+    let doomed_sub = store.create_subagent(&sample_new_subagent(
+        doomed_conv.id,
+        &doomed_proj,
+        "worker",
+    )?)?;
+    append_text_block(
+        &store,
+        doomed_sub.ledger_conversation_id,
+        Role::Assistant,
+        "subagent message",
+    )?;
+
+    let keep_conv = store.create_conversation(&keep_proj)?;
+    let keep_sub =
+        store.create_subagent(&sample_new_subagent(keep_conv.id, &keep_proj, "survivor")?)?;
+    append_text_block(
+        &store,
+        keep_sub.ledger_conversation_id,
+        Role::Assistant,
+        "surviving message",
+    )?;
+
+    assert!(store.delete_project(&doomed_proj)?);
+    assert!(store.get_subagent(doomed_sub.id)?.is_none());
+    assert!(
+        store
+            .get_conversation(doomed_sub.ledger_conversation_id)?
+            .is_none()
+    );
+    assert!(store.get_subagent(keep_sub.id)?.is_some());
+    assert_eq!(store.list_blocks(keep_sub.ledger_conversation_id)?.len(), 1);
+
+    let db_path = store.path().to_path_buf();
+    drop(store);
+
+    let conn = Connection::open(&db_path)?;
+    let orphan_blocks: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM blocks
+         WHERE id NOT IN (SELECT block_id FROM conversation_blocks);",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(orphan_blocks, 0);
+    let total_blocks: i64 = conn.query_row("SELECT COUNT(*) FROM blocks;", [], |row| row.get(0))?;
+    assert_eq!(total_blocks, 1);
+    let remaining_subagents: i64 =
+        conn.query_row("SELECT COUNT(*) FROM subagents;", [], |row| row.get(0))?;
+    assert_eq!(remaining_subagents, 1);
+    Ok(())
+}

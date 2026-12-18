@@ -21,6 +21,7 @@ pub mod mcp_auth;
 pub mod project;
 pub mod schedule;
 pub mod store;
+pub mod subagent;
 pub mod task_snippet;
 pub mod terminal;
 pub mod worktree;

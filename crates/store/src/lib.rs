@@ -25,6 +25,7 @@ mod manager_catalog;
 mod manager_sessions;
 mod migrations;
 mod schedule;
+mod subagent;
 mod worktrees;
 mod writer;
 
@@ -51,6 +52,7 @@ pub use error::{
 pub use host_command_error::HostCommandStoreError;
 pub use ledger::LedgerError;
 pub use schedule::{ScheduleColumnParseError, ScheduleStoreError};
+pub use subagent::SubagentStoreError;
 pub use writer::WriterError;
 
 use writer::SqliteWriter;
@@ -306,12 +308,30 @@ impl ProjectStore for SqliteStore {
     fn delete_project(&self, id: &ProjectId) -> Result<bool, Self::Error> {
         let id = id.clone();
         self.transact(move |transaction| {
+            let detached_blocks = transaction
+                .execute(
+                    "DELETE FROM conversation_blocks
+                     WHERE conversation_id IN (
+                         SELECT id FROM conversations WHERE project_id = ?1
+                     );",
+                    params![id.as_str()],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "delete_project_conversation_blocks",
+                    source,
+                })?;
             let deleted = transaction
                 .execute("DELETE FROM projects WHERE id = ?1;", params![id.as_str()])
                 .map_err(|source| StoreError::Query {
                     operation: "delete_project",
                     source,
                 })?;
+            tracing::debug!(
+                project_id = id.as_str(),
+                detached_blocks,
+                deleted,
+                "deleted project"
+            );
             Ok(deleted > 0)
         })
     }

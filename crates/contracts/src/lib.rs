@@ -37,12 +37,14 @@ pub use manager::{
     ManagerConversationResponse, ManagerConversationSettingsDto, ManagerHarnessDto,
     ManagerModelDto, ManagerNixProgressDto, ManagerQueuedMessageDto, ManagerRole, ManagerRunStage,
     ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto,
+    ManagerSubagentDetailResponse, ManagerSubagentDto, ManagerSubagentListResponse,
     ManagerSubagentStatus, ManagerToolCategory, ManagerToolKind, ManagerToolPresentationDto,
     ManagerTransferModeWire, ReasoningEffortLevel, SendManagerMessageRequest,
     SendManagerMessageResponse, SetManagerBoardNotificationsRequest,
-    StopManagerConversationResponse, TransferManagerConversationRequest,
-    TransferManagerConversationResponse, UpdateManagerSettingsRequest, first_non_empty_line,
-    is_valid_custom_model_slug, normalize_custom_model_slug,
+    StopManagerConversationResponse, StopManagerSubagentResponse,
+    TransferManagerConversationRequest, TransferManagerConversationResponse,
+    UpdateManagerSettingsRequest, first_non_empty_line, is_valid_custom_model_slug,
+    normalize_custom_model_slug,
 };
 pub use schedules::{
     CreateScheduleActionRequest, CreateScheduleRequest, CreateScheduleTriggerRequest,

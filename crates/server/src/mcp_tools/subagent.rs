@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-mod types;
+pub(crate) mod types;
 
 use std::collections::BTreeSet;
 use std::error::Error;

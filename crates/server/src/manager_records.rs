@@ -427,7 +427,8 @@ const fn role_to_dto(role: Role) -> ManagerRole {
     }
 }
 
-const fn subagent_status_to_dto(status: SubagentStatus) -> ManagerSubagentStatus {
+#[must_use]
+pub const fn subagent_status_to_dto(status: SubagentStatus) -> ManagerSubagentStatus {
     match status {
         SubagentStatus::Running => ManagerSubagentStatus::Running,
         SubagentStatus::Completed => ManagerSubagentStatus::Completed,

@@ -382,6 +382,7 @@ mod tests {
             is_running: false,
             has_background_work: false,
             run_status: None,
+            subagents: Vec::new(),
         }
     }
 

@@ -1,0 +1,1321 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::error::Error;
+use std::fmt;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::string::FromUtf8Error;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware;
+use axum::routing::get;
+use beamshift_agent_protocol::{
+    AGENT_PROTOCOL_VERSION, AgentCapability, AgentdClientConfig, AgentdToHost, HostToAgentd,
+    SessionKey,
+};
+use beamshift_contracts::{
+    ApiErrorResponse, HarnessId, InvalidHarnessId, ManagerBlockPayloadDto, ManagerStreamKind,
+    ManagerSubagentDetailResponse, ManagerSubagentListResponse, ManagerSubagentStatus,
+    StopManagerSubagentResponse,
+};
+use beamshift_core::auth::{AuthStore, DEFAULT_TOKEN_TTL_SECS, SESSION_TTL_SECS};
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
+use beamshift_core::ledger::{
+    BlockPayload, BlockRef, ConversationId, LedgerStore, NewBlock, ReasoningEffort, RenderVersion,
+    Role, StreamId, StreamingDelta, StreamingKind,
+};
+use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
+use beamshift_core::mcp_auth::McpPrincipal;
+use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_core::subagent::{
+    NewSubagentRun, SubagentAttenuation, SubagentId, SubagentRun, SubagentStatus, SubagentStore,
+};
+use beamshift_guest_wire::McpBridgeConfig;
+use beamshift_harness::HarnessLayerError;
+use beamshift_ledger::bus::{AttachOutcome, PushEnvelope};
+use beamshift_ledger::reactivity::{SCOPE, ScopeNotify};
+use beamshift_store::{SqliteStore, StoreError};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message as ClientMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::{SubagentApiState, routes};
+use crate::agentd_bridge::{AgentdBridgeError, handle_agentd_ws};
+use crate::auth::{BrowserAuthState, require_browser_auth};
+use crate::bus::ChangeHub;
+use crate::harness_policy::HarnessPolicy;
+use crate::harness_policy::test_support::test_harness_policy;
+use crate::manager_api::{ManagerApiError, load_conversation_response};
+use crate::manager_catalog::{ConversationConfig, config_block};
+use crate::manager_records::blocks_to_dtos;
+use crate::mcp_auth::McpAuthError;
+use crate::mcp_tools::subagent::types::SubagentSummaryOutput;
+use crate::subagent_manager::test_support::{TestSubagentRuntime, TestSubagentRuntimeError};
+use crate::subagent_manager::{SpawnSubagentRequest, SubagentRuntimeError};
+
+const LIVE_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+enum SubagentApiTestError {
+    Io(std::io::Error),
+    Store(StoreError),
+    Json(serde_json::Error),
+    Utf8(FromUtf8Error),
+    HarnessLayer(HarnessLayerError),
+    InvalidHarness(InvalidHarnessId),
+    Runtime(TestSubagentRuntimeError),
+    SubagentRuntime(Box<SubagentRuntimeError>),
+    AgentdBridge(Box<AgentdBridgeError>),
+    McpAuth(McpAuthError),
+    Ws(Box<tokio_tungstenite::tungstenite::Error>),
+    Header(axum::http::header::InvalidHeaderValue),
+    Timeout(tokio::time::error::Elapsed),
+    ManagerApi(ManagerApiError),
+    Join(tokio::task::JoinError),
+    Http(&'static str),
+    MissingSessionGrant,
+}
+
+impl fmt::Display for SubagentApiTestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => err.fmt(formatter),
+            Self::Store(err) => err.fmt(formatter),
+            Self::Json(err) => err.fmt(formatter),
+            Self::Utf8(err) => err.fmt(formatter),
+            Self::HarnessLayer(err) => err.fmt(formatter),
+            Self::InvalidHarness(err) => err.fmt(formatter),
+            Self::Runtime(err) => err.fmt(formatter),
+            Self::SubagentRuntime(err) => err.fmt(formatter),
+            Self::AgentdBridge(err) => err.fmt(formatter),
+            Self::McpAuth(err) => err.fmt(formatter),
+            Self::Ws(err) => err.fmt(formatter),
+            Self::Header(err) => err.fmt(formatter),
+            Self::Timeout(err) => err.fmt(formatter),
+            Self::ManagerApi(err) => write!(formatter, "manager api error: {err:?}"),
+            Self::Join(err) => err.fmt(formatter),
+            Self::Http(message) => formatter.write_str(message),
+            Self::MissingSessionGrant => formatter.write_str("expected redeemed session grant"),
+        }
+    }
+}
+
+impl Error for SubagentApiTestError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Store(err) => Some(err),
+            Self::Json(err) => Some(err),
+            Self::Utf8(err) => Some(err),
+            Self::HarnessLayer(err) => Some(err),
+            Self::InvalidHarness(err) => Some(err),
+            Self::Runtime(err) => Some(err),
+            Self::SubagentRuntime(err) => Some(err),
+            Self::AgentdBridge(err) => Some(err),
+            Self::McpAuth(err) => Some(err),
+            Self::Ws(err) => Some(err),
+            Self::Header(err) => Some(err),
+            Self::Timeout(err) => Some(err),
+            Self::Join(err) => Some(err),
+            Self::ManagerApi(_) | Self::Http(_) | Self::MissingSessionGrant => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for SubagentApiTestError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<StoreError> for SubagentApiTestError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<serde_json::Error> for SubagentApiTestError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err)
+    }
+}
+
+impl From<FromUtf8Error> for SubagentApiTestError {
+    fn from(err: FromUtf8Error) -> Self {
+        Self::Utf8(err)
+    }
+}
+
+impl From<HarnessLayerError> for SubagentApiTestError {
+    fn from(err: HarnessLayerError) -> Self {
+        Self::HarnessLayer(err)
+    }
+}
+
+impl From<InvalidHarnessId> for SubagentApiTestError {
+    fn from(err: InvalidHarnessId) -> Self {
+        Self::InvalidHarness(err)
+    }
+}
+
+impl From<TestSubagentRuntimeError> for SubagentApiTestError {
+    fn from(err: TestSubagentRuntimeError) -> Self {
+        Self::Runtime(err)
+    }
+}
+
+impl From<ManagerApiError> for SubagentApiTestError {
+    fn from(err: ManagerApiError) -> Self {
+        Self::ManagerApi(err)
+    }
+}
+
+impl From<tokio::task::JoinError> for SubagentApiTestError {
+    fn from(err: tokio::task::JoinError) -> Self {
+        Self::Join(err)
+    }
+}
+
+impl From<SubagentRuntimeError> for SubagentApiTestError {
+    fn from(err: SubagentRuntimeError) -> Self {
+        Self::SubagentRuntime(Box::new(err))
+    }
+}
+
+impl From<AgentdBridgeError> for SubagentApiTestError {
+    fn from(err: AgentdBridgeError) -> Self {
+        Self::AgentdBridge(Box::new(err))
+    }
+}
+
+impl From<McpAuthError> for SubagentApiTestError {
+    fn from(err: McpAuthError) -> Self {
+        Self::McpAuth(err)
+    }
+}
+
+impl From<tokio_tungstenite::tungstenite::Error> for SubagentApiTestError {
+    fn from(err: tokio_tungstenite::tungstenite::Error) -> Self {
+        Self::Ws(Box::new(err))
+    }
+}
+
+impl From<axum::http::header::InvalidHeaderValue> for SubagentApiTestError {
+    fn from(err: axum::http::header::InvalidHeaderValue) -> Self {
+        Self::Header(err)
+    }
+}
+
+impl From<tokio::time::error::Elapsed> for SubagentApiTestError {
+    fn from(err: tokio::time::error::Elapsed) -> Self {
+        Self::Timeout(err)
+    }
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, std::io::Error> {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.path) {
+            tracing::warn!(
+                path = %self.path.display(),
+                %err,
+                "failed to remove subagent api test directory"
+            );
+        }
+    }
+}
+
+struct TestSubagentApiServer {
+    dir: TempDirGuard,
+    store: Arc<SqliteStore>,
+    harnesses: Arc<HarnessPolicy>,
+    runtime: TestSubagentRuntime,
+    project_a: ProjectId,
+    project_b: ProjectId,
+    primary_chat: ConversationId,
+    secondary_chat: ConversationId,
+    foreign_chat: ConversationId,
+    addr: SocketAddr,
+    bus_rx: mpsc::Receiver<PushEnvelope<ChangeSignal>>,
+    tabs_scope: Arc<ScopeNotify>,
+    shutdown: CancellationToken,
+    handle: JoinHandle<()>,
+}
+
+impl TestSubagentApiServer {
+    async fn start(prefix: &str, enforce_auth: bool) -> Result<Self, SubagentApiTestError> {
+        let dir = TempDirGuard::new(prefix)?;
+        let store = Arc::new(SqliteStore::open(&dir.path)?);
+        let harnesses = test_harness_policy()?;
+
+        let project_a = create_project(&store, "proj-a", &dir.path.join("a"))?;
+        let project_b = create_project(&store, "proj-b", &dir.path.join("b"))?;
+        let primary_chat = store.create_conversation(&project_a)?.id;
+        let secondary_chat = store.create_conversation(&project_a)?.id;
+        let foreign_chat = store.create_conversation(&project_b)?.id;
+
+        let (bus, tabs_signal) = ChangeHub::new();
+        let tabs_scope = Arc::new(ScopeNotify::new());
+        SCOPE
+            .scope(Arc::clone(&tabs_scope), async {
+                tabs_signal.react();
+            })
+            .await;
+        let bus = Arc::new(bus);
+        let (bus_rx, attach_outcome) = bus.attach(None);
+        assert_eq!(attach_outcome, AttachOutcome::Replayed { count: 0 });
+
+        let runtime =
+            TestSubagentRuntime::new_with_store(&dir.path, Arc::clone(&store), Arc::clone(&bus))
+                .await?;
+        runtime.manager_runner.unlatch();
+
+        let state = SubagentApiState {
+            store: Arc::clone(&store),
+            harnesses: Arc::clone(&harnesses),
+            subagents: Arc::clone(&runtime.subagents),
+        };
+        let app = if enforce_auth {
+            let auth_state = BrowserAuthState {
+                store: Arc::clone(&store),
+                tls_enabled: false,
+            };
+            routes()
+                .layer(middleware::from_fn_with_state(
+                    auth_state,
+                    require_browser_auth,
+                ))
+                .with_state(state)
+        } else {
+            routes().with_state(state)
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let shutdown = CancellationToken::new();
+        let server_shutdown = shutdown.clone();
+        let handle = tokio::spawn(async move {
+            let result = axum::serve(listener, app)
+                .with_graceful_shutdown(async move { server_shutdown.cancelled().await })
+                .await;
+            assert!(result.is_ok());
+        });
+
+        Ok(Self {
+            dir,
+            store,
+            harnesses,
+            runtime,
+            project_a,
+            project_b,
+            primary_chat,
+            secondary_chat,
+            foreign_chat,
+            addr,
+            bus_rx,
+            tabs_scope,
+            shutdown,
+            handle,
+        })
+    }
+
+    fn issue_session_cookie(&self) -> Result<String, SubagentApiTestError> {
+        let token = self.store.create_auth_token(DEFAULT_TOKEN_TTL_SECS)?;
+        let grant = self
+            .store
+            .redeem_auth_token(&token.token, SESSION_TTL_SECS)?
+            .ok_or(SubagentApiTestError::MissingSessionGrant)?;
+        Ok(format!(
+            "beamshift_session={}",
+            grant.session.expose_secret()
+        ))
+    }
+
+    fn create_subagent_row(
+        &self,
+        project_id: &ProjectId,
+        parent_conversation_id: ConversationId,
+        role: &str,
+        prompt: &str,
+    ) -> Result<SubagentRun, SubagentApiTestError> {
+        self.create_nested_subagent_row(project_id, parent_conversation_id, None, 1, role, prompt)
+    }
+
+    fn create_nested_subagent_row(
+        &self,
+        project_id: &ProjectId,
+        parent_conversation_id: ConversationId,
+        parent_subagent_id: Option<SubagentId>,
+        depth: u32,
+        role: &str,
+        prompt: &str,
+    ) -> Result<SubagentRun, SubagentApiTestError> {
+        let run = self.store.create_subagent(&NewSubagentRun {
+            parent_conversation_id,
+            parent_subagent_id,
+            project_id: project_id.clone(),
+            role: role.to_owned(),
+            task_prompt: prompt.to_owned(),
+            workspace_subdir: String::from("analysis"),
+            harness: HarnessId::parse("pi")?,
+            model: String::from("test-model"),
+            reasoning_effort: ReasoningEffort::High,
+            depth,
+        })?;
+        Ok(run)
+    }
+
+    async fn request_raw(
+        &self,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+    ) -> Result<(StatusCode, String), SubagentApiTestError> {
+        let mut stream = TcpStream::connect(self.addr).await?;
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+        if let Some(cookie_header) = cookie {
+            req.push_str("Cookie: ");
+            req.push_str(cookie_header);
+            req.push_str("\r\n");
+        }
+        req.push_str("Content-Length: 0\r\n\r\n");
+        stream.write_all(req.as_bytes()).await?;
+
+        let mut buf = Vec::new();
+        let bytes_read = stream.read_to_end(&mut buf).await?;
+        if bytes_read == 0 {
+            return Err(SubagentApiTestError::Http("empty HTTP response"));
+        }
+        let text = String::from_utf8(buf)?;
+        let (head, body) = text
+            .split_once("\r\n\r\n")
+            .ok_or(SubagentApiTestError::Http("missing HTTP header separator"))?;
+        let status_line = head
+            .lines()
+            .next()
+            .ok_or(SubagentApiTestError::Http("missing HTTP status line"))?;
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .ok_or(SubagentApiTestError::Http("missing HTTP status code"))?
+            .parse()
+            .map_err(|_| SubagentApiTestError::Http("invalid HTTP status code"))?;
+        let status = StatusCode::from_u16(status_code)
+            .map_err(|_| SubagentApiTestError::Http("out of range HTTP status code"))?;
+        Ok((status, decode_body(head, body)?))
+    }
+
+    async fn get_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        cookie: Option<&str>,
+    ) -> Result<(StatusCode, T), SubagentApiTestError> {
+        let (status, body) = self.request_raw("GET", path, cookie).await?;
+        let parsed: T = serde_json::from_str(&body)?;
+        Ok((status, parsed))
+    }
+
+    async fn post_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        cookie: Option<&str>,
+    ) -> Result<(StatusCode, T), SubagentApiTestError> {
+        let (status, body) = self.request_raw("POST", path, cookie).await?;
+        let parsed: T = serde_json::from_str(&body)?;
+        Ok((status, parsed))
+    }
+
+    fn drain_bus_topics(&mut self) -> Vec<ChangeTopic> {
+        let mut topics = Vec::new();
+        while let Ok(envelope) = self.bus_rx.try_recv() {
+            topics.push(envelope.event.topic);
+        }
+        topics
+    }
+
+    async fn finish(self) -> Result<(), SubagentApiTestError> {
+        self.shutdown.cancel();
+        self.handle.await?;
+        self.runtime.shutdown().await;
+        drop(self.tabs_scope);
+        drop(self.dir);
+        Ok(())
+    }
+}
+
+fn decode_body(head: &str, raw_body: &str) -> Result<String, SubagentApiTestError> {
+    let chunked = head.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    if !chunked {
+        return Ok(raw_body.to_owned());
+    }
+    let mut out = String::new();
+    let mut rest = raw_body;
+    loop {
+        let (size_hex, after_size) = rest
+            .split_once("\r\n")
+            .ok_or(SubagentApiTestError::Http("malformed chunked header"))?;
+        let size = usize::from_str_radix(size_hex.trim(), 16)
+            .map_err(|_| SubagentApiTestError::Http("invalid chunk size"))?;
+        if size == 0 {
+            break;
+        }
+        if after_size.len() < size + 2 {
+            return Err(SubagentApiTestError::Http("truncated chunk body"));
+        }
+        out.push_str(&after_size[..size]);
+        rest = &after_size[size + 2..];
+    }
+    Ok(out)
+}
+
+fn create_project(
+    store: &SqliteStore,
+    id: &str,
+    root: &std::path::Path,
+) -> Result<ProjectId, SubagentApiTestError> {
+    fs::create_dir_all(root)?;
+    let root_str = root
+        .to_str()
+        .ok_or(SubagentApiTestError::Http("non-utf8 temp path"))?;
+    let project_id = ProjectId::new(id);
+    let created = store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: id.to_owned(),
+        root_path: root_str.to_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(created.id, project_id);
+    Ok(project_id)
+}
+
+#[tokio::test]
+async fn list_subagents_and_manager_snapshot_include_latest_activity()
+-> Result<(), SubagentApiTestError> {
+    let server = TestSubagentApiServer::start("beamshift-subagent-api-list", false).await?;
+
+    let running = server.create_subagent_row(
+        &server.project_a,
+        server.primary_chat,
+        "researcher",
+        "Inspect API routes",
+    )?;
+    let tail = server.store.upsert_streaming_tail(
+        running.ledger_conversation_id,
+        &StreamingDelta {
+            stream_id: StreamId::new("s-1"),
+            kind: StreamingKind::ToolCall {
+                call_id: String::from("call-1"),
+                name: String::from("read_file"),
+            },
+            delta: json!({"path": "crates/server/src/routes.rs"}).to_string(),
+        },
+    )?;
+    assert_eq!(tail.stream_id.as_str(), "s-1");
+
+    let completed = server.create_subagent_row(
+        &server.project_a,
+        server.primary_chat,
+        "drafter",
+        "Write architecture notes",
+    )?;
+    let completed_run = server.store.complete_subagent(
+        completed.id,
+        "Drafted architecture notes",
+        "# Architecture\n\nDetails here.",
+    )?;
+    assert_eq!(completed_run.status, SubagentStatus::Completed);
+
+    let path = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents",
+        server.project_a.as_str(),
+        server.primary_chat.as_i64()
+    );
+    let (status, raw_body) = server.request_raw("GET", &path, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!raw_body.contains("task_prompt"));
+    let listed: ManagerSubagentListResponse = serde_json::from_str(&raw_body)?;
+    assert_eq!(listed.subagents.len(), 2);
+
+    let running_dto = listed
+        .subagents
+        .iter()
+        .find(|item| item.id == running.id.as_i64())
+        .ok_or(SubagentApiTestError::Http("missing running subagent"))?;
+    assert_eq!(running_dto.status, ManagerSubagentStatus::Running);
+    assert!(!running_dto.has_result);
+    assert!(
+        running_dto
+            .latest_activity
+            .as_deref()
+            .is_some_and(|text| text.contains("routes.rs"))
+    );
+
+    let completed_dto = listed
+        .subagents
+        .iter()
+        .find(|item| item.id == completed.id.as_i64())
+        .ok_or(SubagentApiTestError::Http("missing completed subagent"))?;
+    assert_eq!(completed_dto.status, ManagerSubagentStatus::Completed);
+    assert!(completed_dto.has_result);
+    assert_eq!(
+        completed_dto.summary.as_deref(),
+        Some("Drafted architecture notes")
+    );
+    assert!(completed_dto.latest_activity.is_none());
+
+    let snapshot = load_conversation_response(
+        &server.store,
+        &server.runtime.manager_runner,
+        &server.harnesses,
+        server.project_a.clone(),
+        Some(server.primary_chat.as_i64()),
+    )
+    .await?;
+    assert_eq!(snapshot.subagents, listed.subagents);
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn get_subagent_detail_returns_live_blocks_streaming_tails_and_submitted_result()
+-> Result<(), SubagentApiTestError> {
+    let server = TestSubagentApiServer::start("beamshift-subagent-api-detail", false).await?;
+
+    let running = server.create_subagent_row(
+        &server.project_a,
+        server.primary_chat,
+        "analyst",
+        "Check query latency",
+    )?;
+    let appended = server.store.append_blocks(
+        running.ledger_conversation_id,
+        &[
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Check query latency"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Thinking {
+                content: String::from("Checking database indexes"),
+            }),
+        ],
+    )?;
+    assert_eq!(appended.len(), 2);
+    let tail = server.store.upsert_streaming_tail(
+        running.ledger_conversation_id,
+        &StreamingDelta {
+            stream_id: StreamId::new("txt-1"),
+            kind: StreamingKind::Text,
+            delta: String::from("Found an index scan on subagent_runs."),
+        },
+    )?;
+    assert_eq!(tail.stream_id.as_str(), "txt-1");
+
+    let running_path = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents/{}",
+        server.project_a.as_str(),
+        server.primary_chat.as_i64(),
+        running.id.as_i64()
+    );
+    let (status, detail): (StatusCode, ManagerSubagentDetailResponse) =
+        server.get_json(&running_path, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail.subagent.id, running.id.as_i64());
+    assert_eq!(detail.task_prompt, "Check query latency");
+    assert_eq!(detail.blocks.len(), 2);
+    assert_eq!(detail.streaming_tails.len(), 1);
+    assert_eq!(detail.streaming_tails[0].kind, ManagerStreamKind::Text);
+    assert_eq!(
+        detail.streaming_tails[0].content,
+        "Found an index scan on subagent_runs."
+    );
+    assert_eq!(
+        detail.subagent.latest_activity.as_deref(),
+        Some("Found an index scan on subagent_runs.")
+    );
+    assert!(detail.result_content.is_none());
+
+    let completed = server.store.complete_subagent(
+        running.id,
+        "Latency verified",
+        "## Report\n\nAll queries use indexes.",
+    )?;
+    server
+        .store
+        .clear_streaming_tails(completed.ledger_conversation_id)?;
+
+    let (status2, done_detail): (StatusCode, ManagerSubagentDetailResponse) =
+        server.get_json(&running_path, None).await?;
+    assert_eq!(status2, StatusCode::OK);
+    assert_eq!(
+        done_detail.subagent.status,
+        ManagerSubagentStatus::Completed
+    );
+    assert!(done_detail.streaming_tails.is_empty());
+    assert_eq!(
+        done_detail.result_summary.as_deref(),
+        Some("Latency verified")
+    );
+    assert_eq!(
+        done_detail.result_content.as_deref(),
+        Some("## Report\n\nAll queries use indexes.")
+    );
+    assert!(done_detail.result_submitted_at.is_some());
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn stop_subagent_transitions_to_stopped_and_rejects_already_terminal()
+-> Result<(), SubagentApiTestError> {
+    let mut server = TestSubagentApiServer::start("beamshift-subagent-api-stop", false).await?;
+
+    let running = server.create_subagent_row(
+        &server.project_a,
+        server.primary_chat,
+        "worker",
+        "Long running task",
+    )?;
+    let initial_topics = server.drain_bus_topics();
+    assert!(initial_topics.is_empty());
+
+    let stop_path = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents/{}/stop",
+        server.project_a.as_str(),
+        server.primary_chat.as_i64(),
+        running.id.as_i64()
+    );
+    let (status, stopped): (StatusCode, StopManagerSubagentResponse) =
+        server.post_json(&stop_path, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stopped.subagent.id, running.id.as_i64());
+    assert_eq!(stopped.subagent.status, ManagerSubagentStatus::Stopped);
+    assert!(stopped.subagent.finished_at.is_some());
+
+    let topics = server.drain_bus_topics();
+    assert!(topics.contains(&ChangeTopic::Ledger));
+
+    let parent_blocks = server.store.list_blocks(server.primary_chat)?;
+    assert!(parent_blocks.iter().any(|block| matches!(
+        &block.payload,
+        BlockPayload::SubagentNotification { subagent_id, .. }
+            if *subagent_id == Some(running.id)
+    )));
+
+    let (conflict_status, err_body): (StatusCode, ApiErrorResponse) =
+        server.post_json(&stop_path, None).await?;
+    assert_eq!(conflict_status, StatusCode::CONFLICT);
+    assert_eq!(err_body.code, "subagent_already_terminal");
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn routes_enforce_auth_project_conversation_and_subagent_ledger_isolation()
+-> Result<(), SubagentApiTestError> {
+    let server = TestSubagentApiServer::start("beamshift-subagent-api-auth", true).await?;
+    let cookie = server.issue_session_cookie()?;
+
+    let run = server.create_subagent_row(
+        &server.project_a,
+        server.primary_chat,
+        "researcher",
+        "Check isolation",
+    )?;
+
+    let valid_list = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents",
+        server.project_a.as_str(),
+        server.primary_chat.as_i64()
+    );
+    let (unauth_status, _) = server.request_raw("GET", &valid_list, None).await?;
+    assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+
+    let (auth_status, listed): (StatusCode, ManagerSubagentListResponse) =
+        server.get_json(&valid_list, Some(&cookie)).await?;
+    assert_eq!(auth_status, StatusCode::OK);
+    assert_eq!(listed.subagents.len(), 1);
+
+    let cross_project_detail = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents/{}",
+        server.project_b.as_str(),
+        server.foreign_chat.as_i64(),
+        run.id.as_i64()
+    );
+    let (status, err): (StatusCode, ApiErrorResponse) = server
+        .get_json(&cross_project_detail, Some(&cookie))
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(err.code, "subagent_not_found");
+
+    let cross_project_conv = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents",
+        server.project_b.as_str(),
+        server.primary_chat.as_i64()
+    );
+    let (status, _): (StatusCode, ApiErrorResponse) =
+        server.get_json(&cross_project_conv, Some(&cookie)).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let wrong_conv_detail = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents/{}",
+        server.project_a.as_str(),
+        server.secondary_chat.as_i64(),
+        run.id.as_i64()
+    );
+    let (status, err): (StatusCode, ApiErrorResponse) =
+        server.get_json(&wrong_conv_detail, Some(&cookie)).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(err.code, "subagent_not_found");
+
+    let wrong_conv_stop = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents/{}/stop",
+        server.project_a.as_str(),
+        server.secondary_chat.as_i64(),
+        run.id.as_i64()
+    );
+    let (status, err): (StatusCode, ApiErrorResponse) =
+        server.post_json(&wrong_conv_stop, Some(&cookie)).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(err.code, "subagent_not_found");
+
+    let subagent_ledger_as_parent_list = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents",
+        server.project_a.as_str(),
+        run.ledger_conversation_id.as_i64()
+    );
+    let (status, err): (StatusCode, ApiErrorResponse) = server
+        .get_json(&subagent_ledger_as_parent_list, Some(&cookie))
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(err.code, "conversation_not_found");
+
+    let subagent_ledger_as_parent_stop = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents/{}/stop",
+        server.project_a.as_str(),
+        run.ledger_conversation_id.as_i64(),
+        run.id.as_i64()
+    );
+    let (status, err): (StatusCode, ApiErrorResponse) = server
+        .post_json(&subagent_ledger_as_parent_stop, Some(&cookie))
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(err.code, "conversation_not_found");
+
+    let snapshot = load_conversation_response(
+        &server.store,
+        &server.runtime.manager_runner,
+        &server.harnesses,
+        server.project_a.clone(),
+        Some(server.primary_chat.as_i64()),
+    )
+    .await?;
+    assert!(snapshot.blocks.iter().all(|block| !matches!(
+        block.payload,
+        ManagerBlockPayloadDto::SubagentNotification { .. }
+    )));
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn list_and_detail_compute_identical_enriched_latest_activity()
+-> Result<(), SubagentApiTestError> {
+    let server = TestSubagentApiServer::start("beamshift-subagent-api-activity", false).await?;
+    let running = server.create_subagent_row(
+        &server.project_a,
+        server.primary_chat,
+        "planner",
+        "Create follow-up task",
+    )?;
+    let appended = server.store.append_blocks(
+        running.ledger_conversation_id,
+        &[
+            NewBlock::visible(BlockPayload::ToolCall {
+                call_id: String::from("call-board"),
+                name: String::from("mcp__beamshift__board_create_task"),
+                input: json!({
+                    "title": "Audit subagent tail query",
+                    "status": "in_review"
+                })
+                .to_string(),
+                interactive: false,
+            }),
+            NewBlock::visible(BlockPayload::ToolResult {
+                call_id: String::from("call-board"),
+                source_block_id: BlockRef::InBatch(0),
+                content: json!({
+                    "id": 396,
+                    "title": "Audit subagent tail query",
+                    "status": "in_review"
+                })
+                .to_string(),
+                render_version: RenderVersion::new(1),
+            }),
+        ],
+    )?;
+    assert_eq!(appended.len(), 2);
+
+    let list_path = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents",
+        server.project_a.as_str(),
+        server.primary_chat.as_i64()
+    );
+    let detail_path = format!("{list_path}/{}", running.id.as_i64());
+
+    let (list_status, listed): (StatusCode, ManagerSubagentListResponse) =
+        server.get_json(&list_path, None).await?;
+    assert_eq!(list_status, StatusCode::OK);
+    let (detail_status, detail): (StatusCode, ManagerSubagentDetailResponse) =
+        server.get_json(&detail_path, None).await?;
+    assert_eq!(detail_status, StatusCode::OK);
+
+    assert_eq!(listed.subagents.len(), 1);
+    assert_eq!(
+        listed.subagents[0].latest_activity.as_deref(),
+        Some("Created #396")
+    );
+    assert_eq!(
+        listed.subagents[0].latest_activity,
+        detail.subagent.latest_activity
+    );
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn inspect_and_stop_nested_child_subagent_via_pm_conversation_route()
+-> Result<(), SubagentApiTestError> {
+    let server = TestSubagentApiServer::start("beamshift-subagent-api-nested", false).await?;
+
+    let parent = server.create_subagent_row(
+        &server.project_a,
+        server.primary_chat,
+        "coordinator",
+        "Coordinate workers",
+    )?;
+    let child = server.create_nested_subagent_row(
+        &server.project_a,
+        server.primary_chat,
+        Some(parent.id),
+        2,
+        "leaf-worker",
+        "Inspect nested child route",
+    )?;
+    let child_blocks = server.store.append_blocks(
+        child.ledger_conversation_id,
+        &[NewBlock::visible(BlockPayload::Thinking {
+            content: String::from("Scanning child workspace"),
+        })],
+    )?;
+    assert_eq!(child_blocks.len(), 1);
+
+    let detail_path = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents/{}",
+        server.project_a.as_str(),
+        server.primary_chat.as_i64(),
+        child.id.as_i64()
+    );
+    let (detail_status, detail): (StatusCode, ManagerSubagentDetailResponse) =
+        server.get_json(&detail_path, None).await?;
+    assert_eq!(detail_status, StatusCode::OK);
+    assert_eq!(detail.subagent.id, child.id.as_i64());
+    assert_eq!(detail.subagent.parent_subagent_id, Some(parent.id.as_i64()));
+    assert_eq!(detail.subagent.depth, 2);
+    assert_eq!(detail.task_prompt, "Inspect nested child route");
+    assert_eq!(detail.blocks.len(), 1);
+
+    let stop_path = format!("{detail_path}/stop");
+    let (stop_status, stopped): (StatusCode, StopManagerSubagentResponse) =
+        server.post_json(&stop_path, None).await?;
+    assert_eq!(stop_status, StatusCode::OK);
+    assert_eq!(stopped.subagent.id, child.id.as_i64());
+    assert_eq!(
+        stopped.subagent.parent_subagent_id,
+        Some(parent.id.as_i64())
+    );
+    assert_eq!(stopped.subagent.status, ManagerSubagentStatus::Stopped);
+
+    let parent_after = server
+        .store
+        .get_subagent(parent.id)?
+        .ok_or(SubagentApiTestError::Http("missing parent subagent"))?;
+    assert_eq!(parent_after.status, SubagentStatus::Running);
+
+    server.finish().await
+}
+
+type MockWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn recv_ws_command(ws: &mut MockWsStream) -> Result<HostToAgentd, SubagentApiTestError> {
+    let frame = timeout(LIVE_TEST_TIMEOUT, ws.next())
+        .await?
+        .ok_or(SubagentApiTestError::Http("ws closed before command"))??;
+    let ClientMessage::Text(text) = frame else {
+        return Err(SubagentApiTestError::Http("expected text ws frame"));
+    };
+    Ok(serde_json::from_str(text.as_str())?)
+}
+
+async fn send_ws_message(
+    ws: &mut MockWsStream,
+    msg: &AgentdToHost,
+) -> Result<(), SubagentApiTestError> {
+    let payload = serde_json::to_string(msg)?;
+    ws.send(ClientMessage::Text(payload.into())).await?;
+    Ok(())
+}
+
+async fn accept_live_session_and_turn(
+    server: &TestSubagentApiServer,
+    ws: &mut MockWsStream,
+    harness: &HarnessId,
+    session_id: &str,
+) -> Result<(SessionKey, McpPrincipal), SubagentApiTestError> {
+    let HostToAgentd::StartSession {
+        request_id,
+        session_key,
+        spec,
+    } = recv_ws_command(ws).await?
+    else {
+        return Err(SubagentApiTestError::Http("expected StartSession"));
+    };
+    let mcp_path = PathBuf::from(
+        spec.mcp_config_path
+            .as_deref()
+            .ok_or(SubagentApiTestError::Http("missing mcp_config_path"))?,
+    );
+    let sub_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&mcp_path)?)?;
+    let principal = server.runtime.mcp_auth.authenticate(&sub_cfg.token)?;
+    send_ws_message(
+        ws,
+        &AgentdToHost::SessionReady {
+            request_id,
+            session_key: session_key.clone(),
+            harness: harness.clone(),
+            session_id: session_id.to_owned(),
+        },
+    )
+    .await?;
+
+    let HostToAgentd::RunTurn {
+        request_id: turn_req_id,
+        session_key: turn_key,
+        turn_id,
+        ..
+    } = recv_ws_command(ws).await?
+    else {
+        return Err(SubagentApiTestError::Http("expected RunTurn"));
+    };
+    assert_eq!(turn_key, session_key);
+    send_ws_message(
+        ws,
+        &AgentdToHost::TurnAccepted {
+            request_id: turn_req_id,
+            session_key: turn_key,
+            turn_id,
+        },
+    )
+    .await?;
+    Ok((session_key, principal))
+}
+
+async fn connect_live_ws_peer(
+    server: &TestSubagentApiServer,
+) -> Result<(MockWsStream, JoinHandle<()>), SubagentApiTestError> {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let ws_addr = ws_listener.local_addr()?;
+    let ws_broker = Arc::clone(&server.runtime.agentd);
+    let ws_shutdown = server.runtime.shutdown.clone();
+    let ws_app = Router::new().route(
+        "/agentd",
+        get(move |headers: HeaderMap, ws: WebSocketUpgrade| {
+            let broker_inner = Arc::clone(&ws_broker);
+            let shutdown_inner = ws_shutdown.clone();
+            async move { handle_agentd_ws(&headers, ws, broker_inner, shutdown_inner) }
+        }),
+    );
+    let serve_shutdown = server.runtime.shutdown.clone();
+    let ws_handle = tokio::spawn(async move {
+        let outcome = axum::serve(ws_listener, ws_app)
+            .with_graceful_shutdown(async move { serve_shutdown.cancelled().await })
+            .await;
+        assert!(outcome.is_ok());
+    });
+
+    let token_path = server
+        .runtime
+        .agentd
+        .provision_conversation(server.primary_chat)
+        .await?;
+    let client_cfg: AgentdClientConfig = serde_json::from_slice(&fs::read(token_path)?)?;
+    let mut ws_req = format!("ws://{ws_addr}/agentd").into_client_request()?;
+    let auth_header =
+        axum::http::HeaderValue::from_str(&format!("Bearer {}", client_cfg.token.as_str()))?;
+    assert!(
+        ws_req
+            .headers_mut()
+            .insert("authorization", auth_header)
+            .is_none()
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await?;
+    send_ws_message(
+        &mut ws,
+        &AgentdToHost::Hello {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            capabilities: vec![
+                AgentCapability::Session.as_str().to_owned(),
+                AgentCapability::Multiplex.as_str().to_owned(),
+            ],
+        },
+    )
+    .await?;
+    let peer_cancel = CancellationToken::new();
+    let peer_id = server
+        .runtime
+        .agentd
+        .wait_for_conversation_peer(server.primary_chat, &peer_cancel)
+        .await?;
+    assert_eq!(
+        server
+            .runtime
+            .agentd
+            .connected_peer_for_conversation(server.primary_chat),
+        Some(peer_id)
+    );
+    Ok((ws, ws_handle))
+}
+
+fn seed_live_test_harness(
+    server: &TestSubagentApiServer,
+) -> Result<HarnessId, SubagentApiTestError> {
+    let harness = HarnessId::parse("pi")?;
+    let catalog_updated = server.store.replace_harness_models_if_allowed(
+        &harness,
+        CatalogWriteGate::Unconditional,
+        &[CatalogModel {
+            harness: harness.clone(),
+            id: String::from("test-model"),
+            name: String::from("Test Model"),
+            context: Some(String::from("200k")),
+            default_effort: ReasoningEffort::Medium,
+            supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
+        }],
+    )?;
+    assert!(catalog_updated);
+    let seeded = server.store.append_blocks(
+        server.primary_chat,
+        &[config_block(ConversationConfig {
+            harness: harness.clone(),
+            model: String::from("test-model"),
+            reasoning_effort: ReasoningEffort::Medium,
+        })],
+    )?;
+    assert_eq!(seeded.len(), 1);
+    Ok(harness)
+}
+
+#[tokio::test]
+async fn stop_live_parent_subagent_via_ui_route_cancels_parent_and_child()
+-> Result<(), SubagentApiTestError> {
+    let server = TestSubagentApiServer::start("beamshift-subagent-api-live-stop", false).await?;
+    let harness = seed_live_test_harness(&server)?;
+    let (mut ws, ws_handle) = connect_live_ws_peer(&server).await?;
+
+    let pm_cfg_path = server
+        .runtime
+        .mcp_auth
+        .provision_manager_conversation(server.primary_chat, &server.project_a)
+        .await?;
+    let pm_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(pm_cfg_path)?)?;
+    let pm_principal = server.runtime.mcp_auth.authenticate(&pm_cfg.token)?;
+
+    let parent_run = server
+        .runtime
+        .subagents
+        .spawn_subagent(
+            &pm_principal,
+            SpawnSubagentRequest {
+                role: String::from("coordinator"),
+                prompt: String::from("Delegate to child"),
+                harness: None,
+                model: None,
+                reasoning_effort: None,
+                workspace_subdir: String::new(),
+                attenuation: SubagentAttenuation {
+                    allow_nested_subagents: true,
+                    ..SubagentAttenuation::default()
+                },
+            },
+        )
+        .await?;
+    let (parent_key, parent_principal) =
+        accept_live_session_and_turn(&server, &mut ws, &harness, "sess-live-parent").await?;
+
+    let child_run = server
+        .runtime
+        .subagents
+        .spawn_subagent(
+            &parent_principal,
+            SpawnSubagentRequest {
+                role: String::from("leaf"),
+                prompt: String::from("Run nested task"),
+                harness: None,
+                model: None,
+                reasoning_effort: None,
+                workspace_subdir: String::new(),
+                attenuation: SubagentAttenuation::default(),
+            },
+        )
+        .await?;
+    let (child_key, _) =
+        accept_live_session_and_turn(&server, &mut ws, &harness, "sess-live-child").await?;
+
+    let stop_path = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents/{}/stop",
+        server.project_a.as_str(),
+        server.primary_chat.as_i64(),
+        parent_run.id.as_i64()
+    );
+    let (status, stopped): (StatusCode, StopManagerSubagentResponse) =
+        server.post_json(&stop_path, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stopped.subagent.id, parent_run.id.as_i64());
+    assert_eq!(stopped.subagent.status, ManagerSubagentStatus::Stopped);
+
+    let mut cancelled_keys = Vec::new();
+    for _ in 0..4 {
+        let cmd = recv_ws_command(&mut ws).await?;
+        if let HostToAgentd::CancelTurn { session_key, .. } = cmd {
+            cancelled_keys.push(session_key);
+        }
+    }
+    assert!(cancelled_keys.contains(&parent_key));
+    assert!(cancelled_keys.contains(&child_key));
+
+    let parent_row = server
+        .store
+        .get_subagent(parent_run.id)?
+        .ok_or(SubagentApiTestError::Http("missing stopped parent"))?;
+    let child_row = server
+        .store
+        .get_subagent(child_run.id)?
+        .ok_or(SubagentApiTestError::Http("missing stopped child"))?;
+    assert_eq!(parent_row.status, SubagentStatus::Stopped);
+    assert_eq!(child_row.status, SubagentStatus::Stopped);
+    assert!(
+        !server
+            .runtime
+            .manager_runner
+            .has_background_work(server.primary_chat)
+    );
+
+    drop(ws);
+    server.finish().await?;
+    ws_handle.await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct SpawnSummaryWire {
+    subagent_id: i64,
+    role: String,
+    status: String,
+}
+
+#[tokio::test]
+async fn prefixed_mcp_subagent_spawn_normalizes_and_preserves_summary_output()
+-> Result<(), SubagentApiTestError> {
+    let server = TestSubagentApiServer::start("beamshift-subagent-api-contract", false).await?;
+    let run = server.create_subagent_row(
+        &server.project_a,
+        server.primary_chat,
+        "researcher",
+        "Inspect API contract",
+    )?;
+    let wire_json = serde_json::to_string(&SubagentSummaryOutput::from(&run))?;
+    let appended = server.store.append_blocks(
+        server.primary_chat,
+        &[
+            NewBlock::visible(BlockPayload::ToolCall {
+                call_id: String::from("call-spawn"),
+                name: String::from("mcp__beamshift__subagent_spawn"),
+                input: json!({
+                    "role": "researcher",
+                    "prompt": "Inspect API contract"
+                })
+                .to_string(),
+                interactive: false,
+            }),
+            NewBlock::visible(BlockPayload::ToolResult {
+                call_id: String::from("call-spawn"),
+                source_block_id: BlockRef::InBatch(0),
+                content: json!([{
+                    "type": "content",
+                    "content": {
+                        "type": "text",
+                        "text": wire_json
+                    }
+                }])
+                .to_string(),
+                render_version: RenderVersion::new(1),
+            }),
+        ],
+    )?;
+    assert_eq!(appended.len(), 2);
+
+    let raw_blocks = server.store.list_blocks(server.primary_chat)?;
+    let dtos = blocks_to_dtos(raw_blocks, &[], &[], false);
+    assert_eq!(dtos.len(), 2);
+
+    let ManagerBlockPayloadDto::ToolCall {
+        name, presentation, ..
+    } = &dtos[0].payload
+    else {
+        return Err(SubagentApiTestError::Http("expected ToolCall DTO"));
+    };
+    assert_eq!(name, "subagent_spawn");
+    assert_eq!(presentation.label, "Spawned researcher");
+
+    let ManagerBlockPayloadDto::ToolResult { content, .. } = &dtos[1].payload else {
+        return Err(SubagentApiTestError::Http("expected ToolResult DTO"));
+    };
+    let parsed: SpawnSummaryWire = serde_json::from_str(content)?;
+    assert_eq!(parsed.subagent_id, run.id.as_i64());
+    assert_eq!(parsed.role, "researcher");
+    assert_eq!(parsed.status, "running");
+
+    server.finish().await
+}

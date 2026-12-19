@@ -124,7 +124,7 @@ impl From<CatalogListing> for ListModelsOutput {
 }
 
 #[derive(Serialize)]
-pub(super) struct SubagentSummaryOutput {
+pub(crate) struct SubagentSummaryOutput {
     subagent_id: i64,
     role: String,
     status: &'static str,

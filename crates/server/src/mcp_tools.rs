@@ -11,7 +11,7 @@ mod scope;
 #[cfg(test)]
 mod snippet_tests;
 mod snippets;
-mod subagent;
+pub(crate) mod subagent;
 #[cfg(test)]
 mod tests;
 mod types;

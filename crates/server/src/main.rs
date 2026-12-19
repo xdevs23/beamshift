@@ -57,6 +57,7 @@ mod schedules_api;
 mod scratch;
 mod scratch_cleanup;
 mod staged_attachment_store;
+mod subagent_api;
 mod subagent_manager;
 mod tab_launch;
 mod tcp_listener;

@@ -1878,3 +1878,81 @@ fn migration_29_upgrades_v28_db_and_subagent_notification_round_trips_and_nullif
     assert_eq!(count_rows(&db, "blocks")?, 0);
     Ok(())
 }
+
+#[test]
+fn list_recent_blocks_returns_latest_blocks_in_ascending_order() -> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-recent-blocks")?;
+    let store = SqliteStore::open(&temp.path)?;
+    let project_id = ProjectId::new("proj-recent");
+    let created = store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("Recent Blocks"),
+        root_path: temp.path.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(created.id, project_id);
+
+    let conv = store.create_conversation(&project_id)?;
+    assert!(store.list_recent_blocks(conv.id, 4)?.is_empty());
+
+    let ids = store.append_blocks(
+        conv.id,
+        &[
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("first"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Thinking {
+                content: String::from("second"),
+            }),
+            NewBlock::visible(BlockPayload::ToolCall {
+                call_id: String::from("c-1"),
+                name: String::from("read_file"),
+                input: String::from(r#"{"path":"README.md"}"#),
+                interactive: false,
+            }),
+            NewBlock::visible(BlockPayload::ToolResult {
+                call_id: String::from("c-1"),
+                source_block_id: BlockRef::InBatch(2),
+                content: String::from("ok"),
+                render_version: RenderVersion::new(1),
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("fifth"),
+                queued_from: None,
+            }),
+        ],
+    )?;
+    assert_eq!(ids.len(), 5);
+
+    assert!(store.list_recent_blocks(conv.id, 0)?.is_empty());
+
+    let recent_two = store.list_recent_blocks(conv.id, 2)?;
+    assert_eq!(recent_two.len(), 2);
+    assert_eq!(recent_two[0].id, ids[3]);
+    assert_eq!(recent_two[1].id, ids[4]);
+    assert!(matches!(
+        &recent_two[0].payload,
+        BlockPayload::ToolResult { call_id, .. } if call_id == "c-1"
+    ));
+    assert!(matches!(
+        &recent_two[1].payload,
+        BlockPayload::Text { content, .. } if content == "fifth"
+    ));
+
+    let recent_all = store.list_recent_blocks(conv.id, 10)?;
+    let full = store.list_blocks(conv.id)?;
+    assert_eq!(recent_all, full);
+
+    let missing_err = store.list_recent_blocks(ConversationId::new(999_999), 4);
+    assert!(matches!(
+        missing_err,
+        Err(StoreError::Ledger(LedgerError::ConversationNotFound {
+            id: 999_999
+        }))
+    ));
+    Ok(())
+}

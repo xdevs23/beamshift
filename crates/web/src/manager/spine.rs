@@ -26,6 +26,10 @@ use crate::manager::COPY_FEEDBACK_MS;
 use crate::manager::attachments::manager_conversation_attachments_base_url;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
 use crate::manager::exploration::ExplorationGroupRow;
+use crate::manager::subagents::{
+    CompactSubagentCard, InlineSubagentCard, SubagentSpineContext, extract_spawned_subagent_id,
+    find_subagent_by_id, format_subagent_status_label, unlinked_running_subagents,
+};
 use crate::manager::time_format::{UtcSecondsFormat, format_timestamp_utc};
 use crate::manager::tool_view::{
     ExpandKey, MilestoneToolRow, ShimmerPace, ToolExecution, ToolRunStatus, ToolStableId,
@@ -179,11 +183,14 @@ pub fn ManagerThreadView(
     streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
     active_working: Memo<bool>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
+    background_work_label: Memo<Option<String>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
     conversation_id: Memo<Option<i64>>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
+    #[prop(optional)] subagents: Option<SubagentSpineContext>,
+    #[prop(default = false)] read_only: bool,
 ) -> impl IntoView {
     let attachment_base_url = Memo::new(move |_| {
         let pid = project_id.get();
@@ -196,33 +203,101 @@ pub fn ManagerThreadView(
     let turn_keys = Memo::new(move |_| {
         turns.with(|list| list.iter().map(|t| t.key().to_owned()).collect::<Vec<_>>())
     });
+    let unlinked_active = Memo::new(move |_| {
+        let Some(ctx) = subagents else {
+            return Vec::new();
+        };
+        let linked = turns.with(|list| collect_linked_subagent_ids(list));
+        ctx.subagents
+            .with(|list| unlinked_running_subagents(list, &linked))
+    });
     let show_standalone_working = Memo::new(move |_| {
         active_working.get()
             && turns.with(|list| !matches!(list.last(), Some(TurnItem::Assistant { .. })))
     });
+    let container_cls = if read_only {
+        "w-full px-3.5 py-3 flex flex-col gap-5 min-w-0"
+    } else {
+        "w-[min(780px,calc(100%-48px))] max-sm:w-[calc(100%-24px)] mx-auto pt-4 pb-8 flex flex-col gap-7 max-sm:gap-5 min-w-0"
+    };
 
     view! {
-        <div class="w-[min(780px,calc(100%-48px))] max-sm:w-[calc(100%-24px)] mx-auto pt-4 pb-8 flex flex-col gap-7 max-sm:gap-5 min-w-0">
+        <div class=container_cls>
             <For each=move || turn_keys.get() key=|key| key.clone() let:turn_key>
                 <KeyedTurnSlot
                     turn_key=turn_key
                     turns=turns
                     active_working=active_working
                     run_status=run_status
+                    background_work_label=background_work_label
                     project_id=project_id
                     project_root=project_root
                     attachment_base_url=attachment_base_url
                     ui=ui
                     callbacks=callbacks
+                    subagents=subagents
+                    read_only=read_only
                 />
             </For>
+            {subagents.map(|sub_ctx| {
+                view! {
+                    <Show when=move || !unlinked_active.with(Vec::is_empty)>
+                        <div class="pr-8 max-md:pr-7 flex flex-col gap-2 min-w-0">
+                            <span class="text-[11.5px] font-medium text-text-muted px-0.5">
+                                "Active subagents"
+                            </span>
+                            {move || {
+                                unlinked_active
+                                    .get()
+                                    .into_iter()
+                                    .map(|sub| {
+                                        view! {
+                                            <CompactSubagentCard
+                                                subagent=sub
+                                                stopping_ids=sub_ctx.stopping_ids
+                                                on_inspect=sub_ctx.on_inspect
+                                                on_stop=sub_ctx.on_stop
+                                            />
+                                        }
+                                    })
+                                    .collect_view()
+                            }}
+                        </div>
+                    </Show>
+                }
+            })}
             <Show when=move || show_standalone_working.get()>
                 <div class="pr-8 max-md:pr-7 min-w-0">
-                    <WorkingSpineRow run_status=run_status />
+                    <WorkingSpineRow
+                        run_status=run_status
+                        background_work_label=background_work_label
+                    />
                 </div>
             </Show>
         </div>
     }
+}
+
+fn collect_linked_subagent_ids(turns: &[TurnItem]) -> HashSet<i64> {
+    let mut ids = HashSet::new();
+    for turn in turns {
+        let TurnItem::Assistant { segments, .. } = turn else {
+            continue;
+        };
+        for segment in segments {
+            let AssistantSegment::Spine(nodes) = segment else {
+                continue;
+            };
+            for node in nodes {
+                if let SpineNode::Milestone(tool) = node
+                    && let Some(subagent_id) = extract_spawned_subagent_id(tool)
+                {
+                    ids.extend(std::iter::once(subagent_id));
+                }
+            }
+        }
+    }
+    ids
 }
 
 fn resolve_harness_name(consent: Option<HarnessConsentCtx>, id: &HarnessId) -> String {
@@ -230,13 +305,21 @@ fn resolve_harness_name(consent: Option<HarnessConsentCtx>, id: &HarnessId) -> S
 }
 
 #[component]
-fn WorkingSpineRow(run_status: Memo<Option<ManagerRunStatusDto>>) -> impl IntoView {
+fn WorkingSpineRow(
+    run_status: Memo<Option<ManagerRunStatusDto>>,
+    background_work_label: Memo<Option<String>>,
+) -> impl IntoView {
     let consent = use_context::<HarnessConsentCtx>();
     let progress_bps = Memo::new(move |_| {
         run_status.with(|status| status.as_ref().and_then(|item| item.progress_bps))
     });
     let label = Memo::new(move |_| {
         run_status.with(|status| {
+            if status.is_none()
+                && let Some(bg_label) = background_work_label.get()
+            {
+                return bg_label;
+            }
             format_stage_label(status.as_ref(), |id| resolve_harness_name(consent, id))
         })
     });
@@ -297,11 +380,14 @@ fn KeyedTurnSlot(
     turns: Memo<Vec<TurnItem>>,
     active_working: Memo<bool>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
+    background_work_label: Memo<Option<String>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
     attachment_base_url: Memo<Option<String>>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
+    subagents: Option<SubagentSpineContext>,
+    read_only: bool,
 ) -> impl IntoView {
     let lookup_key = StoredValue::new(turn_key);
     let turn = Memo::new(move |_| {
@@ -342,6 +428,7 @@ fn KeyedTurnSlot(
                         attachment_base_url=attachment_base_url
                         ui=ui
                         callbacks=callbacks
+                        read_only=read_only
                     />
                 }
                 .into_any(),
@@ -356,10 +443,12 @@ fn KeyedTurnSlot(
                         copy_text=copy_text
                         show_working=show_inline_working
                         run_status=run_status
+                        background_work_label=background_work_label
                         project_id=project_id
                         project_root=project_root
                         ui=ui
                         on_open_task=callbacks.open_task
+                        subagents=subagents
                     />
                 }
                 .into_any(),
@@ -432,6 +521,7 @@ fn KeyedTurnSlot(
                         status=status
                         summary=summary
                         notified_at=notified_at
+                        on_inspect=subagents.map(|ctx| ctx.on_inspect)
                     />
                 }
                 .into_any(),
@@ -698,6 +788,83 @@ fn BoardNotificationDivider(
     }
 }
 
+const SUBAGENT_NOTIFICATION_PILL_CLASS: &str = "inline-flex items-center gap-1.5 max-w-full min-w-0 px-2.5 py-1 rounded-full bg-well/80 shadow-[inset_0_0_0_1px_var(--border)] text-[11.5px] leading-[1.3] text-text-muted";
+const SUBAGENT_NOTIFICATION_SUMMARY_CLASS: &str = "w-full max-w-[640px] px-3.5 py-2.5 rounded-[12px] bg-well/65 border-l-2 border-border-strong shadow-[inset_0_0_0_1px_var(--border)] text-[13px] leading-[1.55] text-text whitespace-pre-wrap break-words";
+
+fn render_subagent_notification_icon(status: ManagerSubagentStatus) -> AnyView {
+    match status {
+        ManagerSubagentStatus::Completed => view! {
+            <IconCheck class="!w-3 !h-3 text-done flex-none" />
+        }
+        .into_any(),
+        ManagerSubagentStatus::Failed => view! {
+            <IconAlertCircle class="!w-3 !h-3 text-danger-text flex-none" />
+        }
+        .into_any(),
+        ManagerSubagentStatus::Stopped => view! {
+            <IconStop class="!w-3 !h-3 text-text-muted flex-none" />
+        }
+        .into_any(),
+        ManagerSubagentStatus::Running | ManagerSubagentStatus::Unknown => view! {
+            <IconBell class="!w-3 !h-3 text-info flex-none" />
+        }
+        .into_any(),
+    }
+}
+
+fn render_subagent_notification_pill_content(
+    status: ManagerSubagentStatus,
+    title: String,
+    id_ref: Option<String>,
+    status_label: &'static str,
+    notified_label: Option<String>,
+) -> impl IntoView {
+    view! {
+        {render_subagent_notification_icon(status)}
+        <span class="font-medium text-text-strong truncate min-w-0">
+            {title}
+        </span>
+        {id_ref.map(|id_text| view! {
+            <span class="font-mono tabular-nums text-text-muted flex-none">
+                {id_text}
+            </span>
+        })}
+        <span class="whitespace-nowrap flex-none">
+            {status_label}
+        </span>
+        {notified_label.map(|time_text| view! {
+            <span class="text-text-muted/60 flex-none" aria-hidden="true">"·"</span>
+            <span class="font-mono tabular-nums whitespace-nowrap flex-none">
+                {time_text}
+            </span>
+        })}
+    }
+}
+
+fn render_subagent_notification_summary(
+    summary: String,
+    inspect_target: Option<(i64, Callback<i64>)>,
+) -> AnyView {
+    match inspect_target {
+        Some((sid, inspect_cb)) => view! {
+            <button
+                type="button"
+                class=format!("{SUBAGENT_NOTIFICATION_SUMMARY_CLASS} hover:bg-hover text-left cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2")
+                on:click=move |_| inspect_cb.run(sid)
+            >
+                {summary}
+            </button>
+        }
+        .into_any(),
+        None => view! {
+            <div class=SUBAGENT_NOTIFICATION_SUMMARY_CLASS>
+                {summary}
+            </div>
+        }
+        .into_any(),
+    }
+}
+
 #[component]
 fn SubagentNotificationDivider(
     subagent_id: Option<i64>,
@@ -705,14 +872,9 @@ fn SubagentNotificationDivider(
     status: ManagerSubagentStatus,
     summary: String,
     notified_at: i64,
+    on_inspect: Option<Callback<i64>>,
 ) -> impl IntoView {
-    let status_label = match status {
-        ManagerSubagentStatus::Completed => "Completed",
-        ManagerSubagentStatus::Failed => "Failed",
-        ManagerSubagentStatus::Stopped => "Stopped",
-        ManagerSubagentStatus::Running => "Running",
-        ManagerSubagentStatus::Unknown => "Updated",
-    };
+    let status_label = format_subagent_status_label(status);
     let title = if role.trim().is_empty() {
         String::from("Subagent")
     } else {
@@ -729,59 +891,49 @@ fn SubagentNotificationDivider(
         (None, Some(time_text)) => format!("Subagent {title} {status_label} at {time_text}"),
         (None, None) => format!("Subagent {title} {status_label}"),
     };
+    let inspect_target = subagent_id.zip(on_inspect);
+    let pill_content = render_subagent_notification_pill_content(
+        status,
+        title,
+        id_ref,
+        status_label,
+        notified_label,
+    );
 
     view! {
         <div
             class="w-full flex flex-col items-center gap-2 min-w-0 py-0.5"
             role="region"
-            aria-label=aria_label
+            aria-label=aria_label.clone()
         >
             <div class="w-full flex items-center gap-3 min-w-0 select-none">
                 <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
-                <span class="inline-flex items-center gap-1.5 max-w-full min-w-0 px-2.5 py-1 rounded-full bg-well/80 shadow-[inset_0_0_0_1px_var(--border)] text-[11.5px] leading-[1.3] text-text-muted">
-                    {match status {
-                        ManagerSubagentStatus::Completed => view! {
-                            <IconCheck class="!w-3 !h-3 text-success flex-none" />
+                {match inspect_target {
+                    Some((sid, inspect_cb)) => {
+                        let inspect_label = format!("Inspect {aria_label}");
+                        view! {
+                            <button
+                                type="button"
+                                aria-label=inspect_label
+                                class=format!("{SUBAGENT_NOTIFICATION_PILL_CLASS} hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2")
+                                on:click=move |_| inspect_cb.run(sid)
+                            >
+                                {pill_content}
+                                <IconChevronRight class="!w-3 !h-3 text-text-muted flex-none" />
+                            </button>
                         }
-                        .into_any(),
-                        ManagerSubagentStatus::Failed => view! {
-                            <IconAlertCircle class="!w-3 !h-3 text-danger flex-none" />
-                        }
-                        .into_any(),
-                        ManagerSubagentStatus::Stopped => view! {
-                            <IconStop class="!w-3 !h-3 text-text-muted flex-none" />
-                        }
-                        .into_any(),
-                        ManagerSubagentStatus::Running | ManagerSubagentStatus::Unknown => view! {
-                            <IconBell class="!w-3 !h-3 text-info flex-none" />
-                        }
-                        .into_any(),
-                    }}
-                    <span class="font-medium text-text-strong truncate min-w-0">
-                        {title}
-                    </span>
-                    {id_ref.map(|id_text| view! {
-                        <span class="font-mono tabular-nums text-text-muted flex-none">
-                            {id_text}
+                        .into_any()
+                    }
+                    None => view! {
+                        <span class=SUBAGENT_NOTIFICATION_PILL_CLASS>
+                            {pill_content}
                         </span>
-                    })}
-                    <span class="whitespace-nowrap flex-none">
-                        {status_label}
-                    </span>
-                    {notified_label.map(|time_text| view! {
-                        <span class="text-text-muted/60 flex-none" aria-hidden="true">"·"</span>
-                        <span class="font-mono tabular-nums whitespace-nowrap flex-none">
-                            {time_text}
-                        </span>
-                    })}
-                </span>
+                    }
+                    .into_any(),
+                }}
                 <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
             </div>
-            {has_summary.then(|| view! {
-                <div class="w-full max-w-[640px] px-3.5 py-2.5 rounded-[12px] bg-well/65 border-l-2 border-border-strong shadow-[inset_0_0_0_1px_var(--border)] text-[13px] leading-[1.55] text-text whitespace-pre-wrap break-words">
-                    {summary}
-                </div>
-            })}
+            {has_summary.then(|| render_subagent_notification_summary(summary, inspect_target))}
         </div>
     }
 }
@@ -843,14 +995,17 @@ fn UserMessageItem(
     attachment_base_url: Memo<Option<String>>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
+    read_only: bool,
 ) -> impl IntoView {
     let original = StoredValue::new(content);
     let stored_attachments = StoredValue::new(attachments);
     let is_editing = Memo::new(move |_| {
-        ui.editing
-            .with(|state| state.as_ref().is_some_and(|(id, _)| *id == block_id))
+        !read_only
+            && ui
+                .editing
+                .with(|state| state.as_ref().is_some_and(|(id, _)| *id == block_id))
     });
-    let fork_open = Memo::new(move |_| ui.fork_menu_block.get() == Some(block_id));
+    let fork_open = Memo::new(move |_| !read_only && ui.fork_menu_block.get() == Some(block_id));
 
     view! {
         <div class="group self-end max-w-[78%] max-md:max-w-[88%] flex flex-col items-end gap-1.5 min-w-0">
@@ -868,6 +1023,7 @@ fn UserMessageItem(
                             fork_open=fork_open
                             ui=ui
                             callbacks=callbacks
+                            read_only=read_only
                         />
                     }
                 }
@@ -894,6 +1050,7 @@ fn UserBubbleDisplay(
     fork_open: Memo<bool>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
+    read_only: bool,
 ) -> impl IntoView {
     let attachment_list = attachments.get_value();
     let has_attachments = !attachment_list.is_empty();
@@ -926,14 +1083,18 @@ fn UserBubbleDisplay(
                 }}
             </div>
         })}
-        <UserBubbleActions
-            block_id=block_id
-            original=original
-            has_text=has_text
-            fork_open=fork_open
-            ui=ui
-            callbacks=callbacks
-        />
+        {(!read_only).then(|| {
+            view! {
+                <UserBubbleActions
+                    block_id=block_id
+                    original=original
+                    has_text=has_text
+                    fork_open=fork_open
+                    ui=ui
+                    callbacks=callbacks
+                />
+            }
+        })}
     }
 }
 
@@ -1117,10 +1278,12 @@ fn AssistantTurnItem(
     copy_text: String,
     show_working: Memo<bool>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
+    background_work_label: Memo<Option<String>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
     ui: SpineUiState,
     on_open_task: Callback<i64>,
+    subagents: Option<SubagentSpineContext>,
 ) -> impl IntoView {
     let has_copy = !copy_text.trim().is_empty();
     let copy_payload = StoredValue::new(copy_text);
@@ -1207,10 +1370,12 @@ fn AssistantTurnItem(
                                     nodes=nodes
                                     show_trailing_working=is_last.then_some(show_working)
                                     run_status=run_status
+                                    background_work_label=background_work_label
                                     expanded=ui.expanded
                                     project_id=project_id
                                     project_root=project_root
                                     on_open_task=on_open_task
+                                    subagents=subagents
                                 />
                             }
                             .into_any(),
@@ -1225,7 +1390,10 @@ fn AssistantTurnItem(
                     .collect_view()}
                 <Show when=move || !ends_with_spine && show_working.get()>
                     <div class="flex flex-col gap-2 min-w-0 pr-8 max-md:pr-7">
-                        <WorkingSpineRow run_status=run_status />
+                        <WorkingSpineRow
+                            run_status=run_status
+                            background_work_label=background_work_label
+                        />
                     </div>
                 </Show>
             </div>
@@ -1238,10 +1406,12 @@ fn SpineRun(
     nodes: Vec<SpineNode>,
     show_trailing_working: Option<Memo<bool>>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
+    background_work_label: Memo<Option<String>>,
     expanded: RwSignal<HashSet<ExpandKey>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
     on_open_task: Callback<i64>,
+    subagents: Option<SubagentSpineContext>,
 ) -> impl IntoView {
     let total = nodes.len();
     view! {
@@ -1277,17 +1447,37 @@ fn SpineRun(
                             />
                         }
                         .into_any(),
-                        SpineNode::Milestone(tool) => view! {
-                            <MilestoneToolRow
-                                tool=tool
-                                has_next=has_next
-                                expanded=expanded
-                                project_id=project_id
-                                project_root=project_root
-                                on_open_task=on_open_task
-                            />
+                        SpineNode::Milestone(tool) => {
+                            if let Some(sub_ctx) = subagents
+                                && let Some(subagent_id) = extract_spawned_subagent_id(&tool)
+                            {
+                                view! {
+                                    <SpawnToolOrSubagentCard
+                                        tool=tool
+                                        subagent_id=subagent_id
+                                        has_next=has_next
+                                        expanded=expanded
+                                        project_id=project_id
+                                        project_root=project_root
+                                        on_open_task=on_open_task
+                                        subagent_ctx=sub_ctx
+                                    />
+                                }
+                                .into_any()
+                            } else {
+                                view! {
+                                    <MilestoneToolRow
+                                        tool=tool
+                                        has_next=has_next
+                                        expanded=expanded
+                                        project_id=project_id
+                                        project_root=project_root
+                                        on_open_task=on_open_task
+                                    />
+                                }
+                                .into_any()
+                            }
                         }
-                        .into_any(),
                         SpineNode::Approval {
                             target,
                             reason,
@@ -1315,11 +1505,57 @@ fn SpineRun(
             {show_trailing_working.map(|show| {
                 view! {
                     <Show when=move || show.get()>
-                        <WorkingSpineRow run_status=run_status />
+                        <WorkingSpineRow
+                            run_status=run_status
+                            background_work_label=background_work_label
+                        />
                     </Show>
                 }
             })}
         </div>
+    }
+}
+
+#[component]
+fn SpawnToolOrSubagentCard(
+    tool: ToolExecution,
+    subagent_id: i64,
+    has_next: Signal<bool>,
+    expanded: RwSignal<HashSet<ExpandKey>>,
+    project_id: Memo<String>,
+    project_root: Memo<String>,
+    on_open_task: Callback<i64>,
+    subagent_ctx: SubagentSpineContext,
+) -> impl IntoView {
+    let fallback_tool = StoredValue::new(tool);
+    let has_subagent = Memo::new(move |_| {
+        subagent_ctx
+            .subagents
+            .with(|list| find_subagent_by_id(list, subagent_id).is_some())
+    });
+
+    view! {
+        <Show
+            when=move || has_subagent.get()
+            fallback=move || {
+                view! {
+                    <MilestoneToolRow
+                        tool=fallback_tool.get_value()
+                        has_next=has_next
+                        expanded=expanded
+                        project_id=project_id
+                        project_root=project_root
+                        on_open_task=on_open_task
+                    />
+                }
+            }
+        >
+            <InlineSubagentCard
+                subagent_id=subagent_id
+                has_next=has_next
+                ctx=subagent_ctx
+            />
+        </Show>
     }
 }
 

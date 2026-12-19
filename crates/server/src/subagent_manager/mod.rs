@@ -778,6 +778,28 @@ impl SubagentManager {
         self.stop_subagent(owned.id, false).await
     }
 
+    pub async fn stop_subagent_from_ui(
+        self: &Arc<Self>,
+        project_id: &ProjectId,
+        parent_conv_id: ConversationId,
+        subagent_id: SubagentId,
+    ) -> Result<SubagentRun, SubagentRuntimeError> {
+        let store = Arc::clone(&self.store);
+        let maybe_run = task::spawn_blocking(move || store.get_subagent(subagent_id))
+            .await
+            .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
+            .map_err(SubagentRuntimeError::Store)?;
+        let Some(run) = maybe_run else {
+            return Err(SubagentRuntimeError::NotFound { id: subagent_id });
+        };
+        if run.project_id != *project_id || run.parent_conversation_id != parent_conv_id {
+            return Err(SubagentRuntimeError::NotFound { id: subagent_id });
+        }
+        let stopped = self.stop_subagent(run.id, true).await?;
+        self.bus.push(ChangeTopic::Ledger);
+        Ok(stopped)
+    }
+
     pub async fn stop_subagent(
         self: &Arc<Self>,
         subagent_id: SubagentId,

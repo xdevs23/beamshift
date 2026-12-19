@@ -246,6 +246,17 @@ impl LedgerStore for SqliteStore {
         })
     }
 
+    fn list_recent_blocks(
+        &self,
+        id: ConversationId,
+        limit: usize,
+    ) -> Result<Vec<Block>, Self::Error> {
+        self.with_connection(move |connection| {
+            ensure_conversation_exists(connection, id)?;
+            block_read::read_recent_blocks(connection, id, limit)
+        })
+    }
+
     fn latest_project_conversation_config(
         &self,
         project_id: &ProjectId,

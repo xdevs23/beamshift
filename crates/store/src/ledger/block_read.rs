@@ -19,28 +19,30 @@ use crate::ledger::rows::query_rows;
 use crate::ledger::spelling::{StoredSpelling, decode_status};
 
 type StoredContent = (i64, BlockPayload);
-type ContentReader = fn(&Connection, ConversationId) -> Result<Vec<StoredContent>, StoreError>;
+type ContentReader = fn(&Connection, ConversationId, i64) -> Result<Vec<StoredContent>, StoreError>;
 
-const CONTENT_READERS: [ContentReader; 18] = [
-    read_text,
-    read_attachments,
-    read_thinking,
-    read_tool_calls,
-    read_tool_results,
-    read_tool_errors,
-    read_gate_responses,
-    read_approval_requests,
-    read_approval_decisions,
-    read_queued_user_messages,
-    read_queued_removals,
-    read_statuses,
-    read_turn_errors,
-    read_turn_retries,
-    read_conversation_configs,
-    read_scheduled_wakes,
-    read_board_notifications,
-    read_subagent_notifications,
-];
+const fn reader_for_kind(kind: BlockKind) -> ContentReader {
+    match kind {
+        BlockKind::Text => read_text,
+        BlockKind::Attachment => read_attachments,
+        BlockKind::Thinking => read_thinking,
+        BlockKind::ToolCall => read_tool_calls,
+        BlockKind::ToolResult => read_tool_results,
+        BlockKind::ToolError => read_tool_errors,
+        BlockKind::GateResponse => read_gate_responses,
+        BlockKind::ApprovalRequest => read_approval_requests,
+        BlockKind::ApprovalDecision => read_approval_decisions,
+        BlockKind::QueuedUserMessage => read_queued_user_messages,
+        BlockKind::QueuedRemoved => read_queued_removals,
+        BlockKind::Status => read_statuses,
+        BlockKind::TurnError => read_turn_errors,
+        BlockKind::TurnRetry => read_turn_retries,
+        BlockKind::ConversationConfig => read_conversation_configs,
+        BlockKind::ScheduledWake => read_scheduled_wakes,
+        BlockKind::BoardNotification => read_board_notifications,
+        BlockKind::SubagentNotification => read_subagent_notifications,
+    }
+}
 
 pub fn read_latest_project_conversation_config(
     connection: &Connection,
@@ -114,14 +116,26 @@ pub fn find_attachment_display_name(
         })
 }
 
+struct RawBlockHeader {
+    id: i64,
+    block_type: String,
+    frontend_visible: bool,
+    created_at: i64,
+}
+
+fn map_block_header(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawBlockHeader> {
+    Ok(RawBlockHeader {
+        id: row.get(0)?,
+        block_type: row.get(1)?,
+        frontend_visible: row.get(2)?,
+        created_at: row.get(3)?,
+    })
+}
+
 pub fn read_blocks(
     connection: &Connection,
     conversation_id: ConversationId,
 ) -> Result<Vec<Block>, StoreError> {
-    let mut contents: HashMap<i64, BlockPayload> = HashMap::new();
-    for read in CONTENT_READERS {
-        contents.extend(read(connection, conversation_id)?);
-    }
     let headers = query_rows(
         connection,
         "list blocks",
@@ -129,34 +143,82 @@ pub fn read_blocks(
          FROM conversation_blocks AS cb
          JOIN blocks AS b ON b.id = cb.block_id
          WHERE cb.conversation_id = ?1
-         ORDER BY b.id ASC;",
+         ORDER BY cb.block_id ASC;",
         params![conversation_id.as_i64()],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, bool>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        },
+        map_block_header,
     )?;
-    headers
+    assemble_blocks(connection, conversation_id, headers)
+}
+
+pub fn read_recent_blocks(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    limit: usize,
+) -> Result<Vec<Block>, StoreError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut headers = query_rows(
+        connection,
+        "list recent blocks",
+        "SELECT b.id, b.block_type, b.frontend_visible, b.created_at
+         FROM conversation_blocks AS cb
+         JOIN blocks AS b ON b.id = cb.block_id
+         WHERE cb.conversation_id = ?1
+         ORDER BY cb.block_id DESC
+         LIMIT ?2;",
+        params![conversation_id.as_i64(), limit_i64],
+        map_block_header,
+    )?;
+    headers.reverse();
+    assemble_blocks(connection, conversation_id, headers)
+}
+
+fn assemble_blocks(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    headers: Vec<RawBlockHeader>,
+) -> Result<Vec<Block>, StoreError> {
+    let Some(first) = headers.first() else {
+        return Ok(Vec::new());
+    };
+    let min_block_id = first.id;
+    let mut parsed_headers = Vec::with_capacity(headers.len());
+    let mut needed_kinds = Vec::new();
+    for header in headers {
+        let kind = BlockKind::parse_stored(&header.block_type)?;
+        if !needed_kinds.contains(&kind) {
+            needed_kinds.push(kind);
+        }
+        parsed_headers.push((header, kind));
+    }
+
+    let mut contents: HashMap<i64, BlockPayload> = HashMap::with_capacity(parsed_headers.len());
+    for kind in needed_kinds {
+        let reader = reader_for_kind(kind);
+        contents.extend(reader(connection, conversation_id, min_block_id)?);
+    }
+
+    parsed_headers
         .into_iter()
-        .map(|(id, block_type, frontend_visible, created_at)| {
+        .map(|(header, kind)| {
             let payload = contents
-                .remove(&id)
-                .ok_or(LedgerError::MissingBlockContent { block_id: id })?;
-            if BlockKind::parse_stored(&block_type)? != payload.kind() {
+                .remove(&header.id)
+                .ok_or(LedgerError::MissingBlockContent {
+                    block_id: header.id,
+                })?;
+            if kind != payload.kind() {
                 return Err(LedgerError::InvalidStoredValue {
                     column: BlockKind::COLUMN,
-                    raw: block_type,
+                    raw: header.block_type,
                 }
                 .into());
             }
             Ok(Block {
-                id: BlockId::new(id),
-                created_at,
-                frontend_visible,
+                id: BlockId::new(header.id),
+                created_at: header.created_at,
+                frontend_visible: header.frontend_visible,
                 payload,
             })
         })
@@ -166,6 +228,7 @@ pub fn read_blocks(
 fn read_text(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -173,8 +236,8 @@ fn read_text(
         "SELECT c.block_id, c.role, c.content, c.queued_from
          FROM block_text AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -201,6 +264,7 @@ fn read_text(
 fn read_attachments(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -209,8 +273,8 @@ fn read_attachments(
                 c.queued_from_block_id
          FROM block_attachment AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -249,6 +313,7 @@ fn read_attachments(
 fn read_thinking(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -256,8 +321,8 @@ fn read_thinking(
         "SELECT c.block_id, c.content
          FROM block_thinking AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get(0)?,
@@ -272,6 +337,7 @@ fn read_thinking(
 fn read_tool_calls(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -279,8 +345,8 @@ fn read_tool_calls(
         "SELECT c.block_id, c.call_id, c.name, c.input, c.interactive
          FROM block_tool_call AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get(0)?,
@@ -298,6 +364,7 @@ fn read_tool_calls(
 fn read_tool_results(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -305,8 +372,8 @@ fn read_tool_results(
         "SELECT c.block_id, c.call_id, c.source_block_id, c.content, c.render_version
          FROM block_tool_result AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -339,6 +406,7 @@ fn read_tool_results(
 fn read_tool_errors(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -346,8 +414,8 @@ fn read_tool_errors(
         "SELECT c.block_id, c.call_id, c.source_block_id, c.message
          FROM block_tool_error AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get(0)?,
@@ -364,6 +432,7 @@ fn read_tool_errors(
 fn read_gate_responses(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -371,8 +440,8 @@ fn read_gate_responses(
         "SELECT c.block_id, c.call_block_id, c.outcome, c.reason
          FROM block_gate_response AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -399,6 +468,7 @@ fn read_gate_responses(
 fn read_approval_requests(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -406,8 +476,8 @@ fn read_approval_requests(
         "SELECT c.block_id, c.call_block_id, c.target, c.reason
          FROM block_approval_request AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get(0)?,
@@ -424,6 +494,7 @@ fn read_approval_requests(
 fn read_approval_decisions(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -431,8 +502,8 @@ fn read_approval_decisions(
         "SELECT c.block_id, c.for_block_id, c.decision, c.user_reason, c.system_reason, c.auto
          FROM block_approval_decision AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -465,6 +536,7 @@ fn read_approval_decisions(
 fn read_queued_user_messages(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     let attachment_rows = query_rows(
         connection,
@@ -472,9 +544,9 @@ fn read_queued_user_messages(
         "SELECT c.block_id, c.storage_name, c.display_name, c.media_type, c.size_bytes
          FROM block_queued_attachment AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2
          ORDER BY c.block_id ASC, c.position ASC;",
-        params![conversation_id.as_i64()],
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -506,8 +578,8 @@ fn read_queued_user_messages(
         "SELECT c.block_id, c.content
          FROM block_queued_user AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
     )?
     .into_iter()
@@ -527,6 +599,7 @@ fn read_queued_user_messages(
 fn read_queued_removals(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -534,8 +607,8 @@ fn read_queued_removals(
         "SELECT c.block_id, c.queued_block_id
          FROM block_queued_removed AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get(0)?,
@@ -550,6 +623,7 @@ fn read_queued_removals(
 fn read_statuses(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -557,8 +631,8 @@ fn read_statuses(
         "SELECT c.block_id, c.kind, c.detail
          FROM block_status AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -582,6 +656,7 @@ fn read_statuses(
 fn read_turn_errors(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -589,8 +664,8 @@ fn read_turn_errors(
         "SELECT c.block_id, c.message
          FROM block_turn_error AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get(0)?,
@@ -605,6 +680,7 @@ fn read_turn_errors(
 fn read_turn_retries(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -612,8 +688,8 @@ fn read_turn_retries(
         "SELECT c.block_id, c.for_error_block_id
          FROM block_turn_retry AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get(0)?,
@@ -628,6 +704,7 @@ fn read_turn_retries(
 fn read_conversation_configs(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -635,8 +712,8 @@ fn read_conversation_configs(
         "SELECT c.block_id, c.harness, c.model, c.reasoning_effort
          FROM block_conversation_config AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -663,6 +740,7 @@ fn read_conversation_configs(
 fn read_scheduled_wakes(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -670,8 +748,8 @@ fn read_scheduled_wakes(
         "SELECT c.block_id, c.schedule_id, c.label, c.prompt, c.fired_at
          FROM block_scheduled_wake AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get(0)?,
@@ -689,6 +767,7 @@ fn read_scheduled_wakes(
 fn read_board_notifications(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -696,8 +775,8 @@ fn read_board_notifications(
         "SELECT c.block_id, c.from_cursor, c.to_cursor, c.event_count, c.markdown, c.delivered_at
          FROM block_board_notification AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -732,6 +811,7 @@ fn read_board_notifications(
 fn read_subagent_notifications(
     connection: &Connection,
     conversation_id: ConversationId,
+    min_block_id: i64,
 ) -> Result<Vec<StoredContent>, StoreError> {
     query_rows(
         connection,
@@ -739,8 +819,8 @@ fn read_subagent_notifications(
         "SELECT c.block_id, c.subagent_id, c.role, c.status, c.summary, c.notified_at
          FROM block_subagent_notification AS c
          JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
-         WHERE cb.conversation_id = ?1;",
-        params![conversation_id.as_i64()],
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,

@@ -14,15 +14,15 @@ use beamshift_contracts::{
     ForkManagerContinuationRequest, ForkManagerConversationResponse, FsBrowseResponse,
     HarnessConsentResponse, HarnessId, HealthStatus, HostCommandRecord, HostCommandSnapshotRecord,
     ManagerCatalogResponse, ManagerConversationResponse, ManagerConversationSettingsDto,
-    MilestoneDependencyRecord, MilestoneRecord, OpenScratchTabRequest, OpenTabRequest,
-    OpenTabResponse, ProjectRecord, ProjectWorktreeRecord, ResolveTaskRequestRequest, ScheduleDto,
-    ScheduleListResponse, SendManagerMessageRequest, SendManagerMessageResponse,
-    SetHarnessConsentRequest, SetManagerBoardNotificationsRequest, StopManagerConversationResponse,
-    StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
-    TaskRequestRecord, TaskSnippetRecord, TransferManagerConversationRequest,
-    TransferManagerConversationResponse, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
-    UpdateProjectRequest, UpdateScheduleRequest, UpdateTaskRequest, VmCatalogResponse,
-    VoiceStatusResponse,
+    ManagerSubagentDetailResponse, MilestoneDependencyRecord, MilestoneRecord,
+    OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, ProjectWorktreeRecord,
+    ResolveTaskRequestRequest, ScheduleDto, ScheduleListResponse, SendManagerMessageRequest,
+    SendManagerMessageResponse, SetHarnessConsentRequest, SetManagerBoardNotificationsRequest,
+    StopManagerConversationResponse, StopManagerSubagentResponse, StopVmResponse, TabSummary,
+    TaskCommentRecord, TaskRecord, TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord,
+    TransferManagerConversationRequest, TransferManagerConversationResponse,
+    UpdateManagerSettingsRequest, UpdateMilestoneRequest, UpdateProjectRequest,
+    UpdateScheduleRequest, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
 };
 use http::StatusCode;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -541,6 +541,30 @@ pub async fn set_manager_board_notifications(
     );
     let payload = SetManagerBoardNotificationsRequest { enabled };
     send_json("PUT", &url, Some(&payload)).await
+}
+
+pub async fn fetch_manager_subagent_detail(
+    project_id: &str,
+    conv_id: i64,
+    subagent_id: i64,
+) -> Result<ManagerSubagentDetailResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!(
+        "/api/projects/{encoded_id}/manager/conversations/{conv_id}/subagents/{subagent_id}"
+    );
+    get_json(&url).await
+}
+
+pub async fn stop_manager_subagent(
+    project_id: &str,
+    conv_id: i64,
+    subagent_id: i64,
+) -> Result<StopManagerSubagentResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!(
+        "/api/projects/{encoded_id}/manager/conversations/{conv_id}/subagents/{subagent_id}/stop"
+    );
+    request_json("POST", &url).await
 }
 
 pub fn project_file_url(project_id: &str, relative_path: &str) -> String {

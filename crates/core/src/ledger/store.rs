@@ -74,6 +74,12 @@ pub trait LedgerStore: Send + Sync {
         id: ConversationId,
     ) -> Result<Option<BlockId>, Self::Error>;
 
+    fn list_recent_blocks(
+        &self,
+        id: ConversationId,
+        limit: usize,
+    ) -> Result<Vec<Block>, Self::Error>;
+
     fn latest_project_conversation_config(
         &self,
         project_id: &ProjectId,

@@ -458,6 +458,57 @@ impl ManagerRunStatusDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerSubagentDto {
+    pub id: i64,
+    pub parent_conversation_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_subagent_id: Option<i64>,
+    pub role: String,
+    pub workspace_subdir: String,
+    pub harness: HarnessId,
+    pub model: String,
+    pub reasoning_effort: ReasoningEffortLevel,
+    pub status: ManagerSubagentStatus,
+    pub depth: u32,
+    pub nudge_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub has_result: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_activity: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerSubagentListResponse {
+    pub subagents: Vec<ManagerSubagentDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerSubagentDetailResponse {
+    pub subagent: ManagerSubagentDto,
+    pub task_prompt: String,
+    pub blocks: Vec<ManagerBlockDto>,
+    pub streaming_tails: Vec<ManagerStreamingTailDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_submitted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopManagerSubagentResponse {
+    pub subagent: ManagerSubagentDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerConversationResponse {
     pub conversations: Vec<ManagerConversationDto>,
     pub active_conversation: Option<ManagerConversationDto>,
@@ -473,6 +524,8 @@ pub struct ManagerConversationResponse {
     pub has_background_work: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_status: Option<ManagerRunStatusDto>,
+    #[serde(default)]
+    pub subagents: Vec<ManagerSubagentDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -692,6 +745,7 @@ mod tests {
         assert!(!parsed.is_running);
         assert!(!parsed.has_background_work);
         assert!(parsed.latest_project_settings.is_none());
+        assert!(parsed.subagents.is_empty());
 
         let mut active = parsed;
         active.has_background_work = true;
@@ -700,6 +754,7 @@ mod tests {
         assert!(!round_tripped.is_running);
         assert!(round_tripped.has_background_work);
         assert!(round_tripped.latest_project_settings.is_none());
+        assert!(round_tripped.subagents.is_empty());
         Ok(())
     }
 

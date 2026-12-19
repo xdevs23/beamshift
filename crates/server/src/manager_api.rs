@@ -58,6 +58,7 @@ use crate::manager_records::{
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::{CatalogRefreshError, ConversationDirScope, ManagerVmPool};
 use crate::routes::ServerContext;
+use crate::subagent_api::load_conversation_subagent_dtos;
 
 const MAX_QUEUED_MESSAGES: usize = 20;
 
@@ -137,7 +138,7 @@ impl ManagerApiError {
         }
     }
 
-    fn from_store(err: &StoreError) -> Self {
+    pub(crate) fn from_store(err: &StoreError) -> Self {
         match err {
             StoreError::ProjectNotFound { .. } => Self::ProjectNotFound,
             StoreError::Ledger(LedgerError::ConversationNotFound { id }) => {
@@ -417,7 +418,73 @@ pub async fn get_conversation(
     Ok(Json(response))
 }
 
-async fn load_conversation_response(
+#[derive(Default)]
+struct ActiveConversationPayload {
+    blocks: Vec<beamshift_contracts::ManagerBlockDto>,
+    streaming_tails: Vec<beamshift_contracts::ManagerStreamingTailDto>,
+    queued_messages: Vec<beamshift_contracts::ManagerQueuedMessageDto>,
+    queued_parked_by_stop: bool,
+    settings: Option<ManagerConversationSettingsDto>,
+    is_running: bool,
+    has_background_work: bool,
+    run_status: Option<beamshift_contracts::ManagerRunStatusDto>,
+    subagents: Vec<beamshift_contracts::ManagerSubagentDto>,
+}
+
+fn load_active_conversation_payload(
+    store: &SqliteStore,
+    manager_runner: &ManagerRunner,
+    harnesses: &HarnessPolicy,
+    project_id: &ProjectId,
+    conv: &Conversation,
+) -> Result<ActiveConversationPayload, ManagerApiError> {
+    let raw_blocks = store
+        .list_blocks(conv.id)
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    let raw_tails = store
+        .list_streaming_tails(conv.id)
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    let is_running = !raw_tails.is_empty() || manager_runner.is_turn_running(conv.id);
+    let has_background_work = manager_runner.has_background_work(conv.id);
+    let run_status = if is_running {
+        manager_runner.run_status(conv.id)
+    } else {
+        None
+    };
+    let settings = active_conversation_config(&raw_blocks).map(config_to_dto);
+    let queued = queued_state(conv, &raw_blocks);
+    let queued_messages = queued.records().iter().map(queued_record_to_dto).collect();
+    let queued_parked_by_stop = queued.is_parked_by_stop();
+    let catalog_models = store
+        .list_catalog_models()
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    let mcp_schema_prefixes = harnesses.mcp_schema_path_prefixes();
+    let blocks = blocks_to_dtos(
+        raw_blocks,
+        &catalog_models,
+        &mcp_schema_prefixes,
+        is_running,
+    );
+    let streaming_tails = raw_tails
+        .into_iter()
+        .map(|tail| streaming_tail_to_dto(tail, &mcp_schema_prefixes))
+        .collect();
+    let subagents =
+        load_conversation_subagent_dtos(store, project_id, conv.id, &mcp_schema_prefixes)?;
+    Ok(ActiveConversationPayload {
+        blocks,
+        streaming_tails,
+        queued_messages,
+        queued_parked_by_stop,
+        settings,
+        is_running,
+        has_background_work,
+        run_status,
+        subagents,
+    })
+}
+
+pub(crate) async fn load_conversation_response(
     store: &Arc<SqliteStore>,
     manager_runner: &Arc<ManagerRunner>,
     harnesses: &Arc<HarnessPolicy>,
@@ -440,65 +507,15 @@ async fn load_conversation_response(
                 .map(Some)?,
             None => conversations.last().cloned(),
         };
-        let (
-            blocks,
-            streaming_tails,
-            queued_messages,
-            queued_parked_by_stop,
-            settings,
-            is_running,
-            has_background_work,
-            run_status,
-        ) = match &active {
-            Some(conv) => {
-                let raw_blocks = store
-                    .list_blocks(conv.id)
-                    .map_err(|err| ManagerApiError::from_store(&err))?;
-                let raw_tails = store
-                    .list_streaming_tails(conv.id)
-                    .map_err(|err| ManagerApiError::from_store(&err))?;
-                let running = !raw_tails.is_empty() || manager_runner.is_turn_running(conv.id);
-                let background_work = manager_runner.has_background_work(conv.id);
-                let run_status = if running {
-                    manager_runner.run_status(conv.id)
-                } else {
-                    None
-                };
-                let settings = active_conversation_config(&raw_blocks).map(config_to_dto);
-                let queued = queued_state(conv, &raw_blocks);
-                let queued_messages = queued.records().iter().map(queued_record_to_dto).collect();
-                let queued_parked_by_stop = queued.is_parked_by_stop();
-                let catalog_models = store
-                    .list_catalog_models()
-                    .map_err(|err| ManagerApiError::from_store(&err))?;
-                let mcp_schema_prefixes = harnesses.mcp_schema_path_prefixes();
-                let visible_blocks =
-                    blocks_to_dtos(raw_blocks, &catalog_models, &mcp_schema_prefixes, running);
-                let tails = raw_tails
-                    .into_iter()
-                    .map(|tail| streaming_tail_to_dto(tail, &mcp_schema_prefixes))
-                    .collect();
-                (
-                    visible_blocks,
-                    tails,
-                    queued_messages,
-                    queued_parked_by_stop,
-                    settings,
-                    running,
-                    background_work,
-                    run_status,
-                )
-            }
-            None => (
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                false,
-                None,
-                false,
-                false,
-                None,
-            ),
+        let payload = match &active {
+            Some(conv) => load_active_conversation_payload(
+                store,
+                &manager_runner,
+                &harnesses,
+                &project_id,
+                conv,
+            )?,
+            None => ActiveConversationPayload::default(),
         };
         let latest_project_settings = store
             .latest_project_conversation_config(&project_id)
@@ -508,15 +525,16 @@ async fn load_conversation_response(
         Ok(ManagerConversationResponse {
             conversations: conversations.into_iter().map(conversation_to_dto).collect(),
             active_conversation: active.map(conversation_to_dto),
-            blocks,
-            streaming_tails,
-            queued_messages,
-            queued_parked_by_stop,
-            settings,
+            blocks: payload.blocks,
+            streaming_tails: payload.streaming_tails,
+            queued_messages: payload.queued_messages,
+            queued_parked_by_stop: payload.queued_parked_by_stop,
+            settings: payload.settings,
             latest_project_settings,
-            is_running,
-            has_background_work,
-            run_status,
+            is_running: payload.is_running,
+            has_background_work: payload.has_background_work,
+            run_status: payload.run_status,
+            subagents: payload.subagents,
         })
     })
     .await
@@ -1507,7 +1525,7 @@ fn stop_conversation_cas(
     })
 }
 
-fn ensure_project_exists(
+pub(crate) fn ensure_project_exists(
     store: &SqliteStore,
     project_id: &ProjectId,
 ) -> Result<(), ManagerApiError> {
@@ -1515,7 +1533,7 @@ fn ensure_project_exists(
         .map_err(ManagerApiError::from_service)
 }
 
-fn load_project_conversation(
+pub(crate) fn load_project_conversation(
     store: &SqliteStore,
     project_id: &ProjectId,
     conv_id: ConversationId,
@@ -1530,7 +1548,10 @@ fn load_project_conversation(
     Ok(conversation)
 }
 
-async fn run_storage<T, F>(store: &Arc<SqliteStore>, work: F) -> Result<T, ManagerApiError>
+pub(crate) async fn run_storage<T, F>(
+    store: &Arc<SqliteStore>,
+    work: F,
+) -> Result<T, ManagerApiError>
 where
     F: FnOnce(&SqliteStore) -> Result<T, ManagerApiError> + Send + 'static,
     T: Send + 'static,

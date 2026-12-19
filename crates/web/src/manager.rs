@@ -10,6 +10,7 @@ mod new_chat;
 mod pickers;
 mod schedules;
 mod spine;
+mod subagents;
 mod thread_switcher;
 mod time_format;
 mod tool_view;
@@ -21,8 +22,9 @@ use beamshift_contracts::{
     CreateManagerConversationRequest, ForkManagerContinuationKind, ForkManagerContinuationRequest,
     HarnessId, ManagerBlockDto, ManagerCatalogResponse, ManagerConversationDto,
     ManagerConversationResponse, ManagerConversationSettingsDto, ManagerModelDto,
-    ManagerQueuedMessageDto, ManagerRunStatusDto, ManagerStreamingTailDto, ProjectRecord,
-    ReasoningEffortLevel, SendManagerMessageRequest, UpdateManagerSettingsRequest,
+    ManagerQueuedMessageDto, ManagerRunStatusDto, ManagerStreamingTailDto,
+    ManagerSubagentDetailResponse, ManagerSubagentDto, ProjectRecord, ReasoningEffortLevel,
+    SendManagerMessageRequest, UpdateManagerSettingsRequest,
 };
 use leptos::html::Div;
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
@@ -59,6 +61,9 @@ use crate::manager::new_chat::{
 };
 use crate::manager::schedules::SchedulesControlCtx;
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
+use crate::manager::subagents::{
+    SubagentDrawerCtx, SubagentInspectDrawer, SubagentSpineContext, format_background_work_label,
+};
 use crate::manager::thread_switcher::{ThreadSwitcherBar, ThreadSwitcherCtx};
 use crate::manager::transfer_modal::{
     ConversationTransferModal, TransferCompleted, TransferModalCtx, TransferMode,
@@ -153,6 +158,8 @@ struct ThreadSignals {
     queued_parked_by_stop: Memo<bool>,
     activity: Memo<ComposerActivity>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
+    subagents: Memo<Vec<ManagerSubagentDto>>,
+    background_work_label: Memo<Option<String>>,
     active_working: Memo<bool>,
     has_messages: Memo<bool>,
 }
@@ -168,6 +175,9 @@ struct ResetTargets {
     thread_menu_open: RwSignal<bool>,
     schedules_menu_open: RwSignal<bool>,
     transfer_modal_conv_id: RwSignal<Option<i64>>,
+    inspected_subagent_id: RwSignal<Option<i64>>,
+    inspected_subagent_detail: RwSignal<Option<ManagerSubagentDetailResponse>>,
+    stopping_subagent_ids: RwSignal<HashSet<i64>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
     thread_target: RwSignal<ThreadTarget>,
@@ -190,6 +200,9 @@ struct ActionCtx {
     thread_menu_open: RwSignal<bool>,
     schedules_menu_open: RwSignal<bool>,
     transfer_modal_conv_id: RwSignal<Option<i64>>,
+    inspected_subagent_id: RwSignal<Option<i64>>,
+    inspected_subagent_detail: RwSignal<Option<ManagerSubagentDetailResponse>>,
+    stopping_subagent_ids: RwSignal<HashSet<i64>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
     sending_targets: RwSignal<HashSet<(String, ThreadTarget)>>,
@@ -205,6 +218,7 @@ struct ActionCtx {
     catalog_load_seq: ReadSignal<u64>,
     set_catalog_load_seq: WriteSignal<u64>,
     set_catalog_refreshing: WriteSignal<bool>,
+    local_refresh: ReadSignal<u64>,
     set_local_refresh: WriteSignal<u64>,
     consent: Option<HarnessConsentCtx>,
     show_toast: Callback<(String, bool)>,
@@ -291,11 +305,7 @@ impl ActionCtx {
         let thread_target =
             RwSignal::new(ThreadTarget::from_persisted(initial_ui.manager_target()));
         let thread_epoch = RwSignal::new(0_u64);
-        let sending = Memo::new(move |_| {
-            let current_project = project_id.get();
-            let current_target = thread_target.get();
-            sending_targets.with(|pending| pending.contains(&(current_project, current_target)))
-        });
+        let sending = derive_sending_memo(project_id, thread_target, sending_targets);
         let conversation_busy = derive_conversation_busy(
             project_id,
             thread_target,
@@ -340,6 +350,9 @@ impl ActionCtx {
             thread_menu_open: RwSignal::new(false),
             schedules_menu_open: RwSignal::new(false),
             transfer_modal_conv_id: RwSignal::new(None),
+            inspected_subagent_id: RwSignal::new(None),
+            inspected_subagent_detail: RwSignal::new(None),
+            stopping_subagent_ids: RwSignal::new(HashSet::new()),
             quote_popover: RwSignal::new(None),
             pinned_to_bottom: RwSignal::new(true),
             sending_targets,
@@ -355,6 +368,7 @@ impl ActionCtx {
             catalog_load_seq,
             set_catalog_load_seq,
             set_catalog_refreshing,
+            local_refresh,
             set_local_refresh,
             consent,
             show_toast,
@@ -387,6 +401,9 @@ impl ActionCtx {
             thread_menu_open: self.thread_menu_open,
             schedules_menu_open: self.schedules_menu_open,
             transfer_modal_conv_id: self.transfer_modal_conv_id,
+            inspected_subagent_id: self.inspected_subagent_id,
+            inspected_subagent_detail: self.inspected_subagent_detail,
+            stopping_subagent_ids: self.stopping_subagent_ids,
             quote_popover: self.quote_popover,
             pinned_to_bottom: self.pinned_to_bottom,
             thread_target: self.thread_target,
@@ -537,6 +554,34 @@ pub fn ManagerChatView(
     );
     let composer_actions = ctx.build_composer_actions(dictation);
     let spine_callbacks = ctx.build_spine_callbacks(set_url_state);
+    let on_stop_subagent = ctx.build_stop_subagent_callback();
+    let on_inspect_subagent = Callback::new(move |subagent_id: i64| {
+        ctx.inspected_subagent_id.set(Some(subagent_id));
+    });
+    let subagent_spine_ctx = SubagentSpineContext {
+        subagents: ctx.thread.subagents,
+        stopping_ids: ctx.stopping_subagent_ids,
+        on_inspect: on_inspect_subagent,
+        on_stop: on_stop_subagent,
+    };
+    let active_conv_id = Memo::new(move |_| {
+        ctx.thread
+            .active_conversation
+            .with(|conv| conv.as_ref().map(|item| item.id))
+    });
+    let subagent_drawer_ctx = SubagentDrawerCtx {
+        inspected_id: ctx.inspected_subagent_id,
+        detail: ctx.inspected_subagent_detail,
+        project_id: ctx.thread.project_id,
+        project_root: ctx.project_root,
+        conversation_id: active_conv_id,
+        subagents: ctx.thread.subagents,
+        ledger_rev,
+        local_refresh: ctx.local_refresh,
+        stopping_ids: ctx.stopping_subagent_ids,
+        on_stop: on_stop_subagent,
+        on_open_task: spine_callbacks.open_task,
+    };
     let on_withdraw_queued =
         build_withdraw_callback(ctx.thread, ctx.set_local_refresh, ctx.show_toast);
     let switcher_ctx = ctx.build_thread_switcher_ctx(dictation, schedules_rev);
@@ -572,6 +617,7 @@ pub fn ManagerChatView(
                 quote_popover=ctx.quote_popover
                 spine_ui=ctx.spine_ui
                 spine_callbacks=spine_callbacks
+                subagent_spine_ctx=subagent_spine_ctx
                 on_edit_project=on_edit_project
             />
             <div class="flex-none px-6 max-sm:px-3 pt-2 pb-5 md:[@media(pointer:fine)]:@max-[100rem]:pb-[72px] max-sm:pb-3 relative z-[30]">
@@ -587,7 +633,51 @@ pub fn ManagerChatView(
                 </div>
             </div>
             <ConversationTransferModal ctx=transfer_modal_ctx />
+            <SubagentInspectDrawer ctx=subagent_drawer_ctx />
         </div>
+    }
+}
+
+fn derive_sending_memo(
+    project_id: Memo<String>,
+    thread_target: RwSignal<ThreadTarget>,
+    sending_targets: RwSignal<HashSet<(String, ThreadTarget)>>,
+) -> Memo<bool> {
+    Memo::new(move |_| {
+        let current_project = project_id.get();
+        let current_target = thread_target.get();
+        sending_targets.with(|pending| pending.contains(&(current_project, current_target)))
+    })
+}
+
+fn apply_stopped_subagent_locally(
+    set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
+    inspected_detail: RwSignal<Option<ManagerSubagentDetailResponse>>,
+    conv_id: i64,
+    stopped: &ManagerSubagentDto,
+) {
+    if !set_snapshot.is_disposed() {
+        set_snapshot.update(|maybe_snap| {
+            if let Some(snap) = maybe_snap.as_mut()
+                && snap
+                    .active_conversation
+                    .as_ref()
+                    .is_some_and(|active| active.id == conv_id)
+                && let Some(existing) = snap.subagents.iter_mut().find(|item| item.id == stopped.id)
+            {
+                *existing = stopped.clone();
+            }
+        });
+    }
+    if !inspected_detail.is_disposed() {
+        inspected_detail.update(|maybe_detail| {
+            if let Some(detail) = maybe_detail.as_mut()
+                && detail.subagent.id == stopped.id
+            {
+                detail.subagent = stopped.clone();
+                detail.streaming_tails.clear();
+            }
+        });
     }
 }
 
@@ -928,6 +1018,13 @@ fn setup_project_reset(ctx: &ActionCtx, dictation: ManagerDictation, targets: &R
             targets.thread_menu_open.set(false);
             targets.schedules_menu_open.set(false);
             targets.transfer_modal_conv_id.set(None);
+            targets.inspected_subagent_id.set(None);
+            targets.inspected_subagent_detail.set(None);
+            targets.stopping_subagent_ids.maybe_update(|pending| {
+                let had = !pending.is_empty();
+                pending.clear();
+                had
+            });
             targets.quote_popover.set(None);
             targets.pinned_to_bottom.set(true);
             targets.spine_ui.reset();
@@ -1463,6 +1560,40 @@ fn derive_composer_activity(
     })
 }
 
+fn derive_run_status_and_subagents(
+    thread_target: RwSignal<ThreadTarget>,
+    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
+) -> (
+    Memo<Option<ManagerRunStatusDto>>,
+    Memo<Vec<ManagerSubagentDto>>,
+) {
+    let run_status = Memo::new(move |_| {
+        let target = thread_target.get();
+        if target == ThreadTarget::NewChat {
+            return None;
+        }
+        snapshot.with(|snap| {
+            let resp = snap.as_ref()?;
+            if let ThreadTarget::Selected(cid) = target
+                && resp.active_conversation.as_ref().map(|c| c.id) != Some(cid)
+            {
+                return None;
+            }
+            resp.is_running.then(|| resp.run_status.clone()).flatten()
+        })
+    });
+    let subagents = Memo::new(move |_| {
+        if thread_target.get() == ThreadTarget::NewChat {
+            return Vec::new();
+        }
+        snapshot.with(|snap| {
+            snap.as_ref()
+                .map_or_else(Vec::new, |resp| resp.subagents.clone())
+        })
+    });
+    (run_status, subagents)
+}
+
 fn derive_thread_signals(
     project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
@@ -1517,21 +1648,7 @@ fn derive_thread_signals(
             && snapshot.with(|snap| snap.as_ref().is_some_and(|resp| resp.queued_parked_by_stop))
     });
     let activity = derive_composer_activity(thread_target, snapshot);
-    let run_status = Memo::new(move |_| {
-        let target = thread_target.get();
-        if target == ThreadTarget::NewChat {
-            return None;
-        }
-        snapshot.with(|snap| {
-            let resp = snap.as_ref()?;
-            if let ThreadTarget::Selected(cid) = target
-                && resp.active_conversation.as_ref().map(|c| c.id) != Some(cid)
-            {
-                return None;
-            }
-            resp.is_running.then(|| resp.run_status.clone()).flatten()
-        })
-    });
+    let (run_status, subagents) = derive_run_status_and_subagents(thread_target, snapshot);
     let awaiting_snapshot = Memo::new(move |_| {
         let target_conv_id = match thread_target.get() {
             ThreadTarget::Selected(id) => Some(id),
@@ -1542,6 +1659,13 @@ fn derive_thread_signals(
             let current_project = project_id.get();
             awaiting_run_snapshot.with(|pending| pending.contains(&(current_project, conv_id)))
         })
+    });
+    let background_work_label = Memo::new(move |_| {
+        let cur_activity = activity.get();
+        if cur_activity.turn_running || sending.get() || awaiting_snapshot.get() {
+            return None;
+        }
+        subagents.with(|list| format_background_work_label(list, cur_activity.background_work))
     });
     let active_working =
         Memo::new(move |_| activity.get().is_active() || sending.get() || awaiting_snapshot.get());
@@ -1557,6 +1681,8 @@ fn derive_thread_signals(
         queued_parked_by_stop,
         activity,
         run_status,
+        subagents,
+        background_work_label,
         active_working,
         has_messages,
     }
@@ -2008,6 +2134,63 @@ impl ActionCtx {
         }
     }
 
+    fn build_stop_subagent_callback(&self) -> Callback<i64> {
+        let thread = self.thread;
+        let set_snapshot = self.set_snapshot;
+        let inspected_detail = self.inspected_subagent_detail;
+        let stopping_ids = self.stopping_subagent_ids;
+        let set_local_refresh = self.set_local_refresh;
+        let show_toast = self.show_toast;
+        Callback::new(move |subagent_id: i64| {
+            let Some(conv) = thread.active_conversation.get_untracked() else {
+                return;
+            };
+            let pid = thread.project_id.get_untracked();
+            if pid.is_empty() || stopping_ids.with_untracked(|set| set.contains(&subagent_id)) {
+                return;
+            }
+            stopping_ids.maybe_update(|set| set.insert(subagent_id));
+            spawn_local(async move {
+                let outcome = api::stop_manager_subagent(&pid, conv.id, subagent_id).await;
+                let same_project =
+                    thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+                let same_conversation = same_project
+                    && thread
+                        .active_conversation
+                        .try_with_untracked(|active| {
+                            active.as_ref().is_some_and(|item| item.id == conv.id)
+                        })
+                        .unwrap_or(false);
+                match outcome {
+                    Ok(response) => {
+                        if same_conversation {
+                            apply_stopped_subagent_locally(
+                                set_snapshot,
+                                inspected_detail,
+                                conv.id,
+                                &response.subagent,
+                            );
+                        }
+                        if !stopping_ids.is_disposed() {
+                            stopping_ids.maybe_update(|set| set.remove(&subagent_id));
+                        }
+                        if same_conversation && !set_local_refresh.is_disposed() {
+                            set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                        }
+                    }
+                    Err(err) => {
+                        if !stopping_ids.is_disposed() {
+                            stopping_ids.maybe_update(|set| set.remove(&subagent_id));
+                        }
+                        if same_project {
+                            show_toast.run((err.to_string(), true));
+                        }
+                    }
+                }
+            });
+        })
+    }
+
     fn build_select_conversation_callback(&self) -> Callback<i64> {
         let ctx = *self;
         Callback::new(move |cid: i64| {
@@ -2269,6 +2452,7 @@ fn clear_snapshot_active_fields(resp: &mut ManagerConversationResponse) {
     resp.is_running = false;
     resp.has_background_work = false;
     resp.run_status = None;
+    resp.subagents.clear();
 }
 
 fn apply_deleted_conversation(
@@ -2324,6 +2508,8 @@ fn apply_deleted_conversation(
         ctx.set_stopping.set(false);
         ctx.spine_ui.reset();
         ctx.thread_menu_open.set(false);
+        ctx.inspected_subagent_id.set(None);
+        ctx.inspected_subagent_detail.set(None);
 
         let next_conv_id = ctx
             .thread
@@ -2994,6 +3180,7 @@ fn ScrollableThreadPane(
     quote_popover: RwSignal<Option<QuoteSelection>>,
     spine_ui: SpineUiState,
     spine_callbacks: SpineCallbacks,
+    subagent_spine_ctx: SubagentSpineContext,
     on_edit_project: Callback<ProjectRecord>,
 ) -> impl IntoView {
     let scroll_ref = NodeRef::<Div>::new();
@@ -3014,8 +3201,10 @@ fn ScrollableThreadPane(
     let auto_follow = Effect::new(move |_| {
         thread.blocks.track();
         thread.streaming_tails.track();
+        thread.subagents.track();
         thread.active_working.track();
         thread.run_status.track();
+        thread.background_work_label.track();
         if pinned_to_bottom.get_untracked() {
             schedule_animation_frame(scroll_frame, "manager thread scroll", move || {
                 if pinned_to_bottom.try_get_untracked() == Some(true)
@@ -3102,6 +3291,7 @@ fn ScrollableThreadPane(
                             streaming_tails=thread.streaming_tails
                             active_working=thread.active_working
                             run_status=thread.run_status
+                            background_work_label=thread.background_work_label
                             project_id=thread.project_id
                             project_root=project_root
                             conversation_id=Memo::new(move |_| {
@@ -3111,6 +3301,7 @@ fn ScrollableThreadPane(
                             })
                             ui=spine_ui
                             callbacks=spine_callbacks
+                            subagents=subagent_spine_ctx
                         />
                     </div>
                 </Show>

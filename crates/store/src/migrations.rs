@@ -1046,4 +1046,12 @@ pub const MIGRATIONS: &[Migration] = &[
         WHERE last_touched_conversation_id IS NULL;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(31),
+        name: "add_task_type",
+        sql: "ALTER TABLE tasks
+            ADD COLUMN task_type TEXT NOT NULL DEFAULT 'todo'
+            CHECK (task_type IN ('bug', 'feature', 'todo', 'chore', 'research'));",
+        disables_foreign_keys: false,
+    },
 ];

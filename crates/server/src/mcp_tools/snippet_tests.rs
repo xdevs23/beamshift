@@ -200,6 +200,7 @@ fn create_test_task(
             description: String::new(),
             status,
             track,
+            task_type: None,
         },
         None,
     )?;

@@ -2,7 +2,7 @@
 
 use beamshift_core::board::{
     FieldPatch, Milestone, MilestoneId, Task, TaskId, TaskRelation, TaskRelationKind, TaskStatus,
-    TaskTrack,
+    TaskTrack, TaskType,
 };
 use beamshift_core::board_comment::{CommentBlock, TaskComment, TaskCommentId};
 use beamshift_core::board_draft::{BoardDraft, DraftKind, DraftStatus};
@@ -106,6 +106,7 @@ impl<'de> Deserialize<'de> for NullableIdPatch {
 pub(crate) struct GetOverviewArgs {
     pub status: Option<String>,
     pub track: Option<String>,
+    pub task_type: Option<String>,
     pub milestone_id: Option<i64>,
 }
 
@@ -154,6 +155,7 @@ pub(crate) struct CreateTaskArgs {
     pub description: Option<String>,
     pub status: Option<String>,
     pub track: Option<String>,
+    pub task_type: Option<String>,
     pub milestone_id: Option<i64>,
     pub parent_task_id: Option<i64>,
 }
@@ -166,6 +168,7 @@ pub(crate) struct UpdateTaskArgs {
     pub description: Option<String>,
     pub status: Option<String>,
     pub track: Option<String>,
+    pub task_type: Option<String>,
     #[serde(default)]
     pub milestone_id: NullableIdPatch,
     #[serde(default)]
@@ -287,6 +290,7 @@ pub(crate) struct OverviewTaskOutput {
     pub stored_status: Option<&'static str>,
     pub paused_by_parent: bool,
     pub track: &'static str,
+    pub task_type: &'static str,
     pub milestone_id: Option<i64>,
     pub parent_task_id: Option<i64>,
     pub subtask_count: usize,
@@ -344,6 +348,7 @@ pub(crate) struct SubtaskOutput {
     pub stored_status: Option<&'static str>,
     pub paused_by_parent: bool,
     pub track: &'static str,
+    pub task_type: &'static str,
     pub milestone_id: Option<i64>,
 }
 
@@ -560,6 +565,7 @@ pub(crate) struct TaskDetailOutput {
     pub stored_status: Option<&'static str>,
     pub paused_by_parent: bool,
     pub track: &'static str,
+    pub task_type: &'static str,
     pub milestone_id: Option<i64>,
     pub parent_task_id: Option<i64>,
     pub created_at: i64,
@@ -587,6 +593,7 @@ pub(crate) struct TaskMutationOutput {
     pub stored_status: Option<&'static str>,
     pub paused_by_parent: bool,
     pub track: &'static str,
+    pub task_type: &'static str,
     pub milestone_id: Option<i64>,
     pub parent_task_id: Option<i64>,
     pub created_at: i64,
@@ -604,6 +611,7 @@ impl TaskMutationOutput {
             stored_status: task.stored_status.map(TaskStatus::as_str),
             paused_by_parent: task.paused_by_parent,
             track: task.track.as_str(),
+            task_type: task.task_type.as_str(),
             milestone_id: task.milestone_id.map(MilestoneId::as_i64),
             parent_task_id: task.parent_task_id.map(TaskId::as_i64),
             created_at: task.created_at,
@@ -614,6 +622,10 @@ impl TaskMutationOutput {
 
 fn all_status_names() -> Vec<&'static str> {
     TaskStatus::ALL.iter().map(|s| s.as_str()).collect()
+}
+
+fn all_task_type_names() -> Vec<&'static str> {
+    TaskType::ALL.iter().map(|t| t.as_str()).collect()
 }
 
 fn allowed_target_status_names(principal: &McpPrincipal) -> Vec<&'static str> {
@@ -680,6 +692,10 @@ pub(crate) fn schema_get_overview() -> Value {
             "track": {
                 "type": "string",
                 "enum": overview_track_names()
+            },
+            "task_type": {
+                "type": "string",
+                "enum": all_task_type_names()
             },
             "milestone_id": { "type": "integer" }
         },
@@ -768,6 +784,10 @@ pub(crate) fn schema_create_task(principal: &McpPrincipal) -> Value {
                 "type": "string",
                 "enum": allowed_track_names(principal)
             },
+            "task_type": {
+                "type": "string",
+                "enum": all_task_type_names()
+            },
             "milestone_id": { "type": "integer" },
             "parent_task_id": { "type": "integer" }
         },
@@ -790,6 +810,10 @@ pub(crate) fn schema_update_task(principal: &McpPrincipal) -> Value {
             "track": {
                 "type": "string",
                 "enum": allowed_track_names(principal)
+            },
+            "task_type": {
+                "type": "string",
+                "enum": all_task_type_names()
             },
             "milestone_id": { "type": ["integer", "null"] },
             "parent_task_id": { "type": ["integer", "null"] }

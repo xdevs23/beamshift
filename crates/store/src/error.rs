@@ -105,6 +105,7 @@ pub enum StoredValueError {
     TaskStatus { raw: String },
     SubtaskStatus { id: i64, raw: String },
     TaskTrack { raw: String },
+    TaskType { raw: String },
     AuthorKind { raw: String },
     TaskEvidenceKind { raw: String },
     TaskRequestStatus { raw: String },
@@ -131,6 +132,9 @@ impl fmt::Display for StoredValueError {
             }
             Self::TaskTrack { raw } => {
                 write!(formatter, "stored task track is invalid: {raw}")
+            }
+            Self::TaskType { raw } => {
+                write!(formatter, "stored task type is invalid: {raw}")
             }
             Self::AuthorKind { raw } => {
                 write!(formatter, "stored author kind is invalid: {raw}")
@@ -192,6 +196,7 @@ impl Error for StoredValueError {
             Self::TaskStatus { .. }
             | Self::SubtaskStatus { .. }
             | Self::TaskTrack { .. }
+            | Self::TaskType { .. }
             | Self::AuthorKind { .. }
             | Self::TaskEvidenceKind { .. }
             | Self::TaskRequestStatus { .. }

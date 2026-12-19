@@ -6,7 +6,7 @@ use beamshift_core::board::{
     BoardStore, DeletedTask, FieldPatch, Milestone, MilestoneDependency, MilestoneDependencyId,
     MilestoneId, MilestonePatch, NewMilestone, NewMilestoneDependency, NewTask, NewTaskRelation,
     ProjectBoard, SnippetWriteGuard, Task, TaskId, TaskPatch, TaskRelation, TaskRelationId,
-    TaskStatus, TaskTrack, TaskWriteGuard, derive_effective_status, is_paused_by_parent,
+    TaskStatus, TaskTrack, TaskType, TaskWriteGuard, derive_effective_status, is_paused_by_parent,
 };
 use beamshift_core::board_comment::{
     CommentAttachmentId, CommentAttachmentRecord, DeletedTaskComment, NewTaskComment, TaskComment,
@@ -626,13 +626,14 @@ fn insert_task(
         None => resolved.parent_milestone,
     };
 
+    let task_type = input.task_type.unwrap_or(TaskType::Todo);
     let inserted = transaction
         .execute(
             "INSERT INTO tasks (
                  project_id, parent_task_id, milestone_id, title, description, status,
-                 track, created_at, updated_at
+                 track, task_type, created_at, updated_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
             params![
                 input.project_id.as_str(),
                 input.parent_task_id.map(TaskId::as_i64),
@@ -641,6 +642,7 @@ fn insert_task(
                 input.description.as_str(),
                 resolved.stored_status.map(TaskStatus::as_str),
                 resolved.track.as_str(),
+                task_type.as_str(),
                 now,
                 now,
             ],
@@ -669,6 +671,7 @@ fn insert_task(
         stored_status: resolved.stored_status,
         paused_by_parent: resolved.paused_by_parent,
         track: resolved.track,
+        task_type,
         created_at: now,
         updated_at: now,
     };
@@ -741,6 +744,14 @@ fn resolve_new_task(
     })
 }
 
+struct TaskUpdateBefore {
+    milestone: Option<MilestoneId>,
+    status: TaskStatus,
+    parent_task_id: Option<TaskId>,
+    track: TaskTrack,
+    task_type: TaskType,
+}
+
 fn apply_task_update(
     transaction: &Transaction<'_>,
     id: TaskId,
@@ -754,10 +765,13 @@ fn apply_task_update(
     if let Some(guard) = guard {
         enforce_task_write_guard_access(&existing, guard, patch.status)?;
     }
-    let previous_milestone = existing.milestone_id;
-    let previous_status = existing.status;
-    let previous_parent = existing.parent_task_id;
-    let previous_track = existing.track;
+    let before = TaskUpdateBefore {
+        milestone: existing.milestone_id,
+        status: existing.status,
+        parent_task_id: existing.parent_task_id,
+        track: existing.track,
+        task_type: existing.task_type,
+    };
     let parent_resolution = resolve_parent_patch(transaction, &existing, &patch)?;
     if let Some(guard) = guard {
         enforce_task_write_guard_parent(&existing, &parent_resolution, patch.status, guard)?;
@@ -817,25 +831,15 @@ fn apply_task_update(
         sync_child_inherited_fields(
             transaction,
             id,
-            previous_milestone,
+            before.milestone,
             next_milestone,
-            previous_track,
+            before.track,
             next_task.track,
             now,
         )?;
     }
     let actor = guard.map_or_else(BoardEventActor::user, |active| active.actor.clone());
-    record_task_updated_event(
-        transaction,
-        &next_task,
-        previous_status,
-        (next_task.parent_task_id != previous_parent)
-            .then_some(previous_parent)
-            .flatten(),
-        (next_task.track != previous_track).then_some(previous_track),
-        &actor,
-        now,
-    )?;
+    record_task_updated_event(transaction, &next_task, &before, &actor, now)?;
 
     Ok(next_task)
 }
@@ -920,17 +924,24 @@ fn record_task_created_event(
 fn record_task_updated_event(
     transaction: &Transaction<'_>,
     next_task: &Task,
-    previous_status: TaskStatus,
-    previous_parent_task_id: Option<TaskId>,
-    previous_track: Option<TaskTrack>,
+    before: &TaskUpdateBefore,
     actor: &BoardEventActor,
     now: i64,
 ) -> Result<(), StoreError> {
-    let (kind, summary) = if next_task.status == previous_status {
+    let type_suffix = if next_task.task_type == before.task_type {
+        String::new()
+    } else {
+        format!(
+            " (type: {} -> {})",
+            before.task_type.as_str(),
+            next_task.task_type.as_str()
+        )
+    };
+    let (kind, summary) = if next_task.status == before.status {
         (
             BoardEventKind::TaskUpdated,
             format!(
-                "Updated {} \"{}\"",
+                "Updated {} \"{}\"{type_suffix}",
                 next_task.id.display_key(),
                 truncate_preview(&next_task.title, 80)
             ),
@@ -939,17 +950,19 @@ fn record_task_updated_event(
         (
             BoardEventKind::TaskStatusMoved,
             format!(
-                "Moved {} \"{}\" from {} to {}",
+                "Moved {} \"{}\" from {} to {}{type_suffix}",
                 next_task.id.display_key(),
                 truncate_preview(&next_task.title, 80),
-                previous_status.as_str(),
+                before.status.as_str(),
                 next_task.status.as_str()
             ),
         )
     };
     let mut event = NewBoardEvent::for_task(next_task, kind, actor, summary, now);
-    event.previous_parent_task_id = previous_parent_task_id;
-    event.previous_track = previous_track;
+    event.previous_parent_task_id = (next_task.parent_task_id != before.parent_task_id)
+        .then_some(before.parent_task_id)
+        .flatten();
+    event.previous_track = (next_task.track != before.track).then_some(before.track);
     record_board_event(transaction, &event)
 }
 
@@ -1409,6 +1422,13 @@ fn build_task_update_query(
             SqlValue::Text(resolved.track.track.as_str().to_owned()),
         );
     }
+    let next_task_type = match patch.task_type {
+        Some(task_type) => {
+            push_param("task_type", SqlValue::Text(task_type.as_str().to_owned()));
+            task_type
+        }
+        None => existing.task_type,
+    };
     push_param("updated_at", SqlValue::Integer(resolved.now));
 
     let sql = format!("UPDATE tasks SET {} WHERE id = ?1;", set_clauses.join(", "));
@@ -1423,6 +1443,7 @@ fn build_task_update_query(
         stored_status: resolved.status.stored,
         paused_by_parent: resolved.status.paused_by_parent,
         track: resolved.track.track,
+        task_type: next_task_type,
         created_at: existing.created_at,
         updated_at: resolved.now,
     };
@@ -1646,7 +1667,7 @@ pub(crate) fn query_task_opt(
     let raw = connection
         .query_row(
             "SELECT t.id, t.project_id, t.parent_task_id, t.milestone_id, t.title, t.description,
-                    t.status, p.status, COALESCE(p.track, t.track), t.created_at, t.updated_at
+                    t.status, p.status, COALESCE(p.track, t.track), t.task_type, t.created_at, t.updated_at
              FROM tasks t
              LEFT JOIN tasks p ON p.id = t.parent_task_id
              WHERE t.id = ?1;",
@@ -1711,7 +1732,7 @@ fn fetch_parent_candidate(
     let raw = transaction
         .query_row(
             "SELECT t.id, t.project_id, t.parent_task_id, t.milestone_id, t.title, t.description,
-                    t.status, p.status, COALESCE(p.track, t.track), t.created_at, t.updated_at
+                    t.status, p.status, COALESCE(p.track, t.track), t.task_type, t.created_at, t.updated_at
              FROM tasks t
              LEFT JOIN tasks p ON p.id = t.parent_task_id
              WHERE t.id = ?1 AND t.project_id = ?2;",
@@ -1788,7 +1809,7 @@ fn query_tasks(
     let mut stmt = transaction
         .prepare(
             "SELECT t.id, t.project_id, t.parent_task_id, t.milestone_id, t.title, t.description,
-                    t.status, p.status, COALESCE(p.track, t.track), t.created_at, t.updated_at
+                    t.status, p.status, COALESCE(p.track, t.track), t.task_type, t.created_at, t.updated_at
              FROM tasks t
              LEFT JOIN tasks p ON p.id = t.parent_task_id
              WHERE t.project_id = ?1
@@ -1825,6 +1846,7 @@ struct RawTaskRow {
     status: Option<String>,
     parent_status: Option<String>,
     track: String,
+    task_type: String,
     created_at: i64,
     updated_at: i64,
 }
@@ -1851,14 +1873,17 @@ fn read_raw_task_row(row: &Row<'_>) -> rusqlite::Result<RawTaskRow> {
         status: row.get(6)?,
         parent_status: row.get(7)?,
         track: row.get(8)?,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
+        task_type: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
     })
 }
 
 fn parse_raw_task(raw: RawTaskRow) -> Result<Task, StoreError> {
     let track = TaskTrack::from_str(&raw.track)
         .map_err(|_| StoredValueError::TaskTrack { raw: raw.track })?;
+    let task_type = TaskType::from_str(&raw.task_type)
+        .map_err(|_| StoredValueError::TaskType { raw: raw.task_type })?;
     let parent_task_id = raw.parent_task_id.map(TaskId::new);
     let (stored_status, parent_effective) = if parent_task_id.is_none() {
         let stored = raw
@@ -1911,6 +1936,7 @@ fn parse_raw_task(raw: RawTaskRow) -> Result<Task, StoreError> {
         stored_status,
         paused_by_parent,
         track,
+        task_type,
         created_at: raw.created_at,
         updated_at: raw.updated_at,
     })

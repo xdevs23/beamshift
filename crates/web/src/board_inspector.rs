@@ -25,6 +25,7 @@ use crate::board_state::{
     BoardCtx, BoardMenu, InspectorMode, StatusIcon, find_milestone, find_task, milestone_task_count,
 };
 use crate::board_subtasks::SubtaskSection;
+use crate::board_task_type::{TaskTypeBadge, TaskTypePicker};
 use crate::icons::{IconFlag, IconTrash};
 use crate::sessions::use_minute_clock;
 use crate::styles::{BTN, BTN_DANGER, ICON_BTN};
@@ -221,6 +222,7 @@ fn EditTaskFields(ctx: BoardCtx, id: i64, task: Memo<Option<TaskRecord>>) -> imp
     };
 
     let key = read_task(task, |task| task.key.clone());
+    let task_type = read_task(task, |task| task.task_type);
     let status = read_task(task, |task| task.status);
     let track = read_task(task, |task| task.track);
     let milestone_id = read_task(task, |task| task.milestone_id);
@@ -262,6 +264,7 @@ fn EditTaskFields(ctx: BoardCtx, id: i64, task: Memo<Option<TaskRecord>>) -> imp
             <span class=HEADER_KIND>
                 {move || view! { <StatusIcon status=status.get() /> }}
                 <span class="font-mono font-semibold text-text">{move || key.get()}</span>
+                {move || view! { <TaskTypeBadge task_type=task_type.get() collapsible=false /> }}
                 <span class="overflow-hidden text-ellipsis">{move || lane_label.get()}</span>
             </span>
             <span class="flex-1"></span>
@@ -286,6 +289,15 @@ fn EditTaskFields(ctx: BoardCtx, id: i64, task: Memo<Option<TaskRecord>>) -> imp
                 placeholder="Task title"
             />
             <div class="flex flex-col gap-3">
+                <TaskTypePicker
+                    current=task_type
+                    on_pick=Callback::new(move |next| {
+                        if task_type.get_untracked() != next {
+                            patch(saves.task_type, UpdateTaskRequest { task_type: Some(next), ..UpdateTaskRequest::default() });
+                        }
+                    })
+                    save=saves.task_type
+                />
                 <StatusPicker
                     current=status
                     on_pick=Callback::new(move |next| {

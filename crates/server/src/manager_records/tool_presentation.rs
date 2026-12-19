@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use beamshift_contracts::{
     DraftKindWire, ManagerToolKind, ManagerToolPresentationDto, first_non_empty_line,
 };
-use beamshift_core::board::{TaskId, TaskRelationKind, TaskStatus};
+use beamshift_core::board::{TaskId, TaskRelationKind, TaskStatus, TaskType};
 use beamshift_core::board_draft::DraftKind;
 use beamshift_core::board_request::TaskRequestStatus;
 use serde::Deserialize;
@@ -149,6 +149,8 @@ struct ToolCallInputFields {
     draft_path: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     status: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    task_type: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     description: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
@@ -355,6 +357,7 @@ struct PresentationContext<'a> {
     title: Option<&'a str>,
     command: Option<&'a str>,
     status_label: Option<&'a str>,
+    task_type_label: Option<&'static str>,
     description: Option<&'a str>,
     mcp_schema_prefixes: &'a [&'a str],
 }
@@ -768,6 +771,7 @@ pub(super) fn build_tool_presentation(
         .as_deref()
         .and_then(non_empty_trimmed)
         .map(format_status_label);
+    let task_type_label = format_task_type_label(fields.task_type.as_deref());
 
     let description = first_non_empty([
         fields.description.as_deref(),
@@ -819,6 +823,7 @@ pub(super) fn build_tool_presentation(
         title,
         command,
         status_label: status_label.as_deref(),
+        task_type_label,
         description: description.as_deref(),
         mcp_schema_prefixes,
     };
@@ -1174,9 +1179,13 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
                     Some(id) => format!("Subagent #{id} result"),
                     None => String::from("Subagent result"),
                 },
-                _ => match ctx.status_label {
-                    Some(status) => format!("Board overview · {status}"),
-                    None => String::from("Board overview"),
+                _ => match (ctx.status_label, ctx.task_type_label) {
+                    (Some(status), Some(task_type)) => {
+                        format!("Board overview · {status} · {task_type}")
+                    }
+                    (Some(status), None) => format!("Board overview · {status}"),
+                    (None, Some(task_type)) => format!("Board overview · {task_type}"),
+                    (None, None) => String::from("Board overview"),
                 },
             }
         }
@@ -1245,6 +1254,9 @@ fn build_milestone_summary(ctx: &PresentationContext<'_>) -> String {
     if let Some(status) = ctx.status_label {
         return format!("Moved to {status}");
     }
+    if let Some(task_type) = ctx.task_type_label {
+        return format!("Type: {task_type}");
+    }
     if let Some(path) = ctx.path {
         return path.to_owned();
     }
@@ -1286,6 +1298,12 @@ const fn is_primary_task_tool(tool: BoardTool) -> bool {
             | BoardTool::MoveTaskStatus
             | BoardTool::GetTask
     )
+}
+
+fn format_task_type_label(raw: Option<&str>) -> Option<&'static str> {
+    raw.and_then(non_empty_trimmed)
+        .and_then(|value| value.to_ascii_lowercase().parse::<TaskType>().ok())
+        .map(TaskType::display_label)
 }
 
 fn format_status_label(raw: &str) -> String {
@@ -2100,5 +2118,55 @@ mod tests {
         assert_eq!(cancel.kind, ManagerToolKind::BoardWrite);
         assert_eq!(cancel.label, "Canceled schedule");
         assert_eq!(cancel.summary, "Schedule #7");
+    }
+
+    #[test]
+    fn formats_board_overview_and_task_update_task_type_summaries() {
+        let overview_type_only = build_tool_presentation(
+            "board_get_overview",
+            &json!({ "task_type": "bug" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(overview_type_only.kind, ManagerToolKind::BoardRead);
+        assert_eq!(overview_type_only.label, "Board overview");
+        assert_eq!(overview_type_only.summary, "Board overview · Bug");
+
+        let overview_status_and_type = build_tool_presentation(
+            "board_get_overview",
+            &json!({ "status": "in_progress", "task_type": "research" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(
+            overview_status_and_type.summary,
+            "Board overview · In progress · Research"
+        );
+
+        let overview_unknown_type = build_tool_presentation(
+            "board_get_overview",
+            &json!({ "task_type": "unknown_kind" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(overview_unknown_type.summary, "Board overview");
+
+        let update_type_only = build_tool_presentation(
+            "board_update_task",
+            &json!({ "task_id": 42, "task_type": "chore" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(update_type_only.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(update_type_only.label, "Updated #42");
+        assert_eq!(update_type_only.summary, "Type: Chore");
+
+        let create_with_title_and_type = build_tool_presentation(
+            "board_create_task",
+            &json!({ "title": "Fix leak", "task_type": "bug" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(create_with_title_and_type.summary, "Fix leak");
     }
 }

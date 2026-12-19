@@ -6,12 +6,13 @@ use beamshift_contracts::{
     BoardDraftRecord, BoardSnapshot, CommentBlockRecord, MilestoneRecord, PatchField,
     StatusBuckets, SubTaskRecord, TaskCommentRecord, TaskEvidenceRecord, TaskRecord,
     TaskRequestRecord, TaskRequestStatusWire, TaskSnippetRecord, TaskStatusWire, TaskTrackWire,
-    UpdateTaskRequest,
+    TaskTypeWire, UpdateTaskRequest,
 };
 use leptos::prelude::*;
 
 use crate::board_draft_index::{DraftIndex, LaneReview, lane_review, primary_draft};
 use crate::board_links::{CardLinks, LaneDependency, build_card_links, lane_dependency};
+use crate::board_task_type::{TypeCounts, TypeFilter};
 use crate::icons::{
     IconBot, IconStatusDone, IconStatusInProgress, IconStatusInReview, IconStatusReady,
     IconStatusRecorded, IconTerminal,
@@ -219,6 +220,8 @@ impl TaskQuery {
         let found = |text: &str| text.to_lowercase().contains(&self.needle);
         found(&task.title)
             || found(&task.key)
+            || found(task.task_type.as_str())
+            || found(task.task_type.display_label())
             || indices
                 .snippets
                 .for_card(task)
@@ -265,6 +268,7 @@ pub struct CardView {
     pub title: String,
     pub status: TaskStatusWire,
     pub track: TaskTrackWire,
+    pub task_type: TaskTypeWire,
     pub subtasks_done: Vec<bool>,
     pub subtasks_paused: bool,
     pub links: CardLinks,
@@ -288,6 +292,7 @@ pub fn build_cards(snapshot: Option<&BoardSnapshot>) -> HashMap<i64, CardView> {
                     title: task.title.clone(),
                     status,
                     track: task.track,
+                    task_type: task.task_type,
                     subtasks_done: task.subtasks.iter().map(subtask_counts_as_done).collect(),
                     subtasks_paused: has_paused_subtasks(status, &task.subtasks),
                     quote_count: indices.snippets.for_card(task).count(),
@@ -334,6 +339,7 @@ impl LaneView {
 pub struct BoardLayout {
     pub lanes: Vec<LaneView>,
     pub column_counts: [usize; 5],
+    pub type_counts: TypeCounts,
     pub is_empty: bool,
     pub filters_tasks: bool,
     pub is_narrowed: bool,
@@ -380,11 +386,13 @@ pub fn build_layout(
     snapshot: &BoardSnapshot,
     raw_query: &str,
     filter: MilestoneFilter,
+    type_filter: TypeFilter,
     required: &[&HashSet<i64>],
 ) -> BoardLayout {
     let query = TaskQuery::parse(raw_query);
     let indices = SearchIndices::new(snapshot);
     let mut column_counts = [0_usize; 5];
+    let mut type_counts = TypeCounts::default();
     let lanes = lane_buckets(snapshot)
         .filter(|(lane, _, _)| filter.admits(*lane))
         .map(|(lane, milestone, buckets)| {
@@ -397,6 +405,8 @@ pub fn build_layout(
                             .is_none_or(|query| query.matches(task, &indices))
                     })
                     .filter(|task| required.iter().all(|ids| ids.contains(&task.id)))
+                    .inspect(|task| type_counts.record(task.task_type))
+                    .filter(|task| type_filter.admits(task.task_type))
                     .map(|task| task.id)
                     .collect::<Vec<_>>()
             });
@@ -417,13 +427,15 @@ pub fn build_layout(
             }
         })
         .collect();
+    let filters_tasks = query.is_some() || !required.is_empty() || type_filter.is_active();
     BoardLayout {
         lanes,
         column_counts,
+        type_counts,
         is_empty: snapshot.milestones.is_empty()
             && bucket_tasks(&snapshot.unassigned).next().is_none(),
-        filters_tasks: query.is_some() || !required.is_empty(),
-        is_narrowed: query.is_some() || !required.is_empty() || filter != MilestoneFilter::All,
+        filters_tasks,
+        is_narrowed: filters_tasks || filter != MilestoneFilter::All,
     }
 }
 
@@ -552,6 +564,7 @@ pub enum BoardMenu {
     PhoneCreate,
     InspectorMilestone,
     InspectorSubtaskStatus(i64),
+    InspectorSubtaskType(i64),
     InspectorRelationTarget,
     InspectorMilestoneDependency,
     InspectorQuoteTarget,
@@ -568,6 +581,7 @@ pub struct BoardCtx {
     pub mode: Memo<Option<InspectorMode>>,
     pub active_draft: RwSignal<Option<i64>>,
     pub review_only: RwSignal<bool>,
+    pub type_filter: RwSignal<TypeFilter>,
     create: RwSignal<Option<CreateSession>>,
 }
 
@@ -619,6 +633,7 @@ impl BoardCtx {
             mode,
             active_draft: RwSignal::new(None),
             review_only: RwSignal::new(false),
+            type_filter: RwSignal::new(TypeFilter::All),
             create,
         }
     }

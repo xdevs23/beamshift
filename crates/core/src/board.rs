@@ -251,6 +251,106 @@ impl FromStr for TaskTrack {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TaskType {
+    Bug,
+    Feature,
+    #[default]
+    Todo,
+    Chore,
+    Research,
+}
+
+impl TaskType {
+    pub const ALL: &'static [Self] = &[
+        Self::Bug,
+        Self::Feature,
+        Self::Todo,
+        Self::Chore,
+        Self::Research,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bug => "bug",
+            Self::Feature => "feature",
+            Self::Todo => "todo",
+            Self::Chore => "chore",
+            Self::Research => "research",
+        }
+    }
+
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Bug => "Bug",
+            Self::Feature => "Feature",
+            Self::Todo => "Todo",
+            Self::Chore => "Chore",
+            Self::Research => "Research",
+        }
+    }
+
+    const fn sort_rank(self) -> u8 {
+        match self {
+            Self::Bug => 0,
+            Self::Feature => 1,
+            Self::Todo => 2,
+            Self::Chore => 3,
+            Self::Research => 4,
+        }
+    }
+}
+
+impl Ord for TaskType {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_rank().cmp(&other.sort_rank())
+    }
+}
+
+impl PartialOrd for TaskType {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for TaskType {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskTypeParseError {
+    pub raw: String,
+}
+
+impl fmt::Display for TaskTypeParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "unknown task type: {}", self.raw)
+    }
+}
+
+impl Error for TaskTypeParseError {}
+
+impl FromStr for TaskType {
+    type Err = TaskTypeParseError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "bug" => Ok(Self::Bug),
+            "feature" => Ok(Self::Feature),
+            "todo" => Ok(Self::Todo),
+            "chore" => Ok(Self::Chore),
+            "research" => Ok(Self::Research),
+            other => Err(TaskTypeParseError {
+                raw: other.to_owned(),
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthorKind {
     User,
@@ -453,6 +553,7 @@ pub struct Task {
     pub stored_status: Option<TaskStatus>,
     pub paused_by_parent: bool,
     pub track: TaskTrack,
+    pub task_type: TaskType,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -506,6 +607,7 @@ pub struct NewTask {
     pub description: String,
     pub status: Option<TaskStatus>,
     pub track: Option<TaskTrack>,
+    pub task_type: Option<TaskType>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -533,6 +635,7 @@ pub struct TaskPatch {
     pub description: Option<String>,
     pub status: Option<TaskStatus>,
     pub track: Option<TaskTrack>,
+    pub task_type: Option<TaskType>,
     pub milestone_id: FieldPatch<MilestoneId>,
     pub parent_task_id: FieldPatch<TaskId>,
 }
@@ -863,7 +966,11 @@ pub trait BoardStore: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::{TaskStatus, derive_effective_status, is_paused_by_parent};
+    use std::str::FromStr;
+
+    use super::{
+        TaskStatus, TaskType, TaskTypeParseError, derive_effective_status, is_paused_by_parent,
+    };
 
     #[test]
     fn derive_effective_status_covers_top_level_and_subtask_matrix() {
@@ -953,5 +1060,38 @@ mod tests {
         assert_eq!(TaskStatus::InProgress.display_label(), "In progress");
         assert_eq!(TaskStatus::InReview.display_label(), "In review");
         assert_eq!(TaskStatus::Done.display_label(), "Done");
+    }
+
+    #[test]
+    fn task_type_round_trips_labels_and_rejects_unknown() {
+        assert_eq!(TaskType::default(), TaskType::Todo);
+        let expected = [
+            (TaskType::Bug, "bug", "Bug"),
+            (TaskType::Feature, "feature", "Feature"),
+            (TaskType::Todo, "todo", "Todo"),
+            (TaskType::Chore, "chore", "Chore"),
+            (TaskType::Research, "research", "Research"),
+        ];
+        assert_eq!(TaskType::ALL.len(), expected.len());
+        for (variant, slug, label) in expected {
+            assert_eq!(variant.as_str(), slug);
+            assert_eq!(variant.to_string(), slug);
+            assert_eq!(variant.display_label(), label);
+            assert_eq!(TaskType::from_str(slug), Ok(variant));
+        }
+        assert!(TaskType::Bug < TaskType::Feature);
+        assert!(TaskType::Feature < TaskType::Todo);
+        assert!(TaskType::Todo < TaskType::Chore);
+        assert!(TaskType::Chore < TaskType::Research);
+        let err = TaskType::from_str("epic");
+        assert_eq!(
+            err,
+            Err(TaskTypeParseError {
+                raw: String::from("epic")
+            })
+        );
+        if let Err(parse_err) = err {
+            assert_eq!(parse_err.to_string(), "unknown task type: epic");
+        }
     }
 }

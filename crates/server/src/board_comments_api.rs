@@ -279,6 +279,7 @@ mod tests {
                         description: String::new(),
                         status: Some(TaskStatus::InProgress),
                         track: Some(TaskTrack::Manual),
+                        task_type: None,
                     },
                     None,
                 )
@@ -294,6 +295,7 @@ mod tests {
                         description: String::new(),
                         status: None,
                         track: None,
+                        task_type: None,
                     },
                     None,
                 )
@@ -309,6 +311,7 @@ mod tests {
                         description: String::new(),
                         status: Some(TaskStatus::Ready),
                         track: Some(TaskTrack::Manual),
+                        task_type: None,
                     },
                     None,
                 )

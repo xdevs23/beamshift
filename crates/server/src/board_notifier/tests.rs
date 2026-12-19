@@ -289,6 +289,7 @@ impl NotifierFixture {
                 description: String::new(),
                 status: Some(TaskStatus::Recorded),
                 track: None,
+                task_type: None,
             },
             None,
         )?;

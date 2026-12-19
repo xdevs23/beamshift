@@ -21,7 +21,7 @@ const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 const BOARD_WORKFLOW_INSTRUCTIONS: &str = "\
 Beamshift Board Workflow Guide
 
-Statuses: recorded, ready, in_progress, in_review, done.
+Statuses: recorded, ready, in_progress, in_review, done. Task types: bug, feature, todo (default), chore, research (independent per task and subtask).
 
 Subtask status derivation:
 - Every task payload returns its effective `status`, its backing `stored_status`, and `paused_by_parent`.

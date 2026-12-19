@@ -715,6 +715,65 @@ pub enum TaskTrackWire {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskTypeWire {
+    Bug,
+    Feature,
+    #[default]
+    Todo,
+    Chore,
+    Research,
+    #[serde(other)]
+    Unknown,
+}
+
+impl TaskTypeWire {
+    pub const ALL: [Self; 5] = [
+        Self::Bug,
+        Self::Feature,
+        Self::Todo,
+        Self::Chore,
+        Self::Research,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bug => "bug",
+            Self::Feature => "feature",
+            Self::Todo => "todo",
+            Self::Chore => "chore",
+            Self::Research => "research",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Bug => "Bug",
+            Self::Feature => "Feature",
+            Self::Todo => "Todo",
+            Self::Chore => "Chore",
+            Self::Research => "Research",
+            Self::Unknown => "Unknown type",
+        }
+    }
+
+    #[must_use]
+    pub const fn sort_rank(self) -> Option<usize> {
+        match self {
+            Self::Bug => Some(0),
+            Self::Feature => Some(1),
+            Self::Todo => Some(2),
+            Self::Chore => Some(3),
+            Self::Research => Some(4),
+            Self::Unknown => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MilestoneRecord {
     pub id: i64,
@@ -742,6 +801,8 @@ pub struct SubTaskRecord {
     pub paused_by_parent: bool,
     #[serde(default)]
     pub track: TaskTrackWire,
+    #[serde(default)]
+    pub task_type: TaskTypeWire,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -762,6 +823,8 @@ pub struct TaskRecord {
     pub paused_by_parent: bool,
     #[serde(default)]
     pub track: TaskTrackWire,
+    #[serde(default)]
+    pub task_type: TaskTypeWire,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default)]
@@ -1061,6 +1124,8 @@ pub struct CreateTaskRequest {
     #[serde(default)]
     pub track: Option<TaskTrackWire>,
     #[serde(default)]
+    pub task_type: Option<TaskTypeWire>,
+    #[serde(default)]
     pub milestone_id: Option<i64>,
     #[serde(default)]
     pub parent_task_id: Option<i64>,
@@ -1109,6 +1174,8 @@ pub struct UpdateTaskRequest {
     pub status: Option<TaskStatusWire>,
     #[serde(default)]
     pub track: Option<TaskTrackWire>,
+    #[serde(default)]
+    pub task_type: Option<TaskTypeWire>,
     #[serde(default, skip_serializing_if = "PatchField::is_unchanged")]
     pub milestone_id: PatchField<i64>,
     #[serde(default, skip_serializing_if = "PatchField::is_unchanged")]
@@ -1234,5 +1301,99 @@ impl fmt::Debug for DecideHostCommandRequest {
             .field("reason", &self.reason)
             .field("answer", &"<redacted>")
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CreateTaskRequest, SubTaskRecord, TaskRecord, TaskStatusWire, TaskTrackWire, TaskTypeWire,
+        UpdateTaskRequest,
+    };
+
+    #[test]
+    fn task_type_wire_round_trips_and_decodes_unknown() -> Result<(), serde_json::Error> {
+        let cases = [
+            (TaskTypeWire::Bug, "\"bug\"", "Bug", 0),
+            (TaskTypeWire::Feature, "\"feature\"", "Feature", 1),
+            (TaskTypeWire::Todo, "\"todo\"", "Todo", 2),
+            (TaskTypeWire::Chore, "\"chore\"", "Chore", 3),
+            (TaskTypeWire::Research, "\"research\"", "Research", 4),
+        ];
+        assert_eq!(TaskTypeWire::ALL.len(), cases.len());
+        for (idx, (variant, expected_json, expected_label, expected_rank)) in
+            cases.into_iter().enumerate()
+        {
+            assert_eq!(TaskTypeWire::ALL[idx], variant);
+            assert_eq!(serde_json::to_string(&variant)?, expected_json);
+            assert_eq!(
+                serde_json::Value::String(variant.as_str().to_owned()),
+                serde_json::to_value(variant)?
+            );
+            assert_eq!(
+                serde_json::from_str::<TaskTypeWire>(expected_json)?,
+                variant
+            );
+            assert_eq!(variant.display_label(), expected_label);
+            assert_eq!(variant.sort_rank(), Some(expected_rank));
+        }
+        assert_eq!(
+            serde_json::from_str::<TaskTypeWire>("\"future_kind\"")?,
+            TaskTypeWire::Unknown
+        );
+        assert_eq!(TaskTypeWire::Unknown.as_str(), "unknown");
+        assert_eq!(TaskTypeWire::Unknown.display_label(), "Unknown type");
+        assert_eq!(TaskTypeWire::Unknown.sort_rank(), None);
+        assert_eq!(TaskTypeWire::default(), TaskTypeWire::Todo);
+        Ok(())
+    }
+
+    #[test]
+    fn task_records_and_requests_default_omitted_task_type() -> Result<(), serde_json::Error> {
+        let task_json = r##"{
+            "id": 7,
+            "key": "#7",
+            "project_id": "proj-1",
+            "parent_task_id": null,
+            "milestone_id": null,
+            "title": "Legacy task",
+            "description": "",
+            "status": "recorded",
+            "created_at": 1,
+            "updated_at": 1,
+            "subtasks": [{
+                "id": 8,
+                "key": "#7.1",
+                "parent_task_id": 7,
+                "project_id": "proj-1",
+                "milestone_id": null,
+                "title": "Legacy subtask",
+                "description": "",
+                "status": "recorded",
+                "created_at": 2,
+                "updated_at": 2
+            }]
+        }"##;
+        let task: TaskRecord = serde_json::from_str(task_json)?;
+        assert_eq!(task.task_type, TaskTypeWire::Todo);
+        assert_eq!(task.track, TaskTrackWire::Manual);
+        assert_eq!(task.status, TaskStatusWire::Recorded);
+        let subtask: &SubTaskRecord = &task.subtasks[0];
+        assert_eq!(subtask.task_type, TaskTypeWire::Todo);
+
+        let create: CreateTaskRequest = serde_json::from_str(r#"{"title":"New"}"#)?;
+        assert_eq!(create.task_type, None);
+
+        let create_bug: CreateTaskRequest =
+            serde_json::from_str(r#"{"title":"Fix crash","task_type":"bug"}"#)?;
+        assert_eq!(create_bug.task_type, Some(TaskTypeWire::Bug));
+
+        let update: UpdateTaskRequest = serde_json::from_str("{}")?;
+        assert_eq!(update.task_type, None);
+
+        let update_research: UpdateTaskRequest =
+            serde_json::from_str(r#"{"task_type":"research"}"#)?;
+        assert_eq!(update_research.task_type, Some(TaskTypeWire::Research));
+        Ok(())
     }
 }

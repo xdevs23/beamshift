@@ -264,6 +264,7 @@ async fn project_manager_can_mark_subtask_done_but_not_top_level_task() -> Resul
             description: String::new(),
             status: Some(TaskStatus::InProgress),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;
@@ -360,6 +361,7 @@ async fn orchestrated_agent_and_paused_subtasks_enforce_effective_status()
             description: String::new(),
             status: Some(TaskStatus::InProgress),
             track: Some(TaskTrack::Orchestrated),
+            task_type: None,
         },
         None,
     )?;
@@ -372,6 +374,7 @@ async fn orchestrated_agent_and_paused_subtasks_enforce_effective_status()
             description: String::new(),
             status: None,
             track: None,
+            task_type: None,
         },
         None,
     )?;
@@ -480,6 +483,7 @@ async fn status_free_promote_of_done_and_paused_subtasks_is_rejected() -> Result
             description: String::new(),
             status: Some(TaskStatus::InProgress),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;
@@ -492,6 +496,7 @@ async fn status_free_promote_of_done_and_paused_subtasks_is_rejected() -> Result
             description: String::new(),
             status: None,
             track: None,
+            task_type: None,
         },
         None,
     )?;
@@ -562,6 +567,7 @@ async fn two_step_demote_done_then_promote_bypass_is_rejected() -> Result<(), Bo
             description: String::new(),
             status: Some(TaskStatus::InProgress),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;
@@ -574,6 +580,7 @@ async fn two_step_demote_done_then_promote_bypass_is_rejected() -> Result<(), Bo
             description: String::new(),
             status: Some(TaskStatus::InReview),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;
@@ -630,6 +637,7 @@ async fn create_subtask_enforces_create_status_permission() -> Result<(), Box<dy
             description: String::new(),
             status: Some(TaskStatus::InProgress),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;
@@ -706,6 +714,7 @@ async fn attach_draft_rejects_manual_session_and_non_manager_subjects() -> Resul
                 description: String::new(),
                 status: Some(TaskStatus::InProgress),
                 track: Some(TaskTrack::Manual),
+                task_type: None,
             },
             None,
         )
@@ -803,6 +812,7 @@ async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), T
             description: String::new(),
             status: Some(TaskStatus::InProgress),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;
@@ -908,6 +918,7 @@ async fn project_manager_draft_confinement_rejects_missing_escape_and_symlink() 
                 description: String::new(),
                 status: Some(TaskStatus::InProgress),
                 track: Some(TaskTrack::Manual),
+                task_type: None,
             },
             None,
         )
@@ -1102,6 +1113,7 @@ async fn board_get_changes_covers_bootstrap_up_to_date_pagination_and_filtered_e
             description: String::new(),
             status: Some(TaskStatus::Ready),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;
@@ -1135,6 +1147,7 @@ async fn board_get_changes_covers_bootstrap_up_to_date_pagination_and_filtered_e
                 description: String::new(),
                 status: Some(TaskStatus::Ready),
                 track: Some(TaskTrack::Orchestrated),
+                task_type: None,
             },
             Some(&pm_guard),
         )?;
@@ -1199,6 +1212,7 @@ async fn board_get_changes_filters_milestones_without_permission_and_honors_excl
             description: String::new(),
             status: Some(TaskStatus::Ready),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         Some(&manual_guard),
     )?;
@@ -1268,6 +1282,7 @@ fn setup_track_fixture(prefix: &str) -> Result<TrackTestFixture, TrackMcpTestErr
             description: String::new(),
             status: Some(TaskStatus::InProgress),
             track: Some(TaskTrack::Orchestrated),
+            task_type: None,
         },
         None,
     )?;
@@ -1280,6 +1295,7 @@ fn setup_track_fixture(prefix: &str) -> Result<TrackTestFixture, TrackMcpTestErr
             description: String::new(),
             status: Some(TaskStatus::InProgress),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;
@@ -1516,6 +1532,7 @@ async fn mcp_reparent_and_top_level_track_change_without_set_track_permission()
             description: String::new(),
             status: Some(TaskStatus::Ready),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;
@@ -1761,6 +1778,7 @@ async fn task_relation_tools_return_derived_subtask_keys() -> Result<(), TrackMc
             description: String::new(),
             status: None,
             track: None,
+            task_type: None,
         },
         None,
     )?;
@@ -1844,6 +1862,7 @@ async fn task_relation_tools_reject_missing_and_cross_project_delete()
             description: String::new(),
             status: Some(TaskStatus::Ready),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;
@@ -1856,6 +1875,7 @@ async fn task_relation_tools_reject_missing_and_cross_project_delete()
             description: String::new(),
             status: Some(TaskStatus::Ready),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;
@@ -1916,6 +1936,7 @@ async fn task_relation_tools_report_self_duplicate_and_cycle_errors()
             description: String::new(),
             status: Some(TaskStatus::Ready),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;
@@ -2023,6 +2044,7 @@ async fn task_relation_tools_refuse_cross_track_endpoints_for_restricted_princip
             description: String::new(),
             status: None,
             track: None,
+            task_type: None,
         },
         None,
     )?;
@@ -2163,6 +2185,7 @@ fn seed_mcp_attachment_tasks(
                 description: String::new(),
                 status: Some(TaskStatus::InProgress),
                 track: Some(TaskTrack::Orchestrated),
+                task_type: None,
             },
             None,
         )?
@@ -2177,6 +2200,7 @@ fn seed_mcp_attachment_tasks(
                 description: String::new(),
                 status: Some(TaskStatus::InProgress),
                 track: Some(TaskTrack::Manual),
+                task_type: None,
             },
             None,
         )?
@@ -2191,6 +2215,7 @@ fn seed_mcp_attachment_tasks(
                 description: String::new(),
                 status: None,
                 track: None,
+                task_type: None,
             },
             None,
         )?
@@ -2493,5 +2518,316 @@ async fn board_get_attachment_enforces_project_and_task_scope() -> Result<(), Tr
     )
     .await?;
     assert!(scoped_blocked.contains("Attachment not found"));
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct TaskTypeMutationPayload {
+    id: i64,
+    task_type: String,
+}
+
+#[derive(Deserialize)]
+struct TaskTypeSubtaskPayload {
+    task_type: String,
+}
+
+#[derive(Deserialize)]
+struct TaskTypeDetailPayload {
+    task_type: String,
+    subtasks: Vec<TaskTypeSubtaskPayload>,
+}
+
+#[derive(Deserialize)]
+struct TaskTypeOverviewItem {
+    id: i64,
+    task_type: String,
+    parent_task_id: Option<i64>,
+    milestone_id: Option<i64>,
+    status: String,
+    track: String,
+}
+
+#[derive(Deserialize)]
+struct TaskTypeOverviewPayload {
+    tasks: Vec<TaskTypeOverviewItem>,
+}
+
+#[derive(Deserialize)]
+struct TaskTypeMilestonePayload {
+    id: i64,
+}
+
+#[tokio::test]
+async fn mcp_board_tools_support_task_type_create_update_get_and_overview_filter()
+-> Result<(), TrackMcpTestError> {
+    let dir = TempDirGuard::new("beamshift-mcp-task-type")?;
+    let store = Arc::new(SqliteStore::open(&dir.path)?);
+    let project_id = ProjectId::new("proj-mcp-types");
+    drop(store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("MCP Types"),
+        root_path: dir.path.join("repo").to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?);
+    let pm = principal(&project_id, McpRole::ProjectManager);
+
+    let created_default: TaskTypeMutationPayload = call_board_tool_ok(
+        &store,
+        &dir,
+        &pm,
+        BoardTool::CreateTask.as_str(),
+        json!({ "title": "Default typed task" }),
+    )
+    .await?;
+    assert_eq!(created_default.task_type, "todo");
+
+    let created_bug: TaskTypeMutationPayload = call_board_tool_ok(
+        &store,
+        &dir,
+        &pm,
+        BoardTool::CreateTask.as_str(),
+        json!({
+            "title": "Crash on reconnect",
+            "task_type": "bug"
+        }),
+    )
+    .await?;
+    assert_eq!(created_bug.task_type, "bug");
+
+    let created_sub: TaskTypeMutationPayload = call_board_tool_ok(
+        &store,
+        &dir,
+        &pm,
+        BoardTool::CreateTask.as_str(),
+        json!({
+            "title": "Investigate root cause",
+            "parent_task_id": created_bug.id,
+            "task_type": "research"
+        }),
+    )
+    .await?;
+    assert_eq!(created_sub.task_type, "research");
+
+    let updated: TaskTypeMutationPayload = call_board_tool_ok(
+        &store,
+        &dir,
+        &pm,
+        BoardTool::UpdateTask.as_str(),
+        json!({
+            "task_id": created_default.id,
+            "task_type": "chore"
+        }),
+    )
+    .await?;
+    assert_eq!(updated.task_type, "chore");
+
+    let detail: TaskTypeDetailPayload = call_board_tool_ok(
+        &store,
+        &dir,
+        &pm,
+        BoardTool::GetTask.as_str(),
+        json!({ "task_id": created_bug.id }),
+    )
+    .await?;
+    assert_eq!(detail.task_type, "bug");
+    assert_eq!(detail.subtasks.len(), 1);
+    assert_eq!(detail.subtasks[0].task_type, "research");
+
+    assert_overview_task_type_filters(&store, &dir, &pm, created_bug.id, created_sub.id).await?;
+    assert_combined_overview_task_type_filters(&store, &dir, &pm).await?;
+    Ok(())
+}
+
+async fn assert_overview_task_type_filters(
+    store: &Arc<SqliteStore>,
+    dir: &TempDirGuard,
+    pm: &McpPrincipal,
+    bug_id: i64,
+    sub_id: i64,
+) -> Result<(), TrackMcpTestError> {
+    let bug_overview: TaskTypeOverviewPayload = call_board_tool_ok(
+        store,
+        dir,
+        pm,
+        BoardTool::GetOverview.as_str(),
+        json!({ "task_type": "bug" }),
+    )
+    .await?;
+    assert_eq!(bug_overview.tasks.len(), 1);
+    assert_eq!(bug_overview.tasks[0].id, bug_id);
+    assert_eq!(bug_overview.tasks[0].task_type, "bug");
+
+    let subtask_overview: TaskTypeOverviewPayload = call_board_tool_ok(
+        store,
+        dir,
+        pm,
+        BoardTool::GetOverview.as_str(),
+        json!({ "task_type": "research" }),
+    )
+    .await?;
+    assert_eq!(subtask_overview.tasks.len(), 1);
+    assert_eq!(subtask_overview.tasks[0].id, sub_id);
+    assert_eq!(subtask_overview.tasks[0].parent_task_id, Some(bug_id));
+    assert_eq!(subtask_overview.tasks[0].task_type, "research");
+
+    let invalid_overview_err =
+        handle_get_overview(store, pm, Some(json!({ "task_type": "epic" }))).await;
+    assert!(matches!(
+        invalid_overview_err,
+        Err(ToolCallError::InvalidTaskType(parse_err)) if parse_err.raw == "epic"
+    ));
+    Ok(())
+}
+
+async fn assert_combined_overview_task_type_filters(
+    store: &Arc<SqliteStore>,
+    dir: &TempDirGuard,
+    pm: &McpPrincipal,
+) -> Result<(), TrackMcpTestError> {
+    let milestone: TaskTypeMilestonePayload = call_board_tool_ok(
+        store,
+        dir,
+        pm,
+        BoardTool::CreateMilestone.as_str(),
+        json!({ "title": "Reliability" }),
+    )
+    .await?;
+    let milestone_id = beamshift_core::board::MilestoneId::new(milestone.id);
+    let matching_bug = store.create_task(
+        &NewTask {
+            project_id: pm.project_id.clone(),
+            parent_task_id: None,
+            milestone_id: Some(milestone_id),
+            title: String::from("Fix orchestrated timeout"),
+            description: String::new(),
+            status: Some(TaskStatus::Ready),
+            track: Some(TaskTrack::Orchestrated),
+            task_type: Some(beamshift_core::board::TaskType::Bug),
+        },
+        None,
+    )?;
+    let manual_bug = store.create_task(
+        &NewTask {
+            project_id: pm.project_id.clone(),
+            parent_task_id: None,
+            milestone_id: Some(milestone_id),
+            title: String::from("Manual ready bug in same milestone"),
+            description: String::new(),
+            status: Some(TaskStatus::Ready),
+            track: Some(TaskTrack::Manual),
+            task_type: Some(beamshift_core::board::TaskType::Bug),
+        },
+        None,
+    )?;
+    let milestone_chore = store.create_task(
+        &NewTask {
+            project_id: pm.project_id.clone(),
+            parent_task_id: None,
+            milestone_id: Some(milestone_id),
+            title: String::from("Orchestrated ready chore in same milestone"),
+            description: String::new(),
+            status: Some(TaskStatus::Ready),
+            track: Some(TaskTrack::Orchestrated),
+            task_type: Some(beamshift_core::board::TaskType::Chore),
+        },
+        None,
+    )?;
+    assert_ne!(manual_bug.id, matching_bug.id);
+    assert_ne!(milestone_chore.id, matching_bug.id);
+
+    let combined_overview: TaskTypeOverviewPayload = call_board_tool_ok(
+        store,
+        dir,
+        pm,
+        BoardTool::GetOverview.as_str(),
+        json!({
+            "task_type": "bug",
+            "status": "ready",
+            "track": "orchestrated",
+            "milestone_id": milestone.id
+        }),
+    )
+    .await?;
+    assert_eq!(combined_overview.tasks.len(), 1);
+    assert_eq!(combined_overview.tasks[0].id, matching_bug.id.as_i64());
+    assert_eq!(combined_overview.tasks[0].task_type, "bug");
+    assert_eq!(combined_overview.tasks[0].status, "ready");
+    assert_eq!(combined_overview.tasks[0].track, "orchestrated");
+    assert_eq!(combined_overview.tasks[0].milestone_id, Some(milestone.id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_board_tools_reject_invalid_task_type_and_enforce_edit_fields_permission()
+-> Result<(), TrackMcpTestError> {
+    let dir = TempDirGuard::new("beamshift-mcp-task-type-errors")?;
+    let store = Arc::new(SqliteStore::open(&dir.path)?);
+    let project_id = ProjectId::new("proj-mcp-type-err");
+    drop(store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("MCP Type Errors"),
+        root_path: dir.path.join("repo").to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?);
+    let pm = principal(&project_id, McpRole::ProjectManager);
+    let created_bug: TaskTypeMutationPayload = call_board_tool_ok(
+        &store,
+        &dir,
+        &pm,
+        BoardTool::CreateTask.as_str(),
+        json!({
+            "title": "Crash on reconnect",
+            "task_type": "bug"
+        }),
+    )
+    .await?;
+
+    let invalid_create = call_board_tool_error(
+        &store,
+        &dir,
+        &pm,
+        BoardTool::CreateTask.as_str(),
+        json!({
+            "title": "Invalid type",
+            "task_type": "epic"
+        }),
+    )
+    .await?;
+    assert!(invalid_create.contains("unknown task type: epic"));
+
+    let invalid_update = call_board_tool_error(
+        &store,
+        &dir,
+        &pm,
+        BoardTool::UpdateTask.as_str(),
+        json!({
+            "task_id": created_bug.id,
+            "task_type": "invalid"
+        }),
+    )
+    .await?;
+    assert!(invalid_update.contains("unknown task type: invalid"));
+
+    let mut track_only_pm = pm.clone();
+    assert!(
+        track_only_pm
+            .permissions
+            .remove(&McpPermission::BoardTasksEditFields)
+    );
+    let denied_edit = call_board_tool_error(
+        &store,
+        &dir,
+        &track_only_pm,
+        BoardTool::UpdateTask.as_str(),
+        json!({
+            "task_id": created_bug.id,
+            "task_type": "feature"
+        }),
+    )
+    .await?;
+    assert!(denied_edit.contains("Permission denied"));
     Ok(())
 }

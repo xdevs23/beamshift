@@ -1071,7 +1071,7 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(30));
+    assert_eq!(status.schema_version, SchemaVersion::new(31));
     assert!(status.foreign_keys_enabled);
 
     let conv_id = ConversationId::new(7);
@@ -1195,7 +1195,7 @@ fn migration_26_upgrades_v25_db_and_scheduled_wake_preserves_history_on_schedule
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(30));
+    assert_eq!(status.schema_version, SchemaVersion::new(31));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v25");
@@ -1321,7 +1321,7 @@ fn migration_27_upgrades_v26_db_and_board_notification_block_round_trips_and_cas
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(30));
+    assert_eq!(status.schema_version, SchemaVersion::new(31));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v26");
@@ -1479,6 +1479,7 @@ fn create_recorded_task(
             description: String::new(),
             status: Some(TaskStatus::Recorded),
             track: None,
+            task_type: None,
         },
         None,
     )?;
@@ -1788,7 +1789,7 @@ fn migration_29_upgrades_v28_db_and_subagent_notification_round_trips_and_nullif
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(30));
+    assert_eq!(status.schema_version, SchemaVersion::new(31));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v28");

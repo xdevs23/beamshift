@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    CreateTaskRequest, PatchField, SubTaskRecord, TaskRecord, TaskStatusWire, UpdateTaskRequest,
+    CreateTaskRequest, PatchField, SubTaskRecord, TaskRecord, TaskStatusWire, TaskTypeWire,
+    UpdateTaskRequest,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -14,6 +15,7 @@ use crate::board_fields::{
 use crate::board_state::{
     BoardCtx, BoardMenu, StatusIcon, has_paused_subtasks, status_label, subtask_counts_as_done,
 };
+use crate::board_task_type::{TaskTypeIcon, task_type_icon_color_class};
 use crate::icons::{IconCheck, IconClose, IconCornerUpLeft, IconPlus};
 use crate::styles::{MENU_OPTION, POP_SHEET, ROW_ACTION};
 
@@ -114,6 +116,93 @@ pub fn SubtaskSection(
     }
 }
 
+fn render_status_option_icon(option: TaskStatusWire) -> AnyView {
+    view! { <StatusIcon status=option /> }.into_any()
+}
+
+fn render_task_type_option_icon(option: TaskTypeWire) -> AnyView {
+    let color = task_type_icon_color_class(option);
+    view! {
+        <span class=format!("inline-grid place-items-center {color}")>
+            <TaskTypeIcon task_type=option class="!w-3.5 !h-3.5" />
+        </span>
+    }
+    .into_any()
+}
+
+#[component]
+fn SubtaskFieldMenu<T>(
+    is_open: Memo<bool>,
+    disabled: Signal<bool>,
+    button_aria_label: Signal<String>,
+    button_title: Signal<String>,
+    listbox_aria_label: Signal<String>,
+    options: &'static [T],
+    selected: Signal<Option<T>>,
+    option_label: fn(T) -> &'static str,
+    option_icon: fn(T) -> AnyView,
+    on_toggle: Callback<()>,
+    on_pick: Callback<T>,
+    children: Children,
+) -> impl IntoView
+where
+    T: Copy + PartialEq + Send + Sync + 'static,
+{
+    view! {
+        <div class="relative flex-none">
+            <button
+                type="button"
+                aria-haspopup="listbox"
+                aria-expanded=move || if is_open.get() { "true" } else { "false" }
+                aria-label=move || button_aria_label.get()
+                title=move || button_title.get()
+                disabled=move || disabled.get()
+                class=move || {
+                    let interactive = if disabled.get() {
+                        "cursor-not-allowed"
+                    } else {
+                        "hover:bg-active cursor-pointer"
+                    };
+                    format!("w-[22px] h-[22px] max-md:w-11 max-md:h-11 grid place-items-center rounded-md flex-none focus-visible:outline-2 focus-visible:outline-focus {interactive}")
+                }
+                on:click=move |event| {
+                    event.stop_propagation();
+                    if !disabled.get_untracked() {
+                        on_toggle.run(());
+                    }
+                }
+            >
+                {children()}
+            </button>
+            <Show when=move || is_open.get()>
+                <div
+                    class=format!("{POP_SHEET} absolute left-0 top-[calc(100%+6px)] z-20 w-[164px] p-1.5 flex flex-col")
+                    role="listbox"
+                    aria-label=move || listbox_aria_label.get()
+                    on:click=move |event| event.stop_propagation()
+                >
+                    {options.iter().copied().map(|option| {
+                        let is_selected = move || selected.get() == Some(option);
+                        view! {
+                            <button
+                                type="button"
+                                role="option"
+                                class=MENU_OPTION
+                                aria-selected=move || if is_selected() { "true" } else { "false" }
+                                on:click=move |_| on_pick.run(option)
+                            >
+                                {option_icon(option)}
+                                <span class="flex-1 min-w-0 text-left">{option_label(option)}</span>
+                                {move || is_selected().then(|| view! { <IconCheck class="!w-3.5 !h-3.5" /> })}
+                            </button>
+                        }
+                    }).collect_view()}
+                </div>
+            </Show>
+        </div>
+    }
+}
+
 #[component]
 fn SubtaskRow(
     ctx: BoardCtx,
@@ -141,6 +230,13 @@ fn SubtaskRow(
     };
     let status =
         Memo::new(move |_| subtask.with(|current| current.as_ref().map(|subtask| subtask.status)));
+    let task_type = Memo::new(move |_| {
+        subtask.with(|current| {
+            current
+                .as_ref()
+                .map_or(TaskTypeWire::Todo, |subtask| subtask.task_type)
+        })
+    });
     let stored_status = Memo::new(move |_| {
         subtask.with(|current| current.as_ref().and_then(|subtask| subtask.stored_status))
     });
@@ -157,6 +253,8 @@ fn SubtaskRow(
     let is_menu_open = Memo::new(move |_| {
         can_change_status.get() && ctx.menu.get() == BoardMenu::InspectorSubtaskStatus(id)
     });
+    let is_type_menu_open =
+        Memo::new(move |_| ctx.menu.get() == BoardMenu::InspectorSubtaskType(id));
     let status_tooltip = Memo::new(move |_| {
         let Some(parent) = parent_status.get() else {
             return String::new();
@@ -198,6 +296,15 @@ fn SubtaskRow(
             });
         }
     };
+    let pick_task_type = move |next: TaskTypeWire| {
+        ctx.close_menu();
+        if task_type.get_untracked() != next {
+            patch(UpdateTaskRequest {
+                task_type: Some(next),
+                ..UpdateTaskRequest::default()
+            });
+        }
+    };
     let promote = move |_| {
         patch(UpdateTaskRequest {
             parent_task_id: PatchField::Clear,
@@ -208,73 +315,60 @@ fn SubtaskRow(
 
     view! {
         <li class="group flex items-center gap-2 min-h-9 max-md:min-h-11 pl-1.5 pr-1 rounded-lg hover:bg-hover">
-            <div class="relative flex-none">
-                <button
-                    type="button"
-                    aria-haspopup="listbox"
-                    aria-expanded=move || if is_menu_open.get() { "true" } else { "false" }
-                    aria-label=move || format!("Status for {}: {}", key(), status_tooltip.get())
-                    title=move || status_tooltip.get()
-                    disabled=move || !can_change_status.get()
-                    class=move || {
-                        let interactive = if can_change_status.get() {
-                            "hover:bg-active cursor-pointer"
-                        } else {
-                            "cursor-not-allowed"
-                        };
-                        format!("w-[22px] h-[22px] max-md:w-11 max-md:h-11 grid place-items-center rounded-md flex-none focus-visible:outline-2 focus-visible:outline-focus {interactive}")
-                    }
-                    on:click=move |event| {
-                        event.stop_propagation();
-                        if can_change_status.get_untracked() {
-                            ctx.toggle_menu(BoardMenu::InspectorSubtaskStatus(id));
+            <SubtaskFieldMenu
+                is_open=is_menu_open
+                disabled=Signal::derive(move || !can_change_status.get())
+                button_aria_label=Signal::derive(move || format!("Status for {}: {}", key(), status_tooltip.get()))
+                button_title=Signal::derive(move || status_tooltip.get())
+                listbox_aria_label=Signal::derive(move || format!("Status for {}", key()))
+                options=&SUBTASK_STATUSES
+                selected=Signal::from(status)
+                option_label=status_label
+                option_icon=render_status_option_icon
+                on_toggle=Callback::new(move |()| ctx.toggle_menu(BoardMenu::InspectorSubtaskStatus(id)))
+                on_pick=Callback::new(pick_status)
+            >
+                {move || {
+                    if paused_by_parent.get()
+                        && let Some(stored) = stored_status.get()
+                    {
+                        view! {
+                            <span class="inline-grid place-items-center opacity-45 grayscale">
+                                <StatusIcon status=stored />
+                            </span>
                         }
+                        .into_any()
+                    } else if let Some(current_status) = status.get() {
+                        view! { <StatusIcon status=current_status /> }.into_any()
+                    } else {
+                        ().into_any()
                     }
-                >
-                    {move || {
-                        if paused_by_parent.get()
-                            && let Some(stored) = stored_status.get()
-                        {
-                            view! {
-                                <span class="inline-grid place-items-center opacity-45 grayscale">
-                                    <StatusIcon status=stored />
-                                </span>
-                            }
-                            .into_any()
-                        } else if let Some(current_status) = status.get() {
-                            view! { <StatusIcon status=current_status /> }.into_any()
-                        } else {
-                            ().into_any()
-                        }
-                    }}
-                </button>
-                <Show when=move || is_menu_open.get()>
-                    <div
-                        class=format!("{POP_SHEET} absolute left-0 top-[calc(100%+6px)] z-20 w-[164px] p-1.5 flex flex-col")
-                        role="listbox"
-                        aria-label=move || format!("Status for {}", key())
-                        on:click=move |event| event.stop_propagation()
-                    >
-                        {SUBTASK_STATUSES.into_iter().map(|option| {
-                            let selected = move || status.get() == Some(option);
-                            view! {
-                                <button
-                                    type="button"
-                                    role="option"
-                                    class=MENU_OPTION
-                                    aria-selected=move || if selected() { "true" } else { "false" }
-                                    on:click=move |_| pick_status(option)
-                                >
-                                    <StatusIcon status=option />
-                                    <span class="flex-1 min-w-0 text-left">{status_label(option)}</span>
-                                    {move || selected().then(|| view! { <IconCheck class="!w-3.5 !h-3.5" /> })}
-                                </button>
-                            }
-                        }).collect_view()}
-                    </div>
-                </Show>
-            </div>
+                }}
+            </SubtaskFieldMenu>
             <span class="font-mono text-[12px] text-text-muted flex-none min-w-[34px]">{key}</span>
+            <SubtaskFieldMenu
+                is_open=is_type_menu_open
+                disabled=Signal::stored(false)
+                button_aria_label=Signal::derive(move || format!("Type for {}: {}", key(), task_type.get().display_label()))
+                button_title=Signal::derive(move || format!("{} — click to change type", task_type.get().display_label()))
+                listbox_aria_label=Signal::derive(move || format!("Type for {}", key()))
+                options=&TaskTypeWire::ALL
+                selected=Signal::derive(move || Some(task_type.get()))
+                option_label=TaskTypeWire::display_label
+                option_icon=render_task_type_option_icon
+                on_toggle=Callback::new(move |()| ctx.toggle_menu(BoardMenu::InspectorSubtaskType(id)))
+                on_pick=Callback::new(pick_task_type)
+            >
+                {move || {
+                    let current = task_type.get();
+                    let color = task_type_icon_color_class(current);
+                    view! {
+                        <span class=format!("inline-grid place-items-center {color}")>
+                            <TaskTypeIcon task_type=current class="!w-3 !h-3" />
+                        </span>
+                    }
+                }}
+            </SubtaskFieldMenu>
             <input
                 type="text"
                 class=move || {
@@ -356,6 +450,7 @@ fn SubtaskAdder(
             description: String::new(),
             status: None,
             track: None,
+            task_type: None,
             milestone_id: None,
             parent_task_id: Some(parent_id),
         };

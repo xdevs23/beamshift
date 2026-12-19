@@ -2,11 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use beamshift_contracts::{DraftStatusWire, TaskStatusWire, TaskTrackWire};
+use beamshift_contracts::{DraftStatusWire, TaskStatusWire, TaskTrackWire, TaskTypeWire};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{DragEvent, KeyboardEvent, Node};
+use web_sys::{DragEvent, KeyboardEvent, Node, PointerEvent};
 
 use crate::api;
 use crate::board_card_meta::CardMeta;
@@ -16,6 +16,7 @@ use crate::board_state::{
     BOARD_COLUMNS, BoardCtx, BoardLayout, CardView, CreateKind, InspectorMode, LaneKey, LaneView,
     StatusIcon, TASK_TRACKS, TrackIcon, plan_card_move, status_label, status_noun, track_label,
 };
+use crate::board_task_type::{TaskCardWatermark, TaskTypeBadge, update_card_specular_pointer};
 use crate::icons::{
     IconArrowRight, IconCheck, IconChevronDown, IconChevronRight, IconLock, IconPlus,
 };
@@ -577,11 +578,11 @@ fn CardTrackBadge(status: TaskStatusWire, track: TaskTrackWire) -> impl IntoView
     };
     view! {
         <span
-            class=format!("inline-flex items-center gap-1 h-5 px-1.5 @max-[145px]:px-[5px] rounded-md text-[11px] font-[560] whitespace-nowrap flex-none {tone}")
+            class=format!("board-track-badge inline-flex items-center gap-1 h-5 px-1.5 rounded-md text-[11px] font-[560] whitespace-nowrap flex-none {tone}")
             title=title
         >
             <TrackIcon track=track class="!w-3 !h-3" />
-            <span class="@max-[145px]:hidden">{track_label(track)}</span>
+            <span class="board-track-badge-label">{track_label(track)}</span>
         </span>
     }
     .into_any()
@@ -602,18 +603,38 @@ fn TaskCard(
     view! {
         <article
             class=move || {
-                let surface = if is_selected.get() {
-                    "bg-card-bg-hover shadow-[inset_0_0_0_1.5px_var(--text),0_8px_22px_-12px_var(--shade)]"
-                } else {
-                    "bg-card-bg hover:bg-card-bg-hover shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border),0_4px_12px_-8px_var(--shade)] hover:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong),0_10px_24px_-14px_var(--shade)]"
-                };
                 let lifted = if is_dragging.get() { "opacity-35" } else { "" };
-                format!("@container relative rounded-[10px] px-[11px] py-2.5 max-md:px-3.5 max-md:py-3 flex flex-col gap-[7px] max-md:gap-2 cursor-pointer transition-[background-color,box-shadow,opacity] duration-150 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 {surface} {lifted}")
+                format!("board-task-card @container px-[11px] py-2.5 max-md:px-3.5 max-md:py-3 flex flex-col gap-[7px] max-md:gap-2 cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 {lifted}")
             }
+            data-type=move || {
+                card.with(|current| {
+                    current
+                        .as_ref()
+                        .map_or(TaskTypeWire::Todo.as_str(), |card| card.task_type.as_str())
+                })
+            }
+            data-done=move || {
+                let done = card.with(|current| {
+                    current
+                        .as_ref()
+                        .is_some_and(|card| card.status == TaskStatusWire::Done)
+                });
+                if done { "true" } else { "false" }
+            }
+            data-selected=move || if is_selected.get() { "true" } else { "false" }
             role="button"
             tabindex="0"
             draggable="true"
             aria-label=move || card.with(|current| current.as_ref().map(|card| format!("{} {}", card.key, card.title)))
+            on:pointermove=move |event: PointerEvent| {
+                let target_meta = card.with_untracked(|current| {
+                    current
+                        .as_ref()
+                        .map(|card| (card.task_type, card.status == TaskStatusWire::Done))
+                });
+                let (task_type, is_done) = target_meta.unwrap_or((TaskTypeWire::Todo, true));
+                update_card_specular_pointer(&event, task_type, is_done);
+            }
             on:click=move |_| open()
             on:keydown=move |event: KeyboardEvent| {
                 if event.key() == "Enter" || event.key() == " " {
@@ -642,22 +663,28 @@ fn TaskCard(
                     "text-text-strong"
                 };
                 view! {
-                    <div class="flex items-center justify-between gap-1.5 min-h-5">
-                        <span class="font-mono text-[11.8px] font-semibold tracking-[0.01em] text-text-muted flex-none">{card.key}</span>
+                    <TaskCardWatermark task_type=card.task_type />
+                    <div class="relative z-[1] flex items-center justify-between gap-1.5 min-h-5">
+                        <div class="inline-flex items-center gap-1.5 min-w-0">
+                            <span class="font-mono text-[11.8px] font-semibold tracking-[0.01em] text-text-muted flex-none">{card.key}</span>
+                            <TaskTypeBadge task_type=card.task_type />
+                        </div>
                         <CardTrackBadge status=card.status track=card.track />
                     </div>
-                    <h3 class=format!("text-[13.4px] leading-[18.8px] font-[540] line-clamp-2 min-h-[37.6px] break-words {title_tone}")>{card.title}</h3>
-                    <CardMeta
-                        subtasks_done=card.subtasks_done
-                        subtasks_paused=card.subtasks_paused
-                        links=card.links
-                        quote_count=card.quote_count
-                        open_request_count=card.open_request_count
-                        evidence_count=card.evidence_count
-                        comment_count=card.comment_count
-                        draft=card.primary_draft
-                        on_open_draft=Callback::new(move |draft_id| ctx.open_draft(draft_id))
-                    />
+                    <h3 class=format!("relative z-[1] text-[13.4px] leading-[18.8px] font-[540] line-clamp-2 min-h-[37.6px] break-words {title_tone}")>{card.title}</h3>
+                    <div class="relative z-[1]">
+                        <CardMeta
+                            subtasks_done=card.subtasks_done
+                            subtasks_paused=card.subtasks_paused
+                            links=card.links
+                            quote_count=card.quote_count
+                            open_request_count=card.open_request_count
+                            evidence_count=card.evidence_count
+                            comment_count=card.comment_count
+                            draft=card.primary_draft
+                            on_open_draft=Callback::new(move |draft_id| ctx.open_draft(draft_id))
+                        />
+                    </div>
                 }
             })}
         </article>

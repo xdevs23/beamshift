@@ -85,6 +85,7 @@ impl TextSource {
 pub struct FieldSaves {
     pub title: RwSignal<SaveState>,
     pub description: RwSignal<SaveState>,
+    pub task_type: RwSignal<SaveState>,
     pub status: RwSignal<SaveState>,
     pub track: RwSignal<SaveState>,
     pub milestone: RwSignal<SaveState>,
@@ -95,6 +96,7 @@ impl FieldSaves {
         Self {
             title: RwSignal::new(SaveState::Idle),
             description: RwSignal::new(SaveState::Idle),
+            task_type: RwSignal::new(SaveState::Idle),
             status: RwSignal::new(SaveState::Idle),
             track: RwSignal::new(SaveState::Idle),
             milestone: RwSignal::new(SaveState::Idle),

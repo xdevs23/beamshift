@@ -28,8 +28,8 @@ use beamshift_core::board::{
     AuthorKind, AuthorLabelRejection, BoardAuthor, BoardStore, BoardTextRejection, MilestoneId,
     MilestonePatch, NewMilestone, NewTask, NewTaskRelation, ProjectBoard, Task, TaskId, TaskPatch,
     TaskRelation, TaskRelationId, TaskRelationKind, TaskRelationKindParseError, TaskStatus,
-    TaskStatusParseError, TaskTrack, TaskTrackParseError, validate_board_description,
-    validate_board_title,
+    TaskStatusParseError, TaskTrack, TaskTrackParseError, TaskType, TaskTypeParseError,
+    validate_board_description, validate_board_title,
 };
 use beamshift_core::board_comment::{NewTaskComment, TaskCommentId, TaskCommentRejection};
 use beamshift_core::board_draft::{
@@ -495,6 +495,7 @@ enum ToolCallError {
     InvalidArgs(serde_json::Error),
     InvalidStatus(TaskStatusParseError),
     InvalidTrack(TaskTrackParseError),
+    InvalidTaskType(TaskTypeParseError),
     InvalidEvidenceKind(TaskEvidenceKindParseError),
     InvalidDraftKind(DraftKindParseError),
     InvalidDraftStatus(DraftStatusParseError),
@@ -619,6 +620,12 @@ impl fmt::Display for ToolCallError {
             Self::InvalidTrack(err) => write!(
                 formatter,
                 "{err}. Track must be one of: manual, orchestrated."
+            ),
+            Self::InvalidTaskType(err) => format_allowed_values(
+                formatter,
+                err,
+                "Task type",
+                TaskType::ALL.iter().map(|kind| kind.as_str()),
             ),
             Self::InvalidEvidenceKind(err) => write!(
                 formatter,
@@ -757,6 +764,7 @@ impl Error for ToolCallError {
             Self::InvalidArgs(err) | Self::SerializeOutput(err) => Some(err),
             Self::InvalidStatus(err) => Some(err),
             Self::InvalidTrack(err) => Some(err),
+            Self::InvalidTaskType(err) => Some(err),
             Self::InvalidEvidenceKind(err) => Some(err),
             Self::InvalidDraftKind(err) => Some(err),
             Self::InvalidDraftStatus(err) => Some(err),
@@ -965,6 +973,7 @@ async fn handle_get_overview(
         Some("all") => TrackFilter::All,
         Some(raw) => TrackFilter::Exact(parse_track(raw)?),
     };
+    let task_type_filter = args.task_type.as_deref().map(parse_task_type).transpose()?;
     let milestone_filter = args.milestone_id.map(MilestoneId::new);
 
     let store = Arc::clone(store);
@@ -994,6 +1003,7 @@ async fn handle_get_overview(
             TrackFilter::AllowedByPrincipal => principal.allows_track(task.track),
             TrackFilter::Exact(wanted) => task.track == wanted,
         })
+        .filter(|task| task_type_filter.is_none_or(|wanted| task.task_type == wanted))
         .filter(|task| milestone_filter.is_none_or(|wanted| task.milestone_id == Some(wanted)))
         .map(|task| {
             let count = counts.get(&task.id).copied().unwrap_or_default();
@@ -1008,6 +1018,7 @@ async fn handle_get_overview(
                 stored_status: task.stored_status.map(TaskStatus::as_str),
                 paused_by_parent: task.paused_by_parent,
                 track: task.track.as_str(),
+                task_type: task.task_type.as_str(),
                 milestone_id: task.milestone_id.map(MilestoneId::as_i64),
                 parent_task_id: task.parent_task_id.map(TaskId::as_i64),
                 subtask_count: count.subtasks,
@@ -1072,6 +1083,7 @@ fn build_subtask_output(child: &Task, keys: &HashMap<TaskId, String>) -> Subtask
         stored_status: child.stored_status.map(TaskStatus::as_str),
         paused_by_parent: child.paused_by_parent,
         track: child.track.as_str(),
+        task_type: child.task_type.as_str(),
         milestone_id: child.milestone_id.map(MilestoneId::as_i64),
     }
 }
@@ -1172,6 +1184,7 @@ async fn handle_get_task(
         stored_status: task.stored_status.map(TaskStatus::as_str),
         paused_by_parent: task.paused_by_parent,
         track: task.track.as_str(),
+        task_type: task.task_type.as_str(),
         milestone_id: task.milestone_id.map(MilestoneId::as_i64),
         parent_task_id: task.parent_task_id.map(TaskId::as_i64),
         created_at: task.created_at,
@@ -1197,6 +1210,7 @@ async fn handle_create_task(
     let description = validate_board_description(args.description.as_deref().unwrap_or(""))
         .map_err(ToolCallError::Description)?;
     let requested_track = args.track.as_deref().map(parse_track).transpose()?;
+    let task_type = args.task_type.as_deref().map(parse_task_type).transpose()?;
     let parent_task_id = args.parent_task_id.map(TaskId::new);
     if parent_task_id.is_none() {
         let track = requested_track.unwrap_or(TaskTrack::Manual);
@@ -1235,6 +1249,7 @@ async fn handle_create_task(
         description,
         status,
         track: requested_track,
+        task_type,
     };
     let store = Arc::clone(store);
     let (created, rank) = run_store(move || {
@@ -1261,6 +1276,7 @@ async fn handle_update_task(
     let args: UpdateTaskArgs = parse_args(arguments)?;
     let edits_fields = args.title.is_some()
         || args.description.is_some()
+        || args.task_type.is_some()
         || args.milestone_id.is_changed()
         || args.parent_task_id.is_changed();
     if !edits_fields && args.status.is_none() && args.track.is_none() {
@@ -1293,6 +1309,7 @@ async fn handle_update_task(
         None => None,
     };
     let track = args.track.as_deref().map(parse_track).transpose()?;
+    let task_type = args.task_type.as_deref().map(parse_task_type).transpose()?;
 
     let task_id = TaskId::new(args.task_id);
     let guard = principal.task_write_guard(status.is_some() || args.parent_task_id.is_changed());
@@ -1301,6 +1318,7 @@ async fn handle_update_task(
         description,
         status,
         track,
+        task_type,
         milestone_id: args.milestone_id.into_field_patch(MilestoneId::new),
         parent_task_id: args.parent_task_id.into_field_patch(TaskId::new),
     };
@@ -1598,6 +1616,11 @@ fn parse_status(raw: &str) -> Result<TaskStatus, ToolCallError> {
 fn parse_track(raw: &str) -> Result<TaskTrack, ToolCallError> {
     raw.parse::<TaskTrack>()
         .map_err(ToolCallError::InvalidTrack)
+}
+
+fn parse_task_type(raw: &str) -> Result<TaskType, ToolCallError> {
+    raw.parse::<TaskType>()
+        .map_err(ToolCallError::InvalidTaskType)
 }
 
 #[derive(Clone, Copy)]

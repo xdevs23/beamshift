@@ -433,6 +433,7 @@ mod tests {
                     description: String::new(),
                     status: Some(TaskStatus::Ready),
                     track: Some(TaskTrack::Manual),
+                    task_type: None,
                 },
                 None,
             )

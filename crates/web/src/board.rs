@@ -17,6 +17,7 @@ use crate::board_state::{
     MilestoneFilter, StatusIcon, build_cards, build_layout, effective_filter, find_milestone,
     status_label, status_short_label,
 };
+use crate::board_task_type::{TaskTypeFilterBar, TypeFilter};
 use crate::icons::{
     IconCheck, IconChevronDown, IconColumns, IconFilter, IconFlag, IconPlus, IconSearch,
 };
@@ -32,6 +33,7 @@ fn derive_board_layout(
     snapshot: Memo<Option<BoardSnapshot>>,
     query: RwSignal<String>,
     active_filter: Memo<MilestoneFilter>,
+    type_filter: RwSignal<TypeFilter>,
     blocked: ShowOnlyFilter,
     review: ShowOnlyFilter,
 ) -> Memo<Option<BoardLayout>> {
@@ -42,8 +44,15 @@ fn derive_board_layout(
                     review.with_admitted(|review_ids| {
                         let required: Vec<&HashSet<i64>> =
                             blocked_ids.into_iter().chain(review_ids).collect();
-                        query
-                            .with(|raw| build_layout(snapshot, raw, active_filter.get(), &required))
+                        query.with(|raw| {
+                            build_layout(
+                                snapshot,
+                                raw,
+                                active_filter.get(),
+                                type_filter.get(),
+                                &required,
+                            )
+                        })
                     })
                 })
             })
@@ -51,16 +60,13 @@ fn derive_board_layout(
     })
 }
 
-#[component]
-pub fn BoardStage(
+fn build_board_context(
     board: ReadSignal<Option<BoardSnapshot>>,
-    projects_loaded: ReadSignal<bool>,
     active_project: Memo<Option<ProjectRecord>>,
     url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
-    on_backdrop_click: Callback<()>,
     show_toast: Callback<(String, bool)>,
-) -> impl IntoView {
+) -> (Memo<Option<BoardSnapshot>>, BoardCtx) {
     let project_id = Memo::new(move |_| {
         active_project.with(|project| project.as_ref().map(|record| record.id.clone()))
     });
@@ -79,6 +85,21 @@ pub fn BoardStage(
         set_url_state,
         show_toast,
     );
+    (snapshot, ctx)
+}
+
+#[component]
+pub fn BoardStage(
+    board: ReadSignal<Option<BoardSnapshot>>,
+    projects_loaded: ReadSignal<bool>,
+    active_project: Memo<Option<ProjectRecord>>,
+    url_state: ReadSignal<UrlState>,
+    set_url_state: WriteSignal<UrlState>,
+    on_backdrop_click: Callback<()>,
+    show_toast: Callback<(String, bool)>,
+) -> impl IntoView {
+    let (snapshot, ctx) =
+        build_board_context(board, active_project, url_state, set_url_state, show_toast);
 
     let query = RwSignal::new(String::new());
     let filter = RwSignal::new(MilestoneFilter::All);
@@ -92,7 +113,14 @@ pub fn BoardStage(
     let cards = Memo::new(move |_| snapshot.with(|current| build_cards(current.as_ref())));
     let blocked = blocked_filter(cards);
     let review = review_filter(ctx, cards);
-    let layout = derive_board_layout(snapshot, query, active_filter, blocked, review);
+    let layout = derive_board_layout(
+        snapshot,
+        query,
+        active_filter,
+        ctx.type_filter,
+        blocked,
+        review,
+    );
     let inspector_open = Memo::new(move |_| ctx.mode.get().is_some());
 
     let start_create = Callback::new(move |kind: CreateKind| {
@@ -140,6 +168,7 @@ pub fn BoardStage(
                         review=review
                         start_create=start_create
                     />
+                    <TaskTypeFilterBar type_filter=ctx.type_filter layout=layout />
                     <PhoneStatusTabs layout=layout phone_status=phone_status />
                     <BoardBody
                         ctx=ctx
@@ -515,6 +544,7 @@ fn BoardBody(
                                 on:click=move |_| {
                                     query.set(String::new());
                                     filter.set(MilestoneFilter::All);
+                                    ctx.type_filter.set(TypeFilter::All);
                                     blocked.only.set(false);
                                     review.only.set(false);
                                 }

@@ -120,6 +120,7 @@ fn seed_sample_board_mutations(
             description: String::new(),
             status: Some(TaskStatus::Ready),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;
@@ -265,6 +266,7 @@ fn records_previous_track_previous_parent_and_both_relation_sides() -> Result<()
             description: String::new(),
             status: Some(TaskStatus::InProgress),
             track: Some(TaskTrack::Orchestrated),
+            task_type: None,
         },
         None,
     )?;
@@ -277,6 +279,7 @@ fn records_previous_track_previous_parent_and_both_relation_sides() -> Result<()
             description: String::new(),
             status: Some(TaskStatus::InProgress),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;
@@ -289,6 +292,7 @@ fn records_previous_track_previous_parent_and_both_relation_sides() -> Result<()
             description: String::new(),
             status: None,
             track: None,
+            task_type: None,
         },
         None,
     )?;

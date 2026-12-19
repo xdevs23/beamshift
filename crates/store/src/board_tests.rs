@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::board::{
     AuthorKind, BoardAuthor, BoardStore, FieldPatch, NewTask, NewTaskRelation, SnippetWriteGuard,
-    Task, TaskId, TaskPatch, TaskRelationKind, TaskStatus, TaskTrack, TaskWriteGuard,
+    Task, TaskId, TaskPatch, TaskRelationKind, TaskStatus, TaskTrack, TaskType, TaskWriteGuard,
 };
 use beamshift_core::board_comment::{
     CommentAttachmentId, CommentBlock, NewTaskComment, TaskCommentRejection,
@@ -160,6 +160,7 @@ fn new_top_task(project_id: &ProjectId, title: &str, status: Option<TaskStatus>)
         description: String::new(),
         status,
         track: Some(TaskTrack::Manual),
+        task_type: None,
     }
 }
 
@@ -172,6 +173,7 @@ fn new_subtask(project_id: &ProjectId, parent_id: TaskId, title: &str) -> NewTas
         description: String::new(),
         status: None,
         track: None,
+        task_type: None,
     }
 }
 
@@ -292,7 +294,7 @@ fn migration_20_upgrades_pre_v20_subtasks_and_enforces_constraints() -> Result<(
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(30));
+    assert_eq!(status.schema_version, SchemaVersion::new(31));
     assert!(status.foreign_keys_enabled);
 
     let board = store.load_board(&ProjectId::new("proj-m20"))?;
@@ -1449,7 +1451,7 @@ fn migration_23_migrates_comment_bodies_and_enforces_attachment_constraints()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(30));
+    assert_eq!(status.schema_version, SchemaVersion::new(31));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v22");
@@ -1963,6 +1965,157 @@ fn guarded_task_snippet_delete_allows_subtask_scope_and_parent_only() -> Result<
             .map(|snippet| snippet.id)
             .collect::<Vec<_>>(),
         vec![sibling_snippet.id, other_snippet.id]
+    );
+    Ok(())
+}
+
+#[test]
+fn migration_31_defaults_existing_tasks_to_todo_and_enforces_check() -> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-m31-task-type")?;
+    let db_path = dir.path.join("state.db");
+
+    {
+        let mut conn = Connection::open(&db_path)?;
+        configure_connection(&conn)?;
+        let pre_v31: Vec<_> = MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version < SchemaVersion::new(31))
+            .copied()
+            .collect();
+        apply_migrations(&mut conn, &pre_v31)?;
+        let inserted_project = conn.execute(
+            "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+             VALUES ('proj-m31', 'M31', '/tmp/m31', 1, 1);",
+            [],
+        )?;
+        assert_eq!(inserted_project, 1);
+        let inserted_task = conn.execute(
+            "INSERT INTO tasks (id, project_id, parent_task_id, title, description, status, track, created_at, updated_at)
+             VALUES (41, 'proj-m31', NULL, 'Pre-existing task', '', 'ready', 'manual', 1, 1);",
+            [],
+        )?;
+        assert_eq!(inserted_task, 1);
+    }
+
+    let store = SqliteStore::open(&dir.path)?;
+    let status = store.status()?;
+    assert_eq!(status.schema_version, SchemaVersion::new(31));
+    assert!(status.foreign_keys_enabled);
+
+    let loaded = store
+        .get_task(TaskId::new(41))?
+        .ok_or(TrackTestError::MissingTask(TaskId::new(41)))?;
+    assert_eq!(loaded.task_type, TaskType::Todo);
+
+    let invalid_insert = store.transact(|tx| {
+        tx.execute(
+            "INSERT INTO tasks (project_id, title, description, status, track, task_type, created_at, updated_at)
+             VALUES ('proj-m31', 'Bad type', '', 'recorded', 'manual', 'invalid_kind', 1, 1);",
+            [],
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "invalid_task_type_insert",
+            source,
+        })
+    });
+    assert!(invalid_insert.is_err());
+
+    let valid_insert = store.transact(|tx| {
+        tx.execute(
+            "INSERT INTO tasks (project_id, title, description, status, track, task_type, created_at, updated_at)
+             VALUES ('proj-m31', 'Valid type', '', 'recorded', 'manual', ?1, 1, 1);",
+            [TaskType::Bug.as_str()],
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "valid_task_type_insert",
+            source,
+        })
+    })?;
+    assert_eq!(valid_insert, 1);
+    Ok(())
+}
+
+#[test]
+fn task_type_persists_independently_on_parents_and_subtasks_and_records_event_diff()
+-> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-task-type-crud")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-types")?;
+
+    let default_task = store.create_task(&new_top_task(&project_id, "Default task", None), None)?;
+    assert_eq!(default_task.task_type, TaskType::Todo);
+
+    let feature_parent = store.create_task(
+        &NewTask {
+            task_type: Some(TaskType::Feature),
+            ..new_top_task(&project_id, "Feature parent", Some(TaskStatus::InProgress))
+        },
+        None,
+    )?;
+    assert_eq!(feature_parent.task_type, TaskType::Feature);
+
+    let default_sub = store.create_task(
+        &new_subtask(&project_id, feature_parent.id, "Default subtask"),
+        None,
+    )?;
+    assert_eq!(default_sub.task_type, TaskType::Todo);
+
+    let bug_sub = store.create_task(
+        &NewTask {
+            task_type: Some(TaskType::Bug),
+            ..new_subtask(&project_id, feature_parent.id, "Bug subtask")
+        },
+        None,
+    )?;
+    assert_eq!(bug_sub.task_type, TaskType::Bug);
+
+    let cursor_before = store.latest_board_event_cursor(&project_id)?;
+    let updated_parent = store.update_task(
+        feature_parent.id,
+        &TaskPatch {
+            task_type: Some(TaskType::Research),
+            ..TaskPatch::default()
+        },
+        None,
+    )?;
+    assert_eq!(updated_parent.task_type, TaskType::Research);
+
+    let reloaded_bug_sub = store
+        .get_task(bug_sub.id)?
+        .ok_or(TrackTestError::MissingTask(bug_sub.id))?;
+    assert_eq!(reloaded_bug_sub.task_type, TaskType::Bug);
+
+    let updated_sub = store.update_task(
+        bug_sub.id,
+        &TaskPatch {
+            task_type: Some(TaskType::Chore),
+            ..TaskPatch::default()
+        },
+        None,
+    )?;
+    assert_eq!(updated_sub.task_type, TaskType::Chore);
+
+    let events = store.list_board_events_since(&project_id, cursor_before, 10)?;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, BoardEventKind::TaskUpdated);
+    assert!(events[0].summary.contains("type: feature -> research"));
+    assert_eq!(events[1].kind, BoardEventKind::TaskUpdated);
+    assert!(events[1].summary.contains("type: bug -> chore"));
+
+    let board = store.load_board(&project_id)?;
+    let loaded_types: Vec<(TaskId, TaskType)> = board
+        .tasks
+        .iter()
+        .map(|task| (task.id, task.task_type))
+        .collect();
+    assert_eq!(
+        loaded_types,
+        vec![
+            (default_task.id, TaskType::Todo),
+            (feature_parent.id, TaskType::Research),
+            (default_sub.id, TaskType::Todo),
+            (bug_sub.id, TaskType::Chore),
+        ]
     );
     Ok(())
 }

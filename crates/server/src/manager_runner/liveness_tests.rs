@@ -687,6 +687,7 @@ async fn flush_board_notifications_before_prompt_flushes_pending_draft_rejection
             description: String::new(),
             status: Some(TaskStatus::InProgress),
             track: Some(TaskTrack::Manual),
+            task_type: None,
         },
         None,
     )?;

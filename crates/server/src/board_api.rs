@@ -10,12 +10,12 @@ use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
     ApiErrorResponse, AuthorKindWire, BoardSnapshot, CreateMilestoneRequest, CreateTaskRequest,
     MilestoneLane, MilestoneRecord, PatchField, StatusBuckets, SubTaskRecord, TaskEvidenceKindWire,
-    TaskEvidenceRecord, TaskRecord, TaskStatusWire, TaskTrackWire, UpdateMilestoneRequest,
-    UpdateTaskRequest,
+    TaskEvidenceRecord, TaskRecord, TaskStatusWire, TaskTrackWire, TaskTypeWire,
+    UpdateMilestoneRequest, UpdateTaskRequest,
 };
 use beamshift_core::board::{
     AuthorKind, BoardStore, BoardTextRejection, FieldPatch, Milestone, MilestoneId, MilestonePatch,
-    NewMilestone, NewTask, ProjectBoard, Task, TaskId, TaskPatch, TaskStatus, TaskTrack,
+    NewMilestone, NewTask, ProjectBoard, Task, TaskId, TaskPatch, TaskStatus, TaskTrack, TaskType,
     validate_board_description, validate_board_title,
 };
 use beamshift_core::board_event::BoardEventActor;
@@ -249,19 +249,7 @@ pub async fn create_task(
     Path(project_id): Path<String>,
     Json(payload): Json<CreateTaskRequest>,
 ) -> Result<(StatusCode, Json<TaskRecord>), BoardApiError> {
-    let title = validate_title(&payload.title)?;
-    let description = validate_description(&payload.description)?;
-    let status = payload.status.map(wire_to_status).transpose()?;
-    let track = payload.track.map(wire_to_track).transpose()?;
-    let input = NewTask {
-        project_id: ProjectId::new(project_id),
-        parent_task_id: payload.parent_task_id.map(TaskId::new),
-        milestone_id: payload.milestone_id.map(MilestoneId::new),
-        title,
-        description,
-        status,
-        track,
-    };
+    let input = prepare_new_task(project_id, &payload)?;
     let store = Arc::clone(&context.store);
     let (created, rank) = task::spawn_blocking(move || {
         let task = store.create_task(&input, None)?;
@@ -283,22 +271,7 @@ pub async fn update_task(
     Path(id): Path<i64>,
     Json(payload): Json<UpdateTaskRequest>,
 ) -> Result<Json<TaskRecord>, BoardApiError> {
-    let title = payload.title.as_deref().map(validate_title).transpose()?;
-    let description = payload
-        .description
-        .as_deref()
-        .map(validate_description)
-        .transpose()?;
-    let status = payload.status.map(wire_to_status).transpose()?;
-    let track = payload.track.map(wire_to_track).transpose()?;
-    let patch = TaskPatch {
-        title,
-        description,
-        status,
-        track,
-        milestone_id: map_patch_field(payload.milestone_id, MilestoneId::new),
-        parent_task_id: map_patch_field(payload.parent_task_id, TaskId::new),
-    };
+    let patch = prepare_task_patch(&payload)?;
     let store = Arc::clone(&context.store);
     let task_id = TaskId::new(id);
     let (updated, rank) = task::spawn_blocking(move || {
@@ -314,6 +287,48 @@ pub async fn update_task(
     .map_err(|err| BoardApiError::from_store(&err))?;
 
     Ok(Json(task_to_record(updated, rank)))
+}
+
+fn prepare_new_task(
+    project_id: String,
+    payload: &CreateTaskRequest,
+) -> Result<NewTask, BoardApiError> {
+    let title = validate_title(&payload.title)?;
+    let description = validate_description(&payload.description)?;
+    let status = payload.status.map(wire_to_status).transpose()?;
+    let track = payload.track.map(wire_to_track).transpose()?;
+    let task_type = payload.task_type.map(wire_to_task_type).transpose()?;
+    Ok(NewTask {
+        project_id: ProjectId::new(project_id),
+        parent_task_id: payload.parent_task_id.map(TaskId::new),
+        milestone_id: payload.milestone_id.map(MilestoneId::new),
+        title,
+        description,
+        status,
+        track,
+        task_type,
+    })
+}
+
+fn prepare_task_patch(payload: &UpdateTaskRequest) -> Result<TaskPatch, BoardApiError> {
+    let title = payload.title.as_deref().map(validate_title).transpose()?;
+    let description = payload
+        .description
+        .as_deref()
+        .map(validate_description)
+        .transpose()?;
+    let status = payload.status.map(wire_to_status).transpose()?;
+    let track = payload.track.map(wire_to_track).transpose()?;
+    let task_type = payload.task_type.map(wire_to_task_type).transpose()?;
+    Ok(TaskPatch {
+        title,
+        description,
+        status,
+        track,
+        task_type,
+        milestone_id: map_patch_field(payload.milestone_id, MilestoneId::new),
+        parent_task_id: map_patch_field(payload.parent_task_id, TaskId::new),
+    })
 }
 
 pub async fn delete_task(
@@ -431,6 +446,37 @@ const fn track_to_wire(track: TaskTrack) -> TaskTrackWire {
     }
 }
 
+fn wire_to_task_type(wire: TaskTypeWire) -> Result<TaskType, BoardApiError> {
+    match wire {
+        TaskTypeWire::Bug => Ok(TaskType::Bug),
+        TaskTypeWire::Feature => Ok(TaskType::Feature),
+        TaskTypeWire::Todo => Ok(TaskType::Todo),
+        TaskTypeWire::Chore => Ok(TaskType::Chore),
+        TaskTypeWire::Research => Ok(TaskType::Research),
+        TaskTypeWire::Unknown => {
+            let allowed = TaskType::ALL
+                .iter()
+                .map(|kind| kind.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(BoardApiError::bad_request(
+                "invalid_task_type",
+                format!("Task type must be one of: {allowed}."),
+            ))
+        }
+    }
+}
+
+const fn task_type_to_wire(task_type: TaskType) -> TaskTypeWire {
+    match task_type {
+        TaskType::Bug => TaskTypeWire::Bug,
+        TaskType::Feature => TaskTypeWire::Feature,
+        TaskType::Todo => TaskTypeWire::Todo,
+        TaskType::Chore => TaskTypeWire::Chore,
+        TaskType::Research => TaskTypeWire::Research,
+    }
+}
+
 pub(crate) const fn author_kind_to_wire(kind: AuthorKind) -> AuthorKindWire {
     match kind {
         AuthorKind::User => AuthorKindWire::User,
@@ -464,6 +510,7 @@ fn task_to_record(task: Task, rank: Option<usize>) -> TaskRecord {
         stored_status: task.stored_status.map(status_to_wire),
         paused_by_parent: task.paused_by_parent,
         track: track_to_wire(task.track),
+        task_type: task_type_to_wire(task.task_type),
         created_at: task.created_at,
         updated_at: task.updated_at,
         subtasks: Vec::new(),
@@ -483,6 +530,7 @@ fn subtask_to_record(parent_id: TaskId, rank: usize, child: Task) -> SubTaskReco
         stored_status: child.stored_status.map(status_to_wire),
         paused_by_parent: child.paused_by_parent,
         track: track_to_wire(child.track),
+        task_type: task_type_to_wire(child.task_type),
         created_at: child.created_at,
         updated_at: child.updated_at,
     }
@@ -621,12 +669,15 @@ const fn evidence_kind_to_wire(kind: TaskEvidenceKind) -> TaskEvidenceKindWire {
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
-    use beamshift_contracts::TaskStatusWire;
-    use beamshift_core::board::{ProjectBoard, Task, TaskId, TaskStatus, TaskTrack};
+    use beamshift_contracts::{CreateTaskRequest, TaskStatusWire, TaskTypeWire, UpdateTaskRequest};
+    use beamshift_core::board::{ProjectBoard, Task, TaskId, TaskStatus, TaskTrack, TaskType};
     use beamshift_core::project::ProjectId;
     use beamshift_store::{BoardTransitionError, StoreError};
 
-    use super::{BoardApiError, build_board_snapshot};
+    use super::{
+        BoardApiError, build_board_snapshot, prepare_new_task, prepare_task_patch,
+        task_type_to_wire, wire_to_task_type,
+    };
 
     #[test]
     fn board_transition_errors_map_to_http_409_conflict() {
@@ -733,6 +784,7 @@ mod tests {
                     stored_status: Some(TaskStatus::Recorded),
                     paused_by_parent: false,
                     track: TaskTrack::Manual,
+                    task_type: TaskType::Feature,
                     created_at: 1,
                     updated_at: 1,
                 },
@@ -747,6 +799,7 @@ mod tests {
                     stored_status: Some(TaskStatus::InProgress),
                     paused_by_parent: true,
                     track: TaskTrack::Manual,
+                    task_type: TaskType::Bug,
                     created_at: 2,
                     updated_at: 2,
                 },
@@ -766,10 +819,87 @@ mod tests {
         assert_eq!(parent.status, TaskStatusWire::Recorded);
         assert_eq!(parent.stored_status, Some(TaskStatusWire::Recorded));
         assert!(!parent.paused_by_parent);
+        assert_eq!(parent.task_type, TaskTypeWire::Feature);
         assert_eq!(parent.subtasks.len(), 1);
         let child = &parent.subtasks[0];
         assert_eq!(child.status, TaskStatusWire::Recorded);
         assert_eq!(child.stored_status, Some(TaskStatusWire::InProgress));
         assert!(child.paused_by_parent);
+        assert_eq!(child.task_type, TaskTypeWire::Bug);
+    }
+
+    #[test]
+    fn wire_to_task_type_rejects_unknown_with_400_bad_request() {
+        for &task_type in TaskType::ALL {
+            let wire = task_type_to_wire(task_type);
+            assert_eq!(wire_to_task_type(wire).ok(), Some(task_type));
+        }
+        let err = wire_to_task_type(TaskTypeWire::Unknown);
+        assert!(err.is_err());
+        if let Err(api_error) = err {
+            assert_eq!(api_error.status, StatusCode::BAD_REQUEST);
+            assert_eq!(api_error.code, "invalid_task_type");
+            assert!(api_error.message.contains("research"));
+        }
+
+        let bad_create = prepare_new_task(
+            String::from("proj-1"),
+            &CreateTaskRequest {
+                title: String::from("Task"),
+                description: String::new(),
+                status: None,
+                track: None,
+                task_type: Some(TaskTypeWire::Unknown),
+                milestone_id: None,
+                parent_task_id: None,
+            },
+        );
+        assert!(matches!(
+            bad_create,
+            Err(BoardApiError {
+                status: StatusCode::BAD_REQUEST,
+                code: "invalid_task_type",
+                ..
+            })
+        ));
+
+        let bad_update = prepare_task_patch(&UpdateTaskRequest {
+            task_type: Some(TaskTypeWire::Unknown),
+            ..UpdateTaskRequest::default()
+        });
+        assert!(matches!(
+            bad_update,
+            Err(BoardApiError {
+                status: StatusCode::BAD_REQUEST,
+                code: "invalid_task_type",
+                ..
+            })
+        ));
+
+        let ok_create = prepare_new_task(
+            String::from("proj-1"),
+            &CreateTaskRequest {
+                title: String::from("Task"),
+                description: String::new(),
+                status: None,
+                track: None,
+                task_type: Some(TaskTypeWire::Chore),
+                milestone_id: None,
+                parent_task_id: None,
+            },
+        );
+        assert_eq!(
+            ok_create.ok().and_then(|input| input.task_type),
+            Some(TaskType::Chore)
+        );
+
+        let ok_update = prepare_task_patch(&UpdateTaskRequest {
+            task_type: Some(TaskTypeWire::Research),
+            ..UpdateTaskRequest::default()
+        });
+        assert_eq!(
+            ok_update.ok().and_then(|patch| patch.task_type),
+            Some(TaskType::Research)
+        );
     }
 }

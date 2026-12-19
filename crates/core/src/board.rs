@@ -482,6 +482,12 @@ pub struct TaskWriteGuard {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnippetWriteGuard {
+    pub write: TaskWriteGuard,
+    pub scoped_task_id: Option<TaskId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedTask {
     pub project_id: ProjectId,
     pub stored_draft_files: Vec<String>,
@@ -760,9 +766,14 @@ pub trait BoardStore: Send + Sync {
         &self,
         task_id: TaskId,
         input: &NewTaskSnippet,
+        guard: Option<&SnippetWriteGuard>,
     ) -> Result<TaskSnippet, Self::Error>;
 
-    fn delete_task_snippet(&self, id: TaskSnippetId) -> Result<bool, Self::Error>;
+    fn delete_task_snippet(
+        &self,
+        id: TaskSnippetId,
+        guard: Option<&SnippetWriteGuard>,
+    ) -> Result<Option<TaskSnippet>, Self::Error>;
 
     fn get_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error>;
 

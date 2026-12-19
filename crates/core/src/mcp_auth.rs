@@ -8,7 +8,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::board::{AuthorKind, TaskId, TaskStatus, TaskTrack, TaskWriteGuard};
+use crate::board::{AuthorKind, SnippetWriteGuard, TaskId, TaskStatus, TaskTrack, TaskWriteGuard};
 use crate::board_event::BoardEventActor;
 use crate::ledger::ConversationId;
 use crate::project::ProjectId;
@@ -93,6 +93,7 @@ pub enum McpPermission {
     BoardRequestsCreate,
     BoardDraftsRead,
     BoardDraftsWrite,
+    BoardSnippetsWrite,
     SchedulesManageOwn,
     SubagentsManage,
     SubagentSubmitResult,
@@ -118,6 +119,7 @@ impl McpPermission {
             Self::BoardRequestsCreate => "board:requests:create",
             Self::BoardDraftsRead => "board:drafts:read",
             Self::BoardDraftsWrite => "board:drafts:write",
+            Self::BoardSnippetsWrite => "board:snippets:write",
             Self::SchedulesManageOwn => "schedules:manage_own",
             Self::SubagentsManage => "subagents:manage",
             Self::SubagentSubmitResult => "subagents:submit_result",
@@ -177,6 +179,7 @@ impl FromStr for McpPermission {
             "board:requests:create" => Ok(Self::BoardRequestsCreate),
             "board:drafts:read" => Ok(Self::BoardDraftsRead),
             "board:drafts:write" => Ok(Self::BoardDraftsWrite),
+            "board:snippets:write" => Ok(Self::BoardSnippetsWrite),
             "schedules:manage_own" => Ok(Self::SchedulesManageOwn),
             "subagents:manage" => Ok(Self::SubagentsManage),
             "subagents:submit_result" => Ok(Self::SubagentSubmitResult),
@@ -221,6 +224,7 @@ const PROJECT_MANAGER_PERMISSIONS: &[McpPermission] = &[
     McpPermission::BoardRequestsCreate,
     McpPermission::BoardDraftsRead,
     McpPermission::BoardDraftsWrite,
+    McpPermission::BoardSnippetsWrite,
     McpPermission::SchedulesManageOwn,
     McpPermission::SubagentsManage,
 ];
@@ -756,6 +760,14 @@ impl McpPrincipal {
             allowed_subtask_target_statuses: None,
         }
     }
+
+    #[must_use]
+    pub fn snippet_write_guard(&self) -> SnippetWriteGuard {
+        SnippetWriteGuard {
+            write: self.task_write_guard(false),
+            scoped_task_id: self.scoped_task_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -877,6 +889,26 @@ mod tests {
     }
 
     #[test]
+    fn board_snippets_write_is_exclusive_to_project_manager_and_round_trips()
+    -> Result<(), super::McpPermissionParseError> {
+        let parsed: McpPermission = McpPermission::BoardSnippetsWrite.as_str().parse()?;
+        assert_eq!(parsed, McpPermission::BoardSnippetsWrite);
+        assert_eq!(
+            McpPermission::BoardSnippetsWrite.to_string(),
+            "board:snippets:write"
+        );
+
+        let pm = principal_for(McpRole::ProjectManager);
+        assert!(pm.has_permission(McpPermission::BoardSnippetsWrite));
+
+        for role in [McpRole::ManualSession, McpRole::OrchestratedAgent] {
+            let principal = principal_for(role);
+            assert!(!principal.has_permission(McpPermission::BoardSnippetsWrite));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn schedules_manage_own_is_exclusive_to_project_manager_and_round_trips()
     -> Result<(), super::McpPermissionParseError> {
         let parsed: McpPermission = McpPermission::SchedulesManageOwn.as_str().parse()?;
@@ -951,6 +983,7 @@ mod tests {
         assert!(child.has_permission(McpPermission::SubagentSubmitResult));
         assert!(child.has_permission(McpPermission::BoardTasksRead));
         assert!(child.has_permission(McpPermission::BoardDraftsWrite));
+        assert!(child.has_permission(McpPermission::BoardSnippetsWrite));
         Ok(())
     }
 
@@ -1153,6 +1186,19 @@ mod tests {
             ),
             Err(SubagentAttenuationError::PermissionEscalation(
                 McpPermission::BoardTasksCreate
+            ))
+        );
+        assert_eq!(
+            attenuate(
+                &depth1,
+                11,
+                &SubagentAttenuation {
+                    allowed_permissions: Some(BTreeSet::from([McpPermission::BoardSnippetsWrite])),
+                    ..SubagentAttenuation::default()
+                },
+            ),
+            Err(SubagentAttenuationError::PermissionEscalation(
+                McpPermission::BoardSnippetsWrite
             ))
         );
         assert_eq!(

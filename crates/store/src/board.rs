@@ -5,8 +5,8 @@ use std::str::FromStr;
 use beamshift_core::board::{
     BoardStore, DeletedTask, FieldPatch, Milestone, MilestoneDependency, MilestoneDependencyId,
     MilestoneId, MilestonePatch, NewMilestone, NewMilestoneDependency, NewTask, NewTaskRelation,
-    ProjectBoard, Task, TaskId, TaskPatch, TaskRelation, TaskRelationId, TaskStatus, TaskTrack,
-    TaskWriteGuard, derive_effective_status, is_paused_by_parent,
+    ProjectBoard, SnippetWriteGuard, Task, TaskId, TaskPatch, TaskRelation, TaskRelationId,
+    TaskStatus, TaskTrack, TaskWriteGuard, derive_effective_status, is_paused_by_parent,
 };
 use beamshift_core::board_comment::{
     CommentAttachmentId, CommentAttachmentRecord, DeletedTaskComment, NewTaskComment, TaskComment,
@@ -372,15 +372,24 @@ impl BoardStore for SqliteStore {
         &self,
         task_id: TaskId,
         input: &NewTaskSnippet,
+        guard: Option<&SnippetWriteGuard>,
     ) -> Result<TaskSnippet, Self::Error> {
         let now = unix_millis_now()?;
         let input = input.clone();
-        self.transact(move |transaction| insert_task_snippet(transaction, task_id, &input, now))
+        let guard = guard.cloned();
+        self.transact(move |transaction| {
+            insert_task_snippet(transaction, task_id, &input, guard.as_ref(), now)
+        })
     }
 
-    fn delete_task_snippet(&self, id: TaskSnippetId) -> Result<bool, Self::Error> {
+    fn delete_task_snippet(
+        &self,
+        id: TaskSnippetId,
+        guard: Option<&SnippetWriteGuard>,
+    ) -> Result<Option<TaskSnippet>, Self::Error> {
         let now = unix_millis_now()?;
-        self.transact(move |transaction| remove_task_snippet(transaction, id, now))
+        let guard = guard.cloned();
+        self.transact(move |transaction| remove_task_snippet(transaction, id, guard.as_ref(), now))
     }
 
     fn get_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error> {
@@ -1423,7 +1432,7 @@ pub(crate) fn fetch_guarded_task(
     Ok(task)
 }
 
-fn enforce_task_write_guard_access(
+pub(crate) fn enforce_task_write_guard_access(
     task: &Task,
     guard: &TaskWriteGuard,
     target_status: Option<TaskStatus>,
@@ -1611,7 +1620,10 @@ fn fetch_milestone(
         .ok_or(StoreError::MilestoneNotFound { id: id.as_i64() })
 }
 
-fn query_task_opt(connection: &Connection, id: TaskId) -> Result<Option<Task>, StoreError> {
+pub(crate) fn query_task_opt(
+    connection: &Connection,
+    id: TaskId,
+) -> Result<Option<Task>, StoreError> {
     let raw = connection
         .query_row(
             "SELECT t.id, t.project_id, t.parent_task_id, t.milestone_id, t.title, t.description,

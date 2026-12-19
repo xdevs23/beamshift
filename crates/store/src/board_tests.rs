@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::board::{
-    AuthorKind, BoardAuthor, BoardStore, FieldPatch, NewTask, NewTaskRelation, Task, TaskId,
-    TaskPatch, TaskRelationKind, TaskStatus, TaskTrack, TaskWriteGuard,
+    AuthorKind, BoardAuthor, BoardStore, FieldPatch, NewTask, NewTaskRelation, SnippetWriteGuard,
+    Task, TaskId, TaskPatch, TaskRelationKind, TaskStatus, TaskTrack, TaskWriteGuard,
 };
 use beamshift_core::board_comment::{
     CommentAttachmentId, CommentBlock, NewTaskComment, TaskCommentRejection,
@@ -21,6 +21,7 @@ use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::store::{Database, SchemaVersion};
+use beamshift_core::task_snippet::{NewTaskSnippet, TaskSnippetId, TaskSnippetRejection};
 use rusqlite::{Connection, params};
 
 use crate::{
@@ -35,7 +36,9 @@ enum TrackTestError {
     Store(StoreError),
     Sqlite(rusqlite::Error),
     Comment(TaskCommentRejection),
+    Snippet(TaskSnippetRejection),
     MissingTask(TaskId),
+    MissingSnippet(TaskSnippetId),
 }
 
 impl fmt::Display for TrackTestError {
@@ -46,7 +49,9 @@ impl fmt::Display for TrackTestError {
             Self::Store(err) => err.fmt(formatter),
             Self::Sqlite(err) => err.fmt(formatter),
             Self::Comment(err) => err.fmt(formatter),
+            Self::Snippet(err) => err.fmt(formatter),
             Self::MissingTask(id) => write!(formatter, "missing task #{id}"),
+            Self::MissingSnippet(id) => write!(formatter, "missing snippet #{id}"),
         }
     }
 }
@@ -59,7 +64,8 @@ impl Error for TrackTestError {
             Self::Store(err) => Some(err),
             Self::Sqlite(err) => Some(err),
             Self::Comment(err) => Some(err),
-            Self::MissingTask(_) => None,
+            Self::Snippet(err) => Some(err),
+            Self::MissingTask(_) | Self::MissingSnippet(_) => None,
         }
     }
 }
@@ -79,6 +85,12 @@ impl From<fmt::Error> for TrackTestError {
 impl From<StoreError> for TrackTestError {
     fn from(err: StoreError) -> Self {
         Self::Store(err)
+    }
+}
+
+impl From<TaskSnippetRejection> for TrackTestError {
+    fn from(err: TaskSnippetRejection) -> Self {
+        Self::Snippet(err)
     }
 }
 
@@ -1649,5 +1661,308 @@ fn deleting_comments_subtrees_and_tasks_returns_attachment_storage_names_and_cas
             .is_none()
     );
 
+    Ok(())
+}
+
+struct GuardedSnippetFixture {
+    store: SqliteStore,
+    project_a: ProjectId,
+    project_b: ProjectId,
+    manual_parent: Task,
+    manual_child: Task,
+    manual_sibling: Task,
+    manual_other: Task,
+    orch_task: Task,
+    other_project_task: Task,
+}
+
+fn setup_guarded_snippet_fixture(
+    data_dir: &Path,
+    primary_project_id: &str,
+    other_project_id: &str,
+) -> Result<GuardedSnippetFixture, TrackTestError> {
+    let store = SqliteStore::open(data_dir)?;
+    let project_a = create_project(&store, primary_project_id)?;
+    let project_b = create_project(&store, other_project_id)?;
+
+    let manual_parent = store.create_task(
+        &new_top_task(&project_a, "Manual Parent", Some(TaskStatus::InProgress)),
+        None,
+    )?;
+    let manual_child = store.create_task(
+        &new_subtask(&project_a, manual_parent.id, "Manual Child"),
+        None,
+    )?;
+    let manual_sibling = store.create_task(
+        &new_subtask(&project_a, manual_parent.id, "Manual Sibling"),
+        None,
+    )?;
+    let manual_other = store.create_task(
+        &new_top_task(&project_a, "Manual Other", Some(TaskStatus::Ready)),
+        None,
+    )?;
+    let orch_task = store.create_task(
+        &NewTask {
+            track: Some(TaskTrack::Orchestrated),
+            ..new_top_task(&project_a, "Orch Task", Some(TaskStatus::Ready))
+        },
+        None,
+    )?;
+    let other_project_task = store.create_task(
+        &new_top_task(&project_b, "Project B Task", Some(TaskStatus::Ready)),
+        None,
+    )?;
+
+    Ok(GuardedSnippetFixture {
+        store,
+        project_a,
+        project_b,
+        manual_parent,
+        manual_child,
+        manual_sibling,
+        manual_other,
+        orch_task,
+        other_project_task,
+    })
+}
+
+fn pm_snippet_actor() -> BoardEventActor {
+    BoardEventActor {
+        kind: AuthorKind::Agent,
+        label: String::from("Project Manager"),
+        subject: Some(String::from("manager:42")),
+    }
+}
+
+fn snippet_guard(write: &TaskWriteGuard, scoped_task_id: Option<TaskId>) -> SnippetWriteGuard {
+    SnippetWriteGuard {
+        write: write.clone(),
+        scoped_task_id,
+    }
+}
+
+#[test]
+fn guarded_task_snippet_create_enforces_project_track_and_scope() -> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-guarded-snippets-create")?;
+    let fx = setup_guarded_snippet_fixture(&dir.path, "proj-snip-ca", "proj-snip-cb")?;
+    let manual_only_write = manual_only_relation_guard(&fx.project_a, pm_snippet_actor());
+    let manual_only_guard = snippet_guard(&manual_only_write, None);
+    let parent_scoped_guard = snippet_guard(&manual_only_write, Some(fx.manual_parent.id));
+    let child_scoped_guard = snippet_guard(&manual_only_write, Some(fx.manual_child.id));
+    let disallowed_track_scoped_guard = snippet_guard(&manual_only_write, Some(fx.orch_task.id));
+    let missing_scoped_guard = snippet_guard(&manual_only_write, Some(TaskId::new(999_999)));
+    let quote = NewTaskSnippet::new(String::from("Keep the exact wording."), "User chat")?;
+
+    assert!(matches!(
+        fx.store
+            .create_task_snippet(fx.other_project_task.id, &quote, Some(&manual_only_guard)),
+        Err(StoreError::TaskNotFound { id }) if id == fx.other_project_task.id.as_i64()
+    ));
+    assert!(matches!(
+        fx.store
+            .create_task_snippet(fx.orch_task.id, &quote, Some(&manual_only_guard)),
+        Err(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::TrackNotAllowed {
+                id,
+                track: TaskTrack::Orchestrated,
+            }
+        )) if id == fx.orch_task.id.as_i64()
+    ));
+    for out_of_scope_id in [fx.manual_other.id, fx.orch_task.id] {
+        assert!(matches!(
+            fx.store
+                .create_task_snippet(out_of_scope_id, &quote, Some(&parent_scoped_guard)),
+            Err(StoreError::TaskNotFound { id }) if id == out_of_scope_id.as_i64()
+        ));
+    }
+    for out_of_scope_id in [fx.manual_sibling.id, fx.manual_other.id] {
+        assert!(matches!(
+            fx.store
+                .create_task_snippet(out_of_scope_id, &quote, Some(&child_scoped_guard)),
+            Err(StoreError::TaskNotFound { id }) if id == out_of_scope_id.as_i64()
+        ));
+    }
+    assert!(matches!(
+        fx.store.create_task_snippet(
+            fx.orch_task.id,
+            &quote,
+            Some(&disallowed_track_scoped_guard)
+        ),
+        Err(StoreError::TaskNotFound { id }) if id == fx.orch_task.id.as_i64()
+    ));
+    assert!(matches!(
+        fx.store
+            .create_task_snippet(fx.manual_parent.id, &quote, Some(&missing_scoped_guard)),
+        Err(StoreError::TaskNotFound { id }) if id == fx.manual_parent.id.as_i64()
+    ));
+
+    let parent_snippet =
+        fx.store
+            .create_task_snippet(fx.manual_parent.id, &quote, Some(&parent_scoped_guard))?;
+    let child_snippet =
+        fx.store
+            .create_task_snippet(fx.manual_child.id, &quote, Some(&parent_scoped_guard))?;
+    let child_self_snippet =
+        fx.store
+            .create_task_snippet(fx.manual_child.id, &quote, Some(&child_scoped_guard))?;
+    let child_parent_snippet =
+        fx.store
+            .create_task_snippet(fx.manual_parent.id, &quote, Some(&child_scoped_guard))?;
+    assert_eq!(parent_snippet.task_id, fx.manual_parent.id);
+    assert_eq!(child_snippet.task_id, fx.manual_child.id);
+    assert_eq!(child_self_snippet.task_id, fx.manual_child.id);
+    assert_eq!(child_parent_snippet.task_id, fx.manual_parent.id);
+    Ok(())
+}
+
+#[test]
+fn guarded_task_snippet_delete_enforces_isolation_and_records_actor() -> Result<(), TrackTestError>
+{
+    let dir = TempDirGuard::new("beamshift-guarded-snippets-delete")?;
+    let fx = setup_guarded_snippet_fixture(&dir.path, "proj-snip-da", "proj-snip-db")?;
+    let quote = NewTaskSnippet::new(String::from("Keep the exact wording."), "User chat")?;
+    let other_project_snippet =
+        fx.store
+            .create_task_snippet(fx.other_project_task.id, &quote, None)?;
+    let other_snippet = fx
+        .store
+        .create_task_snippet(fx.manual_other.id, &quote, None)?;
+    let orch_snippet = fx
+        .store
+        .create_task_snippet(fx.orch_task.id, &quote, None)?;
+
+    let manual_only_write = manual_only_relation_guard(&fx.project_a, pm_snippet_actor());
+    let manual_only_guard = snippet_guard(&manual_only_write, None);
+    let parent_scoped_guard = snippet_guard(&manual_only_write, Some(fx.manual_parent.id));
+
+    let created_on_parent =
+        fx.store
+            .create_task_snippet(fx.manual_parent.id, &quote, Some(&parent_scoped_guard))?;
+    let created_on_child =
+        fx.store
+            .create_task_snippet(fx.manual_child.id, &quote, Some(&parent_scoped_guard))?;
+
+    assert!(
+        fx.store
+            .delete_task_snippet(other_project_snippet.id, Some(&manual_only_guard))?
+            .is_none()
+    );
+    assert_eq!(fx.store.load_board(&fx.project_b)?.task_snippets.len(), 1);
+    assert!(
+        fx.store
+            .delete_task_snippet(TaskSnippetId::new(999_999), Some(&manual_only_guard))?
+            .is_none()
+    );
+    assert!(matches!(
+        fx.store
+            .delete_task_snippet(orch_snippet.id, Some(&manual_only_guard)),
+        Err(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::TrackNotAllowed {
+                id,
+                track: TaskTrack::Orchestrated,
+            }
+        )) if id == fx.orch_task.id.as_i64()
+    ));
+    assert!(
+        fx.store
+            .delete_task_snippet(other_snippet.id, Some(&parent_scoped_guard))?
+            .is_none()
+    );
+    assert!(
+        fx.store
+            .delete_task_snippet(orch_snippet.id, Some(&parent_scoped_guard))?
+            .is_none()
+    );
+
+    let deleted_parent = fx
+        .store
+        .delete_task_snippet(created_on_parent.id, Some(&parent_scoped_guard))?
+        .ok_or(TrackTestError::MissingSnippet(created_on_parent.id))?;
+    assert_eq!(deleted_parent, created_on_parent);
+    let deleted_child = fx
+        .store
+        .delete_task_snippet(created_on_child.id, Some(&parent_scoped_guard))?
+        .ok_or(TrackTestError::MissingSnippet(created_on_child.id))?;
+    assert_eq!(deleted_child, created_on_child);
+
+    let agent_events: Vec<_> = fx
+        .store
+        .list_board_events_since(&fx.project_a, 0, 100)?
+        .into_iter()
+        .filter(|event| {
+            event.kind == BoardEventKind::SnippetChanged
+                && event.actor_subject.as_deref() == Some("manager:42")
+        })
+        .collect();
+    assert_eq!(agent_events.len(), 4);
+    assert!(agent_events.iter().all(
+        |event| event.actor_kind == AuthorKind::Agent && event.actor_label == "Project Manager"
+    ));
+    assert_eq!(
+        fx.store
+            .load_board(&fx.project_a)?
+            .task_snippets
+            .iter()
+            .map(|snippet| snippet.id)
+            .collect::<Vec<_>>(),
+        vec![other_snippet.id, orch_snippet.id]
+    );
+    Ok(())
+}
+
+#[test]
+fn guarded_task_snippet_delete_allows_subtask_scope_and_parent_only() -> Result<(), TrackTestError>
+{
+    let dir = TempDirGuard::new("beamshift-guarded-snippets-subtask-delete")?;
+    let fx = setup_guarded_snippet_fixture(&dir.path, "proj-snip-sa", "proj-snip-sb")?;
+    let quote = NewTaskSnippet::new(String::from("Keep the exact wording."), "User chat")?;
+    let other_snippet = fx
+        .store
+        .create_task_snippet(fx.manual_other.id, &quote, None)?;
+    let sibling_snippet = fx
+        .store
+        .create_task_snippet(fx.manual_sibling.id, &quote, None)?;
+
+    let manual_only_write = manual_only_relation_guard(&fx.project_a, pm_snippet_actor());
+    let child_scoped_guard = snippet_guard(&manual_only_write, Some(fx.manual_child.id));
+
+    let parent_snippet =
+        fx.store
+            .create_task_snippet(fx.manual_parent.id, &quote, Some(&child_scoped_guard))?;
+    let child_snippet =
+        fx.store
+            .create_task_snippet(fx.manual_child.id, &quote, Some(&child_scoped_guard))?;
+
+    assert!(
+        fx.store
+            .delete_task_snippet(sibling_snippet.id, Some(&child_scoped_guard))?
+            .is_none()
+    );
+    assert!(
+        fx.store
+            .delete_task_snippet(other_snippet.id, Some(&child_scoped_guard))?
+            .is_none()
+    );
+
+    let deleted_parent = fx
+        .store
+        .delete_task_snippet(parent_snippet.id, Some(&child_scoped_guard))?
+        .ok_or(TrackTestError::MissingSnippet(parent_snippet.id))?;
+    assert_eq!(deleted_parent, parent_snippet);
+    let deleted_child = fx
+        .store
+        .delete_task_snippet(child_snippet.id, Some(&child_scoped_guard))?
+        .ok_or(TrackTestError::MissingSnippet(child_snippet.id))?;
+    assert_eq!(deleted_child, child_snippet);
+
+    assert_eq!(
+        fx.store
+            .load_board(&fx.project_a)?
+            .task_snippets
+            .iter()
+            .map(|snippet| snippet.id)
+            .collect::<Vec<_>>(),
+        vec![sibling_snippet.id, other_snippet.id]
+    );
     Ok(())
 }

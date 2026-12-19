@@ -242,6 +242,20 @@ pub(crate) struct DeleteTaskRelationArgs {
     pub relation_id: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AddSnippetArgs {
+    pub task_id: i64,
+    pub content: String,
+    pub source: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeleteSnippetArgs {
+    pub snippet_id: i64,
+}
+
 #[derive(Serialize)]
 pub(crate) struct MilestoneOutput {
     pub id: i64,
@@ -363,6 +377,7 @@ impl RelationOutput {
 #[derive(Serialize)]
 pub(crate) struct SnippetOutput {
     pub id: i64,
+    pub task_id: i64,
     pub content: String,
     pub source: String,
     pub created_at: i64,
@@ -372,6 +387,7 @@ impl From<&TaskSnippet> for SnippetOutput {
     fn from(snippet: &TaskSnippet) -> Self {
         Self {
             id: snippet.id.as_i64(),
+            task_id: snippet.task_id.as_i64(),
             content: snippet.content.clone(),
             source: snippet.source.clone(),
             created_at: snippet.created_at,
@@ -911,6 +927,30 @@ pub(crate) fn schema_delete_task_relation() -> Value {
             "relation_id": { "type": "integer" }
         },
         "required": ["relation_id"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_add_snippet() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "task_id": { "type": "integer" },
+            "content": { "type": "string" },
+            "source": { "type": "string" }
+        },
+        "required": ["task_id", "content"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_delete_snippet() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "snippet_id": { "type": "integer" }
+        },
+        "required": ["snippet_id"],
         "additionalProperties": false
     })
 }

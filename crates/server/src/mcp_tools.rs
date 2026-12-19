@@ -8,6 +8,9 @@ mod get_attachment;
 mod media;
 mod schedule;
 mod scope;
+#[cfg(test)]
+mod snippet_tests;
+mod snippets;
 mod subagent;
 #[cfg(test)]
 mod tests;
@@ -39,6 +42,7 @@ use beamshift_core::board_evidence::{
 use beamshift_core::board_request::{NewTaskRequest, TaskRequestRejection, TaskRequestStatus};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpSubject};
 use beamshift_core::subagent::MAX_SUBAGENT_DEPTH;
+use beamshift_core::task_snippet::TaskSnippetRejection;
 use beamshift_store::{LedgerError, ScheduleStoreError, SqliteStore, StoreError, TaskWriteRefusal};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -62,11 +66,12 @@ use types::{
     EvidenceOutput, GetChangesArgs, GetOverviewArgs, GetTaskArgs, MilestoneOutput,
     MoveTaskStatusArgs, OverviewOutput, OverviewTaskOutput, RelationOutput, RequestOutput,
     SnippetOutput, SubtaskOutput, TaskDetailOutput, TaskMutationOutput, UpdateMilestoneArgs,
-    UpdateTaskArgs, schema_add_comment, schema_add_evidence, schema_attach_draft,
-    schema_create_milestone, schema_create_request, schema_create_task,
-    schema_create_task_relation, schema_delete_task_relation, schema_get_attachment,
-    schema_get_changes, schema_get_draft, schema_get_overview, schema_get_task, schema_list_drafts,
-    schema_move_task_status, schema_update_milestone, schema_update_task,
+    UpdateTaskArgs, schema_add_comment, schema_add_evidence, schema_add_snippet,
+    schema_attach_draft, schema_create_milestone, schema_create_request, schema_create_task,
+    schema_create_task_relation, schema_delete_snippet, schema_delete_task_relation,
+    schema_get_attachment, schema_get_changes, schema_get_draft, schema_get_overview,
+    schema_get_task, schema_list_drafts, schema_move_task_status, schema_update_milestone,
+    schema_update_task,
 };
 pub use types::{CallToolResult, ToolDefinition};
 
@@ -113,6 +118,8 @@ pub(crate) enum BoardTool {
     SubagentList,
     SubagentGetResult,
     SubagentSubmitResult,
+    AddSnippet,
+    DeleteSnippet,
 }
 
 struct BoardToolSpec {
@@ -294,6 +301,18 @@ impl BoardTool {
             description: "Submit your final summary and complete content to your parent and permanently close this subagent session.",
             reply_only_description: None,
         },
+        BoardToolSpec {
+            tool: Self::AddSnippet,
+            name: "board_add_snippet",
+            description: "Attach a verbatim quote or snippet to an authorized task on this project board.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::DeleteSnippet,
+            name: "board_delete_snippet",
+            description: "Remove a quote or snippet from an authorized task on this project board.",
+            reply_only_description: None,
+        },
     ];
 
     fn spec(self) -> &'static BoardToolSpec {
@@ -326,6 +345,8 @@ impl BoardTool {
             Self::SubagentList => &Self::SPECS[25],
             Self::SubagentGetResult => &Self::SPECS[26],
             Self::SubagentSubmitResult => &Self::SPECS[27],
+            Self::AddSnippet => &Self::SPECS[28],
+            Self::DeleteSnippet => &Self::SPECS[29],
         }
     }
 
@@ -401,6 +422,9 @@ impl BoardTool {
                 principal.has_permission(McpPermission::SubagentSubmitResult)
                     && matches!(principal.sub, McpSubject::Subagent(_))
             }
+            Self::AddSnippet | Self::DeleteSnippet => {
+                principal.has_permission(McpPermission::BoardSnippetsWrite)
+            }
         }
     }
 
@@ -441,6 +465,8 @@ impl BoardTool {
             Self::SubagentList => subagent::schema_subagent_list(),
             Self::SubagentGetResult => subagent::schema_subagent_get_result(),
             Self::SubagentSubmitResult => subagent::schema_subagent_submit_result(),
+            Self::AddSnippet => schema_add_snippet(),
+            Self::DeleteSnippet => schema_delete_snippet(),
         };
         ToolDefinition {
             name: spec.name,
@@ -484,6 +510,7 @@ enum ToolCallError {
     Comment(TaskCommentRejection),
     Evidence(TaskEvidenceRejection),
     Request(TaskRequestRejection),
+    Snippet(TaskSnippetRejection),
     Draft(BoardDraftRejection),
     DraftFile(attach_draft::DraftFileError),
     OpenDraftFile(OpenDraftFileError),
@@ -502,6 +529,7 @@ enum ToolCallError {
     AttachmentNotFound,
     AttachmentIo(io::Error),
     RelationNotFound,
+    SnippetNotFound,
     Store(StoreError),
     StorageJoin(task::JoinError),
     SerializeOutput(serde_json::Error),
@@ -627,6 +655,7 @@ impl fmt::Display for ToolCallError {
             Self::Comment(err) => err.fmt(formatter),
             Self::Evidence(err) => err.fmt(formatter),
             Self::Request(err) => err.fmt(formatter),
+            Self::Snippet(err) => err.fmt(formatter),
             Self::Draft(err) => err.fmt(formatter),
             Self::DraftFile(err) => err.fmt(formatter),
             Self::OpenDraftFile(err) => err.fmt(formatter),
@@ -658,6 +687,7 @@ impl fmt::Display for ToolCallError {
             Self::AttachmentNotFound => formatter.write_str("Attachment not found."),
             Self::AttachmentIo(_) => formatter.write_str("Failed to read comment attachment."),
             Self::RelationNotFound => formatter.write_str("Task relation not found."),
+            Self::SnippetNotFound => formatter.write_str("Snippet not found."),
             Self::Store(err) => format_store_error(err, formatter),
             Self::StorageJoin(_) => formatter.write_str("Storage task failed."),
             Self::SerializeOutput(_) => formatter.write_str("Failed to format tool output."),
@@ -735,6 +765,7 @@ impl Error for ToolCallError {
             Self::Comment(err) => Some(err),
             Self::Evidence(err) => Some(err),
             Self::Request(err) => Some(err),
+            Self::Snippet(err) => Some(err),
             Self::Draft(err) => Some(err),
             Self::DraftFile(err) => Some(err),
             Self::OpenDraftFile(err) => Some(err),
@@ -762,7 +793,8 @@ impl Error for ToolCallError {
             | Self::MilestoneNotFound
             | Self::DraftNotFound
             | Self::AttachmentNotFound
-            | Self::RelationNotFound => None,
+            | Self::RelationNotFound
+            | Self::SnippetNotFound => None,
         }
     }
 }
@@ -905,6 +937,12 @@ pub async fn call_tool(
         }
         BoardTool::SubagentSubmitResult => {
             subagent::handle_subagent_submit_result(ctx, principal, arguments).await
+        }
+        BoardTool::AddSnippet => {
+            snippets::handle_add_snippet(ctx.store, principal, arguments).await
+        }
+        BoardTool::DeleteSnippet => {
+            snippets::handle_delete_snippet(ctx.store, principal, arguments).await
         }
     };
     ToolInvocation::Result(match outcome {

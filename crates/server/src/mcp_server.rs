@@ -42,6 +42,7 @@ Transition rules:
 Role permissions:
 - Top-level tasks move between `ready`, `in_progress`, and `in_review` via MCP; moving out of `recorded` (promoting to `ready`), moving into `recorded` (shelving), and marking top-level tasks `done` are user-only and not permitted via MCP.
 - Subtasks can be marked `done` (or reopened while their parent is `in_progress`) by the Project Manager, manual sessions, and the user, so completed parents can move to `in_review`. Orchestrated agents move subtasks up to `in_review`.
+- Project Manager only: use `board_add_snippet` and `board_delete_snippet` to attach or remove verbatim user quotes on tasks.
 
 Change polling:
 - Use `board_get_changes` with `after_cursor` (from `board_get_overview.latest_cursor` or a prior `next_cursor`) to poll updates; check `status` (`bootstrap`, `up_to_date`, `changes_available`, `filtered_empty`) so empty events are never misread.
@@ -360,6 +361,8 @@ mod tests {
         assert!(role_section.contains("user-only and not permitted via MCP"));
         assert!(decoded.instructions.contains("board_list_drafts"));
         assert!(decoded.instructions.contains("board_get_draft"));
+        assert!(decoded.instructions.contains("board_add_snippet"));
+        assert!(decoded.instructions.contains("board_delete_snippet"));
         let line_count = decoded.instructions.lines().count();
         assert!((15..=30).contains(&line_count));
         Ok(())

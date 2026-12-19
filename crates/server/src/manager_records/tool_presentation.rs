@@ -126,6 +126,10 @@ struct ToolCallInputFields {
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     relation_id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    snippet_id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    content: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     schedule_id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     subagent_id: Option<i64>,
@@ -249,6 +253,8 @@ struct ToolResultFields {
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     body: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    content: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     question: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     summary: Option<String>,
@@ -338,6 +344,7 @@ struct PresentationContext<'a> {
     input: &'a str,
     task_id: Option<i64>,
     task_key: Option<&'a str>,
+    snippet_id: Option<i64>,
     schedule_id: Option<i64>,
     subagent_id: Option<i64>,
     subagent_role: Option<&'a str>,
@@ -612,6 +619,8 @@ fn classify_tool(
             | BoardTool::UpdateMilestone
             | BoardTool::CreateTaskRelation
             | BoardTool::DeleteTaskRelation
+            | BoardTool::AddSnippet
+            | BoardTool::DeleteSnippet
             | BoardTool::ScheduleCreate
             | BoardTool::ScheduleUpdate
             | BoardTool::ScheduleCancel
@@ -763,6 +772,9 @@ pub(super) fn build_tool_presentation(
     let description = first_non_empty([
         fields.description.as_deref(),
         fields.body.as_deref(),
+        (board_tool == Some(BoardTool::AddSnippet))
+            .then_some(fields.content.as_deref())
+            .flatten(),
         fields.question.as_deref(),
         fields.thought.as_deref(),
         fields.summary.as_deref(),
@@ -796,6 +808,7 @@ pub(super) fn build_tool_presentation(
         input,
         task_id,
         task_key,
+        snippet_id: fields.snippet_id,
         schedule_id: fields.schedule_id,
         subagent_id: fields.subagent_id,
         subagent_role: fields.role.as_deref().and_then(non_empty_trimmed),
@@ -856,25 +869,7 @@ pub(super) fn extract_result_fields(
         None
     };
     let relation = if is_relation_tool {
-        ExtractedRelationFields {
-            from_task_id: fields.from_task_id,
-            from_task_key: fields
-                .from_task_key
-                .as_deref()
-                .and_then(non_empty_trimmed)
-                .map(str::to_owned),
-            to_task_id: fields.to_task_id,
-            to_task_key: fields
-                .to_task_key
-                .as_deref()
-                .and_then(non_empty_trimmed)
-                .map(str::to_owned),
-            kind: fields
-                .kind
-                .as_deref()
-                .and_then(non_empty_trimmed)
-                .and_then(|raw| raw.parse::<TaskRelationKind>().ok()),
-        }
+        extract_result_relation_fields(&fields)
     } else {
         ExtractedRelationFields::default()
     };
@@ -910,6 +905,12 @@ pub(super) fn extract_result_fields(
     let description = first_non_empty([
         fields.description.as_deref(),
         fields.body.as_deref(),
+        matches!(
+            board_tool,
+            Some(BoardTool::AddSnippet | BoardTool::DeleteSnippet)
+        )
+        .then_some(fields.content.as_deref())
+        .flatten(),
         fields.question.as_deref(),
         fields.summary.as_deref(),
         fields.prompt.as_deref(),
@@ -928,6 +929,28 @@ pub(super) fn extract_result_fields(
         status_label,
         description,
         quotes,
+    }
+}
+
+fn extract_result_relation_fields(fields: &ToolResultFields) -> ExtractedRelationFields {
+    ExtractedRelationFields {
+        from_task_id: fields.from_task_id,
+        from_task_key: fields
+            .from_task_key
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .map(str::to_owned),
+        to_task_id: fields.to_task_id,
+        to_task_key: fields
+            .to_task_key
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .map(str::to_owned),
+        kind: fields
+            .kind
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .and_then(|raw| raw.parse::<TaskRelationKind>().ok()),
     }
 }
 
@@ -1065,6 +1088,10 @@ fn build_milestone_label(ctx: &PresentationContext<'_>) -> String {
             Some((from, to)) => format!("Unlinked {from} → {to}"),
             None => String::from("Unlink relation"),
         },
+        (Some(BoardTool::AddSnippet), Some(key)) => format!("Added quote to {key}"),
+        (Some(BoardTool::AddSnippet), None) => String::from("Added quote"),
+        (Some(BoardTool::DeleteSnippet), Some(key)) => format!("Removed quote from {key}"),
+        (Some(BoardTool::DeleteSnippet), None) => String::from("Remove quote"),
         (Some(BoardTool::ScheduleCreate), _) => String::from("Scheduled wake"),
         (Some(BoardTool::ScheduleUpdate), _) => String::from("Updated schedule"),
         (Some(BoardTool::ScheduleCancel), _) => String::from("Canceled schedule"),
@@ -1197,6 +1224,15 @@ fn build_milestone_summary(ctx: &PresentationContext<'_>) -> String {
                     None => String::from("Removing relation"),
                 }
             });
+        }
+        Some(BoardTool::DeleteSnippet) => {
+            if let Some(desc) = ctx.description {
+                return first_line_owned(desc);
+            }
+            return match ctx.snippet_id {
+                Some(id) => format!("Removing quote {id}"),
+                None => String::from("Removing quote"),
+            };
         }
         _ => {}
     }
@@ -1749,6 +1785,63 @@ mod tests {
         assert_eq!(unlinked_subtask.label, "Unlinked #12.1 → #15");
         assert_eq!(unlinked_subtask.summary, "#12.1 depends on #15");
         assert_eq!(unlinked_subtask.task_id, Some(45));
+    }
+
+    #[test]
+    fn formats_snippet_add_and_delete_presentations() {
+        let added = build_tool_presentation(
+            "mcp__beamshift__board_add_snippet",
+            &json!({
+                "task_id": 182,
+                "content": "Never paraphrase user quotes.\nKeep them exact.",
+                "source": "User chat"
+            })
+            .to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(added.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(added.label, "Added quote to #182");
+        assert_eq!(added.summary, "Never paraphrase user quotes.");
+        assert_eq!(
+            added.description.as_deref(),
+            Some("Never paraphrase user quotes.\nKeep them exact.")
+        );
+        assert_eq!(added.task_id, Some(182));
+
+        let removed_pending = build_tool_presentation(
+            "mcp__beamshift__board_delete_snippet",
+            &json!({ "snippet_id": 7 }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(removed_pending.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(removed_pending.label, "Remove quote");
+        assert_eq!(removed_pending.summary, "Removing quote 7");
+        assert_eq!(removed_pending.task_id, None);
+
+        let deleted_result = json!({
+            "id": 7,
+            "task_id": 182,
+            "content": "Never paraphrase user quotes.",
+            "source": "User chat",
+            "created_at": 1_700_000_000_000_i64
+        })
+        .to_string();
+        let extracted = extract_result_fields(Some("board_delete_snippet"), &deleted_result);
+        assert_eq!(extracted.task_id, Some(182));
+        assert_eq!(
+            extracted.description.as_deref(),
+            Some("Never paraphrase user quotes.")
+        );
+        let removed_enriched = build_tool_presentation(
+            "mcp__beamshift__board_delete_snippet",
+            &json!({ "snippet_id": 7 }).to_string(),
+            extracted.to_enrichment().as_ref(),
+            &[],
+        );
+        assert_eq!(removed_enriched.label, "Removed quote from #182");
+        assert_eq!(removed_enriched.task_id, Some(182));
     }
 
     #[test]

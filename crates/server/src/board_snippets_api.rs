@@ -24,7 +24,7 @@ pub async fn create_task_snippet(
     let input = NewTaskSnippet::new(payload.content, &payload.source).map_err(rejected_snippet)?;
     let task_id = TaskId::new(task_id);
     let store = Arc::clone(&context.store);
-    let created = task::spawn_blocking(move || store.create_task_snippet(task_id, &input))
+    let created = task::spawn_blocking(move || store.create_task_snippet(task_id, &input, None))
         .await
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
@@ -38,12 +38,12 @@ pub async fn delete_task_snippet(
 ) -> Result<StatusCode, BoardApiError> {
     let store = Arc::clone(&context.store);
     let snippet_id = TaskSnippetId::new(id);
-    let deleted = task::spawn_blocking(move || store.delete_task_snippet(snippet_id))
+    let deleted = task::spawn_blocking(move || store.delete_task_snippet(snippet_id, None))
         .await
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
 
-    if deleted {
+    if deleted.is_some() {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(BoardApiError::not_found(

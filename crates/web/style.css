@@ -728,23 +728,23 @@ body[data-dragging-project] * {
   pointer-events: none;
   background: radial-gradient(
     130px 72px at 16% 0%,
-    color-mix(in oklch, var(--card-tint) 82%, var(--base-994) 14%) 0%,
-    color-mix(in oklch, var(--card-tint) 38%, transparent) 52%,
+    color-mix(in oklch, var(--card-tint) 55%, transparent) 0%,
+    color-mix(in oklch, var(--card-tint) 18%, transparent) 52%,
     transparent 100%
   );
   -webkit-mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
   -webkit-mask-composite: xor;
   mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
   mask-composite: exclude;
-  opacity: 0.9;
+  opacity: 0.32;
   transition: opacity 180ms ease;
 }
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) .board-task-card::after {
     background: radial-gradient(
       130px 72px at 16% 0%,
-      color-mix(in oklch, var(--card-tint) 85%, transparent) 0%,
-      color-mix(in oklch, var(--card-tint) 32%, transparent) 54%,
+      color-mix(in oklch, var(--card-tint) 60%, transparent) 0%,
+      color-mix(in oklch, var(--card-tint) 20%, transparent) 54%,
       transparent 100%
     );
   }
@@ -752,8 +752,8 @@ body[data-dragging-project] * {
 :root[data-theme="light"] .board-task-card::after {
   background: radial-gradient(
     130px 72px at 16% 0%,
-    color-mix(in oklch, var(--card-tint) 85%, transparent) 0%,
-    color-mix(in oklch, var(--card-tint) 32%, transparent) 54%,
+    color-mix(in oklch, var(--card-tint) 60%, transparent) 0%,
+    color-mix(in oklch, var(--card-tint) 20%, transparent) 54%,
     transparent 100%
   );
 }
@@ -799,7 +799,7 @@ body[data-dragging-project] * {
 .board-task-card[data-selected="true"] {
   background-color: var(--card-bg-hover);
   box-shadow:
-    inset 0 0 0 1.5px color-mix(in oklch, var(--card-tint) 58%, var(--text)),
+    inset 0 0 0 1.5px color-mix(in oklch, var(--card-tint) 48%, transparent),
     0 8px 22px -12px var(--shade);
 }
 .board-task-card[data-type="todo"][data-selected="true"],

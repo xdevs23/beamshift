@@ -14,6 +14,7 @@ use crate::client_state::ManagerRailMode;
 use crate::manager::composer::ComposerPopover;
 use crate::manager::railbar::RailbarCtx;
 use crate::manager::railbar::delete_flow::{PendingDelete, RailbarDeleteController};
+use crate::manager::railbar::rename_flow::{RailbarRenameController, RenameSurface};
 use crate::manager::railbar::tree::{
     FilterMode, LocalCalendarBounds, UnreadTracker, current_local_calendar_bounds,
 };
@@ -129,6 +130,7 @@ pub(in crate::manager) struct RailbarState {
     pub(super) unread_tracker: StoredValue<UnreadTracker>,
     pub(super) calendar_bounds: RwSignal<Option<LocalCalendarBounds>>,
     pub(super) delete_flow: RailbarDeleteController,
+    pub(super) rename_flow: RailbarRenameController,
     pub(super) mobile_trigger_ref: NodeRef<Button>,
 }
 
@@ -146,19 +148,21 @@ impl RailbarState {
         let calendar_bounds = RwSignal::new(current_local_calendar_bounds());
         let mobile_trigger_ref = NodeRef::<Button>::new();
 
+        let actions = ctx.actions();
         let on_select_mark_read = Callback::new(move |cid: i64| {
             update_unread_and_republish(unread_tracker, unread_ids, |tracker| {
                 tracker.mark_read(cid)
             });
-            ctx.on_select.run(cid);
+            actions.on_select.run(cid);
         });
 
         let delete_flow = RailbarDeleteController::new(
-            ctx.on_commit_delete,
-            ctx.on_keepalive_delete,
+            actions.on_commit_delete,
+            actions.on_keepalive_delete,
             on_select_mark_read,
-            ctx.on_new_chat,
+            actions.on_new_chat,
         );
+        let rename_flow = RailbarRenameController::new();
 
         let state = Self {
             collapsed,
@@ -172,6 +176,7 @@ impl RailbarState {
             unread_tracker,
             calendar_bounds,
             delete_flow,
+            rename_flow,
             mobile_trigger_ref,
         };
 
@@ -190,6 +195,7 @@ impl RailbarState {
     }
 
     pub(super) fn close_mobile_drawer(self, restore_trigger: bool) {
+        self.rename_flow.cancel_surface(RenameSurface::RailbarRow);
         self.restore_mobile_trigger_focus.set(restore_trigger);
         self.mobile_drawer_open.set(false);
     }
@@ -214,6 +220,7 @@ impl RailbarState {
             {
                 self.delete_flow.commit_pending();
                 self.delete_flow.clear_confirm_without_focus();
+                self.rename_flow.clear();
                 self.close_mobile_drawer(false);
                 self.mobile_edit_mode.set(false);
                 self.search_open.set(false);
@@ -256,6 +263,40 @@ impl RailbarState {
             }
         });
 
+        let prune_rename = Effect::new(move |_| {
+            let active_id = ctx
+                .active_conversation
+                .with(|conv| conv.as_ref().map(|item| item.id));
+            if let Some(editing_id) = self.rename_flow.active_conversation_id() {
+                let still_exists = ctx
+                    .conversations
+                    .with(|list| list.iter().any(|conv| conv.id == editing_id));
+                if !still_exists {
+                    self.rename_flow.clear();
+                } else if active_id != Some(editing_id) {
+                    self.rename_flow.cancel_surface(RenameSurface::StageHeader);
+                }
+            }
+        });
+
+        let clock_slot = self.start_clock_timer();
+        let keydown_guard = StoredValue::new_local(attach_railbar_shortcuts(self, ctx));
+
+        on_cleanup(move || {
+            project_reset.stop();
+            sync_unread.stop();
+            prune_confirm.stop();
+            prune_rename.stop();
+            clock_slot.update_value(|holder| {
+                if let Some(timer) = holder.borrow_mut().timer.as_mut() {
+                    timer.cancel();
+                }
+            });
+            keydown_guard.update_value(|guard| drop(guard.take()));
+        });
+    }
+
+    fn start_clock_timer(self) -> StoredValue<Rc<RefCell<ClockTimerSlot>>, LocalStorage> {
         let clock_slot =
             StoredValue::new_local(Rc::new(RefCell::new(ClockTimerSlot { timer: None })));
         if let Some(window) = web_sys::window() {
@@ -284,20 +325,7 @@ impl RailbarState {
                 }
             });
         }
-
-        let keydown_guard = StoredValue::new_local(attach_railbar_shortcuts(self, ctx));
-
-        on_cleanup(move || {
-            project_reset.stop();
-            sync_unread.stop();
-            prune_confirm.stop();
-            clock_slot.update_value(|holder| {
-                if let Some(timer) = holder.borrow_mut().timer.as_mut() {
-                    timer.cancel();
-                }
-            });
-            keydown_guard.update_value(|guard| drop(guard.take()));
-        });
+        clock_slot
     }
 }
 
@@ -316,7 +344,7 @@ fn attach_railbar_shortcuts(state: RailbarState, ctx: RailbarCtx) -> Option<Shor
             if has_higher_surface {
                 return;
             }
-            if state.delete_flow.cancel_confirm() {
+            if state.rename_flow.cancel_and_restore_focus() || state.delete_flow.cancel_confirm() {
                 event.prevent_default();
             } else if state.search_open.get_untracked() {
                 state.search_query.set(String::new());
@@ -347,7 +375,7 @@ fn attach_railbar_shortcuts(state: RailbarState, ctx: RailbarCtx) -> Option<Shor
             event.prevent_default();
             state.delete_flow.clear_confirm_without_focus();
             state.close_mobile_drawer(false);
-            ctx.on_new_chat.run(());
+            ctx.actions().on_new_chat.run(());
             request_animation_frame(focus_composer_input);
         }
     });

@@ -172,6 +172,20 @@ pub struct StandingGrant {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleWriteGuard {
+    Unconditional,
+    OnlyIfUntitled,
+    IfLatestTitleEquals(Option<BlockId>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleWriteOutcome {
+    Written(BlockId),
+    Superseded,
+    Missing,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForkContinuation {
     Rerun {

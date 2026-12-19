@@ -584,6 +584,18 @@ impl ManagerRunner {
     }
 }
 
+pub(super) fn last_substantive_block_id(
+    blocks: &[beamshift_core::ledger::Block],
+) -> Option<beamshift_core::ledger::BlockId> {
+    use beamshift_ledger::agency::Agency;
+
+    blocks
+        .iter()
+        .rev()
+        .find(|block| !block.frontier_transparent())
+        .map(|block| block.id)
+}
+
 pub(super) fn native_fork_source<'a>(
     ctx: &'a TurnContext,
     config: &ResolvedTurnConfig,
@@ -598,7 +610,7 @@ pub(super) fn native_fork_source<'a>(
     }
     let is_tail_fork = ctx
         .parent_last_block_id
-        .is_some_and(|last_id| last_id.as_i64() == cutoff);
+        .is_some_and(|last_id| last_id.as_i64() <= cutoff);
     if !is_tail_fork {
         return None;
     }
@@ -632,6 +644,7 @@ fn build_start_session_spec(
         )),
         mcp_config_path: None,
         disable_subagents: true,
+        disable_tools: false,
     }
 }
 
@@ -1450,6 +1463,110 @@ mod tests {
                 seed: SessionSeed::PriorTranscript,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn native_fork_source_ignores_title_blocks_and_detects_parent_divergence()
+    -> Result<(), SessionTestError> {
+        let harness = HarnessId::parse("pi")?;
+        let other_harness = HarnessId::parse("cc")?;
+        let parent_sid = HarnessSessionId::new(String::from("parent-session-42"));
+        let config = ResolvedTurnConfig {
+            harness,
+            model: String::from("test-model"),
+            effort: ReasoningEffortLevel::Medium,
+        };
+        let entry_copy = ForkSupport::Entry {
+            session_dir_copy: true,
+        };
+
+        let parent_blocks_renamed_after_fork = vec![
+            Block {
+                id: BlockId::new(1),
+                created_at: 1,
+                frontend_visible: true,
+                payload: BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("hello"),
+                    queued_from: None,
+                },
+            },
+            Block {
+                id: BlockId::new(2),
+                created_at: 2,
+                frontend_visible: true,
+                payload: BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("hi"),
+                    queued_from: None,
+                },
+            },
+            Block {
+                id: BlockId::new(9),
+                created_at: 9,
+                frontend_visible: false,
+                payload: BlockPayload::Title {
+                    title: String::from("Renamed parent"),
+                    source: beamshift_core::ledger::TitleSource::Manual,
+                    source_block_id: None,
+                },
+            },
+        ];
+        let mut renamed_ctx = forked_turn_context(&config.harness, &other_harness, &parent_sid);
+        renamed_ctx.parent_last_block_id =
+            super::last_substantive_block_id(&parent_blocks_renamed_after_fork);
+        assert_eq!(renamed_ctx.parent_last_block_id, Some(BlockId::new(2)));
+        assert_eq!(
+            native_fork_source(&renamed_ctx, &config, entry_copy),
+            Some(&parent_sid)
+        );
+
+        let mut titled_before_fork_ctx =
+            forked_turn_context(&config.harness, &other_harness, &parent_sid);
+        titled_before_fork_ctx.parent_last_block_id =
+            super::last_substantive_block_id(&parent_blocks_renamed_after_fork);
+        titled_before_fork_ctx.conversation.inherited_block_count = 3;
+        titled_before_fork_ctx.blocks[2] = Block {
+            id: BlockId::new(3),
+            created_at: 3,
+            frontend_visible: false,
+            payload: BlockPayload::Title {
+                title: String::from("Inherited title"),
+                source: beamshift_core::ledger::TitleSource::Auto,
+                source_block_id: Some(BlockId::new(1)),
+            },
+        };
+        titled_before_fork_ctx.blocks.push(Block {
+            id: BlockId::new(4),
+            created_at: 4,
+            frontend_visible: true,
+            payload: BlockPayload::Text {
+                role: Role::User,
+                content: String::from("branch prompt"),
+                queued_from: None,
+            },
+        });
+        assert_eq!(
+            native_fork_source(&titled_before_fork_ctx, &config, entry_copy),
+            Some(&parent_sid)
+        );
+
+        let mut moved_on_parent = parent_blocks_renamed_after_fork;
+        moved_on_parent.push(Block {
+            id: BlockId::new(10),
+            created_at: 10,
+            frontend_visible: true,
+            payload: BlockPayload::Text {
+                role: Role::User,
+                content: String::from("parent continued"),
+                queued_from: None,
+            },
+        });
+        let mut diverged_ctx = forked_turn_context(&config.harness, &other_harness, &parent_sid);
+        diverged_ctx.parent_last_block_id = super::last_substantive_block_id(&moved_on_parent);
+        assert_eq!(diverged_ctx.parent_last_block_id, Some(BlockId::new(10)));
+        assert_eq!(native_fork_source(&diverged_ctx, &config, entry_copy), None);
         Ok(())
     }
 

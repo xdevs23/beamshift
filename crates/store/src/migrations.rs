@@ -1064,4 +1064,17 @@ pub const MIGRATIONS: &[Migration] = &[
             WHERE is_primary = 1;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(33),
+        name: "create_block_title",
+        sql: "CREATE TABLE block_title (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+            source TEXT NOT NULL CHECK (source IN ('auto', 'manual')),
+            source_block_id INTEGER REFERENCES blocks(id) ON DELETE SET NULL
+        ) STRICT;
+        CREATE INDEX idx_block_title_source_block_id
+            ON block_title(source_block_id);",
+        disables_foreign_keys: false,
+    },
 ];

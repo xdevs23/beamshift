@@ -186,6 +186,7 @@ fn default_session_spec(
         system_prompt_append: Some("Be concise.".to_owned()),
         mcp_config_path: None,
         disable_subagents: true,
+        disable_tools: false,
     })
 }
 

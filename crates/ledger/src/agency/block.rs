@@ -54,7 +54,8 @@ impl Agency for Block {
             | BlockPayload::Status {
                 kind: StatusKind::Compacted { .. },
             }
-            | BlockPayload::ConversationConfig { .. } => None,
+            | BlockPayload::ConversationConfig { .. }
+            | BlockPayload::Title { .. } => None,
         }
     }
 
@@ -75,6 +76,7 @@ impl Agency for Block {
                     kind: StatusKind::Compacted { .. },
                 }
                 | BlockPayload::ConversationConfig { .. }
+                | BlockPayload::Title { .. }
         )
     }
 
@@ -839,5 +841,85 @@ mod tests {
                 block_id: BlockId::new(1),
             })
         );
+    }
+
+    #[test]
+    fn title_block_is_frontier_transparent_inert_and_preserves_owed_model_turn() {
+        use beamshift_core::ledger::TitleSource;
+
+        use crate::agency::CursorStep;
+
+        let user = make_block(
+            1,
+            BlockPayload::Text {
+                role: Role::User,
+                content: String::from("investigate latency"),
+                queued_from: None,
+            },
+        );
+        let title = Block {
+            id: BlockId::new(2),
+            created_at: 2,
+            frontend_visible: false,
+            payload: BlockPayload::Title {
+                title: String::from("Latency investigation"),
+                source: TitleSource::Manual,
+                source_block_id: Some(BlockId::new(1)),
+            },
+        };
+        let blocks = vec![user, title.clone()];
+        let conversation = make_conversation(2);
+
+        assert!(!title.frontend_visible);
+        assert!(title.frontier_transparent());
+        assert_eq!(title.awaiting(&blocks), None);
+        assert_eq!(title.step(&blocks), CursorStep::Done);
+        assert_eq!(title.redispatch_target(&blocks), None);
+        assert_eq!(title.fulfilled_block_id(), None);
+        assert_eq!(title.resolves_queued_record(), None);
+
+        let plan = ratchet::evaluate(&conversation, &blocks);
+        assert_eq!(
+            plan.position,
+            CursorPosition::AtTail {
+                frontier: Some(Awaiting::Model)
+            }
+        );
+        assert!(plan.fires_model_turn());
+        assert!(!send_admissible(&conversation, &blocks));
+
+        let idle_with_unprocessed_title = vec![
+            make_block(
+                1,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("investigate latency"),
+                    queued_from: None,
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("Found the bottleneck."),
+                    queued_from: None,
+                },
+            ),
+            Block {
+                id: BlockId::new(3),
+                created_at: 3,
+                frontend_visible: false,
+                payload: BlockPayload::Title {
+                    title: String::from("Latency bottleneck"),
+                    source: TitleSource::Auto,
+                    source_block_id: Some(BlockId::new(1)),
+                },
+            },
+        ];
+        let lagging_cursor_conv = make_conversation(2);
+        assert!(send_admissible(
+            &lagging_cursor_conv,
+            &idle_with_unprocessed_title
+        ));
     }
 }

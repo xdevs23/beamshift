@@ -323,7 +323,8 @@ fn payload_to_dto(
         BlockPayload::GateResponse { .. }
         | BlockPayload::QueuedUserMessage { .. }
         | BlockPayload::QueuedRemoved { .. }
-        | BlockPayload::ConversationConfig { .. } => return None,
+        | BlockPayload::ConversationConfig { .. }
+        | BlockPayload::Title { .. } => return None,
     })
 }
 
@@ -380,7 +381,8 @@ fn autonomous_trigger_to_dto(payload: BlockPayload) -> Option<ManagerBlockPayloa
         | BlockPayload::Status { .. }
         | BlockPayload::TurnError { .. }
         | BlockPayload::TurnRetry { .. }
-        | BlockPayload::ConversationConfig { .. } => None,
+        | BlockPayload::ConversationConfig { .. }
+        | BlockPayload::Title { .. } => None,
     }
 }
 

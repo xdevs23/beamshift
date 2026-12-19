@@ -7,10 +7,11 @@ use std::path::PathBuf;
 
 use beamshift_core::board::{BoardStore, NewTask, TaskStatus};
 use beamshift_core::ledger::{
-    BlockPayload, BlockRef, BoardNotificationAppendOutcome, BoardNotificationCursorUpdate,
+    BlockId, BlockPayload, BlockRef, BoardNotificationAppendOutcome, BoardNotificationCursorUpdate,
     CompactionCause, ConversationId, CursorAdvance, DemotedQueuedMessage, ForkContinuation,
     LedgerStore, NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind,
-    StoredConversationConfig, StreamId, StreamingDelta, StreamingKind,
+    StoredConversationConfig, StreamId, StreamingDelta, StreamingKind, TitleSource,
+    TitleWriteGuard, TitleWriteOutcome,
 };
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
@@ -29,6 +30,10 @@ enum LedgerTestError {
     Fmt(std::fmt::Error),
     InvalidHarnessId(InvalidHarnessId),
     MissingConversation(ConversationId),
+    UnexpectedTitleWriteOutcome {
+        expected: &'static str,
+        actual: TitleWriteOutcome,
+    },
 }
 
 impl std::fmt::Debug for LedgerTestError {
@@ -42,6 +47,9 @@ impl std::fmt::Debug for LedgerTestError {
             Self::InvalidHarnessId(err) => write!(formatter, "invalid harness id: {err}"),
             Self::MissingConversation(id) => {
                 write!(formatter, "missing conversation {}", id.as_i64())
+            }
+            Self::UnexpectedTitleWriteOutcome { expected, actual } => {
+                write!(formatter, "expected {expected}, got {actual:?}")
             }
         }
     }
@@ -1071,7 +1079,7 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(32));
+    assert_eq!(status.schema_version, SchemaVersion::new(33));
     assert!(status.foreign_keys_enabled);
 
     let conv_id = ConversationId::new(7);
@@ -1195,7 +1203,7 @@ fn migration_26_upgrades_v25_db_and_scheduled_wake_preserves_history_on_schedule
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(32));
+    assert_eq!(status.schema_version, SchemaVersion::new(33));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v25");
@@ -1321,7 +1329,7 @@ fn migration_27_upgrades_v26_db_and_board_notification_block_round_trips_and_cas
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(32));
+    assert_eq!(status.schema_version, SchemaVersion::new(33));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v26");
@@ -1789,7 +1797,7 @@ fn migration_29_upgrades_v28_db_and_subagent_notification_round_trips_and_nullif
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(32));
+    assert_eq!(status.schema_version, SchemaVersion::new(33));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v28");
@@ -2326,5 +2334,288 @@ fn list_conversation_summaries_skips_unicode_blank_truncates_utf8_and_uses_fork_
         .ok_or(LedgerTestError::MissingConversation(fresh_fork.id))?;
     assert_eq!(fork_sum.last_activity_at, fresh_fork.created_at);
     assert!(fork_sum.last_activity_at >= fresh_fork.created_at);
+    Ok(())
+}
+
+fn summary_title(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    conversation_id: ConversationId,
+) -> Result<Option<String>, LedgerTestError> {
+    Ok(store
+        .list_conversation_summaries(project_id)?
+        .into_iter()
+        .find(|item| item.conversation_id == conversation_id)
+        .and_then(|item| item.title))
+}
+
+#[test]
+fn title_block_roundtrip_latest_precedence_and_fork_isolation() -> Result<(), LedgerTestError> {
+    use beamshift_core::ledger::TitleSource;
+    use beamshift_core::store::{Database, SchemaVersion};
+
+    let dir = TempDirGuard::new("title-blocks")?;
+    let store = SqliteStore::open(&dir.path)?;
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(33));
+
+    let project_id = ProjectId::new("proj-titles");
+    let project = store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("Titles"),
+        root_path: dir.path.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(project.id, project_id);
+
+    let (parent, parent_ids) = store.create_conversation_with_blocks(
+        &project_id,
+        &[
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("First user prompt fallback"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("Assistant reply"),
+                queued_from: None,
+            }),
+        ],
+    )?;
+
+    let before_title = store.list_conversation_summaries(&project_id)?;
+    assert_eq!(before_title.len(), 1);
+    assert_eq!(
+        before_title[0].title.as_deref(),
+        Some("First user prompt fallback")
+    );
+    let activity_before_title = before_title[0].last_activity_at;
+
+    let auto_ids = store.append_blocks(
+        parent.id,
+        &[NewBlock::hidden(BlockPayload::Title {
+            title: String::from("Auto derived title"),
+            source: TitleSource::Auto,
+            source_block_id: Some(BlockRef::Stored(parent_ids[0])),
+        })],
+    )?;
+    assert_eq!(auto_ids.len(), 1);
+
+    let after_auto = store.list_conversation_summaries(&project_id)?;
+    assert_eq!(after_auto[0].title.as_deref(), Some("Auto derived title"));
+    assert_eq!(after_auto[0].last_activity_at, activity_before_title);
+
+    let blocks = store.list_blocks(parent.id)?;
+    assert!(matches!(
+        &blocks[2].payload,
+        BlockPayload::Title {
+            title,
+            source: TitleSource::Auto,
+            source_block_id,
+        } if title == "Auto derived title" && *source_block_id == Some(parent_ids[0])
+    ));
+    assert!(!blocks[2].frontend_visible);
+
+    let fork = store.fork_conversation(parent.id)?;
+    assert_eq!(
+        summary_title(&store, &project_id, fork.id)?.as_deref(),
+        Some("Auto derived title")
+    );
+
+    let fork_rename = store.append_blocks(
+        fork.id,
+        &[NewBlock::hidden(BlockPayload::Title {
+            title: String::from("Fork manual rename"),
+            source: TitleSource::Manual,
+            source_block_id: None,
+        })],
+    )?;
+    assert_eq!(fork_rename.len(), 1);
+    assert_eq!(
+        summary_title(&store, &project_id, parent.id)?.as_deref(),
+        Some("Auto derived title")
+    );
+    assert_eq!(
+        summary_title(&store, &project_id, fork.id)?.as_deref(),
+        Some("Fork manual rename")
+    );
+
+    let parent_manual = store.append_blocks(
+        parent.id,
+        &[NewBlock::hidden(BlockPayload::Title {
+            title: String::from("Parent manual rename"),
+            source: TitleSource::Manual,
+            source_block_id: None,
+        })],
+    )?;
+    assert_eq!(parent_manual.len(), 1);
+    assert_eq!(
+        summary_title(&store, &project_id, parent.id)?.as_deref(),
+        Some("Parent manual rename")
+    );
+    assert_eq!(
+        summary_title(&store, &project_id, fork.id)?.as_deref(),
+        Some("Fork manual rename")
+    );
+    Ok(())
+}
+
+fn expect_title_written(
+    outcome: TitleWriteOutcome,
+    expected: &'static str,
+) -> Result<BlockId, LedgerTestError> {
+    match outcome {
+        TitleWriteOutcome::Written(id) => Ok(id),
+        actual => Err(LedgerTestError::UnexpectedTitleWriteOutcome { expected, actual }),
+    }
+}
+
+#[test]
+fn append_title_block_enforces_cas_guards_keeps_idle_chat_settled_and_movable()
+-> Result<(), LedgerTestError> {
+    let dir = TempDirGuard::new("title-cas-settled")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let proj_a = create_project(&store, "proj-title-a")?;
+    let proj_b = create_project(&store, "proj-title-b")?;
+
+    let (conv, ids) = store.create_conversation_with_settled_blocks(
+        &proj_a,
+        &[
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Audit database indexes"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("Indexes look healthy."),
+                queued_from: None,
+            }),
+        ],
+    )?;
+    assert_eq!(conv.last_processed_block_id, ids[1].as_i64());
+
+    let ready = store.list_untitled_conversations_ready_for_title()?;
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].id, conv.id);
+
+    let first_title_id = expect_title_written(
+        store.append_title_block(
+            conv.id,
+            Some(&proj_a),
+            "Database index audit",
+            TitleSource::Auto,
+            Some(ids[0]),
+            TitleWriteGuard::OnlyIfUntitled,
+        )?,
+        "first auto title write to succeed",
+    )?;
+    assert!(
+        store
+            .list_untitled_conversations_ready_for_title()?
+            .is_empty()
+    );
+
+    let second_auto = store.append_title_block(
+        conv.id,
+        None,
+        "Duplicate auto title",
+        TitleSource::Auto,
+        Some(ids[0]),
+        TitleWriteGuard::OnlyIfUntitled,
+    )?;
+    assert_eq!(second_auto, TitleWriteOutcome::Superseded);
+
+    let refreshed = store
+        .get_conversation(conv.id)?
+        .ok_or(LedgerTestError::MissingConversation(conv.id))?;
+    assert_eq!(refreshed.last_processed_block_id, first_title_id.as_i64());
+    assert!(send_admissible(&refreshed, &store.list_blocks(conv.id)?));
+
+    let manual_title_id = expect_title_written(
+        store.append_title_block(
+            conv.id,
+            Some(&proj_a),
+            "Manual override",
+            TitleSource::Manual,
+            None,
+            TitleWriteGuard::Unconditional,
+        )?,
+        "manual rename to succeed",
+    )?;
+
+    let stale_regen = store.append_title_block(
+        conv.id,
+        Some(&proj_a),
+        "Stale regeneration",
+        TitleSource::Auto,
+        Some(ids[0]),
+        TitleWriteGuard::IfLatestTitleEquals(Some(first_title_id)),
+    )?;
+    assert_eq!(stale_regen, TitleWriteOutcome::Superseded);
+
+    let wrong_project = store.append_title_block(
+        conv.id,
+        Some(&proj_b),
+        "Wrong project",
+        TitleSource::Manual,
+        None,
+        TitleWriteGuard::Unconditional,
+    )?;
+    assert_eq!(wrong_project, TitleWriteOutcome::Missing);
+
+    let after_manual = store
+        .get_conversation(conv.id)?
+        .ok_or(LedgerTestError::MissingConversation(conv.id))?;
+    assert_eq!(
+        after_manual.last_processed_block_id,
+        manual_title_id.as_i64()
+    );
+    assert!(send_admissible(&after_manual, &store.list_blocks(conv.id)?));
+
+    let moved = store.move_conversation(&proj_a, conv.id, &proj_b)?;
+    assert!(moved.demoted_messages.is_empty());
+    let blocks_after_move = store.list_blocks(conv.id)?;
+    assert!(!blocks_after_move.iter().any(|block| matches!(
+        block.payload,
+        BlockPayload::Status {
+            kind: StatusKind::Interrupted { .. }
+        }
+    )));
+    Ok(())
+}
+
+#[test]
+fn append_title_block_keeps_unsettled_conversation_unsettled() -> Result<(), LedgerTestError> {
+    let dir = TempDirGuard::new("title-unsettled")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let proj = create_project(&store, "proj-title-unsettled")?;
+
+    let (unsettled_conv, unsettled_ids) = store.create_conversation_with_blocks(
+        &proj,
+        &[NewBlock::visible(BlockPayload::ToolCall {
+            call_id: String::from("c1"),
+            name: String::from("shell"),
+            input: String::from("{}"),
+            interactive: false,
+        })],
+    )?;
+    assert_eq!(unsettled_conv.last_processed_block_id, 0);
+    assert_eq!(unsettled_ids.len(), 1);
+    let busy_rename = store.append_title_block(
+        unsettled_conv.id,
+        Some(&proj),
+        "Active turn rename",
+        TitleSource::Manual,
+        None,
+        TitleWriteGuard::Unconditional,
+    )?;
+    let written_id = expect_title_written(busy_rename, "active turn rename to succeed")?;
+    assert!(written_id.as_i64() > unsettled_ids[0].as_i64());
+    let still_unsettled = store
+        .get_conversation(unsettled_conv.id)?
+        .ok_or(LedgerTestError::MissingConversation(unsettled_conv.id))?;
+    assert_eq!(still_unsettled.last_processed_block_id, 0);
     Ok(())
 }

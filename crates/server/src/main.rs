@@ -62,6 +62,7 @@ mod subagent_manager;
 mod tab_launch;
 mod tcp_listener;
 mod term_ws;
+mod title_generator;
 mod tls;
 mod vm_bridge;
 mod vm_files;
@@ -126,6 +127,7 @@ use scheduler::{Scheduler, SchedulerConfig, SystemScheduleClock};
 use scratch_cleanup::ScratchCleanup;
 use subagent_manager::{SubagentManager, SubagentManagerConfig};
 use tcp_listener::bind_tcp_listener;
+use title_generator::{AgentdTitleDeriver, TitleGenerator, TitleGeneratorConfig};
 use vm_bridge::VmBridgeListener;
 use vm_files::VmFileBroker;
 
@@ -322,6 +324,7 @@ async fn initialize_runtime(
         manager_vms: manager_runtime.pool,
         manager_runner: manager_runtime.runner,
         subagents: manager_runtime.subagents,
+        title_generator: manager_runtime.title_generator,
         vm_files: Arc::new(VmFileBroker::new()),
         file_shares: Arc::new(FileShareBroker::new()),
         dashboard,
@@ -593,12 +596,14 @@ fn start_background_tasks(
         debounce: Duration::from_millis(board_events_api::DEFAULT_DEBOUNCE_MS),
     })
     .spawn();
+    let title_generator_loop = context.title_generator.spawn();
     BackgroundTasks {
         daemon_event_relay: inputs.daemon_event_relay,
         change_bridge,
         voice_reaper,
         scheduler_loop,
         board_notifier_loop,
+        title_generator_loop,
         manager_hostdo_deny: inputs.manager_tasks.hostdo_deny,
         manager_pressure_evictor: inputs.manager_tasks.pressure_evictor,
         manager_runner_loop: inputs.manager_tasks.runner_loop,
@@ -625,6 +630,7 @@ struct ManagerRuntime {
     pool: Arc<ManagerVmPool>,
     runner: Arc<ManagerRunner>,
     subagents: Arc<SubagentManager>,
+    title_generator: Arc<TitleGenerator>,
     tasks: ManagerBackgroundTasks,
 }
 
@@ -675,6 +681,19 @@ async fn start_manager_runtime(
         shutdown: shutdown.clone(),
     });
     runner.register_background_work(Arc::clone(&subagents) as Arc<dyn BackgroundWorkController>);
+    let title_deriver = Arc::new(AgentdTitleDeriver::new(
+        Arc::clone(store),
+        Arc::clone(&brokers.agentd),
+        Arc::clone(&pool),
+        Arc::clone(&runner),
+    ));
+    let title_generator = TitleGenerator::new(TitleGeneratorConfig {
+        store: Arc::clone(store),
+        harnesses: Arc::clone(harnesses),
+        bus: Arc::clone(bus),
+        deriver: title_deriver,
+        shutdown: shutdown.clone(),
+    });
     pool.reconcile_startup().await;
     if shutdown.is_cancelled() {
         return Ok(None);
@@ -694,6 +713,7 @@ async fn start_manager_runtime(
         pool,
         runner,
         subagents,
+        title_generator,
         tasks: ManagerBackgroundTasks {
             hostdo_deny,
             pressure_evictor,
@@ -724,6 +744,7 @@ struct BackgroundTasks {
     voice_reaper: task::JoinHandle<()>,
     scheduler_loop: task::JoinHandle<()>,
     board_notifier_loop: task::JoinHandle<()>,
+    title_generator_loop: task::JoinHandle<()>,
     manager_hostdo_deny: task::JoinHandle<()>,
     manager_pressure_evictor: task::JoinHandle<()>,
     manager_runner_loop: task::JoinHandle<()>,
@@ -737,6 +758,8 @@ async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTas
     context.clipboard.clear_pending();
     join_background_task(tasks.scheduler_loop, "scheduler loop").await;
     join_background_task(tasks.board_notifier_loop, "board notifier loop").await;
+    join_background_task(tasks.title_generator_loop, "title generator loop").await;
+    context.title_generator.shutdown().await;
     context.manager_runner.shutdown().await;
     context.manager_vms.shutdown_all().await;
     context.agentd.shutdown();

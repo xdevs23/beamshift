@@ -922,6 +922,9 @@ fn build_session_meta(spec: &SessionStartSpec) -> Option<AcpSessionMeta> {
     {
         parts.push(append.trim().to_owned());
     }
+    if spec.disable_tools {
+        parts.push("Do not call any tools or run commands.".to_owned());
+    }
     if spec.disable_subagents {
         parts.push("Do not launch subagents or delegate tasks to other agents; complete all work directly.".to_owned());
     }
@@ -950,6 +953,14 @@ const fn agy_effort_value(level: ReasoningEffortLevel) -> Option<&'static str> {
     }
 }
 
+fn mcp_servers_for_spec(spec: &SessionStartSpec) -> Result<Vec<AcpMcpServer>, DriverError> {
+    if spec.disable_tools {
+        Ok(Vec::new())
+    } else {
+        load_mcp_servers(spec.mcp_config_path.as_deref())
+    }
+}
+
 async fn open_or_resume_agy_session(
     child: &mut ChildProcess,
     spec: &SessionStartSpec,
@@ -959,7 +970,7 @@ async fn open_or_resume_agy_session(
         let load_params = SessionResumeParams {
             session_id: resume_id.clone(),
             cwd: spec.cwd.clone(),
-            mcp_servers: load_mcp_servers(spec.mcp_config_path.as_deref())?,
+            mcp_servers: mcp_servers_for_spec(spec)?,
             meta: build_session_meta(spec),
         };
         let load_id = *next_rpc_id;
@@ -977,7 +988,7 @@ async fn open_or_resume_agy_session(
         let resume_params = SessionResumeParams {
             session_id: resume_id.clone(),
             cwd: spec.cwd.clone(),
-            mcp_servers: load_mcp_servers(spec.mcp_config_path.as_deref())?,
+            mcp_servers: mcp_servers_for_spec(spec)?,
             meta: build_session_meta(spec),
         };
         let resume_rpc_id = *next_rpc_id;
@@ -987,7 +998,7 @@ async fn open_or_resume_agy_session(
 
     let new_params = SessionNewParams {
         cwd: spec.cwd.clone(),
-        mcp_servers: load_mcp_servers(spec.mcp_config_path.as_deref())?,
+        mcp_servers: mcp_servers_for_spec(spec)?,
         meta: build_session_meta(spec),
     };
     let new_id = *next_rpc_id;

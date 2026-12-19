@@ -604,6 +604,7 @@ mod tests {
                         system_prompt_append: None,
                         mcp_config_path: None,
                         disable_subagents: false,
+                        disable_tools: false,
                     },
                     layer.manifest(),
                     Arc::new(NoopSink),

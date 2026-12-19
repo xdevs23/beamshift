@@ -167,6 +167,7 @@ pub struct SessionStartSpec {
     pub system_prompt_append: Option<String>,
     pub mcp_config_path: Option<String>,
     pub disable_subagents: bool,
+    pub disable_tools: bool,
 }
 
 #[derive(Debug, Clone)]

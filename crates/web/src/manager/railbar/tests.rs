@@ -2,13 +2,14 @@
 
 use std::collections::HashSet;
 
-use beamshift_contracts::ManagerConversationDto;
+use beamshift_contracts::{MAX_CONVERSATION_TITLE_CHARS, ManagerConversationDto, TitleRejection};
 
 use super::delete_flow::{
     ConfirmDeleteInput, ConfirmDeletePlan, DeleteFlowEffects, DeleteFlowState, DeleteNavigation,
     PendingDelete, UndoTimerAction, plan_confirm_delete,
 };
 use super::recency::{conversation_timestamp_ms, format_chat_age_with};
+use super::rename_flow::{RenameCommit, RenameFlowState, RenameSurface, format_title_rejection};
 use super::state::hidden_ids_for_project;
 use super::tree::{
     FilterMode, GuideColumn, LocalCalendarBounds, RecencyGroup, UnreadTracker, build_grouped_tree,
@@ -594,4 +595,118 @@ fn unread_tracker_ignores_initial_load_marks_background_updates_and_clears_on_se
 
     assert!(tracker.mark_read(2));
     assert!(tracker.unread_ids().is_empty());
+}
+
+#[test]
+fn inline_rename_flow_normalizes_submits_cancels_and_handles_blur() {
+    let mut flow = RenameFlowState::default();
+    assert_eq!(flow.cancel(), None);
+    assert_eq!(flow.commit(), None);
+
+    flow.start(
+        RenameSurface::StageHeader,
+        14,
+        String::from("Initial title"),
+    );
+    assert_eq!(
+        flow.active.as_ref().map(|item| item.draft.as_str()),
+        Some("Initial title")
+    );
+
+    flow.set_draft(String::from("  Initial   title  "));
+    assert_eq!(
+        flow.commit(),
+        Some((
+            RenameCommit::Unchanged,
+            Some((RenameSurface::StageHeader, 14)),
+        ))
+    );
+    assert!(flow.active.is_none());
+
+    flow.start(RenameSurface::RailbarRow, 14, String::from("Initial title"));
+    flow.set_draft(String::from("  \u{200B}\u{202E}\u{FEFF}  "));
+    assert_eq!(
+        flow.commit(),
+        Some((RenameCommit::Invalid(TitleRejection::Blank), None))
+    );
+    assert!(flow.active.is_some());
+    assert_eq!(
+        format_title_rejection(TitleRejection::Blank),
+        "Chat title cannot be empty."
+    );
+
+    flow.set_draft("z".repeat(MAX_CONVERSATION_TITLE_CHARS + 1));
+    assert_eq!(
+        flow.commit(),
+        Some((
+            RenameCommit::Invalid(TitleRejection::TooLong {
+                max_chars: MAX_CONVERSATION_TITLE_CHARS,
+                actual_chars: MAX_CONVERSATION_TITLE_CHARS + 1,
+            }),
+            None,
+        ))
+    );
+    assert!(flow.active.is_some());
+
+    let emoji_title = "🚀".repeat(MAX_CONVERSATION_TITLE_CHARS);
+    flow.set_draft(emoji_title.clone());
+    assert_eq!(
+        flow.commit(),
+        Some((
+            RenameCommit::Submit {
+                conversation_id: 14,
+                title: emoji_title,
+            },
+            Some((RenameSurface::RailbarRow, 14)),
+        ))
+    );
+    assert!(flow.active.is_none());
+
+    flow.start(RenameSurface::RailbarRow, 14, String::from("Initial title"));
+    flow.set_draft(String::from("  \"Refined\n  'v2' title\"  "));
+    assert_eq!(
+        flow.commit(),
+        Some((
+            RenameCommit::Submit {
+                conversation_id: 14,
+                title: String::from("\"Refined 'v2' title\""),
+            },
+            Some((RenameSurface::RailbarRow, 14)),
+        ))
+    );
+    assert!(flow.active.is_none());
+
+    flow.start(
+        RenameSurface::StageHeader,
+        14,
+        String::from("Refined chat title"),
+    );
+    flow.set_draft(String::from("   "));
+    assert_eq!(flow.commit_on_blur(), Some(RenameCommit::Unchanged));
+    assert!(flow.active.is_none());
+
+    flow.start(
+        RenameSurface::RailbarRow,
+        14,
+        String::from("Refined chat title"),
+    );
+    flow.set_draft(String::from("Updated on blur"));
+    assert_eq!(
+        flow.commit_on_blur(),
+        Some(RenameCommit::Submit {
+            conversation_id: 14,
+            title: String::from("Updated on blur"),
+        })
+    );
+    assert!(flow.active.is_none());
+
+    flow.start(
+        RenameSurface::StageHeader,
+        14,
+        String::from("Updated on blur"),
+    );
+    flow.cancel_surface(RenameSurface::RailbarRow);
+    assert!(flow.active.is_some());
+    assert_eq!(flow.cancel(), Some((RenameSurface::StageHeader, 14)));
+    assert!(flow.active.is_none());
 }

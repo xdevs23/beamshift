@@ -556,6 +556,7 @@ fn test_spec(
         system_prompt_append: None,
         mcp_config_path: mcp_config_path.map(str::to_owned),
         disable_subagents,
+        disable_tools: false,
     })
 }
 

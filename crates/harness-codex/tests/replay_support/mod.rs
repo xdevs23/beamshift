@@ -202,6 +202,7 @@ impl ReplaySandbox {
             system_prompt_append: None,
             mcp_config_path: Some(self.empty_mcp_path.to_string_lossy().into_owned()),
             disable_subagents: false,
+            disable_tools: false,
         }
     }
 

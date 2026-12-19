@@ -441,7 +441,7 @@ mod tests {
         }
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(32));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(33));
 
         let legacy_project = ProjectId::new("proj-legacy");
         let legacy = store.get_worktree(&WorktreeId::new("wt-legacy"))?;

@@ -4,12 +4,12 @@ use std::error::Error;
 
 use crate::board_draft::PendingDraftRejectionRef;
 use crate::ledger::block::{
-    Block, BlockId, NewBlock, StoredConversationConfig, StreamableBlockKind,
+    Block, BlockId, NewBlock, StoredConversationConfig, StreamableBlockKind, TitleSource,
 };
 use crate::ledger::conversation::{
     BoardNotificationAppendOutcome, BoardNotificationCursorUpdate, CasOutcome, Conversation,
     ConversationId, ConversationSummary, CursorAdvance, ForkContinuation, MovedConversation,
-    ObservedState, StandingGrant, StandingMode,
+    ObservedState, StandingGrant, StandingMode, TitleWriteGuard, TitleWriteOutcome,
 };
 use crate::ledger::streaming::{StreamId, StreamingDelta, StreamingTail};
 use crate::project::ProjectId;
@@ -43,6 +43,19 @@ pub trait LedgerStore: Send + Sync {
     ) -> Result<Vec<ConversationSummary>, Self::Error>;
 
     fn list_all_conversations(&self) -> Result<Vec<Conversation>, Self::Error>;
+
+    fn list_untitled_conversations_ready_for_title(&self)
+    -> Result<Vec<Conversation>, Self::Error>;
+
+    fn append_title_block(
+        &self,
+        id: ConversationId,
+        expected_project_id: Option<&ProjectId>,
+        title: &str,
+        source: TitleSource,
+        source_block_id: Option<BlockId>,
+        guard: TitleWriteGuard,
+    ) -> Result<TitleWriteOutcome, Self::Error>;
 
     fn delete_conversation(
         &self,

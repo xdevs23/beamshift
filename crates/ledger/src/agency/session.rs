@@ -13,9 +13,9 @@ use beamshift_core::ledger::{
 use tokio::sync::Mutex as TickLock;
 use tokio::task::{self, JoinError};
 
-use crate::agency::WorkRequest;
 use crate::agency::queue::queued_state;
 use crate::agency::ratchet::{self, CursorPosition, RatchetPlan};
+use crate::agency::{Agency, WorkRequest};
 use crate::reactivity::{ReadSignal, WriteSignal, create_signal};
 
 pub struct SessionActor<S> {
@@ -206,7 +206,7 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
         let mut record = record_lock.lock().await;
         let mut cursor_advance = None;
         let mut materialized = Vec::new();
-        let (plan, stood_down) = loop {
+        let (plan, stood_down, progress_tail_id) = loop {
             let (conversation, blocks) = match self.load(conversation_id).await {
                 Ok(loaded) => loaded,
                 Err(err @ SessionError::ConversationNotFound { .. }) => {
@@ -230,8 +230,9 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
                     })?;
                 cursor_advance = Some(advance);
             }
+            let progress_tail = substantive_tail_block_id(&blocks);
             if record.in_flight_turn || self.is_latched() {
-                break (plan, false);
+                break (plan, false, progress_tail);
             }
             let observed = plan.observed_after_advance();
             let settled_conversation = Conversation {
@@ -244,7 +245,7 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
                 Vec::new()
             };
             if batch.is_empty() {
-                break (plan, false);
+                break (plan, false, progress_tail);
             }
             let appended = self
                 .on_store(conversation_id, move |store| {
@@ -257,14 +258,12 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
                 })?;
             match appended {
                 CasOutcome::Appended(ids) => materialized.extend(ids),
-                CasOutcome::Stale { .. } => break (plan, true),
+                CasOutcome::Stale { .. } => break (plan, true, progress_tail),
             }
         };
         let observed = plan.observed_after_advance();
-        let empty_turn_stalled = reason == TickReason::AfterTurn
-            && record
-                .turn_started_on
-                .is_some_and(|started| observed.tail_block_id <= started);
+        let empty_turn_stalled =
+            is_empty_turn_stalled(reason, record.turn_started_on, progress_tail_id);
         let allow_model_turn = !self.is_latched() && !record.in_flight_turn && !empty_turn_stalled;
         let dispatch = if stood_down {
             Vec::new()
@@ -272,7 +271,7 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
             let admitted = record.admit(observed, work_for(&plan, allow_model_turn));
             if admitted.contains(&WorkRequest::ModelTurn) {
                 record.in_flight_turn = true;
-                record.turn_started_on = Some(observed.tail_block_id);
+                record.turn_started_on = Some(progress_tail_id);
             }
             admitted
         };
@@ -347,6 +346,23 @@ impl<S: LedgerStore + 'static> SessionActor<S> {
     }
 }
 
+fn substantive_tail_block_id(blocks: &[Block]) -> i64 {
+    blocks
+        .iter()
+        .rev()
+        .find(|block| !block.frontier_transparent())
+        .map_or(0, |block| block.id.as_i64())
+}
+
+fn is_empty_turn_stalled(
+    reason: TickReason,
+    turn_started_on: Option<i64>,
+    progress_tail_id: i64,
+) -> bool {
+    reason == TickReason::AfterTurn
+        && turn_started_on.is_some_and(|started| progress_tail_id <= started)
+}
+
 fn work_for(plan: &RatchetPlan, allow_model_turn: bool) -> Vec<WorkRequest> {
     let cursor_work = match plan.position {
         CursorPosition::NeedsWork { work, .. } => Some(work),
@@ -361,4 +377,65 @@ fn work_for(plan: &RatchetPlan, allow_model_turn: bool) -> Vec<WorkRequest> {
         work.push(redispatch);
     }
     work
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role, TitleSource};
+
+    use super::{TickReason, is_empty_turn_stalled, substantive_tail_block_id};
+
+    #[test]
+    fn title_block_does_not_defeat_empty_turn_stall_guard() {
+        let user_block = Block {
+            id: BlockId::new(10),
+            created_at: 10,
+            frontend_visible: true,
+            payload: BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Explain query plans"),
+                queued_from: None,
+            },
+        };
+        let title_block = Block {
+            id: BlockId::new(11),
+            created_at: 11,
+            frontend_visible: false,
+            payload: BlockPayload::Title {
+                title: String::from("Query plan walkthrough"),
+                source: TitleSource::Manual,
+                source_block_id: None,
+            },
+        };
+        let started_tail = substantive_tail_block_id(std::slice::from_ref(&user_block));
+        assert_eq!(started_tail, 10);
+
+        let after_title_tail =
+            substantive_tail_block_id(&[user_block.clone(), title_block.clone()]);
+        assert_eq!(after_title_tail, 10);
+        assert!(is_empty_turn_stalled(
+            TickReason::AfterTurn,
+            Some(started_tail),
+            after_title_tail
+        ));
+
+        let assistant_block = Block {
+            id: BlockId::new(12),
+            created_at: 12,
+            frontend_visible: true,
+            payload: BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("Here is how query plans work."),
+                queued_from: None,
+            },
+        };
+        let after_reply_tail =
+            substantive_tail_block_id(&[user_block, title_block, assistant_block]);
+        assert_eq!(after_reply_tail, 12);
+        assert!(!is_empty_turn_stalled(
+            TickReason::AfterTurn,
+            Some(started_tail),
+            after_reply_tail
+        ));
+    }
 }

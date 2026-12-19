@@ -7,7 +7,7 @@ use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockKind, BlockPayload, ConversationId,
     ConversationKind, ConversationSummary, GateOutcome, ReasoningEffort, RenderVersion, Role,
-    StoredConversationConfig,
+    StoredConversationConfig, TitleSource,
 };
 use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::ScheduleId;
@@ -42,6 +42,7 @@ const fn reader_for_kind(kind: BlockKind) -> ContentReader {
         BlockKind::ScheduledWake => read_scheduled_wakes,
         BlockKind::BoardNotification => read_board_notifications,
         BlockKind::SubagentNotification => read_subagent_notifications,
+        BlockKind::Title => read_titles,
     }
 }
 
@@ -101,7 +102,8 @@ const SUMMARY_BASE_SQL: &str = "SELECT
                 (SELECT MAX(b.created_at)
                  FROM conversation_blocks AS cb
                  JOIN blocks AS b ON b.id = cb.block_id
-                 WHERE cb.conversation_id = conv.id),
+                 WHERE cb.conversation_id = conv.id
+                   AND b.block_type <> ?3),
                 conv.created_at
             )
         ) AS last_activity_at,
@@ -113,6 +115,13 @@ const SUMMARY_BASE_SQL: &str = "SELECT
      WHERE conv.project_id = ?1
        AND conv.conversation_kind = ?2
      ORDER BY conv.id ASC;";
+
+const LATEST_TITLE_SQL: &str = "SELECT bt.title
+     FROM conversation_blocks AS cb
+     JOIN block_title AS bt ON bt.block_id = cb.block_id
+     WHERE cb.conversation_id = ?1
+     ORDER BY cb.block_id DESC
+     LIMIT 1;";
 
 const OWN_TITLE_SQL: &str = "SELECT bt.content
      FROM conversation_blocks AS cb
@@ -161,6 +170,7 @@ pub fn read_conversation_summaries(
     project_id: &ProjectId,
 ) -> Result<Vec<ConversationSummary>, StoreError> {
     let manager_kind = ConversationKind::Manager.spelling();
+    let title_kind = BlockKind::Title.spelling();
     let user_role = Role::User.spelling();
     let assistant_role = Role::Assistant.spelling();
 
@@ -168,7 +178,7 @@ pub fn read_conversation_summaries(
         connection,
         "list conversation summaries",
         SUMMARY_BASE_SQL,
-        params![project_id.as_str(), manager_kind],
+        params![project_id.as_str(), manager_kind, title_kind],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -179,6 +189,11 @@ pub fn read_conversation_summaries(
         },
     )?;
 
+    let mut latest_title_stmt = prepare_summary_stmt(
+        connection,
+        "prepare latest conversation title query",
+        LATEST_TITLE_SQL,
+    )?;
     let mut own_title_stmt = prepare_summary_stmt(
         connection,
         "prepare own conversation title query",
@@ -197,12 +212,21 @@ pub fn read_conversation_summaries(
 
     let mut summaries = Vec::with_capacity(rows.len());
     for (id, inherited_block_count, last_activity_at, has_streaming_tails) in rows {
-        let mut title = find_first_summary(
-            &mut own_title_stmt,
-            "read own conversation title",
-            params![id, inherited_block_count, user_role],
-            SUMMARY_TITLE_MAX_CHARS,
-        )?;
+        let mut title: Option<String> = latest_title_stmt
+            .query_row(params![id], |row| row.get(0))
+            .optional()
+            .map_err(|source| StoreError::Query {
+                operation: "read latest conversation title",
+                source,
+            })?;
+        if title.is_none() {
+            title = find_first_summary(
+                &mut own_title_stmt,
+                "read own conversation title",
+                params![id, inherited_block_count, user_role],
+                SUMMARY_TITLE_MAX_CHARS,
+            )?;
+        }
         if title.is_none() && inherited_block_count > 0 {
             title = find_first_summary(
                 &mut inherited_title_stmt,
@@ -1039,5 +1063,41 @@ fn read_subagent_notifications(
             ))
         },
     )
+    .collect()
+}
+
+fn read_titles(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    min_block_id: i64,
+) -> Result<Vec<StoredContent>, StoreError> {
+    query_rows(
+        connection,
+        "read title blocks",
+        "SELECT c.block_id, c.title, c.source, c.source_block_id
+         FROM block_title AS c
+         JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        },
+    )?
+    .into_iter()
+    .map(|(id, title, raw_source, source_block_id)| {
+        Ok((
+            id,
+            BlockPayload::Title {
+                title,
+                source: TitleSource::parse_stored(&raw_source)?,
+                source_block_id: source_block_id.map(BlockId::new),
+            },
+        ))
+    })
     .collect()
 }

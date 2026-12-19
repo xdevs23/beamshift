@@ -7,14 +7,15 @@ mod streaming;
 
 pub use block::{
     ApprovalDecisionKind, Awaiting, Block, BlockId, BlockKind, BlockPayload, BlockRef,
-    CompactionCause, GateOutcome, NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind,
-    StoredConversationConfig, StreamableBlockKind,
+    CompactionCause, GateOutcome, MAX_CONVERSATION_TITLE_CHARS, NewBlock, ReasoningEffort,
+    RenderVersion, Role, StatusKind, StoredConversationConfig, StreamableBlockKind, TitleRejection,
+    TitleSource, normalize_auto_conversation_title, normalize_manual_conversation_title,
 };
 pub use conversation::{
     BoardNotificationAppendOutcome, BoardNotificationCursorUpdate, CasOutcome, Conversation,
     ConversationId, ConversationKind, ConversationKindParseError, ConversationSummary,
     CursorAdvance, DemotedQueuedMessage, ForkContinuation, MovedConversation, ObservedState,
-    ParkingReason, StandingGrant, StandingMode,
+    ParkingReason, StandingGrant, StandingMode, TitleWriteGuard, TitleWriteOutcome,
 };
 pub use store::LedgerStore;
 pub use streaming::{StreamId, StreamingDelta, StreamingKind, StreamingTail};

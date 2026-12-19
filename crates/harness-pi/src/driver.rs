@@ -451,13 +451,7 @@ async fn discover_pi_models(program: OsString) -> Result<Vec<HarnessModel>, Driv
     Ok(models)
 }
 
-async fn start_pi_session(
-    spec: SessionStartSpec,
-    program: OsString,
-    events: Arc<dyn TurnEventSink>,
-    allow_inline_images: bool,
-) -> Result<StartedSession, DriverError> {
-    let mut command = Command::new(program);
+fn build_pi_session_args(spec: &SessionStartSpec) -> Vec<String> {
     let mut args = vec![
         "--mode".to_owned(),
         "rpc".to_owned(),
@@ -477,20 +471,46 @@ async fn start_pi_session(
         args.push("--session".to_owned());
         args.push(resume_id.clone());
     }
+    if spec.disable_tools {
+        args.extend([
+            "--no-tools".to_owned(),
+            "--no-extensions".to_owned(),
+            "--no-skills".to_owned(),
+            "--no-prompt-templates".to_owned(),
+            "--no-themes".to_owned(),
+            "--no-mcp".to_owned(),
+        ]);
+    }
     let mut prompt_parts = Vec::new();
     if let Some(append) = &spec.system_prompt_append
         && !append.trim().is_empty()
     {
         prompt_parts.push(append.trim().to_owned());
     }
+    if spec.disable_tools {
+        prompt_parts.push("Do not call any tools or run commands.".to_owned());
+    }
     if spec.disable_subagents {
-        prompt_parts.push("Do not launch subagents or delegate tasks to other agents; complete all work directly.".to_owned());
+        prompt_parts.push(
+            "Do not launch subagents or delegate tasks to other agents; complete all work directly."
+                .to_owned(),
+        );
     }
     if !prompt_parts.is_empty() {
         args.push("--append-system-prompt".to_owned());
         args.push(prompt_parts.join("\n\n"));
     }
+    args
+}
 
+async fn start_pi_session(
+    spec: SessionStartSpec,
+    program: OsString,
+    events: Arc<dyn TurnEventSink>,
+    allow_inline_images: bool,
+) -> Result<StartedSession, DriverError> {
+    let mut command = Command::new(program);
+    let args = build_pi_session_args(&spec);
     let configured = command.args(args).current_dir(&spec.cwd);
     let mut child = ChildProcess::spawn(PI_DESCRIPTOR.binary_name, configured, PI_DESCRIPTOR.id)?;
 

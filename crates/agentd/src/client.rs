@@ -837,6 +837,7 @@ mod tests {
             system_prompt_append: Some(String::from("extra")),
             mcp_config_path: Some(String::from("/etc/mcp.json")),
             disable_subagents: true,
+            disable_tools: true,
         };
         let mapped = session_spec_from_protocol(spec);
         assert_eq!(mapped.harness, pi);
@@ -848,6 +849,7 @@ mod tests {
         assert_eq!(mapped.system_prompt_append.as_deref(), Some("extra"));
         assert_eq!(mapped.mcp_config_path.as_deref(), Some("/etc/mcp.json"));
         assert!(mapped.disable_subagents);
+        assert!(mapped.disable_tools);
         Ok(())
     }
 

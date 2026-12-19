@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod recover;
+mod title;
 mod transfer;
 
 use std::error::Error;
@@ -24,7 +25,7 @@ use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, BlockRef, CasOutcome, Conversation, ConversationId,
     ConversationKind, DemotedQueuedMessage, ForkContinuation, LedgerStore, NewBlock, ObservedState,
-    Role,
+    Role, TitleRejection,
 };
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::ManagerSessionStore;
@@ -38,6 +39,7 @@ use tracing::{error, warn};
 
 use recover::derive_conversation_recovery;
 pub use recover::recover_routes;
+pub use title::title_routes;
 pub use transfer::transfer_conversation;
 use transfer::{restage_demoted_messages, rollback_failed_fork};
 
@@ -126,6 +128,11 @@ pub enum ManagerApiError {
     VmEvictionFailed {
         id: i64,
     },
+    InvalidTitle(TitleRejection),
+    NoTitleProse,
+    TitleGenerationInProgress,
+    TitleSuperseded,
+    TitleGenerationFailed,
     Storage,
 }
 
@@ -278,6 +285,13 @@ impl ManagerApiError {
             Self::VmEvictionFailed { .. } => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "vm_eviction_failed")
             }
+            Self::InvalidTitle(_) => (StatusCode::BAD_REQUEST, "invalid_title"),
+            Self::NoTitleProse => (StatusCode::CONFLICT, "no_title_prose"),
+            Self::TitleGenerationInProgress => {
+                (StatusCode::CONFLICT, "title_generation_in_progress")
+            }
+            Self::TitleSuperseded => (StatusCode::CONFLICT, "title_superseded"),
+            Self::TitleGenerationFailed => (StatusCode::BAD_GATEWAY, "title_generation_failed"),
             Self::Storage => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
         }
     }
@@ -350,6 +364,24 @@ impl ManagerApiError {
             }
             Self::VmEvictionFailed { id } => {
                 format!("Failed to stop the running VM for conversation {id}. Please retry.")
+            }
+            Self::InvalidTitle(TitleRejection::Blank) => {
+                String::from("Conversation title cannot be empty.")
+            }
+            Self::InvalidTitle(TitleRejection::TooLong { max_chars, .. }) => {
+                format!("Conversation title cannot exceed {max_chars} characters.")
+            }
+            Self::NoTitleProse => {
+                String::from("Send a message before generating a title for this chat.")
+            }
+            Self::TitleGenerationInProgress => {
+                String::from("Title generation is already running for this chat.")
+            }
+            Self::TitleSuperseded => {
+                String::from("Chat was renamed manually while generating a title.")
+            }
+            Self::TitleGenerationFailed => {
+                String::from("Failed to generate a chat title. Please try again.")
             }
             Self::Storage => String::from("Failed to access manager conversation storage."),
         }
@@ -1469,12 +1501,8 @@ fn append_or_queue_user_message(
         {
             ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &session.harness)?;
         }
-        let tail = blocks.last().map_or(0, |block| block.id.as_i64());
         let (queued, outcome) = if send_admissible(&conversation, &blocks) {
-            let observed = ObservedState {
-                tail_block_id: tail,
-                cursor_block_id: tail,
-            };
+            let observed = observed_state(&conversation, &blocks);
             batch.extend(build_user_turn_blocks(content, attachments));
             (
                 false,

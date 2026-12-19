@@ -479,6 +479,7 @@ impl SubagentManager {
             )),
             mcp_config_path: Some(prepared.mcp_config_path),
             disable_subagents: true,
+            disable_tools: false,
         };
 
         let (cancel, steering_rx, done_tx) =

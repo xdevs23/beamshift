@@ -16,8 +16,9 @@ use beamshift_contracts::{
     ManagerCatalogResponse, ManagerConversationResponse, ManagerConversationSettingsDto,
     ManagerSubagentDetailResponse, MilestoneDependencyRecord, MilestoneRecord,
     OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, ProjectWorktreeRecord,
-    RecoverManagerTurnRequest, RecoverManagerTurnResponse, ResolveTaskRequestRequest, ScheduleDto,
-    ScheduleListResponse, SendManagerMessageRequest, SendManagerMessageResponse,
+    RecoverManagerTurnRequest, RecoverManagerTurnResponse, RegenerateManagerTitleResponse,
+    RenameManagerConversationRequest, RenameManagerConversationResponse, ResolveTaskRequestRequest,
+    ScheduleDto, ScheduleListResponse, SendManagerMessageRequest, SendManagerMessageResponse,
     SetHarnessConsentRequest, SetManagerBoardNotificationsRequest, StopManagerConversationResponse,
     StopManagerSubagentResponse, StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord,
     TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord, TransferManagerConversationRequest,
@@ -581,6 +582,30 @@ pub async fn set_manager_board_notifications(
     );
     let payload = SetManagerBoardNotificationsRequest { enabled };
     send_json("PUT", &url, Some(&payload)).await
+}
+
+pub async fn rename_manager_conversation(
+    project_id: &str,
+    conversation_id: i64,
+    title: &str,
+) -> Result<RenameManagerConversationResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/manager/conversations/{conversation_id}/title");
+    let payload = RenameManagerConversationRequest {
+        title: title.to_owned(),
+    };
+    receive_json("PATCH", &url, &payload).await
+}
+
+pub async fn regenerate_manager_title(
+    project_id: &str,
+    conversation_id: i64,
+) -> Result<RegenerateManagerTitleResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!(
+        "/api/projects/{encoded_id}/manager/conversations/{conversation_id}/title/regenerate"
+    );
+    request_json("POST", &url).await
 }
 
 pub async fn fetch_manager_subagent_detail(

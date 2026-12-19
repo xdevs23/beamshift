@@ -2,16 +2,23 @@
 
 use std::collections::HashSet;
 
+use leptos::html::{Button, Input};
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
+use web_sys::{HtmlInputElement, KeyboardEvent, MouseEvent};
 
 use crate::icons::{
-    IconBell, IconBellOff, IconChevronDown, IconGitFork, IconLoaderCircle, IconMessageSquare,
+    IconBell, IconBellOff, IconCheck, IconChevronDown, IconClose, IconGitFork, IconLoaderCircle,
+    IconMessageSquare, IconPencil, IconSparkles,
 };
 use crate::manager::composer::ComposerPopover;
 use crate::manager::owning_vm::{OwningVmControl, OwningVmControlCtx, close_siblings_for_stop_vm};
 use crate::manager::railbar::chat_list::title_for_display;
+use crate::manager::railbar::rename_flow::{RenameCommit, RenameSurface, format_title_rejection};
 use crate::manager::railbar::tree::visible_effective_parent;
-use crate::manager::railbar::{RailbarCtx, RailbarState, hidden_ids_for_project};
+use crate::manager::railbar::{
+    RailbarCtx, RailbarState, focus_and_select_input, focus_html_element, hidden_ids_for_project,
+};
 use crate::manager::schedules::SchedulesControl;
 
 #[component]
@@ -25,10 +32,13 @@ pub(in crate::manager) fn StageUtilityBar(
             .with(|conv| title_for_display(conv.as_ref()))
     });
 
+    let active_conv_id = Memo::new(move |_| {
+        ctx.active_conversation
+            .with(|conv| conv.as_ref().map(|item| item.id))
+    });
+
     let active_fork_parent = Memo::new(move |_| {
-        let active_id = ctx
-            .active_conversation
-            .with(|conv| conv.as_ref().map(|item| item.id))?;
+        let active_id = active_conv_id.get()?;
         let pid = ctx.project_id.get();
         let hidden = hidden_ids_for_project(
             &pid,
@@ -55,47 +65,25 @@ pub(in crate::manager) fn StageUtilityBar(
                 ctx.composer_popover.set(ComposerPopover::None);
             }
         >
-            <div class="hidden md:inline-flex items-center gap-[7px] min-w-0 text-[12.5px] text-text-muted">
-                <span class="font-semibold text-text-strong truncate">
-                    {move || active_title.get()}
-                </span>
-                {move || {
-                    active_fork_parent.get().map(|parent_id| {
-                        view! {
-                            <span class="h-[19px] px-1.5 rounded-[5px] bg-hover font-mono text-[11px] text-text-muted inline-flex items-center gap-1 flex-none">
-                                <IconGitFork class="!w-3 !h-3" />
-                                <span>{format!("#{parent_id}")}</span>
-                            </span>
-                        }
-                    })
-                }}
-            </div>
-
-            <button
-                node_ref=state.mobile_trigger_ref
-                type="button"
-                class="inline-flex md:hidden h-[38px] px-[11px] rounded-[10px] bg-dock-fill shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong)] items-center gap-2 min-w-0 flex-1 text-[13px] font-semibold text-text-strong cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
-                aria-expanded=move || if state.mobile_drawer_open.get() { "true" } else { "false" }
-                aria-label="Open chats"
-                on:click=move |_| {
-                    ctx.schedules.open.set(false);
-                    owning_vm.confirm_open.set(false);
-                    ctx.composer_popover.set(ComposerPopover::None);
-                    state.mobile_drawer_open.update(|open| *open = !*open);
-                }
-            >
-                <IconMessageSquare class="!w-[14px] !h-[14px] text-text-muted flex-none" />
-                <span class="truncate">{move || active_title.get()}</span>
-                <Show when=move || has_unread.get()>
-                    <span class="w-1.5 h-1.5 rounded-full bg-info flex-none" aria-hidden="true"></span>
-                </Show>
-                <IconChevronDown class="!w-[13px] !h-[13px] text-text-muted ml-auto flex-none" />
-            </button>
+            <StageTitleHeader
+                ctx=ctx
+                state=state
+                active_conv_id=active_conv_id
+                active_title=active_title
+                active_fork_parent=active_fork_parent
+                has_unread=has_unread
+                confirm_vm_open=owning_vm.confirm_open
+            />
 
             <div class="inline-flex items-center gap-1.5 flex-none">
                 <OwningVmControl
                     ctx=owning_vm
                     on_before_action=close_siblings_for_vm_control
+                />
+                <RegenerateTitleButton
+                    ctx=ctx
+                    state=state
+                    active_conv_id=active_conv_id
                 />
                 <BoardNotificationsToggle
                     ctx=ctx
@@ -105,6 +93,332 @@ pub(in crate::manager) fn StageUtilityBar(
                 <SchedulesControl ctx=ctx.schedules />
             </div>
         </div>
+    }
+}
+
+#[component]
+fn StageTitleHeader(
+    ctx: RailbarCtx,
+    state: RailbarState,
+    active_conv_id: Memo<Option<i64>>,
+    active_title: Memo<String>,
+    active_fork_parent: Memo<Option<i64>>,
+    has_unread: Memo<bool>,
+    confirm_vm_open: RwSignal<bool>,
+) -> impl IntoView {
+    let input_ref = NodeRef::<Input>::new();
+    let desktop_rename_trigger_ref = NodeRef::<Button>::new();
+    let mobile_rename_trigger_ref = NodeRef::<Button>::new();
+    let title_ctx = ctx.title();
+    let actions = ctx.actions();
+
+    let is_editing = Memo::new(move |_| {
+        active_conv_id.get().is_some_and(|cid| {
+            state
+                .rename_flow
+                .is_editing(RenameSurface::StageHeader, cid)
+        })
+    });
+
+    let is_busy = Memo::new(move |_| {
+        active_conv_id.get().is_some_and(|cid| {
+            ctx.deleting_conversation_ids.with(|ids| ids.contains(&cid))
+                || ctx.transferring_conversation_id.get() == Some(cid)
+                || title_ctx
+                    .renaming_conversation_ids
+                    .with(|ids| ids.contains(&cid))
+                || title_ctx
+                    .regenerating_title_ids
+                    .with(|ids| ids.contains(&cid))
+        })
+    });
+
+    let focus_input = Effect::new(move |_| {
+        if is_editing.get() && input_ref.get().is_some() {
+            request_animation_frame(move || {
+                focus_and_select_input(&input_ref, "stage header rename");
+            });
+        }
+    });
+    let focus_trigger = Effect::new(move |_| {
+        if let Some(cid) = active_conv_id.get()
+            && state.rename_flow.restore_focus_target() == Some((RenameSurface::StageHeader, cid))
+            && !is_editing.get()
+        {
+            let has_desktop = desktop_rename_trigger_ref.get().is_some();
+            let has_mobile = mobile_rename_trigger_ref.get().is_some();
+            if has_desktop || has_mobile {
+                request_animation_frame(move || {
+                    focus_html_element(
+                        &desktop_rename_trigger_ref,
+                        true,
+                        "desktop stage rename trigger",
+                    );
+                    focus_html_element(
+                        &mobile_rename_trigger_ref,
+                        true,
+                        "mobile stage rename trigger",
+                    );
+                    state
+                        .rename_flow
+                        .clear_restore_focus(RenameSurface::StageHeader, cid);
+                });
+            }
+        }
+    });
+    on_cleanup(move || {
+        focus_input.stop();
+        focus_trigger.stop();
+    });
+
+    let start_edit = move || {
+        if is_busy.get_untracked() {
+            return;
+        }
+        let Some(cid) = active_conv_id.get_untracked() else {
+            return;
+        };
+        actions.on_dismiss_stage_popovers.run(());
+        state.delete_flow.clear_confirm_without_focus();
+        state.rename_flow.start(
+            RenameSurface::StageHeader,
+            cid,
+            active_title.get_untracked(),
+        );
+    };
+
+    let submit_commit = move |outcome: Option<RenameCommit>| match outcome {
+        Some(RenameCommit::Submit {
+            conversation_id,
+            title,
+        }) => title_ctx.on_rename.run((conversation_id, title)),
+        Some(RenameCommit::Invalid(rejection)) => {
+            actions
+                .show_toast
+                .run((format_title_rejection(rejection), true));
+        }
+        Some(RenameCommit::Unchanged) | None => {}
+    };
+
+    view! {
+        <div class="inline-flex items-center gap-[7px] min-w-0 flex-1 text-[12.5px] text-text-muted">
+            <Show
+                when=move || is_editing.get()
+                fallback=move || {
+                    view! {
+                        <div class="hidden md:inline-flex items-center gap-[7px] min-w-0 flex-1">
+                            <span
+                                class="font-semibold text-text-strong truncate cursor-text"
+                                title=move || {
+                                    active_conv_id
+                                        .get()
+                                        .map(|_| "Double-click to rename")
+                                        .unwrap_or_default()
+                                }
+                                on:dblclick=move |_| start_edit()
+                            >
+                                {move || active_title.get()}
+                            </span>
+                            <Show when=move || active_conv_id.with(Option::is_some)>
+                                <button
+                                    node_ref=desktop_rename_trigger_ref
+                                    type="button"
+                                    class="w-[22px] h-[22px] rounded-[6px] grid place-items-center text-text-faint hover:bg-hover hover:text-text-strong flex-none transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                    aria-label="Rename chat"
+                                    title="Rename chat"
+                                    disabled=move || is_busy.get()
+                                    on:click=move |_| start_edit()
+                                >
+                                    <IconPencil class="!w-3 !h-3" />
+                                </button>
+                            </Show>
+                            {move || {
+                                active_fork_parent.get().map(|parent_id| {
+                                    view! {
+                                        <span class="h-[19px] px-1.5 rounded-[5px] bg-hover font-mono text-[11px] text-text-muted inline-flex items-center gap-1 flex-none">
+                                            <IconGitFork class="!w-3 !h-3" />
+                                            <span>{format!("#{parent_id}")}</span>
+                                        </span>
+                                    }
+                                })
+                            }}
+                        </div>
+
+                        <div class="inline-flex md:hidden items-center gap-1.5 min-w-0 flex-1">
+                            <button
+                                node_ref=state.mobile_trigger_ref
+                                type="button"
+                                class="inline-flex h-[38px] px-[11px] rounded-[10px] bg-dock-fill shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong)] items-center gap-2 min-w-0 flex-1 text-[13px] font-semibold text-text-strong cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                                aria-expanded=move || if state.mobile_drawer_open.get() { "true" } else { "false" }
+                                aria-label="Open chats"
+                                on:click=move |_| {
+                                    ctx.schedules.open.set(false);
+                                    confirm_vm_open.set(false);
+                                    ctx.composer_popover.set(ComposerPopover::None);
+                                    state.mobile_drawer_open.update(|open| *open = !*open);
+                                }
+                            >
+                                <IconMessageSquare class="!w-[14px] !h-[14px] text-text-muted flex-none" />
+                                <span class="truncate">{move || active_title.get()}</span>
+                                <Show when=move || has_unread.get()>
+                                    <span class="w-1.5 h-1.5 rounded-full bg-info flex-none" aria-hidden="true"></span>
+                                </Show>
+                                <IconChevronDown class="!w-[13px] !h-[13px] text-text-muted ml-auto flex-none" />
+                            </button>
+                            <Show when=move || active_conv_id.with(Option::is_some)>
+                                <button
+                                    node_ref=mobile_rename_trigger_ref
+                                    type="button"
+                                    class="h-[38px] w-[38px] rounded-[8px] inline-flex items-center justify-center bg-surface/80 hover:bg-surface-hi text-text-muted hover:text-text-strong shadow-[inset_0_0_0_1px_var(--border)] flex-none transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                    aria-label="Rename chat"
+                                    title="Rename chat"
+                                    disabled=move || is_busy.get()
+                                    on:click=move |_| start_edit()
+                                >
+                                    <IconPencil class="!w-3.5 !h-3.5" />
+                                </button>
+                            </Show>
+                        </div>
+                    }
+                }
+            >
+                <div class="inline-flex items-center gap-1 min-w-0 flex-1 md:max-w-[440px]">
+                    <input
+                        node_ref=input_ref
+                        type="text"
+                        aria-label="Chat title"
+                        class="flex-1 min-w-0 h-[26px] max-md:h-[38px] px-2 rounded-[7px] bg-surface shadow-[inset_0_0_0_1px_var(--focus)] text-[12.5px] max-md:text-[13px] font-semibold text-text-strong outline-none"
+                        prop:value=move || state.rename_flow.draft_value()
+                        on:input=move |event| {
+                            if let Some(target) = event
+                                .target()
+                                .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+                            {
+                                state.rename_flow.set_draft(target.value());
+                            }
+                        }
+                        on:keydown=move |event: KeyboardEvent| match event.key().as_str() {
+                            "Enter" => {
+                                event.prevent_default();
+                                event.stop_propagation();
+                                submit_commit(state.rename_flow.commit_and_restore_focus());
+                            }
+                            "Escape" => {
+                                event.prevent_default();
+                                event.stop_propagation();
+                                if state.rename_flow.cancel_and_restore_focus() {
+                                    event.prevent_default();
+                                }
+                            }
+                            _ => {}
+                        }
+                        on:blur=move |_| {
+                            submit_commit(state.rename_flow.commit_on_blur());
+                        }
+                    />
+                    <button
+                        type="button"
+                        class="w-[24px] h-[24px] max-md:w-[38px] max-md:h-[38px] rounded-[6px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong flex-none transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                        aria-label="Save chat title"
+                        title="Save title"
+                        on:mousedown=move |event: MouseEvent| event.prevent_default()
+                        on:click=move |_| {
+                            submit_commit(state.rename_flow.commit_and_restore_focus());
+                        }
+                    >
+                        <IconCheck class="!w-3.5 !h-3.5" />
+                    </button>
+                    <button
+                        type="button"
+                        class="w-[24px] h-[24px] max-md:w-[38px] max-md:h-[38px] rounded-[6px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong flex-none transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                        aria-label="Cancel rename"
+                        title="Cancel"
+                        on:mousedown=move |event: MouseEvent| event.prevent_default()
+                        on:click=move |_| {
+                            if state.rename_flow.cancel_and_restore_focus() {
+                                actions.on_dismiss_stage_popovers.run(());
+                            }
+                        }
+                    >
+                        <IconClose class="!w-3.5 !h-3.5" />
+                    </button>
+                </div>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn RegenerateTitleButton(
+    ctx: RailbarCtx,
+    state: RailbarState,
+    active_conv_id: Memo<Option<i64>>,
+) -> impl IntoView {
+    let title_ctx = ctx.title();
+    let actions = ctx.actions();
+    let is_visible = Memo::new(move |_| {
+        active_conv_id.with(Option::is_some) && title_ctx.has_active_messages.get()
+    });
+
+    let is_regenerating = Memo::new(move |_| {
+        active_conv_id.get().is_some_and(|cid| {
+            title_ctx
+                .regenerating_title_ids
+                .with(|ids| ids.contains(&cid))
+        })
+    });
+
+    let is_disabled = Memo::new(move |_| {
+        active_conv_id.get().is_some_and(|cid| {
+            ctx.deleting_conversation_ids.with(|ids| ids.contains(&cid))
+                || ctx.transferring_conversation_id.get() == Some(cid)
+                || title_ctx
+                    .renaming_conversation_ids
+                    .with(|ids| ids.contains(&cid))
+        })
+    });
+
+    view! {
+        <Show when=move || is_visible.get()>
+            <button
+                type="button"
+                aria-label="Regenerate chat title"
+                aria-disabled=move || if is_regenerating.get() { "true" } else { "false" }
+                aria-busy=move || if is_regenerating.get() { "true" } else { "false" }
+                title=move || {
+                    if is_regenerating.get() {
+                        "Generating title…"
+                    } else {
+                        "Regenerate title"
+                    }
+                }
+                class="h-7 w-7 max-md:h-[38px] max-md:w-[38px] rounded-[8px] inline-flex items-center justify-center cursor-pointer transition-colors flex-none focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50 disabled:cursor-default aria-[disabled=true]:opacity-50 aria-[disabled=true]:cursor-default bg-surface/80 hover:bg-surface-hi text-text-muted hover:text-text-strong shadow-[inset_0_0_0_1px_var(--border)]"
+                disabled=move || is_disabled.get()
+                on:mousedown=move |event: MouseEvent| {
+                    if state.rename_flow.active_conversation_id().is_some() {
+                        event.prevent_default();
+                    }
+                }
+                on:click=move |_| {
+                    if is_regenerating.get_untracked() || is_disabled.get_untracked() {
+                        return;
+                    }
+                    state.rename_flow.clear();
+                    state.close_mobile_drawer(false);
+                    actions.on_dismiss_stage_popovers.run(());
+                    if let Some(cid) = active_conv_id.get_untracked() {
+                        title_ctx.on_regenerate_title.run(cid);
+                    }
+                }
+            >
+                <Show
+                    when=move || is_regenerating.get()
+                    fallback=|| view! { <IconSparkles class="!w-3.5 !h-3.5" /> }
+                >
+                    <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" />
+                </Show>
+            </button>
+        </Show>
     }
 }
 
@@ -167,7 +481,9 @@ fn BoardNotificationsToggle(
                     confirm_vm_open.set(false);
                     ctx.composer_popover.set(ComposerPopover::None);
                     if let Some((cid, enabled)) = active_state.get_untracked() {
-                        ctx.on_toggle_board_notifications.run((cid, !enabled));
+                        ctx.actions()
+                            .on_toggle_board_notifications
+                            .run((cid, !enabled));
                     }
                 }
             >

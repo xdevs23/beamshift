@@ -211,7 +211,7 @@ fn resolve_default_harness_config(
     }
 }
 
-pub(super) fn resolve_project_git_dir(project: &Project) -> Option<PathBuf> {
+pub(crate) fn resolve_project_git_dir(project: &Project) -> Option<PathBuf> {
     if let Some(managed) = project.managed_git_dir()
         && managed.is_dir()
     {
@@ -221,7 +221,7 @@ pub(super) fn resolve_project_git_dir(project: &Project) -> Option<PathBuf> {
     dot_git.is_dir().then_some(dot_git)
 }
 
-pub(super) fn resolve_project_dir(
+pub(crate) fn resolve_project_dir(
     project: &Project,
     primary_worktree: Option<&ProjectWorktree>,
 ) -> Option<ProjectMountDir> {

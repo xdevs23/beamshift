@@ -16,6 +16,7 @@ use crate::mcp::CodexThreadConfig;
 
 pub(crate) const APPROVAL_POLICY_NEVER: &str = "never";
 pub(crate) const SANDBOX_MODE_DANGER_FULL_ACCESS: &str = "danger-full-access";
+pub(crate) const SANDBOX_MODE_READ_ONLY: &str = "read-only";
 pub(crate) const SANDBOX_POLICY_DANGER_FULL_ACCESS: &str = "dangerFullAccess";
 pub(crate) const SANDBOX_POLICY_READ_ONLY: &str = "readOnly";
 pub(crate) const REASONING_SUMMARY_AUTO: &str = "auto";
@@ -313,6 +314,25 @@ pub(crate) fn spawn_codex_app_server(
     ChildProcess::spawn("codex", configured, "codex")
 }
 
+pub(crate) fn build_developer_instructions(spec: &SessionStartSpec) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(append) = spec
+        .system_prompt_append
+        .as_deref()
+        .and_then(non_empty_trimmed)
+    {
+        parts.push(append);
+    }
+    if spec.disable_tools {
+        parts.push("Do not call any tools or run commands.".to_owned());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
 pub(crate) async fn initialize_app_server(
     child: &mut ChildProcess,
     request_id: u64,
@@ -347,10 +367,12 @@ pub(crate) async fn open_initial_thread(
 
     let request_id = 2_u64;
     let model = non_empty_trimmed(&spec.model);
-    let developer_instructions = spec
-        .system_prompt_append
-        .as_deref()
-        .and_then(non_empty_trimmed);
+    let developer_instructions = build_developer_instructions(spec);
+    let sandbox = if spec.disable_tools {
+        SANDBOX_MODE_READ_ONLY
+    } else {
+        SANDBOX_MODE_DANGER_FULL_ACCESS
+    };
 
     if let Some(thread_id) = spec
         .resume_session_id
@@ -366,7 +388,7 @@ pub(crate) async fn open_initial_thread(
                 cwd: spec.cwd.clone(),
                 model,
                 approval_policy: APPROVAL_POLICY_NEVER,
-                sandbox: SANDBOX_MODE_DANGER_FULL_ACCESS,
+                sandbox,
                 developer_instructions,
                 config,
             },
@@ -379,7 +401,7 @@ pub(crate) async fn open_initial_thread(
                 cwd: spec.cwd.clone(),
                 model,
                 approval_policy: APPROVAL_POLICY_NEVER,
-                sandbox: SANDBOX_MODE_DANGER_FULL_ACCESS,
+                sandbox,
                 developer_instructions,
                 config,
             },

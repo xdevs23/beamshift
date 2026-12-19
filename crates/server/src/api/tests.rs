@@ -58,6 +58,7 @@ use crate::opening_tabs::OpeningTabs;
 use crate::routes::ServerContext;
 use crate::scratch_cleanup::ScratchCleanup;
 use crate::subagent_manager::{SubagentManager, SubagentManagerConfig};
+use crate::title_generator::{AgentdTitleDeriver, TitleGenerator, TitleGeneratorConfig};
 use crate::vm_files::VmFileBroker;
 
 #[derive(Debug)]
@@ -518,6 +519,18 @@ impl StopVmRouteFixture {
         let manager = build_manager_test_stack(
             &dir.path, &store, &harnesses, &bus, &agentd, &mcp_auth, &shutdown,
         );
+        let title_generator = TitleGenerator::new(TitleGeneratorConfig {
+            store: Arc::clone(&store),
+            harnesses: Arc::clone(&harnesses),
+            bus: Arc::clone(&bus),
+            deriver: Arc::new(AgentdTitleDeriver::new(
+                Arc::clone(&store),
+                Arc::clone(&agentd),
+                Arc::clone(&manager.manager_vms),
+                Arc::clone(&manager.manager_runner),
+            )),
+            shutdown: shutdown.clone(),
+        });
         let context = Arc::new(ServerContext {
             data_dir: dir.path.clone(),
             store: Arc::clone(&store),
@@ -538,6 +551,7 @@ impl StopVmRouteFixture {
             manager_vms: manager.manager_vms,
             manager_runner: manager.manager_runner,
             subagents: manager.subagents,
+            title_generator,
             vm_files: Arc::new(VmFileBroker::new()),
             file_shares: Arc::new(FileShareBroker::new()),
             dashboard: Arc::new(DashboardHub::new()),

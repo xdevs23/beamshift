@@ -2,6 +2,11 @@
 
 use std::fmt;
 
+pub use beamshift_contracts::{
+    MAX_CONVERSATION_TITLE_CHARS, TitleRejection, normalize_auto_conversation_title,
+    normalize_manual_conversation_title,
+};
+
 use crate::HarnessId;
 use crate::attachment::StoredAttachment;
 use crate::schedule::ScheduleId;
@@ -127,6 +132,30 @@ pub struct StoredConversationConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TitleSource {
+    Auto,
+    Manual,
+}
+
+impl TitleSource {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Manual];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+impl fmt::Display for TitleSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockKind {
     Text,
     Attachment,
@@ -146,6 +175,7 @@ pub enum BlockKind {
     ScheduledWake,
     BoardNotification,
     SubagentNotification,
+    Title,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -185,7 +215,8 @@ impl StreamableBlockKind {
             | BlockKind::ConversationConfig
             | BlockKind::ScheduledWake
             | BlockKind::BoardNotification
-            | BlockKind::SubagentNotification => None,
+            | BlockKind::SubagentNotification
+            | BlockKind::Title => None,
         }
     }
 }
@@ -280,6 +311,11 @@ pub enum BlockPayload<R = BlockId> {
         summary: String,
         notified_at: i64,
     },
+    Title {
+        title: String,
+        source: TitleSource,
+        source_block_id: Option<R>,
+    },
 }
 
 impl<R> BlockPayload<R> {
@@ -304,6 +340,7 @@ impl<R> BlockPayload<R> {
             Self::ScheduledWake { .. } => BlockKind::ScheduledWake,
             Self::BoardNotification { .. } => BlockKind::BoardNotification,
             Self::SubagentNotification { .. } => BlockKind::SubagentNotification,
+            Self::Title { .. } => BlockKind::Title,
         }
     }
 
@@ -403,12 +440,12 @@ impl<R> BlockPayload<R> {
                 summary,
                 notified_at,
             },
-            other => try_map_tool_and_approval_refs(other, resolve)?,
+            other => try_map_linked_refs(other, resolve)?,
         })
     }
 }
 
-fn try_map_tool_and_approval_refs<R, T, E>(
+fn try_map_linked_refs<R, T, E>(
     payload: BlockPayload<R>,
     mut resolve: impl FnMut(R) -> Result<T, E>,
 ) -> Result<BlockPayload<T>, E> {
@@ -464,6 +501,15 @@ fn try_map_tool_and_approval_refs<R, T, E>(
             system_reason,
             auto,
         },
+        BlockPayload::Title {
+            title,
+            source,
+            source_block_id,
+        } => BlockPayload::Title {
+            title,
+            source,
+            source_block_id: source_block_id.map(&mut resolve).transpose()?,
+        },
         other => other.try_map_refs(resolve)?,
     })
 }
@@ -496,6 +542,18 @@ impl NewBlock {
         Self {
             frontend_visible: false,
             payload,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TitleSource;
+
+    #[test]
+    fn title_source_formats_closed_set() {
+        for source in TitleSource::ALL {
+            assert_eq!(source.to_string(), source.as_str());
         }
     }
 }

@@ -1951,6 +1951,7 @@ mod tests {
             system_prompt_append: None,
             mcp_config_path: None,
             disable_subagents: true,
+            disable_tools: false,
         })
     }
 

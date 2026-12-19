@@ -95,10 +95,14 @@ struct FrontierReading {
 }
 
 fn read_frontier(conversation: &Conversation, blocks: &[Block]) -> FrontierReading {
-    let tail_id = blocks.last().map_or(0, |block| block.id.as_i64());
+    let pending_after_cursor = blocks.iter().any(|block| {
+        block.id.as_i64() > conversation.last_processed_block_id
+            && (!block.frontier_transparent()
+                || matches!(block.payload, BlockPayload::QueuedUserMessage { .. }))
+    });
     let pending_system = redispatch_from_tail(blocks).is_some();
     FrontierReading {
-        settled: conversation.last_processed_block_id == tail_id && !pending_system,
+        settled: !pending_after_cursor && !pending_system,
         awaiting: frontier_awaiting(conversation, blocks),
     }
 }

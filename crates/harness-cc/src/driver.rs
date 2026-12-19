@@ -487,20 +487,31 @@ fn spawn_claude_live(
         args.push("--effort".to_owned());
         args.push(effort.to_owned());
     }
-    if let Some(mcp_path) = resolve_mcp_config_path(
+    if spec.disable_tools {
+        args.push("--tools".to_owned());
+        args.push(String::new());
+        args.push("--strict-mcp-config".to_owned());
+    } else if let Some(mcp_path) = resolve_mcp_config_path(
         spec.mcp_config_path.as_deref(),
         CC_DESCRIPTOR.mcp_config_env_var,
     ) {
         args.push("--mcp-config".to_owned());
         args.push(mcp_path);
     }
+    let mut prompt_parts = Vec::new();
     if let Some(append) = &spec.system_prompt_append
         && !append.trim().is_empty()
     {
-        args.push("--append-system-prompt".to_owned());
-        args.push(append.clone());
+        prompt_parts.push(append.trim().to_owned());
     }
-    if spec.disable_subagents {
+    if spec.disable_tools {
+        prompt_parts.push("Do not call any tools or run commands.".to_owned());
+    }
+    if !prompt_parts.is_empty() {
+        args.push("--append-system-prompt".to_owned());
+        args.push(prompt_parts.join("\n\n"));
+    }
+    if spec.disable_subagents && !spec.disable_tools {
         args.push("--disallowedTools".to_owned());
         args.push("Agent".to_owned());
         args.push("Task".to_owned());

@@ -10,7 +10,9 @@ mod session;
 
 pub(crate) use liveness::BackgroundWorkFuture;
 pub use liveness::{BackgroundWorkController, WakeEligibility, WakeEligibilityError};
-pub(crate) use prompt::format_subagent_notification;
+pub(crate) use prompt::{
+    format_subagent_notification, resolve_project_dir, resolve_project_git_dir,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -62,10 +64,11 @@ use error::ManagerRunnerError;
 use events::CANCELLED_TOOL_ERROR;
 use prompt::{
     ResolvedTurnConfig, TrailingUserPrompt, build_turn_attachments, build_turn_prompt_for_mode,
-    extract_trailing_user_prompt, resolve_project_dir, resolve_project_git_dir,
-    resolve_turn_config, should_use_resume_continuation,
+    extract_trailing_user_prompt, resolve_turn_config, should_use_resume_continuation,
 };
-use session::{PeerSessionOptions, PreparedPeerSession, native_fork_source};
+use session::{
+    PeerSessionOptions, PreparedPeerSession, last_substantive_block_id, native_fork_source,
+};
 
 const RESTART_INTERRUPTED_TOOL_ERROR: &str = "Interrupted by server restart.";
 const PANICKED_TURN_ERROR: &str = "Manager turn terminated unexpectedly.";
@@ -1491,7 +1494,7 @@ impl ManagerRunner {
                     let parent_blocks = store
                         .list_blocks(parent_id)
                         .map_err(|source| ManagerRunnerError::LoadParentBlocks { source })?;
-                    let last_id = parent_blocks.last().map(|block| block.id);
+                    let last_id = last_substantive_block_id(&parent_blocks);
                     (session, last_id)
                 }
                 None => (None, None),

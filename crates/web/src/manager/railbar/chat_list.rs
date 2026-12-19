@@ -1,32 +1,43 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashSet;
+
 use beamshift_contracts::ManagerConversationDto;
-use leptos::html::Button;
+use leptos::html::{Button, Input};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{Element, KeyboardEvent, MouseEvent};
+use web_sys::{HtmlInputElement, KeyboardEvent, MouseEvent};
 
-use crate::icons::{IconArrowUpRight, IconLoaderCircle, IconTrash};
+use crate::icons::{
+    IconArrowUpRight, IconCheck, IconClose, IconLoaderCircle, IconPencil, IconTrash,
+};
 use crate::manager::railbar::delete_flow::RailbarDeleteController;
-use crate::manager::railbar::focus_html_element;
+use crate::manager::railbar::rename_flow::{
+    RailbarRenameController, RenameCommit, RenameSurface, format_title_rejection,
+};
 use crate::manager::railbar::tree::{
     GroupedTree, LocalCalendarBounds, TreeEntry, conversation_preview, conversation_timestamp_ms,
     conversation_title, format_chat_age,
 };
+use crate::manager::railbar::{focus_and_select_input, focus_html_element};
 
 #[derive(Clone, Copy)]
 pub(super) struct ChatListProps {
     pub(super) grouped_tree: Memo<Vec<GroupedTree>>,
     pub(super) active_conversation_id: Memo<Option<i64>>,
     pub(super) transferring_conversation_id: Memo<Option<i64>>,
+    pub(super) renaming_conversation_ids: Memo<HashSet<i64>>,
     pub(super) any_busy: Memo<bool>,
     pub(super) calendar_bounds: ReadSignal<Option<LocalCalendarBounds>>,
     pub(super) delete_flow: RailbarDeleteController,
+    pub(super) rename_flow: RailbarRenameController,
     pub(super) is_mobile: bool,
     pub(super) mobile_edit_mode: RwSignal<bool>,
     pub(super) on_select: Callback<i64>,
+    pub(super) on_rename: Callback<(i64, String)>,
     pub(super) on_transfer: Callback<i64>,
     pub(super) on_confirm_delete: Callback<i64>,
+    pub(super) show_toast: Callback<(String, bool)>,
 }
 
 #[component]
@@ -82,6 +93,8 @@ pub(super) fn ChatListView(props: ChatListProps) -> impl IntoView {
 fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl IntoView {
     let delete_trigger_ref = NodeRef::<Button>::new();
     let confirm_delete_ref = NodeRef::<Button>::new();
+    let rename_trigger_ref = NodeRef::<Button>::new();
+    let rename_input_ref = NodeRef::<Input>::new();
     let restoring_focus = RwSignal::new(false);
 
     let current_entry = Memo::new(move |_| {
@@ -100,6 +113,16 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
 
     let is_active = Memo::new(move |_| props.active_conversation_id.get() == Some(conv_id));
     let is_confirming = Memo::new(move |_| props.delete_flow.confirming_id.get() == Some(conv_id));
+    let is_renaming = Memo::new(move |_| {
+        props
+            .rename_flow
+            .is_editing(RenameSurface::RailbarRow, conv_id)
+    });
+    let is_saving_rename = Memo::new(move |_| {
+        props
+            .renaming_conversation_ids
+            .with(|ids| ids.contains(&conv_id))
+    });
     let is_transferring =
         Memo::new(move |_| props.transferring_conversation_id.get() == Some(conv_id));
     let is_unread = Memo::new(move |_| current_entry.with(|entry| entry.is_unread));
@@ -109,6 +132,13 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
         if is_confirming.get() && confirm_delete_ref.get().is_some() {
             request_animation_frame(move || {
                 focus_html_element(&confirm_delete_ref, true, "confirm delete");
+            });
+        }
+    });
+    let focus_rename_input = Effect::new(move |_| {
+        if is_renaming.get() && rename_input_ref.get().is_some() {
+            request_animation_frame(move || {
+                focus_and_select_input(&rename_input_ref, "railbar row rename");
             });
         }
     });
@@ -127,9 +157,28 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
             });
         }
     });
+    let focus_rename_trigger = Effect::new(move |_| {
+        if props.rename_flow.restore_focus_target() == Some((RenameSurface::RailbarRow, conv_id))
+            && !is_renaming.get()
+            && rename_trigger_ref.get().is_some()
+        {
+            restoring_focus.set(true);
+            request_animation_frame(move || {
+                focus_html_element(&rename_trigger_ref, true, "rename trigger");
+                if !restoring_focus.is_disposed() {
+                    restoring_focus.set(false);
+                }
+                props
+                    .rename_flow
+                    .clear_restore_focus(RenameSurface::RailbarRow, conv_id);
+            });
+        }
+    });
     on_cleanup(move || {
         focus_confirm.stop();
+        focus_rename_input.stop();
         focus_delete_trigger.stop();
+        focus_rename_trigger.stop();
     });
 
     let age_label = Memo::new(move |_| {
@@ -151,10 +200,10 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
         } else {
             ""
         };
-        let cursor_cls = if props.any_busy.get() {
-            "cursor-default opacity-75"
+        let busy_cls = if props.any_busy.get() {
+            "opacity-75"
         } else {
-            "cursor-pointer"
+            ""
         };
         let pad_cls = if props.is_mobile {
             "min-h-[50px] px-2.5 py-2"
@@ -162,7 +211,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
             "min-h-[46px] px-2 py-1.5"
         };
         let base = format!(
-            "pm-chat-row relative flex-1 min-w-0 {pad_cls} my-[1px] rounded-[9px] flex items-center gap-2 text-left transition-[background-color,box-shadow] duration-[120ms] {cursor_cls} focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-[-2px]"
+            "pm-chat-row relative flex-1 min-w-0 {pad_cls} my-[1px] rounded-[9px] flex items-center gap-2 text-left transition-[background-color,box-shadow] duration-[120ms] {busy_cls}"
         );
         let state_cls = if is_confirming.get() {
             "bg-danger-bg shadow-[inset_0_0_0_1px_var(--danger-ring)]"
@@ -196,31 +245,28 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
         "w-[26px] h-[26px]"
     };
 
-    let on_row_click = move |_| {
-        if is_confirming.get_untracked() || props.any_busy.get_untracked() {
+    let submit_rename = move |outcome: Option<RenameCommit>| match outcome {
+        Some(RenameCommit::Submit {
+            conversation_id,
+            title,
+        }) => props.on_rename.run((conversation_id, title)),
+        Some(RenameCommit::Invalid(rejection)) => {
+            props
+                .show_toast
+                .run((format_title_rejection(rejection), true));
+        }
+        Some(RenameCommit::Unchanged) | None => {}
+    };
+
+    let on_select_click = move |_| {
+        if is_confirming.get_untracked()
+            || is_renaming.get_untracked()
+            || props.any_busy.get_untracked()
+        {
             return;
         }
         props.delete_flow.clear_confirm_without_focus();
         props.on_select.run(conv_id);
-    };
-
-    let on_row_keydown = move |event: KeyboardEvent| {
-        let key = event.key();
-        if key != "Enter" && key != " " {
-            return;
-        }
-        if event
-            .target()
-            .and_then(|t| t.dyn_into::<Element>().ok())
-            .is_some_and(|el| el.closest("button").ok().flatten().is_some())
-        {
-            return;
-        }
-        event.prevent_default();
-        if !is_confirming.get_untracked() && !props.any_busy.get_untracked() {
-            props.delete_flow.clear_confirm_without_focus();
-            props.on_select.run(conv_id);
-        }
     };
 
     view! {
@@ -238,135 +284,241 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                     }
                 })
             }}
-            <div
-                class=row_cls
-                tabindex="0"
-                role="button"
-                aria-current=move || if is_active.get() { "true" } else { "false" }
-                aria-disabled=move || if props.any_busy.get() { "true" } else { "false" }
-                on:click=on_row_click
-                on:keydown=on_row_keydown
-            >
-                <div class="flex-1 min-w-0 flex flex-col gap-[1px]">
-                    <div class="flex items-center gap-1.5 min-w-0">
-                        <span class=name_cls>
-                            {move || {
-                                current_entry
-                                    .with(|entry| conversation_title(&entry.conversation).into_owned())
-                            }}
-                        </span>
-                    </div>
-                    <span class=preview_cls>
-                        {move || {
-                            if is_confirming.get() {
-                                String::from("Delete this chat?")
-                            } else {
-                                current_entry.with(|entry| {
-                                    conversation_preview(&entry.conversation).to_owned()
-                                })
-                            }
-                        }}
-                    </span>
-                </div>
-
+            <div class=row_cls>
                 <Show
-                    when=move || is_confirming.get()
+                    when=move || is_renaming.get()
                     fallback=move || {
                         view! {
-                            <span class="pm-chat-meta inline-flex items-center gap-[5px] flex-none text-[11.5px] text-text-faint tabular-nums">
-                                <Show
-                                    when=move || is_running.get()
-                                    fallback=move || {
-                                        view! {
-                                            <Show when=move || is_unread.get()>
-                                                <span
-                                                    class="w-1.5 h-1.5 rounded-full bg-info flex-none"
-                                                    aria-label="Unread"
-                                                ></span>
-                                            </Show>
-                                            <span>{move || age_label.get()}</span>
-                                        }
-                                    }
-                                >
-                                    <span class="inline-flex text-live" aria-label="Running">
-                                        <IconLoaderCircle class="!w-[13px] !h-[13px] animate-spin" />
+                            <button
+                                type="button"
+                                class="flex-1 min-w-0 flex flex-col gap-[1px] text-left cursor-pointer disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus rounded-[6px]"
+                                aria-current=move || if is_active.get() { "true" } else { "false" }
+                                disabled=move || props.any_busy.get() || is_confirming.get()
+                                on:click=on_select_click
+                            >
+                                <span class="flex items-center gap-1.5 min-w-0 w-full">
+                                    <span class=name_cls>
+                                        {move || {
+                                            current_entry.with(|entry| {
+                                                conversation_title(&entry.conversation).into_owned()
+                                            })
+                                        }}
                                     </span>
-                                </Show>
-                            </span>
-
-                            <Show when=move || show_hover_actions.get()>
-                                <span class="pm-row-actions items-center gap-0.5 flex-none">
-                                    <button
-                                        type="button"
-                                        aria-haspopup="dialog"
-                                        class=format!(
-                                            "{action_btn_size} rounded-[7px] grid place-items-center text-text-muted hover:bg-dock-active hover:text-text-strong transition-colors duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
-                                        )
-                                        aria-label=format!("Move chat #{conv_id}")
-                                        title="Move or fork chat"
-                                        disabled=move || props.any_busy.get()
-                                        on:click=move |event: MouseEvent| {
-                                            event.stop_propagation();
-                                            props.delete_flow.clear_confirm_without_focus();
-                                            props.on_transfer.run(conv_id);
-                                        }
-                                    >
-                                        <Show
-                                            when=move || is_transferring.get()
-                                            fallback=|| view! { <IconArrowUpRight class="!w-[13px] !h-[13px]" /> }
-                                        >
-                                            <IconLoaderCircle class="!w-[13px] !h-[13px] animate-spin" />
-                                        </Show>
-                                    </button>
-                                    <button
-                                        node_ref=delete_trigger_ref
-                                        type="button"
-                                        class=format!(
-                                            "{action_btn_size} rounded-[7px] grid place-items-center text-text-muted hover:bg-danger-bg hover:text-danger-text transition-colors duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
-                                        )
-                                        aria-label=format!("Delete chat #{conv_id}")
-                                        title="Delete chat"
-                                        disabled=move || props.any_busy.get()
-                                        on:click=move |event: MouseEvent| {
-                                            event.stop_propagation();
-                                            props.delete_flow.request_confirm(conv_id);
-                                        }
-                                    >
-                                        <IconTrash class="!w-[13px] !h-[13px]" />
-                                    </button>
                                 </span>
-                            </Show>
+                                <span class=preview_cls>
+                                    {move || {
+                                        if is_confirming.get() {
+                                            String::from("Delete this chat?")
+                                        } else {
+                                            current_entry.with(|entry| {
+                                                conversation_preview(&entry.conversation).to_owned()
+                                            })
+                                        }
+                                    }}
+                                </span>
+                            </button>
                         }
                     }
                 >
-                    <div class="inline-flex items-center gap-1 flex-none">
+                    <div class="flex-1 min-w-0 flex items-center gap-1">
+                        <input
+                            node_ref=rename_input_ref
+                            type="text"
+                            aria-label=format!("Rename chat #{conv_id}")
+                            class="flex-1 min-w-0 h-[28px] px-2 rounded-[7px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--focus)] text-[12.5px] font-medium text-text-strong outline-none"
+                            prop:value=move || props.rename_flow.draft_value()
+                            on:input=move |event| {
+                                if let Some(target) = event
+                                    .target()
+                                    .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+                                {
+                                    props.rename_flow.set_draft(target.value());
+                                }
+                            }
+                            on:keydown=move |event: KeyboardEvent| match event.key().as_str() {
+                                "Enter" => {
+                                    event.prevent_default();
+                                    event.stop_propagation();
+                                    submit_rename(props.rename_flow.commit_and_restore_focus());
+                                }
+                                "Escape" => {
+                                    event.prevent_default();
+                                    event.stop_propagation();
+                                    if props.rename_flow.cancel_and_restore_focus() {
+                                        event.prevent_default();
+                                    }
+                                }
+                                _ => {}
+                            }
+                            on:blur=move |_| {
+                                submit_rename(props.rename_flow.commit_on_blur());
+                            }
+                        />
                         <button
-                            node_ref=confirm_delete_ref
                             type="button"
-                            class="h-[26px] px-2 rounded-[7px] bg-danger text-on-tile text-[11.8px] font-semibold whitespace-nowrap hover:opacity-90 transition-opacity duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
-                            aria-label=format!("Confirm delete chat #{conv_id}")
-                            disabled=move || props.any_busy.get()
+                            class=format!(
+                                "{action_btn_size} rounded-[7px] grid place-items-center text-text-muted hover:bg-dock-active hover:text-text-strong flex-none transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                            )
+                            aria-label=format!("Save title for chat #{conv_id}")
+                            title="Save title"
+                            on:mousedown=move |event: MouseEvent| event.prevent_default()
                             on:click=move |event: MouseEvent| {
                                 event.stop_propagation();
-                                props.on_confirm_delete.run(conv_id);
+                                submit_rename(props.rename_flow.commit_and_restore_focus());
                             }
                         >
-                            "Delete"
+                            <IconCheck class="!w-[13px] !h-[13px]" />
                         </button>
                         <button
                             type="button"
-                            class="h-[26px] px-2 rounded-[7px] bg-dock-hover hover:bg-dock-active text-text shadow-[inset_0_0_0_1px_var(--dock-border-strong)] text-[11.8px] font-semibold whitespace-nowrap transition-colors duration-[120ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
-                            aria-label="Cancel delete"
+                            class=format!(
+                                "{action_btn_size} rounded-[7px] grid place-items-center text-text-muted hover:bg-dock-active hover:text-text-strong flex-none transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                            )
+                            aria-label="Cancel rename"
+                            title="Cancel"
+                            on:mousedown=move |event: MouseEvent| event.prevent_default()
                             on:click=move |event: MouseEvent| {
                                 event.stop_propagation();
-                                if props.delete_flow.cancel_confirm() {
+                                if props.rename_flow.cancel_and_restore_focus() {
                                     event.prevent_default();
                                 }
                             }
                         >
-                            "Cancel"
+                            <IconClose class="!w-[13px] !h-[13px]" />
                         </button>
                     </div>
+                </Show>
+
+                <Show when=move || !is_renaming.get()>
+                    <Show
+                        when=move || is_confirming.get()
+                        fallback=move || {
+                            view! {
+                                <span class="pm-chat-meta inline-flex items-center gap-[5px] flex-none text-[11.5px] text-text-faint tabular-nums">
+                                    <Show
+                                        when=move || is_running.get()
+                                        fallback=move || {
+                                            view! {
+                                                <Show when=move || is_unread.get()>
+                                                    <span
+                                                        class="w-1.5 h-1.5 rounded-full bg-info flex-none"
+                                                        aria-label="Unread"
+                                                    ></span>
+                                                </Show>
+                                                <span>{move || age_label.get()}</span>
+                                            }
+                                        }
+                                    >
+                                        <span class="inline-flex text-live" aria-label="Running">
+                                            <IconLoaderCircle class="!w-[13px] !h-[13px] animate-spin" />
+                                        </span>
+                                    </Show>
+                                </span>
+
+                                <Show when=move || show_hover_actions.get()>
+                                    <span class="pm-row-actions items-center gap-0.5 flex-none">
+                                        <button
+                                            node_ref=rename_trigger_ref
+                                            type="button"
+                                            class=format!(
+                                                "{action_btn_size} rounded-[7px] grid place-items-center text-text-muted hover:bg-dock-active hover:text-text-strong transition-colors duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                            )
+                                            aria-label=format!("Rename chat #{conv_id}")
+                                            title="Rename chat"
+                                            disabled=move || props.any_busy.get() || is_saving_rename.get()
+                                            on:click=move |event: MouseEvent| {
+                                                event.stop_propagation();
+                                                props.delete_flow.clear_confirm_without_focus();
+                                                let current = current_entry.with_untracked(|entry| {
+                                                    conversation_title(&entry.conversation).into_owned()
+                                                });
+                                                props.rename_flow.start(
+                                                    RenameSurface::RailbarRow,
+                                                    conv_id,
+                                                    current,
+                                                );
+                                            }
+                                        >
+                                            <Show
+                                                when=move || is_saving_rename.get()
+                                                fallback=|| view! { <IconPencil class="!w-[13px] !h-[13px]" /> }
+                                            >
+                                                <IconLoaderCircle class="!w-[13px] !h-[13px] animate-spin" />
+                                            </Show>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            aria-haspopup="dialog"
+                                            class=format!(
+                                                "{action_btn_size} rounded-[7px] grid place-items-center text-text-muted hover:bg-dock-active hover:text-text-strong transition-colors duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                            )
+                                            aria-label=format!("Move chat #{conv_id}")
+                                            title="Move or fork chat"
+                                            disabled=move || props.any_busy.get()
+                                            on:click=move |event: MouseEvent| {
+                                                event.stop_propagation();
+                                                props.delete_flow.clear_confirm_without_focus();
+                                                props.on_transfer.run(conv_id);
+                                            }
+                                        >
+                                            <Show
+                                                when=move || is_transferring.get()
+                                                fallback=|| view! { <IconArrowUpRight class="!w-[13px] !h-[13px]" /> }
+                                            >
+                                                <IconLoaderCircle class="!w-[13px] !h-[13px] animate-spin" />
+                                            </Show>
+                                        </button>
+                                        <button
+                                            node_ref=delete_trigger_ref
+                                            type="button"
+                                            class=format!(
+                                                "{action_btn_size} rounded-[7px] grid place-items-center text-text-muted hover:bg-danger-bg hover:text-danger-text transition-colors duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                            )
+                                            aria-label=format!("Delete chat #{conv_id}")
+                                            title="Delete chat"
+                                            disabled=move || props.any_busy.get()
+                                            on:click=move |event: MouseEvent| {
+                                                event.stop_propagation();
+                                                props.rename_flow.clear();
+                                                props.delete_flow.request_confirm(conv_id);
+                                            }
+                                        >
+                                            <IconTrash class="!w-[13px] !h-[13px]" />
+                                        </button>
+                                    </span>
+                                </Show>
+                            }
+                        }
+                    >
+                        <div class="inline-flex items-center gap-1 flex-none">
+                            <button
+                                node_ref=confirm_delete_ref
+                                type="button"
+                                class="h-[26px] px-2 rounded-[7px] bg-danger text-on-tile text-[11.8px] font-semibold whitespace-nowrap hover:opacity-90 transition-opacity duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                aria-label=format!("Confirm delete chat #{conv_id}")
+                                disabled=move || props.any_busy.get()
+                                on:click=move |event: MouseEvent| {
+                                    event.stop_propagation();
+                                    props.on_confirm_delete.run(conv_id);
+                                }
+                            >
+                                "Delete"
+                            </button>
+                            <button
+                                type="button"
+                                class="h-[26px] px-2 rounded-[7px] bg-dock-hover hover:bg-dock-active text-text shadow-[inset_0_0_0_1px_var(--dock-border-strong)] text-[11.8px] font-semibold whitespace-nowrap transition-colors duration-[120ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                                aria-label="Cancel delete"
+                                on:click=move |event: MouseEvent| {
+                                    event.stop_propagation();
+                                    if props.delete_flow.cancel_confirm() {
+                                        event.prevent_default();
+                                    }
+                                }
+                            >
+                                "Cancel"
+                            </button>
+                        </div>
+                    </Show>
                 </Show>
             </div>
         </div>

@@ -11,11 +11,12 @@ mod tests;
 
 use beamshift_core::board_draft::PendingDraftRejectionRef;
 use beamshift_core::ledger::{
-    Block, BlockId, BoardNotificationAppendOutcome, BoardNotificationCursorUpdate, CasOutcome,
-    Conversation, ConversationId, ConversationKind, ConversationSummary, CursorAdvance,
-    DemotedQueuedMessage, ForkContinuation, LedgerStore, MovedConversation, NewBlock,
-    ObservedState, StandingGrant, StandingMode, StoredConversationConfig, StreamId,
-    StreamableBlockKind, StreamingDelta, StreamingTail,
+    Block, BlockId, BlockKind, BlockPayload, BlockRef, BoardNotificationAppendOutcome,
+    BoardNotificationCursorUpdate, CasOutcome, Conversation, ConversationId, ConversationKind,
+    ConversationSummary, CursorAdvance, DemotedQueuedMessage, ForkContinuation, LedgerStore,
+    MovedConversation, NewBlock, ObservedState, Role, StandingGrant, StandingMode,
+    StoredConversationConfig, StreamId, StreamableBlockKind, StreamingDelta, StreamingTail,
+    TitleSource, TitleWriteGuard, TitleWriteOutcome,
 };
 use beamshift_core::project::ProjectId;
 use beamshift_ledger::agency::{
@@ -143,6 +144,159 @@ impl LedgerStore for SqliteStore {
                  ORDER BY id ASC;",
                 [],
             )
+        })
+    }
+
+    fn list_untitled_conversations_ready_for_title(
+        &self,
+    ) -> Result<Vec<Conversation>, Self::Error> {
+        self.with_connection(|connection| {
+            query_conversation_list(
+                connection,
+                "list untitled conversations ready for title",
+                "SELECT conv.id, conv.project_id, conv.parent_id, conv.inherited_block_count,
+                        conv.last_processed_block_id, conv.created_at,
+                        conv.board_notifications_enabled, conv.board_notifications_cursor,
+                        conv.conversation_kind
+                 FROM conversations AS conv
+                 WHERE conv.conversation_kind = ?1
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM conversation_blocks AS cb
+                       JOIN block_title AS bt ON bt.block_id = cb.block_id
+                       WHERE cb.conversation_id = conv.id
+                   )
+                   AND EXISTS (
+                       SELECT 1
+                       FROM conversation_blocks AS cb
+                       JOIN blocks AS b ON b.id = cb.block_id
+                       JOIN block_text AS bt ON bt.block_id = cb.block_id
+                       WHERE cb.conversation_id = conv.id
+                         AND b.frontend_visible = 1
+                         AND bt.role = ?2
+                         AND length(trim(bt.content, char(9, 10, 13, 32))) > 0
+                   )
+                   AND EXISTS (
+                       SELECT 1
+                       FROM conversation_blocks AS cb
+                       JOIN blocks AS b ON b.id = cb.block_id
+                       JOIN block_text AS bt ON bt.block_id = cb.block_id
+                       WHERE cb.conversation_id = conv.id
+                         AND b.frontend_visible = 1
+                         AND bt.role = ?3
+                         AND length(trim(bt.content, char(9, 10, 13, 32))) > 0
+                   )
+                 ORDER BY conv.id ASC;",
+                params![
+                    ConversationKind::Manager.spelling(),
+                    Role::User.spelling(),
+                    Role::Assistant.spelling()
+                ],
+            )
+        })
+    }
+
+    fn append_title_block(
+        &self,
+        id: ConversationId,
+        expected_project_id: Option<&ProjectId>,
+        title: &str,
+        source: TitleSource,
+        source_block_id: Option<BlockId>,
+        guard: TitleWriteGuard,
+    ) -> Result<TitleWriteOutcome, Self::Error> {
+        let expected_project_id = expected_project_id.cloned();
+        let title = title.to_owned();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let Some(conversation) = query_conversation(tx, id)?.filter(|conv| {
+                conv.kind == ConversationKind::Manager
+                    && expected_project_id
+                        .as_ref()
+                        .is_none_or(|pid| conv.project_id == *pid)
+            }) else {
+                return Ok(TitleWriteOutcome::Missing);
+            };
+            match guard {
+                TitleWriteGuard::Unconditional => {}
+                TitleWriteGuard::OnlyIfUntitled => {
+                    let has_title: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(
+                                SELECT 1
+                                FROM conversation_blocks AS cb
+                                JOIN block_title AS bt ON bt.block_id = cb.block_id
+                                WHERE cb.conversation_id = ?1
+                            );",
+                            params![id.as_i64()],
+                            |row| row.get(0),
+                        )
+                        .map_err(|source| StoreError::Query {
+                            operation: "check existing conversation title",
+                            source,
+                        })?;
+                    if has_title {
+                        return Ok(TitleWriteOutcome::Superseded);
+                    }
+                }
+                TitleWriteGuard::IfLatestTitleEquals(expected_latest) => {
+                    let latest: Option<i64> = tx
+                        .query_row(
+                            "SELECT MAX(cb.block_id)
+                             FROM conversation_blocks AS cb
+                             JOIN block_title AS bt ON bt.block_id = cb.block_id
+                             WHERE cb.conversation_id = ?1;",
+                            params![id.as_i64()],
+                            |row| row.get(0),
+                        )
+                        .map_err(|source| StoreError::Query {
+                            operation: "read latest conversation title block id",
+                            source,
+                        })?;
+                    if latest.map(BlockId::new) != expected_latest {
+                        return Ok(TitleWriteOutcome::Superseded);
+                    }
+                }
+            }
+            let was_settled: bool = tx
+                .query_row(
+                    "SELECT NOT EXISTS(
+                        SELECT 1
+                        FROM conversation_blocks AS cb
+                        JOIN blocks AS b ON b.id = cb.block_id
+                        WHERE cb.conversation_id = ?1
+                          AND cb.block_id > ?2
+                          AND b.block_type <> ?3
+                    );",
+                    params![
+                        id.as_i64(),
+                        conversation.last_processed_block_id,
+                        BlockKind::Title.spelling()
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "check conversation settled before title append",
+                    source,
+                })?;
+            let block = NewBlock::hidden(BlockPayload::Title {
+                title,
+                source,
+                source_block_id: source_block_id.map(BlockRef::Stored),
+            });
+            let block_id = block_insert::insert_block(tx, id, &block, &[], now)?;
+            if was_settled {
+                let updated = execute(
+                    tx,
+                    "advance cursor across title block",
+                    "UPDATE conversations
+                     SET last_processed_block_id = ?2
+                     WHERE id = ?1 AND last_processed_block_id < ?2;",
+                    params![id.as_i64(), block_id.as_i64()],
+                )?;
+                verify_single_row("advance cursor across title block", updated)?;
+            }
+            Ok(TitleWriteOutcome::Written(block_id))
         })
     }
 

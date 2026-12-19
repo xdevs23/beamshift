@@ -5,6 +5,7 @@ mod delete_flow;
 mod dock;
 mod mobile_drawer;
 mod recency;
+mod rename_flow;
 mod slim_rail;
 mod stage_bar;
 mod state;
@@ -17,7 +18,7 @@ use std::collections::HashSet;
 use beamshift_contracts::ManagerConversationDto;
 use leptos::html::Input;
 use leptos::prelude::*;
-use web_sys::HtmlElement;
+use web_sys::{HtmlElement, HtmlInputElement};
 
 use crate::manager::composer::ComposerPopover;
 use crate::manager::railbar::chat_list::ChatListProps;
@@ -50,6 +51,38 @@ pub(in crate::manager) fn focus_html_element<E>(
     }
 }
 
+pub(in crate::manager) fn focus_and_select_input(node_ref: &NodeRef<Input>, label: &str) {
+    if let Some(el) = node_ref.try_get_untracked().flatten() {
+        let input: &HtmlInputElement = el.as_ref();
+        if let Err(err) = input.focus() {
+            web_sys::console::warn_2(&format!("{label} focus failed").into(), &err);
+        } else {
+            input.select();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RailbarTitleCtx {
+    pub(super) has_active_messages: Memo<bool>,
+    pub(super) renaming_conversation_ids: Memo<HashSet<i64>>,
+    pub(super) regenerating_title_ids: Memo<HashSet<i64>>,
+    pub(super) on_rename: Callback<(i64, String)>,
+    pub(super) on_regenerate_title: Callback<i64>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RailbarActions {
+    pub(super) on_select: Callback<i64>,
+    pub(super) on_new_chat: Callback<()>,
+    pub(super) on_toggle_board_notifications: Callback<(i64, bool)>,
+    pub(super) on_transfer: Callback<i64>,
+    pub(super) on_commit_delete: Callback<(String, i64)>,
+    pub(super) on_keepalive_delete: Callback<(String, i64)>,
+    pub(super) on_dismiss_stage_popovers: Callback<()>,
+    pub(super) show_toast: Callback<(String, bool)>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct RailbarCtx {
     pub(super) project_id: Memo<String>,
@@ -60,13 +93,18 @@ pub(super) struct RailbarCtx {
     pub(super) toggling_board_notifications_id: Memo<Option<i64>>,
     pub(super) deleting_conversation_ids: Memo<HashSet<i64>>,
     pub(super) transferring_conversation_id: Memo<Option<i64>>,
-    pub(super) on_select: Callback<i64>,
-    pub(super) on_new_chat: Callback<()>,
-    pub(super) on_toggle_board_notifications: Callback<(i64, bool)>,
-    pub(super) on_transfer: Callback<i64>,
-    pub(super) on_commit_delete: Callback<(String, i64)>,
-    pub(super) on_keepalive_delete: Callback<(String, i64)>,
-    pub(super) on_dismiss_stage_popovers: Callback<()>,
+    pub(super) title: StoredValue<RailbarTitleCtx>,
+    pub(super) actions: StoredValue<RailbarActions>,
+}
+
+impl RailbarCtx {
+    pub(super) fn title(self) -> RailbarTitleCtx {
+        self.title.get_value()
+    }
+
+    pub(super) fn actions(self) -> RailbarActions {
+        self.actions.get_value()
+    }
 }
 
 struct RailbarCallbacks {
@@ -94,28 +132,32 @@ fn build_railbar_callbacks(
     hidden_ids: Memo<HashSet<i64>>,
     active_conversation_id: Memo<Option<i64>>,
 ) -> RailbarCallbacks {
+    let actions = ctx.actions();
     let on_select = Callback::new(move |cid: i64| {
-        ctx.on_dismiss_stage_popovers.run(());
+        actions.on_dismiss_stage_popovers.run(());
         state.mark_read_and_republish(cid);
         state.close_mobile_drawer(false);
-        ctx.on_select.run(cid);
+        actions.on_select.run(cid);
     });
 
     let on_new_chat = Callback::new(move |()| {
-        ctx.on_dismiss_stage_popovers.run(());
+        actions.on_dismiss_stage_popovers.run(());
+        state.rename_flow.clear();
         state.delete_flow.clear_confirm_without_focus();
         state.close_mobile_drawer(false);
-        ctx.on_new_chat.run(());
+        actions.on_new_chat.run(());
         request_animation_frame(focus_composer_input);
     });
 
     let on_transfer = Callback::new(move |cid: i64| {
-        ctx.on_dismiss_stage_popovers.run(());
+        actions.on_dismiss_stage_popovers.run(());
+        state.rename_flow.clear();
         state.close_mobile_drawer(false);
-        ctx.on_transfer.run(cid);
+        actions.on_transfer.run(cid);
     });
 
     let on_confirm_delete = Callback::new(move |cid: i64| {
+        state.rename_flow.clear();
         let pid = ctx.project_id.get_untracked();
         let hidden = hidden_ids.get_untracked();
         let unread = state.unread_ids.get_untracked();
@@ -209,19 +251,24 @@ fn derive_railbar_view(ctx: RailbarCtx, state: RailbarState) -> RailbarDerivedVi
     });
 
     let callbacks = build_railbar_callbacks(ctx, state, hidden_ids, active_conversation_id);
+    let title_ctx = ctx.title();
 
     let desktop_list = ChatListProps {
         grouped_tree: filtered_grouped_tree,
         active_conversation_id,
         transferring_conversation_id: ctx.transferring_conversation_id,
+        renaming_conversation_ids: title_ctx.renaming_conversation_ids,
         any_busy,
         calendar_bounds: state.calendar_bounds.read_only(),
         delete_flow: state.delete_flow,
+        rename_flow: state.rename_flow,
         is_mobile: false,
         mobile_edit_mode: state.mobile_edit_mode,
         on_select: callbacks.select,
+        on_rename: title_ctx.on_rename,
         on_transfer: callbacks.transfer,
         on_confirm_delete: callbacks.confirm_delete,
+        show_toast: ctx.actions().show_toast,
     };
 
     let mobile_list = ChatListProps {
@@ -282,7 +329,7 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
             aria-label="Project Manager chats"
             on:click=move |event| {
                 event.stop_propagation();
-                ctx.on_dismiss_stage_popovers.run(());
+                ctx.actions().on_dismiss_stage_popovers.run(());
             }
         >
             <Show

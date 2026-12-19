@@ -61,6 +61,7 @@ use crate::scratch_cleanup::ScratchCleanup;
 use crate::subagent_api;
 use crate::subagent_manager::SubagentManager;
 use crate::term_ws;
+use crate::title_generator::TitleGenerator;
 use crate::vm_files::{self, VmFileBroker};
 use crate::voice_api;
 use crate::voice_ws;
@@ -87,6 +88,7 @@ pub struct ServerContext {
     pub manager_vms: Arc<ManagerVmPool>,
     pub manager_runner: Arc<ManagerRunner>,
     pub subagents: Arc<SubagentManager>,
+    pub title_generator: Arc<TitleGenerator>,
     pub vm_files: Arc<VmFileBroker>,
     pub file_shares: Arc<FileShareBroker>,
     pub dashboard: Arc<DashboardHub>,
@@ -425,6 +427,7 @@ fn manager_routes() -> Router<Arc<ServerContext>> {
             post(manager_api::stop_conversation),
         )
         .merge(manager_api::recover_routes())
+        .merge(manager_api::title_routes())
         .route(
             "/api/projects/{id}/manager/conversations/{conv_id}/settings",
             patch(manager_api::update_settings),

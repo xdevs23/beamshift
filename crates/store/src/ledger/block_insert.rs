@@ -149,6 +149,9 @@ const INSERT_BOARD_NOTIFICATION: &str = "INSERT INTO block_board_notification
 const INSERT_SUBAGENT_NOTIFICATION: &str = "INSERT INTO block_subagent_notification
     (block_id, subagent_id, role, status, summary, notified_at)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6);";
+const INSERT_TITLE: &str = "INSERT INTO block_title
+    (block_id, title, source, source_block_id)
+    VALUES (?1, ?2, ?3, ?4);";
 
 fn insert_content(
     conn: &Connection,
@@ -185,6 +188,28 @@ fn insert_content(
             INSERT_TURN_RETRY,
             &[&id, &for_error_block_id.as_i64()],
         ),
+        BlockPayload::ConversationConfig { .. }
+        | BlockPayload::ScheduledWake { .. }
+        | BlockPayload::BoardNotification { .. }
+        | BlockPayload::SubagentNotification { .. }
+        | BlockPayload::Title { .. } => insert_metadata(conn, id, payload),
+    }?;
+    if inserted != 1 {
+        return Err(StoreError::UnexpectedRowCount {
+            operation: "insert block content",
+            expected: 1,
+            actual: inserted,
+        });
+    }
+    Ok(())
+}
+
+fn insert_metadata(
+    conn: &Connection,
+    id: i64,
+    payload: &BlockPayload,
+) -> Result<usize, StoreError> {
+    match payload {
         BlockPayload::ConversationConfig {
             harness,
             model,
@@ -246,15 +271,35 @@ fn insert_content(
                 notified_at,
             ],
         ),
-    }?;
-    if inserted != 1 {
-        return Err(StoreError::UnexpectedRowCount {
-            operation: "insert block content",
-            expected: 1,
-            actual: inserted,
-        });
+        BlockPayload::Title {
+            title,
+            source,
+            source_block_id,
+        } => insert_row(
+            conn,
+            INSERT_TITLE,
+            &[
+                &id,
+                title,
+                &source.spelling(),
+                &source_block_id.map(BlockId::as_i64),
+            ],
+        ),
+        BlockPayload::Text { .. }
+        | BlockPayload::Attachment { .. }
+        | BlockPayload::Thinking { .. }
+        | BlockPayload::ToolCall { .. }
+        | BlockPayload::ToolResult { .. }
+        | BlockPayload::ToolError { .. }
+        | BlockPayload::GateResponse { .. }
+        | BlockPayload::ApprovalRequest { .. }
+        | BlockPayload::ApprovalDecision { .. }
+        | BlockPayload::QueuedUserMessage { .. }
+        | BlockPayload::QueuedRemoved { .. }
+        | BlockPayload::Status { .. }
+        | BlockPayload::TurnError { .. }
+        | BlockPayload::TurnRetry { .. } => Ok(0),
     }
-    Ok(())
 }
 
 fn insert_text(conn: &Connection, id: i64, payload: &BlockPayload) -> Result<usize, StoreError> {

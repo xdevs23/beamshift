@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashMap;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
@@ -67,6 +69,7 @@ pub(crate) fn session_spec_from_protocol(spec: StartSessionSpec) -> SessionStart
         system_prompt_append,
         mcp_config_path,
         disable_subagents,
+        disable_tools,
     } = spec;
     SessionStartSpec {
         harness,
@@ -78,6 +81,7 @@ pub(crate) fn session_spec_from_protocol(spec: StartSessionSpec) -> SessionStart
         system_prompt_append,
         mcp_config_path,
         disable_subagents,
+        disable_tools,
     }
 }
 
@@ -517,17 +521,22 @@ enum CommandOutcome {
     CloseRequested(CloseCommand),
 }
 
+struct ActiveSessionState {
+    sender: ActiveSessionSender,
+    handle: Option<LiveSessionHandle>,
+    ephemeral_scratch_dir: Option<PathBuf>,
+}
+
 struct SessionWorker {
     session_key: SessionKey,
     rx: mpsc::UnboundedReceiver<SessionWorkerCommand>,
     close_rx: mpsc::UnboundedReceiver<CloseCommand>,
     layer: Arc<HarnessLayer>,
     outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
-    active_sender: ActiveSessionSender,
+    session: ActiveSessionState,
     in_flight_request: ActiveRequestId,
     cancel_rx: watch::Receiver<bool>,
     prev_done: Option<watch::Receiver<bool>>,
-    active_session: Option<LiveSessionHandle>,
     pending_cmd: Option<SessionWorkerCommand>,
     interrupted_in_flight: bool,
 }
@@ -556,8 +565,8 @@ impl SessionWorker {
             }
         }
 
-        *lock_unpoison(&self.active_sender) = None;
-        if let Some(session) = self.active_session.take() {
+        *lock_unpoison(&self.session.sender) = None;
+        if let Some(session) = self.session.handle.take() {
             if self.interrupted_in_flight {
                 session.abort_and_join().await;
             } else if let Err(err) = session.close().await {
@@ -567,6 +576,9 @@ impl SessionWorker {
                     "failed to close active session on disconnect"
                 );
             }
+        }
+        if let Some(scratch_dir) = self.session.ephemeral_scratch_dir.take() {
+            cleanup_ephemeral_scratch_dir(&scratch_dir).await;
         }
     }
 
@@ -605,8 +617,7 @@ impl SessionWorker {
                 close_cmd.request_id,
                 &self.session_key,
                 &self.outbound_tx,
-                &self.active_sender,
-                &mut self.active_session,
+                &mut self.session,
             ) => WorkerFlow::Continue,
         };
         *lock_unpoison(&self.in_flight_request) = None;
@@ -639,8 +650,7 @@ impl SessionWorker {
                 &self.session_key,
                 &self.layer,
                 &self.outbound_tx,
-                &self.active_sender,
-                &mut self.active_session,
+                &mut self.session,
             ) => CommandOutcome::Completed,
         };
         match outcome {
@@ -669,9 +679,12 @@ impl SessionWorker {
                     "session closed before command completed".to_owned(),
                 );
                 *lock_unpoison(&self.in_flight_request) = Some(close_cmd.request_id.clone());
-                *lock_unpoison(&self.active_sender) = None;
-                if let Some(session) = self.active_session.take() {
+                *lock_unpoison(&self.session.sender) = None;
+                if let Some(session) = self.session.handle.take() {
                     session.abort_and_join().await;
+                }
+                if let Some(scratch_dir) = self.session.ephemeral_scratch_dir.take() {
+                    cleanup_ephemeral_scratch_dir(&scratch_dir).await;
                 }
                 drain_stale_commands(
                     close_cmd.seq,
@@ -703,11 +716,14 @@ async fn run_session_worker(init: SessionWorkerInit) -> (SessionKey, u64) {
         close_rx: init.close_rx,
         layer: init.layer,
         outbound_tx: init.outbound_tx,
-        active_sender: init.active_sender,
+        session: ActiveSessionState {
+            sender: init.active_sender,
+            handle: None,
+            ephemeral_scratch_dir: None,
+        },
         in_flight_request: init.in_flight_request,
         cancel_rx: init.cancel_rx,
         prev_done: init.prev_done,
-        active_session: None,
         pending_cmd: None,
         interrupted_in_flight: false,
     }
@@ -767,23 +783,13 @@ async fn process_session_command(
     session_key: &SessionKey,
     layer: &Arc<HarnessLayer>,
     outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
-    active_sender: &ActiveSessionSender,
-    active_session: &mut Option<LiveSessionHandle>,
+    session: &mut ActiveSessionState,
 ) {
     match command {
         SessionWorkerCommand::StartSession {
             request_id, spec, ..
         } => {
-            handle_start_session(
-                request_id,
-                session_key,
-                spec,
-                layer,
-                outbound_tx,
-                active_sender,
-                active_session,
-            )
-            .await;
+            handle_start_session(request_id, session_key, spec, layer, outbound_tx, session).await;
         }
         SessionWorkerCommand::RunTurn {
             request_id,
@@ -795,7 +801,7 @@ async fn process_session_command(
                 session_key,
                 request,
                 outbound_tx,
-                active_session.as_ref(),
+                session.handle.as_ref(),
             )
             .await;
         }
@@ -811,7 +817,7 @@ async fn process_session_command(
                 source_session_id,
                 target_entry_id,
                 outbound_tx,
-                active_session.as_ref(),
+                session.handle.as_ref(),
             )
             .await;
         }
@@ -825,10 +831,45 @@ async fn process_session_command(
                 session_key,
                 instructions,
                 outbound_tx,
-                active_session.as_ref(),
+                session.handle.as_ref(),
             )
             .await;
         }
+    }
+}
+
+const TITLE_GEN_SCRATCH_BASE: &str = "/tmp/beamshift-title-gen";
+
+fn ephemeral_scratch_root(path: &str) -> Option<PathBuf> {
+    let base = Path::new(TITLE_GEN_SCRATCH_BASE);
+    let relative = Path::new(path).strip_prefix(base).ok()?;
+    let mut components = relative.components();
+    let Component::Normal(first) = components.next()? else {
+        return None;
+    };
+    if components.any(|comp| !matches!(comp, Component::Normal(_))) {
+        return None;
+    }
+    Some(base.join(first))
+}
+
+async fn prepare_private_scratch_dir(path: &Path) -> Result<(), io::Error> {
+    tokio::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .await
+}
+
+async fn cleanup_ephemeral_scratch_dir(path: &Path) {
+    if let Err(err) = tokio::fs::remove_dir_all(path).await
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        warn!(
+            path = %path.display(),
+            error = %err,
+            "failed to remove ephemeral scratch directory"
+        );
     }
 }
 
@@ -838,18 +879,48 @@ async fn handle_start_session(
     spec: StartSessionSpec,
     layer: &Arc<HarnessLayer>,
     outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
-    active_sender: &ActiveSessionSender,
-    active_session: &mut Option<LiveSessionHandle>,
+    session: &mut ActiveSessionState,
 ) {
-    *lock_unpoison(active_sender) = None;
-    if let Some(existing) = active_session.take()
+    *lock_unpoison(&session.sender) = None;
+    if let Some(existing) = session.handle.take()
         && let Err(err) = existing.close().await
     {
         warn!(%session_key, error = %err, "failed to close prior session before start");
     }
+    if let Some(previous_scratch) = session.ephemeral_scratch_dir.take() {
+        cleanup_ephemeral_scratch_dir(&previous_scratch).await;
+    }
     let start_spec = session_spec_from_protocol(spec);
+    if start_spec.disable_tools
+        && let Some(scratch_root) = ephemeral_scratch_root(&start_spec.cwd)
+            .or_else(|| ephemeral_scratch_root(&start_spec.session_dir))
+    {
+        if let Err(err) = prepare_private_scratch_dir(Path::new(&start_spec.cwd)).await {
+            emit_command_error(
+                outbound_tx,
+                request_id,
+                AgentErrorCode::SessionStartFailed,
+                format!("failed to prepare scratch cwd: {err}"),
+            );
+            return;
+        }
+        if let Err(err) = prepare_private_scratch_dir(Path::new(&start_spec.session_dir)).await {
+            cleanup_ephemeral_scratch_dir(&scratch_root).await;
+            emit_command_error(
+                outbound_tx,
+                request_id,
+                AgentErrorCode::SessionStartFailed,
+                format!("failed to prepare scratch session dir: {err}"),
+            );
+            return;
+        }
+        session.ephemeral_scratch_dir = Some(scratch_root);
+    }
     let harness = start_spec.harness.clone();
     let Some(driver) = layer.get(&start_spec.harness) else {
+        if let Some(scratch_root) = session.ephemeral_scratch_dir.take() {
+            cleanup_ephemeral_scratch_dir(&scratch_root).await;
+        }
         emit_command_error(
             outbound_tx,
             request_id,
@@ -867,8 +938,8 @@ async fn handle_start_session(
         .await
     {
         Ok(started) => {
-            *lock_unpoison(active_sender) = Some(started.handle.commands_sender());
-            *active_session = Some(started.handle);
+            *lock_unpoison(&session.sender) = Some(started.handle.commands_sender());
+            session.handle = Some(started.handle);
             emit_event(
                 outbound_tx,
                 AgentdToHost::SessionReady {
@@ -880,6 +951,9 @@ async fn handle_start_session(
             );
         }
         Err(err) => {
+            if let Some(scratch_root) = session.ephemeral_scratch_dir.take() {
+                cleanup_ephemeral_scratch_dir(&scratch_root).await;
+            }
             emit_command_error(
                 outbound_tx,
                 request_id,
@@ -1032,13 +1106,18 @@ async fn handle_close_session(
     request_id: String,
     session_key: &SessionKey,
     outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
-    active_sender: &ActiveSessionSender,
-    active_session: &mut Option<LiveSessionHandle>,
+    session: &mut ActiveSessionState,
 ) {
-    *lock_unpoison(active_sender) = None;
-    if let Some(session) = active_session.take()
-        && let Err(err) = session.close().await
-    {
+    *lock_unpoison(&session.sender) = None;
+    let close_err = if let Some(handle) = session.handle.take() {
+        handle.close().await.err()
+    } else {
+        None
+    };
+    if let Some(scratch_dir) = session.ephemeral_scratch_dir.take() {
+        cleanup_ephemeral_scratch_dir(&scratch_dir).await;
+    }
+    if let Some(err) = close_err {
         emit_command_error(outbound_tx, request_id, err.error_code(), err.to_string());
         return;
     }

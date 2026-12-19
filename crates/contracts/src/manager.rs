@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::error::Error;
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::DraftKindWire;
@@ -190,8 +193,185 @@ pub struct ManagerToolPresentationDto {
 
 pub const MANAGER_PROJECT_MOUNT_PATH: &str = "/project";
 pub const MAX_CUSTOM_MODEL_SLUG_LEN: usize = 256;
+pub const MAX_CONVERSATION_TITLE_CHARS: usize = 120;
 pub const CUSTOM_MODEL_DEFAULT_EFFORT: ReasoningEffortLevel = ReasoningEffortLevel::Medium;
 pub const CUSTOM_MODEL_FALLBACK_EFFORTS: &[ReasoningEffortLevel] = ReasoningEffortLevel::ALL;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleRejection {
+    Blank,
+    TooLong {
+        max_chars: usize,
+        actual_chars: usize,
+    },
+}
+
+impl fmt::Display for TitleRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Blank => formatter.write_str("conversation title cannot be empty"),
+            Self::TooLong {
+                max_chars,
+                actual_chars,
+            } => write!(
+                formatter,
+                "conversation title has {actual_chars} characters, exceeding the {max_chars}-character limit"
+            ),
+        }
+    }
+}
+
+impl Error for TitleRejection {}
+
+const fn is_invisible_title_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+fn collapse_title_whitespace(raw: &str) -> String {
+    let mut normalized = String::with_capacity(raw.len());
+    let mut in_word = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            in_word = false;
+        } else if !is_invisible_title_char(ch) {
+            if !in_word && !normalized.is_empty() {
+                normalized.push(' ');
+            }
+            normalized.push(ch);
+            in_word = true;
+        }
+    }
+    normalized
+}
+
+fn strip_markdown_heading_prefix(slice: &str) -> Option<&str> {
+    let after_hashes = slice.trim_start_matches('#');
+    if after_hashes.len() < slice.len() {
+        after_hashes
+            .chars()
+            .next()
+            .filter(|ch| ch.is_whitespace())
+            .map(|_| after_hashes.trim_start())
+    } else {
+        None
+    }
+}
+
+fn strip_title_label_prefix(slice: &str) -> Option<&str> {
+    let without_label = slice
+        .strip_prefix("**")
+        .and_then(|rest| rest.get(..6).zip(rest.get(6..)))
+        .and_then(|(head, tail)| {
+            head.eq_ignore_ascii_case("title:")
+                .then(|| tail.strip_prefix("**"))
+                .flatten()
+        })
+        .or_else(|| {
+            slice
+                .strip_prefix('*')
+                .and_then(|rest| rest.get(..6).zip(rest.get(6..)))
+                .and_then(|(head, tail)| {
+                    head.eq_ignore_ascii_case("title:")
+                        .then(|| tail.strip_prefix('*'))
+                        .flatten()
+                })
+        })
+        .or_else(|| {
+            slice
+                .get(..6)
+                .zip(slice.get(6..))
+                .and_then(|(head, tail)| head.eq_ignore_ascii_case("title:").then_some(tail))
+        })?;
+    Some(without_label.trim_start())
+}
+
+fn strip_outer_auto_wrapper(slice: &str) -> Option<&str> {
+    const PAIRS: &[(&str, &str)] = &[
+        ("**", "**"),
+        ("__", "__"),
+        ("*", "*"),
+        ("_", "_"),
+        ("`", "`"),
+        ("\"", "\""),
+        ("'", "'"),
+        ("\u{201C}", "\u{201D}"),
+        ("\u{2018}", "\u{2019}"),
+    ];
+    for &(open, close) in PAIRS {
+        if let Some(inner) = slice
+            .strip_prefix(open)
+            .and_then(|rest| rest.strip_suffix(close))
+        {
+            return Some(inner.trim());
+        }
+    }
+    None
+}
+
+fn truncate_title_at_boundary(text: &str, max_chars: usize) -> String {
+    let mut indices = text.char_indices();
+    let Some((byte_end, next_ch)) = indices.nth(max_chars) else {
+        return text.to_owned();
+    };
+    let prefix = &text[..byte_end];
+    if next_ch.is_whitespace() {
+        return prefix.trim_end().to_owned();
+    }
+    if let Some(last_space) = prefix.rfind(' ')
+        && last_space > 0
+    {
+        return prefix[..last_space].trim_end().to_owned();
+    }
+    prefix.to_owned()
+}
+
+pub fn normalize_manual_conversation_title(raw: &str) -> Result<String, TitleRejection> {
+    let normalized = collapse_title_whitespace(raw);
+    let actual_chars = normalized.chars().count();
+    if actual_chars == 0 {
+        return Err(TitleRejection::Blank);
+    }
+    if actual_chars > MAX_CONVERSATION_TITLE_CHARS {
+        return Err(TitleRejection::TooLong {
+            max_chars: MAX_CONVERSATION_TITLE_CHARS,
+            actual_chars,
+        });
+    }
+    Ok(normalized)
+}
+
+pub fn normalize_auto_conversation_title(raw: &str) -> Result<String, TitleRejection> {
+    let collapsed = collapse_title_whitespace(raw);
+    let mut slice = collapsed.as_str();
+    loop {
+        let trimmed = slice.trim();
+        let next = strip_markdown_heading_prefix(trimmed)
+            .or_else(|| strip_title_label_prefix(trimmed))
+            .or_else(|| strip_outer_auto_wrapper(trimmed));
+        match next {
+            Some(inner) if inner.len() < trimmed.len() => slice = inner,
+            _ => {
+                slice = trimmed;
+                break;
+            }
+        }
+    }
+    let normalized = collapse_title_whitespace(slice);
+    if normalized.is_empty() {
+        return Err(TitleRejection::Blank);
+    }
+    Ok(truncate_title_at_boundary(
+        &normalized,
+        MAX_CONVERSATION_TITLE_CHARS,
+    ))
+}
 
 #[must_use]
 pub fn is_valid_custom_model_slug(raw: &str) -> bool {
@@ -353,6 +533,23 @@ pub struct UpdateManagerSettingsRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetManagerBoardNotificationsRequest {
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameManagerConversationRequest {
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameManagerConversationResponse {
+    pub conversation_id: i64,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegenerateManagerTitleResponse {
+    pub conversation_id: i64,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -737,11 +934,14 @@ pub struct ManagerCatalogResponse {
 #[cfg(test)]
 mod tests {
     use super::{
-        CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, MAX_CUSTOM_MODEL_SLUG_LEN,
-        ManagerConversationDto, ManagerConversationResponse, ManagerOwningVmDto,
-        ManagerOwningVmState, ManagerRecoveryTargetKind, ManagerTurnRecoveryDto,
-        ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
-        RecoverManagerTurnResponse, is_valid_custom_model_slug, normalize_custom_model_slug,
+        CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, MAX_CONVERSATION_TITLE_CHARS,
+        MAX_CUSTOM_MODEL_SLUG_LEN, ManagerConversationDto, ManagerConversationResponse,
+        ManagerOwningVmDto, ManagerOwningVmState, ManagerRecoveryTargetKind,
+        ManagerTurnRecoveryDto, ReasoningEffortLevel, RecoverManagerTurnMode,
+        RecoverManagerTurnRequest, RecoverManagerTurnResponse, RegenerateManagerTitleResponse,
+        RenameManagerConversationRequest, RenameManagerConversationResponse, TitleRejection,
+        is_valid_custom_model_slug, normalize_auto_conversation_title, normalize_custom_model_slug,
+        normalize_manual_conversation_title,
     };
 
     #[test]
@@ -919,6 +1119,100 @@ mod tests {
         let encoded = serde_json::to_string(&enriched)?;
         let decoded: ManagerConversationDto = serde_json::from_str(&encoded)?;
         assert_eq!(decoded, enriched);
+        Ok(())
+    }
+
+    #[test]
+    fn conversation_title_normalization_and_wire_dtos() -> Result<(), serde_json::Error> {
+        assert_eq!(
+            normalize_manual_conversation_title("  \"Release 'v2'\n\tplan\"  "),
+            Ok(String::from("\"Release 'v2' plan\""))
+        );
+        assert_eq!(
+            normalize_manual_conversation_title("Fix\u{200B}auth\u{202E}bug\u{FEFF}"),
+            Ok(String::from("Fixauthbug"))
+        );
+        assert_eq!(
+            normalize_manual_conversation_title(""),
+            Err(TitleRejection::Blank)
+        );
+        assert_eq!(
+            normalize_manual_conversation_title(
+                " \u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}\u{202E}\u{2066} "
+            ),
+            Err(TitleRejection::Blank)
+        );
+        let exact_max = "x".repeat(MAX_CONVERSATION_TITLE_CHARS);
+        assert_eq!(
+            normalize_manual_conversation_title(&exact_max),
+            Ok(exact_max.clone())
+        );
+        let emoji_max = "🚀".repeat(MAX_CONVERSATION_TITLE_CHARS);
+        assert_eq!(
+            normalize_manual_conversation_title(&emoji_max),
+            Ok(emoji_max)
+        );
+        let over_max = "x".repeat(MAX_CONVERSATION_TITLE_CHARS + 1);
+        assert_eq!(
+            normalize_manual_conversation_title(&over_max),
+            Err(TitleRejection::TooLong {
+                max_chars: MAX_CONVERSATION_TITLE_CHARS,
+                actual_chars: MAX_CONVERSATION_TITLE_CHARS + 1,
+            })
+        );
+
+        assert_eq!(
+            normalize_auto_conversation_title("  \"Fix   auth\n\tbug\"  "),
+            Ok(String::from("Fix auth bug"))
+        );
+        assert_eq!(
+            normalize_auto_conversation_title("### **Title:** `Session timeout fix`"),
+            Ok(String::from("Session timeout fix"))
+        );
+        assert_eq!(
+            normalize_auto_conversation_title(
+                "Title: \u{201C}Fix \u{2018}quoted\u{2019} bug\u{201D}"
+            ),
+            Ok(String::from("Fix \u{2018}quoted\u{2019} bug"))
+        );
+        assert_eq!(
+            normalize_auto_conversation_title("#193 chat title support"),
+            Ok(String::from("#193 chat title support"))
+        );
+        assert_eq!(
+            normalize_auto_conversation_title("   \n\t\"\"\u{200B}   "),
+            Err(TitleRejection::Blank)
+        );
+        let long_auto = format!("{} extra words past limit", "word ".repeat(30));
+        let truncated = normalize_auto_conversation_title(&long_auto);
+        assert!(matches!(
+            &truncated,
+            Ok(title) if title.chars().count() <= MAX_CONVERSATION_TITLE_CHARS && title.ends_with("word")
+        ));
+        assert_eq!(normalize_auto_conversation_title(&over_max), Ok(exact_max));
+
+        let rename_req = RenameManagerConversationRequest {
+            title: String::from("Refactor router"),
+        };
+        let decoded_req: RenameManagerConversationRequest =
+            serde_json::from_str(&serde_json::to_string(&rename_req)?)?;
+        assert_eq!(decoded_req, rename_req);
+
+        let rename_resp = RenameManagerConversationResponse {
+            conversation_id: 42,
+            title: String::from("Refactor router"),
+        };
+        let decoded_resp: RenameManagerConversationResponse =
+            serde_json::from_str(&serde_json::to_string(&rename_resp)?)?;
+        assert_eq!(decoded_resp, rename_resp);
+
+        let regen_resp = RegenerateManagerTitleResponse {
+            conversation_id: 42,
+            title: String::from("Router refactor"),
+        };
+        let decoded_regen: RegenerateManagerTitleResponse =
+            serde_json::from_str(&serde_json::to_string(&regen_resp)?)?;
+        assert_eq!(decoded_regen, regen_resp);
         Ok(())
     }
 }

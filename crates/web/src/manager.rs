@@ -65,7 +65,10 @@ use crate::manager::new_chat::{
     plan_unmounted_send_persistence, should_materialize_on_blur,
 };
 use crate::manager::owning_vm::OwningVmControlCtx;
-use crate::manager::railbar::{RailbarCtx, RailbarDockAndDrawer, RailbarState, StageUtilityBar};
+use crate::manager::railbar::{
+    RailbarActions, RailbarCtx, RailbarDockAndDrawer, RailbarState, RailbarTitleCtx,
+    StageUtilityBar,
+};
 use crate::manager::schedules::SchedulesControlCtx;
 use crate::manager::spine::{
     BranchIntoDraftRequest, ManagerThreadView, SpineCallbacks, SpineUiState,
@@ -223,6 +226,8 @@ struct ActionCtx {
     deleting_targets: RwSignal<HashSet<(String, i64)>>,
     transferring_targets: RwSignal<HashSet<(String, i64)>>,
     toggling_board_notifications: RwSignal<HashSet<i64>>,
+    renaming_targets: RwSignal<HashSet<(String, i64)>>,
+    regenerating_title_targets: RwSignal<HashSet<(String, i64)>>,
     deleted_conversations: RwSignal<HashSet<(String, i64)>>,
     loader_state: StoredValue<LoaderState>,
     materializer: ManagerMaterializerCtx,
@@ -373,6 +378,8 @@ impl ActionCtx {
             deleting_targets,
             transferring_targets,
             toggling_board_notifications: RwSignal::new(HashSet::new()),
+            renaming_targets: RwSignal::new(HashSet::new()),
+            regenerating_title_targets: RwSignal::new(HashSet::new()),
             deleted_conversations: RwSignal::new(HashSet::new()),
             loader_state,
             materializer,
@@ -581,15 +588,34 @@ impl ActionCtx {
                     .map(|(_, cid)| *cid)
             })
         });
-        RailbarCtx {
-            project_id: self.thread.project_id,
-            conversations: self.thread.conversations,
-            active_conversation: self.thread.active_conversation,
-            schedules: self.build_schedules_ctx(schedules_rev),
-            composer_popover: self.composer.open_popover,
-            toggling_board_notifications_id,
-            deleting_conversation_ids,
-            transferring_conversation_id,
+        let renaming_conversation_ids = Memo::new(move |_| {
+            let current_project = ctx.thread.project_id.get();
+            ctx.renaming_targets.with(|pending| {
+                pending
+                    .iter()
+                    .filter(|(pid, _)| pid == &current_project)
+                    .map(|(_, cid)| *cid)
+                    .collect::<HashSet<i64>>()
+            })
+        });
+        let regenerating_title_ids = Memo::new(move |_| {
+            let current_project = ctx.thread.project_id.get();
+            ctx.regenerating_title_targets.with(|pending| {
+                pending
+                    .iter()
+                    .filter(|(pid, _)| pid == &current_project)
+                    .map(|(_, cid)| *cid)
+                    .collect::<HashSet<i64>>()
+            })
+        });
+        let title = StoredValue::new(RailbarTitleCtx {
+            has_active_messages: self.thread.has_messages,
+            renaming_conversation_ids,
+            regenerating_title_ids,
+            on_rename: self.build_rename_conversation_callback(),
+            on_regenerate_title: self.build_regenerate_title_callback(),
+        });
+        let actions = StoredValue::new(RailbarActions {
             on_select: self.build_select_conversation_callback(),
             on_new_chat: self.build_new_chat_callback(),
             on_toggle_board_notifications: self.build_toggle_board_notifications_callback(),
@@ -605,6 +631,19 @@ impl ActionCtx {
                     ctx.composer.open_popover,
                 );
             }),
+            show_toast: self.show_toast,
+        });
+        RailbarCtx {
+            project_id: self.thread.project_id,
+            conversations: self.thread.conversations,
+            active_conversation: self.thread.active_conversation,
+            schedules: self.build_schedules_ctx(schedules_rev),
+            composer_popover: self.composer.open_popover,
+            toggling_board_notifications_id,
+            deleting_conversation_ids,
+            transferring_conversation_id,
+            title,
+            actions,
         }
     }
 
@@ -763,6 +802,30 @@ fn derive_sending_memo(
         let current_target = thread_target.get();
         sending_targets.with(|pending| pending.contains(&(current_project, current_target)))
     })
+}
+
+fn apply_conversation_title_locally(
+    set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
+    conv_id: i64,
+    next_title: &str,
+) {
+    if set_snapshot.is_disposed() {
+        return;
+    }
+    set_snapshot.update(|maybe_snap| {
+        if let Some(snap) = maybe_snap.as_mut() {
+            for conv in &mut snap.conversations {
+                if conv.id == conv_id {
+                    conv.title = Some(next_title.to_owned());
+                }
+            }
+            if let Some(active) = snap.active_conversation.as_mut()
+                && active.id == conv_id
+            {
+                active.title = Some(next_title.to_owned());
+            }
+        }
+    });
 }
 
 fn apply_stopped_subagent_locally(
@@ -2654,6 +2717,88 @@ impl ActionCtx {
                     }
                 }
             });
+        })
+    }
+
+    fn run_title_mutation<F>(
+        &self,
+        pending_targets: RwSignal<HashSet<(String, i64)>>,
+        cid: i64,
+        request: impl FnOnce(String, i64) -> F + 'static,
+    ) where
+        F: std::future::Future<Output = Result<String, ClientApiError>> + 'static,
+    {
+        let thread = self.thread;
+        let deleting_targets = self.deleting_targets;
+        let transferring_targets = self.transferring_targets;
+        let deleted_conversations = self.deleted_conversations;
+        let set_snapshot = self.set_snapshot;
+        let set_local_refresh = self.set_local_refresh;
+        let show_toast = self.show_toast;
+
+        let pid = thread.project_id.get_untracked();
+        let key = (pid.clone(), cid);
+        if pid.is_empty()
+            || pending_targets.with_untracked(|pending| pending.contains(&key))
+            || is_conversation_deleting_or_deleted(
+                deleting_targets,
+                deleted_conversations,
+                &pid,
+                cid,
+            )
+            || transferring_targets.with_untracked(|pending| pending.contains(&key))
+        {
+            return;
+        }
+        pending_targets.maybe_update(|pending| pending.insert(key.clone()));
+        spawn_local(async move {
+            let outcome = request(pid.clone(), cid).await;
+            if !pending_targets.is_disposed() {
+                pending_targets.maybe_update(|pending| pending.remove(&key));
+            }
+            let same_project =
+                thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+            match outcome {
+                Ok(next_title) => {
+                    if same_project {
+                        apply_conversation_title_locally(set_snapshot, cid, &next_title);
+                        if !set_local_refresh.is_disposed() {
+                            set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                        }
+                    }
+                }
+                Err(err) => {
+                    if same_project && !pending_targets.is_disposed() {
+                        show_toast.run((err.to_string(), true));
+                    }
+                }
+            }
+        });
+    }
+
+    fn build_rename_conversation_callback(&self) -> Callback<(i64, String)> {
+        let ctx = *self;
+        Callback::new(move |(cid, title): (i64, String)| {
+            ctx.run_title_mutation(ctx.renaming_targets, cid, move |pid, conv_id| async move {
+                api::rename_manager_conversation(&pid, conv_id, &title)
+                    .await
+                    .map(|response| response.title)
+            });
+        })
+    }
+
+    fn build_regenerate_title_callback(&self) -> Callback<i64> {
+        let ctx = *self;
+        Callback::new(move |cid: i64| {
+            ctx.run_title_mutation(
+                ctx.regenerating_title_targets,
+                cid,
+                move |pid, conv_id| async move {
+                    api::regenerate_manager_title(&pid, conv_id)
+                        .await
+                        .map(|response| response.title)
+                },
+            );
         })
     }
 

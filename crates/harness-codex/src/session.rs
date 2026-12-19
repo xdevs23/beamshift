@@ -198,10 +198,15 @@ impl CodexSessionActor {
             prepare_turn_local_images(Path::new(&self.spec.cwd), &request.attachments).await;
         let input = build_turn_input(&request.prompt, prepared);
         let rpc_id = self.alloc_rpc_id();
+        let sandbox_policy = if self.spec.disable_tools {
+            SANDBOX_POLICY_READ_ONLY
+        } else {
+            SANDBOX_POLICY_DANGER_FULL_ACCESS
+        };
         self.child.send_json(&JsonRpcRequestOut {
             id: rpc_id,
             method: "turn/start",
-            params: self.build_turn_start_params(input, SANDBOX_POLICY_DANGER_FULL_ACCESS),
+            params: self.build_turn_start_params(input, sandbox_policy),
         })?;
         self.active_turn = Some(ActiveCodexTurn::new(request.turn_id, rpc_id));
         Ok(())
@@ -306,12 +311,12 @@ impl CodexSessionActor {
                 cwd: self.spec.cwd.clone(),
                 model: non_empty_trimmed(&self.spec.model),
                 approval_policy: APPROVAL_POLICY_NEVER,
-                sandbox: SANDBOX_MODE_DANGER_FULL_ACCESS,
-                developer_instructions: self
-                    .spec
-                    .system_prompt_append
-                    .as_deref()
-                    .and_then(non_empty_trimmed),
+                sandbox: if self.spec.disable_tools {
+                    crate::protocol::SANDBOX_MODE_READ_ONLY
+                } else {
+                    SANDBOX_MODE_DANGER_FULL_ACCESS
+                },
+                developer_instructions: crate::protocol::build_developer_instructions(&self.spec),
                 config: self.thread_config.clone(),
             },
         };

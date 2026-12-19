@@ -83,10 +83,14 @@ struct McpServerEntry {
 pub(crate) fn build_thread_config(
     spec: &SessionStartSpec,
 ) -> Result<Option<CodexThreadConfig>, DriverError> {
-    let mcp_path = resolve_mcp_config_path(
-        spec.mcp_config_path.as_deref(),
-        CODEX_DESCRIPTOR.mcp_config_env_var,
-    );
+    let mcp_path = (!spec.disable_tools)
+        .then(|| {
+            resolve_mcp_config_path(
+                spec.mcp_config_path.as_deref(),
+                CODEX_DESCRIPTOR.mcp_config_env_var,
+            )
+        })
+        .flatten();
     build_thread_config_from_path(mcp_path.as_deref(), spec.disable_subagents)
 }
 

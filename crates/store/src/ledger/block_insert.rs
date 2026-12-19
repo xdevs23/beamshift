@@ -3,6 +3,7 @@
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{BlockId, BlockPayload, BlockRef, ConversationId, NewBlock};
 use beamshift_core::schedule::ScheduleId;
+use beamshift_core::subagent::SubagentId;
 use rusqlite::{Connection, ErrorCode, ToSql, params};
 
 use crate::StoreError;
@@ -145,6 +146,9 @@ const INSERT_SCHEDULED_WAKE: &str = "INSERT INTO block_scheduled_wake
 const INSERT_BOARD_NOTIFICATION: &str = "INSERT INTO block_board_notification
     (block_id, from_cursor, to_cursor, event_count, markdown, delivered_at)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6);";
+const INSERT_SUBAGENT_NOTIFICATION: &str = "INSERT INTO block_subagent_notification
+    (block_id, subagent_id, role, status, summary, notified_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6);";
 
 fn insert_content(
     conn: &Connection,
@@ -222,6 +226,24 @@ fn insert_content(
                 &i64::from(*event_count),
                 markdown,
                 delivered_at,
+            ],
+        ),
+        BlockPayload::SubagentNotification {
+            subagent_id,
+            role,
+            status,
+            summary,
+            notified_at,
+        } => insert_row(
+            conn,
+            INSERT_SUBAGENT_NOTIFICATION,
+            &[
+                &id,
+                &subagent_id.map(SubagentId::as_i64),
+                role,
+                &status.as_str(),
+                summary,
+                notified_at,
             ],
         ),
     }?;

@@ -2,7 +2,7 @@
 
 use std::error::Error;
 use std::fmt;
-use std::future::{Future, ready};
+use std::future::Future;
 use std::pin::Pin;
 
 use beamshift_core::ledger::ConversationId;
@@ -17,23 +17,6 @@ pub trait BackgroundWorkController: Send + Sync {
     fn stop_conversation(&self, conv_id: ConversationId) -> BackgroundWorkFuture<'_>;
 
     fn shutdown(&self) -> BackgroundWorkFuture<'_>;
-}
-
-#[derive(Debug, Default)]
-pub struct NoBackgroundWork;
-
-impl BackgroundWorkController for NoBackgroundWork {
-    fn has_active_work(&self, _conv_id: ConversationId) -> bool {
-        false
-    }
-
-    fn stop_conversation(&self, _conv_id: ConversationId) -> BackgroundWorkFuture<'_> {
-        Box::pin(ready(()))
-    }
-
-    fn shutdown(&self) -> BackgroundWorkFuture<'_> {
-        Box::pin(ready(()))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

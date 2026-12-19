@@ -1,0 +1,1839 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod error;
+mod prompt;
+mod runner;
+#[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use beamshift_actor::lock_unpoison;
+use beamshift_agent_protocol::{SessionKey, StartSessionSpec};
+use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
+use beamshift_core::board::MAX_AUTHOR_LABEL_CHARS;
+use beamshift_core::change::ChangeTopic;
+use beamshift_core::ledger::{BlockPayload, ConversationId, LedgerStore, NewBlock, Role};
+use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_session::TurnId;
+use beamshift_core::mcp_auth::{
+    McpPermission, McpPrincipal, McpSubject, SubagentMcpBroker, SubagentTokenRequest,
+};
+use beamshift_core::project::ProjectId;
+use beamshift_core::subagent::{
+    MAX_SUBAGENT_DEPTH, NewSubagentRun, SubagentAttenuation, SubagentId, SubagentRun,
+    SubagentStatus, SubagentStore, normalize_workspace_subdir, validate_result_submission,
+};
+use beamshift_store::{SqliteStore, StoreError, SubagentStoreError};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tracing::{debug, error, info, warn};
+use uuid::Uuid;
+
+use crate::agentd_bridge::AgentdBroker;
+use crate::bus::ChangeHub;
+use crate::clock::current_unix_millis;
+use crate::harness_policy::HarnessPolicy;
+use crate::manager_catalog::{
+    ConversationConfig, config_block, effort_to_wire, filter_allowed_models, resolve_config,
+};
+use crate::manager_records::active_conversation_config;
+use crate::manager_runner::{
+    BackgroundWorkController, BackgroundWorkFuture, ManagerRunner, WakeEligibility,
+    format_subagent_notification,
+};
+use crate::manager_vm::ManagerVmPool;
+use crate::mcp_auth::McpTokenBroker;
+
+pub use error::SubagentRuntimeError;
+
+use prompt::build_subagent_system_prompt;
+use runner::{SubagentLaunch, run_subagent_lifecycle};
+
+const RESTART_FAILED_SUBAGENT_REASON: &str = "Interrupted by server restart.";
+const EMPTY_TURN_FAILURE_MESSAGE: &str = "Harness turn failed without an error message.";
+
+#[derive(Debug, Clone)]
+pub struct ConsentedHarnessInfo {
+    pub id: HarnessId,
+    pub display_name: String,
+    pub nonfree: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogListing {
+    pub harnesses: Vec<ConsentedHarnessInfo>,
+    pub models: Vec<CatalogModel>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpawnSubagentRequest {
+    pub role: String,
+    pub prompt: String,
+    pub harness: Option<HarnessId>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffortLevel>,
+    pub workspace_subdir: String,
+    pub attenuation: SubagentAttenuation,
+}
+
+pub struct SubagentManagerConfig {
+    pub store: Arc<SqliteStore>,
+    pub harnesses: Arc<HarnessPolicy>,
+    pub bus: Arc<ChangeHub>,
+    pub agentd: Arc<AgentdBroker>,
+    pub mcp_auth: Arc<McpTokenBroker>,
+    pub manager_vms: Arc<ManagerVmPool>,
+    pub manager_runner: Arc<ManagerRunner>,
+    pub shutdown: CancellationToken,
+}
+
+struct ActiveSubagentHandle {
+    parent_conversation_id: ConversationId,
+    parent_subagent_id: Option<SubagentId>,
+    ledger_conversation_id: ConversationId,
+    peer_id: Uuid,
+    session_key: SessionKey,
+    current_turn_id: Option<TurnId>,
+    cancel: CancellationToken,
+    steering_tx: mpsc::UnboundedSender<String>,
+    done_rx: watch::Receiver<bool>,
+}
+
+struct PreparedSubagentDirs {
+    cwd: PathBuf,
+    session_dir: PathBuf,
+    mcp_dir: ConfinedDir,
+    mcp_anchor_dir: PathBuf,
+    mcp_rel_subdirs: Vec<OsString>,
+}
+
+struct SpawnCallerContext {
+    parent_conversation_id: ConversationId,
+    parent_subagent_id: Option<SubagentId>,
+    child_depth: u32,
+}
+
+#[derive(Default)]
+struct SubagentRuntimeState {
+    active: HashMap<SubagentId, ActiveSubagentHandle>,
+    stopping_conversations: HashMap<ConversationId, usize>,
+    pending_child_deliveries: HashMap<SubagentId, usize>,
+    shutting_down: bool,
+}
+
+struct StoppingConversationGuard<'a> {
+    state: &'a StdMutex<SubagentRuntimeState>,
+    conversation_id: ConversationId,
+    released: bool,
+}
+
+impl<'a> StoppingConversationGuard<'a> {
+    fn acquire(
+        state: &'a StdMutex<SubagentRuntimeState>,
+        conversation_id: ConversationId,
+    ) -> (Self, Vec<(SubagentId, ActiveSubagentHandle)>) {
+        let removed = {
+            let mut guard = lock_unpoison(state);
+            *guard
+                .stopping_conversations
+                .entry(conversation_id)
+                .or_insert(0) += 1;
+            let active_ids: Vec<SubagentId> = guard
+                .active
+                .iter()
+                .filter_map(|(&id, handle)| {
+                    (handle.parent_conversation_id == conversation_id).then_some(id)
+                })
+                .collect();
+            let mut extracted = Vec::with_capacity(active_ids.len());
+            for id in active_ids {
+                if let Some(handle) = guard.active.remove(&id) {
+                    extracted.push((id, handle));
+                }
+            }
+            extracted
+        };
+        (
+            Self {
+                state,
+                conversation_id,
+                released: false,
+            },
+            removed,
+        )
+    }
+
+    fn finish(mut self) {
+        self.release();
+        self.released = true;
+    }
+
+    fn release(&self) {
+        let mut guard = lock_unpoison(self.state);
+        if let Some(count) = guard.stopping_conversations.get_mut(&self.conversation_id) {
+            if *count <= 1 {
+                if guard
+                    .stopping_conversations
+                    .remove(&self.conversation_id)
+                    .is_none()
+                {
+                    debug!(
+                        conversation_id = self.conversation_id.as_i64(),
+                        "stopping conversation guard entry already removed"
+                    );
+                }
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl Drop for StoppingConversationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            self.release();
+        }
+    }
+}
+
+struct PendingChildDeliveryGuard {
+    manager: Arc<SubagentManager>,
+    parent_subagent_id: SubagentId,
+    released: bool,
+}
+
+impl PendingChildDeliveryGuard {
+    fn from_locked(
+        manager: &Arc<SubagentManager>,
+        state: &mut SubagentRuntimeState,
+        parent_subagent_id: SubagentId,
+    ) -> Self {
+        *state
+            .pending_child_deliveries
+            .entry(parent_subagent_id)
+            .or_insert(0) += 1;
+        Self {
+            manager: Arc::clone(manager),
+            parent_subagent_id,
+            released: false,
+        }
+    }
+
+    fn finish(mut self) {
+        self.release();
+        self.released = true;
+    }
+
+    fn release(&self) {
+        {
+            let mut guard = lock_unpoison(&self.manager.state);
+            if let Some(count) = guard
+                .pending_child_deliveries
+                .get_mut(&self.parent_subagent_id)
+            {
+                if *count <= 1 {
+                    if guard
+                        .pending_child_deliveries
+                        .remove(&self.parent_subagent_id)
+                        .is_none()
+                    {
+                        debug!(
+                            parent_subagent_id = self.parent_subagent_id.as_i64(),
+                            "pending child delivery counter already removed"
+                        );
+                    }
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        self.manager.notify_active_changed();
+    }
+}
+
+impl Drop for PendingChildDeliveryGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            self.release();
+        }
+    }
+}
+
+pub struct SubagentManager {
+    store: Arc<SqliteStore>,
+    harnesses: Arc<HarnessPolicy>,
+    bus: Arc<ChangeHub>,
+    agentd: Arc<AgentdBroker>,
+    mcp_auth: Arc<McpTokenBroker>,
+    manager_vms: Arc<ManagerVmPool>,
+    manager_runner: Arc<ManagerRunner>,
+    state: StdMutex<SubagentRuntimeState>,
+    active_revision: watch::Sender<u64>,
+    tasks: TaskTracker,
+    shutdown: CancellationToken,
+}
+
+impl SubagentManager {
+    #[must_use]
+    pub fn new(config: SubagentManagerConfig) -> Arc<Self> {
+        Arc::new(Self {
+            store: config.store,
+            harnesses: config.harnesses,
+            bus: config.bus,
+            agentd: config.agentd,
+            mcp_auth: config.mcp_auth,
+            manager_vms: config.manager_vms,
+            manager_runner: config.manager_runner,
+            state: StdMutex::new(SubagentRuntimeState::default()),
+            active_revision: watch::Sender::new(0_u64),
+            tasks: TaskTracker::new(),
+            shutdown: config.shutdown,
+        })
+    }
+
+    fn notify_active_changed(&self) {
+        self.active_revision.send_modify(|rev| {
+            *rev = rev.wrapping_add(1);
+        });
+    }
+
+    pub(super) fn subscribe_active_changes(&self) -> watch::Receiver<u64> {
+        self.active_revision.subscribe()
+    }
+
+    pub(super) fn has_active_children(&self, parent_subagent_id: SubagentId) -> bool {
+        let state = lock_unpoison(&self.state);
+        state
+            .active
+            .values()
+            .any(|handle| handle.parent_subagent_id == Some(parent_subagent_id))
+            || state
+                .pending_child_deliveries
+                .get(&parent_subagent_id)
+                .copied()
+                .unwrap_or(0)
+                > 0
+    }
+
+    pub async fn recover_on_startup(&self) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let recovered = task::spawn_blocking(move || -> Result<Vec<SubagentRun>, StoreError> {
+            let failed =
+                store.mark_running_subagents_failed_on_startup(RESTART_FAILED_SUBAGENT_REASON)?;
+            for run in &failed {
+                store.clear_streaming_tails(run.ledger_conversation_id)?;
+            }
+            Ok(failed)
+        })
+        .await;
+        match recovered {
+            Ok(Ok(failed)) if !failed.is_empty() => {
+                info!(
+                    count = failed.len(),
+                    "failed stale running subagents on startup"
+                );
+                self.bus.push(ChangeTopic::Ledger);
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                error!(
+                    error = &err as &dyn Error,
+                    "failed to recover stale running subagents on startup"
+                );
+            }
+            Err(err) => {
+                error!(
+                    %err,
+                    "startup subagent recovery task ended abnormally"
+                );
+            }
+        }
+    }
+
+    pub async fn list_models(
+        &self,
+        principal: &McpPrincipal,
+    ) -> Result<CatalogListing, SubagentRuntimeError> {
+        require_manage_access(principal)?;
+        let store = Arc::clone(&self.store);
+        let harnesses = Arc::clone(&self.harnesses);
+        task::spawn_blocking(move || -> Result<CatalogListing, SubagentRuntimeError> {
+            let allowed = harnesses
+                .allowed_harnesses(&store)
+                .map_err(SubagentRuntimeError::Store)?;
+            let all_models = store
+                .list_catalog_models()
+                .map_err(SubagentRuntimeError::Store)?;
+            let models = filter_allowed_models(&harnesses, all_models, &allowed);
+            let consented_harnesses = harnesses
+                .manager_harness_dtos(&allowed)
+                .into_iter()
+                .filter(|entry| entry.allowed)
+                .map(|entry| ConsentedHarnessInfo {
+                    id: entry.id,
+                    display_name: entry.display_name,
+                    nonfree: entry.nonfree,
+                })
+                .collect();
+            Ok(CatalogListing {
+                harnesses: consented_harnesses,
+                models,
+            })
+        })
+        .await
+        .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
+    }
+
+    pub async fn spawn_subagent(
+        self: &Arc<Self>,
+        principal: &McpPrincipal,
+        request: SpawnSubagentRequest,
+    ) -> Result<SubagentRun, SubagentRuntimeError> {
+        let validated = self.prepare_spawn_plan(principal, request).await?;
+        let principal_owned = principal.clone();
+        let manager = Arc::clone(self);
+        let (result_tx, result_rx) = oneshot::channel();
+        let handle = self.tasks.spawn(async move {
+            let outcome = manager
+                .execute_spawn_plan(&principal_owned, validated)
+                .await;
+            if result_tx.send(outcome).is_err() {
+                debug!("spawn_subagent caller dropped before receiving spawn result");
+            }
+        });
+        debug!(
+            task_id = %handle.id(),
+            "spawned subagent launch coordinator task"
+        );
+        result_rx
+            .await
+            .map_err(|_| SubagentRuntimeError::ShuttingDown)?
+    }
+
+    async fn execute_spawn_plan(
+        self: &Arc<Self>,
+        principal: &McpPrincipal,
+        validated: ValidatedSpawnPlan,
+    ) -> Result<SubagentRun, SubagentRuntimeError> {
+        let vm_paths = self
+            .manager_vms
+            .conversation_vm_paths(validated.new_run.parent_conversation_id)
+            .await;
+
+        let run = self
+            .create_subagent_record(validated.new_run, validated.config.clone())
+            .await?;
+        self.bus.push(ChangeTopic::Ledger);
+
+        let prepared = match self
+            .prepare_subagent_environment(
+                principal,
+                &run,
+                &vm_paths.workspace_dir,
+                &vm_paths.session_dir,
+                validated.attenuation,
+            )
+            .await
+        {
+            Ok(env) => env,
+            Err(err) => {
+                self.cleanup_failed_spawn(run.id, &err.to_string()).await;
+                return Err(err);
+            }
+        };
+
+        let session_key = match subagent_session_key(run.id) {
+            Ok(key) => key,
+            Err(err) => {
+                self.cleanup_failed_spawn(run.id, &err.to_string()).await;
+                return Err(err);
+            }
+        };
+        let start_spec = StartSessionSpec {
+            harness: validated.config.harness,
+            cwd: prepared.cwd,
+            session_dir: prepared.session_dir,
+            resume_session_id: None,
+            model: validated.config.model,
+            reasoning_effort: effort_to_wire(validated.config.reasoning_effort),
+            system_prompt_append: Some(build_subagent_system_prompt(
+                &run.role,
+                &run.workspace_subdir,
+                vm_paths.has_git_mount,
+                vm_paths.has_project_mount,
+                validated.can_spawn_nested,
+            )),
+            mcp_config_path: Some(prepared.mcp_config_path),
+            disable_subagents: true,
+        };
+
+        let (cancel, steering_rx, done_tx) =
+            match self.register_active_subagent(&run, validated.peer_id, &session_key) {
+                Ok(channels) => channels,
+                Err(err) => {
+                    self.cleanup_failed_spawn(run.id, &err.to_string()).await;
+                    return Err(err);
+                }
+            };
+
+        let manager = Arc::clone(self);
+        let launch = SubagentLaunch {
+            run: run.clone(),
+            peer_id: validated.peer_id,
+            session_key,
+            start_spec,
+            effort: effort_to_wire(validated.config.reasoning_effort),
+            cancel,
+            steering_rx,
+            done_tx,
+        };
+        let handle = self.tasks.spawn(async move {
+            run_subagent_lifecycle(manager, launch).await;
+        });
+        debug!(
+            subagent_id = run.id.as_i64(),
+            task_id = %handle.id(),
+            "spawned subagent lifecycle task"
+        );
+
+        self.manager_runner
+            .notify_background_work_changed(run.parent_conversation_id)
+            .await;
+        Ok(run)
+    }
+
+    async fn prepare_spawn_plan(
+        &self,
+        principal: &McpPrincipal,
+        request: SpawnSubagentRequest,
+    ) -> Result<ValidatedSpawnPlan, SubagentRuntimeError> {
+        if self.shutdown.is_cancelled() || lock_unpoison(&self.state).shutting_down {
+            return Err(SubagentRuntimeError::ShuttingDown);
+        }
+        require_manage_access(principal)?;
+        if principal.subagent_depth >= MAX_SUBAGENT_DEPTH {
+            return Err(SubagentRuntimeError::DepthLimitExceeded {
+                depth: principal.subagent_depth.saturating_add(1),
+                max_depth: MAX_SUBAGENT_DEPTH,
+            });
+        }
+
+        let caller = self.resolve_spawn_caller(principal).await?;
+        if lock_unpoison(&self.state)
+            .stopping_conversations
+            .contains_key(&caller.parent_conversation_id)
+        {
+            return Err(SubagentRuntimeError::ConversationStopping {
+                conversation_id: caller.parent_conversation_id,
+            });
+        }
+        let normalized_subdir = normalize_workspace_subdir(&request.workspace_subdir)
+            .map_err(SubagentRuntimeError::Validation)?;
+        let config = self
+            .resolve_subagent_config(
+                caller.parent_conversation_id,
+                request.harness.as_ref(),
+                request.model.as_deref(),
+                request.reasoning_effort,
+            )
+            .await?;
+
+        let new_run = NewSubagentRun {
+            parent_conversation_id: caller.parent_conversation_id,
+            parent_subagent_id: caller.parent_subagent_id,
+            project_id: principal.project_id.clone(),
+            role: request.role,
+            task_prompt: request.prompt,
+            workspace_subdir: normalized_subdir,
+            harness: config.harness.clone(),
+            model: config.model.clone(),
+            reasoning_effort: config.reasoning_effort,
+            depth: caller.child_depth,
+        };
+        let validated = new_run
+            .validate()
+            .map_err(SubagentRuntimeError::Validation)?;
+        let preview_label = build_author_label(SubagentId::new(0), &validated.role);
+        let preview_principal = principal
+            .attenuate_for_subagent(
+                String::from("preview"),
+                SubagentId::new(0),
+                &preview_label,
+                &request.attenuation,
+            )
+            .map_err(SubagentRuntimeError::Attenuation)?;
+        let can_spawn_nested = preview_principal.has_permission(McpPermission::SubagentsManage);
+
+        let Some(peer_id) = self
+            .agentd
+            .connected_peer_for_conversation(caller.parent_conversation_id)
+        else {
+            return Err(SubagentRuntimeError::ParentVmUnavailable {
+                conversation_id: caller.parent_conversation_id,
+            });
+        };
+
+        Ok(ValidatedSpawnPlan {
+            new_run,
+            config,
+            attenuation: request.attenuation,
+            peer_id,
+            can_spawn_nested,
+        })
+    }
+
+    fn register_active_subagent(
+        &self,
+        run: &SubagentRun,
+        peer_id: Uuid,
+        session_key: &SessionKey,
+    ) -> Result<
+        (
+            CancellationToken,
+            mpsc::UnboundedReceiver<String>,
+            watch::Sender<bool>,
+        ),
+        SubagentRuntimeError,
+    > {
+        let cancel = self.shutdown.child_token();
+        let (steering_tx, steering_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = watch::channel(false);
+        let mut state = lock_unpoison(&self.state);
+        if state.shutting_down || self.shutdown.is_cancelled() {
+            return Err(SubagentRuntimeError::ShuttingDown);
+        }
+        if state
+            .stopping_conversations
+            .contains_key(&run.parent_conversation_id)
+        {
+            return Err(SubagentRuntimeError::ConversationStopping {
+                conversation_id: run.parent_conversation_id,
+            });
+        }
+        if let Some(parent_sub_id) = run.parent_subagent_id
+            && !state.active.contains_key(&parent_sub_id)
+        {
+            return Err(SubagentRuntimeError::ParentSubagentNotActive { id: parent_sub_id });
+        }
+        if state
+            .active
+            .insert(
+                run.id,
+                ActiveSubagentHandle {
+                    parent_conversation_id: run.parent_conversation_id,
+                    parent_subagent_id: run.parent_subagent_id,
+                    ledger_conversation_id: run.ledger_conversation_id,
+                    peer_id,
+                    session_key: session_key.clone(),
+                    current_turn_id: None,
+                    cancel: cancel.clone(),
+                    steering_tx,
+                    done_rx,
+                },
+            )
+            .is_some()
+        {
+            warn!(
+                subagent_id = run.id.as_i64(),
+                "replaced existing active subagent handle"
+            );
+        }
+        drop(state);
+        self.notify_active_changed();
+        Ok((cancel, steering_rx, done_tx))
+    }
+
+    pub async fn send_message(
+        &self,
+        principal: &McpPrincipal,
+        subagent_id: SubagentId,
+        message: &str,
+    ) -> Result<SubagentRun, SubagentRuntimeError> {
+        require_manage_access(principal)?;
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return Err(SubagentRuntimeError::BlankMessage);
+        }
+        let run = self.get_owned_subagent(principal, subagent_id).await?;
+        if run.status.is_terminal() {
+            return Err(SubagentRuntimeError::AlreadyTerminal {
+                id: run.id,
+                status: run.status,
+            });
+        }
+        let queued = {
+            let state = lock_unpoison(&self.state);
+            state
+                .active
+                .get(&subagent_id)
+                .is_some_and(|handle| handle.steering_tx.send(trimmed.to_owned()).is_ok())
+        };
+        if !queued {
+            let refreshed = self.get_owned_subagent(principal, subagent_id).await?;
+            return Err(SubagentRuntimeError::AlreadyTerminal {
+                id: refreshed.id,
+                status: refreshed.status,
+            });
+        }
+        Ok(run)
+    }
+
+    pub async fn list_subagents(
+        &self,
+        principal: &McpPrincipal,
+        status_filter: Option<SubagentStatus>,
+    ) -> Result<Vec<SubagentRun>, SubagentRuntimeError> {
+        require_manage_access(principal)?;
+        let runs = match principal.sub {
+            McpSubject::ManagerConversation(conv_id) => {
+                let store = Arc::clone(&self.store);
+                let project_id = principal.project_id.clone();
+                task::spawn_blocking(move || -> Result<Vec<SubagentRun>, StoreError> {
+                    Ok(store
+                        .list_subagents_for_conversation(conv_id)?
+                        .into_iter()
+                        .filter(|run| run.project_id == project_id)
+                        .collect())
+                })
+                .await
+                .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
+                .map_err(SubagentRuntimeError::Store)?
+            }
+            McpSubject::Subagent(caller_id) => {
+                let store = Arc::clone(&self.store);
+                let project_id = principal.project_id.clone();
+                task::spawn_blocking(move || -> Result<Vec<SubagentRun>, StoreError> {
+                    let Some(caller_run) = store.get_subagent(caller_id)? else {
+                        return Ok(Vec::new());
+                    };
+                    if caller_run.project_id != project_id {
+                        return Ok(Vec::new());
+                    }
+                    Ok(store
+                        .list_subagents_for_conversation(caller_run.parent_conversation_id)?
+                        .into_iter()
+                        .filter(|run| {
+                            run.project_id == project_id
+                                && run.parent_subagent_id == Some(caller_id)
+                        })
+                        .collect())
+                })
+                .await
+                .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
+                .map_err(SubagentRuntimeError::Store)?
+            }
+            McpSubject::Tab(_) | McpSubject::Vm(_) => {
+                return Err(SubagentRuntimeError::RequiresManagerOrSubagentSession);
+            }
+        };
+        Ok(match status_filter {
+            Some(status) => runs
+                .into_iter()
+                .filter(|run| run.status == status)
+                .collect(),
+            None => runs,
+        })
+    }
+
+    pub async fn get_owned_subagent(
+        &self,
+        principal: &McpPrincipal,
+        subagent_id: SubagentId,
+    ) -> Result<SubagentRun, SubagentRuntimeError> {
+        require_manage_access(principal)?;
+        let store = Arc::clone(&self.store);
+        let maybe_run = task::spawn_blocking(move || store.get_subagent(subagent_id))
+            .await
+            .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
+            .map_err(SubagentRuntimeError::Store)?;
+        let Some(run) = maybe_run else {
+            return Err(SubagentRuntimeError::NotFound { id: subagent_id });
+        };
+        if !is_owned_by_principal(&run, principal) {
+            return Err(SubagentRuntimeError::NotFound { id: subagent_id });
+        }
+        Ok(run)
+    }
+
+    pub async fn stop_owned_subagent(
+        self: &Arc<Self>,
+        principal: &McpPrincipal,
+        subagent_id: SubagentId,
+    ) -> Result<SubagentRun, SubagentRuntimeError> {
+        let owned = self.get_owned_subagent(principal, subagent_id).await?;
+        self.stop_subagent(owned.id, false).await
+    }
+
+    pub async fn stop_subagent(
+        self: &Arc<Self>,
+        subagent_id: SubagentId,
+        wake_parent: bool,
+    ) -> Result<SubagentRun, SubagentRuntimeError> {
+        let (target_handle, mut pending_guard) = {
+            let mut state = lock_unpoison(&self.state);
+            let removed = state.active.remove(&subagent_id);
+            let guard = if wake_parent {
+                removed
+                    .as_ref()
+                    .and_then(|handle| handle.parent_subagent_id)
+                    .map(|parent_id| {
+                        PendingChildDeliveryGuard::from_locked(self, &mut state, parent_id)
+                    })
+            } else {
+                None
+            };
+            (removed, guard)
+        };
+        if target_handle.is_some() && !wake_parent {
+            self.notify_active_changed();
+        }
+
+        let store = Arc::clone(&self.store);
+        let stop_outcome = task::spawn_blocking(move || store.stop_subagent(subagent_id))
+            .await
+            .map_err(|source| SubagentRuntimeError::BlockingTask { source })?;
+        let stopped = match stop_outcome {
+            Ok(run) => run,
+            Err(err) => {
+                self.recover_handle_after_stop_error(subagent_id, target_handle, &err)
+                    .await;
+                if let Some(guard) = pending_guard {
+                    guard.finish();
+                }
+                return Err(map_subagent_store_error(err));
+            }
+        };
+
+        if wake_parent
+            && pending_guard.is_none()
+            && let Some(parent_sub_id) = stopped.parent_subagent_id
+        {
+            let mut state = lock_unpoison(&self.state);
+            pending_guard = Some(PendingChildDeliveryGuard::from_locked(
+                self,
+                &mut state,
+                parent_sub_id,
+            ));
+        }
+
+        self.stop_descendants(subagent_id).await;
+        if let Some(handle) = target_handle {
+            self.teardown_removed_handle(subagent_id, handle, stopped.ledger_conversation_id)
+                .await;
+        } else {
+            self.clear_subagent_streaming_tails(stopped.ledger_conversation_id)
+                .await;
+        }
+        self.mcp_auth.revoke_subagent(subagent_id).await;
+        self.manager_runner
+            .notify_background_work_changed(stopped.parent_conversation_id)
+            .await;
+
+        if wake_parent {
+            self.notify_parent_terminal(&stopped, pending_guard).await;
+        } else if let Some(guard) = pending_guard {
+            guard.finish();
+        }
+        Ok(stopped)
+    }
+
+    async fn recover_handle_after_stop_error(
+        &self,
+        subagent_id: SubagentId,
+        target_handle: Option<ActiveSubagentHandle>,
+        err: &StoreError,
+    ) {
+        let Some(handle) = target_handle else {
+            return;
+        };
+        let is_terminal_or_missing = matches!(
+            err,
+            StoreError::Subagent(
+                SubagentStoreError::AlreadyTerminal { .. } | SubagentStoreError::NotFound { .. }
+            )
+        );
+        if is_terminal_or_missing {
+            let parent_conv_id = handle.parent_conversation_id;
+            let ledger_conv_id = handle.ledger_conversation_id;
+            self.teardown_removed_handle(subagent_id, handle, ledger_conv_id)
+                .await;
+            self.mcp_auth.revoke_subagent(subagent_id).await;
+            self.manager_runner
+                .notify_background_work_changed(parent_conv_id)
+                .await;
+            return;
+        }
+        let restore_blocked = {
+            let mut state = lock_unpoison(&self.state);
+            if state.shutting_down || self.shutdown.is_cancelled() || handle.cancel.is_cancelled() {
+                Some(handle)
+            } else {
+                if state.active.insert(subagent_id, handle).is_some() {
+                    warn!(
+                        subagent_id = subagent_id.as_i64(),
+                        "replaced active subagent handle while restoring after stop error"
+                    );
+                }
+                None
+            }
+        };
+        if let Some(handle) = restore_blocked {
+            let parent_conv_id = handle.parent_conversation_id;
+            let ledger_conv_id = handle.ledger_conversation_id;
+            self.teardown_removed_handle(subagent_id, handle, ledger_conv_id)
+                .await;
+            self.mcp_auth.revoke_subagent(subagent_id).await;
+            self.manager_runner
+                .notify_background_work_changed(parent_conv_id)
+                .await;
+        } else {
+            self.notify_active_changed();
+        }
+    }
+
+    pub async fn submit_result(
+        self: &Arc<Self>,
+        subagent_id: SubagentId,
+        project_id: &ProjectId,
+        summary: &str,
+        content: &str,
+    ) -> Result<SubagentRun, SubagentRuntimeError> {
+        if self.shutdown.is_cancelled() || lock_unpoison(&self.state).shutting_down {
+            return Err(SubagentRuntimeError::ShuttingDown);
+        }
+        let (validated_summary, validated_content) = validate_result_submission(summary, content)
+            .map_err(SubagentRuntimeError::Validation)?;
+        let summary_owned = validated_summary.to_owned();
+        let content_owned = validated_content.to_owned();
+        let expected_project = project_id.clone();
+
+        let (result_tx, result_rx) = oneshot::channel();
+        let manager = Arc::clone(self);
+        let handle = self.tasks.spawn(async move {
+            let commit_outcome = manager
+                .commit_subagent_result(subagent_id, expected_project, summary_owned, content_owned)
+                .await;
+            let completed = match commit_outcome {
+                Ok(run) => run,
+                Err(err) => {
+                    if result_tx.send(Err(err)).is_err() {
+                        debug!(
+                            subagent_id = subagent_id.as_i64(),
+                            "submit_result caller dropped before receiving commit error"
+                        );
+                    }
+                    return;
+                }
+            };
+            if result_tx.send(Ok(completed.clone())).is_err() {
+                debug!(
+                    subagent_id = subagent_id.as_i64(),
+                    "submit_result caller dropped before receiving commit outcome"
+                );
+            }
+            manager.finalize_submitted_subagent(completed).await;
+        });
+        debug!(
+            subagent_id = subagent_id.as_i64(),
+            task_id = %handle.id(),
+            "spawned subagent result commit and teardown task"
+        );
+        result_rx
+            .await
+            .map_err(|_| SubagentRuntimeError::ShuttingDown)?
+    }
+
+    async fn commit_subagent_result(
+        &self,
+        subagent_id: SubagentId,
+        expected_project: ProjectId,
+        summary: String,
+        content: String,
+    ) -> Result<SubagentRun, SubagentRuntimeError> {
+        let store = Arc::clone(&self.store);
+        let existing = task::spawn_blocking(move || store.get_subagent(subagent_id))
+            .await
+            .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
+            .map_err(SubagentRuntimeError::Store)?;
+        let Some(existing_run) = existing else {
+            return Err(SubagentRuntimeError::NotFound { id: subagent_id });
+        };
+        if existing_run.project_id != expected_project {
+            return Err(SubagentRuntimeError::NotFound { id: subagent_id });
+        }
+
+        let store = Arc::clone(&self.store);
+        task::spawn_blocking(move || store.complete_subagent(subagent_id, &summary, &content))
+            .await
+            .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
+            .map_err(map_subagent_store_error)
+    }
+
+    async fn finalize_submitted_subagent(self: &Arc<Self>, completed: SubagentRun) {
+        let (target_handle, pending_guard) = {
+            let mut state = lock_unpoison(&self.state);
+            let guard = completed.parent_subagent_id.map(|parent_id| {
+                PendingChildDeliveryGuard::from_locked(self, &mut state, parent_id)
+            });
+            let removed = state.active.remove(&completed.id);
+            (removed, guard)
+        };
+        if target_handle.is_some() && pending_guard.is_none() {
+            self.notify_active_changed();
+        }
+
+        self.stop_descendants(completed.id).await;
+        if let Some(handle) = target_handle {
+            self.teardown_removed_handle(completed.id, handle, completed.ledger_conversation_id)
+                .await;
+        } else {
+            self.clear_subagent_streaming_tails(completed.ledger_conversation_id)
+                .await;
+        }
+        self.mcp_auth.revoke_subagent(completed.id).await;
+        self.manager_runner
+            .notify_background_work_changed(completed.parent_conversation_id)
+            .await;
+        self.notify_parent_terminal(&completed, pending_guard).await;
+    }
+
+    pub(super) fn set_active_turn_id(&self, subagent_id: SubagentId, turn_id: Option<TurnId>) {
+        let mut state = lock_unpoison(&self.state);
+        if let Some(handle) = state.active.get_mut(&subagent_id) {
+            handle.current_turn_id = turn_id;
+        }
+    }
+
+    pub(super) fn cleanup_on_runner_exit(
+        self: &Arc<Self>,
+        subagent_id: SubagentId,
+        parent_conversation_id: ConversationId,
+        ledger_conversation_id: ConversationId,
+    ) {
+        let removed = lock_unpoison(&self.state).active.remove(&subagent_id);
+        let Some(handle) = removed else {
+            return;
+        };
+        self.notify_active_changed();
+        debug!(
+            subagent_id = subagent_id.as_i64(),
+            "removed subagent active handle on runner exit"
+        );
+        self.close_agentd_session(&handle);
+        let manager = Arc::clone(self);
+        let task_handle = self.tasks.spawn(async move {
+            manager.stop_descendants(subagent_id).await;
+            manager
+                .clear_subagent_streaming_tails(ledger_conversation_id)
+                .await;
+            manager.mcp_auth.revoke_subagent(subagent_id).await;
+            manager
+                .manager_runner
+                .notify_background_work_changed(parent_conversation_id)
+                .await;
+        });
+        debug!(
+            subagent_id = subagent_id.as_i64(),
+            task_id = %task_handle.id(),
+            "spawned fallback subagent exit cleanup task"
+        );
+    }
+
+    pub(super) async fn clear_subagent_streaming_tails(&self, ledger_conv_id: ConversationId) {
+        let store = Arc::clone(&self.store);
+        match task::spawn_blocking(move || store.clear_streaming_tails(ledger_conv_id)).await {
+            Ok(Ok(())) => self.bus.push(ChangeTopic::Ledger),
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = ledger_conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to clear subagent streaming tails"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = ledger_conv_id.as_i64(),
+                    %err,
+                    "subagent clear streaming tails task failed"
+                );
+            }
+        }
+    }
+
+    pub(super) async fn fail_from_runner(
+        self: &Arc<Self>,
+        subagent_id: SubagentId,
+        error_message: String,
+    ) {
+        let normalized_message = if error_message.trim().is_empty() {
+            String::from(EMPTY_TURN_FAILURE_MESSAGE)
+        } else {
+            error_message
+        };
+        self.stop_descendants(subagent_id).await;
+        let store = Arc::clone(&self.store);
+        let outcome =
+            task::spawn_blocking(move || store.fail_subagent(subagent_id, &normalized_message))
+                .await;
+        let failed = match outcome {
+            Ok(Ok(run)) => run,
+            Ok(Err(StoreError::Subagent(
+                SubagentStoreError::AlreadyTerminal { .. } | SubagentStoreError::NotFound { .. },
+            ))) => return,
+            Ok(Err(err)) => {
+                warn!(
+                    subagent_id = subagent_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to mark subagent failed in store"
+                );
+                return;
+            }
+            Err(err) => {
+                warn!(
+                    subagent_id = subagent_id.as_i64(),
+                    %err,
+                    "subagent fail storage task ended abnormally"
+                );
+                return;
+            }
+        };
+
+        let (removed, pending_guard) = {
+            let mut state = lock_unpoison(&self.state);
+            let guard = failed.parent_subagent_id.map(|parent_id| {
+                PendingChildDeliveryGuard::from_locked(self, &mut state, parent_id)
+            });
+            let removed = state.active.remove(&subagent_id);
+            (removed, guard)
+        };
+        if removed.is_some() && pending_guard.is_none() {
+            self.notify_active_changed();
+        }
+        if let Some(handle) = removed {
+            self.close_agentd_session(&handle);
+        }
+        self.clear_subagent_streaming_tails(failed.ledger_conversation_id)
+            .await;
+        self.mcp_auth.revoke_subagent(subagent_id).await;
+
+        let manager = Arc::clone(self);
+        let notify_handle = self.tasks.spawn(async move {
+            manager
+                .manager_runner
+                .notify_background_work_changed(failed.parent_conversation_id)
+                .await;
+            manager.notify_parent_terminal(&failed, pending_guard).await;
+        });
+        debug!(
+            subagent_id = subagent_id.as_i64(),
+            task_id = %notify_handle.id(),
+            "spawned subagent failure notification task"
+        );
+    }
+
+    async fn stop_descendants(&self, ancestor_id: SubagentId) {
+        let descendants = self.take_active_descendants(ancestor_id);
+        if !descendants.is_empty() {
+            self.notify_active_changed();
+            self.stop_removed_handles_silently(descendants).await;
+        }
+    }
+
+    fn take_active_descendants(
+        &self,
+        ancestor_id: SubagentId,
+    ) -> Vec<(SubagentId, ActiveSubagentHandle)> {
+        let mut state = lock_unpoison(&self.state);
+        let mut children_by_parent: HashMap<SubagentId, Vec<SubagentId>> = HashMap::new();
+        for (&id, handle) in &state.active {
+            if let Some(parent_id) = handle.parent_subagent_id {
+                children_by_parent.entry(parent_id).or_default().push(id);
+            }
+        }
+        let mut stack = vec![ancestor_id];
+        let mut visited = HashSet::new();
+        let mut descendant_ids = Vec::new();
+        while let Some(current) = stack.pop() {
+            if let Some(children) = children_by_parent.get(&current) {
+                for &child in children {
+                    if visited.insert(child) {
+                        descendant_ids.push(child);
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        descendant_ids.reverse();
+        let mut extracted = Vec::with_capacity(descendant_ids.len());
+        for id in descendant_ids {
+            if let Some(handle) = state.active.remove(&id) {
+                extracted.push((id, handle));
+            }
+        }
+        extracted
+    }
+
+    async fn teardown_removed_handle(
+        &self,
+        subagent_id: SubagentId,
+        mut handle: ActiveSubagentHandle,
+        ledger_conv_id: ConversationId,
+    ) {
+        handle.cancel.cancel();
+        self.close_agentd_session(&handle);
+        if let Err(err) = handle.done_rx.wait_for(|&finished| finished).await {
+            debug!(
+                subagent_id = subagent_id.as_i64(),
+                %err,
+                "subagent completion watch closed during teardown"
+            );
+        }
+        self.clear_subagent_streaming_tails(ledger_conv_id).await;
+    }
+
+    fn close_agentd_session(&self, handle: &ActiveSubagentHandle) {
+        if let Some(ref turn_id) = handle.current_turn_id
+            && let Err(err) = self
+                .agentd
+                .cancel_turn(handle.peer_id, &handle.session_key, turn_id)
+        {
+            debug!(
+                peer_id = %handle.peer_id,
+                session_key = %handle.session_key,
+                error = &err as &dyn Error,
+                "agentd cancel_turn for subagent returned error"
+            );
+        }
+        if let Err(err) = self
+            .agentd
+            .send_close_session_nowait(handle.peer_id, &handle.session_key)
+        {
+            debug!(
+                peer_id = %handle.peer_id,
+                session_key = %handle.session_key,
+                error = &err as &dyn Error,
+                "agentd close_session for subagent returned error"
+            );
+        }
+    }
+
+    async fn notify_parent_terminal(
+        &self,
+        run: &SubagentRun,
+        pending_guard: Option<PendingChildDeliveryGuard>,
+    ) {
+        if self.shutdown.is_cancelled() {
+            if let Some(guard) = pending_guard {
+                guard.finish();
+            }
+            return;
+        }
+        let summary = terminal_notification_summary(run);
+        let notified_at = run.finished_at.unwrap_or_else(current_unix_millis);
+
+        if let Some(parent_sub_id) = run.parent_subagent_id {
+            let steering_message = format_subagent_notification(
+                Some(run.id),
+                &run.role,
+                run.status,
+                &summary,
+                notified_at,
+            );
+            let delivered = {
+                let state = lock_unpoison(&self.state);
+                state
+                    .active
+                    .get(&parent_sub_id)
+                    .is_some_and(|handle| handle.steering_tx.send(steering_message).is_ok())
+            };
+            if let Some(guard) = pending_guard {
+                guard.finish();
+            }
+            if delivered {
+                return;
+            }
+        } else if let Some(guard) = pending_guard {
+            guard.finish();
+        }
+
+        let parent_conv_id = run.parent_conversation_id;
+        let block = NewBlock::visible(BlockPayload::SubagentNotification {
+            subagent_id: Some(run.id),
+            role: run.role.clone(),
+            status: run.status,
+            summary,
+            notified_at,
+        });
+        let store = Arc::clone(&self.store);
+        let bus = Arc::clone(&self.bus);
+        let manager_runner = Arc::clone(&self.manager_runner);
+        self.manager_runner
+            .with_conversation_stop_lock(parent_conv_id, || async move {
+                match manager_runner.can_be_woken_up(parent_conv_id).await {
+                    Ok(WakeEligibility::Ready | WakeEligibility::BusyTurn) => {
+                        match task::spawn_blocking(move || {
+                            store.append_blocks(parent_conv_id, &[block])
+                        })
+                        .await
+                        {
+                            Ok(Ok(_)) => {
+                                bus.push(ChangeTopic::Ledger);
+                                manager_runner.wake(parent_conv_id);
+                            }
+                            Ok(Err(err)) => {
+                                warn!(
+                                    conversation_id = parent_conv_id.as_i64(),
+                                    error = &err as &dyn Error,
+                                    "failed to append subagent notification to parent conversation"
+                                );
+                            }
+                            Err(err) => {
+                                warn!(
+                                    conversation_id = parent_conv_id.as_i64(),
+                                    %err,
+                                    "parent subagent notification task failed"
+                                );
+                            }
+                        }
+                    }
+                    Ok(
+                        WakeEligibility::StoppedByUser
+                        | WakeEligibility::Latched
+                        | WakeEligibility::Missing,
+                    ) => {
+                        debug!(
+                            conversation_id = parent_conv_id.as_i64(),
+                            "skipping parent wake for subagent terminal event"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            conversation_id = parent_conv_id.as_i64(),
+                            error = &err as &dyn Error,
+                            "failed to evaluate parent wake eligibility for subagent"
+                        );
+                    }
+                }
+            })
+            .await;
+    }
+
+    async fn resolve_spawn_caller(
+        &self,
+        principal: &McpPrincipal,
+    ) -> Result<SpawnCallerContext, SubagentRuntimeError> {
+        match principal.sub {
+            McpSubject::ManagerConversation(conv_id) => Ok(SpawnCallerContext {
+                parent_conversation_id: conv_id,
+                parent_subagent_id: None,
+                child_depth: 1,
+            }),
+            McpSubject::Subagent(caller_id) => {
+                let store = Arc::clone(&self.store);
+                let maybe_run = task::spawn_blocking(move || store.get_subagent(caller_id))
+                    .await
+                    .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
+                    .map_err(SubagentRuntimeError::Store)?;
+                let Some(parent_run) = maybe_run else {
+                    return Err(SubagentRuntimeError::NotFound { id: caller_id });
+                };
+                if parent_run.project_id != principal.project_id {
+                    return Err(SubagentRuntimeError::NotFound { id: caller_id });
+                }
+                if parent_run.status.is_terminal() {
+                    return Err(SubagentRuntimeError::ParentSubagentNotRunning {
+                        id: parent_run.id,
+                        status: parent_run.status,
+                    });
+                }
+                let child_depth = parent_run.depth.saturating_add(1);
+                if child_depth > MAX_SUBAGENT_DEPTH {
+                    return Err(SubagentRuntimeError::DepthLimitExceeded {
+                        depth: child_depth,
+                        max_depth: MAX_SUBAGENT_DEPTH,
+                    });
+                }
+                Ok(SpawnCallerContext {
+                    parent_conversation_id: parent_run.parent_conversation_id,
+                    parent_subagent_id: Some(parent_run.id),
+                    child_depth,
+                })
+            }
+            McpSubject::Tab(_) | McpSubject::Vm(_) => {
+                Err(SubagentRuntimeError::RequiresManagerOrSubagentSession)
+            }
+        }
+    }
+
+    async fn resolve_subagent_config(
+        &self,
+        parent_conv_id: ConversationId,
+        harness: Option<&HarnessId>,
+        model: Option<&str>,
+        reasoning_effort: Option<ReasoningEffortLevel>,
+    ) -> Result<ConversationConfig, SubagentRuntimeError> {
+        let store = Arc::clone(&self.store);
+        let harnesses = Arc::clone(&self.harnesses);
+        let req_harness = harness.cloned();
+        let req_model = model.map(str::to_owned);
+        task::spawn_blocking(
+            move || -> Result<ConversationConfig, SubagentRuntimeError> {
+                let allowed = harnesses
+                    .allowed_harnesses(&store)
+                    .map_err(SubagentRuntimeError::Store)?;
+                if let Some(ref requested) = req_harness {
+                    ensure_harness_usable(&harnesses, &allowed, requested)?;
+                }
+                let all_models = store
+                    .list_catalog_models()
+                    .map_err(SubagentRuntimeError::Store)?;
+                let allowed_models = filter_allowed_models(&harnesses, all_models, &allowed);
+                let parent_blocks = store
+                    .list_blocks(parent_conv_id)
+                    .map_err(SubagentRuntimeError::Store)?;
+                let parent_config = active_conversation_config(&parent_blocks);
+                let resolved = resolve_config(
+                    &harnesses,
+                    &allowed_models,
+                    parent_config.as_ref(),
+                    req_harness.as_ref(),
+                    req_model.as_deref(),
+                    reasoning_effort,
+                )
+                .map_err(|source| SubagentRuntimeError::ConfigSelection { source })?;
+                ensure_harness_usable(&harnesses, &allowed, &resolved.harness)?;
+                Ok(resolved)
+            },
+        )
+        .await
+        .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
+    }
+
+    async fn create_subagent_record(
+        &self,
+        new_run: NewSubagentRun,
+        config: ConversationConfig,
+    ) -> Result<SubagentRun, SubagentRuntimeError> {
+        let store = Arc::clone(&self.store);
+        let outcome = task::spawn_blocking(
+            move || -> Result<SubagentRun, (Option<SubagentId>, SubagentRuntimeError)> {
+                let run = store
+                    .create_subagent(&new_run)
+                    .map_err(|err| (None, map_subagent_store_error(err)))?;
+                let initial_blocks = vec![
+                    config_block(config),
+                    NewBlock::visible(BlockPayload::Text {
+                        role: Role::User,
+                        content: run.task_prompt.clone(),
+                        queued_from: None,
+                    }),
+                ];
+                let appended = store
+                    .append_blocks(run.ledger_conversation_id, &initial_blocks)
+                    .map_err(|err| (Some(run.id), SubagentRuntimeError::Store(err)))?;
+                debug!(
+                    subagent_id = run.id.as_i64(),
+                    appended = appended.len(),
+                    "persisted initial subagent ledger blocks"
+                );
+                Ok(run)
+            },
+        )
+        .await
+        .map_err(|source| SubagentRuntimeError::BlockingTask { source })?;
+        match outcome {
+            Ok(run) => Ok(run),
+            Err((Some(subagent_id), err)) => {
+                self.cleanup_failed_spawn(subagent_id, &err.to_string())
+                    .await;
+                Err(err)
+            }
+            Err((None, err)) => Err(err),
+        }
+    }
+
+    async fn prepare_subagent_environment(
+        &self,
+        principal: &McpPrincipal,
+        run: &SubagentRun,
+        workspace_dir: &Path,
+        session_dir: &Path,
+        attenuation: SubagentAttenuation,
+    ) -> Result<PreparedSubagentEnvStrings, SubagentRuntimeError> {
+        let workspaces_root = self.manager_vms.workspaces_root();
+        let sessions_root = self.manager_vms.sessions_root();
+        let Some(conv_dir_name) = session_dir.file_name().map(OsStr::to_os_string) else {
+            return Err(SubagentRuntimeError::PrepareDirectory {
+                path: session_dir.to_path_buf(),
+                source: ConfinedPathError::OutsideRoot,
+            });
+        };
+        if workspace_dir.file_name() != Some(conv_dir_name.as_os_str()) {
+            return Err(SubagentRuntimeError::PrepareDirectory {
+                path: workspace_dir.to_path_buf(),
+                source: ConfinedPathError::OutsideRoot,
+            });
+        }
+        let workspace_subdir = run.workspace_subdir.clone();
+        let subagent_id = run.id;
+        let dirs = task::spawn_blocking(move || {
+            prepare_confined_subagent_dirs(
+                &workspaces_root,
+                &sessions_root,
+                &conv_dir_name,
+                &workspace_subdir,
+                subagent_id,
+            )
+        })
+        .await
+        .map_err(|source| SubagentRuntimeError::BlockingTask { source })??;
+
+        let token_req = SubagentTokenRequest {
+            parent: principal.clone(),
+            parent_conversation_id: run.parent_conversation_id,
+            subagent_id: run.id,
+            author_label: build_author_label(run.id, &run.role),
+            attenuation,
+        };
+        let mcp_config_path = self
+            .mcp_auth
+            .provision_subagent_in_confined_dir(
+                &token_req,
+                dirs.mcp_dir,
+                dirs.mcp_anchor_dir,
+                dirs.mcp_rel_subdirs,
+            )
+            .await
+            .map_err(|source| SubagentRuntimeError::ProvisionMcp { source })?;
+
+        let cwd = path_to_utf8(&dirs.cwd, "workspace")?;
+        let session_dir = path_to_utf8(&dirs.session_dir, "session")?;
+        let mcp_config_path = path_to_utf8(&mcp_config_path, "MCP config")?;
+        Ok(PreparedSubagentEnvStrings {
+            cwd,
+            session_dir,
+            mcp_config_path,
+        })
+    }
+
+    async fn cleanup_failed_spawn(&self, subagent_id: SubagentId, reason: &str) {
+        self.mcp_auth.revoke_subagent(subagent_id).await;
+        let store = Arc::clone(&self.store);
+        let reason_owned = reason.to_owned();
+        match task::spawn_blocking(move || store.fail_subagent(subagent_id, &reason_owned)).await {
+            Ok(Ok(_)) => self.bus.push(ChangeTopic::Ledger),
+            Ok(Err(err)) => {
+                warn!(
+                    subagent_id = subagent_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to mark subagent failed during spawn cleanup"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    subagent_id = subagent_id.as_i64(),
+                    %err,
+                    "spawn cleanup task failed"
+                );
+            }
+        }
+    }
+
+    async fn stop_all_for_conversation(&self, conv_id: ConversationId) {
+        let (stopping_guard, removed) = StoppingConversationGuard::acquire(&self.state, conv_id);
+        if !removed.is_empty() {
+            self.notify_active_changed();
+        }
+        self.stop_removed_handles_silently(removed).await;
+        self.manager_runner
+            .notify_background_work_changed(conv_id)
+            .await;
+        stopping_guard.finish();
+    }
+
+    async fn stop_removed_handles_silently(
+        &self,
+        handles: Vec<(SubagentId, ActiveSubagentHandle)>,
+    ) {
+        for (_, handle) in &handles {
+            handle.cancel.cancel();
+            self.close_agentd_session(handle);
+        }
+        for (subagent_id, mut handle) in handles {
+            let store = Arc::clone(&self.store);
+            let stopped = task::spawn_blocking(move || store.stop_subagent(subagent_id)).await;
+            let ledger_conv_id = match stopped {
+                Ok(Ok(run)) => run.ledger_conversation_id,
+                Ok(Err(StoreError::Subagent(
+                    SubagentStoreError::AlreadyTerminal { .. }
+                    | SubagentStoreError::NotFound { .. },
+                ))) => handle.ledger_conversation_id,
+                Ok(Err(err)) => {
+                    warn!(
+                        subagent_id = subagent_id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to stop subagent during conversation stop"
+                    );
+                    handle.ledger_conversation_id
+                }
+                Err(err) => {
+                    warn!(
+                        subagent_id = subagent_id.as_i64(),
+                        %err,
+                        "subagent stop storage task failed"
+                    );
+                    handle.ledger_conversation_id
+                }
+            };
+            if let Err(err) = handle.done_rx.wait_for(|&finished| finished).await {
+                debug!(
+                    subagent_id = subagent_id.as_i64(),
+                    %err,
+                    "subagent completion watch closed during teardown"
+                );
+            }
+            self.clear_subagent_streaming_tails(ledger_conv_id).await;
+            self.mcp_auth.revoke_subagent(subagent_id).await;
+        }
+    }
+}
+
+impl BackgroundWorkController for SubagentManager {
+    fn has_active_work(&self, conv_id: ConversationId) -> bool {
+        lock_unpoison(&self.state)
+            .active
+            .values()
+            .any(|handle| handle.parent_conversation_id == conv_id)
+    }
+
+    fn stop_conversation(&self, conv_id: ConversationId) -> BackgroundWorkFuture<'_> {
+        Box::pin(self.stop_all_for_conversation(conv_id))
+    }
+
+    fn shutdown(&self) -> BackgroundWorkFuture<'_> {
+        Box::pin(async move {
+            let all_handles: Vec<(SubagentId, ActiveSubagentHandle)> = {
+                let mut state = lock_unpoison(&self.state);
+                state.shutting_down = true;
+                state.active.drain().collect()
+            };
+            if !all_handles.is_empty() {
+                self.notify_active_changed();
+            }
+            self.stop_removed_handles_silently(all_handles).await;
+            if !self.tasks.close() {
+                debug!("subagent manager task tracker was already closed");
+            }
+            self.tasks.wait().await;
+        })
+    }
+}
+
+struct ValidatedSpawnPlan {
+    new_run: NewSubagentRun,
+    config: ConversationConfig,
+    attenuation: SubagentAttenuation,
+    peer_id: Uuid,
+    can_spawn_nested: bool,
+}
+
+struct PreparedSubagentEnvStrings {
+    cwd: String,
+    session_dir: String,
+    mcp_config_path: String,
+}
+
+fn prepare_confined_subagent_dirs(
+    workspaces_root: &Path,
+    sessions_root: &Path,
+    conv_dir_name: &OsStr,
+    normalized_subdir: &str,
+    subagent_id: SubagentId,
+) -> Result<PreparedSubagentDirs, SubagentRuntimeError> {
+    let workspaces_dir = ConfinedDir::ensure_private(workspaces_root).map_err(|source| {
+        SubagentRuntimeError::PrepareDirectory {
+            path: workspaces_root.to_path_buf(),
+            source,
+        }
+    })?;
+    let conv_workspace_path = workspaces_dir.as_path().join(conv_dir_name);
+    let mut cwd_dir = workspaces_dir
+        .ensure_private_subdir(conv_dir_name)
+        .map_err(|source| SubagentRuntimeError::PrepareDirectory {
+            path: conv_workspace_path,
+            source,
+        })?;
+    for segment in normalized_subdir
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+    {
+        let next_path = cwd_dir.as_path().join(segment);
+        cwd_dir = cwd_dir
+            .ensure_private_subdir(OsStr::new(segment))
+            .map_err(|source| SubagentRuntimeError::PrepareDirectory {
+                path: next_path,
+                source,
+            })?;
+    }
+
+    let sessions_dir = ConfinedDir::ensure_private(sessions_root).map_err(|source| {
+        SubagentRuntimeError::PrepareDirectory {
+            path: sessions_root.to_path_buf(),
+            source,
+        }
+    })?;
+    let conv_session_path = sessions_dir.as_path().join(conv_dir_name);
+    let conv_session_dir = sessions_dir
+        .ensure_private_subdir(conv_dir_name)
+        .map_err(|source| SubagentRuntimeError::PrepareDirectory {
+            path: conv_session_path,
+            source,
+        })?;
+    let subagents_path = conv_session_dir.as_path().join("subagents");
+    let subagents_dir = conv_session_dir
+        .ensure_private_subdir(OsStr::new("subagents"))
+        .map_err(|source| SubagentRuntimeError::PrepareDirectory {
+            path: subagents_path,
+            source,
+        })?;
+    let run_dir_name = format!("subagent-{}", subagent_id.as_i64());
+    let run_session_path = subagents_dir.as_path().join(&run_dir_name);
+    let run_session_dir = subagents_dir
+        .ensure_private_subdir(OsStr::new(&run_dir_name))
+        .map_err(|source| SubagentRuntimeError::PrepareDirectory {
+            path: run_session_path,
+            source,
+        })?;
+    let mcp_path = run_session_dir.as_path().join("mcp");
+    let mcp_dir = run_session_dir
+        .ensure_private_subdir(OsStr::new("mcp"))
+        .map_err(|source| SubagentRuntimeError::PrepareDirectory {
+            path: mcp_path,
+            source,
+        })?;
+
+    Ok(PreparedSubagentDirs {
+        cwd: cwd_dir.as_path().to_path_buf(),
+        session_dir: run_session_dir.as_path().to_path_buf(),
+        mcp_dir,
+        mcp_anchor_dir: sessions_dir.as_path().to_path_buf(),
+        mcp_rel_subdirs: vec![
+            conv_dir_name.to_os_string(),
+            OsString::from("subagents"),
+            OsString::from(run_dir_name),
+            OsString::from("mcp"),
+        ],
+    })
+}
+
+fn path_to_utf8(path: &Path, kind: &'static str) -> Result<String, SubagentRuntimeError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or(SubagentRuntimeError::InvalidPathEncoding { kind })
+}
+
+fn subagent_session_key(id: SubagentId) -> Result<SessionKey, SubagentRuntimeError> {
+    let raw = format!("subagent-{}", id.as_i64());
+    SessionKey::parse(raw).map_err(|source| SubagentRuntimeError::InvalidSessionKey { source })
+}
+
+fn build_author_label(id: SubagentId, role: &str) -> String {
+    let raw = format!("Subagent #{id}: {}", role.trim());
+    let mut out = String::new();
+    for ch in raw.chars().take(MAX_AUTHOR_LABEL_CHARS) {
+        out.push(ch);
+    }
+    out
+}
+
+fn terminal_notification_summary(run: &SubagentRun) -> String {
+    match run.status {
+        SubagentStatus::Completed => run
+            .result
+            .as_ref()
+            .map(|result| result.summary.clone())
+            .unwrap_or_default(),
+        SubagentStatus::Failed => run
+            .error_message
+            .clone()
+            .unwrap_or_else(|| String::from("Subagent failed.")),
+        SubagentStatus::Stopped => String::from("Subagent was stopped."),
+        SubagentStatus::Running => String::new(),
+    }
+}
+
+fn require_manage_access(principal: &McpPrincipal) -> Result<(), SubagentRuntimeError> {
+    if !principal.has_permission(McpPermission::SubagentsManage) {
+        return Err(SubagentRuntimeError::PermissionDenied(
+            McpPermission::SubagentsManage,
+        ));
+    }
+    match principal.sub {
+        McpSubject::ManagerConversation(_) | McpSubject::Subagent(_) => Ok(()),
+        McpSubject::Tab(_) | McpSubject::Vm(_) => {
+            Err(SubagentRuntimeError::RequiresManagerOrSubagentSession)
+        }
+    }
+}
+
+fn is_owned_by_principal(run: &SubagentRun, principal: &McpPrincipal) -> bool {
+    if run.project_id != principal.project_id {
+        return false;
+    }
+    match principal.sub {
+        McpSubject::ManagerConversation(conv_id) => run.parent_conversation_id == conv_id,
+        McpSubject::Subagent(caller_id) => run.parent_subagent_id == Some(caller_id),
+        McpSubject::Tab(_) | McpSubject::Vm(_) => false,
+    }
+}
+
+fn ensure_harness_usable(
+    harnesses: &HarnessPolicy,
+    allowed: &[HarnessId],
+    harness: &HarnessId,
+) -> Result<(), SubagentRuntimeError> {
+    if !harnesses.is_registered(harness) {
+        return Err(SubagentRuntimeError::UnknownHarness {
+            harness: harness.clone(),
+        });
+    }
+    if !allowed.contains(harness) {
+        return Err(SubagentRuntimeError::HarnessConsentRequired {
+            harness: harness.clone(),
+            display_name: harnesses.display_name(harness).to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn map_subagent_store_error(err: StoreError) -> SubagentRuntimeError {
+    match err {
+        StoreError::Subagent(SubagentStoreError::Validation(validation)) => {
+            SubagentRuntimeError::Validation(validation)
+        }
+        StoreError::Subagent(SubagentStoreError::NotFound { id }) => {
+            SubagentRuntimeError::NotFound { id }
+        }
+        StoreError::Subagent(SubagentStoreError::AlreadyTerminal { id, status }) => {
+            SubagentRuntimeError::AlreadyTerminal { id, status }
+        }
+        StoreError::Subagent(SubagentStoreError::ParentSubagentNotRunning { id, status }) => {
+            SubagentRuntimeError::ParentSubagentNotRunning { id, status }
+        }
+        other => SubagentRuntimeError::Store(other),
+    }
+}

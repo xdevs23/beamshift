@@ -5,6 +5,7 @@ use std::fmt;
 use crate::HarnessId;
 use crate::attachment::StoredAttachment;
 use crate::schedule::ScheduleId;
+use crate::subagent::{SubagentId, SubagentStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockId(i64);
@@ -144,6 +145,7 @@ pub enum BlockKind {
     ConversationConfig,
     ScheduledWake,
     BoardNotification,
+    SubagentNotification,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -182,7 +184,8 @@ impl StreamableBlockKind {
             | BlockKind::TurnRetry
             | BlockKind::ConversationConfig
             | BlockKind::ScheduledWake
-            | BlockKind::BoardNotification => None,
+            | BlockKind::BoardNotification
+            | BlockKind::SubagentNotification => None,
         }
     }
 }
@@ -270,6 +273,13 @@ pub enum BlockPayload<R = BlockId> {
         markdown: String,
         delivered_at: i64,
     },
+    SubagentNotification {
+        subagent_id: Option<SubagentId>,
+        role: String,
+        status: SubagentStatus,
+        summary: String,
+        notified_at: i64,
+    },
 }
 
 impl<R> BlockPayload<R> {
@@ -293,6 +303,7 @@ impl<R> BlockPayload<R> {
             Self::ConversationConfig { .. } => BlockKind::ConversationConfig,
             Self::ScheduledWake { .. } => BlockKind::ScheduledWake,
             Self::BoardNotification { .. } => BlockKind::BoardNotification,
+            Self::SubagentNotification { .. } => BlockKind::SubagentNotification,
         }
     }
 
@@ -378,6 +389,19 @@ impl<R> BlockPayload<R> {
                 event_count,
                 markdown,
                 delivered_at,
+            },
+            Self::SubagentNotification {
+                subagent_id,
+                role,
+                status,
+                summary,
+                notified_at,
+            } => BlockPayload::SubagentNotification {
+                subagent_id,
+                role,
+                status,
+                summary,
+                notified_at,
             },
             other => try_map_tool_and_approval_refs(other, resolve)?,
         })

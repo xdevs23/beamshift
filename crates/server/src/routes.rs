@@ -58,6 +58,7 @@ use crate::mcp_server;
 use crate::opening_tabs::OpeningTabs;
 use crate::schedules_api;
 use crate::scratch_cleanup::ScratchCleanup;
+use crate::subagent_manager::SubagentManager;
 use crate::term_ws;
 use crate::vm_files::{self, VmFileBroker};
 use crate::voice_api;
@@ -84,6 +85,7 @@ pub struct ServerContext {
     pub agentd: Arc<AgentdBroker>,
     pub manager_vms: Arc<ManagerVmPool>,
     pub manager_runner: Arc<ManagerRunner>,
+    pub subagents: Arc<SubagentManager>,
     pub vm_files: Arc<VmFileBroker>,
     pub file_shares: Arc<FileShareBroker>,
     pub dashboard: Arc<DashboardHub>,

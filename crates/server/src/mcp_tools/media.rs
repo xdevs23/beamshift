@@ -34,6 +34,85 @@ pub(super) enum ReadTextPageError {
     Io(io::Error),
 }
 
+pub(super) struct Utf8StrPage<'a> {
+    pub(super) content: &'a str,
+    pub(super) size_bytes: u64,
+    pub(super) offset_bytes: u64,
+    pub(super) truncated: bool,
+    pub(super) next_offset_bytes: Option<u64>,
+}
+
+pub(super) enum StrPageError {
+    OffsetOutOfRange { offset_bytes: u64, size_bytes: u64 },
+    OffsetNotCharBoundary { offset_bytes: u64 },
+    MaxBytesTooSmall { max_bytes: usize, offset_bytes: u64 },
+    ByteCountOverflow,
+}
+
+pub(super) fn paginate_utf8_str(
+    text: &str,
+    offset_bytes: u64,
+    max_bytes: usize,
+) -> Result<Utf8StrPage<'_>, StrPageError> {
+    let size_bytes = u64::try_from(text.len()).map_err(|_| StrPageError::ByteCountOverflow)?;
+    if offset_bytes > size_bytes {
+        return Err(StrPageError::OffsetOutOfRange {
+            offset_bytes,
+            size_bytes,
+        });
+    }
+    let Ok(start) = usize::try_from(offset_bytes) else {
+        return Err(StrPageError::OffsetOutOfRange {
+            offset_bytes,
+            size_bytes,
+        });
+    };
+    if !text.is_char_boundary(start) {
+        return Err(StrPageError::OffsetNotCharBoundary { offset_bytes });
+    }
+    if start == text.len() {
+        return Ok(Utf8StrPage {
+            content: "",
+            size_bytes,
+            offset_bytes,
+            truncated: false,
+            next_offset_bytes: None,
+        });
+    }
+    let remaining = &text[start..];
+    if remaining.len() <= max_bytes {
+        return Ok(Utf8StrPage {
+            content: remaining,
+            size_bytes,
+            offset_bytes,
+            truncated: false,
+            next_offset_bytes: None,
+        });
+    }
+    let mut end = max_bytes;
+    while end > 0 && !remaining.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == 0 {
+        return Err(StrPageError::MaxBytesTooSmall {
+            max_bytes,
+            offset_bytes,
+        });
+    }
+    let content = &remaining[..end];
+    let consumed = u64::try_from(end).map_err(|_| StrPageError::ByteCountOverflow)?;
+    let next_offset = offset_bytes
+        .checked_add(consumed)
+        .ok_or(StrPageError::ByteCountOverflow)?;
+    Ok(Utf8StrPage {
+        content,
+        size_bytes,
+        offset_bytes,
+        truncated: true,
+        next_offset_bytes: Some(next_offset),
+    })
+}
+
 enum Utf8PageDecode {
     Valid(String),
     CharExceedsMaxBytes,

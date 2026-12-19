@@ -225,6 +225,7 @@ pub async fn handle_post(
                 data_dir: &context.data_dir,
                 bus: &context.bus,
                 schedule_notify: &context.schedule_notify,
+                subagents: &context.subagents,
             };
             match mcp_tools::call_tool(&tool_ctx, &principal, &params.name, params.arguments).await
             {

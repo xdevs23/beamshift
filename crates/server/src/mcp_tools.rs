@@ -8,6 +8,7 @@ mod get_attachment;
 mod media;
 mod schedule;
 mod scope;
+mod subagent;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -37,6 +38,7 @@ use beamshift_core::board_evidence::{
 };
 use beamshift_core::board_request::{NewTaskRequest, TaskRequestRejection, TaskRequestStatus};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpSubject};
+use beamshift_core::subagent::MAX_SUBAGENT_DEPTH;
 use beamshift_store::{LedgerError, ScheduleStoreError, SqliteStore, StoreError, TaskWriteRefusal};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -50,6 +52,7 @@ use crate::board_events_api::{
 };
 use crate::bus::ChangeHub;
 use crate::draft_storage::OpenManagedDraftError;
+use crate::subagent_manager::SubagentManager;
 
 use media::MAX_MCP_TEXT_BYTES;
 use scope::{index_task_scopes, is_draft_authorized_in_snapshot};
@@ -72,6 +75,7 @@ pub struct McpToolContext<'a> {
     pub data_dir: &'a Path,
     pub bus: &'a ChangeHub,
     pub schedule_notify: &'a Notify,
+    pub subagents: &'a Arc<SubagentManager>,
 }
 
 pub enum ToolInvocation {
@@ -102,6 +106,13 @@ pub(crate) enum BoardTool {
     ScheduleCancel,
     ListDrafts,
     GetDraft,
+    SubagentListModels,
+    SubagentSpawn,
+    SubagentSendMessage,
+    SubagentStop,
+    SubagentList,
+    SubagentGetResult,
+    SubagentSubmitResult,
 }
 
 struct BoardToolSpec {
@@ -241,6 +252,48 @@ impl BoardTool {
             description: "Read a board draft by its draft_id (returns inline image, paginated UTF-8 text, or metadata).",
             reply_only_description: None,
         },
+        BoardToolSpec {
+            tool: Self::SubagentListModels,
+            name: "subagent_list_models",
+            description: "List consented harnesses and discovered models available for spawning subagents.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::SubagentSpawn,
+            name: "subagent_spawn",
+            description: "Spawn an asynchronous subagent with an optional model override, workspace subdirectory, and permission attenuation.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::SubagentSendMessage,
+            name: "subagent_send_message",
+            description: "Send a follow-up steering message to one of your currently running subagents.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::SubagentStop,
+            name: "subagent_stop",
+            description: "Permanently stop one of your currently running subagents and any nested children.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::SubagentList,
+            name: "subagent_list",
+            description: "List subagents spawned by your conversation or subagent session.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::SubagentGetResult,
+            name: "subagent_get_result",
+            description: "Read the stored deliverable submitted by a completed subagent with UTF-8 byte pagination.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::SubagentSubmitResult,
+            name: "subagent_submit_result",
+            description: "Submit your final summary and complete content to your parent and permanently close this subagent session.",
+            reply_only_description: None,
+        },
     ];
 
     fn spec(self) -> &'static BoardToolSpec {
@@ -266,6 +319,13 @@ impl BoardTool {
             Self::ScheduleCancel => &Self::SPECS[18],
             Self::ListDrafts => &Self::SPECS[19],
             Self::GetDraft => &Self::SPECS[20],
+            Self::SubagentListModels => &Self::SPECS[21],
+            Self::SubagentSpawn => &Self::SPECS[22],
+            Self::SubagentSendMessage => &Self::SPECS[23],
+            Self::SubagentStop => &Self::SPECS[24],
+            Self::SubagentList => &Self::SPECS[25],
+            Self::SubagentGetResult => &Self::SPECS[26],
+            Self::SubagentSubmitResult => &Self::SPECS[27],
         }
     }
 
@@ -318,6 +378,29 @@ impl BoardTool {
                 principal.has_permission(McpPermission::SchedulesManageOwn)
                     && matches!(principal.sub, McpSubject::ManagerConversation(_))
             }
+            Self::SubagentListModels
+            | Self::SubagentSendMessage
+            | Self::SubagentStop
+            | Self::SubagentList
+            | Self::SubagentGetResult => {
+                principal.has_permission(McpPermission::SubagentsManage)
+                    && matches!(
+                        principal.sub,
+                        McpSubject::ManagerConversation(_) | McpSubject::Subagent(_)
+                    )
+            }
+            Self::SubagentSpawn => {
+                principal.has_permission(McpPermission::SubagentsManage)
+                    && principal.subagent_depth < MAX_SUBAGENT_DEPTH
+                    && matches!(
+                        principal.sub,
+                        McpSubject::ManagerConversation(_) | McpSubject::Subagent(_)
+                    )
+            }
+            Self::SubagentSubmitResult => {
+                principal.has_permission(McpPermission::SubagentSubmitResult)
+                    && matches!(principal.sub, McpSubject::Subagent(_))
+            }
         }
     }
 
@@ -351,6 +434,13 @@ impl BoardTool {
             Self::ScheduleList => schedule::schema_schedule_list(),
             Self::ScheduleUpdate => schedule::schema_schedule_update(),
             Self::ScheduleCancel => schedule::schema_schedule_cancel(),
+            Self::SubagentListModels => subagent::schema_subagent_list_models(),
+            Self::SubagentSpawn => subagent::schema_subagent_spawn(),
+            Self::SubagentSendMessage => subagent::schema_subagent_send_message(),
+            Self::SubagentStop => subagent::schema_subagent_stop(),
+            Self::SubagentList => subagent::schema_subagent_list(),
+            Self::SubagentGetResult => subagent::schema_subagent_get_result(),
+            Self::SubagentSubmitResult => subagent::schema_subagent_submit_result(),
         };
         ToolDefinition {
             name: spec.name,
@@ -400,6 +490,7 @@ enum ToolCallError {
     DraftReadIo(io::Error),
     DraftRequiresManagerSession,
     Schedule(schedule::ScheduleToolError),
+    Subagent(subagent::SubagentToolError),
     NoFieldsToUpdate,
     ReplyRequiresParentComment,
     TrackNotAllowedForCreate(TaskTrack),
@@ -544,6 +635,7 @@ impl fmt::Display for ToolCallError {
                 "Permission denied: draft attachment is only available in Project Manager sessions.",
             ),
             Self::Schedule(err) => err.fmt(formatter),
+            Self::Subagent(err) => err.fmt(formatter),
             Self::NoFieldsToUpdate => formatter.write_str("No fields specified to update."),
             Self::ReplyRequiresParentComment => formatter.write_str(
                 "Your session may only reply to existing comments (provide parent_comment_id).",
@@ -648,6 +740,7 @@ impl Error for ToolCallError {
             Self::OpenDraftFile(err) => Some(err),
             Self::DraftReadIo(err) | Self::AttachmentIo(err) => Some(err),
             Self::Schedule(err) => Some(err),
+            Self::Subagent(err) => Some(err),
             Self::Store(err) => Some(err),
             Self::StorageJoin(err) => Some(err),
             Self::ToolNotAllowed(_)
@@ -795,6 +888,23 @@ pub async fn call_tool(
         }
         BoardTool::ScheduleCancel => {
             schedule::handle_schedule_cancel(ctx, principal, arguments).await
+        }
+        BoardTool::SubagentListModels => {
+            subagent::handle_subagent_list_models(ctx, principal, arguments).await
+        }
+        BoardTool::SubagentSpawn => {
+            subagent::handle_subagent_spawn(ctx, principal, arguments).await
+        }
+        BoardTool::SubagentSendMessage => {
+            subagent::handle_subagent_send_message(ctx, principal, arguments).await
+        }
+        BoardTool::SubagentStop => subagent::handle_subagent_stop(ctx, principal, arguments).await,
+        BoardTool::SubagentList => subagent::handle_subagent_list(ctx, principal, arguments).await,
+        BoardTool::SubagentGetResult => {
+            subagent::handle_subagent_get_result(ctx, principal, arguments).await
+        }
+        BoardTool::SubagentSubmitResult => {
+            subagent::handle_subagent_submit_result(ctx, principal, arguments).await
         }
     };
     ToolInvocation::Result(match outcome {

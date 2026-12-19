@@ -964,4 +964,20 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX idx_subagents_running ON subagents(status) WHERE status = 'running';",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(29),
+        name: "create_block_subagent_notification",
+        sql: "CREATE TABLE block_subagent_notification (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            subagent_id INTEGER REFERENCES subagents(id) ON DELETE SET NULL,
+            role TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('completed', 'failed', 'stopped')),
+            summary TEXT NOT NULL,
+            notified_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_block_subagent_notification_subagent
+            ON block_subagent_notification(subagent_id)
+            WHERE subagent_id IS NOT NULL;",
+        disables_foreign_keys: false,
+    },
 ];

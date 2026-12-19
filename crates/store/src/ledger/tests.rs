@@ -1071,7 +1071,7 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(28));
+    assert_eq!(status.schema_version, SchemaVersion::new(29));
     assert!(status.foreign_keys_enabled);
 
     let conv_id = ConversationId::new(7);
@@ -1195,7 +1195,7 @@ fn migration_26_upgrades_v25_db_and_scheduled_wake_preserves_history_on_schedule
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(28));
+    assert_eq!(status.schema_version, SchemaVersion::new(29));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v25");
@@ -1321,7 +1321,7 @@ fn migration_27_upgrades_v26_db_and_board_notification_block_round_trips_and_cas
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(28));
+    assert_eq!(status.schema_version, SchemaVersion::new(29));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v26");
@@ -1727,5 +1727,166 @@ fn latest_project_conversation_config_returns_most_recent_block_per_project()
         store.latest_project_conversation_config(&proj_a)?,
         expected_alpha
     );
+    Ok(())
+}
+
+fn seed_v28_ledger_db(db_path: &std::path::Path) -> Result<(), LedgerTestError> {
+    use beamshift_core::store::SchemaVersion;
+
+    let mut conn = Connection::open(db_path)?;
+    crate::configure_connection(&conn)?;
+    let pre_v29: Vec<_> = crate::migrations::MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version < SchemaVersion::new(29))
+        .copied()
+        .collect();
+    crate::apply_migrations(&mut conn, &pre_v29)?;
+
+    let statements = [
+        "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+         VALUES ('proj-v28', 'Legacy', '/tmp/v28', 1, 1);",
+        "INSERT INTO conversations
+            (id, project_id, parent_id, inherited_block_count, last_processed_block_id, created_at)
+         VALUES (31, 'proj-v28', NULL, 0, 0, 1);",
+    ];
+    for sql in statements {
+        assert_eq!(conn.execute(sql, [])?, 1);
+    }
+    Ok(())
+}
+
+fn create_completed_subagent_for_m29(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    conv_id: ConversationId,
+) -> Result<beamshift_core::subagent::SubagentRun, LedgerTestError> {
+    use beamshift_core::HarnessId;
+    use beamshift_core::ledger::ReasoningEffort;
+    use beamshift_core::subagent::{NewSubagentRun, SubagentStatus, SubagentStore};
+
+    let harness = "cc".parse::<HarnessId>().map_err(|_| {
+        LedgerTestError::Store(StoreError::UnexpectedRowCount {
+            operation: "parse harness id",
+            expected: 1,
+            actual: 0,
+        })
+    })?;
+    let run = store.create_subagent(&NewSubagentRun {
+        parent_conversation_id: conv_id,
+        parent_subagent_id: None,
+        project_id: project_id.clone(),
+        role: String::from("researcher"),
+        task_prompt: String::from("Inspect migrations"),
+        workspace_subdir: String::new(),
+        harness,
+        model: String::from("claude-sonnet-4-6"),
+        reasoning_effort: ReasoningEffort::High,
+        depth: 1,
+    })?;
+    let completed = store.complete_subagent(run.id, "Found 29 migrations", "Full notes")?;
+    assert_eq!(completed.status, SubagentStatus::Completed);
+    Ok(completed)
+}
+
+#[test]
+fn migration_29_upgrades_v28_db_and_subagent_notification_round_trips_and_nullifies_on_delete()
+-> Result<(), LedgerTestError> {
+    use beamshift_core::store::{Database, SchemaVersion};
+    use beamshift_core::subagent::SubagentStatus;
+
+    let temp = TempDirGuard::new("beamshift-m29-upgrade")?;
+    let db_path = temp.path.join("state.db");
+    seed_v28_ledger_db(&db_path)?;
+
+    let store = SqliteStore::open(&temp.path)?;
+    let status = store.status()?;
+    assert_eq!(status.schema_version, SchemaVersion::new(29));
+    assert!(status.foreign_keys_enabled);
+
+    let project_id = ProjectId::new("proj-v28");
+    let conv_id = ConversationId::new(31);
+    let run = create_completed_subagent_for_m29(&store, &project_id, conv_id)?;
+
+    let notified_at = 1_765_829_000_000;
+    let appended = store.append_blocks(
+        conv_id,
+        &[
+            NewBlock::visible(BlockPayload::SubagentNotification {
+                subagent_id: Some(run.id),
+                role: String::from("researcher"),
+                status: SubagentStatus::Completed,
+                summary: String::from("Found 29 migrations"),
+                notified_at,
+            }),
+            NewBlock::visible(BlockPayload::SubagentNotification {
+                subagent_id: None,
+                role: String::from("reviewer"),
+                status: SubagentStatus::Failed,
+                summary: String::from("Timed out"),
+                notified_at: notified_at + 1000,
+            }),
+        ],
+    )?;
+    assert_eq!(appended.len(), 2);
+
+    assert!(
+        store
+            .append_blocks(
+                conv_id,
+                &[NewBlock::visible(BlockPayload::SubagentNotification {
+                    subagent_id: Some(run.id),
+                    role: String::from("researcher"),
+                    status: SubagentStatus::Running,
+                    summary: String::from("invalid non-terminal status"),
+                    notified_at,
+                })],
+            )
+            .is_err()
+    );
+
+    let blocks = store.list_blocks(conv_id)?;
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(
+        blocks[0].payload,
+        BlockPayload::SubagentNotification {
+            subagent_id: Some(run.id),
+            role: String::from("researcher"),
+            status: SubagentStatus::Completed,
+            summary: String::from("Found 29 migrations"),
+            notified_at,
+        }
+    );
+    assert_eq!(
+        blocks[1].payload,
+        BlockPayload::SubagentNotification {
+            subagent_id: None,
+            role: String::from("reviewer"),
+            status: SubagentStatus::Failed,
+            summary: String::from("Timed out"),
+            notified_at: notified_at + 1000,
+        }
+    );
+
+    let db = Connection::open(&db_path)?;
+    crate::configure_connection(&db)?;
+    assert_eq!(
+        db.execute("DELETE FROM subagents WHERE id = ?1;", [run.id.as_i64()])?,
+        1
+    );
+    let after_nullify = store.list_blocks(conv_id)?;
+    assert_eq!(
+        after_nullify[0].payload,
+        BlockPayload::SubagentNotification {
+            subagent_id: None,
+            role: String::from("researcher"),
+            status: SubagentStatus::Completed,
+            summary: String::from("Found 29 migrations"),
+            notified_at,
+        }
+    );
+
+    assert!(store.delete_conversation(&project_id, conv_id)?);
+    assert_eq!(count_rows(&db, "block_subagent_notification")?, 0);
+    assert_eq!(count_rows(&db, "blocks")?, 0);
     Ok(())
 }

@@ -9,7 +9,7 @@ use beamshift_contracts::{
     AttachmentBlockDto, HarnessId, ManagerApprovalDecisionKind, ManagerBlockDto,
     ManagerBlockPayloadDto, ManagerCompactionReason, ManagerConversationDto,
     ManagerConversationSettingsDto, ManagerQueuedMessageDto, ManagerRole, ManagerStatusKind,
-    ManagerStreamKind, ManagerStreamingTailDto, is_safe_inline_image,
+    ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentStatus, is_safe_inline_image,
 };
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
@@ -18,6 +18,7 @@ use beamshift_core::ledger::{
 };
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::schedule::ScheduleId;
+use beamshift_core::subagent::{SubagentId, SubagentStatus};
 use beamshift_ledger::agency::QueuedRecord;
 
 use crate::manager_catalog::{ConversationConfig, effort_to_wire};
@@ -300,9 +301,9 @@ fn payload_to_dto(
         BlockPayload::TurnRetry { for_error_block_id } => ManagerBlockPayloadDto::TurnRetry {
             for_error_block_id: for_error_block_id.as_i64(),
         },
-        BlockPayload::ScheduledWake { .. } | BlockPayload::BoardNotification { .. } => {
-            autonomous_trigger_to_dto(payload)?
-        }
+        BlockPayload::ScheduledWake { .. }
+        | BlockPayload::BoardNotification { .. }
+        | BlockPayload::SubagentNotification { .. } => autonomous_trigger_to_dto(payload)?,
         BlockPayload::GateResponse { .. }
         | BlockPayload::QueuedUserMessage { .. }
         | BlockPayload::QueuedRemoved { .. }
@@ -335,6 +336,19 @@ fn autonomous_trigger_to_dto(payload: BlockPayload) -> Option<ManagerBlockPayloa
             event_count,
             markdown,
             delivered_at,
+        }),
+        BlockPayload::SubagentNotification {
+            subagent_id,
+            role,
+            status,
+            summary,
+            notified_at,
+        } => Some(ManagerBlockPayloadDto::SubagentNotification {
+            subagent_id: subagent_id.map(SubagentId::as_i64),
+            role,
+            status: subagent_status_to_dto(status),
+            summary,
+            notified_at,
         }),
         BlockPayload::Text { .. }
         | BlockPayload::Attachment { .. }
@@ -410,6 +424,15 @@ const fn role_to_dto(role: Role) -> ManagerRole {
         Role::User => ManagerRole::User,
         Role::Assistant => ManagerRole::Assistant,
         Role::Tool => ManagerRole::Tool,
+    }
+}
+
+const fn subagent_status_to_dto(status: SubagentStatus) -> ManagerSubagentStatus {
+    match status {
+        SubagentStatus::Running => ManagerSubagentStatus::Running,
+        SubagentStatus::Completed => ManagerSubagentStatus::Completed,
+        SubagentStatus::Failed => ManagerSubagentStatus::Failed,
+        SubagentStatus::Stopped => ManagerSubagentStatus::Stopped,
     }
 }
 

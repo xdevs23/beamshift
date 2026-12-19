@@ -39,6 +39,7 @@ use super::{
     handle_update_task, list_tools,
 };
 use crate::bus::ChangeHub;
+use crate::subagent_manager::test_support::TestSubagentRuntime;
 
 async fn call_tool_with_test_ctx(
     store: &Arc<SqliteStore>,
@@ -49,14 +50,25 @@ async fn call_tool_with_test_ctx(
 ) -> ToolInvocation {
     let (bus, tabs_signal) = ChangeHub::new();
     drop(tabs_signal);
+    let bus = Arc::new(bus);
+    let runtime =
+        match TestSubagentRuntime::new_with_store(data_dir, Arc::clone(store), Arc::clone(&bus))
+            .await
+        {
+            Ok(runtime) => runtime,
+            Err(err) => return ToolInvocation::Result(CallToolResult::error(err.to_string())),
+        };
     let schedule_notify = tokio::sync::Notify::new();
     let ctx = McpToolContext {
         store,
         data_dir,
         bus: &bus,
         schedule_notify: &schedule_notify,
+        subagents: &runtime.subagents,
     };
-    call_tool(&ctx, actor, name, arguments).await
+    let result = call_tool(&ctx, actor, name, arguments).await;
+    runtime.shutdown().await;
+    result
 }
 
 struct TempDirGuard {

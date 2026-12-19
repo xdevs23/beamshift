@@ -57,6 +57,7 @@ mod schedules_api;
 mod scratch;
 mod scratch_cleanup;
 mod staged_attachment_store;
+mod subagent_manager;
 mod tab_launch;
 mod tcp_listener;
 mod term_ws;
@@ -114,13 +115,14 @@ use guest_credentials::GuestCredentials;
 use harness_policy::HarnessPolicy;
 use local_attachments::LocalAttachmentStore;
 use manager_attachments::ManagerAttachmentStore;
-use manager_runner::{ManagerRunner, ManagerRunnerConfig, NoBackgroundWork};
+use manager_runner::{BackgroundWorkController, ManagerRunner, ManagerRunnerConfig};
 use manager_vm::{CatalogRefreshError, ManagerVmPool, ManagerVmPoolConfig};
 use mcp_auth::{McpTokenBroker, load_or_create_signing_key};
 use opening_tabs::OpeningTabs;
 use routes::{ServerContext, build_router};
 use scheduler::{Scheduler, SchedulerConfig, SystemScheduleClock};
 use scratch_cleanup::ScratchCleanup;
+use subagent_manager::{SubagentManager, SubagentManagerConfig};
 use tcp_listener::bind_tcp_listener;
 use vm_bridge::VmBridgeListener;
 use vm_files::VmFileBroker;
@@ -317,6 +319,7 @@ async fn initialize_runtime(
         agentd: brokers.agentd,
         manager_vms: manager_runtime.pool,
         manager_runner: manager_runtime.runner,
+        subagents: manager_runtime.subagents,
         vm_files: Arc::new(VmFileBroker::new()),
         file_shares: Arc::new(FileShareBroker::new()),
         dashboard,
@@ -619,6 +622,7 @@ struct ManagerBackgroundTasks {
 struct ManagerRuntime {
     pool: Arc<ManagerVmPool>,
     runner: Arc<ManagerRunner>,
+    subagents: Arc<SubagentManager>,
     tasks: ManagerBackgroundTasks,
 }
 
@@ -658,12 +662,23 @@ async fn start_manager_runtime(
         board_notify: Arc::clone(board_notify),
         shutdown: shutdown.clone(),
     });
-    runner.register_background_work(Arc::new(NoBackgroundWork));
+    let subagents = SubagentManager::new(SubagentManagerConfig {
+        store: Arc::clone(store),
+        harnesses: Arc::clone(harnesses),
+        bus: Arc::clone(bus),
+        agentd: Arc::clone(&brokers.agentd),
+        mcp_auth: Arc::clone(&brokers.mcp_auth),
+        manager_vms: Arc::clone(&pool),
+        manager_runner: Arc::clone(&runner),
+        shutdown: shutdown.clone(),
+    });
+    runner.register_background_work(Arc::clone(&subagents) as Arc<dyn BackgroundWorkController>);
     pool.reconcile_startup().await;
     if shutdown.is_cancelled() {
         return Ok(None);
     }
     runner.recover_interrupted_conversations().await;
+    subagents.recover_on_startup().await;
     if shutdown.is_cancelled() {
         return Ok(None);
     }
@@ -676,6 +691,7 @@ async fn start_manager_runtime(
     Ok(Some(ManagerRuntime {
         pool,
         runner,
+        subagents,
         tasks: ManagerBackgroundTasks {
             hostdo_deny,
             pressure_evictor,

@@ -8,9 +8,9 @@ pub(crate) mod liveness_tests;
 mod prompt;
 mod session;
 
-pub use liveness::{
-    BackgroundWorkController, NoBackgroundWork, WakeEligibility, WakeEligibilityError,
-};
+pub(crate) use liveness::BackgroundWorkFuture;
+pub use liveness::{BackgroundWorkController, WakeEligibility, WakeEligibilityError};
+pub(crate) use prompt::format_subagent_notification;
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;

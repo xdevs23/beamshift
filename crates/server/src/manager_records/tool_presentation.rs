@@ -128,6 +128,12 @@ struct ToolCallInputFields {
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     schedule_id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    subagent_id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    role: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    message: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     label: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     prompt: Option<String>,
@@ -333,6 +339,8 @@ struct PresentationContext<'a> {
     task_id: Option<i64>,
     task_key: Option<&'a str>,
     schedule_id: Option<i64>,
+    subagent_id: Option<i64>,
+    subagent_role: Option<&'a str>,
     relation: RelationFields<'a>,
     path: Option<&'a str>,
     query: Option<&'a str>,
@@ -589,7 +597,10 @@ fn classify_tool(
             | BoardTool::GetAttachment
             | BoardTool::ListDrafts
             | BoardTool::GetDraft
-            | BoardTool::ScheduleList => ManagerToolKind::BoardRead,
+            | BoardTool::ScheduleList
+            | BoardTool::SubagentListModels
+            | BoardTool::SubagentList
+            | BoardTool::SubagentGetResult => ManagerToolKind::BoardRead,
             BoardTool::CreateTask
             | BoardTool::UpdateTask
             | BoardTool::MoveTaskStatus
@@ -603,7 +614,11 @@ fn classify_tool(
             | BoardTool::DeleteTaskRelation
             | BoardTool::ScheduleCreate
             | BoardTool::ScheduleUpdate
-            | BoardTool::ScheduleCancel => ManagerToolKind::BoardWrite,
+            | BoardTool::ScheduleCancel
+            | BoardTool::SubagentSpawn
+            | BoardTool::SubagentSendMessage
+            | BoardTool::SubagentStop
+            | BoardTool::SubagentSubmitResult => ManagerToolKind::BoardWrite,
         };
     }
 
@@ -752,6 +767,7 @@ pub(super) fn build_tool_presentation(
         fields.thought.as_deref(),
         fields.summary.as_deref(),
         fields.prompt.as_deref(),
+        fields.message.as_deref(),
     ])
     .map(str::to_owned);
 
@@ -781,6 +797,8 @@ pub(super) fn build_tool_presentation(
         task_id,
         task_key,
         schedule_id: fields.schedule_id,
+        subagent_id: fields.subagent_id,
+        subagent_role: fields.role.as_deref().and_then(non_empty_trimmed),
         relation,
         path: cleaned_path.as_deref(),
         query,
@@ -957,6 +975,12 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
                     None => String::from("Board draft"),
                 },
                 (Some(BoardTool::ScheduleList), _) => String::from("Schedules"),
+                (Some(BoardTool::SubagentListModels), _) => String::from("Subagent models"),
+                (Some(BoardTool::SubagentList), _) => String::from("Subagents"),
+                (Some(BoardTool::SubagentGetResult), _) => match ctx.subagent_id {
+                    Some(id) => format!("Subagent #{id} result"),
+                    None => String::from("Subagent result"),
+                },
                 _ => String::from("Board overview"),
             }
         }
@@ -1044,6 +1068,19 @@ fn build_milestone_label(ctx: &PresentationContext<'_>) -> String {
         (Some(BoardTool::ScheduleCreate), _) => String::from("Scheduled wake"),
         (Some(BoardTool::ScheduleUpdate), _) => String::from("Updated schedule"),
         (Some(BoardTool::ScheduleCancel), _) => String::from("Canceled schedule"),
+        (Some(BoardTool::SubagentSpawn), _) => match ctx.subagent_role {
+            Some(role) => format!("Spawned {role}"),
+            None => String::from("Spawned subagent"),
+        },
+        (Some(BoardTool::SubagentSendMessage), _) => match ctx.subagent_id {
+            Some(id) => format!("Messaged subagent #{id}"),
+            None => String::from("Messaged subagent"),
+        },
+        (Some(BoardTool::SubagentStop), _) => match ctx.subagent_id {
+            Some(id) => format!("Stopped subagent #{id}"),
+            None => String::from("Stopped subagent"),
+        },
+        (Some(BoardTool::SubagentSubmitResult), _) => String::from("Submitted result"),
         (
             Some(
                 BoardTool::GetOverview
@@ -1052,7 +1089,10 @@ fn build_milestone_label(ctx: &PresentationContext<'_>) -> String {
                 | BoardTool::GetAttachment
                 | BoardTool::ListDrafts
                 | BoardTool::GetDraft
-                | BoardTool::ScheduleList,
+                | BoardTool::ScheduleList
+                | BoardTool::SubagentListModels
+                | BoardTool::SubagentList
+                | BoardTool::SubagentGetResult,
             )
             | None,
             _,
@@ -1097,6 +1137,15 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
                 (Some(BoardTool::ScheduleList), _) => match ctx.status_label {
                     Some(status) => format!("Schedules · {status}"),
                     None => String::from("Schedules"),
+                },
+                (Some(BoardTool::SubagentListModels), _) => String::from("Subagent models"),
+                (Some(BoardTool::SubagentList), _) => match ctx.status_label {
+                    Some(status) => format!("Subagents · {status}"),
+                    None => String::from("Subagents"),
+                },
+                (Some(BoardTool::SubagentGetResult), _) => match ctx.subagent_id {
+                    Some(id) => format!("Subagent #{id} result"),
+                    None => String::from("Subagent result"),
                 },
                 _ => match ctx.status_label {
                     Some(status) => format!("Board overview · {status}"),
@@ -1169,6 +1218,13 @@ fn build_milestone_summary(ctx: &PresentationContext<'_>) -> String {
     ) && let Some(id) = ctx.schedule_id
     {
         return format!("Schedule #{id}");
+    }
+    if matches!(
+        ctx.board_tool,
+        Some(BoardTool::SubagentSendMessage | BoardTool::SubagentStop)
+    ) && let Some(id) = ctx.subagent_id
+    {
+        return format!("Subagent #{id}");
     }
     String::new()
 }

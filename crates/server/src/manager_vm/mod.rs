@@ -243,6 +243,14 @@ impl Error for ManagerVmLeaseError {
 }
 
 #[derive(Debug, Clone)]
+pub struct ActiveConversationVmPaths {
+    pub workspace_dir: PathBuf,
+    pub session_dir: PathBuf,
+    pub has_git_mount: bool,
+    pub has_project_mount: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct ManagerVmLease {
     pub peer_id: Uuid,
     pub vm_id: Option<VmId>,
@@ -691,6 +699,27 @@ impl ManagerVmPool {
         if let Some(entry) = guard.get_mut(&conv_id) {
             entry.busy = false;
             entry.last_active_at = Instant::now();
+        }
+    }
+
+    pub async fn conversation_vm_paths(
+        &self,
+        conv_id: ConversationId,
+    ) -> ActiveConversationVmPaths {
+        let (has_git_mount, has_project_mount) = {
+            let guard = self.vms.lock().await;
+            guard.get(&conv_id).map_or((false, false), |entry| {
+                (
+                    entry.mounted_git_dir.is_some(),
+                    entry.mounted_project_dir.is_some(),
+                )
+            })
+        };
+        ActiveConversationVmPaths {
+            workspace_dir: self.workspace_dir(conv_id),
+            session_dir: self.session_dir(conv_id),
+            has_git_mount,
+            has_project_mount,
         }
     }
 

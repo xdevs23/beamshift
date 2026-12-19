@@ -25,6 +25,17 @@ pub enum ManagerStatusKind {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerSubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ManagerCompactionReason {
@@ -86,6 +97,20 @@ impl ReasoningEffortLevel {
         Self::XHigh,
         Self::Maximum,
     ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Maximum => "maximum",
+            Self::Unknown => "unknown",
+        }
+    }
 
     #[must_use]
     pub const fn rank(self) -> u8 {
@@ -275,6 +300,13 @@ pub enum ManagerBlockPayloadDto {
         event_count: u32,
         markdown: String,
         delivered_at: i64,
+    },
+    SubagentNotification {
+        subagent_id: Option<i64>,
+        role: String,
+        status: ManagerSubagentStatus,
+        summary: String,
+        notified_at: i64,
     },
     #[serde(other)]
     Unknown,
@@ -589,7 +621,8 @@ pub struct ManagerCatalogResponse {
 mod tests {
     use super::{
         CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, MAX_CUSTOM_MODEL_SLUG_LEN,
-        ManagerConversationResponse, is_valid_custom_model_slug, normalize_custom_model_slug,
+        ManagerConversationResponse, ReasoningEffortLevel, is_valid_custom_model_slug,
+        normalize_custom_model_slug,
     };
 
     #[test]
@@ -667,6 +700,21 @@ mod tests {
         assert!(!round_tripped.is_running);
         assert!(round_tripped.has_background_work);
         assert!(round_tripped.latest_project_settings.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reasoning_effort_as_str_matches_serde_wire_spelling() -> Result<(), serde_json::Error> {
+        for &effort in ReasoningEffortLevel::ALL {
+            assert_eq!(
+                serde_json::to_value(effort)?,
+                serde_json::Value::String(effort.as_str().to_owned())
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(ReasoningEffortLevel::Unknown)?,
+            serde_json::Value::String(ReasoningEffortLevel::Unknown.as_str().to_owned())
+        );
         Ok(())
     }
 }

@@ -10,6 +10,7 @@ use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role, StatusKind};
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::project::{Project, ProjectSourceKind};
 use beamshift_core::schedule::{DEFAULT_VM_TIMEZONE, MIN_RECURRING_INTERVAL_SECS, ScheduleId};
+use beamshift_core::subagent::{SubagentId, SubagentStatus};
 use beamshift_ledger::agency::Agency;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -42,7 +43,11 @@ enum TrailingTriggerFocus {
     UserMessage,
     ScheduledWake,
     BoardNotification,
+    SubagentNotification,
     ScheduledWakeAndBoardNotification,
+    ScheduledWakeAndSubagentNotification,
+    BoardAndSubagentNotification,
+    AllAutonomousTriggers,
 }
 
 impl TrailingTriggerFocus {
@@ -51,8 +56,18 @@ impl TrailingTriggerFocus {
             Self::UserMessage => "respond to the latest user message",
             Self::ScheduledWake => "handle the latest scheduled wake",
             Self::BoardNotification => "handle the latest board update",
+            Self::SubagentNotification => "handle the latest subagent update",
             Self::ScheduledWakeAndBoardNotification => {
                 "handle the latest scheduled wake and board update"
+            }
+            Self::ScheduledWakeAndSubagentNotification => {
+                "handle the latest scheduled wake and subagent update"
+            }
+            Self::BoardAndSubagentNotification => {
+                "handle the latest board update and subagent update"
+            }
+            Self::AllAutonomousTriggers => {
+                "handle the latest scheduled wake, board update, and subagent update"
             }
         }
     }
@@ -207,7 +222,7 @@ pub(super) fn resolve_project_dir(project: &Project) -> Option<PathBuf> {
 
 pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -> String {
     let mut prompt = format!(
-        "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. You may mark subtasks done after review, but neither you nor other agents can move tasks out of `recorded` (e.g., `recorded` -> `ready`) or back into `recorded`: only the user promotes `recorded` tasks to `ready`, shelves tasks into `recorded`, or confirms top-level tasks `done`. Your working directory is scoped exclusively to this single conversation and is not visible to other Project Manager chats or coding agents; persist any design or technical draft, spec, or note meant to be shared across chats, with coding agents, or with the user on the board via task descriptions, comments, or `board_attach_draft`, never by referencing a local workspace file path alone. Use `board_list_drafts` and `board_get_draft` to discover and read existing board drafts. When board notifications are enabled for this conversation, project board updates (comments, task changes, requests, and drafts) arrive automatically; you can also call board_get_changes with after_cursor to poll incremental changes. You can also schedule future wakes for this conversation with schedule_create, schedule_list, schedule_update, and schedule_cancel (cron expressions default to {DEFAULT_VM_TIMEZONE} matching the VM, recurring intervals require at least {MIN_RECURRING_INTERVAL_SECS} seconds, and due schedules wake this conversation automatically). Do not run host commands or launch subagents.",
+        "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. You may mark subtasks done after review, but neither you nor other agents can move tasks out of `recorded` (e.g., `recorded` -> `ready`) or back into `recorded`: only the user promotes `recorded` tasks to `ready`, shelves tasks into `recorded`, or confirms top-level tasks `done`. Your working directory is scoped exclusively to this single conversation and is not visible to other Project Manager chats or coding agents; persist any design or technical draft, spec, or note meant to be shared across chats, with coding agents, or with the user on the board via task descriptions, comments, or `board_attach_draft`, never by referencing a local workspace file path alone. Use `board_list_drafts` and `board_get_draft` to discover and read existing board drafts. When board notifications are enabled for this conversation, project board updates (comments, task changes, requests, and drafts) arrive automatically; you can also call board_get_changes with after_cursor to poll incremental changes. You can also schedule future wakes for this conversation with schedule_create, schedule_list, schedule_update, and schedule_cancel (cron expressions default to {DEFAULT_VM_TIMEZONE} matching the VM, recurring intervals require at least {MIN_RECURRING_INTERVAL_SECS} seconds, and due schedules wake this conversation automatically). To delegate parallel research, analysis, or drafting work, use the Beamshift subagent MCP tools (`subagent_list_models`, `subagent_spawn`, `subagent_send_message`, `subagent_stop`, `subagent_list`, and `subagent_get_result`) rather than built-in CLI subagents; after spawning subagents, end your turn instead of polling and Beamshift will wake this conversation automatically when subagent results arrive. Do not run host commands.",
     );
     if has_project_dir {
         prompt.push_str(" A read-only view of the project's local working tree is mounted at ");
@@ -343,6 +358,10 @@ enum TrailingTriggerItem {
         index: usize,
         formatted: String,
     },
+    SubagentNotification {
+        index: usize,
+        formatted: String,
+    },
 }
 
 impl TrailingTriggerItem {
@@ -351,14 +370,17 @@ impl TrailingTriggerItem {
             Self::UserText { index, .. }
             | Self::UserAttachment { index, .. }
             | Self::ScheduledWake { index, .. }
-            | Self::BoardNotification { index, .. } => *index,
+            | Self::BoardNotification { index, .. }
+            | Self::SubagentNotification { index, .. } => *index,
         }
     }
 
     const fn is_autonomous_trigger(&self) -> bool {
         matches!(
             self,
-            Self::ScheduledWake { .. } | Self::BoardNotification { .. }
+            Self::ScheduledWake { .. }
+                | Self::BoardNotification { .. }
+                | Self::SubagentNotification { .. }
         )
     }
 }
@@ -412,6 +434,22 @@ fn collect_trailing_trigger_items(blocks: &[Block]) -> (Vec<TrailingTriggerItem>
                     *delivered_at,
                 ),
             }),
+            BlockPayload::SubagentNotification {
+                subagent_id,
+                role,
+                status,
+                summary,
+                notified_at,
+            } => items.push(TrailingTriggerItem::SubagentNotification {
+                index,
+                formatted: format_subagent_notification(
+                    *subagent_id,
+                    role,
+                    *status,
+                    summary,
+                    *notified_at,
+                ),
+            }),
             BlockPayload::Status {
                 kind: StatusKind::Interrupted { .. },
             } => {
@@ -441,6 +479,7 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
     let mut has_user_message = false;
     let mut has_scheduled_wake = false;
     let mut has_board_notification = false;
+    let mut has_subagent_notification = false;
     for item in iter {
         match item {
             TrailingTriggerItem::UserText { content, .. } => {
@@ -459,16 +498,28 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
                 segments.push(formatted);
                 has_board_notification = true;
             }
+            TrailingTriggerItem::SubagentNotification { formatted, .. } => {
+                segments.push(formatted);
+                has_subagent_notification = true;
+            }
         }
     }
     let focus = if has_user_message {
         TrailingTriggerFocus::UserMessage
-    } else if has_scheduled_wake && has_board_notification {
-        TrailingTriggerFocus::ScheduledWakeAndBoardNotification
-    } else if has_board_notification {
-        TrailingTriggerFocus::BoardNotification
     } else {
-        TrailingTriggerFocus::ScheduledWake
+        match (
+            has_scheduled_wake,
+            has_board_notification,
+            has_subagent_notification,
+        ) {
+            (true, true, true) => TrailingTriggerFocus::AllAutonomousTriggers,
+            (true, true, false) => TrailingTriggerFocus::ScheduledWakeAndBoardNotification,
+            (true, false, true) => TrailingTriggerFocus::ScheduledWakeAndSubagentNotification,
+            (false, true, true) => TrailingTriggerFocus::BoardAndSubagentNotification,
+            (false, true, false) => TrailingTriggerFocus::BoardNotification,
+            (false, false, true) => TrailingTriggerFocus::SubagentNotification,
+            (true | false, false, false) => TrailingTriggerFocus::ScheduledWake,
+        }
     };
     Some(TrailingTriggerSegments {
         split_idx,
@@ -529,6 +580,45 @@ fn format_board_notification(
     } else {
         format!("{header}\n\n{trimmed}")
     }
+}
+
+pub(crate) fn format_subagent_notification(
+    subagent_id: Option<SubagentId>,
+    role: &str,
+    status: SubagentStatus,
+    summary: &str,
+    notified_at: i64,
+) -> String {
+    let mut header = String::from("[Subagent");
+    if let Some(id) = subagent_id {
+        header.push_str(" #");
+        header.push_str(&id.to_string());
+    }
+    let trimmed_role = role.trim();
+    if !trimmed_role.is_empty() {
+        header.push_str(" (");
+        header.push_str(trimmed_role);
+        header.push(')');
+    }
+    header.push(' ');
+    header.push_str(status.as_str());
+    header.push_str(" at ");
+    header.push_str(&format_utc_timestamp(notified_at));
+    header.push(']');
+
+    let mut lines = vec![header];
+    let trimmed_summary = summary.trim();
+    if !trimmed_summary.is_empty() {
+        lines.push(trimmed_summary.to_owned());
+    }
+    if status == SubagentStatus::Completed
+        && let Some(id) = subagent_id
+    {
+        lines.push(format!(
+            "Call subagent_get_result with subagent_id={id} to read the full submitted output."
+        ));
+    }
+    lines.join("\n")
 }
 
 fn format_prior_transcript(blocks: &[Block]) -> String {
@@ -592,6 +682,21 @@ fn format_prior_transcript(blocks: &[Block]) -> String {
                     *event_count,
                     markdown,
                     *delivered_at,
+                ));
+            }
+            BlockPayload::SubagentNotification {
+                subagent_id,
+                role,
+                status,
+                summary,
+                notified_at,
+            } => {
+                parts.push(format_subagent_notification(
+                    *subagent_id,
+                    role,
+                    *status,
+                    summary,
+                    *notified_at,
                 ));
             }
             _ => {}
@@ -738,6 +843,13 @@ mod tests {
         assert!(none.contains("board_list_drafts"));
         assert!(none.contains("board_get_draft"));
         assert!(none.contains("local workspace file path"));
+        assert!(none.contains("subagent_list_models"));
+        assert!(none.contains("subagent_spawn"));
+        assert!(none.contains("subagent_send_message"));
+        assert!(none.contains("subagent_stop"));
+        assert!(none.contains("subagent_list"));
+        assert!(none.contains("subagent_get_result"));
+        assert!(none.contains("Do not run host commands"));
 
         let git_only = manager_system_prompt(true, false);
         assert!(!git_only.contains("/project"));
@@ -1561,6 +1673,104 @@ mod tests {
                     && cfg.model == slug
                     && cfg.effort == ReasoningEffortLevel::High
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn subagent_notification_formats_trailing_trigger_prior_transcript_and_interrupt_rules()
+    -> Result<(), PromptTestError> {
+        use beamshift_core::ledger::{BlockId, BlockPayload, Role, StatusKind};
+        use beamshift_core::subagent::{SubagentId, SubagentStatus};
+
+        use super::{
+            SessionSeed, TrailingTriggerFocus, build_turn_prompt, extract_trailing_user_prompt,
+            first_trailing_user_block_id,
+        };
+
+        let blocks = vec![
+            make_visible_block(
+                1,
+                BlockPayload::SubagentNotification {
+                    subagent_id: Some(SubagentId::new(4)),
+                    role: String::from("researcher"),
+                    status: SubagentStatus::Completed,
+                    summary: String::from("Initial audit finished."),
+                    notified_at: 1_765_827_758_000,
+                },
+            ),
+            make_text_block(2, Role::Assistant, "Reviewed initial audit."),
+            make_visible_block(
+                3,
+                BlockPayload::SubagentNotification {
+                    subagent_id: Some(SubagentId::new(5)),
+                    role: String::from("reviewer"),
+                    status: SubagentStatus::Completed,
+                    summary: String::from("Found two edge cases."),
+                    notified_at: 1_765_831_358_000,
+                },
+            ),
+        ];
+
+        assert_eq!(first_trailing_user_block_id(&blocks), Some(BlockId::new(3)));
+        let trailing =
+            extract_trailing_user_prompt(&blocks).ok_or(PromptTestError::MissingTrailingPrompt)?;
+        assert_eq!(trailing.focus, TrailingTriggerFocus::SubagentNotification);
+
+        let native = build_turn_prompt(&blocks, &trailing, &SessionSeed::ContinueNative);
+        assert_eq!(
+            native,
+            "[Subagent #5 (reviewer) completed at 2025-12-15T20:42:38Z]\nFound two edge cases.\nCall subagent_get_result with subagent_id=5 to read the full submitted output."
+        );
+
+        let prior = build_turn_prompt(&blocks, &trailing, &SessionSeed::PriorTranscript);
+        assert!(prior.contains("[Subagent #4 (researcher) completed at 2025-12-15T19:42:38Z]"));
+        assert!(prior.contains("Assistant:\nReviewed initial audit."));
+        assert!(
+            prior.contains("Continue the conversation and handle the latest subagent update:\n\n")
+        );
+
+        let failed_blocks = vec![make_visible_block(
+            1,
+            BlockPayload::SubagentNotification {
+                subagent_id: Some(SubagentId::new(9)),
+                role: String::from("builder"),
+                status: SubagentStatus::Failed,
+                summary: String::from("Harness crashed."),
+                notified_at: 1_765_831_358_000,
+            },
+        )];
+        let failed_trailing = extract_trailing_user_prompt(&failed_blocks)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        let failed_prompt = build_turn_prompt(
+            &failed_blocks,
+            &failed_trailing,
+            &SessionSeed::ContinueNative,
+        );
+        assert!(failed_prompt.contains("[Subagent #9 (builder) failed at 2025-12-15T20:42:38Z]"));
+        assert!(failed_prompt.contains("Harness crashed."));
+        assert!(!failed_prompt.contains("subagent_get_result"));
+
+        let interrupted_only = vec![
+            make_text_block(1, Role::User, "start"),
+            make_visible_block(
+                2,
+                BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                },
+            ),
+            make_visible_block(
+                3,
+                BlockPayload::SubagentNotification {
+                    subagent_id: Some(SubagentId::new(8)),
+                    role: String::from("researcher"),
+                    status: SubagentStatus::Completed,
+                    summary: String::from("Done"),
+                    notified_at: 1_765_831_358_000,
+                },
+            ),
+        ];
+        assert!(extract_trailing_user_prompt(&interrupted_only).is_none());
+        assert_eq!(first_trailing_user_block_id(&interrupted_only), None);
         Ok(())
     }
 }

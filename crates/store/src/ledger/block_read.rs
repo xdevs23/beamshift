@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashMap;
+use std::str::FromStr;
 
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
@@ -9,6 +10,7 @@ use beamshift_core::ledger::{
 };
 use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::ScheduleId;
+use beamshift_core::subagent::{SubagentId, SubagentStatus};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::StoreError;
@@ -19,7 +21,7 @@ use crate::ledger::spelling::{StoredSpelling, decode_status};
 type StoredContent = (i64, BlockPayload);
 type ContentReader = fn(&Connection, ConversationId) -> Result<Vec<StoredContent>, StoreError>;
 
-const CONTENT_READERS: [ContentReader; 17] = [
+const CONTENT_READERS: [ContentReader; 18] = [
     read_text,
     read_attachments,
     read_thinking,
@@ -37,6 +39,7 @@ const CONTENT_READERS: [ContentReader; 17] = [
     read_conversation_configs,
     read_scheduled_wakes,
     read_board_notifications,
+    read_subagent_notifications,
 ];
 
 pub fn read_latest_project_conversation_config(
@@ -719,6 +722,54 @@ fn read_board_notifications(
                     event_count,
                     markdown,
                     delivered_at,
+                },
+            ))
+        },
+    )
+    .collect()
+}
+
+fn read_subagent_notifications(
+    connection: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Vec<StoredContent>, StoreError> {
+    query_rows(
+        connection,
+        "read subagent notification blocks",
+        "SELECT c.block_id, c.subagent_id, c.role, c.status, c.summary, c.notified_at
+         FROM block_subagent_notification AS c
+         JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
+         WHERE cb.conversation_id = ?1;",
+        params![conversation_id.as_i64()],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        },
+    )?
+    .into_iter()
+    .map(
+        |(id, subagent_id, role, raw_status, summary, notified_at)| {
+            let status = SubagentStatus::from_str(&raw_status)
+                .ok()
+                .filter(|parsed| parsed.is_terminal())
+                .ok_or(LedgerError::InvalidStoredValue {
+                    column: "block_subagent_notification.status",
+                    raw: raw_status,
+                })?;
+            Ok((
+                id,
+                BlockPayload::SubagentNotification {
+                    subagent_id: subagent_id.map(SubagentId::new),
+                    role,
+                    status,
+                    summary,
+                    notified_at,
                 },
             ))
         },

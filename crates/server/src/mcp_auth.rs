@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -290,11 +290,29 @@ struct PendingProjectTab {
     author_label: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubagentConfigLocation {
+    anchor_dir: PathBuf,
+    rel_subdirs: Vec<OsString>,
+    file_name: OsString,
+}
+
+impl SubagentConfigLocation {
+    fn display_path(&self) -> PathBuf {
+        let mut path = self.anchor_dir.clone();
+        for segment in &self.rel_subdirs {
+            path.push(segment);
+        }
+        path.push(&self.file_name);
+        path
+    }
+}
+
 struct SubagentSessionEntry {
     parent_conversation_id: ConversationId,
     parent_subagent: Option<SubagentId>,
     jti: String,
-    config_path: PathBuf,
+    config_location: SubagentConfigLocation,
 }
 
 #[derive(Default)]
@@ -435,7 +453,10 @@ impl SessionRegistry {
         }
     }
 
-    fn revoke_manager_conversation(&mut self, conv_id: ConversationId) -> Vec<PathBuf> {
+    fn revoke_manager_conversation(
+        &mut self,
+        conv_id: ConversationId,
+    ) -> Vec<SubagentConfigLocation> {
         if let Some(jti) = self.jti_by_manager.remove(&conv_id)
             && self.by_jti.remove(&jti).is_none()
         {
@@ -444,13 +465,13 @@ impl SessionRegistry {
                 "MCP manager session already removed"
             );
         }
-        let mut config_paths = Vec::new();
+        let mut config_locations = Vec::new();
         if let Some(subagent_ids) = self.subagents_by_manager.remove(&conv_id) {
             for subagent_id in subagent_ids {
-                config_paths.extend(self.revoke_subagent(subagent_id));
+                config_locations.extend(self.revoke_subagent(subagent_id));
             }
         }
-        config_paths
+        config_locations
     }
 
     fn ensure_subagent_parent_active(
@@ -535,11 +556,11 @@ impl SessionRegistry {
         parent: &McpPrincipal,
         parent_conversation_id: ConversationId,
         subagent_id: SubagentId,
-        config_path: PathBuf,
+        config_location: SubagentConfigLocation,
         reg: SessionRegistration,
-    ) -> Result<Option<PathBuf>, McpAuthError> {
+    ) -> Result<Option<SubagentConfigLocation>, McpAuthError> {
         let parent_subagent = self.validate_subagent_parent(parent, parent_conversation_id)?;
-        let mut replaced_path = None;
+        let mut replaced_location = None;
         if let Some(previous) = self.jti_by_subagent.remove(&subagent_id) {
             if previous.jti != reg.jti && self.by_jti.remove(&previous.jti).is_some() {
                 debug!(
@@ -552,8 +573,8 @@ impl SessionRegistry {
                 previous.parent_conversation_id,
                 previous.parent_subagent,
             );
-            if previous.config_path != config_path {
-                replaced_path = Some(previous.config_path);
+            if previous.config_location != config_location {
+                replaced_location = Some(previous.config_location);
             }
         }
         self.subagents_by_manager
@@ -572,7 +593,7 @@ impl SessionRegistry {
                 parent_conversation_id,
                 parent_subagent,
                 jti: reg.jti.clone(),
-                config_path,
+                config_location,
             },
         )]);
         let session = ActiveSession {
@@ -591,13 +612,13 @@ impl SessionRegistry {
                 "replaced an existing MCP subagent session binding"
             );
         }
-        Ok(replaced_path)
+        Ok(replaced_location)
     }
 
-    fn revoke_subagent(&mut self, root_id: SubagentId) -> Vec<PathBuf> {
+    fn revoke_subagent(&mut self, root_id: SubagentId) -> Vec<SubagentConfigLocation> {
         let mut stack = vec![root_id];
         let mut visited = HashSet::new();
-        let mut config_paths = Vec::new();
+        let mut config_locations = Vec::new();
         while let Some(current_id) = stack.pop() {
             if !visited.insert(current_id) {
                 continue;
@@ -617,10 +638,10 @@ impl SessionRegistry {
                         "MCP subagent session already removed"
                     );
                 }
-                config_paths.push(entry.config_path);
+                config_locations.push(entry.config_location);
             }
         }
-        config_paths
+        config_locations
     }
 
     fn remember_pending_project_tab(
@@ -1106,6 +1127,83 @@ impl McpTokenBroker {
         }
         Ok(principal)
     }
+
+    pub async fn provision_subagent_in_confined_dir(
+        &self,
+        request: &SubagentTokenRequest,
+        confined_dir: ConfinedDir,
+        anchor_dir: PathBuf,
+        rel_subdirs: Vec<OsString>,
+    ) -> Result<PathBuf, McpAuthError> {
+        self.provision_subagent_with_writer(
+            request.clone(),
+            anchor_dir,
+            rel_subdirs,
+            move |file_name, payload| {
+                write_subagent_config_in_confined_dir(&confined_dir, file_name, payload)
+            },
+        )
+        .await
+    }
+
+    async fn provision_subagent_with_writer(
+        &self,
+        request: SubagentTokenRequest,
+        anchor_dir: PathBuf,
+        rel_subdirs: Vec<OsString>,
+        write_config: impl FnOnce(&str, &[u8]) -> Result<PathBuf, McpAuthError> + Send + 'static,
+    ) -> Result<PathBuf, McpAuthError> {
+        lock_unpoison(&self.registry)
+            .ensure_subagent_parent_active(&request.parent, request.parent_conversation_id)?;
+        let jti = Uuid::new_v4().to_string();
+        let principal = request
+            .parent
+            .attenuate_for_subagent(
+                jti.clone(),
+                request.subagent_id,
+                &request.author_label,
+                &request.attenuation,
+            )
+            .map_err(McpAuthError::Attenuation)?;
+        let token = mint_jwt(&self.signing_key, &principal)?;
+        let payload = encode_config_json(&self.mcp_url, false, &token)?;
+        let file_name = format!("subagent-{}.json", request.subagent_id.as_i64());
+        let config_location = SubagentConfigLocation {
+            anchor_dir,
+            rel_subdirs,
+            file_name: OsString::from(&file_name),
+        };
+        let config_path = task::spawn_blocking(move || write_config(&file_name, &payload))
+            .await
+            .map_err(|source| McpAuthError::BlockingTask { source })??;
+
+        let registration = lock_unpoison(&self.registry).register_subagent_if_parent_active(
+            &request.parent,
+            request.parent_conversation_id,
+            request.subagent_id,
+            config_location.clone(),
+            SessionRegistration {
+                jti,
+                subject: principal.sub,
+                role: principal.role,
+                scoped_task_id: principal.scoped_task_id,
+                subagent_depth: principal.subagent_depth,
+                project_id: principal.project_id,
+                write_seq: 0,
+            },
+        );
+        match registration {
+            Ok(Some(old_location)) => {
+                remove_subagent_config_files(vec![old_location]).await;
+                Ok(config_path)
+            }
+            Ok(None) => Ok(config_path),
+            Err(err) => {
+                remove_subagent_config_files(vec![config_location]).await;
+                Err(err)
+            }
+        }
+    }
 }
 
 impl SubagentMcpBroker for McpTokenBroker {
@@ -1118,73 +1216,37 @@ impl SubagentMcpBroker for McpTokenBroker {
     ) -> impl Future<Output = Result<PathBuf, Self::Error>> + Send {
         let request = request.clone();
         let dir = dir.to_path_buf();
+        let anchor_dir = dir.clone();
         async move {
-            lock_unpoison(&self.registry)
-                .ensure_subagent_parent_active(&request.parent, request.parent_conversation_id)?;
-            let jti = Uuid::new_v4().to_string();
-            let principal = request
-                .parent
-                .attenuate_for_subagent(
-                    jti.clone(),
-                    request.subagent_id,
-                    &request.author_label,
-                    &request.attenuation,
-                )
-                .map_err(McpAuthError::Attenuation)?;
-            let token = mint_jwt(&self.signing_key, &principal)?;
-            let payload = encode_config_json(&self.mcp_url, false, &token)?;
-            let file_name = format!("subagent-{}.json", request.subagent_id.as_i64());
-            let config_path = task::spawn_blocking(move || {
-                write_subagent_config_file(&dir, &file_name, &payload)
-            })
-            .await
-            .map_err(|source| McpAuthError::BlockingTask { source })??;
-
-            let registration = lock_unpoison(&self.registry).register_subagent_if_parent_active(
-                &request.parent,
-                request.parent_conversation_id,
-                request.subagent_id,
-                config_path.clone(),
-                SessionRegistration {
-                    jti,
-                    subject: principal.sub,
-                    role: principal.role,
-                    scoped_task_id: principal.scoped_task_id,
-                    subagent_depth: principal.subagent_depth,
-                    project_id: principal.project_id,
-                    write_seq: 0,
+            self.provision_subagent_with_writer(
+                request,
+                anchor_dir,
+                Vec::new(),
+                move |file_name, payload| {
+                    let confined_dir = ConfinedDir::ensure_private(&dir).map_err(|source| {
+                        McpAuthError::SubagentConfigDir {
+                            path: dir.clone(),
+                            source,
+                        }
+                    })?;
+                    write_subagent_config_in_confined_dir(&confined_dir, file_name, payload)
                 },
-            );
-            match registration {
-                Ok(Some(old_path)) => {
-                    remove_subagent_config_files(vec![old_path]).await;
-                    Ok(config_path)
-                }
-                Ok(None) => Ok(config_path),
-                Err(err) => {
-                    remove_subagent_config_files(vec![config_path]).await;
-                    Err(err)
-                }
-            }
+            )
+            .await
         }
     }
 
     async fn revoke_subagent(&self, subagent_id: SubagentId) {
-        let config_paths = lock_unpoison(&self.registry).revoke_subagent(subagent_id);
-        remove_subagent_config_files(config_paths).await;
+        let config_locations = lock_unpoison(&self.registry).revoke_subagent(subagent_id);
+        remove_subagent_config_files(config_locations).await;
     }
 }
 
-fn write_subagent_config_file(
-    dir: &Path,
+fn write_subagent_config_in_confined_dir(
+    confined_dir: &ConfinedDir,
     file_name: &str,
     payload: &[u8],
 ) -> Result<PathBuf, McpAuthError> {
-    let confined_dir =
-        ConfinedDir::ensure_private(dir).map_err(|source| McpAuthError::SubagentConfigDir {
-            path: dir.to_path_buf(),
-            source,
-        })?;
     let target_path = confined_dir.as_path().join(file_name);
     match confined_dir.verify_regular_file_nofollow(OsStr::new(file_name)) {
         Ok(()) | Err(ConfinedPathError::NotFound) => {}
@@ -1209,7 +1271,7 @@ fn write_subagent_config_file(
     );
     if let Err(source) = confined_dir.move_regular_file_replacing(
         OsStr::new(&temp_name),
-        &confined_dir,
+        confined_dir,
         OsStr::new(file_name),
     ) {
         if let Err(cleanup_err) = confined_dir.remove_file_nofollow(OsStr::new(&temp_name)) {
@@ -1227,20 +1289,19 @@ fn write_subagent_config_file(
     Ok(target_path)
 }
 
-async fn remove_subagent_config_files(paths: Vec<PathBuf>) {
-    if paths.is_empty() {
+async fn remove_subagent_config_files(locations: Vec<SubagentConfigLocation>) {
+    if locations.is_empty() {
         return;
     }
     if let Err(err) = task::spawn_blocking(move || {
-        for path in paths {
-            let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
-                continue;
-            };
-            match ConfinedDir::open_nofollow(parent) {
+        for location in locations {
+            let display_path = location.display_path();
+            match open_confined_location(&location.anchor_dir, &location.rel_subdirs) {
                 Ok(confined_dir) => {
-                    if let Err(remove_err) = confined_dir.remove_file_nofollow(file_name) {
+                    if let Err(remove_err) = confined_dir.remove_file_nofollow(&location.file_name)
+                    {
                         warn!(
-                            path = %path.display(),
+                            path = %display_path.display(),
                             error = %remove_err,
                             "failed to remove revoked subagent MCP config file"
                         );
@@ -1249,7 +1310,7 @@ async fn remove_subagent_config_files(paths: Vec<PathBuf>) {
                 Err(ConfinedPathError::NotFound) => {}
                 Err(open_err) => {
                     warn!(
-                        path = %path.display(),
+                        path = %display_path.display(),
                         error = %open_err,
                         "failed to open confined directory for revoked subagent MCP config file"
                     );
@@ -1261,6 +1322,17 @@ async fn remove_subagent_config_files(paths: Vec<PathBuf>) {
     {
         warn!(%err, "subagent MCP config cleanup task ended abnormally");
     }
+}
+
+fn open_confined_location(
+    anchor_dir: &Path,
+    rel_subdirs: &[OsString],
+) -> Result<ConfinedDir, ConfinedPathError> {
+    let mut current = ConfinedDir::open_nofollow(anchor_dir)?;
+    for segment in rel_subdirs {
+        current = current.open_subdir_nofollow(segment)?;
+    }
+    Ok(current)
 }
 
 fn mint_jwt(

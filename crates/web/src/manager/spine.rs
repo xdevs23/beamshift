@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use beamshift_contracts::{
     AttachmentBlockDto, HarnessId, ManagerApprovalDecisionKind, ManagerBlockDto,
     ManagerBlockPayloadDto, ManagerCompactionReason, ManagerRole, ManagerRunStatusDto,
-    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerToolCategory,
-    ManagerToolKind, first_non_empty_line,
+    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentStatus,
+    ManagerToolCategory, ManagerToolKind, first_non_empty_line,
 };
 use leptos::html::Textarea;
 use leptos::prelude::*;
@@ -111,6 +111,14 @@ enum TurnItem {
         markdown: String,
         delivered_at: i64,
     },
+    SubagentNotification {
+        key: String,
+        subagent_id: Option<i64>,
+        role: String,
+        status: ManagerSubagentStatus,
+        summary: String,
+        notified_at: i64,
+    },
 }
 
 impl TurnItem {
@@ -121,7 +129,8 @@ impl TurnItem {
             | Self::ModelSwitch { key, .. }
             | Self::Compacted { key, .. }
             | Self::ScheduledWake { key, .. }
-            | Self::BoardNotification { key, .. } => key,
+            | Self::BoardNotification { key, .. }
+            | Self::SubagentNotification { key, .. } => key,
         }
     }
 }
@@ -409,6 +418,23 @@ fn KeyedTurnSlot(
                     />
                 }
                 .into_any(),
+                TurnItem::SubagentNotification {
+                    subagent_id,
+                    role,
+                    status,
+                    summary,
+                    notified_at,
+                    ..
+                } => view! {
+                    <SubagentNotificationDivider
+                        subagent_id=subagent_id
+                        role=role
+                        status=status
+                        summary=summary
+                        notified_at=notified_at
+                    />
+                }
+                .into_any(),
             })
         }}
     }
@@ -666,6 +692,94 @@ fn BoardNotificationDivider(
                             )
                         })
                     }}
+                </div>
+            })}
+        </div>
+    }
+}
+
+#[component]
+fn SubagentNotificationDivider(
+    subagent_id: Option<i64>,
+    role: String,
+    status: ManagerSubagentStatus,
+    summary: String,
+    notified_at: i64,
+) -> impl IntoView {
+    let status_label = match status {
+        ManagerSubagentStatus::Completed => "Completed",
+        ManagerSubagentStatus::Failed => "Failed",
+        ManagerSubagentStatus::Stopped => "Stopped",
+        ManagerSubagentStatus::Running => "Running",
+        ManagerSubagentStatus::Unknown => "Updated",
+    };
+    let title = if role.trim().is_empty() {
+        String::from("Subagent")
+    } else {
+        role.trim().to_owned()
+    };
+    let id_ref = subagent_id.map(|id| format!("#{id}"));
+    let notified_label = format_timestamp_utc(notified_at, UtcSecondsFormat::Always);
+    let has_summary = !summary.trim().is_empty();
+    let aria_label = match (&id_ref, &notified_label) {
+        (Some(id_text), Some(time_text)) => {
+            format!("Subagent {title} ({id_text}) {status_label} at {time_text}")
+        }
+        (Some(id_text), None) => format!("Subagent {title} ({id_text}) {status_label}"),
+        (None, Some(time_text)) => format!("Subagent {title} {status_label} at {time_text}"),
+        (None, None) => format!("Subagent {title} {status_label}"),
+    };
+
+    view! {
+        <div
+            class="w-full flex flex-col items-center gap-2 min-w-0 py-0.5"
+            role="region"
+            aria-label=aria_label
+        >
+            <div class="w-full flex items-center gap-3 min-w-0 select-none">
+                <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
+                <span class="inline-flex items-center gap-1.5 max-w-full min-w-0 px-2.5 py-1 rounded-full bg-well/80 shadow-[inset_0_0_0_1px_var(--border)] text-[11.5px] leading-[1.3] text-text-muted">
+                    {match status {
+                        ManagerSubagentStatus::Completed => view! {
+                            <IconCheck class="!w-3 !h-3 text-success flex-none" />
+                        }
+                        .into_any(),
+                        ManagerSubagentStatus::Failed => view! {
+                            <IconAlertCircle class="!w-3 !h-3 text-danger flex-none" />
+                        }
+                        .into_any(),
+                        ManagerSubagentStatus::Stopped => view! {
+                            <IconStop class="!w-3 !h-3 text-text-muted flex-none" />
+                        }
+                        .into_any(),
+                        ManagerSubagentStatus::Running | ManagerSubagentStatus::Unknown => view! {
+                            <IconBell class="!w-3 !h-3 text-info flex-none" />
+                        }
+                        .into_any(),
+                    }}
+                    <span class="font-medium text-text-strong truncate min-w-0">
+                        {title}
+                    </span>
+                    {id_ref.map(|id_text| view! {
+                        <span class="font-mono tabular-nums text-text-muted flex-none">
+                            {id_text}
+                        </span>
+                    })}
+                    <span class="whitespace-nowrap flex-none">
+                        {status_label}
+                    </span>
+                    {notified_label.map(|time_text| view! {
+                        <span class="text-text-muted/60 flex-none" aria-hidden="true">"·"</span>
+                        <span class="font-mono tabular-nums whitespace-nowrap flex-none">
+                            {time_text}
+                        </span>
+                    })}
+                </span>
+                <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
+            </div>
+            {has_summary.then(|| view! {
+                <div class="w-full max-w-[640px] px-3.5 py-2.5 rounded-[12px] bg-well/65 border-l-2 border-border-strong shadow-[inset_0_0_0_1px_var(--border)] text-[13px] leading-[1.55] text-text whitespace-pre-wrap break-words">
+                    {summary}
                 </div>
             })}
         </div>
@@ -1674,6 +1788,20 @@ impl TurnBuilder {
                 markdown: markdown.clone(),
                 delivered_at: *delivered_at,
             }),
+            ManagerBlockPayloadDto::SubagentNotification {
+                subagent_id,
+                role,
+                status,
+                summary,
+                notified_at,
+            } => self.push_boundary(TurnItem::SubagentNotification {
+                key: format!("sn-{}", block.id),
+                subagent_id: *subagent_id,
+                role: role.clone(),
+                status: *status,
+                summary: summary.clone(),
+                notified_at: *notified_at,
+            }),
             _ => self.push_assistant_block(block, index),
         }
     }
@@ -1756,6 +1884,7 @@ impl TurnBuilder {
             | ManagerBlockPayloadDto::Compacted { .. }
             | ManagerBlockPayloadDto::ScheduledWake { .. }
             | ManagerBlockPayloadDto::BoardNotification { .. }
+            | ManagerBlockPayloadDto::SubagentNotification { .. }
             | ManagerBlockPayloadDto::Unknown => {}
         }
     }

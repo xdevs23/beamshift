@@ -44,6 +44,7 @@ enum DraftReadTestError {
     Draft(BoardDraftRejection),
     IntConv(TryFromIntError),
     Utf8(Utf8Error),
+    SubagentRuntime(crate::subagent_manager::test_support::TestSubagentRuntimeError),
     UnexpectedOutcome(&'static str),
 }
 
@@ -56,6 +57,7 @@ impl fmt::Display for DraftReadTestError {
             Self::Draft(err) => err.fmt(formatter),
             Self::IntConv(err) => err.fmt(formatter),
             Self::Utf8(err) => err.fmt(formatter),
+            Self::SubagentRuntime(err) => err.fmt(formatter),
             Self::UnexpectedOutcome(msg) => formatter.write_str(msg),
         }
     }
@@ -70,6 +72,7 @@ impl Error for DraftReadTestError {
             Self::Draft(err) => Some(err),
             Self::IntConv(err) => Some(err),
             Self::Utf8(err) => Some(err),
+            Self::SubagentRuntime(err) => Some(err),
             Self::UnexpectedOutcome(_) => None,
         }
     }
@@ -96,6 +99,12 @@ impl From<serde_json::Error> for DraftReadTestError {
 impl From<BoardDraftRejection> for DraftReadTestError {
     fn from(err: BoardDraftRejection) -> Self {
         Self::Draft(err)
+    }
+}
+
+impl From<crate::subagent_manager::test_support::TestSubagentRuntimeError> for DraftReadTestError {
+    fn from(err: crate::subagent_manager::test_support::TestSubagentRuntimeError) -> Self {
+        Self::SubagentRuntime(err)
     }
 }
 
@@ -268,19 +277,29 @@ async fn invoke_tool(
 ) -> Result<CallToolResult, DraftReadTestError> {
     let (bus, tabs_signal) = ChangeHub::new();
     drop(tabs_signal);
+    let bus = Arc::new(bus);
+    let runtime = crate::subagent_manager::test_support::TestSubagentRuntime::new_with_store(
+        data_dir,
+        Arc::clone(store),
+        Arc::clone(&bus),
+    )
+    .await?;
     let schedule_notify = tokio::sync::Notify::new();
     let ctx = McpToolContext {
         store,
         data_dir,
         bus: &bus,
         schedule_notify: &schedule_notify,
+        subagents: &runtime.subagents,
     };
-    match call_tool(&ctx, actor, tool.as_str(), Some(arguments)).await {
+    let outcome = match call_tool(&ctx, actor, tool.as_str(), Some(arguments)).await {
         ToolInvocation::Result(result) => Ok(result),
         ToolInvocation::UnknownTool(_) => Err(DraftReadTestError::UnexpectedOutcome(
             "unexpected unknown tool",
         )),
-    }
+    };
+    runtime.shutdown().await;
+    outcome
 }
 
 async fn call_ok_json<T: serde::de::DeserializeOwned>(

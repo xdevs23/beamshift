@@ -44,6 +44,7 @@ enum ScheduleMcpTestError {
     Json(serde_json::Error),
     Clock(std::time::SystemTimeError),
     TimeRange(std::num::TryFromIntError),
+    SubagentRuntime(crate::subagent_manager::test_support::TestSubagentRuntimeError),
     UnexpectedInvocation,
     MissingTextContent,
     MissingBusSignal,
@@ -57,6 +58,7 @@ impl fmt::Display for ScheduleMcpTestError {
             Self::Json(err) => err.fmt(formatter),
             Self::Clock(err) => err.fmt(formatter),
             Self::TimeRange(err) => err.fmt(formatter),
+            Self::SubagentRuntime(err) => err.fmt(formatter),
             Self::UnexpectedInvocation => formatter.write_str("expected ToolInvocation::Result"),
             Self::MissingTextContent => formatter.write_str("missing text content in tool result"),
             Self::MissingBusSignal => formatter.write_str("expected ChangeTopic::Schedules signal"),
@@ -72,6 +74,7 @@ impl Error for ScheduleMcpTestError {
             Self::Json(err) => Some(err),
             Self::Clock(err) => Some(err),
             Self::TimeRange(err) => Some(err),
+            Self::SubagentRuntime(err) => Some(err),
             Self::UnexpectedInvocation | Self::MissingTextContent | Self::MissingBusSignal => None,
         }
     }
@@ -107,6 +110,14 @@ impl From<std::num::TryFromIntError> for ScheduleMcpTestError {
     }
 }
 
+impl From<crate::subagent_manager::test_support::TestSubagentRuntimeError>
+    for ScheduleMcpTestError
+{
+    fn from(err: crate::subagent_manager::test_support::TestSubagentRuntimeError) -> Self {
+        Self::SubagentRuntime(err)
+    }
+}
+
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -137,13 +148,14 @@ struct ScheduleFixture {
     project_id: ProjectId,
     conv_a: ConversationId,
     conv_b: ConversationId,
-    bus: ChangeHub,
+    bus: Arc<ChangeHub>,
     bus_rx: mpsc::Receiver<PushEnvelope<ChangeSignal>>,
     schedule_notify: Arc<Notify>,
+    subagent_runtime: crate::subagent_manager::test_support::TestSubagentRuntime,
 }
 
 impl ScheduleFixture {
-    fn new(prefix: &str) -> Result<Self, ScheduleMcpTestError> {
+    async fn new(prefix: &str) -> Result<Self, ScheduleMcpTestError> {
         let dir = TempDirGuard::new(prefix)?;
         let store = Arc::new(SqliteStore::open(&dir.path)?);
         let project_id = ProjectId::new("proj-sched-mcp");
@@ -158,8 +170,16 @@ impl ScheduleFixture {
         let conv_b = store.create_conversation(&project_id)?.id;
         let (bus, tabs_signal) = ChangeHub::new();
         drop(tabs_signal);
+        let bus = Arc::new(bus);
         let (bus_rx, attach_outcome) = bus.attach(None);
         assert_eq!(attach_outcome, AttachOutcome::Replayed { count: 0 });
+        let subagent_runtime =
+            crate::subagent_manager::test_support::TestSubagentRuntime::new_with_store(
+                &dir.path,
+                Arc::clone(&store),
+                Arc::clone(&bus),
+            )
+            .await?;
         Ok(Self {
             dir,
             store,
@@ -169,6 +189,7 @@ impl ScheduleFixture {
             bus,
             bus_rx,
             schedule_notify: Arc::new(Notify::new()),
+            subagent_runtime,
         })
     }
 
@@ -178,6 +199,7 @@ impl ScheduleFixture {
             data_dir: &self.dir.path,
             bus: &self.bus,
             schedule_notify: &self.schedule_notify,
+            subagents: &self.subagent_runtime.subagents,
         }
     }
 
@@ -323,7 +345,7 @@ const SCHEDULE_TOOLS: [BoardTool; 4] = [
 #[tokio::test]
 async fn schedule_tools_visible_and_callable_only_for_project_manager_conversation()
 -> Result<(), ScheduleMcpTestError> {
-    let fx = ScheduleFixture::new("beamshift-mcp-sched-vis")?;
+    let fx = ScheduleFixture::new("beamshift-mcp-sched-vis").await?;
     let pm = fx.manager_principal(fx.conv_a);
 
     let pm_names: Vec<&str> = list_tools(&pm).into_iter().map(|def| def.name).collect();
@@ -430,7 +452,7 @@ async fn schedule_tools_visible_and_callable_only_for_project_manager_conversati
 #[tokio::test]
 async fn schedule_create_accepts_cron_utc_default_iana_tz_interval_and_once_and_signals()
 -> Result<(), ScheduleMcpTestError> {
-    let mut fx = ScheduleFixture::new("beamshift-mcp-sched-create")?;
+    let mut fx = ScheduleFixture::new("beamshift-mcp-sched-create").await?;
     let pm = fx.manager_principal(fx.conv_a);
 
     let probe_create = fx.arm_notify();
@@ -538,7 +560,7 @@ async fn schedule_create_accepts_cron_utc_default_iana_tz_interval_and_once_and_
 #[tokio::test]
 async fn schedule_update_and_cancel_mutate_filter_and_signal_scheduler()
 -> Result<(), ScheduleMcpTestError> {
-    let mut fx = ScheduleFixture::new("beamshift-mcp-sched-mut")?;
+    let mut fx = ScheduleFixture::new("beamshift-mcp-sched-mut").await?;
     let pm = fx.manager_principal(fx.conv_a);
 
     let probe_first = fx.arm_notify();
@@ -636,7 +658,7 @@ async fn schedule_update_and_cancel_mutate_filter_and_signal_scheduler()
 
 #[tokio::test]
 async fn schedule_update_noop_skips_bus_and_scheduler_notify() -> Result<(), ScheduleMcpTestError> {
-    let mut fx = ScheduleFixture::new("beamshift-mcp-sched-noop")?;
+    let mut fx = ScheduleFixture::new("beamshift-mcp-sched-noop").await?;
     let pm = fx.manager_principal(fx.conv_a);
 
     let probe_create = fx.arm_notify();
@@ -704,7 +726,7 @@ async fn schedule_update_noop_skips_bus_and_scheduler_notify() -> Result<(), Sch
 #[tokio::test]
 async fn schedule_tools_isolate_foreign_conversation_and_project_schedules()
 -> Result<(), ScheduleMcpTestError> {
-    let mut fx = ScheduleFixture::new("beamshift-mcp-sched-iso")?;
+    let mut fx = ScheduleFixture::new("beamshift-mcp-sched-iso").await?;
     let pm_a = fx.manager_principal(fx.conv_a);
     let pm_b = fx.manager_principal(fx.conv_b);
 
@@ -781,7 +803,7 @@ async fn schedule_tools_isolate_foreign_conversation_and_project_schedules()
 #[tokio::test]
 async fn schedule_tools_enforce_interval_cron_timezone_past_once_and_cap_guardrails()
 -> Result<(), ScheduleMcpTestError> {
-    let mut fx = ScheduleFixture::new("beamshift-mcp-sched-guard")?;
+    let mut fx = ScheduleFixture::new("beamshift-mcp-sched-guard").await?;
     let pm_a = fx.manager_principal(fx.conv_a);
 
     let probe_short = fx.arm_notify();
@@ -892,7 +914,7 @@ async fn schedule_tools_enforce_interval_cron_timezone_past_once_and_cap_guardra
 
 #[tokio::test]
 async fn schedule_tools_reject_subagent_subject() -> Result<(), ScheduleMcpTestError> {
-    let fx = ScheduleFixture::new("beamshift-mcp-sched-subagent")?;
+    let fx = ScheduleFixture::new("beamshift-mcp-sched-subagent").await?;
     let subagent = McpPrincipal::for_role(
         String::from("jti-subagent"),
         McpSubject::Subagent(beamshift_core::subagent::SubagentId::new(9)),

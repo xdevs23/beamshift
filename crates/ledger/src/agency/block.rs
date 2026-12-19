@@ -21,7 +21,8 @@ impl Agency for Block {
             | BlockPayload::ToolResult { .. }
             | BlockPayload::ToolError { .. }
             | BlockPayload::ScheduledWake { .. }
-            | BlockPayload::BoardNotification { .. } => Some(Awaiting::Model),
+            | BlockPayload::BoardNotification { .. }
+            | BlockPayload::SubagentNotification { .. } => Some(Awaiting::Model),
             BlockPayload::Text {
                 role: Role::Assistant,
                 ..
@@ -623,6 +624,81 @@ mod tests {
             ),
         ];
         let stopped_conv = make_conversation(3);
+        let stopped_plan = ratchet::evaluate(&stopped_conv, &stopped_with_notification);
+        assert_eq!(
+            stopped_plan.position,
+            CursorPosition::AtTail {
+                frontier: Some(Awaiting::User)
+            }
+        );
+        assert!(!stopped_plan.fires_model_turn());
+    }
+
+    #[test]
+    fn subagent_notification_triggers_model_turn_but_never_resumes_unresumed_interrupt() {
+        use beamshift_core::subagent::{SubagentId, SubagentStatus};
+
+        let notification = make_block(
+            2,
+            BlockPayload::SubagentNotification {
+                subagent_id: Some(SubagentId::new(7)),
+                role: String::from("researcher"),
+                status: SubagentStatus::Completed,
+                summary: String::from("Finished analysis"),
+                notified_at: 1_765_829_000_000,
+            },
+        );
+        let active_blocks = vec![
+            make_block(
+                1,
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("Spawned researcher."),
+                    queued_from: None,
+                },
+            ),
+            notification.clone(),
+        ];
+        let active_conv = make_conversation(2);
+
+        assert!(!notification.frontier_transparent());
+        assert_eq!(notification.awaiting(&active_blocks), Some(Awaiting::Model));
+        assert_eq!(unresumed_interrupt(&active_conv, &active_blocks), None);
+        assert!(!send_admissible(&active_conv, &active_blocks));
+        assert!(ratchet::evaluate(&active_conv, &active_blocks).fires_model_turn());
+
+        let stopped_with_notification = vec![
+            make_block(
+                1,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("work"),
+                    queued_from: None,
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::SubagentNotification {
+                    subagent_id: Some(SubagentId::new(7)),
+                    role: String::from("researcher"),
+                    status: SubagentStatus::Completed,
+                    summary: String::from("Finished analysis"),
+                    notified_at: 1_765_829_100_000,
+                },
+            ),
+        ];
+        let stopped_conv = make_conversation(3);
+        assert_eq!(
+            unresumed_interrupt(&stopped_conv, &stopped_with_notification),
+            Some(BlockId::new(2))
+        );
+        assert!(queued_state(&stopped_conv, &stopped_with_notification).is_parked_by_stop());
         let stopped_plan = ratchet::evaluate(&stopped_conv, &stopped_with_notification);
         assert_eq!(
             stopped_plan.position,

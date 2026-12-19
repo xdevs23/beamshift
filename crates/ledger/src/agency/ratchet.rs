@@ -145,7 +145,9 @@ fn frontier_awaiting(conversation: &Conversation, blocks: &[Block]) -> Option<Aw
     let block = frontier_block(blocks)?;
     if matches!(
         block.payload,
-        BlockPayload::ScheduledWake { .. } | BlockPayload::BoardNotification { .. }
+        BlockPayload::ScheduledWake { .. }
+            | BlockPayload::BoardNotification { .. }
+            | BlockPayload::SubagentNotification { .. }
     ) && unresumed_interrupt(conversation, blocks).is_some()
     {
         return Some(Awaiting::User);

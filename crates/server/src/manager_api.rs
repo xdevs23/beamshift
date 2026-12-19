@@ -53,7 +53,8 @@ use crate::manager_conversation::{
 };
 use crate::manager_records::{
     active_conversation_config, blocks_to_dtos, config_to_dto, conversation_to_dto,
-    queued_record_to_dto, stored_config_to_conversation_config, streaming_tail_to_dto,
+    conversation_to_dto_with_summary, queued_record_to_dto, stored_config_to_conversation_config,
+    streaming_tail_to_dto,
 };
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::{CatalogRefreshError, ConversationDirScope, ManagerVmPool};
@@ -498,6 +499,12 @@ pub(crate) async fn load_conversation_response(
         let conversations = store
             .list_conversations(&project_id)
             .map_err(|err| ManagerApiError::from_store(&err))?;
+        let summaries: std::collections::HashMap<_, _> = store
+            .list_conversation_summaries(&project_id)
+            .map_err(|err| ManagerApiError::from_store(&err))?
+            .into_iter()
+            .map(|summary| (summary.conversation_id, summary))
+            .collect();
         let active = match requested_conversation_id {
             Some(requested_id) => conversations
                 .iter()
@@ -522,9 +529,21 @@ pub(crate) async fn load_conversation_response(
             .map_err(|err| ManagerApiError::from_store(&err))?
             .and_then(stored_config_to_conversation_config)
             .map(config_to_dto);
+        let active_id = active.as_ref().map(|conv| conv.id);
+        let to_dto = |conv: beamshift_core::ledger::Conversation| {
+            let summary = summaries.get(&conv.id);
+            let has_streaming_tails = summary.is_some_and(|item| item.has_streaming_tails);
+            let active_running =
+                active_id == Some(conv.id) && (payload.is_running || payload.has_background_work);
+            let conv_running = active_running
+                || has_streaming_tails
+                || manager_runner.is_turn_running(conv.id)
+                || manager_runner.has_background_work(conv.id);
+            conversation_to_dto_with_summary(conv, summary, conv_running)
+        };
         Ok(ManagerConversationResponse {
-            conversations: conversations.into_iter().map(conversation_to_dto).collect(),
-            active_conversation: active.map(conversation_to_dto),
+            conversations: conversations.into_iter().map(&to_dto).collect(),
+            active_conversation: active.map(&to_dto),
             blocks: payload.blocks,
             streaming_tails: payload.streaming_tails,
             queued_messages: payload.queued_messages,
@@ -4259,6 +4278,79 @@ mod create_conversation_tests {
                 CatalogSelectionError::UnsupportedReasoningEffort
             ))
         ));
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn load_conversation_response_populates_conversation_summaries()
+    -> Result<(), DeleteTestError> {
+        let fixture = TestManagerFixture::new("beamshift-conv-summaries").await?;
+        let project_id =
+            create_test_project(&fixture.store, "proj-conv-summaries", &fixture.dir.path)?;
+        let (conv, _) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[
+                beamshift_core::ledger::NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("Design floating dock sidebar"),
+                    queued_from: None,
+                }),
+                beamshift_core::ledger::NewBlock::visible(BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("Smoked glass surface tokens ready."),
+                    queued_from: None,
+                }),
+            ],
+        )?;
+
+        let response = super::load_conversation_response(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.harnesses,
+            project_id,
+            Some(conv.id.as_i64()),
+        )
+        .await?;
+
+        assert_eq!(response.conversations.len(), 1);
+        let summary = &response.conversations[0];
+        assert_eq!(summary.id, conv.id.as_i64());
+        assert_eq!(
+            summary.title.as_deref(),
+            Some("Design floating dock sidebar")
+        );
+        assert_eq!(summary.preview, "Smoked glass surface tokens ready.");
+        assert!(summary.last_activity_at >= Some(conv.created_at));
+        assert!(!summary.is_running);
+        assert_eq!(response.active_conversation.as_ref(), Some(summary));
+
+        let tail = fixture.store.upsert_streaming_tail(
+            conv.id,
+            &beamshift_core::ledger::StreamingDelta {
+                stream_id: beamshift_core::ledger::StreamId::new("tail-1"),
+                kind: beamshift_core::ledger::StreamingKind::Text,
+                delta: String::from("live output"),
+            },
+        )?;
+        assert_eq!(tail.conversation_id, conv.id);
+        let live_response = super::load_conversation_response(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.harnesses,
+            ProjectId::new("proj-conv-summaries"),
+            Some(conv.id.as_i64()),
+        )
+        .await?;
+        assert!(live_response.is_running);
+        assert!(live_response.conversations[0].is_running);
+        assert!(
+            live_response
+                .active_conversation
+                .as_ref()
+                .is_some_and(|active| active.is_running)
+        );
 
         fixture.finish().await;
         Ok(())

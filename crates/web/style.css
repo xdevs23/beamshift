@@ -156,6 +156,22 @@
   --bar-track: var(--base-280);
   --divider: color-mix(in oklch, var(--base-994) 9%, transparent);
   --req-surface: color-mix(in oklch, var(--warn) 6%, var(--well));
+  --dock-fill: color-mix(in oklch, var(--base-118) 88%, transparent);
+  --dock-fill-solid: var(--base-118);
+  --dock-popover: color-mix(in oklch, var(--base-145) 95%, transparent);
+  --dock-border: color-mix(in oklch, var(--base-994) 8.5%, transparent);
+  --dock-border-strong: color-mix(in oklch, var(--base-994) 13.5%, transparent);
+  --dock-specular: color-mix(in oklch, var(--base-994) 5.8%, transparent);
+  --dock-hover: color-mix(in oklch, var(--base-994) 5%, transparent);
+  --dock-active: color-mix(in oklch, var(--base-994) 8.8%, transparent);
+  --dock-active-ring: color-mix(in oklch, var(--base-994) 10%, transparent);
+  --dock-key: color-mix(in oklch, var(--base-182) 86%, transparent);
+  --dock-key-hover: color-mix(in oklch, var(--base-214) 92%, transparent);
+  --dock-seg-well: color-mix(in oklch, var(--base-070) 76%, transparent);
+  --dock-seg-active: color-mix(in oklch, var(--base-185) 92%, transparent);
+  --dock-tree-line: var(--base-280);
+  --dock-scrim: color-mix(in oklch, var(--base-000) 74%, transparent);
+  --dock-tile: color-mix(in oklch, var(--base-110) 90%, transparent);
   --mobile-top-bar-h: calc(49px + env(safe-area-inset-top, 0px));
 
   --type-bug: oklch(74.0% 0.145 28);
@@ -265,6 +281,22 @@
     --type-research-bg: color-mix(in oklch, var(--type-research) 11%, transparent);
     --type-research-ring: color-mix(in oklch, var(--type-research) 28%, transparent);
     --type-research-edge: color-mix(in oklch, var(--type-research) 60%, transparent);
+    --dock-fill: color-mix(in oklch, var(--base-994) 86%, transparent);
+    --dock-fill-solid: var(--base-994);
+    --dock-popover: color-mix(in oklch, var(--base-996) 96%, transparent);
+    --dock-border: color-mix(in oklch, var(--base-000) 9%, transparent);
+    --dock-border-strong: color-mix(in oklch, var(--base-000) 15%, transparent);
+    --dock-specular: color-mix(in oklch, var(--base-994) 85%, transparent);
+    --dock-hover: color-mix(in oklch, var(--base-000) 4.5%, transparent);
+    --dock-active: color-mix(in oklch, var(--base-000) 8%, transparent);
+    --dock-active-ring: color-mix(in oklch, var(--base-000) 10%, transparent);
+    --dock-key: var(--base-996);
+    --dock-key-hover: var(--base-956);
+    --dock-seg-well: color-mix(in oklch, var(--base-000) 5.5%, transparent);
+    --dock-seg-active: var(--base-996);
+    --dock-tree-line: var(--base-840);
+    --dock-scrim: color-mix(in oklch, var(--base-085) 36%, transparent);
+    --dock-tile: var(--base-956);
   }
 }
 
@@ -352,6 +384,22 @@
   --type-research-bg: color-mix(in oklch, var(--type-research) 11%, transparent);
   --type-research-ring: color-mix(in oklch, var(--type-research) 28%, transparent);
   --type-research-edge: color-mix(in oklch, var(--type-research) 60%, transparent);
+  --dock-fill: color-mix(in oklch, var(--base-994) 86%, transparent);
+  --dock-fill-solid: var(--base-994);
+  --dock-popover: color-mix(in oklch, var(--base-996) 96%, transparent);
+  --dock-border: color-mix(in oklch, var(--base-000) 9%, transparent);
+  --dock-border-strong: color-mix(in oklch, var(--base-000) 15%, transparent);
+  --dock-specular: color-mix(in oklch, var(--base-994) 85%, transparent);
+  --dock-hover: color-mix(in oklch, var(--base-000) 4.5%, transparent);
+  --dock-active: color-mix(in oklch, var(--base-000) 8%, transparent);
+  --dock-active-ring: color-mix(in oklch, var(--base-000) 10%, transparent);
+  --dock-key: var(--base-996);
+  --dock-key-hover: var(--base-956);
+  --dock-seg-well: color-mix(in oklch, var(--base-000) 5.5%, transparent);
+  --dock-seg-active: var(--base-996);
+  --dock-tree-line: var(--base-840);
+  --dock-scrim: color-mix(in oklch, var(--base-085) 36%, transparent);
+  --dock-tile: var(--base-956);
 }
 
 :root[data-theme="dark"] {
@@ -441,6 +489,22 @@
   --color-type-research: var(--type-research);
   --color-type-research-bg: var(--type-research-bg);
   --color-type-research-ring: var(--type-research-ring);
+  --color-dock-fill: var(--dock-fill);
+  --color-dock-fill-solid: var(--dock-fill-solid);
+  --color-dock-popover: var(--dock-popover);
+  --color-dock-border: var(--dock-border);
+  --color-dock-border-strong: var(--dock-border-strong);
+  --color-dock-specular: var(--dock-specular);
+  --color-dock-hover: var(--dock-hover);
+  --color-dock-active: var(--dock-active);
+  --color-dock-active-ring: var(--dock-active-ring);
+  --color-dock-key: var(--dock-key);
+  --color-dock-key-hover: var(--dock-key-hover);
+  --color-dock-seg-well: var(--dock-seg-well);
+  --color-dock-seg-active: var(--dock-seg-active);
+  --color-dock-tree-line: var(--dock-tree-line);
+  --color-dock-scrim: var(--dock-scrim);
+  --color-dock-tile: var(--dock-tile);
 
   --container-top-islands: 64rem;
   --container-top-islands-label: 70rem;
@@ -857,4 +921,73 @@ body[data-dragging-project] * {
   .board-track-badge {
     padding: 0 4.5px;
   }
+}
+
+.pm-fork-col {
+  position: relative;
+  width: 20px;
+  flex: none;
+}
+
+.pm-fork-col.trunk::before {
+  content: "";
+  position: absolute;
+  left: 9px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--dock-tree-line);
+}
+
+.pm-fork-col.branch::before {
+  content: "";
+  position: absolute;
+  left: 9px;
+  top: 0;
+  width: 9px;
+  height: 22px;
+  border-left: 1px solid var(--dock-tree-line);
+  border-bottom: 1px solid var(--dock-tree-line);
+  border-bottom-left-radius: 6px;
+}
+
+.pm-fork-col.branch.has-next::after {
+  content: "";
+  position: absolute;
+  left: 9px;
+  top: 16px;
+  bottom: 0;
+  width: 1px;
+  background: var(--dock-tree-line);
+}
+
+.pm-chat-row .pm-row-actions {
+  display: none;
+}
+
+.pm-chat-row.pm-actions-enabled:hover .pm-chat-meta,
+.pm-chat-row.pm-actions-enabled:focus-within .pm-chat-meta,
+.pm-chat-row.pm-actions-enabled.pm-restoring-focus .pm-chat-meta,
+.pm-edit-mode .pm-chat-row.pm-actions-enabled .pm-chat-meta {
+  display: none;
+}
+
+.pm-chat-row.pm-actions-enabled:hover .pm-row-actions,
+.pm-chat-row.pm-actions-enabled:focus-within .pm-row-actions,
+.pm-chat-row.pm-actions-enabled.pm-restoring-focus .pm-row-actions,
+.pm-edit-mode .pm-chat-row.pm-actions-enabled .pm-row-actions {
+  display: inline-flex;
+}
+
+.pm-rail-list {
+  scrollbar-width: none;
+}
+
+.pm-rail-list::-webkit-scrollbar {
+  display: none;
+}
+
+.pm-dock-list {
+  scrollbar-width: thin;
+  scrollbar-color: var(--dock-border-strong) transparent;
 }

@@ -93,6 +93,15 @@ pub struct Conversation {
     pub board_notifications_cursor: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationSummary {
+    pub conversation_id: ConversationId,
+    pub title: Option<String>,
+    pub preview: String,
+    pub last_activity_at: i64,
+    pub has_streaming_tails: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardNotificationCursorUpdate {
     Advance {

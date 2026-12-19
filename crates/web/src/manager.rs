@@ -8,10 +8,10 @@ mod exploration;
 mod model_selection;
 mod new_chat;
 mod pickers;
+mod railbar;
 mod schedules;
 mod spine;
 mod subagents;
-mod thread_switcher;
 mod time_format;
 mod tool_view;
 mod transfer_modal;
@@ -59,12 +59,12 @@ use crate::manager::new_chat::{
     merge_failed_send_draft, migrate_new_chat_draft_storage, plan_materialization_completion,
     plan_unmounted_send_persistence, should_materialize_on_blur,
 };
+use crate::manager::railbar::{RailbarCtx, RailbarDockAndDrawer, RailbarState, StageUtilityBar};
 use crate::manager::schedules::SchedulesControlCtx;
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
 use crate::manager::subagents::{
     SubagentDrawerCtx, SubagentInspectDrawer, SubagentSpineContext, format_background_work_label,
 };
-use crate::manager::thread_switcher::{ThreadSwitcherBar, ThreadSwitcherCtx};
 use crate::manager::transfer_modal::{
     ConversationTransferModal, TransferCompleted, TransferModalCtx, TransferMode,
     focus_manager_post_transfer,
@@ -172,7 +172,6 @@ struct ResetTargets {
     quotes: RwSignal<Vec<String>>,
     attachments: StagedAttachmentController,
     open_popover: RwSignal<ComposerPopover>,
-    thread_menu_open: RwSignal<bool>,
     schedules_menu_open: RwSignal<bool>,
     transfer_modal_conv_id: RwSignal<Option<i64>>,
     inspected_subagent_id: RwSignal<Option<i64>>,
@@ -197,7 +196,6 @@ struct ActionCtx {
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
-    thread_menu_open: RwSignal<bool>,
     schedules_menu_open: RwSignal<bool>,
     transfer_modal_conv_id: RwSignal<Option<i64>>,
     inspected_subagent_id: RwSignal<Option<i64>>,
@@ -347,7 +345,6 @@ impl ActionCtx {
             set_snapshot,
             thread_target,
             thread_epoch,
-            thread_menu_open: RwSignal::new(false),
             schedules_menu_open: RwSignal::new(false),
             transfer_modal_conv_id: RwSignal::new(None),
             inspected_subagent_id: RwSignal::new(None),
@@ -398,7 +395,6 @@ impl ActionCtx {
             quotes: self.composer.quotes,
             attachments: self.composer.attachments,
             open_popover: self.composer.open_popover,
-            thread_menu_open: self.thread_menu_open,
             schedules_menu_open: self.schedules_menu_open,
             transfer_modal_conv_id: self.transfer_modal_conv_id,
             inspected_subagent_id: self.inspected_subagent_id,
@@ -449,7 +445,6 @@ impl ActionCtx {
             self.composer.open_popover,
             dictation,
         );
-        setup_empty_conversations_menu_close(self.thread.conversations, self.thread_menu_open);
         setup_conversation_loader(loader, ledger_rev, local_refresh);
         setup_draft_sync(
             self.draft_key,
@@ -464,7 +459,6 @@ impl ActionCtx {
     }
 
     fn build_schedules_ctx(&self, schedules_rev: ReadSignal<u64>) -> SchedulesControlCtx {
-        let thread_menu_open = self.thread_menu_open;
         let schedules_menu_open = self.schedules_menu_open;
         SchedulesControlCtx {
             project_id: self.thread.project_id,
@@ -473,16 +467,16 @@ impl ActionCtx {
             schedules_rev,
             open: schedules_menu_open,
             on_open_toggle: Callback::new(move |()| {
-                thread_menu_open.set(false);
                 schedules_menu_open.update(|open| *open = !*open);
             }),
         }
     }
-    fn build_thread_switcher_ctx(
+
+    fn build_railbar_ctx(
         &self,
         dictation: ManagerDictation,
         schedules_rev: ReadSignal<u64>,
-    ) -> ThreadSwitcherCtx {
+    ) -> RailbarCtx {
         let ctx = *self;
         let toggling_board_notifications_id = Memo::new(move |_| {
             let active_id = ctx
@@ -493,13 +487,14 @@ impl ActionCtx {
                 .with(|pending| pending.contains(&active_id))
                 .then_some(active_id)
         });
-        let deleting_conversation_id = Memo::new(move |_| {
+        let deleting_conversation_ids = Memo::new(move |_| {
             let current_project = ctx.thread.project_id.get();
             ctx.deleting_targets.with(|pending| {
                 pending
                     .iter()
-                    .find(|(pid, _)| pid == &current_project)
+                    .filter(|(pid, _)| pid == &current_project)
                     .map(|(_, cid)| *cid)
+                    .collect::<HashSet<i64>>()
             })
         });
         let transferring_conversation_id = Memo::new(move |_| {
@@ -511,24 +506,36 @@ impl ActionCtx {
                     .map(|(_, cid)| *cid)
             })
         });
-        ThreadSwitcherCtx {
+        RailbarCtx {
+            project_id: self.thread.project_id,
             conversations: self.thread.conversations,
             active_conversation: self.thread.active_conversation,
-            menu_open: self.thread_menu_open,
             schedules: self.build_schedules_ctx(schedules_rev),
+            composer_popover: self.composer.open_popover,
             toggling_board_notifications_id,
-            deleting_conversation_id,
+            deleting_conversation_ids,
             transferring_conversation_id,
             on_select: self.build_select_conversation_callback(),
             on_new_chat: self.build_new_chat_callback(),
             on_toggle_board_notifications: self.build_toggle_board_notifications_callback(),
             on_transfer: Callback::new(move |cid: i64| {
-                ctx.thread_menu_open.set(false);
                 ctx.transfer_modal_conv_id.set(Some(cid));
             }),
-            on_delete: self.build_delete_conversation_callback(dictation),
+            on_commit_delete: self.build_commit_delete_callback(dictation),
+            on_keepalive_delete: self.build_keepalive_delete_callback(dictation),
         }
     }
+}
+
+const MANAGER_STAGE_BASE_CLASS: &str = "flex-1 min-h-0 flex flex-col pt-[72px] @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+7px)] max-md:pt-[var(--mobile-top-bar-h)] min-w-0 transition-[padding-left] duration-[210ms] ease-[cubic-bezier(0.2,0.8,0.2,1)]";
+
+fn manager_stage_class(collapsed: bool) -> String {
+    let rail_pad = if collapsed {
+        "md:pl-[88px]"
+    } else {
+        "md:pl-[310px]"
+    };
+    format!("{MANAGER_STAGE_BASE_CLASS} {rail_pad}")
 }
 
 #[component]
@@ -584,7 +591,8 @@ pub fn ManagerChatView(
     };
     let on_withdraw_queued =
         build_withdraw_callback(ctx.thread, ctx.set_local_refresh, ctx.show_toast);
-    let switcher_ctx = ctx.build_thread_switcher_ctx(dictation, schedules_rev);
+    let railbar_ctx = ctx.build_railbar_ctx(dictation, schedules_rev);
+    let railbar_state = RailbarState::new(railbar_ctx);
     let transfer_modal_ctx = TransferModalCtx {
         modal_conv_id: ctx.transfer_modal_conv_id,
         source_project_id: ctx.thread.project_id,
@@ -594,12 +602,13 @@ pub fn ManagerChatView(
         on_transferred: ctx.build_transferred_callback(dictation, on_select_project),
     };
 
+    let stage_cls = move || manager_stage_class(railbar_state.collapsed.get());
+
     view! {
         <div
-            class="flex-1 min-h-0 flex flex-col pt-20 @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+7px)] min-w-0"
+            class=stage_cls
             on:click=move |_| {
                 ctx.composer.open_popover.set(ComposerPopover::None);
-                ctx.thread_menu_open.set(false);
                 ctx.schedules_menu_open.set(false);
                 ctx.spine_ui.fork_menu_block.set(None);
                 if !has_active_prose_selection() {
@@ -607,7 +616,8 @@ pub fn ManagerChatView(
                 }
             }
         >
-            <ThreadSwitcherBar ctx=switcher_ctx />
+            <RailbarDockAndDrawer ctx=railbar_ctx state=railbar_state />
+            <StageUtilityBar ctx=railbar_ctx state=railbar_state />
             <ScrollableThreadPane
                 active_project=active_project
                 thread=ctx.thread
@@ -620,7 +630,7 @@ pub fn ManagerChatView(
                 subagent_spine_ctx=subagent_spine_ctx
                 on_edit_project=on_edit_project
             />
-            <div class="flex-none px-6 max-sm:px-3 pt-2 pb-5 md:[@media(pointer:fine)]:@max-[100rem]:pb-[72px] max-sm:pb-3 relative z-[30]">
+            <div class="flex-none px-6 max-md:px-3 pt-2 pb-[72px] max-md:pb-3 relative z-[30]">
                 <div class="w-[min(780px,100%)] mx-auto flex flex-col gap-2">
                     <Show when=move || !ctx.thread.queued_messages.with(Vec::is_empty)>
                         <WaitingQueueStrip
@@ -1015,7 +1025,6 @@ fn setup_project_reset(ctx: &ActionCtx, dictation: ManagerDictation, targets: &R
             targets.quotes.set(Vec::new());
             targets.attachments.reset_for_project_switch(&pid);
             targets.open_popover.set(ComposerPopover::None);
-            targets.thread_menu_open.set(false);
             targets.schedules_menu_open.set(false);
             targets.transfer_modal_conv_id.set(None);
             targets.inspected_subagent_id.set(None);
@@ -1095,18 +1104,6 @@ fn setup_conversation_busy_composer_reset(
         }
     });
     on_cleanup(move || reset_on_busy.stop());
-}
-
-fn setup_empty_conversations_menu_close(
-    conversations: Memo<Vec<ManagerConversationDto>>,
-    thread_menu_open: RwSignal<bool>,
-) {
-    let close_when_empty = Effect::new(move |_| {
-        if conversations.with(Vec::is_empty) && thread_menu_open.get_untracked() {
-            thread_menu_open.set(false);
-        }
-    });
-    on_cleanup(move || close_when_empty.stop());
 }
 
 fn derive_conversation_busy(
@@ -2204,7 +2201,6 @@ impl ActionCtx {
                 ctx.thread_epoch,
                 ThreadTarget::Selected(cid),
             );
-            ctx.thread_menu_open.set(false);
         })
     }
 
@@ -2222,7 +2218,6 @@ impl ActionCtx {
                     ctx.composer.attachments.clear();
                 }
             }
-            ctx.thread_menu_open.set(false);
             ctx.spine_ui.reset();
             switch_thread_target(ctx.thread_target, ctx.thread_epoch, ThreadTarget::NewChat);
             let stored = load_project_selection(&pid);
@@ -2243,19 +2238,16 @@ impl ActionCtx {
         })
     }
 
-    fn build_delete_conversation_callback(&self, dictation: ManagerDictation) -> Callback<i64> {
+    fn build_commit_delete_callback(&self, dictation: ManagerDictation) -> Callback<(String, i64)> {
         let ctx = *self;
-        Callback::new(move |cid: i64| {
-            let pid = ctx.thread.project_id.get_untracked();
+        Callback::new(move |(pid, cid): (String, i64)| {
             if pid.is_empty() {
                 return;
             }
-            let already_busy_in_project = ctx.deleting_targets.with_untracked(|pending| {
-                pending.iter().any(|(pending_pid, _)| pending_pid == &pid)
-            }) || ctx.transferring_targets.with_untracked(
-                |pending| pending.iter().any(|(pending_pid, _)| pending_pid == &pid),
-            );
-            if already_busy_in_project {
+            let already_deleting = ctx
+                .deleting_targets
+                .with_untracked(|pending| pending.contains(&(pid.clone(), cid)));
+            if already_deleting {
                 return;
             }
             ctx.deleting_targets
@@ -2270,15 +2262,36 @@ impl ActionCtx {
                     ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
                 match outcome {
                     Ok(()) => {
-                        apply_deleted_conversation(&ctx, dictation, &pid, cid, same_project);
+                        apply_deleted_conversation(&ctx, dictation, &pid, cid, same_project, true);
                     }
                     Err(err) => {
-                        if same_project && !ctx.deleting_targets.is_disposed() {
+                        let recovery = plan_delete_failure_recovery(same_project);
+                        if recovery.refresh_snapshot && !ctx.set_local_refresh.is_disposed() {
+                            ctx.set_local_refresh
+                                .update(|rev| *rev = rev.wrapping_add(1));
+                        }
+                        if recovery.surface_error && !ctx.deleting_targets.is_disposed() {
                             ctx.show_toast.run((err.to_string(), true));
                         }
                     }
                 }
             });
+        })
+    }
+
+    fn build_keepalive_delete_callback(
+        &self,
+        dictation: ManagerDictation,
+    ) -> Callback<(String, i64)> {
+        let ctx = *self;
+        Callback::new(move |(pid, cid): (String, i64)| {
+            if pid.is_empty() {
+                return;
+            }
+            api::delete_manager_conversation_keepalive(&pid, cid);
+            let same_project =
+                ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+            apply_deleted_conversation(&ctx, dictation, &pid, cid, same_project, false);
         })
     }
 
@@ -2399,6 +2412,7 @@ fn apply_transferred_conversation(
             &source_pid,
             completed.source_conv_id,
             current_pid == source_pid,
+            true,
         );
     }
 
@@ -2455,12 +2469,26 @@ fn clear_snapshot_active_fields(resp: &mut ManagerConversationResponse) {
     resp.subagents.clear();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeleteFailureRecovery {
+    refresh_snapshot: bool,
+    surface_error: bool,
+}
+
+const fn plan_delete_failure_recovery(same_project: bool) -> DeleteFailureRecovery {
+    DeleteFailureRecovery {
+        refresh_snapshot: same_project,
+        surface_error: true,
+    }
+}
+
 fn apply_deleted_conversation(
     ctx: &ActionCtx,
     dictation: ManagerDictation,
     pid: &str,
     cid: i64,
     same_project: bool,
+    refresh_snapshot: bool,
 ) {
     if !ctx.deleted_conversations.is_disposed() {
         ctx.deleted_conversations
@@ -2507,7 +2535,6 @@ fn apply_deleted_conversation(
         ctx.pinned_to_bottom.set(true);
         ctx.set_stopping.set(false);
         ctx.spine_ui.reset();
-        ctx.thread_menu_open.set(false);
         ctx.inspected_subagent_id.set(None);
         ctx.inspected_subagent_detail.set(None);
 
@@ -2541,7 +2568,6 @@ fn apply_deleted_conversation(
                 state.set_manager_conversation_id(None);
             }
         });
-        let mut became_empty = false;
         ctx.set_snapshot.update(|snap| {
             if let Some(resp) = snap.as_mut() {
                 prune_conversation_from_list(&mut resp.conversations, cid);
@@ -2552,25 +2578,25 @@ fn apply_deleted_conversation(
                 {
                     clear_snapshot_active_fields(resp);
                 }
-                became_empty = resp.conversations.is_empty();
             }
         });
-        if became_empty {
-            ctx.thread_menu_open.set(false);
-        }
     }
 
-    if !ctx.set_local_refresh.is_disposed() {
+    if refresh_snapshot && !ctx.set_local_refresh.is_disposed() {
         ctx.set_local_refresh
             .update(|rev| *rev = rev.wrapping_add(1));
     }
 }
 
 fn prune_conversation_from_list(conversations: &mut Vec<ManagerConversationDto>, deleted_id: i64) {
+    let promoted_parent = conversations
+        .iter()
+        .find(|conv| conv.id == deleted_id)
+        .and_then(|conv| conv.parent_id);
     conversations.retain(|conv| conv.id != deleted_id);
     for conv in conversations {
         if conv.parent_id == Some(deleted_id) {
-            conv.parent_id = None;
+            conv.parent_id = promoted_parent;
         }
     }
 }
@@ -3578,8 +3604,29 @@ fn read_quote_selection(container: &Node) -> Option<QuoteSelection> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ThreadTarget, merge_moved_draft};
+    use beamshift_contracts::ManagerConversationDto;
+
+    use super::{
+        DeleteFailureRecovery, ThreadTarget, merge_moved_draft, plan_delete_failure_recovery,
+        prune_conversation_from_list,
+    };
     use crate::client_state::PersistedManagerTarget;
+
+    fn sample_conv(id: i64, parent_id: Option<i64>) -> ManagerConversationDto {
+        ManagerConversationDto {
+            id,
+            project_id: String::from("proj-1"),
+            parent_id,
+            inherited_block_count: 0,
+            last_processed_block_id: 0,
+            created_at: 1_000,
+            board_notifications_enabled: false,
+            title: None,
+            preview: String::new(),
+            last_activity_at: Some(1_000),
+            is_running: false,
+        }
+    }
 
     #[test]
     fn merge_moved_draft_prepends_demoted_messages_before_existing_draft() {
@@ -3611,5 +3658,49 @@ mod tests {
             assert_eq!(target.to_persisted(), persisted);
             assert_eq!(ThreadTarget::from_persisted(persisted), target);
         }
+    }
+
+    #[test]
+    fn prune_conversation_from_list_promotes_forks_for_middle_and_root_deletes() {
+        let mut list = vec![
+            sample_conv(1, None),
+            sample_conv(2, Some(1)),
+            sample_conv(3, Some(2)),
+            sample_conv(4, None),
+        ];
+
+        prune_conversation_from_list(&mut list, 2);
+        assert_eq!(
+            list.iter()
+                .map(|conv| (conv.id, conv.parent_id))
+                .collect::<Vec<_>>(),
+            vec![(1, None), (3, Some(1)), (4, None)]
+        );
+
+        prune_conversation_from_list(&mut list, 1);
+        assert_eq!(
+            list.iter()
+                .map(|conv| (conv.id, conv.parent_id))
+                .collect::<Vec<_>>(),
+            vec![(3, None), (4, None)]
+        );
+    }
+
+    #[test]
+    fn delete_failure_recovery_always_surfaces_error_even_after_project_switch() {
+        assert_eq!(
+            plan_delete_failure_recovery(true),
+            DeleteFailureRecovery {
+                refresh_snapshot: true,
+                surface_error: true,
+            }
+        );
+        assert_eq!(
+            plan_delete_failure_recovery(false),
+            DeleteFailureRecovery {
+                refresh_snapshot: false,
+                surface_error: true,
+            }
+        );
     }
 }

@@ -5,8 +5,9 @@ use std::str::FromStr;
 
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
-    ApprovalDecisionKind, Block, BlockId, BlockKind, BlockPayload, ConversationId, GateOutcome,
-    ReasoningEffort, RenderVersion, Role, StoredConversationConfig,
+    ApprovalDecisionKind, Block, BlockId, BlockKind, BlockPayload, ConversationId,
+    ConversationKind, ConversationSummary, GateOutcome, ReasoningEffort, RenderVersion, Role,
+    StoredConversationConfig,
 };
 use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::ScheduleId;
@@ -42,6 +43,190 @@ const fn reader_for_kind(kind: BlockKind) -> ContentReader {
         BlockKind::BoardNotification => read_board_notifications,
         BlockKind::SubagentNotification => read_subagent_notifications,
     }
+}
+
+const SUMMARY_TITLE_MAX_CHARS: usize = 120;
+const SUMMARY_PREVIEW_MAX_CHARS: usize = 160;
+
+fn summarize_line(raw: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut normalized = String::new();
+    for (idx, word) in first_line.split_whitespace().enumerate() {
+        if idx > 0 {
+            normalized.push(' ');
+        }
+        normalized.push_str(word);
+    }
+    if normalized.chars().count() <= max_chars {
+        return (!normalized.is_empty()).then_some(normalized);
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut truncated: String = normalized.chars().take(keep).collect();
+    truncated.push('…');
+    Some(truncated)
+}
+
+fn find_first_summary(
+    stmt: &mut rusqlite::Statement<'_>,
+    operation: &'static str,
+    params: impl rusqlite::Params,
+    max_chars: usize,
+) -> Result<Option<String>, StoreError> {
+    let mut rows = stmt
+        .query(params)
+        .map_err(|source| StoreError::Query { operation, source })?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|source| StoreError::Query { operation, source })?
+    {
+        let content: String = row
+            .get(0)
+            .map_err(|source| StoreError::Query { operation, source })?;
+        if let Some(summary) = summarize_line(&content, max_chars) {
+            return Ok(Some(summary));
+        }
+    }
+    Ok(None)
+}
+
+const SUMMARY_BASE_SQL: &str = "SELECT
+        conv.id,
+        conv.inherited_block_count,
+        MAX(
+            conv.created_at,
+            COALESCE(
+                (SELECT MAX(b.created_at)
+                 FROM conversation_blocks AS cb
+                 JOIN blocks AS b ON b.id = cb.block_id
+                 WHERE cb.conversation_id = conv.id),
+                conv.created_at
+            )
+        ) AS last_activity_at,
+        (EXISTS(SELECT 1 FROM block_streaming_text WHERE conversation_id = conv.id)
+         OR EXISTS(SELECT 1 FROM block_streaming_thinking WHERE conversation_id = conv.id)
+         OR EXISTS(SELECT 1 FROM block_streaming_tool_call WHERE conversation_id = conv.id))
+            AS has_streaming_tails
+     FROM conversations AS conv
+     WHERE conv.project_id = ?1
+       AND conv.conversation_kind = ?2
+     ORDER BY conv.id ASC;";
+
+const OWN_TITLE_SQL: &str = "SELECT bt.content
+     FROM conversation_blocks AS cb
+     JOIN blocks AS b ON b.id = cb.block_id
+     JOIN block_text AS bt ON bt.block_id = cb.block_id
+     WHERE cb.conversation_id = ?1
+       AND cb.block_id > ?2
+       AND b.frontend_visible = 1
+       AND bt.role = ?3
+       AND length(trim(bt.content, char(9, 10, 13, 32))) > 0
+     ORDER BY cb.block_id ASC;";
+
+const INHERITED_TITLE_SQL: &str = "SELECT bt.content
+     FROM conversation_blocks AS cb
+     JOIN blocks AS b ON b.id = cb.block_id
+     JOIN block_text AS bt ON bt.block_id = cb.block_id
+     WHERE cb.conversation_id = ?1
+       AND cb.block_id <= ?2
+       AND b.frontend_visible = 1
+       AND bt.role = ?3
+       AND length(trim(bt.content, char(9, 10, 13, 32))) > 0
+     ORDER BY cb.block_id ASC;";
+
+const PREVIEW_SQL: &str = "SELECT bt.content
+     FROM conversation_blocks AS cb
+     JOIN blocks AS b ON b.id = cb.block_id
+     JOIN block_text AS bt ON bt.block_id = cb.block_id
+     WHERE cb.conversation_id = ?1
+       AND b.frontend_visible = 1
+       AND bt.role IN (?2, ?3)
+       AND length(trim(bt.content, char(9, 10, 13, 32))) > 0
+     ORDER BY cb.block_id DESC;";
+
+fn prepare_summary_stmt<'conn>(
+    connection: &'conn Connection,
+    operation: &'static str,
+    sql: &str,
+) -> Result<rusqlite::Statement<'conn>, StoreError> {
+    connection
+        .prepare(sql)
+        .map_err(|source| StoreError::Query { operation, source })
+}
+
+pub fn read_conversation_summaries(
+    connection: &Connection,
+    project_id: &ProjectId,
+) -> Result<Vec<ConversationSummary>, StoreError> {
+    let manager_kind = ConversationKind::Manager.spelling();
+    let user_role = Role::User.spelling();
+    let assistant_role = Role::Assistant.spelling();
+
+    let rows = query_rows(
+        connection,
+        "list conversation summaries",
+        SUMMARY_BASE_SQL,
+        params![project_id.as_str(), manager_kind],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        },
+    )?;
+
+    let mut own_title_stmt = prepare_summary_stmt(
+        connection,
+        "prepare own conversation title query",
+        OWN_TITLE_SQL,
+    )?;
+    let mut inherited_title_stmt = prepare_summary_stmt(
+        connection,
+        "prepare inherited conversation title query",
+        INHERITED_TITLE_SQL,
+    )?;
+    let mut preview_stmt = prepare_summary_stmt(
+        connection,
+        "prepare conversation preview query",
+        PREVIEW_SQL,
+    )?;
+
+    let mut summaries = Vec::with_capacity(rows.len());
+    for (id, inherited_block_count, last_activity_at, has_streaming_tails) in rows {
+        let mut title = find_first_summary(
+            &mut own_title_stmt,
+            "read own conversation title",
+            params![id, inherited_block_count, user_role],
+            SUMMARY_TITLE_MAX_CHARS,
+        )?;
+        if title.is_none() && inherited_block_count > 0 {
+            title = find_first_summary(
+                &mut inherited_title_stmt,
+                "read inherited conversation title",
+                params![id, inherited_block_count, user_role],
+                SUMMARY_TITLE_MAX_CHARS,
+            )?;
+        }
+        let preview = find_first_summary(
+            &mut preview_stmt,
+            "read conversation preview",
+            params![id, user_role, assistant_role],
+            SUMMARY_PREVIEW_MAX_CHARS,
+        )?
+        .unwrap_or_default();
+        summaries.push(ConversationSummary {
+            conversation_id: ConversationId::new(id),
+            title,
+            preview,
+            last_activity_at,
+            has_streaming_tails,
+        });
+    }
+    Ok(summaries)
 }
 
 pub fn read_latest_project_conversation_config(

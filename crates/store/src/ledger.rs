@@ -12,10 +12,10 @@ mod tests;
 use beamshift_core::board_draft::PendingDraftRejectionRef;
 use beamshift_core::ledger::{
     Block, BlockId, BoardNotificationAppendOutcome, BoardNotificationCursorUpdate, CasOutcome,
-    Conversation, ConversationId, ConversationKind, CursorAdvance, DemotedQueuedMessage,
-    ForkContinuation, LedgerStore, MovedConversation, NewBlock, ObservedState, StandingGrant,
-    StandingMode, StoredConversationConfig, StreamId, StreamableBlockKind, StreamingDelta,
-    StreamingTail,
+    Conversation, ConversationId, ConversationKind, ConversationSummary, CursorAdvance,
+    DemotedQueuedMessage, ForkContinuation, LedgerStore, MovedConversation, NewBlock,
+    ObservedState, StandingGrant, StandingMode, StoredConversationConfig, StreamId,
+    StreamableBlockKind, StreamingDelta, StreamingTail,
 };
 use beamshift_core::project::ProjectId;
 use beamshift_ledger::agency::{
@@ -117,6 +117,16 @@ impl LedgerStore for SqliteStore {
                  ORDER BY id ASC;",
                 params![project_id.as_str()],
             )
+        })
+    }
+
+    fn list_conversation_summaries(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Vec<ConversationSummary>, Self::Error> {
+        let project_id = project_id.clone();
+        self.with_connection(move |connection| {
+            block_read::read_conversation_summaries(connection, &project_id)
         })
     }
 
@@ -889,6 +899,14 @@ fn delete_project_conversation(
     if !belongs {
         return Ok(false);
     }
+    let promoted_children = execute(
+        tx,
+        "promote forked children on delete",
+        "UPDATE conversations
+         SET parent_id = (SELECT parent_id FROM conversations WHERE id = ?1)
+         WHERE parent_id = ?1 AND project_id = ?2 AND conversation_kind = 'manager';",
+        params![id.as_i64(), project_id.as_str()],
+    )?;
     let detached_blocks = execute(
         tx,
         "delete conversation blocks",
@@ -909,7 +927,7 @@ fn delete_project_conversation(
     verify_single_row("delete conversation", deleted)?;
     debug!(
         conversation_id = id.as_i64(),
-        detached_blocks, "deleted manager conversation"
+        detached_blocks, promoted_children, "deleted manager conversation"
     );
     Ok(true)
 }

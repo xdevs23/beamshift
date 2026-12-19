@@ -14,7 +14,8 @@ use beamshift_contracts::{
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockPayload, CompactionCause, Conversation,
-    ConversationId, Role, StatusKind, StoredConversationConfig, StreamingKind, StreamingTail,
+    ConversationId, ConversationSummary, Role, StatusKind, StoredConversationConfig, StreamingKind,
+    StreamingTail,
 };
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::schedule::ScheduleId;
@@ -89,6 +90,17 @@ pub fn latest_conversation_config_for_harness(
 
 #[must_use]
 pub fn conversation_to_dto(conversation: Conversation) -> ManagerConversationDto {
+    conversation_to_dto_with_summary(conversation, None, false)
+}
+
+#[must_use]
+pub fn conversation_to_dto_with_summary(
+    conversation: Conversation,
+    summary: Option<&ConversationSummary>,
+    is_running: bool,
+) -> ManagerConversationDto {
+    let last_activity_at =
+        Some(summary.map_or(conversation.created_at, |item| item.last_activity_at));
     ManagerConversationDto {
         id: conversation.id.as_i64(),
         project_id: conversation.project_id.into_inner(),
@@ -97,6 +109,10 @@ pub fn conversation_to_dto(conversation: Conversation) -> ManagerConversationDto
         last_processed_block_id: conversation.last_processed_block_id,
         created_at: conversation.created_at,
         board_notifications_enabled: conversation.board_notifications_enabled,
+        title: summary.and_then(|item| item.title.clone()),
+        preview: summary.map_or_else(String::new, |item| item.preview.clone()),
+        last_activity_at,
+        is_running,
     }
 }
 

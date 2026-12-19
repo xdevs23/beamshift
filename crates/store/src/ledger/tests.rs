@@ -1957,3 +1957,374 @@ fn list_recent_blocks_returns_latest_blocks_in_ascending_order() -> Result<(), L
     ));
     Ok(())
 }
+
+#[test]
+fn list_conversation_summaries_extracts_title_preview_fork_title_and_activity()
+-> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-ledger-summaries")?;
+    let store = SqliteStore::open(&temp.path)?;
+    let project_id = create_project(&store, "proj-summaries")?;
+
+    let empty_conv = store.create_conversation(&project_id)?;
+    let (parent, parent_ids) = store.create_conversation_with_blocks(
+        &project_id,
+        &[
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("\n  Build   floating dock   railbar\nsecond line ignored"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("Smoked glass tokens wired into stylesheet."),
+                queued_from: None,
+            }),
+        ],
+    )?;
+
+    let (fork_with_own_msg, _) = store.fork_continuation(
+        parent.id,
+        ForkContinuation::Edit {
+            up_to_block_id: Some(parent_ids[1]),
+            blocks: vec![NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Check fork elbow geometry"),
+                queued_from: None,
+            })],
+        },
+    )?;
+
+    let plain_fork = store.fork_conversation(parent.id)?;
+
+    let summaries = store.list_conversation_summaries(&project_id)?;
+    assert_eq!(summaries.len(), 4);
+
+    let by_id: std::collections::HashMap<_, _> = summaries
+        .into_iter()
+        .map(|item| (item.conversation_id, item))
+        .collect();
+
+    let empty_sum = by_id
+        .get(&empty_conv.id)
+        .ok_or(LedgerTestError::MissingConversation(empty_conv.id))?;
+    assert_eq!(empty_sum.title, None);
+    assert!(empty_sum.preview.is_empty());
+    assert_eq!(empty_sum.last_activity_at, empty_conv.created_at);
+
+    let parent_sum = by_id
+        .get(&parent.id)
+        .ok_or(LedgerTestError::MissingConversation(parent.id))?;
+    assert_eq!(
+        parent_sum.title.as_deref(),
+        Some("Build floating dock railbar")
+    );
+    assert_eq!(
+        parent_sum.preview,
+        "Smoked glass tokens wired into stylesheet."
+    );
+    assert!(parent_sum.last_activity_at >= parent.created_at);
+
+    let fork_sum = by_id
+        .get(&fork_with_own_msg.id)
+        .ok_or(LedgerTestError::MissingConversation(fork_with_own_msg.id))?;
+    assert_eq!(fork_sum.title.as_deref(), Some("Check fork elbow geometry"));
+    assert_eq!(fork_sum.preview, "Check fork elbow geometry");
+
+    let plain_sum = by_id
+        .get(&plain_fork.id)
+        .ok_or(LedgerTestError::MissingConversation(plain_fork.id))?;
+    assert_eq!(
+        plain_sum.title.as_deref(),
+        Some("Build floating dock railbar")
+    );
+    assert_eq!(
+        plain_sum.preview,
+        "Smoked glass tokens wired into stylesheet."
+    );
+    Ok(())
+}
+
+#[test]
+fn delete_middle_fork_promotes_grandchild_to_grandparent() -> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-ledger-promote-grandchild")?;
+    let store = SqliteStore::open(&temp.path)?;
+    let project_id = create_project(&store, "proj-promote")?;
+
+    let root = store.create_conversation(&project_id)?;
+    let middle = store.fork_conversation(root.id)?;
+    let grandchild = store.fork_conversation(middle.id)?;
+    assert_eq!(middle.parent_id, Some(root.id));
+    assert_eq!(grandchild.parent_id, Some(middle.id));
+
+    assert!(store.delete_conversation(&project_id, middle.id)?);
+    let promoted = store
+        .get_conversation(grandchild.id)?
+        .ok_or(LedgerTestError::MissingConversation(grandchild.id))?;
+    assert_eq!(promoted.parent_id, Some(root.id));
+    Ok(())
+}
+
+#[test]
+fn delete_root_with_forks_nullifies_children_parent_and_preserves_shared_blocks()
+-> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-ledger-delete-root-shared")?;
+    let store = SqliteStore::open(&temp.path)?;
+    let project_id = create_project(&store, "proj-root-delete")?;
+
+    let (root, root_block_ids) = store.create_conversation_with_blocks(
+        &project_id,
+        &[
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Shared opening prompt"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("Shared initial response"),
+                queued_from: None,
+            }),
+        ],
+    )?;
+    assert_eq!(root_block_ids.len(), 2);
+
+    let first_child = store.fork_conversation(root.id)?;
+    let (second_child, second_own_ids) = store.fork_continuation(
+        root.id,
+        ForkContinuation::Edit {
+            up_to_block_id: Some(root_block_ids[1]),
+            blocks: vec![NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Follow-up on fork two"),
+                queued_from: None,
+            })],
+        },
+    )?;
+    assert_eq!(second_own_ids.len(), 1);
+    let expected_first_inherited = first_child.inherited_block_count;
+    let expected_second_inherited = second_child.inherited_block_count;
+    assert_eq!(expected_first_inherited, root_block_ids[1].as_i64());
+    assert_eq!(expected_second_inherited, root_block_ids[1].as_i64());
+
+    assert!(store.delete_conversation(&project_id, root.id)?);
+    assert!(store.get_conversation(root.id)?.is_none());
+
+    let first_after = store
+        .get_conversation(first_child.id)?
+        .ok_or(LedgerTestError::MissingConversation(first_child.id))?;
+    assert_eq!(first_after.parent_id, None);
+    assert_eq!(first_after.inherited_block_count, expected_first_inherited);
+    let first_blocks = store.list_blocks(first_child.id)?;
+    assert_eq!(first_blocks.len(), 2);
+    assert_eq!(first_blocks[0].id, root_block_ids[0]);
+    assert_eq!(first_blocks[1].id, root_block_ids[1]);
+
+    let second_after = store
+        .get_conversation(second_child.id)?
+        .ok_or(LedgerTestError::MissingConversation(second_child.id))?;
+    assert_eq!(second_after.parent_id, None);
+    assert_eq!(
+        second_after.inherited_block_count,
+        expected_second_inherited
+    );
+    let second_blocks = store.list_blocks(second_child.id)?;
+    assert_eq!(second_blocks.len(), 3);
+    assert_eq!(second_blocks[0].id, root_block_ids[0]);
+    assert_eq!(second_blocks[1].id, root_block_ids[1]);
+    assert_eq!(second_blocks[2].id, second_own_ids[0]);
+    Ok(())
+}
+
+#[test]
+fn list_conversation_summaries_excludes_other_projects_subagents_and_non_chat_blocks()
+-> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-ledger-summary-scope")?;
+    let store = SqliteStore::open(&temp.path)?;
+    let proj_a = create_project(&store, "proj-scope-a")?;
+    let proj_b = create_project(&store, "proj-scope-b")?;
+
+    let (other_proj_conv, _) = store.create_conversation_with_blocks(
+        &proj_b,
+        &[NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: String::from("Other project chat"),
+            queued_from: None,
+        })],
+    )?;
+    assert_eq!(other_proj_conv.project_id, proj_b);
+
+    let (non_chat_conv, _) = store.create_conversation_with_blocks(
+        &proj_a,
+        &[
+            NewBlock::hidden(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Hidden user message"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::System,
+                content: String::from("System prompt only"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::ToolCall {
+                call_id: String::from("call-1"),
+                name: String::from("read_file"),
+                input: String::from("{}"),
+                interactive: false,
+            }),
+        ],
+    )?;
+
+    let subagent = store.create_subagent(&NewSubagentRun {
+        parent_conversation_id: non_chat_conv.id,
+        parent_subagent_id: None,
+        project_id: proj_a.clone(),
+        role: String::from("reviewer"),
+        task_prompt: String::from("Audit summaries"),
+        workspace_subdir: String::new(),
+        harness: HarnessId::parse("pi")?,
+        model: String::from("model-alpha"),
+        reasoning_effort: ReasoningEffort::Medium,
+        depth: 1,
+    })?;
+    let subagent_blocks = store.append_blocks(
+        subagent.ledger_conversation_id,
+        &[NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: String::from("Subagent internal prompt"),
+            queued_from: None,
+        })],
+    )?;
+    assert_eq!(subagent_blocks.len(), 1);
+
+    let tail = store.upsert_streaming_tail(
+        non_chat_conv.id,
+        &StreamingDelta {
+            stream_id: StreamId::new("stream-summary"),
+            kind: StreamingKind::Text,
+            delta: String::from("streaming chunk"),
+        },
+    )?;
+    assert_eq!(tail.conversation_id, non_chat_conv.id);
+
+    let summaries = store.list_conversation_summaries(&proj_a)?;
+    assert_eq!(summaries.len(), 1);
+    let summary = &summaries[0];
+    assert_eq!(summary.conversation_id, non_chat_conv.id);
+    assert_eq!(summary.title, None);
+    assert!(summary.preview.is_empty());
+    assert!(summary.has_streaming_tails);
+    Ok(())
+}
+
+#[test]
+fn list_conversation_summaries_skips_unicode_blank_truncates_utf8_and_uses_fork_created_at()
+-> Result<(), LedgerTestError> {
+    let temp = TempDirGuard::new("beamshift-ledger-summary-text")?;
+    let db_path = temp.path.join("state.db");
+    let store = SqliteStore::open(&temp.path)?;
+    let proj_a = create_project(&store, "proj-text-a")?;
+
+    let (unicode_blank_conv, _) = store.create_conversation_with_blocks(
+        &proj_a,
+        &[
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("\u{00A0}\u{2003}\n\u{3000}"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Real title after nbsp"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("Real preview before trailing nbsp"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("\u{00A0}\u{00A0}"),
+                queued_from: None,
+            }),
+        ],
+    )?;
+
+    let (truncated_conv, _) = store.create_conversation_with_blocks(
+        &proj_a,
+        &[
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: "é".repeat(135),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::Assistant,
+                content: "🚀".repeat(175),
+                queued_from: None,
+            }),
+        ],
+    )?;
+
+    let (old_parent, old_block_ids) = store.create_conversation_with_blocks(
+        &proj_a,
+        &[NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: String::from("Older root thread"),
+            queued_from: None,
+        })],
+    )?;
+    let db = Connection::open(&db_path)?;
+    crate::configure_connection(&db)?;
+    let ancient_ts = old_parent.created_at - 86_400_000 * 10;
+    assert_eq!(
+        db.execute(
+            "UPDATE conversations SET created_at = ?1 WHERE id = ?2;",
+            rusqlite::params![ancient_ts, old_parent.id.as_i64()],
+        )?,
+        1
+    );
+    assert_eq!(
+        db.execute(
+            "UPDATE blocks SET created_at = ?1 WHERE id = ?2;",
+            rusqlite::params![ancient_ts, old_block_ids[0].as_i64()],
+        )?,
+        1
+    );
+    let fresh_fork = store.fork_conversation(old_parent.id)?;
+    assert!(fresh_fork.created_at > ancient_ts);
+
+    let by_id: std::collections::HashMap<_, _> = store
+        .list_conversation_summaries(&proj_a)?
+        .into_iter()
+        .map(|item| (item.conversation_id, item))
+        .collect();
+    assert_eq!(by_id.len(), 4);
+
+    let unicode_sum = by_id
+        .get(&unicode_blank_conv.id)
+        .ok_or(LedgerTestError::MissingConversation(unicode_blank_conv.id))?;
+    assert_eq!(unicode_sum.title.as_deref(), Some("Real title after nbsp"));
+    assert_eq!(unicode_sum.preview, "Real preview before trailing nbsp");
+
+    let trunc_sum = by_id
+        .get(&truncated_conv.id)
+        .ok_or(LedgerTestError::MissingConversation(truncated_conv.id))?;
+    let expected_title = format!("{}…", "é".repeat(119));
+    let expected_preview = format!("{}…", "🚀".repeat(159));
+    assert_eq!(trunc_sum.title.as_deref(), Some(expected_title.as_str()));
+    assert_eq!(trunc_sum.preview, expected_preview);
+    assert_eq!(
+        trunc_sum.title.as_deref().map(|s| s.chars().count()),
+        Some(120)
+    );
+    assert_eq!(trunc_sum.preview.chars().count(), 160);
+
+    let fork_sum = by_id
+        .get(&fresh_fork.id)
+        .ok_or(LedgerTestError::MissingConversation(fresh_fork.id))?;
+    assert_eq!(fork_sum.last_activity_at, fresh_fork.created_at);
+    assert!(fork_sum.last_activity_at >= fresh_fork.created_at);
+    Ok(())
+}

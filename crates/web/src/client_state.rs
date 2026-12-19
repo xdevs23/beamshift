@@ -14,7 +14,52 @@ use crate::url_state::{Stage, UrlState};
 const PROJECT_UI_KEY_PREFIX: &str = "beamshift:project-ui:";
 const MANAGER_DRAFT_KEY_PREFIX: &str = "beamshift:manager-draft:";
 const MANAGER_MODEL_PREFS_KEY: &str = "beamshift:manager-model-prefs";
+const MANAGER_RAIL_MODE_KEY: &str = "beamshift:manager-rail-mode";
 const MAX_RECENT_MODELS: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagerRailMode {
+    Expanded,
+    Collapsed,
+}
+
+impl ManagerRailMode {
+    const EXPANDED_STR: &'static str = "expanded";
+    const COLLAPSED_STR: &'static str = "collapsed";
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expanded => Self::EXPANDED_STR,
+            Self::Collapsed => Self::COLLAPSED_STR,
+        }
+    }
+
+    #[must_use]
+    pub fn parse_stored(raw: &str) -> Option<Self> {
+        match raw {
+            Self::EXPANDED_STR => Some(Self::Expanded),
+            Self::COLLAPSED_STR => Some(Self::Collapsed),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn load() -> Option<Self> {
+        local_storage()
+            .and_then(|storage| storage.get_item(MANAGER_RAIL_MODE_KEY).ok().flatten())
+            .and_then(|raw| Self::parse_stored(&raw))
+    }
+
+    pub fn save(self) {
+        let Some(storage) = local_storage() else {
+            return;
+        };
+        if let Err(error) = storage.set_item(MANAGER_RAIL_MODE_KEY, self.as_str()) {
+            leptos::logging::warn!("could not store manager rail mode: {error:?}");
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ModelPrefKey {

@@ -364,6 +364,14 @@ pub struct ManagerConversationDto {
     pub created_at: i64,
     #[serde(default)]
     pub board_notifications_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<i64>,
+    #[serde(default)]
+    pub is_running: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -674,8 +682,8 @@ pub struct ManagerCatalogResponse {
 mod tests {
     use super::{
         CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, MAX_CUSTOM_MODEL_SLUG_LEN,
-        ManagerConversationResponse, ReasoningEffortLevel, is_valid_custom_model_slug,
-        normalize_custom_model_slug,
+        ManagerConversationDto, ManagerConversationResponse, ReasoningEffortLevel,
+        is_valid_custom_model_slug, normalize_custom_model_slug,
     };
 
     #[test]
@@ -770,6 +778,38 @@ mod tests {
             serde_json::to_value(ReasoningEffortLevel::Unknown)?,
             serde_json::Value::String(ReasoningEffortLevel::Unknown.as_str().to_owned())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn conversation_dto_deserializes_legacy_json_without_summary_fields()
+    -> Result<(), serde_json::Error> {
+        let legacy = r#"{
+            "id": 7,
+            "project_id": "proj-1",
+            "parent_id": null,
+            "inherited_block_count": 0,
+            "last_processed_block_id": 12,
+            "created_at": 1700000000000
+        }"#;
+        let parsed: ManagerConversationDto = serde_json::from_str(legacy)?;
+        assert_eq!(parsed.id, 7);
+        assert!(!parsed.board_notifications_enabled);
+        assert_eq!(parsed.title, None);
+        assert!(parsed.preview.is_empty());
+        assert_eq!(parsed.last_activity_at, None);
+        assert!(!parsed.is_running);
+
+        let enriched = ManagerConversationDto {
+            title: Some(String::from("Build chat railbar")),
+            preview: String::from("Implemented floating dock"),
+            last_activity_at: Some(1_700_000_050_000),
+            is_running: true,
+            ..parsed
+        };
+        let encoded = serde_json::to_string(&enriched)?;
+        let decoded: ManagerConversationDto = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, enriched);
         Ok(())
     }
 }

@@ -520,6 +520,35 @@ pub async fn delete_manager_conversation(
     send_json::<()>("DELETE", &url, None).await
 }
 
+pub fn delete_manager_conversation_keepalive(project_id: &str, conv_id: i64) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/manager/conversations/{conv_id}");
+    let init = RequestInit::new();
+    init.set_method("DELETE");
+    init.set_mode(RequestMode::SameOrigin);
+    if let Err(err) = js_sys::Reflect::set(
+        init.as_ref(),
+        &JsValue::from_str("keepalive"),
+        &JsValue::from_bool(true),
+    ) {
+        web_sys::console::warn_2(&"keepalive flag failed".into(), &err);
+    }
+    match Request::new_with_str_and_init(&url, &init) {
+        Ok(request) => {
+            let promise = window.fetch_with_request(&request);
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Err(err) = JsFuture::from(promise).await {
+                    web_sys::console::warn_2(&"keepalive delete failed".into(), &err);
+                }
+            });
+        }
+        Err(err) => web_sys::console::warn_2(&"keepalive delete build failed".into(), &err),
+    }
+}
+
 pub async fn transfer_manager_conversation(
     project_id: &str,
     conv_id: i64,

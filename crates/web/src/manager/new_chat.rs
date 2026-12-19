@@ -551,6 +551,10 @@ mod tests {
             last_processed_block_id: 0,
             created_at: 100,
             board_notifications_enabled: false,
+            title: None,
+            preview: String::new(),
+            last_activity_at: Some(100),
+            is_running: false,
         }
     }
 

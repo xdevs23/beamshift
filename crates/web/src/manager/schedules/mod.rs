@@ -15,12 +15,12 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api;
 use crate::icons::{IconClock, IconClose, IconLoaderCircle, IconPlus};
 use crate::manager::pickers::attach_window_escape;
+use crate::manager::railbar::focus_html_element;
 use crate::manager::schedules::card::{ScheduleCard, ScheduleCardActions, build_card_actions};
 use crate::manager::schedules::form::CreateScheduleForm;
 use crate::manager::schedules::format::{
     ScheduleCounts, ScheduleScope, count_schedules, filter_schedules, resolve_scope,
 };
-use crate::manager::thread_switcher::focus_button_ref;
 use crate::styles::{POP_SHEET, SEGMENT_GROUP, SEGMENT_OPTION};
 
 #[derive(Clone, Copy)]
@@ -191,7 +191,7 @@ fn SchedulesPopover(
             return true;
         }
         if close_btn_ref.get().is_some() {
-            focus_button_ref(&close_btn_ref);
+            focus_html_element(&close_btn_ref, false, "schedules close");
             return true;
         }
         false
@@ -203,7 +203,7 @@ fn SchedulesPopover(
             creating.set(false);
         } else {
             ctx.open.set(false);
-            focus_button_ref(&trigger_ref);
+            focus_html_element(&trigger_ref, false, "schedules trigger");
         }
     }));
 
@@ -256,7 +256,7 @@ fn SchedulesPopover(
                         title="Close"
                         on:click=move |_| {
                             ctx.open.set(false);
-                            focus_button_ref(&trigger_ref);
+                            focus_html_element(&trigger_ref, false, "schedules trigger");
                         }
                     >
                         <IconClose class="!w-3.5 !h-3.5" />

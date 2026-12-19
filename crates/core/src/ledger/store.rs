@@ -8,8 +8,8 @@ use crate::ledger::block::{
 };
 use crate::ledger::conversation::{
     BoardNotificationAppendOutcome, BoardNotificationCursorUpdate, CasOutcome, Conversation,
-    ConversationId, CursorAdvance, ForkContinuation, MovedConversation, ObservedState,
-    StandingGrant, StandingMode,
+    ConversationId, ConversationSummary, CursorAdvance, ForkContinuation, MovedConversation,
+    ObservedState, StandingGrant, StandingMode,
 };
 use crate::ledger::streaming::{StreamId, StreamingDelta, StreamingTail};
 use crate::project::ProjectId;
@@ -36,6 +36,11 @@ pub trait LedgerStore: Send + Sync {
     fn get_conversation(&self, id: ConversationId) -> Result<Option<Conversation>, Self::Error>;
 
     fn list_conversations(&self, project_id: &ProjectId) -> Result<Vec<Conversation>, Self::Error>;
+
+    fn list_conversation_summaries(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Vec<ConversationSummary>, Self::Error>;
 
     fn list_all_conversations(&self) -> Result<Vec<Conversation>, Self::Error>;
 

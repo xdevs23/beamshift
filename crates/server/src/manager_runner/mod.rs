@@ -21,10 +21,12 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{HarnessTurnEvent, SessionKey};
-use beamshift_contracts::{HarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto};
+use beamshift_contracts::{
+    HarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto, RecoverManagerTurnMode,
+};
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
-    Block, BlockId, Conversation, ConversationId, LedgerStore, NewBlock, StreamId,
+    Block, BlockId, BlockPayload, Conversation, ConversationId, LedgerStore, NewBlock, StreamId,
     StreamableBlockKind, StreamingDelta,
 };
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
@@ -34,8 +36,8 @@ use beamshift_core::manager_session::{
 use beamshift_core::project::{ProjectSourceKind, ProjectStore};
 use beamshift_core::worktree::WorktreeStore;
 use beamshift_ledger::agency::{
-    SessionActor, SessionError, WorkRequest, interrupted_recovery_batch, ratchet, turn_error_batch,
-    unresolved_tool_error_batch, unresumed_interrupt,
+    Agency, SessionActor, SessionError, WorkRequest, interrupted_recovery_batch, ratchet,
+    turn_error_batch, unresolved_tool_error_batch, unresumed_interrupt,
 };
 use beamshift_store::{SqliteStore, StoreError};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
@@ -58,11 +60,11 @@ use crate::manager_vm::{
 use error::ManagerRunnerError;
 use events::CANCELLED_TOOL_ERROR;
 use prompt::{
-    ResolvedTurnConfig, TrailingUserPrompt, build_turn_attachments, build_turn_prompt,
+    ResolvedTurnConfig, TrailingUserPrompt, build_turn_attachments, build_turn_prompt_for_mode,
     extract_trailing_user_prompt, resolve_project_dir, resolve_project_git_dir,
-    resolve_turn_config,
+    resolve_turn_config, should_use_resume_continuation,
 };
-use session::native_fork_source;
+use session::{PeerSessionOptions, PreparedPeerSession, native_fork_source};
 
 const RESTART_INTERRUPTED_TOOL_ERROR: &str = "Interrupted by server restart.";
 const PANICKED_TURN_ERROR: &str = "Manager turn terminated unexpectedly.";
@@ -89,6 +91,21 @@ struct StartedTurn {
     config: ResolvedTurnConfig,
     lease: ManagerVmLease,
     event_rx: mpsc::Receiver<HarnessTurnEvent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingRecovery {
+    expected_frontier_block_id: BlockId,
+    mode: RecoverManagerTurnMode,
+}
+
+struct PreparedTurnDispatch {
+    ctx: TurnContext,
+    trailing_prompt: TrailingUserPrompt,
+    config: ResolvedTurnConfig,
+    lease: ManagerVmLease,
+    prepared: PreparedPeerSession,
+    recovery_mode: Option<RecoverManagerTurnMode>,
 }
 
 struct ScheduledTurn {
@@ -140,6 +157,7 @@ pub struct ManagerRunner {
     session: Arc<SessionActor<SqliteStore>>,
     active_turns: Arc<StdMutex<HashMap<ConversationId, ActiveTurnHandle>>>,
     pending_wakes: StdMutex<HashSet<ConversationId>>,
+    pending_recoveries: StdMutex<HashMap<ConversationId, PendingRecovery>>,
     background_work: StdMutex<Vec<Arc<dyn BackgroundWorkController>>>,
     vm_liveness_lock: AsyncMutex<()>,
     stop_locks: StdMutex<HashMap<ConversationId, Arc<AsyncMutex<()>>>>,
@@ -167,6 +185,7 @@ impl ManagerRunner {
             session,
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
             pending_wakes: StdMutex::new(HashSet::new()),
+            pending_recoveries: StdMutex::new(HashMap::new()),
             background_work: StdMutex::new(Vec::new()),
             vm_liveness_lock: AsyncMutex::new(()),
             stop_locks: StdMutex::new(HashMap::new()),
@@ -257,6 +276,31 @@ impl ManagerRunner {
                 removed, "manager runner wake channel closed"
             );
         }
+    }
+
+    pub fn wake_with_recovery(
+        &self,
+        conv_id: ConversationId,
+        expected_frontier_block_id: BlockId,
+        mode: RecoverManagerTurnMode,
+    ) {
+        let next = PendingRecovery {
+            expected_frontier_block_id,
+            mode,
+        };
+        if let Some(previous) = lock_unpoison(&self.pending_recoveries).insert(conv_id, next) {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                ?previous,
+                ?next,
+                "replaced pending manager turn recovery mode"
+            );
+        }
+        self.wake(conv_id);
+    }
+
+    pub fn reset_dispatch_for_recovery(&self, conv_id: ConversationId) {
+        self.session.forget_conversation(conv_id);
     }
 
     pub fn register_background_work(&self, controller: Arc<dyn BackgroundWorkController>) {
@@ -387,6 +431,15 @@ impl ManagerRunner {
                 "cleared pending wake during conversation cleanup"
             );
         }
+        if lock_unpoison(&self.pending_recoveries)
+            .remove(&conv_id)
+            .is_some()
+        {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "cleared pending recovery mode during conversation cleanup"
+            );
+        }
         let mut peers = lock_unpoison(&self.peer_sessions);
         let before = peers.len();
         peers.retain(|_, session| session.conv_id != conv_id);
@@ -434,6 +487,15 @@ impl ManagerRunner {
             debug!(
                 conversation_id = conv_id.as_i64(),
                 "cleared pending wake during manager turn cancellation"
+            );
+        }
+        if lock_unpoison(&self.pending_recoveries)
+            .remove(&conv_id)
+            .is_some()
+        {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "cleared pending recovery mode during manager turn cancellation"
             );
         }
         let (cancel_target, done_rx) = {
@@ -673,6 +735,7 @@ impl ManagerRunner {
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
         lock_unpoison(&self.pending_wakes).clear();
+        lock_unpoison(&self.pending_recoveries).clear();
         let active: Vec<(TurnId, Uuid)> = {
             let mut guard = lock_unpoison(&self.active_turns);
             guard
@@ -748,6 +811,16 @@ impl ManagerRunner {
             }
         }
         let cleared_wake = lock_unpoison(&self.pending_wakes).remove(&conv_id);
+        if !turn_registered
+            && lock_unpoison(&self.pending_recoveries)
+                .remove(&conv_id)
+                .is_some()
+        {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "cleared pending recovery mode after tick without model turn"
+            );
+        }
         let notify_idle = cleared_wake && !turn_registered && !self.is_turn_running(conv_id);
         if notify_idle {
             self.sync_vm_busy_state(conv_id).await;
@@ -1020,22 +1093,31 @@ impl ManagerRunner {
         if turn_cancel.is_cancelled() {
             return Err(ManagerRunnerError::Cancelled);
         }
+        let pending_recovery = lock_unpoison(&self.pending_recoveries).remove(&conv_id);
         self.set_run_status(conv_id, turn_id, preparing_session_status());
-        let Some(mut ctx) = self.load_turn_context(conv_id).await? else {
+        let Some(ctx) = self.load_turn_context(conv_id).await? else {
             return Ok(None);
         };
+        let recovery_mode = pending_recovery.and_then(|pending| {
+            pending_recovery_matches_blocks(&ctx.blocks, pending.expected_frontier_block_id)
+                .then_some(pending.mode)
+        });
+        let force_fresh_retry = recovery_mode == Some(RecoverManagerTurnMode::Retry);
         let config = resolve_turn_config(&self.harnesses, &ctx)?;
         self.record_turn_harness(conv_id, turn_id, config.harness.clone());
-        let Some(mut trailing_prompt) = extract_trailing_user_prompt(&ctx.blocks) else {
+        let Some(trailing_prompt) = extract_trailing_user_prompt(&ctx.blocks) else {
             return Ok(None);
         };
         if turn_cancel.is_cancelled() {
             return Err(ManagerRunnerError::Cancelled);
         }
 
-        let copied_fork_session = self
-            .prepare_fork_session_copy(&ctx, &config, turn_cancel)
-            .await?;
+        let copied_fork_session = if force_fresh_retry {
+            false
+        } else {
+            self.prepare_fork_session_copy(&ctx, &config, turn_cancel)
+                .await?
+        };
         if turn_cancel.is_cancelled() {
             return Err(ManagerRunnerError::Cancelled);
         }
@@ -1056,7 +1138,10 @@ impl ManagerRunner {
                 turn_id,
                 &config,
                 &lease,
-                copied_fork_session,
+                PeerSessionOptions {
+                    copied_fork_session,
+                    force_fresh_retry,
+                },
                 turn_cancel,
             )
             .await
@@ -1074,50 +1159,92 @@ impl ManagerRunner {
             return Err(ManagerRunnerError::Cancelled);
         }
 
+        self.dispatch_prepared_turn(
+            conv_id,
+            turn_id,
+            PreparedTurnDispatch {
+                ctx,
+                trailing_prompt,
+                config,
+                lease,
+                prepared,
+                recovery_mode,
+            },
+            turn_cancel,
+        )
+        .await
+    }
+
+    async fn dispatch_prepared_turn(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        mut dispatch: PreparedTurnDispatch,
+        turn_cancel: &CancellationToken,
+    ) -> Result<Option<StartedTurn>, ManagerRunnerError> {
         self.flush_board_notifications_before_prompt(
             conv_id,
-            &mut ctx,
-            &mut trailing_prompt,
+            &mut dispatch.ctx,
+            &mut dispatch.trailing_prompt,
             turn_cancel,
         )
         .await?;
         if turn_cancel.is_cancelled() {
-            if prepared.commit_session_id.is_some() {
-                self.abort_cancelled_peer_session(lease.peer_id);
+            if dispatch.prepared.commit_session_id.is_some() {
+                self.abort_cancelled_peer_session(dispatch.lease.peer_id);
             }
             return Err(ManagerRunnerError::Cancelled);
         }
 
-        let prompt = build_turn_prompt(&ctx.blocks, &trailing_prompt, &prepared.seed);
-        let turn_attachments = build_turn_attachments(&lease.workspace_dir, &trailing_prompt)?;
-        let has_commit_session = prepared.commit_session_id.is_some();
+        let prompt = build_turn_prompt_for_mode(
+            &dispatch.ctx.blocks,
+            &dispatch.trailing_prompt,
+            &dispatch.prepared.seed,
+            dispatch.recovery_mode,
+        );
+        let turn_attachments = if should_use_resume_continuation(
+            &dispatch.trailing_prompt,
+            &dispatch.prepared.seed,
+            dispatch.recovery_mode,
+        ) {
+            Vec::new()
+        } else {
+            build_turn_attachments(&dispatch.lease.workspace_dir, &dispatch.trailing_prompt)?
+        };
+        let has_commit_session = dispatch.prepared.commit_session_id.is_some();
         let event_rx = self
             .agentd
             .run_turn(
-                lease.peer_id,
+                dispatch.lease.peer_id,
                 &SessionKey::primary(),
                 turn_id,
                 RunTurnParams {
                     prompt,
                     attachments: turn_attachments,
-                    model: Some(config.model.clone()),
-                    reasoning_effort: Some(config.effort),
+                    model: Some(dispatch.config.model.clone()),
+                    reasoning_effort: Some(dispatch.config.effort),
                 },
                 turn_cancel,
             )
             .await
             .map_err(|source| {
-                self.map_run_turn_error(conv_id, turn_id, lease.peer_id, has_commit_session, source)
+                self.map_run_turn_error(
+                    conv_id,
+                    turn_id,
+                    dispatch.lease.peer_id,
+                    has_commit_session,
+                    source,
+                )
             })?;
 
-        if let Some(session_id) = prepared.commit_session_id {
-            self.record_peer_session(conv_id, &config, &lease, session_id)
+        if let Some(session_id) = dispatch.prepared.commit_session_id {
+            self.record_peer_session(conv_id, &dispatch.config, &dispatch.lease, session_id)
                 .await;
         }
 
         Ok(Some(StartedTurn {
-            config,
-            lease,
+            config: dispatch.config,
+            lease: dispatch.lease,
             event_rx,
         }))
     }
@@ -1770,6 +1897,22 @@ impl Drop for ActiveTurnGuard {
     }
 }
 
+fn pending_recovery_matches_blocks(blocks: &[Block], expected_frontier_block_id: BlockId) -> bool {
+    for block in blocks.iter().rev() {
+        if block.frontier_transparent() {
+            continue;
+        }
+        if block.id == expected_frontier_block_id {
+            return true;
+        }
+        if matches!(block.payload, BlockPayload::BoardNotification { .. }) {
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -2404,7 +2547,7 @@ mod tests {
         let config = resolve_turn_config(&fixture.runner.harnesses, &ctx)?;
         let fork_support = fixture.runner.harnesses.fork_support(&config.harness);
         assert_eq!(
-            plan_peer_session_start(&ctx, &config, fork_support, false),
+            plan_peer_session_start(&ctx, &config, fork_support, false, false),
             PeerSessionPlan::Fresh {
                 seed: SessionSeed::PriorTranscript,
             }
@@ -2516,6 +2659,130 @@ mod tests {
         assert_prior_transcript_seeded(&fixture, forked.id, "Continue after fork").await?;
         assert_prior_transcript_seeded(&fixture, moved.conversation.id, "Continue after move")
             .await?;
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[test]
+    fn pending_recovery_matches_expected_frontier_with_trailing_board_notifications() {
+        use beamshift_core::ledger::{
+            Block, BlockId, BlockPayload, CompactionCause, Role, StatusKind,
+        };
+
+        use super::pending_recovery_matches_blocks;
+
+        let retry_block = Block {
+            id: BlockId::new(5),
+            created_at: 5,
+            frontend_visible: false,
+            payload: BlockPayload::TurnRetry {
+                for_error_block_id: BlockId::new(4),
+            },
+        };
+        let board_block = Block {
+            id: BlockId::new(6),
+            created_at: 6,
+            frontend_visible: true,
+            payload: BlockPayload::BoardNotification {
+                from_cursor: 1,
+                to_cursor: 2,
+                event_count: 1,
+                markdown: String::from("- [#2] Task updated"),
+                delivered_at: 1_765_831_358_000,
+            },
+        };
+        let compacted_block = Block {
+            id: BlockId::new(7),
+            created_at: 7,
+            frontend_visible: true,
+            payload: BlockPayload::Status {
+                kind: StatusKind::Compacted {
+                    cause: CompactionCause::Automatic,
+                },
+            },
+        };
+        let newer_user = Block {
+            id: BlockId::new(8),
+            created_at: 8,
+            frontend_visible: true,
+            payload: BlockPayload::Text {
+                role: Role::User,
+                content: String::from("unrelated follow up"),
+                queued_from: None,
+            },
+        };
+
+        assert!(pending_recovery_matches_blocks(
+            std::slice::from_ref(&retry_block),
+            BlockId::new(5)
+        ));
+        assert!(pending_recovery_matches_blocks(
+            &[
+                retry_block.clone(),
+                board_block.clone(),
+                compacted_block.clone(),
+            ],
+            BlockId::new(5)
+        ));
+        assert!(pending_recovery_matches_blocks(
+            &[retry_block.clone(), board_block.clone()],
+            BlockId::new(6)
+        ));
+        assert!(!pending_recovery_matches_blocks(
+            &[retry_block, board_block, compacted_block, newer_user],
+            BlockId::new(5)
+        ));
+    }
+
+    #[tokio::test]
+    async fn handle_tick_clears_pending_recovery_when_no_model_turn_starts()
+    -> Result<(), RunnerTestError> {
+        use beamshift_actor::lock_unpoison;
+        use beamshift_contracts::RecoverManagerTurnMode;
+        use beamshift_core::ledger::{BlockPayload, LedgerStore, NewBlock, Role};
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+
+        let fixture = RunnerDeleteFixture::new("beamshift-runner-recovery-tick").await?;
+        let project_id = ProjectId::new("proj-rec-tick");
+        let root = fixture.temp_dir.path.join("repo");
+        std::fs::create_dir_all(&root)?;
+        let created = fixture.store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Recovery Tick"),
+            root_path: root.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(created.id, project_id);
+        let (conv, ids) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("hello"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("done"),
+                    queued_from: None,
+                }),
+            ],
+        )?;
+        fixture.runner.unlatch();
+        fixture
+            .runner
+            .wake_with_recovery(conv.id, ids[1], RecoverManagerTurnMode::Retry);
+        assert!(
+            lock_unpoison(&fixture.runner.pending_recoveries).contains_key(&conv.id),
+            "expected pending recovery before non-turn tick"
+        );
+        fixture.runner.handle_tick(conv.id).await;
+        assert!(
+            !lock_unpoison(&fixture.runner.pending_recoveries).contains_key(&conv.id),
+            "expected pending recovery cleared when tick starts no turn"
+        );
 
         fixture.finish().await;
         Ok(())

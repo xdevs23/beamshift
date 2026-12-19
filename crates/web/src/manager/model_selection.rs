@@ -387,6 +387,7 @@ mod tests {
             has_background_work: false,
             run_status: None,
             subagents: Vec::new(),
+            recovery: None,
         }
     }
 

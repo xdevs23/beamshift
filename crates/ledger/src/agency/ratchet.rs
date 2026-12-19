@@ -130,7 +130,7 @@ pub fn is_prefix_settled(blocks: &[Block]) -> Option<BlockId> {
     })
 }
 
-fn frontier_block(blocks: &[Block]) -> Option<&Block> {
+pub(crate) fn frontier_block(blocks: &[Block]) -> Option<&Block> {
     let fulfilled: HashSet<BlockId> = blocks
         .iter()
         .filter_map(Agency::fulfilled_block_id)

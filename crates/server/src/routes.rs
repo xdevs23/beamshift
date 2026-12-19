@@ -424,6 +424,7 @@ fn manager_routes() -> Router<Arc<ServerContext>> {
             "/api/projects/{id}/manager/conversations/{conv_id}/stop",
             post(manager_api::stop_conversation),
         )
+        .merge(manager_api::recover_routes())
         .route(
             "/api/projects/{id}/manager/conversations/{conv_id}/settings",
             patch(manager_api::update_settings),

@@ -20,7 +20,10 @@ pub use queue::{
 };
 pub use ratchet::{drain_admissible, is_prefix_settled, send_admissible};
 pub use session::{SessionActor, SessionError, TickOutcome, TickReason};
-pub use turn_error::{interrupted_recovery_batch, turn_error_batch, unresolved_tool_error_batch};
+pub use turn_error::{
+    RecoverableTail, interrupted_recovery_batch, recoverable_tail, turn_error_batch,
+    turn_retry_block, unresolved_tool_error_batch,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkRequest {

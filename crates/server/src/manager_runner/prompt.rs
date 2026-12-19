@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Component, Path, PathBuf};
 
 use beamshift_agent_protocol::TurnAttachment;
-use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel, RecoverManagerTurnMode};
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role, StatusKind};
 use beamshift_core::manager_catalog::CatalogModel;
@@ -74,11 +75,17 @@ impl TrailingTriggerFocus {
     }
 }
 
+const RESUME_CONTINUATION_PROMPT: &str =
+    "Continue from where the previous turn stopped and complete your response.";
+
 pub(super) struct TrailingUserPrompt {
     split_idx: usize,
     latest_prompt: String,
+    post_failure_prompt: String,
     attachments: Vec<StoredAttachment>,
     focus: TrailingTriggerFocus,
+    had_partial_assistant_output: bool,
+    completed_attempt_tools: Vec<String>,
 }
 
 fn ensure_turn_harness_usable(
@@ -285,9 +292,40 @@ pub(super) fn extract_trailing_user_prompt(blocks: &[Block]) -> Option<TrailingU
     Some(TrailingUserPrompt {
         split_idx: trailing.split_idx,
         latest_prompt: trailing.segments.join("\n\n"),
+        post_failure_prompt: trailing.post_failure_segments.join("\n\n"),
         attachments: trailing.attachments,
         focus: trailing.focus,
+        had_partial_assistant_output: trailing.had_partial_assistant_output,
+        completed_attempt_tools: trailing.completed_attempt_tools,
     })
+}
+
+pub(super) fn should_use_resume_continuation(
+    trailing: &TrailingUserPrompt,
+    seed: &SessionSeed,
+    recovery_mode: Option<RecoverManagerTurnMode>,
+) -> bool {
+    recovery_mode == Some(RecoverManagerTurnMode::Resume)
+        && matches!(seed, SessionSeed::ContinueNative)
+        && trailing.had_partial_assistant_output
+}
+
+pub(super) fn build_turn_prompt_for_mode(
+    blocks: &[Block],
+    trailing: &TrailingUserPrompt,
+    seed: &SessionSeed,
+    recovery_mode: Option<RecoverManagerTurnMode>,
+) -> String {
+    if should_use_resume_continuation(trailing, seed, recovery_mode) {
+        if trailing.post_failure_prompt.trim().is_empty() {
+            return String::from(RESUME_CONTINUATION_PROMPT);
+        }
+        return format!(
+            "{RESUME_CONTINUATION_PROMPT}\n\n{}",
+            trailing.post_failure_prompt
+        );
+    }
+    build_turn_prompt(blocks, trailing, seed)
 }
 
 pub(super) fn build_turn_attachments(
@@ -334,6 +372,20 @@ fn is_single_safe_filename(name: &str) -> bool {
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
+fn format_completed_attempt_tools_note(tools: &[String]) -> Option<String> {
+    if tools.is_empty() {
+        return None;
+    }
+    let mut note = String::from(
+        "Note: An earlier interrupted attempt for this turn already completed these tool calls (check before repeating side effects):",
+    );
+    for name in tools {
+        note.push_str("\n- ");
+        note.push_str(name);
+    }
+    Some(note)
+}
+
 pub(super) fn build_turn_prompt(
     blocks: &[Block],
     trailing: &TrailingUserPrompt,
@@ -343,31 +395,46 @@ pub(super) fn build_turn_prompt(
         SessionSeed::ContinueNative => trailing.latest_prompt.clone(),
         SessionSeed::PriorTranscript => {
             let transcript = format_prior_transcript(&blocks[..trailing.split_idx]);
-            if transcript.is_empty() {
-                return trailing.latest_prompt.clone();
+            let tools_note = format_completed_attempt_tools_note(&trailing.completed_attempt_tools);
+            let mut sections = Vec::new();
+            if !transcript.is_empty() {
+                sections.push(format!(
+                    "Here is the prior conversation history for context:\n\n{transcript}"
+                ));
             }
-            if trailing.latest_prompt.trim().is_empty() {
-                format!("Here is the prior conversation history for context:\n\n{transcript}")
-            } else {
-                format!(
-                    "Here is the prior conversation history for context:\n\n{transcript}\n\nContinue the conversation and {}:\n\n{}",
-                    trailing.focus.directive(),
-                    trailing.latest_prompt
-                )
+            if let Some(note) = tools_note {
+                sections.push(note);
             }
+            if !trailing.latest_prompt.trim().is_empty() {
+                if transcript.is_empty() {
+                    sections.push(trailing.latest_prompt.clone());
+                } else {
+                    sections.push(format!(
+                        "Continue the conversation and {}:\n\n{}",
+                        trailing.focus.directive(),
+                        trailing.latest_prompt
+                    ));
+                }
+            }
+            sections.join("\n\n")
         }
         SessionSeed::HandoffSummary(summary) => {
-            if trailing.latest_prompt.trim().is_empty() {
-                format!(
-                    "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}"
-                )
-            } else {
-                format!(
-                    "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}\n\nContinue the conversation directly and {}:\n\n{}",
+            let mut sections = vec![format!(
+                "This conversation is being handed off from a previous model session. Here is the compacted summary of the earlier conversation:\n\n{summary}"
+            )];
+            if let Some(note) =
+                format_completed_attempt_tools_note(&trailing.completed_attempt_tools)
+            {
+                sections.push(note);
+            }
+            if !trailing.latest_prompt.trim().is_empty() {
+                sections.push(format!(
+                    "Continue the conversation directly and {}:\n\n{}",
                     trailing.focus.directive(),
                     trailing.latest_prompt
-                )
+                ));
             }
+            sections.join("\n\n")
         }
     }
 }
@@ -375,8 +442,30 @@ pub(super) fn build_turn_prompt(
 struct TrailingTriggerSegments {
     split_idx: usize,
     segments: Vec<String>,
+    post_failure_segments: Vec<String>,
     attachments: Vec<StoredAttachment>,
     focus: TrailingTriggerFocus,
+    had_partial_assistant_output: bool,
+    completed_attempt_tools: Vec<String>,
+}
+
+struct TrailingScan {
+    items: Vec<TrailingTriggerItem>,
+    preceded_by_interrupt: bool,
+    in_retry_recovery: bool,
+    post_failure_count: usize,
+    had_partial_assistant_output: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrailingScanState {
+    Normal,
+    ScanningFailedAttempt {
+        target_id: BlockId,
+        seen_target: bool,
+        current_attempt_open: bool,
+    },
+    CollectingOriginalTriggers,
 }
 
 enum TrailingTriggerItem {
@@ -423,86 +512,284 @@ impl TrailingTriggerItem {
     }
 }
 
-fn collect_trailing_trigger_items(blocks: &[Block]) -> (Vec<TrailingTriggerItem>, bool) {
-    let mut items = Vec::new();
-    let mut preceded_by_interrupt = false;
-    for (index, block) in blocks.iter().enumerate().rev() {
-        if block.frontier_transparent() {
-            continue;
-        }
-        match &block.payload {
-            BlockPayload::Text {
-                role: Role::User,
-                content,
-                ..
-            } => items.push(TrailingTriggerItem::UserText {
-                index,
-                content: content.clone(),
-            }),
-            BlockPayload::Attachment {
-                role: Role::User,
-                attachment,
-                ..
-            } => items.push(TrailingTriggerItem::UserAttachment {
-                index,
-                attachment: attachment.clone(),
-            }),
-            BlockPayload::ScheduledWake {
-                schedule_id,
-                label,
-                prompt,
-                fired_at,
-            } => items.push(TrailingTriggerItem::ScheduledWake {
-                index,
-                formatted: format_scheduled_wake(*schedule_id, label.as_deref(), prompt, *fired_at),
-            }),
-            BlockPayload::BoardNotification {
-                from_cursor,
-                to_cursor,
-                event_count,
+fn extract_trigger_item(index: usize, payload: &BlockPayload) -> Option<TrailingTriggerItem> {
+    match payload {
+        BlockPayload::Text {
+            role: Role::User,
+            content,
+            ..
+        } => Some(TrailingTriggerItem::UserText {
+            index,
+            content: content.clone(),
+        }),
+        BlockPayload::Attachment {
+            role: Role::User,
+            attachment,
+            ..
+        } => Some(TrailingTriggerItem::UserAttachment {
+            index,
+            attachment: attachment.clone(),
+        }),
+        BlockPayload::ScheduledWake {
+            schedule_id,
+            label,
+            prompt,
+            fired_at,
+        } => Some(TrailingTriggerItem::ScheduledWake {
+            index,
+            formatted: format_scheduled_wake(*schedule_id, label.as_deref(), prompt, *fired_at),
+        }),
+        BlockPayload::BoardNotification {
+            from_cursor,
+            to_cursor,
+            event_count,
+            markdown,
+            delivered_at,
+        } => Some(TrailingTriggerItem::BoardNotification {
+            index,
+            formatted: format_board_notification(
+                *from_cursor,
+                *to_cursor,
+                *event_count,
                 markdown,
-                delivered_at,
-            } => items.push(TrailingTriggerItem::BoardNotification {
-                index,
-                formatted: format_board_notification(
-                    *from_cursor,
-                    *to_cursor,
-                    *event_count,
-                    markdown,
-                    *delivered_at,
-                ),
-            }),
-            BlockPayload::SubagentNotification {
-                subagent_id,
+                *delivered_at,
+            ),
+        }),
+        BlockPayload::SubagentNotification {
+            subagent_id,
+            role,
+            status,
+            summary,
+            notified_at,
+        } => Some(TrailingTriggerItem::SubagentNotification {
+            index,
+            formatted: format_subagent_notification(
+                *subagent_id,
                 role,
-                status,
+                *status,
                 summary,
-                notified_at,
-            } => items.push(TrailingTriggerItem::SubagentNotification {
-                index,
-                formatted: format_subagent_notification(
-                    *subagent_id,
-                    role,
-                    *status,
-                    summary,
-                    *notified_at,
-                ),
-            }),
-            BlockPayload::Status {
-                kind: StatusKind::Interrupted { .. },
-            } => {
-                preceded_by_interrupt = true;
-                break;
-            }
-            _ => break,
+                *notified_at,
+            ),
+        }),
+        _ => None,
+    }
+}
+
+struct TrailingScanCollector {
+    items: Vec<TrailingTriggerItem>,
+    preceded_by_interrupt: bool,
+    in_retry_recovery: bool,
+    post_failure_count: usize,
+    had_partial_assistant_output: bool,
+    state: TrailingScanState,
+}
+
+impl TrailingScanCollector {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            preceded_by_interrupt: false,
+            in_retry_recovery: false,
+            post_failure_count: 0,
+            had_partial_assistant_output: false,
+            state: TrailingScanState::Normal,
         }
     }
-    items.reverse();
-    (items, preceded_by_interrupt)
+
+    fn visit(&mut self, index: usize, block: &Block) -> bool {
+        if block.frontier_transparent() {
+            if matches!(
+                self.state,
+                TrailingScanState::ScanningFailedAttempt {
+                    seen_target: true,
+                    current_attempt_open: true,
+                    ..
+                }
+            ) && matches!(block.payload, BlockPayload::Thinking { .. })
+            {
+                self.had_partial_assistant_output = true;
+            }
+            return true;
+        }
+        if let Some(item) = extract_trigger_item(index, &block.payload) {
+            self.push_trigger_item(item);
+            return true;
+        }
+        self.visit_non_trigger(block)
+    }
+
+    fn push_trigger_item(&mut self, item: TrailingTriggerItem) {
+        match self.state {
+            TrailingScanState::Normal | TrailingScanState::CollectingOriginalTriggers => {
+                self.items.push(item);
+            }
+            TrailingScanState::ScanningFailedAttempt {
+                seen_target: false,
+                current_attempt_open,
+                ..
+            } => {
+                let is_autonomous = item.is_autonomous_trigger();
+                self.items.push(item);
+                if is_autonomous {
+                    if current_attempt_open {
+                        self.post_failure_count += 1;
+                    }
+                } else {
+                    self.state = TrailingScanState::CollectingOriginalTriggers;
+                }
+            }
+            TrailingScanState::ScanningFailedAttempt {
+                seen_target: true, ..
+            } => {
+                self.items.push(item);
+                self.state = TrailingScanState::CollectingOriginalTriggers;
+            }
+        }
+    }
+
+    fn visit_non_trigger(&mut self, block: &Block) -> bool {
+        match &block.payload {
+            BlockPayload::TurnRetry { for_error_block_id } => match self.state {
+                TrailingScanState::Normal
+                    if self
+                        .items
+                        .iter()
+                        .all(TrailingTriggerItem::is_autonomous_trigger) =>
+                {
+                    self.in_retry_recovery = true;
+                    self.post_failure_count = self.items.len();
+                    self.state = TrailingScanState::ScanningFailedAttempt {
+                        target_id: *for_error_block_id,
+                        seen_target: false,
+                        current_attempt_open: true,
+                    };
+                    true
+                }
+                TrailingScanState::ScanningFailedAttempt { .. } => {
+                    self.state = TrailingScanState::ScanningFailedAttempt {
+                        target_id: *for_error_block_id,
+                        seen_target: false,
+                        current_attempt_open: false,
+                    };
+                    true
+                }
+                _ => false,
+            },
+            BlockPayload::TurnError { .. }
+            | BlockPayload::Status {
+                kind: StatusKind::Interrupted { .. },
+            } => match &mut self.state {
+                TrailingScanState::ScanningFailedAttempt {
+                    target_id,
+                    seen_target,
+                    ..
+                } => {
+                    if block.id == *target_id {
+                        *seen_target = true;
+                    }
+                    true
+                }
+                TrailingScanState::Normal
+                    if matches!(
+                        block.payload,
+                        BlockPayload::Status {
+                            kind: StatusKind::Interrupted { .. }
+                        }
+                    ) =>
+                {
+                    self.preceded_by_interrupt = true;
+                    false
+                }
+                _ => false,
+            },
+            BlockPayload::ApprovalRequest { .. }
+            | BlockPayload::ApprovalDecision { .. }
+            | BlockPayload::GateResponse { .. } => {
+                matches!(self.state, TrailingScanState::ScanningFailedAttempt { .. })
+            }
+            BlockPayload::ToolCall { .. }
+            | BlockPayload::ToolResult { .. }
+            | BlockPayload::ToolError { .. }
+            | BlockPayload::Text {
+                role: Role::Assistant,
+                ..
+            }
+            | BlockPayload::Attachment {
+                role: Role::Assistant,
+                ..
+            } => match &mut self.state {
+                TrailingScanState::ScanningFailedAttempt {
+                    target_id,
+                    seen_target,
+                    current_attempt_open,
+                } => {
+                    if block.id == *target_id {
+                        *seen_target = true;
+                    }
+                    if *current_attempt_open {
+                        self.had_partial_assistant_output = true;
+                    }
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn finish(mut self) -> TrailingScan {
+        self.items.reverse();
+        TrailingScan {
+            items: self.items,
+            preceded_by_interrupt: self.preceded_by_interrupt,
+            in_retry_recovery: self.in_retry_recovery,
+            post_failure_count: self.post_failure_count,
+            had_partial_assistant_output: self.had_partial_assistant_output,
+        }
+    }
+}
+
+fn collect_trailing_trigger_items(blocks: &[Block]) -> TrailingScan {
+    let mut collector = TrailingScanCollector::new();
+    for (index, block) in blocks.iter().enumerate().rev() {
+        if !collector.visit(index, block) {
+            break;
+        }
+    }
+    collector.finish()
+}
+
+fn collect_completed_attempt_tools(attempt_blocks: &[Block]) -> Vec<String> {
+    let call_names: HashMap<BlockId, &str> = attempt_blocks
+        .iter()
+        .filter_map(|block| match &block.payload {
+            BlockPayload::ToolCall { name, .. } => Some((block.id, name.as_str())),
+            _ => None,
+        })
+        .collect();
+    attempt_blocks
+        .iter()
+        .filter_map(|block| match &block.payload {
+            BlockPayload::ToolResult {
+                source_block_id, ..
+            } => call_names
+                .get(source_block_id)
+                .map(|name| (*name).to_owned()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments> {
-    let (items, preceded_by_interrupt) = collect_trailing_trigger_items(blocks);
+    let TrailingScan {
+        items,
+        preceded_by_interrupt,
+        in_retry_recovery,
+        post_failure_count,
+        had_partial_assistant_output,
+    } = collect_trailing_trigger_items(blocks);
+    let total_items = items.len();
+    let post_failure_start = total_items.saturating_sub(post_failure_count);
     let start = if preceded_by_interrupt {
         items
             .iter()
@@ -510,15 +797,17 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
     } else {
         0
     };
-    let mut iter = items.into_iter().skip(start).peekable();
-    let split_idx = iter.peek()?.index();
+    let mut iter = items.into_iter().enumerate().skip(start).peekable();
+    let split_idx = iter.peek()?.1.index();
     let mut segments = Vec::new();
+    let mut post_failure_segments = Vec::new();
     let mut attachments = Vec::new();
     let mut has_user_message = false;
     let mut has_scheduled_wake = false;
     let mut has_board_notification = false;
     let mut has_subagent_notification = false;
-    for item in iter {
+    for (pos, item) in iter {
+        let is_post_failure = in_retry_recovery && pos >= post_failure_start;
         match item {
             TrailingTriggerItem::UserText { content, .. } => {
                 segments.push(content);
@@ -529,14 +818,23 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
                 has_user_message = true;
             }
             TrailingTriggerItem::ScheduledWake { formatted, .. } => {
+                if is_post_failure {
+                    post_failure_segments.push(formatted.clone());
+                }
                 segments.push(formatted);
                 has_scheduled_wake = true;
             }
             TrailingTriggerItem::BoardNotification { formatted, .. } => {
+                if is_post_failure {
+                    post_failure_segments.push(formatted.clone());
+                }
                 segments.push(formatted);
                 has_board_notification = true;
             }
             TrailingTriggerItem::SubagentNotification { formatted, .. } => {
+                if is_post_failure {
+                    post_failure_segments.push(formatted.clone());
+                }
                 segments.push(formatted);
                 has_subagent_notification = true;
             }
@@ -559,11 +857,19 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
             (true | false, false, false) => TrailingTriggerFocus::ScheduledWake,
         }
     };
+    let completed_attempt_tools = if in_retry_recovery {
+        collect_completed_attempt_tools(&blocks[split_idx..])
+    } else {
+        Vec::new()
+    };
     Some(TrailingTriggerSegments {
         split_idx,
         segments,
+        post_failure_segments,
         attachments,
         focus,
+        had_partial_assistant_output,
+        completed_attempt_tools,
     })
 }
 
@@ -771,6 +1077,7 @@ mod tests {
         InvalidId(InvalidHarnessId),
         Runner(Box<ManagerRunnerError>),
         MissingTrailingPrompt,
+        UnexpectedBatchRef,
     }
 
     impl fmt::Display for PromptTestError {
@@ -782,6 +1089,9 @@ mod tests {
                 Self::InvalidId(err) => err.fmt(formatter),
                 Self::Runner(err) => err.fmt(formatter),
                 Self::MissingTrailingPrompt => formatter.write_str("expected trailing user prompt"),
+                Self::UnexpectedBatchRef => {
+                    formatter.write_str("unexpected in-batch block reference")
+                }
             }
         }
     }
@@ -794,7 +1104,7 @@ mod tests {
                 Self::Layer(err) => Some(err),
                 Self::InvalidId(err) => Some(err),
                 Self::Runner(err) => Some(err),
-                Self::MissingTrailingPrompt => None,
+                Self::MissingTrailingPrompt | Self::UnexpectedBatchRef => None,
             }
         }
     }
@@ -1310,6 +1620,7 @@ mod tests {
         let make_trailing = |storage_name: &str| TrailingUserPrompt {
             split_idx: 0,
             latest_prompt: String::new(),
+            post_failure_prompt: String::new(),
             attachments: vec![StoredAttachment {
                 storage_name: storage_name.to_owned(),
                 display_name: String::from("file.png"),
@@ -1317,6 +1628,8 @@ mod tests {
                 size_bytes: 12,
             }],
             focus: TrailingTriggerFocus::UserMessage,
+            had_partial_assistant_output: false,
+            completed_attempt_tools: Vec::new(),
         };
 
         for bad in [
@@ -1873,6 +2186,402 @@ mod tests {
         ];
         assert!(extract_trailing_user_prompt(&interrupted_only).is_none());
         assert_eq!(first_trailing_user_block_id(&interrupted_only), None);
+        Ok(())
+    }
+
+    fn make_turn_retry_block(
+        id: i64,
+        for_error_block_id: i64,
+    ) -> Result<beamshift_core::ledger::Block, PromptTestError> {
+        use beamshift_core::ledger::{Block, BlockId, BlockPayload, BlockRef, NewBlock};
+
+        let new_block = NewBlock::hidden(BlockPayload::TurnRetry {
+            for_error_block_id: BlockRef::Stored(BlockId::new(for_error_block_id)),
+        });
+        let payload = new_block
+            .payload
+            .try_map_refs(|block_ref| match block_ref {
+                BlockRef::Stored(stored_id) => Ok(stored_id),
+                BlockRef::InBatch(_) => Err(PromptTestError::UnexpectedBatchRef),
+            })?;
+        Ok(Block {
+            id: BlockId::new(id),
+            created_at: id,
+            frontend_visible: new_block.frontend_visible,
+            payload,
+        })
+    }
+
+    #[test]
+    fn turn_retry_extracts_original_prompt_and_ignores_historical_retries()
+    -> Result<(), PromptTestError> {
+        use beamshift_contracts::RecoverManagerTurnMode;
+        use beamshift_core::ledger::{BlockPayload, Role};
+
+        use super::{
+            SessionSeed, build_turn_prompt_for_mode, extract_trailing_user_prompt,
+            should_use_resume_continuation,
+        };
+
+        let simple_retry = vec![
+            make_text_block(1, Role::User, "first question"),
+            make_text_block(2, Role::Assistant, "first answer"),
+            make_text_block(3, Role::User, "second question"),
+            make_visible_block(
+                4,
+                BlockPayload::TurnError {
+                    message: String::from("temporary outage"),
+                },
+            ),
+            make_turn_retry_block(5, 4)?,
+        ];
+        assert!(!simple_retry[4].frontend_visible);
+        let trailing = extract_trailing_user_prompt(&simple_retry)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        assert_eq!(trailing.latest_prompt, "second question");
+        assert!(!trailing.had_partial_assistant_output);
+        assert!(!should_use_resume_continuation(
+            &trailing,
+            &SessionSeed::ContinueNative,
+            Some(RecoverManagerTurnMode::Resume),
+        ));
+        assert_eq!(
+            build_turn_prompt_for_mode(
+                &simple_retry,
+                &trailing,
+                &SessionSeed::ContinueNative,
+                Some(RecoverManagerTurnMode::Resume),
+            ),
+            "second question"
+        );
+        let fresh_retry = build_turn_prompt_for_mode(
+            &simple_retry,
+            &trailing,
+            &SessionSeed::PriorTranscript,
+            Some(RecoverManagerTurnMode::Retry),
+        );
+        assert!(fresh_retry.contains("User:\nfirst question"));
+        assert!(fresh_retry.contains("Assistant:\nfirst answer"));
+        assert!(fresh_retry.ends_with("second question"));
+
+        let completed_then_next = vec![
+            make_text_block(1, Role::User, "first"),
+            make_visible_block(
+                2,
+                BlockPayload::TurnError {
+                    message: String::from("err"),
+                },
+            ),
+            make_turn_retry_block(3, 2)?,
+            make_text_block(4, Role::Assistant, "recovered"),
+            make_text_block(5, Role::User, "next turn"),
+        ];
+        let next_trailing = extract_trailing_user_prompt(&completed_then_next)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        assert_eq!(next_trailing.latest_prompt, "next turn");
+        assert!(!next_trailing.had_partial_assistant_output);
+        Ok(())
+    }
+
+    #[test]
+    fn turn_retry_uses_resume_continuation_after_partial_interrupted_output()
+    -> Result<(), PromptTestError> {
+        use beamshift_contracts::RecoverManagerTurnMode;
+        use beamshift_core::ledger::{BlockId, BlockPayload, Role, StatusKind};
+
+        use super::{
+            RESUME_CONTINUATION_PROMPT, SessionSeed, build_turn_prompt_for_mode,
+            extract_trailing_user_prompt, should_use_resume_continuation,
+        };
+
+        let partial_interrupted_retry = vec![
+            make_text_block(1, Role::User, "inspect repo"),
+            make_visible_block(
+                2,
+                BlockPayload::ToolCall {
+                    call_id: String::from("c-1"),
+                    name: String::from("read_file"),
+                    input: String::from("{}"),
+                    interactive: false,
+                },
+            ),
+            make_visible_block(
+                3,
+                BlockPayload::ToolError {
+                    call_id: String::from("c-1"),
+                    source_block_id: BlockId::new(2),
+                    message: String::from("cancelled"),
+                },
+            ),
+            make_visible_block(
+                4,
+                BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                },
+            ),
+            make_turn_retry_block(5, 4)?,
+        ];
+        let partial_trailing = extract_trailing_user_prompt(&partial_interrupted_retry)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        assert_eq!(partial_trailing.latest_prompt, "inspect repo");
+        assert!(partial_trailing.had_partial_assistant_output);
+        assert!(should_use_resume_continuation(
+            &partial_trailing,
+            &SessionSeed::ContinueNative,
+            Some(RecoverManagerTurnMode::Resume),
+        ));
+        assert_eq!(
+            build_turn_prompt_for_mode(
+                &partial_interrupted_retry,
+                &partial_trailing,
+                &SessionSeed::ContinueNative,
+                Some(RecoverManagerTurnMode::Resume),
+            ),
+            RESUME_CONTINUATION_PROMPT
+        );
+        assert_eq!(
+            build_turn_prompt_for_mode(
+                &partial_interrupted_retry,
+                &partial_trailing,
+                &SessionSeed::PriorTranscript,
+                Some(RecoverManagerTurnMode::Retry),
+            ),
+            "inspect repo"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn turn_retry_preserves_original_prompt_with_post_retry_or_post_interrupt_board_notification()
+    -> Result<(), PromptTestError> {
+        use beamshift_contracts::RecoverManagerTurnMode;
+        use beamshift_core::ledger::{BlockPayload, Role, StatusKind};
+
+        use super::{
+            RESUME_CONTINUATION_PROMPT, SessionSeed, build_turn_prompt_for_mode,
+            extract_trailing_user_prompt, should_use_resume_continuation,
+        };
+
+        let board_after_retry = vec![
+            make_text_block(1, Role::User, "prior request"),
+            make_text_block(2, Role::Assistant, "prior reply"),
+            make_text_block(3, Role::User, "fix login timeout"),
+            make_visible_block(
+                4,
+                BlockPayload::TurnError {
+                    message: String::from("502 bad gateway"),
+                },
+            ),
+            make_turn_retry_block(5, 4)?,
+            make_board_notification_block(
+                6,
+                10,
+                11,
+                1,
+                "### Board update\n- [#11] Task #7 commented",
+                1_765_831_358_000,
+            ),
+        ];
+        let trailing_after_retry = extract_trailing_user_prompt(&board_after_retry)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        assert_eq!(trailing_after_retry.split_idx, 2);
+        assert!(
+            trailing_after_retry
+                .latest_prompt
+                .contains("fix login timeout")
+        );
+        assert!(
+            trailing_after_retry
+                .latest_prompt
+                .contains("Task #7 commented")
+        );
+        let retry_prompt = build_turn_prompt_for_mode(
+            &board_after_retry,
+            &trailing_after_retry,
+            &SessionSeed::PriorTranscript,
+            Some(RecoverManagerTurnMode::Retry),
+        );
+        assert!(retry_prompt.contains("User:\nprior request"));
+        assert!(retry_prompt.contains("fix login timeout"));
+        assert!(retry_prompt.contains("Task #7 commented"));
+
+        let interrupted_then_board_then_retry = vec![
+            make_text_block(1, Role::User, "draft release checklist"),
+            make_text_block(2, Role::Assistant, "Starting checklist"),
+            make_visible_block(
+                3,
+                BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                },
+            ),
+            make_board_notification_block(
+                4,
+                11,
+                12,
+                1,
+                "### Board update\n- [#12] Milestone updated",
+                1_765_831_358_000,
+            ),
+            make_turn_retry_block(5, 3)?,
+        ];
+        let trailing_interrupted = extract_trailing_user_prompt(&interrupted_then_board_then_retry)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        assert_eq!(trailing_interrupted.split_idx, 0);
+        assert!(trailing_interrupted.had_partial_assistant_output);
+        assert!(
+            trailing_interrupted
+                .latest_prompt
+                .contains("draft release checklist")
+        );
+        assert!(
+            trailing_interrupted
+                .latest_prompt
+                .contains("Milestone updated")
+        );
+        assert!(should_use_resume_continuation(
+            &trailing_interrupted,
+            &SessionSeed::ContinueNative,
+            Some(RecoverManagerTurnMode::Resume),
+        ));
+        let resume_prompt = build_turn_prompt_for_mode(
+            &interrupted_then_board_then_retry,
+            &trailing_interrupted,
+            &SessionSeed::ContinueNative,
+            Some(RecoverManagerTurnMode::Resume),
+        );
+        assert!(resume_prompt.starts_with(RESUME_CONTINUATION_PROMPT));
+        assert!(resume_prompt.contains("Milestone updated"));
+        Ok(())
+    }
+
+    #[test]
+    fn resume_partial_output_check_is_scoped_to_latest_attempt_only() -> Result<(), PromptTestError>
+    {
+        use beamshift_contracts::RecoverManagerTurnMode;
+        use beamshift_core::ledger::{BlockPayload, Role};
+
+        use super::{
+            SessionSeed, build_turn_prompt_for_mode, extract_trailing_user_prompt,
+            should_use_resume_continuation,
+        };
+
+        let multi_attempt = vec![
+            make_text_block(1, Role::User, "audit metrics"),
+            make_text_block(2, Role::Assistant, "partial output from attempt 1"),
+            make_visible_block(
+                3,
+                BlockPayload::TurnError {
+                    message: String::from("attempt 1 failed"),
+                },
+            ),
+            make_turn_retry_block(4, 3)?,
+            make_visible_block(
+                5,
+                BlockPayload::TurnError {
+                    message: String::from("attempt 2 failed immediately"),
+                },
+            ),
+            make_turn_retry_block(6, 5)?,
+        ];
+        let trailing = extract_trailing_user_prompt(&multi_attempt)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        assert_eq!(trailing.latest_prompt, "audit metrics");
+        assert!(!trailing.had_partial_assistant_output);
+        assert!(!should_use_resume_continuation(
+            &trailing,
+            &SessionSeed::ContinueNative,
+            Some(RecoverManagerTurnMode::Resume),
+        ));
+        assert_eq!(
+            build_turn_prompt_for_mode(
+                &multi_attempt,
+                &trailing,
+                &SessionSeed::ContinueNative,
+                Some(RecoverManagerTurnMode::Resume),
+            ),
+            "audit metrics"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retry_fresh_session_surfaces_completed_tool_calls_from_failed_attempt()
+    -> Result<(), PromptTestError> {
+        use beamshift_contracts::RecoverManagerTurnMode;
+        use beamshift_core::ledger::{BlockId, BlockPayload, RenderVersion, Role};
+
+        use super::{SessionSeed, build_turn_prompt_for_mode, extract_trailing_user_prompt};
+
+        let blocks = vec![
+            make_text_block(1, Role::User, "create tracking task and spawn reviewer"),
+            make_visible_block(
+                2,
+                BlockPayload::ToolCall {
+                    call_id: String::from("c-1"),
+                    name: String::from("board_create_task"),
+                    input: String::from("{}"),
+                    interactive: false,
+                },
+            ),
+            make_visible_block(
+                3,
+                BlockPayload::ToolResult {
+                    call_id: String::from("c-1"),
+                    source_block_id: BlockId::new(2),
+                    content: String::from(r#"{"task_id":42}"#),
+                    render_version: RenderVersion::new(1),
+                },
+            ),
+            make_visible_block(
+                4,
+                BlockPayload::ToolCall {
+                    call_id: String::from("c-2"),
+                    name: String::from("subagent_spawn"),
+                    input: String::from("{}"),
+                    interactive: false,
+                },
+            ),
+            make_visible_block(
+                5,
+                BlockPayload::ToolError {
+                    call_id: String::from("c-2"),
+                    source_block_id: BlockId::new(4),
+                    message: String::from("interrupted"),
+                },
+            ),
+            make_visible_block(
+                6,
+                BlockPayload::TurnError {
+                    message: String::from("upstream timeout"),
+                },
+            ),
+            make_turn_retry_block(7, 6)?,
+        ];
+        let trailing =
+            extract_trailing_user_prompt(&blocks).ok_or(PromptTestError::MissingTrailingPrompt)?;
+        let fresh_retry = build_turn_prompt_for_mode(
+            &blocks,
+            &trailing,
+            &SessionSeed::PriorTranscript,
+            Some(RecoverManagerTurnMode::Retry),
+        );
+        assert!(fresh_retry.contains("board_create_task"));
+        assert!(!fresh_retry.contains("subagent_spawn"));
+        assert!(fresh_retry.contains("create tracking task and spawn reviewer"));
+
+        let handoff_retry = build_turn_prompt_for_mode(
+            &blocks,
+            &trailing,
+            &SessionSeed::HandoffSummary(String::from("Prior context summary")),
+            Some(RecoverManagerTurnMode::Retry),
+        );
+        assert!(handoff_retry.contains("Prior context summary"));
+        assert!(handoff_retry.contains("board_create_task"));
+        assert!(!handoff_retry.contains("subagent_spawn"));
+
+        let native_prompt =
+            build_turn_prompt_for_mode(&blocks, &trailing, &SessionSeed::ContinueNative, None);
+        assert_eq!(native_prompt, "create tracking task and spawn reviewer");
         Ok(())
     }
 }

@@ -4,13 +4,13 @@ use std::collections::HashSet;
 
 use beamshift_contracts::{
     ManagerBlockDto, ManagerRunStatusDto, ManagerStreamingTailDto, ManagerSubagentDetailResponse,
-    ManagerSubagentDto, ManagerSubagentStatus,
+    ManagerSubagentDto, ManagerSubagentStatus, RecoverManagerTurnMode,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api;
-use crate::manager::spine::{SpineCallbacks, SpineUiState};
+use crate::manager::spine::{BranchIntoDraftRequest, SpineCallbacks, SpineUiState};
 
 use super::find_subagent_by_id;
 
@@ -329,6 +329,8 @@ pub(super) fn derive_drawer_view_state(ctx: SubagentDrawerCtx) -> DrawerViewStat
     });
     let noop_edit = Callback::new(|_: (Option<i64>, String)| {});
     let noop_fork = Callback::new(|_: i64| {});
+    let noop_branch = Callback::new(|_: BranchIntoDraftRequest| {});
+    let noop_recover = Callback::new(|_: (i64, RecoverManagerTurnMode)| {});
     DrawerViewState {
         summary_subagent,
         child_subagents,
@@ -341,7 +343,8 @@ pub(super) fn derive_drawer_view_state(ctx: SubagentDrawerCtx) -> DrawerViewStat
         read_only_callbacks: SpineCallbacks {
             edit_fork: noop_edit,
             rerun_fork: noop_fork,
-            new_thread_fork: noop_fork,
+            branch_into_draft: noop_branch,
+            recover_turn: noop_recover,
             open_task: ctx.on_open_task,
         },
     }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod recover;
 mod transfer;
 
 use std::error::Error;
@@ -35,6 +36,8 @@ use tokio::sync::Mutex;
 use tokio::task;
 use tracing::{error, warn};
 
+use recover::derive_conversation_recovery;
+pub use recover::recover_routes;
 pub use transfer::transfer_conversation;
 use transfer::{restage_demoted_messages, rollback_failed_fork};
 
@@ -106,6 +109,14 @@ pub enum ManagerApiError {
     ConversationBusy {
         id: i64,
     },
+    TurnAlreadyRunning {
+        id: i64,
+    },
+    TurnNotRecoverable {
+        id: i64,
+    },
+    RecoveryTargetChanged,
+    ResumeUnavailable,
     QueueFull,
     QueuedNotWaiting {
         block_id: i64,
@@ -256,6 +267,10 @@ impl ManagerApiError {
             }
             Self::UnsettledForkPrefix { .. } => (StatusCode::CONFLICT, "unsettled_fork_prefix"),
             Self::ConversationBusy { .. } => (StatusCode::CONFLICT, "conversation_busy"),
+            Self::TurnAlreadyRunning { .. } => (StatusCode::CONFLICT, "turn_already_running"),
+            Self::TurnNotRecoverable { .. } => (StatusCode::CONFLICT, "turn_not_recoverable"),
+            Self::RecoveryTargetChanged => (StatusCode::CONFLICT, "recovery_target_changed"),
+            Self::ResumeUnavailable => (StatusCode::CONFLICT, "resume_unavailable"),
             Self::QueueFull => (StatusCode::CONFLICT, "queue_full"),
             Self::QueuedNotWaiting { .. } => (StatusCode::CONFLICT, "queued_not_waiting"),
             Self::Conflict => (StatusCode::CONFLICT, "conversation_conflict"),
@@ -311,6 +326,18 @@ impl ManagerApiError {
             Self::ConversationBusy { id } => format!(
                 "Conversation {id} has an active turn or queued messages. Stop or wait for it to finish before forking."
             ),
+            Self::TurnAlreadyRunning { id } => {
+                format!("Conversation {id} already has a turn running.")
+            }
+            Self::TurnNotRecoverable { id } => format!(
+                "Conversation {id} has no failed, interrupted, or unanswered turn to recover."
+            ),
+            Self::RecoveryTargetChanged => {
+                String::from("Conversation state changed; refresh before retrying.")
+            }
+            Self::ResumeUnavailable => {
+                String::from("No live session is available to resume; use Retry instead.")
+            }
             Self::QueueFull => {
                 format!("At most {MAX_QUEUED_MESSAGES} messages can wait in the queue.")
             }
@@ -430,6 +457,7 @@ struct ActiveConversationPayload {
     has_background_work: bool,
     run_status: Option<beamshift_contracts::ManagerRunStatusDto>,
     subagents: Vec<beamshift_contracts::ManagerSubagentDto>,
+    recovery: Option<beamshift_contracts::ManagerTurnRecoveryDto>,
 }
 
 fn load_active_conversation_payload(
@@ -453,6 +481,8 @@ fn load_active_conversation_payload(
         None
     };
     let settings = active_conversation_config(&raw_blocks).map(config_to_dto);
+    let recovery =
+        derive_conversation_recovery(store, conv, &raw_blocks, settings.as_ref(), is_running)?;
     let queued = queued_state(conv, &raw_blocks);
     let queued_messages = queued.records().iter().map(queued_record_to_dto).collect();
     let queued_parked_by_stop = queued.is_parked_by_stop();
@@ -482,6 +512,7 @@ fn load_active_conversation_payload(
         has_background_work,
         run_status,
         subagents,
+        recovery,
     })
 }
 
@@ -554,6 +585,7 @@ pub(crate) async fn load_conversation_response(
             has_background_work: payload.has_background_work,
             run_status: payload.run_status,
             subagents: payload.subagents,
+            recovery: payload.recovery,
         })
     })
     .await

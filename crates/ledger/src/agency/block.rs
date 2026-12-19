@@ -22,7 +22,8 @@ impl Agency for Block {
             | BlockPayload::ToolError { .. }
             | BlockPayload::ScheduledWake { .. }
             | BlockPayload::BoardNotification { .. }
-            | BlockPayload::SubagentNotification { .. } => Some(Awaiting::Model),
+            | BlockPayload::SubagentNotification { .. }
+            | BlockPayload::TurnRetry { .. } => Some(Awaiting::Model),
             BlockPayload::Text {
                 role: Role::Assistant,
                 ..
@@ -53,7 +54,6 @@ impl Agency for Block {
             | BlockPayload::Status {
                 kind: StatusKind::Compacted { .. },
             }
-            | BlockPayload::TurnRetry { .. }
             | BlockPayload::ConversationConfig { .. } => None,
         }
     }
@@ -74,7 +74,6 @@ impl Agency for Block {
                 | BlockPayload::Status {
                     kind: StatusKind::Compacted { .. },
                 }
-                | BlockPayload::TurnRetry { .. }
                 | BlockPayload::ConversationConfig { .. }
         )
     }
@@ -707,5 +706,138 @@ mod tests {
             }
         );
         assert!(!stopped_plan.fires_model_turn());
+    }
+
+    #[test]
+    fn turn_retry_triggers_model_turn_after_error_and_partial_reply() {
+        use crate::agency::turn_error::{RecoverableTail, recoverable_tail};
+
+        let after_error = vec![
+            make_block(
+                1,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("fix bug"),
+                    queued_from: None,
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("partial reply"),
+                    queued_from: None,
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::TurnError {
+                    message: String::from("upstream timeout"),
+                },
+            ),
+        ];
+        let error_conv = make_conversation(3);
+        assert_eq!(
+            recoverable_tail(&error_conv, &after_error),
+            Some(RecoverableTail::TurnError {
+                block_id: BlockId::new(3),
+            })
+        );
+        assert!(!ratchet::evaluate(&error_conv, &after_error).fires_model_turn());
+
+        let mut retried = after_error;
+        retried.push(make_block(
+            4,
+            BlockPayload::TurnRetry {
+                for_error_block_id: BlockId::new(3),
+            },
+        ));
+        let retry_conv = make_conversation(4);
+        assert!(!retried[3].frontier_transparent());
+        assert_eq!(retried[3].awaiting(&retried), Some(Awaiting::Model));
+        assert!(ratchet::evaluate(&retry_conv, &retried).fires_model_turn());
+        assert!(!send_admissible(&retry_conv, &retried));
+        assert_eq!(
+            recoverable_tail(&retry_conv, &retried),
+            Some(RecoverableTail::UnansweredTrigger {
+                block_id: BlockId::new(4),
+            })
+        );
+
+        let mut completed = retried;
+        completed.push(make_block(
+            5,
+            BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("fixed"),
+                queued_from: None,
+            },
+        ));
+        let done_conv = make_conversation(5);
+        assert_eq!(recoverable_tail(&done_conv, &completed), None);
+        assert!(!ratchet::evaluate(&done_conv, &completed).fires_model_turn());
+        assert!(send_admissible(&done_conv, &completed));
+    }
+
+    #[test]
+    fn turn_retry_resumes_interrupt_and_detects_unanswered_turn() {
+        use crate::agency::turn_error::{RecoverableTail, recoverable_tail};
+
+        let interrupted = vec![
+            make_block(
+                1,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("run check"),
+                    queued_from: None,
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                },
+            ),
+        ];
+        let interrupted_conv = make_conversation(2);
+        assert_eq!(
+            recoverable_tail(&interrupted_conv, &interrupted),
+            Some(RecoverableTail::Interrupted {
+                block_id: BlockId::new(2),
+            })
+        );
+        let mut resumed_interrupt = interrupted;
+        resumed_interrupt.push(make_block(
+            3,
+            BlockPayload::TurnRetry {
+                for_error_block_id: BlockId::new(2),
+            },
+        ));
+        let resumed_conv = make_conversation(3);
+        assert_eq!(unresumed_interrupt(&resumed_conv, &resumed_interrupt), None);
+        assert!(!queued_state(&resumed_conv, &resumed_interrupt).is_parked_by_stop());
+        assert!(ratchet::evaluate(&resumed_conv, &resumed_interrupt).fires_model_turn());
+        assert_eq!(
+            recoverable_tail(&resumed_conv, &resumed_interrupt),
+            Some(RecoverableTail::UnansweredTrigger {
+                block_id: BlockId::new(3),
+            })
+        );
+
+        let unanswered = vec![make_block(
+            1,
+            BlockPayload::Text {
+                role: Role::User,
+                content: String::from("stranded branch"),
+                queued_from: None,
+            },
+        )];
+        let unanswered_conv = make_conversation(1);
+        assert_eq!(
+            recoverable_tail(&unanswered_conv, &unanswered),
+            Some(RecoverableTail::UnansweredTrigger {
+                block_id: BlockId::new(1),
+            })
+        );
     }
 }

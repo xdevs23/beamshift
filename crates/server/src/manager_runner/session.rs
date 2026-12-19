@@ -32,6 +32,12 @@ pub(super) struct PreparedPeerSession {
     pub(super) commit_session_id: Option<HarnessSessionId>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct PeerSessionOptions {
+    pub(super) copied_fork_session: bool,
+    pub(super) force_fresh_retry: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct HandoffSource<'a> {
     harness: &'a HarnessId,
@@ -55,6 +61,7 @@ pub(super) fn plan_peer_session_start<'a>(
     config: &ResolvedTurnConfig,
     fork_support: ForkSupport,
     copied_fork_session: bool,
+    force_fresh_retry: bool,
 ) -> PeerSessionPlan<'a> {
     if let Some(prev_session) = &ctx.existing_session
         && let Some(prev_sid) = &prev_session.harness_session_id
@@ -64,6 +71,12 @@ pub(super) fn plan_peer_session_start<'a>(
             harness: &prev_session.harness,
             session_id: prev_sid,
         });
+    }
+
+    if force_fresh_retry {
+        return PeerSessionPlan::Fresh {
+            seed: SessionSeed::PriorTranscript,
+        };
     }
 
     if ctx.existing_harness_session_id().is_none() && ctx.conversation.parent_id.is_some() {
@@ -116,11 +129,20 @@ impl ManagerRunner {
         turn_id: &TurnId,
         config: &ResolvedTurnConfig,
         lease: &ManagerVmLease,
-        copied_fork_session: bool,
+        options: PeerSessionOptions,
         turn_cancel: &CancellationToken,
     ) -> Result<PreparedPeerSession, ManagerRunnerError> {
         let conv_id = ctx.conversation.id;
-        {
+        if options.force_fresh_retry {
+            let cached_same_harness = lock_unpoison(&self.peer_sessions)
+                .get(&lease.peer_id)
+                .is_some_and(|started| {
+                    started.conv_id == conv_id && started.harness == config.harness
+                });
+            if cached_same_harness {
+                self.abort_cancelled_peer_session(lease.peer_id);
+            }
+        } else {
             let guard = lock_unpoison(&self.peer_sessions);
             if let Some(started) = guard.get(&lease.peer_id)
                 && started.conv_id == conv_id
@@ -158,7 +180,13 @@ impl ManagerRunner {
         };
 
         let fork_support = self.harnesses.fork_support(&config.harness);
-        match plan_peer_session_start(ctx, config, fork_support, copied_fork_session) {
+        match plan_peer_session_start(
+            ctx,
+            config,
+            fork_support,
+            options.copied_fork_session,
+            options.force_fresh_retry,
+        ) {
             PeerSessionPlan::SwitchHarness(source) => {
                 let from_harness = source.harness.clone();
                 let seed = self
@@ -642,7 +670,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
 
-    use super::{PeerSessionPlan, native_fork_source, plan_peer_session_start};
+    use super::{PeerSessionOptions, PeerSessionPlan, native_fork_source, plan_peer_session_start};
     use crate::agentd_bridge::{AgentdBroker, handle_agentd_ws};
     use crate::bus::ChangeHub;
     use crate::guest_credentials::GuestCredentials;
@@ -1109,7 +1137,14 @@ mod tests {
 
         let prepared = fixture
             .runner
-            .ensure_peer_session(&ctx, &turn_id, &config, &lease, false, &cancel)
+            .ensure_peer_session(
+                &ctx,
+                &turn_id,
+                &config,
+                &lease,
+                PeerSessionOptions::default(),
+                &cancel,
+            )
             .await?;
         peer_task.await??;
 
@@ -1151,7 +1186,7 @@ mod tests {
                 &TurnId::new(String::from("turn-handoff-empty")),
                 &config,
                 &fallback_lease,
-                false,
+                PeerSessionOptions::default(),
                 &cancel,
             )
             .await?;
@@ -1338,13 +1373,13 @@ mod tests {
             None
         );
         assert_eq!(
-            plan_peer_session_start(&ctx, &config, ForkSupport::Unsupported, false),
+            plan_peer_session_start(&ctx, &config, ForkSupport::Unsupported, false, false),
             PeerSessionPlan::Fresh {
                 seed: SessionSeed::PriorTranscript,
             }
         );
         assert_eq!(
-            plan_peer_session_start(&ctx, &config, ForkSupport::Unsupported, true),
+            plan_peer_session_start(&ctx, &config, ForkSupport::Unsupported, true, false),
             PeerSessionPlan::Fresh {
                 seed: SessionSeed::PriorTranscript,
             }
@@ -1363,7 +1398,7 @@ mod tests {
             None
         );
         assert_eq!(
-            plan_peer_session_start(&ctx, &mismatched_config, session_no_copy, false),
+            plan_peer_session_start(&ctx, &mismatched_config, session_no_copy, false, false),
             PeerSessionPlan::Forked { fork_source: None }
         );
         Ok(())
@@ -1390,13 +1425,13 @@ mod tests {
             Some(&parent_sid)
         );
         assert_eq!(
-            plan_peer_session_start(&ctx, &config, entry_copy, true),
+            plan_peer_session_start(&ctx, &config, entry_copy, true, false),
             PeerSessionPlan::Forked {
                 fork_source: Some(&parent_sid),
             }
         );
         assert_eq!(
-            plan_peer_session_start(&ctx, &config, entry_copy, false),
+            plan_peer_session_start(&ctx, &config, entry_copy, false, false),
             PeerSessionPlan::Forked { fork_source: None }
         );
 
@@ -1404,10 +1439,70 @@ mod tests {
             session_dir_copy: false,
         };
         assert_eq!(
-            plan_peer_session_start(&ctx, &config, session_no_copy, false),
+            plan_peer_session_start(&ctx, &config, session_no_copy, false, false),
             PeerSessionPlan::Forked {
                 fork_source: Some(&parent_sid),
             }
+        );
+        assert_eq!(
+            plan_peer_session_start(&ctx, &config, session_no_copy, false, true),
+            PeerSessionPlan::Fresh {
+                seed: SessionSeed::PriorTranscript,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plan_peer_session_start_forces_fresh_session_on_retry_and_resumes_on_resume()
+    -> Result<(), SessionTestError> {
+        let harness = HarnessId::parse("pi")?;
+        let other_harness = HarnessId::parse("cc")?;
+        let existing_sid = HarnessSessionId::new(String::from("live-session-9"));
+        let mut ctx = forked_turn_context(&harness, &other_harness, &existing_sid);
+        ctx.conversation.parent_id = None;
+        ctx.conversation.inherited_block_count = 0;
+        ctx.existing_session = Some(ManagerSessionRecord {
+            conversation_id: ctx.conversation.id,
+            harness: harness.clone(),
+            harness_session_id: Some(existing_sid.clone()),
+            vm_id: None,
+            updated_at: 10,
+        });
+        let config = ResolvedTurnConfig {
+            harness,
+            model: String::from("test-model"),
+            effort: ReasoningEffortLevel::Medium,
+        };
+
+        assert_eq!(
+            plan_peer_session_start(&ctx, &config, ForkSupport::Unsupported, false, false),
+            PeerSessionPlan::Resume(&existing_sid)
+        );
+        assert_eq!(
+            plan_peer_session_start(&ctx, &config, ForkSupport::Unsupported, false, true),
+            PeerSessionPlan::Fresh {
+                seed: SessionSeed::PriorTranscript,
+            }
+        );
+
+        let switched_config = ResolvedTurnConfig {
+            harness: other_harness,
+            model: String::from("other-model"),
+            effort: ReasoningEffortLevel::Medium,
+        };
+        assert_eq!(
+            plan_peer_session_start(
+                &ctx,
+                &switched_config,
+                ForkSupport::Unsupported,
+                false,
+                true
+            ),
+            PeerSessionPlan::SwitchHarness(super::HandoffSource {
+                harness: &config.harness,
+                session_id: &existing_sid,
+            })
         );
         Ok(())
     }

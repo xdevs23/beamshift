@@ -3,10 +3,11 @@
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    AttachmentBlockDto, HarnessId, ManagerApprovalDecisionKind, ManagerBlockDto,
-    ManagerBlockPayloadDto, ManagerCompactionReason, ManagerRole, ManagerRunStatusDto,
-    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentStatus,
-    ManagerToolCategory, ManagerToolKind, first_non_empty_line,
+    AttachmentBlockDto, ForkManagerContinuationKind, HarnessId, ManagerApprovalDecisionKind,
+    ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason, ManagerRecoveryTargetKind,
+    ManagerRole, ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind,
+    ManagerStreamingTailDto, ManagerSubagentStatus, ManagerToolCategory, ManagerToolKind,
+    ManagerTurnRecoveryDto, RecoverManagerTurnMode, first_non_empty_line,
 };
 use leptos::html::Textarea;
 use leptos::prelude::*;
@@ -20,7 +21,8 @@ use crate::clipboard::write_text_to_clipboard;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconArrowRight, IconBell, IconBrain, IconCheck, IconChevronRight, IconClock,
-    IconCopy, IconGitFork, IconLayers, IconMessageSquare, IconPencil, IconShield, IconStop,
+    IconCopy, IconGitFork, IconLayers, IconLoaderCircle, IconMessageSquare, IconPencil, IconPlay,
+    IconRefreshCw, IconShield, IconStop,
 };
 use crate::manager::COPY_FEEDBACK_MS;
 use crate::manager::attachments::manager_conversation_attachments_base_url;
@@ -64,12 +66,208 @@ impl SpineUiState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchIntoDraftRequest {
+    pub prev_block_id: Option<i64>,
+    pub content: String,
+    pub dropped_attachments: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BranchIntoDraftAvailability {
+    pub show_option: bool,
+    pub drops_attachments: bool,
+}
+
+pub(crate) const fn branch_into_draft_availability(
+    has_text: bool,
+    has_attachments: bool,
+) -> BranchIntoDraftAvailability {
+    BranchIntoDraftAvailability {
+        show_option: has_text,
+        drops_attachments: has_text && has_attachments,
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct SpineCallbacks {
     pub edit_fork: Callback<(Option<i64>, String)>,
     pub rerun_fork: Callback<i64>,
-    pub new_thread_fork: Callback<i64>,
+    pub branch_into_draft: Callback<BranchIntoDraftRequest>,
+    pub recover_turn: Callback<(i64, RecoverManagerTurnMode)>,
     pub open_task: Callback<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ForkMenuOption {
+    pub label: &'static str,
+    pub description: &'static str,
+}
+
+pub(crate) const FORK_RERUN_OPTION: ForkMenuOption = ForkMenuOption {
+    label: "Branch & rerun from here",
+    description: "Copies history up to here and runs a fresh reply immediately",
+};
+
+pub(crate) const FORK_BRANCH_DRAFT_OPTION: ForkMenuOption = ForkMenuOption {
+    label: "Branch into draft",
+    description: "Opens a new branch with this message in the composer to edit and send",
+};
+
+pub(crate) const fn build_rerun_fork_kind(block_id: i64) -> ForkManagerContinuationKind {
+    ForkManagerContinuationKind::Rerun {
+        up_to_block_id: block_id,
+    }
+}
+
+pub(crate) const fn build_branch_into_draft_kind(
+    prev_block_id: Option<i64>,
+) -> ForkManagerContinuationKind {
+    ForkManagerContinuationKind::NewThread {
+        up_to_block_id: prev_block_id,
+        content: None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecoveryActionState {
+    pub target_block_id: i64,
+    pub can_resume: bool,
+    pub in_flight_mode: Option<RecoverManagerTurnMode>,
+}
+
+impl RecoveryActionState {
+    pub(crate) const fn is_disabled(self) -> bool {
+        self.in_flight_mode.is_some()
+    }
+
+    pub(crate) const fn preferred_run_turn_mode(self) -> RecoverManagerTurnMode {
+        if self.can_resume {
+            RecoverManagerTurnMode::Resume
+        } else {
+            RecoverManagerTurnMode::Retry
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SpineRecoveryCtx {
+    recovery: Option<Memo<Option<ManagerTurnRecoveryDto>>>,
+    recovering_mode: Option<Memo<Option<RecoverManagerTurnMode>>>,
+    active_working: Memo<bool>,
+    on_recover: Callback<(i64, RecoverManagerTurnMode)>,
+    read_only: bool,
+}
+
+impl SpineRecoveryCtx {
+    fn error_action(self, block_id: i64) -> Option<RecoveryActionState> {
+        error_recovery_action_state(
+            block_id,
+            self.recovery.and_then(|signal| signal.get()),
+            self.active_working.get(),
+            self.recovering_mode.and_then(|signal| signal.get()),
+            self.read_only,
+        )
+    }
+
+    fn unanswered_turn_action(self, block_id: i64) -> Option<RecoveryActionState> {
+        unanswered_turn_action_state(
+            block_id,
+            self.recovery.and_then(|signal| signal.get()),
+            self.active_working.get(),
+            self.recovering_mode.and_then(|signal| signal.get()),
+            self.read_only,
+        )
+    }
+
+    fn trailing_fallback_action(self, turns: &[TurnItem]) -> Option<RecoveryActionState> {
+        trailing_fallback_recovery_action(
+            turns,
+            self.recovery.and_then(|signal| signal.get()),
+            self.active_working.get(),
+            self.recovering_mode.and_then(|signal| signal.get()),
+            self.read_only,
+        )
+    }
+}
+
+fn error_recovery_action_state(
+    block_id: i64,
+    recovery: Option<ManagerTurnRecoveryDto>,
+    active_working: bool,
+    recovering_mode: Option<RecoverManagerTurnMode>,
+    read_only: bool,
+) -> Option<RecoveryActionState> {
+    if read_only || active_working {
+        return None;
+    }
+    let target = recovery?;
+    if target.target_block_id != block_id
+        || !matches!(
+            target.kind,
+            ManagerRecoveryTargetKind::TurnError | ManagerRecoveryTargetKind::Interrupted
+        )
+    {
+        return None;
+    }
+    Some(RecoveryActionState {
+        target_block_id: target.target_block_id,
+        can_resume: target.can_resume,
+        in_flight_mode: recovering_mode,
+    })
+}
+
+fn unanswered_turn_action_state(
+    block_id: i64,
+    recovery: Option<ManagerTurnRecoveryDto>,
+    active_working: bool,
+    recovering_mode: Option<RecoverManagerTurnMode>,
+    read_only: bool,
+) -> Option<RecoveryActionState> {
+    if read_only || active_working {
+        return None;
+    }
+    let target = recovery?;
+    if target.target_block_id != block_id
+        || target.kind != ManagerRecoveryTargetKind::UnansweredTurn
+    {
+        return None;
+    }
+    Some(RecoveryActionState {
+        target_block_id: target.target_block_id,
+        can_resume: target.can_resume,
+        in_flight_mode: recovering_mode,
+    })
+}
+
+fn trailing_fallback_recovery_action(
+    turns: &[TurnItem],
+    recovery: Option<ManagerTurnRecoveryDto>,
+    active_working: bool,
+    recovering_mode: Option<RecoverManagerTurnMode>,
+    read_only: bool,
+) -> Option<RecoveryActionState> {
+    if read_only || active_working {
+        return None;
+    }
+    let target = recovery?;
+    if target.kind != ManagerRecoveryTargetKind::UnansweredTurn {
+        return None;
+    }
+    let matched_user_bubble = turns.iter().any(|turn| {
+        matches!(
+            turn,
+            TurnItem::User { block_id, .. } if *block_id == target.target_block_id
+        )
+    });
+    if matched_user_bubble {
+        return None;
+    }
+    Some(RecoveryActionState {
+        target_block_id: target.target_block_id,
+        can_resume: target.can_resume,
+        in_flight_mode: recovering_mode,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +276,7 @@ enum TurnItem {
         key: String,
         block_id: i64,
         prev_block_id: Option<i64>,
+        branch_prev_block_id: Option<i64>,
         content: String,
         attachments: Vec<AttachmentBlockDto>,
         has_text: bool,
@@ -163,9 +362,11 @@ enum SpineNode {
         decision: Option<ApprovalOutcome>,
     },
     Stopped {
+        block_id: i64,
         detail: Option<String>,
     },
     TurnError {
+        block_id: i64,
         message: String,
     },
 }
@@ -189,9 +390,18 @@ pub fn ManagerThreadView(
     conversation_id: Memo<Option<i64>>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
+    #[prop(optional)] recovery: Option<Memo<Option<ManagerTurnRecoveryDto>>>,
+    #[prop(optional)] recovering_mode: Option<Memo<Option<RecoverManagerTurnMode>>>,
     #[prop(optional)] subagents: Option<SubagentSpineContext>,
     #[prop(default = false)] read_only: bool,
 ) -> impl IntoView {
+    let recovery_ctx = SpineRecoveryCtx {
+        recovery,
+        recovering_mode,
+        active_working,
+        on_recover: callbacks.recover_turn,
+        read_only,
+    };
     let attachment_base_url = Memo::new(move |_| {
         let pid = project_id.get();
         let cid = conversation_id.get()?;
@@ -235,6 +445,7 @@ pub fn ManagerThreadView(
                     attachment_base_url=attachment_base_url
                     ui=ui
                     callbacks=callbacks
+                    recovery_ctx=recovery_ctx
                     subagents=subagents
                     read_only=read_only
                 />
@@ -274,7 +485,52 @@ pub fn ManagerThreadView(
                     />
                 </div>
             </Show>
+            <TrailingFallbackRecoveryRow turns=turns recovery_ctx=recovery_ctx />
         </div>
+    }
+}
+
+#[component]
+fn TrailingFallbackRecoveryRow(
+    turns: Memo<Vec<TurnItem>>,
+    recovery_ctx: SpineRecoveryCtx,
+) -> impl IntoView {
+    let fallback_action =
+        Memo::new(move |_| turns.with(|list| recovery_ctx.trailing_fallback_action(list)));
+
+    view! {
+        {move || {
+            fallback_action.get().map(|action| {
+                let mode = action.preferred_run_turn_mode();
+                let target_block_id = action.target_block_id;
+                let disabled = action.is_disabled();
+                let spinning = action.in_flight_mode.is_some();
+                view! {
+                    <div class="w-full flex items-center justify-end gap-2 min-w-0">
+                        <span class="text-[12px] text-text-muted">
+                            "Pending turn not started"
+                        </span>
+                        <button
+                            type="button"
+                            disabled=disabled
+                            title="Run the pending turn"
+                            class="h-7 px-2.5 rounded-[8px] inline-flex items-center gap-1.5 text-[12px] font-medium bg-surface text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] hover:bg-hover cursor-pointer disabled:opacity-55 disabled:cursor-default transition-colors"
+                            on:click=move |event| {
+                                event.stop_propagation();
+                                recovery_ctx.on_recover.run((target_block_id, mode));
+                            }
+                        >
+                            {if spinning {
+                                view! { <IconLoaderCircle class="!w-3 h-3 motion-safe:animate-spin flex-none" /> }.into_any()
+                            } else {
+                                view! { <IconPlay class="!w-3 h-3 flex-none" /> }.into_any()
+                            }}
+                            <span>"Run turn"</span>
+                        </button>
+                    </div>
+                }
+            })
+        }}
     }
 }
 
@@ -386,6 +642,7 @@ fn KeyedTurnSlot(
     attachment_base_url: Memo<Option<String>>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
+    recovery_ctx: SpineRecoveryCtx,
     subagents: Option<SubagentSpineContext>,
     read_only: bool,
 ) -> impl IntoView {
@@ -414,6 +671,7 @@ fn KeyedTurnSlot(
                 TurnItem::User {
                     block_id,
                     prev_block_id,
+                    branch_prev_block_id,
                     content,
                     attachments,
                     ..
@@ -421,6 +679,7 @@ fn KeyedTurnSlot(
                     <UserMessageItem
                         block_id=block_id
                         prev_block_id=prev_block_id
+                        branch_prev_block_id=branch_prev_block_id
                         content=content
                         attachments=attachments
                         project_id=project_id
@@ -428,6 +687,7 @@ fn KeyedTurnSlot(
                         attachment_base_url=attachment_base_url
                         ui=ui
                         callbacks=callbacks
+                        recovery_ctx=recovery_ctx
                         read_only=read_only
                     />
                 }
@@ -447,6 +707,7 @@ fn KeyedTurnSlot(
                         project_id=project_id
                         project_root=project_root
                         ui=ui
+                        recovery_ctx=recovery_ctx
                         on_open_task=callbacks.open_task
                         subagents=subagents
                     />
@@ -988,6 +1249,7 @@ where
 fn UserMessageItem(
     block_id: i64,
     prev_block_id: Option<i64>,
+    branch_prev_block_id: Option<i64>,
     content: String,
     attachments: Vec<AttachmentBlockDto>,
     project_id: Memo<String>,
@@ -995,6 +1257,7 @@ fn UserMessageItem(
     attachment_base_url: Memo<Option<String>>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
+    recovery_ctx: SpineRecoveryCtx,
     read_only: bool,
 ) -> impl IntoView {
     let original = StoredValue::new(content);
@@ -1015,6 +1278,7 @@ fn UserMessageItem(
                     view! {
                         <UserBubbleDisplay
                             block_id=block_id
+                            branch_prev_block_id=branch_prev_block_id
                             original=original
                             attachments=stored_attachments
                             project_id=project_id
@@ -1023,6 +1287,7 @@ fn UserMessageItem(
                             fork_open=fork_open
                             ui=ui
                             callbacks=callbacks
+                            recovery_ctx=recovery_ctx
                             read_only=read_only
                         />
                     }
@@ -1042,6 +1307,7 @@ fn UserMessageItem(
 #[component]
 fn UserBubbleDisplay(
     block_id: i64,
+    branch_prev_block_id: Option<i64>,
     original: StoredValue<String>,
     attachments: StoredValue<Vec<AttachmentBlockDto>>,
     project_id: Memo<String>,
@@ -1050,11 +1316,13 @@ fn UserBubbleDisplay(
     fork_open: Memo<bool>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
+    recovery_ctx: SpineRecoveryCtx,
     read_only: bool,
 ) -> impl IntoView {
     let attachment_list = attachments.get_value();
     let has_attachments = !attachment_list.is_empty();
     let has_text = original.with_value(|raw| !raw.trim().is_empty());
+    let run_turn_action = Memo::new(move |_| recovery_ctx.unanswered_turn_action(block_id));
 
     view! {
         {has_attachments.then(|| view! {
@@ -1085,14 +1353,45 @@ fn UserBubbleDisplay(
         })}
         {(!read_only).then(|| {
             view! {
-                <UserBubbleActions
-                    block_id=block_id
-                    original=original
-                    has_text=has_text
-                    fork_open=fork_open
-                    ui=ui
-                    callbacks=callbacks
-                />
+                <div class="flex items-center gap-1.5">
+                    {move || {
+                        run_turn_action.get().map(|action| {
+                            let mode = action.preferred_run_turn_mode();
+                            let target_block_id = action.target_block_id;
+                            let disabled = action.is_disabled();
+                            let spinning = action.in_flight_mode.is_some();
+                            view! {
+                                <button
+                                    type="button"
+                                    disabled=disabled
+                                    title="Send this unanswered message to the Project Manager"
+                                    class="h-7 px-2.5 rounded-[8px] inline-flex items-center gap-1.5 text-[12px] font-medium bg-surface text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] hover:bg-hover cursor-pointer disabled:opacity-55 disabled:cursor-default transition-colors"
+                                    on:click=move |event| {
+                                        event.stop_propagation();
+                                        recovery_ctx.on_recover.run((target_block_id, mode));
+                                    }
+                                >
+                                    {if spinning {
+                                        view! { <IconLoaderCircle class="!w-3 h-3 motion-safe:animate-spin flex-none" /> }.into_any()
+                                    } else {
+                                        view! { <IconPlay class="!w-3 h-3 flex-none" /> }.into_any()
+                                    }}
+                                    <span>"Run turn"</span>
+                                </button>
+                            }
+                        })
+                    }}
+                    <UserBubbleActions
+                        block_id=block_id
+                        branch_prev_block_id=branch_prev_block_id
+                        original=original
+                        has_text=has_text
+                        has_attachments=has_attachments
+                        fork_open=fork_open
+                        ui=ui
+                        callbacks=callbacks
+                    />
+                </div>
             }
         })}
     }
@@ -1101,12 +1400,15 @@ fn UserBubbleDisplay(
 #[component]
 fn UserBubbleActions(
     block_id: i64,
+    branch_prev_block_id: Option<i64>,
     original: StoredValue<String>,
     has_text: bool,
+    has_attachments: bool,
     fork_open: Memo<bool>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
 ) -> impl IntoView {
+    let draft_availability = branch_into_draft_availability(has_text, has_attachments);
     let acts_cls = move || {
         if fork_open.get() {
             "relative flex items-center gap-0.5 opacity-100 transition-opacity"
@@ -1153,34 +1455,56 @@ fn UserBubbleActions(
             <Show when=move || fork_open.get()>
                 <div
                     class=format!(
-                        "{POP_SHEET} absolute right-0 top-[calc(100%+4px)] min-w-[208px] p-1 z-[60] flex flex-col gap-0.5"
+                        "{POP_SHEET} absolute right-0 top-[calc(100%+4px)] w-[272px] p-1 z-[60] flex flex-col gap-0.5"
                     )
                     role="menu"
                 >
                     <button
                         type="button"
                         role="menuitem"
-                        class="w-full min-h-8 px-2.5 rounded-[8px] flex items-center gap-2 text-left text-[13px] text-text hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
+                        title=FORK_RERUN_OPTION.description
+                        class="w-full px-2.5 py-2 rounded-[8px] flex items-start gap-2.5 text-left text-text hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
                         on:click=move |_| {
                             ui.fork_menu_block.set(None);
                             callbacks.rerun_fork.run(block_id);
                         }
                     >
-                        <IconGitFork class="!w-3.5 !h-3.5 text-text-muted flex-none" />
-                        <span>"Duplicate thread"</span>
+                        <IconGitFork class="!w-3.5 !h-3.5 mt-0.5 text-text-muted flex-none" />
+                        <span class="flex flex-col gap-0.5 min-w-0">
+                            <span class="text-[13px] font-medium leading-[1.3]">
+                                {FORK_RERUN_OPTION.label}
+                            </span>
+                            <span class="text-[11.5px] leading-[1.35] text-text-muted">
+                                {FORK_RERUN_OPTION.description}
+                            </span>
+                        </span>
                     </button>
-                    <button
-                        type="button"
-                        role="menuitem"
-                        class="w-full min-h-8 px-2.5 rounded-[8px] flex items-center gap-2 text-left text-[13px] text-text hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
-                        on:click=move |_| {
-                            ui.fork_menu_block.set(None);
-                            callbacks.new_thread_fork.run(block_id);
-                        }
-                    >
-                        <IconMessageSquare class="!w-3.5 !h-3.5 text-text-muted flex-none" />
-                        <span>"New thread from here"</span>
-                    </button>
+                    {draft_availability.show_option.then(|| view! {
+                        <button
+                            type="button"
+                            role="menuitem"
+                            title=FORK_BRANCH_DRAFT_OPTION.description
+                            class="w-full px-2.5 py-2 rounded-[8px] flex items-start gap-2.5 text-left text-text hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
+                            on:click=move |_| {
+                                ui.fork_menu_block.set(None);
+                                callbacks.branch_into_draft.run(BranchIntoDraftRequest {
+                                    prev_block_id: branch_prev_block_id,
+                                    content: original.get_value(),
+                                    dropped_attachments: draft_availability.drops_attachments,
+                                });
+                            }
+                        >
+                            <IconMessageSquare class="!w-3.5 !h-3.5 mt-0.5 text-text-muted flex-none" />
+                            <span class="flex flex-col gap-0.5 min-w-0">
+                                <span class="text-[13px] font-medium leading-[1.3]">
+                                    {FORK_BRANCH_DRAFT_OPTION.label}
+                                </span>
+                                <span class="text-[11.5px] leading-[1.35] text-text-muted">
+                                    {FORK_BRANCH_DRAFT_OPTION.description}
+                                </span>
+                            </span>
+                        </button>
+                    })}
                 </div>
             </Show>
         </div>
@@ -1282,6 +1606,7 @@ fn AssistantTurnItem(
     project_id: Memo<String>,
     project_root: Memo<String>,
     ui: SpineUiState,
+    recovery_ctx: SpineRecoveryCtx,
     on_open_task: Callback<i64>,
     subagents: Option<SubagentSpineContext>,
 ) -> impl IntoView {
@@ -1374,6 +1699,7 @@ fn AssistantTurnItem(
                                     expanded=ui.expanded
                                     project_id=project_id
                                     project_root=project_root
+                                    recovery_ctx=recovery_ctx
                                     on_open_task=on_open_task
                                     subagents=subagents
                                 />
@@ -1410,6 +1736,7 @@ fn SpineRun(
     expanded: RwSignal<HashSet<ExpandKey>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    recovery_ctx: SpineRecoveryCtx,
     on_open_task: Callback<i64>,
     subagents: Option<SubagentSpineContext>,
 ) -> impl IntoView {
@@ -1491,12 +1818,22 @@ fn SpineRun(
                             />
                         }
                         .into_any(),
-                        SpineNode::Stopped { detail } => view! {
-                            <StoppedSpineRow detail=detail has_next=has_next />
+                        SpineNode::Stopped { block_id, detail } => view! {
+                            <StoppedSpineRow
+                                block_id=block_id
+                                detail=detail
+                                has_next=has_next
+                                recovery_ctx=recovery_ctx
+                            />
                         }
                         .into_any(),
-                        SpineNode::TurnError { message } => view! {
-                            <TurnErrorSpineRow message=message has_next=has_next />
+                        SpineNode::TurnError { block_id, message } => view! {
+                            <TurnErrorSpineRow
+                                block_id=block_id
+                                message=message
+                                has_next=has_next
+                                recovery_ctx=recovery_ctx
+                            />
                         }
                         .into_any(),
                     }
@@ -1690,11 +2027,69 @@ fn ApprovalSpineRow(
 }
 
 #[component]
-fn StoppedSpineRow(detail: Option<String>, has_next: Signal<bool>) -> impl IntoView {
+fn RecoveryActionButtons(
+    action: RecoveryActionState,
+    on_recover: Callback<(i64, RecoverManagerTurnMode)>,
+) -> impl IntoView {
+    let target_block_id = action.target_block_id;
+    let disabled = action.is_disabled();
+    let retry_spinning = action.in_flight_mode == Some(RecoverManagerTurnMode::Retry);
+    let resume_spinning = action.in_flight_mode == Some(RecoverManagerTurnMode::Resume);
+
+    view! {
+        <div class="flex flex-wrap items-center gap-1.5">
+            <button
+                type="button"
+                disabled=disabled
+                title="Retry this turn in a fresh session"
+                class="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-[12px] font-medium bg-surface text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] hover:bg-hover cursor-pointer disabled:opacity-55 disabled:cursor-default transition-colors"
+                on:click=move |event| {
+                    event.stop_propagation();
+                    on_recover.run((target_block_id, RecoverManagerTurnMode::Retry));
+                }
+            >
+                {if retry_spinning {
+                    view! { <IconLoaderCircle class="!w-3 h-3 motion-safe:animate-spin flex-none" /> }.into_any()
+                } else {
+                    view! { <IconRefreshCw class="!w-3 h-3 flex-none" /> }.into_any()
+                }}
+                <span>"Retry"</span>
+            </button>
+            {action.can_resume.then(|| view! {
+                <button
+                    type="button"
+                    disabled=disabled
+                    title="Continue in the current session"
+                    class="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-[12px] font-medium bg-surface text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] hover:bg-hover cursor-pointer disabled:opacity-55 disabled:cursor-default transition-colors"
+                    on:click=move |event| {
+                        event.stop_propagation();
+                        on_recover.run((target_block_id, RecoverManagerTurnMode::Resume));
+                    }
+                >
+                    {if resume_spinning {
+                        view! { <IconLoaderCircle class="!w-3 h-3 motion-safe:animate-spin flex-none" /> }.into_any()
+                    } else {
+                        view! { <IconPlay class="!w-3 h-3 flex-none" /> }.into_any()
+                    }}
+                    <span>"Resume"</span>
+                </button>
+            })}
+        </div>
+    }
+}
+
+#[component]
+fn StoppedSpineRow(
+    block_id: i64,
+    detail: Option<String>,
+    has_next: Signal<bool>,
+    recovery_ctx: SpineRecoveryCtx,
+) -> impl IntoView {
     let label = detail.filter(|text| !text.trim().is_empty()).map_or_else(
         || String::from("Stopped"),
         |text| format!("Stopped · {text}"),
     );
+    let action_state = Memo::new(move |_| recovery_ctx.error_action(block_id));
 
     view! {
         <div class=move || spine_item_class(has_next.get())>
@@ -1704,16 +2099,31 @@ fn StoppedSpineRow(detail: Option<String>, has_next: Signal<bool>) -> impl IntoV
             >
                 <IconStop class="!w-2.5 !h-2.5 fill-current" />
             </span>
-            <div class="min-h-[34px] flex items-center gap-2 text-[12.5px] font-medium text-text-muted">
+            <div class="min-h-[34px] flex flex-wrap items-center gap-2 text-[12.5px] font-medium text-text-muted min-w-0">
                 <span>{label}</span>
-                <span class="flex-1 h-px bg-divider"></span>
+                <span class="flex-1 h-px bg-divider min-w-[20px]"></span>
+                {move || {
+                    action_state.get().map(|action| view! {
+                        <RecoveryActionButtons
+                            action=action
+                            on_recover=recovery_ctx.on_recover
+                        />
+                    })
+                }}
             </div>
         </div>
     }
 }
 
 #[component]
-fn TurnErrorSpineRow(message: String, has_next: Signal<bool>) -> impl IntoView {
+fn TurnErrorSpineRow(
+    block_id: i64,
+    message: String,
+    has_next: Signal<bool>,
+    recovery_ctx: SpineRecoveryCtx,
+) -> impl IntoView {
+    let action_state = Memo::new(move |_| recovery_ctx.error_action(block_id));
+
     view! {
         <div class=move || spine_item_class(has_next.get())>
             <span
@@ -1722,9 +2132,19 @@ fn TurnErrorSpineRow(message: String, has_next: Signal<bool>) -> impl IntoView {
             >
                 <IconAlertCircle class="!w-3.5 !h-3.5" />
             </span>
-            <div class="min-w-0 rounded-[11px] bg-danger-bg shadow-[inset_0_0_0_1px_var(--danger-ring)] px-3 py-2 flex flex-col gap-1">
+            <div class="min-w-0 rounded-[11px] bg-danger-bg shadow-[inset_0_0_0_1px_var(--danger-ring)] px-3 py-2 flex flex-col gap-1.5">
                 <span class="text-[12.5px] font-semibold text-danger-text">"Turn error"</span>
                 <span class="text-[12.5px] text-danger-text/90 [overflow-wrap:anywhere]">{message}</span>
+                {move || {
+                    action_state.get().map(|action| view! {
+                        <div class="pt-1">
+                            <RecoveryActionButtons
+                                action=action
+                                on_recover=recovery_ctx.on_recover
+                            />
+                        </div>
+                    })
+                }}
             </div>
         </div>
     }
@@ -1744,9 +2164,11 @@ enum RawTraceEntry {
         decision: Option<ApprovalOutcome>,
     },
     Stopped {
+        block_id: i64,
         detail: Option<String>,
     },
     TurnError {
+        block_id: i64,
         message: String,
     },
 }
@@ -1911,6 +2333,7 @@ impl TurnBuilder {
             key: format!("u-{block_id}"),
             block_id,
             prev_block_id,
+            branch_prev_block_id: prev_block_id,
             content: String::new(),
             attachments: vec![attachment],
             has_text: false,
@@ -1947,6 +2370,7 @@ impl TurnBuilder {
             key: format!("u-{block_id}"),
             block_id,
             prev_block_id,
+            branch_prev_block_id: prev_block_id,
             content,
             attachments: Vec::new(),
             has_text: true,
@@ -2100,12 +2524,14 @@ impl TurnBuilder {
             } => {
                 self.ensure_key(format!("a-{}", block.id));
                 self.trace.push(RawTraceEntry::Stopped {
+                    block_id: block.id,
                     detail: detail.clone(),
                 });
             }
             ManagerBlockPayloadDto::TurnError { message } => {
                 self.ensure_key(format!("a-{}", block.id));
                 self.trace.push(RawTraceEntry::TurnError {
+                    block_id: block.id,
                     message: message.clone(),
                 });
             }
@@ -2334,13 +2760,13 @@ fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode> {
                     decision,
                 });
             }
-            RawTraceEntry::Stopped { detail } => {
+            RawTraceEntry::Stopped { block_id, detail } => {
                 flush_exploration(&mut exploration, &mut nodes);
-                nodes.push(SpineNode::Stopped { detail });
+                nodes.push(SpineNode::Stopped { block_id, detail });
             }
-            RawTraceEntry::TurnError { message } => {
+            RawTraceEntry::TurnError { block_id, message } => {
                 flush_exploration(&mut exploration, &mut nodes);
-                nodes.push(SpineNode::TurnError { message });
+                nodes.push(SpineNode::TurnError { block_id, message });
             }
         }
     }
@@ -2711,7 +3137,7 @@ mod tests {
             nodes.as_slice(),
             [
                 SpineNode::ExplorationGroup { .. },
-                SpineNode::Stopped { detail: None }
+                SpineNode::Stopped { detail: None, .. }
             ]
         ));
         assert_eq!(
@@ -2943,6 +3369,7 @@ mod tests {
                 key: String::from("u-2"),
                 block_id: 4,
                 prev_block_id: Some(3),
+                branch_prev_block_id: Some(1),
                 content: String::from("inspect both"),
                 attachments: vec![img.clone(), pdf.clone()],
                 has_text: true,
@@ -2955,6 +3382,7 @@ mod tests {
                 key: String::from("u-5"),
                 block_id: 5,
                 prev_block_id: Some(4),
+                branch_prev_block_id: Some(4),
                 content: String::new(),
                 attachments: vec![img],
                 has_text: false,
@@ -2967,6 +3395,7 @@ mod tests {
                 key: String::from("u-6"),
                 block_id: 6,
                 prev_block_id: Some(5),
+                branch_prev_block_id: Some(5),
                 content: String::new(),
                 attachments: vec![pdf],
                 has_text: false,
@@ -3186,5 +3615,310 @@ mod tests {
         assert_eq!(*delivered_at, 1_765_827_758_000);
         assert!(matches!(turns[2], TurnItem::Assistant { .. }));
         Ok(())
+    }
+
+    #[test]
+    fn fork_menu_options_and_branch_into_draft_requests_compute_prev_block_ids()
+    -> Result<(), &'static str> {
+        use beamshift_contracts::{AttachmentBlockDto, ForkManagerContinuationKind};
+
+        use super::{
+            FORK_BRANCH_DRAFT_OPTION, FORK_RERUN_OPTION, build_branch_into_draft_kind,
+            build_rerun_fork_kind,
+        };
+
+        assert_eq!(FORK_RERUN_OPTION.label, "Branch & rerun from here");
+        assert!(!FORK_RERUN_OPTION.description.is_empty());
+        assert_eq!(FORK_BRANCH_DRAFT_OPTION.label, "Branch into draft");
+        assert!(!FORK_BRANCH_DRAFT_OPTION.description.is_empty());
+
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 10,
+                created_at: 10,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::User,
+                    content: String::from("first prompt"),
+                    queued_from: None,
+                },
+            },
+            ManagerBlockDto {
+                id: 11,
+                created_at: 11,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::Assistant,
+                    content: String::from("first reply"),
+                    queued_from: None,
+                },
+            },
+            ManagerBlockDto {
+                id: 12,
+                created_at: 12,
+                payload: ManagerBlockPayloadDto::Attachment {
+                    role: ManagerRole::User,
+                    attachment: AttachmentBlockDto {
+                        storage_name: String::from("spec.png"),
+                        display_name: String::from("spec.png"),
+                        media_type: String::from("image/png"),
+                        size_bytes: 128,
+                        is_image: true,
+                    },
+                    queued_from: None,
+                },
+            },
+            ManagerBlockDto {
+                id: 13,
+                created_at: 13,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::User,
+                    content: String::from("second prompt"),
+                    queued_from: None,
+                },
+            },
+        ];
+
+        let turns = build_turns(&blocks, &[]);
+        let TurnItem::User {
+            block_id: first_id,
+            branch_prev_block_id: first_branch_prev,
+            ..
+        } = &turns[0]
+        else {
+            return Err("expected first user turn");
+        };
+        assert_eq!(*first_id, 10);
+        assert_eq!(*first_branch_prev, None);
+        assert_eq!(
+            build_branch_into_draft_kind(*first_branch_prev),
+            ForkManagerContinuationKind::NewThread {
+                up_to_block_id: None,
+                content: None,
+            }
+        );
+        assert_eq!(
+            build_rerun_fork_kind(*first_id),
+            ForkManagerContinuationKind::Rerun { up_to_block_id: 10 }
+        );
+
+        let TurnItem::User {
+            block_id: second_id,
+            prev_block_id: second_edit_prev,
+            branch_prev_block_id: second_branch_prev,
+            ..
+        } = &turns[2]
+        else {
+            return Err("expected second user turn");
+        };
+        assert_eq!(*second_id, 13);
+        assert_eq!(*second_edit_prev, Some(12));
+        assert_eq!(*second_branch_prev, Some(11));
+        assert_eq!(
+            build_branch_into_draft_kind(*second_branch_prev),
+            ForkManagerContinuationKind::NewThread {
+                up_to_block_id: Some(11),
+                content: None,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_actions_appear_only_on_trailing_actionable_block_and_disable_in_flight() {
+        use beamshift_contracts::{
+            ManagerRecoveryTargetKind, ManagerTurnRecoveryDto, RecoverManagerTurnMode,
+        };
+
+        use super::{
+            RecoveryActionState, error_recovery_action_state, trailing_fallback_recovery_action,
+            unanswered_turn_action_state,
+        };
+
+        let trailing_error = Some(ManagerTurnRecoveryDto {
+            target_block_id: 25,
+            kind: ManagerRecoveryTargetKind::TurnError,
+            can_resume: true,
+        });
+        assert_eq!(
+            error_recovery_action_state(12, trailing_error, false, None, false),
+            None
+        );
+        assert_eq!(
+            error_recovery_action_state(25, trailing_error, true, None, false),
+            None
+        );
+        assert_eq!(
+            error_recovery_action_state(25, trailing_error, false, None, true),
+            None
+        );
+        assert_eq!(
+            error_recovery_action_state(25, trailing_error, false, None, false),
+            Some(RecoveryActionState {
+                target_block_id: 25,
+                can_resume: true,
+                in_flight_mode: None,
+            })
+        );
+        let in_flight = error_recovery_action_state(
+            25,
+            trailing_error,
+            false,
+            Some(RecoverManagerTurnMode::Retry),
+            false,
+        );
+        assert_eq!(
+            in_flight,
+            Some(RecoveryActionState {
+                target_block_id: 25,
+                can_resume: true,
+                in_flight_mode: Some(RecoverManagerTurnMode::Retry),
+            })
+        );
+        assert!(in_flight.is_some_and(RecoveryActionState::is_disabled));
+        assert_eq!(
+            unanswered_turn_action_state(25, trailing_error, false, None, false),
+            None
+        );
+        assert_eq!(
+            trailing_fallback_recovery_action(&[], trailing_error, false, None, false),
+            None
+        );
+
+        let unanswered = Some(ManagerTurnRecoveryDto {
+            target_block_id: 30,
+            kind: ManagerRecoveryTargetKind::UnansweredTurn,
+            can_resume: false,
+        });
+        assert_eq!(
+            error_recovery_action_state(30, unanswered, false, None, false),
+            None
+        );
+        let run_action = unanswered_turn_action_state(30, unanswered, false, None, false);
+        assert_eq!(
+            run_action,
+            Some(RecoveryActionState {
+                target_block_id: 30,
+                can_resume: false,
+                in_flight_mode: None,
+            })
+        );
+        assert_eq!(
+            run_action.map(RecoveryActionState::preferred_run_turn_mode),
+            Some(RecoverManagerTurnMode::Retry)
+        );
+        assert_eq!(
+            unanswered_turn_action_state(29, unanswered, false, None, false),
+            None
+        );
+    }
+
+    #[test]
+    fn branch_into_draft_availability_hides_attachment_only_and_flags_mixed_turns() {
+        use super::{BranchIntoDraftAvailability, branch_into_draft_availability};
+
+        assert_eq!(
+            branch_into_draft_availability(false, true),
+            BranchIntoDraftAvailability {
+                show_option: false,
+                drops_attachments: false,
+            }
+        );
+        assert_eq!(
+            branch_into_draft_availability(true, true),
+            BranchIntoDraftAvailability {
+                show_option: true,
+                drops_attachments: true,
+            }
+        );
+        assert_eq!(
+            branch_into_draft_availability(true, false),
+            BranchIntoDraftAvailability {
+                show_option: true,
+                drops_attachments: false,
+            }
+        );
+    }
+
+    #[test]
+    fn trailing_fallback_recovery_handles_non_user_unanswered_targets_only() {
+        use beamshift_contracts::{
+            ManagerRecoveryTargetKind, ManagerTurnRecoveryDto, RecoverManagerTurnMode,
+        };
+
+        use super::{RecoveryActionState, trailing_fallback_recovery_action};
+
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 1,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::User,
+                    content: String::from("check board"),
+                    queued_from: None,
+                },
+            },
+            ManagerBlockDto {
+                id: 2,
+                created_at: 2,
+                payload: ManagerBlockPayloadDto::BoardNotification {
+                    from_cursor: 1,
+                    to_cursor: 2,
+                    event_count: 1,
+                    markdown: String::from("- [#2] Task created"),
+                    delivered_at: 1_765_831_358_000,
+                },
+            },
+        ];
+        let turns = build_turns(&blocks, &[]);
+
+        let user_target = Some(ManagerTurnRecoveryDto {
+            target_block_id: 1,
+            kind: ManagerRecoveryTargetKind::UnansweredTurn,
+            can_resume: false,
+        });
+        assert_eq!(
+            trailing_fallback_recovery_action(&turns, user_target, false, None, false),
+            None
+        );
+
+        let board_target = Some(ManagerTurnRecoveryDto {
+            target_block_id: 2,
+            kind: ManagerRecoveryTargetKind::UnansweredTurn,
+            can_resume: true,
+        });
+        let fallback = trailing_fallback_recovery_action(&turns, board_target, false, None, false);
+        assert_eq!(
+            fallback,
+            Some(RecoveryActionState {
+                target_block_id: 2,
+                can_resume: true,
+                in_flight_mode: None,
+            })
+        );
+        assert_eq!(
+            fallback.map(RecoveryActionState::preferred_run_turn_mode),
+            Some(RecoverManagerTurnMode::Resume)
+        );
+        assert_eq!(
+            trailing_fallback_recovery_action(&turns, board_target, true, None, false),
+            None
+        );
+        assert_eq!(
+            trailing_fallback_recovery_action(&turns, board_target, false, None, true),
+            None
+        );
+
+        let hidden_retry_target = Some(ManagerTurnRecoveryDto {
+            target_block_id: 99,
+            kind: ManagerRecoveryTargetKind::UnansweredTurn,
+            can_resume: false,
+        });
+        assert_eq!(
+            trailing_fallback_recovery_action(&turns, hidden_retry_target, false, None, false),
+            Some(RecoveryActionState {
+                target_block_id: 99,
+                can_resume: false,
+                in_flight_mode: None,
+            })
+        );
     }
 }

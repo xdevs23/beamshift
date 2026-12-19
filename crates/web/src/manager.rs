@@ -16,14 +16,15 @@ mod time_format;
 mod tool_view;
 mod transfer_modal;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
     CreateManagerConversationRequest, ForkManagerContinuationKind, ForkManagerContinuationRequest,
     HarnessId, ManagerBlockDto, ManagerCatalogResponse, ManagerConversationDto,
     ManagerConversationResponse, ManagerConversationSettingsDto, ManagerModelDto,
     ManagerQueuedMessageDto, ManagerRunStatusDto, ManagerStreamingTailDto,
-    ManagerSubagentDetailResponse, ManagerSubagentDto, ProjectRecord, ReasoningEffortLevel,
+    ManagerSubagentDetailResponse, ManagerSubagentDto, ManagerTurnRecoveryDto, ProjectRecord,
+    ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
     SendManagerMessageRequest, UpdateManagerSettingsRequest,
 };
 use leptos::html::Div;
@@ -61,7 +62,10 @@ use crate::manager::new_chat::{
 };
 use crate::manager::railbar::{RailbarCtx, RailbarDockAndDrawer, RailbarState, StageUtilityBar};
 use crate::manager::schedules::SchedulesControlCtx;
-use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
+use crate::manager::spine::{
+    BranchIntoDraftRequest, ManagerThreadView, SpineCallbacks, SpineUiState,
+    build_branch_into_draft_kind, build_rerun_fork_kind,
+};
 use crate::manager::subagents::{
     SubagentDrawerCtx, SubagentInspectDrawer, SubagentSpineContext, format_background_work_label,
 };
@@ -159,6 +163,7 @@ struct ThreadSignals {
     activity: Memo<ComposerActivity>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
     subagents: Memo<Vec<ManagerSubagentDto>>,
+    recovery: Memo<Option<ManagerTurnRecoveryDto>>,
     background_work_label: Memo<Option<String>>,
     active_working: Memo<bool>,
     has_messages: Memo<bool>,
@@ -204,6 +209,7 @@ struct ActionCtx {
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
     sending_targets: RwSignal<HashSet<(String, ThreadTarget)>>,
+    recovering_targets: RwSignal<HashMap<(String, i64), RecoverManagerTurnMode>>,
     awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     deleting_targets: RwSignal<HashSet<(String, i64)>>,
     transferring_targets: RwSignal<HashSet<(String, i64)>>,
@@ -288,6 +294,8 @@ impl ActionCtx {
         let (snapshot, set_snapshot) = signal(Option::<ManagerConversationResponse>::None);
         let (local_refresh, set_local_refresh) = signal(0_u64);
         let sending_targets = RwSignal::new(HashSet::<(String, ThreadTarget)>::new());
+        let recovering_targets =
+            RwSignal::new(HashMap::<(String, i64), RecoverManagerTurnMode>::new());
         let awaiting_run_snapshot = RwSignal::new(HashSet::<(String, i64)>::new());
         let deleting_targets = RwSignal::new(HashSet::<(String, i64)>::new());
         let transferring_targets = RwSignal::new(HashSet::<(String, i64)>::new());
@@ -353,6 +361,7 @@ impl ActionCtx {
             quote_popover: RwSignal::new(None),
             pinned_to_bottom: RwSignal::new(true),
             sending_targets,
+            recovering_targets,
             awaiting_run_snapshot,
             deleting_targets,
             transferring_targets,
@@ -576,6 +585,12 @@ pub fn ManagerChatView(
             .active_conversation
             .with(|conv| conv.as_ref().map(|item| item.id))
     });
+    let recovering_mode = Memo::new(move |_| {
+        let pid = ctx.thread.project_id.get();
+        let cid = active_conv_id.get()?;
+        ctx.recovering_targets
+            .with(|pending| pending.get(&(pid, cid)).copied())
+    });
     let subagent_drawer_ctx = SubagentDrawerCtx {
         inspected_id: ctx.inspected_subagent_id,
         detail: ctx.inspected_subagent_detail,
@@ -627,6 +642,7 @@ pub fn ManagerChatView(
                 quote_popover=ctx.quote_popover
                 spine_ui=ctx.spine_ui
                 spine_callbacks=spine_callbacks
+                recovering_mode=recovering_mode
                 subagent_spine_ctx=subagent_spine_ctx
                 on_edit_project=on_edit_project
             />
@@ -1591,6 +1607,38 @@ fn derive_run_status_and_subagents(
     (run_status, subagents)
 }
 
+const BRANCH_DRAFT_DROPPED_ATTACHMENTS_TOAST: &str =
+    "Branched text into draft — attachments from the original message were not copied.";
+
+const fn branch_into_draft_notice(dropped_attachments: bool) -> Option<&'static str> {
+    if dropped_attachments {
+        Some(BRANCH_DRAFT_DROPPED_ATTACHMENTS_TOAST)
+    } else {
+        None
+    }
+}
+
+struct DraftBranchPayload {
+    content: String,
+    dropped_attachments: bool,
+}
+
+fn resolve_snapshot_recovery(
+    target: ThreadTarget,
+    resp: Option<&ManagerConversationResponse>,
+) -> Option<ManagerTurnRecoveryDto> {
+    if target == ThreadTarget::NewChat {
+        return None;
+    }
+    let resp = resp?;
+    if let ThreadTarget::Selected(cid) = target
+        && resp.active_conversation.as_ref().map(|conv| conv.id) != Some(cid)
+    {
+        return None;
+    }
+    resp.recovery
+}
+
 fn derive_thread_signals(
     project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
@@ -1646,6 +1694,10 @@ fn derive_thread_signals(
     });
     let activity = derive_composer_activity(thread_target, snapshot);
     let (run_status, subagents) = derive_run_status_and_subagents(thread_target, snapshot);
+    let recovery = Memo::new(move |_| {
+        let target = thread_target.get();
+        snapshot.with(|snap| resolve_snapshot_recovery(target, snap.as_ref()))
+    });
     let awaiting_snapshot = Memo::new(move |_| {
         let target_conv_id = match thread_target.get() {
             ThreadTarget::Selected(id) => Some(id),
@@ -1679,6 +1731,7 @@ fn derive_thread_signals(
         activity,
         run_status,
         subagents,
+        recovery,
         background_work_label,
         active_working,
         has_messages,
@@ -2033,86 +2086,31 @@ impl ActionCtx {
     }
 
     fn build_spine_callbacks(&self, set_url_state: WriteSignal<UrlState>) -> SpineCallbacks {
+        let ctx = *self;
         let thread = self.thread;
-        let model = self.model;
-        let spine_ui = self.spine_ui;
-        let thread_target = self.thread_target;
-        let thread_epoch = self.thread_epoch;
-        let pinned_to_bottom = self.pinned_to_bottom;
-        let consent = self.consent;
-        let set_local_refresh = self.set_local_refresh;
-        let show_toast = self.show_toast;
-
-        let run_fork = move |kind: ForkManagerContinuationKind| {
-            let Some(conv) = thread.active_conversation.get_untracked() else {
-                return;
-            };
-            let pid = thread.project_id.get_untracked();
-            let origin_epoch = thread_epoch.get_untracked();
-            let h = model.harness.get_untracked();
-            let m = model.model_id.get_untracked();
-            let e = model.effort.get_untracked();
-            let req = ForkManagerContinuationRequest {
-                kind,
-                harness: h,
-                model: (!m.is_empty()).then_some(m),
-                reasoning_effort: (e != ReasoningEffortLevel::Unknown).then_some(e),
-            };
-            spawn_local(async move {
-                let outcome = api::fork_manager_conversation(&pid, conv.id, &req).await;
-                if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
-                    return;
-                }
-                match outcome {
-                    Ok(resp) => {
-                        if thread_epoch.try_get_untracked() == Some(origin_epoch) {
-                            ProjectUiState::update(&pid, |state| {
-                                state.set_manager_conversation_id(Some(resp.conversation.id));
-                            });
-                            if spine_ui.expanded.try_get_untracked().is_some() {
-                                spine_ui.reset();
-                            }
-                            if !try_switch_thread_target(
-                                thread_target,
-                                thread_epoch,
-                                ThreadTarget::Selected(resp.conversation.id),
-                            ) || pinned_to_bottom.try_set(true).is_some()
-                            {
-                                return;
-                            }
-                        }
-                        if set_local_refresh.is_disposed() {
-                            return;
-                        }
-                        set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
-                    }
-                    Err(err) => {
-                        if !consent.is_some_and(|consent_ctx| {
-                            consent_ctx.handle_consent_required_error(&err, req.harness, None)
-                        }) {
-                            show_toast.run((err.to_string(), true));
-                        }
-                    }
-                }
-            });
-        };
 
         let edit_fork = Callback::new(move |(up_to_block_id, content): (Option<i64>, String)| {
-            run_fork(ForkManagerContinuationKind::Edit {
-                up_to_block_id,
-                content,
-            });
+            ctx.spawn_fork_continuation(
+                ForkManagerContinuationKind::Edit {
+                    up_to_block_id,
+                    content,
+                },
+                None,
+            );
         });
 
         let rerun_fork = Callback::new(move |up_to_block_id: i64| {
-            run_fork(ForkManagerContinuationKind::Rerun { up_to_block_id });
+            ctx.spawn_fork_continuation(build_rerun_fork_kind(up_to_block_id), None);
         });
 
-        let new_thread_fork = Callback::new(move |up_to_block_id: i64| {
-            run_fork(ForkManagerContinuationKind::NewThread {
-                up_to_block_id: Some(up_to_block_id),
-                content: None,
-            });
+        let branch_into_draft = Callback::new(move |req: BranchIntoDraftRequest| {
+            ctx.spawn_fork_continuation(
+                build_branch_into_draft_kind(req.prev_block_id),
+                Some(DraftBranchPayload {
+                    content: req.content,
+                    dropped_attachments: req.dropped_attachments,
+                }),
+            );
         });
 
         let open_task = Callback::new(move |task_id: i64| {
@@ -2126,9 +2124,176 @@ impl ActionCtx {
         SpineCallbacks {
             edit_fork,
             rerun_fork,
-            new_thread_fork,
+            branch_into_draft,
+            recover_turn: self.build_recover_turn_callback(),
             open_task,
         }
+    }
+
+    fn spawn_fork_continuation(
+        &self,
+        kind: ForkManagerContinuationKind,
+        draft_branch: Option<DraftBranchPayload>,
+    ) {
+        let thread = self.thread;
+        let model = self.model;
+        let composer = self.composer;
+        let spine_ui = self.spine_ui;
+        let thread_target = self.thread_target;
+        let thread_epoch = self.thread_epoch;
+        let pinned_to_bottom = self.pinned_to_bottom;
+        let awaiting_run_snapshot = self.awaiting_run_snapshot;
+        let consent = self.consent;
+        let set_local_refresh = self.set_local_refresh;
+        let show_toast = self.show_toast;
+
+        let Some(conv) = thread.active_conversation.get_untracked() else {
+            return;
+        };
+        let pid = thread.project_id.get_untracked();
+        let origin_epoch = thread_epoch.get_untracked();
+        let h = model.harness.get_untracked();
+        let m = model.model_id.get_untracked();
+        let e = model.effort.get_untracked();
+        let starts_turn = draft_branch.is_none();
+        let req = ForkManagerContinuationRequest {
+            kind,
+            harness: h,
+            model: (!m.is_empty()).then_some(m),
+            reasoning_effort: (e != ReasoningEffortLevel::Unknown).then_some(e),
+        };
+        spawn_local(async move {
+            let outcome = api::fork_manager_conversation(&pid, conv.id, &req).await;
+            if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
+                return;
+            }
+            match outcome {
+                Ok(resp) => {
+                    if let Some(draft) = draft_branch.as_ref() {
+                        save_manager_draft(&pid, Some(resp.conversation.id), &draft.content);
+                    }
+                    if thread_epoch.try_get_untracked() == Some(origin_epoch) {
+                        ProjectUiState::update(&pid, |state| {
+                            state.set_manager_conversation_id(Some(resp.conversation.id));
+                        });
+                        if spine_ui.expanded.try_get_untracked().is_some() {
+                            spine_ui.reset();
+                        }
+                        if starts_turn && !awaiting_run_snapshot.is_disposed() {
+                            awaiting_run_snapshot.maybe_update(|pending| {
+                                pending.insert((pid.clone(), resp.conversation.id))
+                            });
+                        }
+                        if !try_switch_thread_target(
+                            thread_target,
+                            thread_epoch,
+                            ThreadTarget::Selected(resp.conversation.id),
+                        ) || pinned_to_bottom.try_set(true).is_some()
+                        {
+                            return;
+                        }
+                        if let Some(draft) = draft_branch {
+                            if !composer.draft_text.is_disposed() {
+                                composer.draft_text.set(draft.content);
+                            }
+                            if let Some(notice) =
+                                branch_into_draft_notice(draft.dropped_attachments)
+                            {
+                                show_toast.run((notice.to_owned(), false));
+                            }
+                            request_animation_frame(focus_manager_post_transfer);
+                        }
+                    }
+                    if set_local_refresh.is_disposed() {
+                        return;
+                    }
+                    set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                }
+                Err(err) => {
+                    if !consent.is_some_and(|consent_ctx| {
+                        consent_ctx.handle_consent_required_error(&err, req.harness, None)
+                    }) {
+                        show_toast.run((err.to_string(), true));
+                    }
+                }
+            }
+        });
+    }
+
+    fn build_recover_turn_callback(&self) -> Callback<(i64, RecoverManagerTurnMode)> {
+        let thread = self.thread;
+        let model = self.model;
+        let awaiting_run_snapshot = self.awaiting_run_snapshot;
+        let recovering_targets = self.recovering_targets;
+        let deleting_targets = self.deleting_targets;
+        let deleted_conversations = self.deleted_conversations;
+        let consent = self.consent;
+        let set_local_refresh = self.set_local_refresh;
+        let show_toast = self.show_toast;
+
+        Callback::new(
+            move |(target_block_id, mode): (i64, RecoverManagerTurnMode)| {
+                let Some(conv) = thread.active_conversation.get_untracked() else {
+                    return;
+                };
+                let pid = thread.project_id.get_untracked();
+                if pid.is_empty()
+                    || thread.activity.get_untracked().turn_running
+                    || is_conversation_deleting_or_deleted(
+                        deleting_targets,
+                        deleted_conversations,
+                        &pid,
+                        conv.id,
+                    )
+                {
+                    return;
+                }
+                let key = (pid.clone(), conv.id);
+                if recovering_targets.with_untracked(|pending| pending.contains_key(&key)) {
+                    return;
+                }
+                recovering_targets
+                    .maybe_update(|pending| pending.insert(key.clone(), mode) != Some(mode));
+                let active_harness = model.harness.get_untracked();
+                let req = RecoverManagerTurnRequest {
+                    mode,
+                    target_block_id,
+                };
+                spawn_local(async move {
+                    let outcome = api::recover_manager_conversation(&pid, conv.id, &req).await;
+                    if !recovering_targets.is_disposed() {
+                        recovering_targets.maybe_update(|pending| pending.remove(&key).is_some());
+                    }
+                    let same_project =
+                        thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+                    match outcome {
+                        Ok(_) => {
+                            if same_project && !awaiting_run_snapshot.is_disposed() {
+                                awaiting_run_snapshot
+                                    .maybe_update(|pending| pending.insert((pid.clone(), conv.id)));
+                            }
+                            if same_project && !set_local_refresh.is_disposed() {
+                                set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                            }
+                        }
+                        Err(err) => {
+                            if same_project
+                                && !recovering_targets.is_disposed()
+                                && !consent.is_some_and(|consent_ctx| {
+                                    consent_ctx.handle_consent_required_error(
+                                        &err,
+                                        active_harness,
+                                        None,
+                                    )
+                                })
+                            {
+                                show_toast.run((err.to_string(), true));
+                            }
+                        }
+                    }
+                });
+            },
+        )
     }
 
     fn build_stop_subagent_callback(&self) -> Callback<i64> {
@@ -2467,6 +2632,7 @@ fn clear_snapshot_active_fields(resp: &mut ManagerConversationResponse) {
     resp.has_background_work = false;
     resp.run_status = None;
     resp.subagents.clear();
+    resp.recovery = None;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2502,6 +2668,10 @@ fn apply_deleted_conversation(
     if !ctx.sending_targets.is_disposed() {
         ctx.sending_targets
             .maybe_update(|pending| pending.remove(&(pid.to_owned(), ThreadTarget::Selected(cid))));
+    }
+    if !ctx.recovering_targets.is_disposed() {
+        ctx.recovering_targets
+            .maybe_update(|pending| pending.remove(&(pid.to_owned(), cid)).is_some());
     }
     if !same_project || ctx.set_snapshot.is_disposed() {
         ProjectUiState::update(pid, |state| {
@@ -3206,6 +3376,7 @@ fn ScrollableThreadPane(
     quote_popover: RwSignal<Option<QuoteSelection>>,
     spine_ui: SpineUiState,
     spine_callbacks: SpineCallbacks,
+    recovering_mode: Memo<Option<RecoverManagerTurnMode>>,
     subagent_spine_ctx: SubagentSpineContext,
     on_edit_project: Callback<ProjectRecord>,
 ) -> impl IntoView {
@@ -3327,6 +3498,8 @@ fn ScrollableThreadPane(
                             })
                             ui=spine_ui
                             callbacks=spine_callbacks
+                            recovery=thread.recovery
+                            recovering_mode=recovering_mode
                             subagents=subagent_spine_ctx
                         />
                     </div>
@@ -3701,6 +3874,68 @@ mod tests {
                 refresh_snapshot: false,
                 surface_error: true,
             }
+        );
+    }
+
+    #[test]
+    fn branch_into_draft_notice_warns_only_when_attachments_were_dropped() {
+        use super::{BRANCH_DRAFT_DROPPED_ATTACHMENTS_TOAST, branch_into_draft_notice};
+
+        assert_eq!(branch_into_draft_notice(false), None);
+        assert_eq!(
+            branch_into_draft_notice(true),
+            Some(BRANCH_DRAFT_DROPPED_ATTACHMENTS_TOAST)
+        );
+    }
+
+    #[test]
+    fn resolve_snapshot_recovery_hides_stale_recovery_on_conversation_switch_mismatch() {
+        use beamshift_contracts::{
+            ManagerConversationResponse, ManagerRecoveryTargetKind, ManagerTurnRecoveryDto,
+        };
+
+        use super::resolve_snapshot_recovery;
+
+        let expected = ManagerTurnRecoveryDto {
+            target_block_id: 42,
+            kind: ManagerRecoveryTargetKind::TurnError,
+            can_resume: true,
+        };
+        let snapshot = ManagerConversationResponse {
+            conversations: vec![sample_conv(1, None), sample_conv(2, None)],
+            active_conversation: Some(sample_conv(1, None)),
+            blocks: Vec::new(),
+            streaming_tails: Vec::new(),
+            queued_messages: Vec::new(),
+            queued_parked_by_stop: false,
+            settings: None,
+            latest_project_settings: None,
+            is_running: false,
+            has_background_work: false,
+            run_status: None,
+            subagents: Vec::new(),
+            recovery: Some(expected),
+        };
+
+        assert_eq!(
+            resolve_snapshot_recovery(ThreadTarget::NewChat, Some(&snapshot)),
+            None
+        );
+        assert_eq!(
+            resolve_snapshot_recovery(ThreadTarget::Selected(2), Some(&snapshot)),
+            None
+        );
+        assert_eq!(
+            resolve_snapshot_recovery(ThreadTarget::Selected(1), Some(&snapshot)),
+            Some(expected)
+        );
+        assert_eq!(
+            resolve_snapshot_recovery(ThreadTarget::Latest, Some(&snapshot)),
+            Some(expected)
+        );
+        assert_eq!(
+            resolve_snapshot_recovery(ThreadTarget::Selected(1), None),
+            None
         );
     }
 }

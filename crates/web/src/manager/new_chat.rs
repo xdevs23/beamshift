@@ -181,6 +181,7 @@ pub(super) fn apply_materialized_conversation_to_snapshot(
             resp.has_background_work = false;
             resp.run_status = None;
             resp.subagents.clear();
+            resp.recovery = None;
         }
         None => {
             *snapshot = Some(ManagerConversationResponse {
@@ -196,6 +197,7 @@ pub(super) fn apply_materialized_conversation_to_snapshot(
                 has_background_work: false,
                 run_status: None,
                 subagents: Vec::new(),
+                recovery: None,
             });
         }
     }
@@ -979,6 +981,7 @@ mod tests {
             has_background_work: true,
             run_status: None,
             subagents: Vec::new(),
+            recovery: None,
         });
         append_conversation_to_snapshot(&mut snapshot, sample_conversation(77));
         assert!(snapshot.as_ref().is_some_and(|resp| {

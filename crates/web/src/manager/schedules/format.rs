@@ -10,7 +10,9 @@ use beamshift_contracts::{
 };
 
 use crate::float_convert::float_to_u64;
-use crate::manager::time_format::{JS_DATE_MAX_MILLIS, UtcSecondsFormat, format_timestamp_utc};
+use crate::manager::time_format::{
+    JS_DATE_MAX_MILLIS, UtcSecondsFormat, format_duration_secs, format_timestamp_utc,
+};
 
 const FALLBACK_TITLE_MAX_CHARS: usize = 48;
 
@@ -283,34 +285,6 @@ pub(super) const fn outcome_presentation(kind: ScheduleOutcomeKindWire) -> Outco
             text_class: "text-text-muted",
         },
     }
-}
-
-#[must_use]
-pub(super) fn format_duration_secs(every_secs: u64) -> String {
-    if every_secs == 0 {
-        return String::from("0s");
-    }
-    let days = every_secs / 86_400;
-    let rem_days = every_secs % 86_400;
-    let hours = rem_days / 3_600;
-    let rem_hours = rem_days % 3_600;
-    let minutes = rem_hours / 60;
-    let secs = rem_hours % 60;
-
-    let mut parts = Vec::new();
-    if days > 0 {
-        parts.push(format!("{days}d"));
-    }
-    if hours > 0 {
-        parts.push(format!("{hours}h"));
-    }
-    if minutes > 0 {
-        parts.push(format!("{minutes}m"));
-    }
-    if secs > 0 {
-        parts.push(format!("{secs}s"));
-    }
-    parts.join(" ")
 }
 
 #[must_use]

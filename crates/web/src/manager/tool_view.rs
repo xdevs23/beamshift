@@ -53,21 +53,14 @@ impl ShimmerPace {
             Self::Calm => SHIMMER_CALM_TEXT_CLASS,
         }
     }
-}
 
-#[must_use]
-pub fn running_shimmer_pace(tools: &[ToolExecution]) -> Option<ShimmerPace> {
-    let mut pace = None;
-    for tool in tools {
-        if tool.status != ToolRunStatus::Running {
-            continue;
-        }
-        match ShimmerPace::for_tool_kind(tool.kind) {
-            ShimmerPace::Calm => return Some(ShimmerPace::Calm),
-            ShimmerPace::Fast => pace = Some(ShimmerPace::Fast),
+    #[must_use]
+    pub const fn combine(current: Option<Self>, next: Self) -> Self {
+        match (current, next) {
+            (Some(Self::Calm), _) | (_, Self::Calm) => Self::Calm,
+            (_, Self::Fast) => Self::Fast,
         }
     }
-    pace
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -77,27 +70,65 @@ pub enum ToolStableId {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ThinkingStableId {
+    TurnSlot { turn_anchor: i64, ordinal: usize },
+    Tool(ToolStableId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ChainStableId {
+    Tool(ToolStableId),
+    Thinking(ThinkingStableId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ExpandKey {
-    Thinking(i64),
-    Exploration(ToolStableId),
-    ExplorationItem(ToolStableId),
-    ExplorationSchemaGroup(ToolStableId),
-    Milestone(ToolStableId),
+    Chain(ChainStableId),
+    ThinkingStep(ThinkingStableId),
+    Tool(ToolStableId),
+    SchemaBatch(ToolStableId),
     MilestoneRaw(ToolStableId),
 }
 
+pub fn toggle_expand_set(set: &mut HashSet<ExpandKey>, key: &ExpandKey) {
+    if set.contains(key) {
+        set.retain(|item| item != key);
+    } else {
+        set.extend(std::iter::once(key.clone()));
+    }
+}
+
+pub fn toggle_standalone_expand_set(
+    set: &mut HashSet<ExpandKey>,
+    item_key: &ExpandKey,
+    chain_key: &ExpandKey,
+) {
+    if set.contains(item_key) {
+        set.retain(|item| item != item_key && item != chain_key);
+    } else {
+        set.extend([item_key.clone(), chain_key.clone()]);
+    }
+}
+
 pub fn toggle_expand(expanded: RwSignal<HashSet<ExpandKey>>, key: &ExpandKey) {
-    expanded.update(|set| {
-        if set.contains(key) {
-            set.retain(|item| item != key);
-        } else {
-            set.extend(std::iter::once(key.clone()));
-        }
-    });
+    expanded.update(|set| toggle_expand_set(set, key));
+}
+
+pub fn toggle_standalone_expand(
+    expanded: RwSignal<HashSet<ExpandKey>>,
+    item_key: &ExpandKey,
+    chain_key: &ExpandKey,
+) {
+    expanded.update(|set| toggle_standalone_expand_set(set, item_key, chain_key));
 }
 
 pub fn is_expanded(expanded: RwSignal<HashSet<ExpandKey>>, key: &ExpandKey) -> bool {
     expanded.with(|set| set.contains(key))
+}
+
+#[must_use]
+pub const fn aria_expanded_str(open: bool) -> &'static str {
+    if open { "true" } else { "false" }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,18 +165,6 @@ impl ToolExecution {
         } else {
             ToolStableId::Call(self.call_id.clone())
         }
-    }
-
-    pub fn chip_label(&self) -> String {
-        let label = self.label.trim();
-        if !label.is_empty() {
-            return label.to_owned();
-        }
-        let trimmed = self.summary.trim();
-        if !trimmed.is_empty() {
-            return trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned();
-        }
-        self.name.clone()
     }
 
     pub fn display_label(&self) -> String {
@@ -203,7 +222,7 @@ pub fn MilestoneToolRow(
     let status_label = (!is_error).then(|| tool.status_label.clone()).flatten();
     let quote_count = if is_error { 0 } else { tool.quotes.len() };
     let body_data = StoredValue::new(MilestoneBodyData::from_tool(tool));
-    let expand_key = StoredValue::new(ExpandKey::Milestone(stable_id.clone()));
+    let expand_key = StoredValue::new(ExpandKey::Tool(stable_id.clone()));
     let raw_key = StoredValue::new(ExpandKey::MilestoneRaw(stable_id));
 
     let classes = milestone_classes(status, kind);
@@ -225,11 +244,9 @@ pub fn MilestoneToolRow(
                     <button
                         type="button"
                         aria-expanded=move || {
-                            if expand_key.with_value(|key| is_expanded(expanded, key)) {
-                                "true"
-                            } else {
-                                "false"
-                            }
+                            aria_expanded_str(
+                                expand_key.with_value(|key| is_expanded(expanded, key)),
+                            )
                         }
                         class=classes.head
                         on:click=move |_| expand_key.with_value(|key| toggle_expand(expanded, key))
@@ -378,11 +395,7 @@ fn MilestoneToolBody(
                 <button
                     type="button"
                     aria-expanded=move || {
-                        if raw_key.with_value(|key| is_expanded(expanded, key)) {
-                            "true"
-                        } else {
-                            "false"
-                        }
+                        aria_expanded_str(raw_key.with_value(|key| is_expanded(expanded, key)))
                     }
                     class="ml-auto h-7 px-2.5 rounded-[8px] text-[12px] font-medium inline-flex items-center gap-1.5 text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
                     on:click=move |_| raw_key.with_value(|key| toggle_expand(expanded, key))
@@ -625,8 +638,12 @@ fn working_dot_scale(progress_bps: Option<u16>) -> f64 {
 
 pub fn running_spine_dot_node() -> impl IntoView {
     view! {
-        <span class=SPINE_LIVE_RING_CLASS aria-hidden="true">
-            <span class="w-[8px] h-[8px] rounded-full bg-live motion-safe:animate-live-pulse"></span>
+        <span class=SPINE_LIVE_RING_CLASS>
+            <span
+                class="w-[8px] h-[8px] rounded-full bg-live motion-safe:animate-live-pulse"
+                aria-hidden="true"
+            ></span>
+            <span class="sr-only">"Running"</span>
         </span>
     }
 }
@@ -682,7 +699,7 @@ pub(super) mod tests {
 
     use super::{
         ShimmerPace, ToolExecution, ToolRunStatus, draft_card_href, draft_card_subtitle,
-        milestone_classes, running_shimmer_pace, working_dot_scale,
+        milestone_classes, working_dot_scale,
     };
 
     pub(in crate::manager) fn sample_tool(
@@ -711,14 +728,6 @@ pub(super) mod tests {
             description: None,
             quotes: Vec::new(),
         }
-    }
-
-    fn tool_with_status(
-        block_id: i64,
-        kind: ManagerToolKind,
-        status: ToolRunStatus,
-    ) -> ToolExecution {
-        sample_tool(block_id, kind, "tool", "tool", status, None)
     }
 
     #[test]
@@ -757,38 +766,22 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn running_shimmer_pace_prefers_calm_when_any_running_tool_is_long_running() {
-        assert_eq!(running_shimmer_pace(&[]), None);
+    fn shimmer_pace_combine_prefers_calm_when_any_activity_is_long_running() {
         assert_eq!(
-            running_shimmer_pace(&[tool_with_status(
-                1,
-                ManagerToolKind::Command,
-                ToolRunStatus::Done
-            )]),
-            None
+            ShimmerPace::combine(None, ShimmerPace::Fast),
+            ShimmerPace::Fast
         );
         assert_eq!(
-            running_shimmer_pace(&[
-                tool_with_status(1, ManagerToolKind::Command, ToolRunStatus::Done),
-                tool_with_status(2, ManagerToolKind::FileRead, ToolRunStatus::Running),
-                tool_with_status(3, ManagerToolKind::Search, ToolRunStatus::Running),
-            ]),
-            Some(ShimmerPace::Fast)
+            ShimmerPace::combine(Some(ShimmerPace::Fast), ShimmerPace::Fast),
+            ShimmerPace::Fast
         );
         assert_eq!(
-            running_shimmer_pace(&[
-                tool_with_status(1, ManagerToolKind::FileRead, ToolRunStatus::Running),
-                tool_with_status(2, ManagerToolKind::Command, ToolRunStatus::Running),
-            ]),
-            Some(ShimmerPace::Calm)
+            ShimmerPace::combine(Some(ShimmerPace::Fast), ShimmerPace::Calm),
+            ShimmerPace::Calm
         );
         assert_eq!(
-            running_shimmer_pace(&[tool_with_status(
-                1,
-                ManagerToolKind::Web,
-                ToolRunStatus::Running
-            )]),
-            Some(ShimmerPace::Calm)
+            ShimmerPace::combine(Some(ShimmerPace::Calm), ShimmerPace::Fast),
+            ShimmerPace::Calm
         );
     }
 

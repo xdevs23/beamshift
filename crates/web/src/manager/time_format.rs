@@ -1,13 +1,62 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::time::Duration;
+
 pub(super) const JS_DATE_MAX_MILLIS: i64 = 8_640_000_000_000_000;
+const SECS_PER_MINUTE: u64 = 60;
+const SECS_PER_HOUR: u64 = 60 * SECS_PER_MINUTE;
+const SECS_PER_DAY: u64 = 24 * SECS_PER_HOUR;
 const MILLIS_PER_SECOND: i64 = 1_000;
 const MILLIS_PER_DAY: i64 = 86_400_000;
+const SECS_PER_HOUR_I64: i64 = 3_600;
+const SECS_PER_MINUTE_I64: i64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum UtcSecondsFormat {
     Always,
     WhenNonZero,
+}
+
+#[must_use]
+pub(super) fn format_duration_secs(total_secs: u64) -> String {
+    if total_secs == 0 {
+        return String::from("0s");
+    }
+    let days = total_secs / SECS_PER_DAY;
+    let rem_days = total_secs % SECS_PER_DAY;
+    let hours = rem_days / SECS_PER_HOUR;
+    let rem_hours = rem_days % SECS_PER_HOUR;
+    let minutes = rem_hours / SECS_PER_MINUTE;
+    let secs = rem_hours % SECS_PER_MINUTE;
+
+    let mut parts = Vec::new();
+    if days > 0 {
+        parts.push(format!("{days}d"));
+    }
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if minutes > 0 {
+        parts.push(format!("{minutes}m"));
+    }
+    if secs > 0 {
+        parts.push(format!("{secs}s"));
+    }
+    parts.join(" ")
+}
+
+#[must_use]
+pub(super) fn format_measured_duration_ms(duration_ms: u64) -> Option<String> {
+    if duration_ms == 0 {
+        return None;
+    }
+    let duration = Duration::from_millis(duration_ms);
+    let half_second = Duration::from_secs(1) / 2;
+    if duration < half_second {
+        return Some(String::from("<1s"));
+    }
+    let rounded_secs = duration.saturating_add(half_second).as_secs();
+    Some(format_duration_secs(rounded_secs))
 }
 
 #[must_use]
@@ -17,9 +66,9 @@ pub(super) fn format_timestamp_utc(timestamp_ms: i64, seconds: UtcSecondsFormat)
     }
     let days = timestamp_ms.div_euclid(MILLIS_PER_DAY);
     let day_secs = timestamp_ms.rem_euclid(MILLIS_PER_DAY) / MILLIS_PER_SECOND;
-    let hour = day_secs / 3_600;
-    let minute = (day_secs % 3_600) / 60;
-    let second = day_secs % 60;
+    let hour = day_secs / SECS_PER_HOUR_I64;
+    let minute = (day_secs % SECS_PER_HOUR_I64) / SECS_PER_MINUTE_I64;
+    let second = day_secs % SECS_PER_MINUTE_I64;
     let (year, month, day) = civil_from_days(days);
     match seconds {
         UtcSecondsFormat::WhenNonZero if second == 0 => Some(format!(
@@ -52,7 +101,34 @@ const fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{JS_DATE_MAX_MILLIS, UtcSecondsFormat, format_timestamp_utc};
+    use super::{
+        JS_DATE_MAX_MILLIS, UtcSecondsFormat, format_duration_secs, format_measured_duration_ms,
+        format_timestamp_utc,
+    };
+
+    #[test]
+    fn formats_durations_with_rounding_and_subsecond_floor() {
+        assert_eq!(format_duration_secs(0), "0s");
+        assert_eq!(format_duration_secs(1), "1s");
+        assert_eq!(format_duration_secs(38), "38s");
+        assert_eq!(format_duration_secs(60), "1m");
+        assert_eq!(format_duration_secs(72), "1m 12s");
+        assert_eq!(format_duration_secs(3_600), "1h");
+        assert_eq!(format_duration_secs(3_900), "1h 5m");
+        assert_eq!(format_duration_secs(86_400), "1d");
+        assert_eq!(format_duration_secs(90_061), "1d 1h 1m 1s");
+
+        assert_eq!(format_measured_duration_ms(0), None);
+        assert_eq!(format_measured_duration_ms(1).as_deref(), Some("<1s"));
+        assert_eq!(format_measured_duration_ms(499).as_deref(), Some("<1s"));
+        assert_eq!(format_measured_duration_ms(500).as_deref(), Some("1s"));
+        assert_eq!(format_measured_duration_ms(1_499).as_deref(), Some("1s"));
+        assert_eq!(format_measured_duration_ms(1_500).as_deref(), Some("2s"));
+        assert_eq!(
+            format_measured_duration_ms(65_400).as_deref(),
+            Some("1m 5s")
+        );
+    }
 
     #[test]
     fn formats_utc_timestamps_across_pre_1970_post_2106_and_bounds() {

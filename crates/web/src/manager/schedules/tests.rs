@@ -15,13 +15,12 @@ use super::form_request::{
 };
 use super::format::{
     IntervalParseError, IntervalUnit, MaxFiresParseError, ScheduleCounts, ScheduleScope,
-    count_schedules, filter_schedules, format_duration_secs, format_fires,
-    format_schedule_timestamp_utc, format_trigger, js_f64_to_epoch_millis, outcome_presentation,
-    parse_interval_secs, parse_optional_max_fires, resolve_scope, schedule_title,
-    status_presentation, target_pill_label,
+    count_schedules, filter_schedules, format_fires, format_schedule_timestamp_utc, format_trigger,
+    js_f64_to_epoch_millis, outcome_presentation, parse_interval_secs, parse_optional_max_fires,
+    resolve_scope, schedule_title, status_presentation, target_pill_label,
 };
 use super::is_latest_request_seq;
-use crate::manager::time_format::JS_DATE_MAX_MILLIS;
+use crate::manager::time_format::{JS_DATE_MAX_MILLIS, format_duration_secs};
 
 fn sample_schedule(
     id: i64,

@@ -6,8 +6,7 @@ use beamshift_contracts::{
     AttachmentBlockDto, ForkManagerContinuationKind, HarnessId, ManagerApprovalDecisionKind,
     ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason, ManagerRecoveryTargetKind,
     ManagerRole, ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind,
-    ManagerStreamingTailDto, ManagerSubagentStatus, ManagerToolCategory, ManagerToolKind,
-    ManagerTurnRecoveryDto, RecoverManagerTurnMode, first_non_empty_line,
+    ManagerStreamingTailDto, ManagerSubagentStatus, ManagerTurnRecoveryDto, RecoverManagerTurnMode,
 };
 use leptos::html::Textarea;
 use leptos::prelude::*;
@@ -17,21 +16,26 @@ use super::rich_copy::RichCopyButton;
 use crate::attachment_blocks::{AttachmentBlockItem, AttachmentBlockList};
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
-    IconAlertCircle, IconArrowRight, IconBell, IconBrain, IconCheck, IconChevronRight, IconClock,
-    IconGitFork, IconLayers, IconLoaderCircle, IconMessageSquare, IconPencil, IconPlay,
-    IconRefreshCw, IconShield, IconStop,
+    IconAlertCircle, IconArrowRight, IconBell, IconCheck, IconChevronRight, IconClock, IconGitFork,
+    IconLayers, IconLoaderCircle, IconMessageSquare, IconPencil, IconPlay, IconRefreshCw,
+    IconShield, IconStop,
 };
 use crate::manager::attachments::manager_conversation_attachments_base_url;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
-use crate::manager::exploration::ExplorationGroupRow;
+use crate::manager::chain_summary::CollapsibleTool;
+use crate::manager::exploration::{ActivityChainRow, StandaloneToolRow, ToolChainRow};
+use crate::manager::spine_chains::{
+    ApprovalOutcome, QuietStep, RawTraceEntry, SpineNode, ThinkingChainRow, ThinkingSpineRow,
+    ThinkingStep, group_trace_entries,
+};
 use crate::manager::subagents::{
     CompactSubagentCard, InlineSubagentCard, SubagentSpineContext, extract_spawned_subagent_id,
     find_subagent_by_id, format_subagent_status_label, unlinked_running_subagents,
 };
 use crate::manager::time_format::{UtcSecondsFormat, format_timestamp_utc};
 use crate::manager::tool_view::{
-    ExpandKey, MilestoneToolRow, ShimmerPace, ToolExecution, ToolRunStatus, ToolStableId,
-    is_expanded, spine_item_class, toggle_expand, working_spine_dot_node,
+    ExpandKey, MilestoneToolRow, ShimmerPace, ThinkingStableId, ToolExecution, ToolRunStatus,
+    spine_item_class, working_spine_dot_node,
 };
 use crate::markdown::{render_markdown, render_markdown_prose};
 use crate::styles::{BTN, BTN_PRIMARY, POP_SHEET};
@@ -338,40 +342,6 @@ enum AssistantSegment {
     Prose { content: String, streaming: bool },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SpineNode {
-    Thinking {
-        id: i64,
-        content: String,
-        streaming: bool,
-    },
-    ExplorationGroup {
-        id: ToolStableId,
-        tools: Vec<ToolExecution>,
-    },
-    Milestone(ToolExecution),
-    Approval {
-        target: String,
-        reason: String,
-        decision: Option<ApprovalOutcome>,
-    },
-    Stopped {
-        block_id: i64,
-        detail: Option<String>,
-    },
-    TurnError {
-        block_id: i64,
-        message: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ApprovalOutcome {
-    kind: ManagerApprovalDecisionKind,
-    auto: bool,
-    reason: Option<String>,
-}
-
 #[component]
 pub fn ManagerThreadView(
     blocks: Memo<Vec<ManagerBlockDto>>,
@@ -612,11 +582,15 @@ fn turn_has_active_indicator(turn: &TurnItem) -> bool {
     segments.iter().any(|segment| match segment {
         AssistantSegment::Prose { streaming, .. } => *streaming,
         AssistantSegment::Spine(nodes) => nodes.iter().any(|node| match node {
-            SpineNode::Thinking { streaming, .. } => *streaming,
-            SpineNode::ExplorationGroup { tools, .. } => tools
-                .iter()
-                .any(|tool| tool.status == ToolRunStatus::Running),
+            SpineNode::Thinking(step) => step.streaming,
+            SpineNode::ThinkingChain { steps, .. } => steps.iter().any(|step| step.streaming),
+            SpineNode::Tool(tool) => tool.is_running(),
             SpineNode::Milestone(tool) => tool.status == ToolRunStatus::Running,
+            SpineNode::ToolChain { tools, .. } => tools.iter().any(CollapsibleTool::is_running),
+            SpineNode::ActivityChain { items, .. } => items.iter().any(|item| match item {
+                QuietStep::Thinking(step) => step.streaming,
+                QuietStep::Tool(tool) => tool.is_running(),
+            }),
             SpineNode::Approval { .. }
             | SpineNode::Stopped { .. }
             | SpineNode::TurnError { .. } => false,
@@ -1691,24 +1665,44 @@ fn SpineRun(
                         idx + 1 < total || show_trailing_working.is_some_and(|show| show.get())
                     });
                     match node {
-                        SpineNode::Thinking {
-                            id,
-                            content,
-                            streaming,
-                        } => view! {
+                        SpineNode::Thinking(step) => view! {
                             <ThinkingSpineRow
-                                id=id
-                                content=content
-                                streaming=streaming
+                                step=step
                                 has_next=has_next
                                 expanded=expanded
                             />
                         }
                         .into_any(),
-                        SpineNode::ExplorationGroup { id, tools } => view! {
-                            <ExplorationGroupRow
+                        SpineNode::ThinkingChain { id, steps } => view! {
+                            <ThinkingChainRow
+                                id=id
+                                steps=steps
+                                has_next=has_next
+                                expanded=expanded
+                            />
+                        }
+                        .into_any(),
+                        SpineNode::Tool(tool) => view! {
+                            <StandaloneToolRow
+                                tool=tool
+                                has_next=has_next
+                                expanded=expanded
+                            />
+                        }
+                        .into_any(),
+                        SpineNode::ToolChain { id, tools } => view! {
+                            <ToolChainRow
                                 id=id
                                 tools=tools
+                                has_next=has_next
+                                expanded=expanded
+                            />
+                        }
+                        .into_any(),
+                        SpineNode::ActivityChain { id, items } => view! {
+                            <ActivityChainRow
+                                id=id
+                                items=items
                                 has_next=has_next
                                 expanded=expanded
                             />
@@ -1833,83 +1827,6 @@ fn SpawnToolOrSubagentCard(
                 ctx=subagent_ctx
             />
         </Show>
-    }
-}
-
-#[component]
-fn ThinkingSpineRow(
-    id: i64,
-    content: String,
-    streaming: bool,
-    has_next: Signal<bool>,
-    expanded: RwSignal<HashSet<ExpandKey>>,
-) -> impl IntoView {
-    let key = StoredValue::new(ExpandKey::Thinking(id));
-    let summary = if streaming {
-        String::from("Thinking…")
-    } else {
-        first_non_empty_line(&content)
-            .unwrap_or("Thought")
-            .to_owned()
-    };
-    let summary_tooltip = summary.clone();
-    let has_body = !content.trim().is_empty();
-    let body_text = StoredValue::new(content);
-    let is_open = move || key.with_value(|k| is_expanded(expanded, k)) || (streaming && !has_body);
-    let node_cls = if streaming {
-        "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-active text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] flex-none"
-    } else {
-        "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-well text-text-muted shadow-[inset_0_0_0_1px_var(--border)] flex-none"
-    };
-    let title_cls = if streaming {
-        format!(
-            "min-w-0 flex-1 text-[13.5px] font-medium truncate {}",
-            ShimmerPace::Calm.text_class()
-        )
-    } else {
-        String::from(
-            "min-w-0 flex-1 text-[13.5px] font-medium text-text-muted group-hover/thinking:text-text-strong truncate transition-colors",
-        )
-    };
-
-    view! {
-        <div class=move || spine_item_class(has_next.get())>
-            <span class=node_cls aria-hidden="true">
-                <IconBrain class="!w-3.5 !h-3.5" />
-            </span>
-            <div class="min-w-0 flex flex-col">
-                <button
-                    type="button"
-                    aria-expanded=move || if is_open() { "true" } else { "false" }
-                    class="group/thinking w-full min-h-[34px] px-2 pl-1.5 rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
-                    on:click=move |_| key.with_value(|k| toggle_expand(expanded, k))
-                >
-                    <span class=title_cls title=summary_tooltip>{summary}</span>
-                    {streaming.then(|| view! {
-                        <span class="ml-auto text-[12px] text-text-muted whitespace-nowrap flex-none">"Live"</span>
-                    })}
-                    <span class=move || {
-                        let base = if streaming {
-                            "inline-flex flex-none text-text-muted transition-transform"
-                        } else {
-                            "ml-auto inline-flex flex-none text-text-muted transition-transform"
-                        };
-                        if key.with_value(|k| is_expanded(expanded, k)) {
-                            format!("{base} rotate-90")
-                        } else {
-                            String::from(base)
-                        }
-                    }>
-                        <IconChevronRight class="!w-3 !h-3" />
-                    </span>
-                </button>
-                <Show when=move || key.with_value(|k| is_expanded(expanded, k)) && has_body>
-                    <div class="px-2.5 pt-1 pb-2 text-[13px] leading-[1.65] text-text-muted whitespace-pre-wrap [overflow-wrap:anywhere]">
-                        {body_text.get_value()}
-                    </div>
-                </Show>
-            </div>
-        </div>
     }
 }
 
@@ -2090,32 +2007,10 @@ fn TurnErrorSpineRow(
     }
 }
 
-#[derive(Debug, Clone)]
-enum RawTraceEntry {
-    Thinking {
-        id: i64,
-        content: String,
-        streaming: bool,
-    },
-    Tool(ToolExecution),
-    Approval {
-        target: String,
-        reason: String,
-        decision: Option<ApprovalOutcome>,
-    },
-    Stopped {
-        block_id: i64,
-        detail: Option<String>,
-    },
-    TurnError {
-        block_id: i64,
-        message: String,
-    },
-}
-
 struct ToolOutcome {
     status: ToolRunStatus,
     output: String,
+    completed_at_ms: i64,
     task_id: Option<i64>,
     draft_path: Option<String>,
     status_label: Option<String>,
@@ -2149,6 +2044,7 @@ impl BlockOutcomeIndex {
                         ToolOutcome {
                             status: ToolRunStatus::Done,
                             output: content.clone(),
+                            completed_at_ms: block.created_at,
                             task_id: *task_id,
                             draft_path: draft_path.clone(),
                             status_label: status_label.clone(),
@@ -2167,6 +2063,7 @@ impl BlockOutcomeIndex {
                         ToolOutcome {
                             status: ToolRunStatus::Error,
                             output: message.clone(),
+                            completed_at_ms: block.created_at,
                             task_id: None,
                             draft_path: None,
                             status_label: None,
@@ -2211,12 +2108,23 @@ struct TurnBuilder {
     active_key: String,
     seen_calls: HashSet<String>,
     stream_id_seq: i64,
+    turn_anchor: i64,
+    turn_thinking_ordinal: usize,
 }
 
 impl TurnBuilder {
     fn ensure_key(&mut self, candidate: String) {
         if self.active_key.is_empty() {
             self.active_key = candidate;
+        }
+    }
+
+    fn next_thinking_id(&mut self) -> ThinkingStableId {
+        let ordinal = self.turn_thinking_ordinal;
+        self.turn_thinking_ordinal += 1;
+        ThinkingStableId::TurnSlot {
+            turn_anchor: self.turn_anchor,
+            ordinal,
         }
     }
 
@@ -2240,10 +2148,12 @@ impl TurnBuilder {
                 copy_text: std::mem::take(&mut self.copy).join("\n\n"),
             });
         }
+        self.turn_thinking_ordinal = 0;
     }
 
-    fn push_boundary(&mut self, item: TurnItem) {
+    fn push_boundary(&mut self, anchor_block_id: i64, item: TurnItem) {
         self.flush_assistant();
+        self.turn_anchor = anchor_block_id;
         self.turns.push(item);
     }
 
@@ -2255,6 +2165,7 @@ impl TurnBuilder {
         queued_from: Option<i64>,
     ) {
         self.flush_assistant();
+        self.turn_anchor = block_id;
         if let Some(TurnItem::User {
             block_id: turn_block_id,
             attachments,
@@ -2289,6 +2200,7 @@ impl TurnBuilder {
         queued_from: Option<i64>,
     ) {
         self.flush_assistant();
+        self.turn_anchor = block_id;
         if let Some(TurnItem::User {
             block_id: turn_block_id,
             prev_block_id: turn_prev_block_id,
@@ -2343,10 +2255,13 @@ impl TurnBuilder {
                 queued_from,
             } => self.push_user_text(block.id, prev_block_id, content.clone(), *queued_from),
             ManagerBlockPayloadDto::Compacted { reason } => {
-                self.push_boundary(TurnItem::Compacted {
-                    key: format!("cp-{}", block.id),
-                    reason: reason.clone(),
-                });
+                self.push_boundary(
+                    block.id,
+                    TurnItem::Compacted {
+                        key: format!("cp-{}", block.id),
+                        reason: reason.clone(),
+                    },
+                );
             }
             ManagerBlockPayloadDto::ModelSwitch {
                 from_harness,
@@ -2354,54 +2269,66 @@ impl TurnBuilder {
                 to_harness,
                 to_model,
                 compacted,
-            } => self.push_boundary(TurnItem::ModelSwitch {
-                key: format!("ms-{}", block.id),
-                from_harness: from_harness.clone(),
-                from_model: from_model.clone(),
-                to_harness: to_harness.clone(),
-                to_model: to_model.clone(),
-                compacted: *compacted,
-            }),
+            } => self.push_boundary(
+                block.id,
+                TurnItem::ModelSwitch {
+                    key: format!("ms-{}", block.id),
+                    from_harness: from_harness.clone(),
+                    from_model: from_model.clone(),
+                    to_harness: to_harness.clone(),
+                    to_model: to_model.clone(),
+                    compacted: *compacted,
+                },
+            ),
             ManagerBlockPayloadDto::ScheduledWake {
                 schedule_id,
                 label,
                 prompt,
                 fired_at,
-            } => self.push_boundary(TurnItem::ScheduledWake {
-                key: format!("sw-{}", block.id),
-                schedule_id: *schedule_id,
-                label: label.clone(),
-                prompt: prompt.clone(),
-                fired_at: *fired_at,
-            }),
+            } => self.push_boundary(
+                block.id,
+                TurnItem::ScheduledWake {
+                    key: format!("sw-{}", block.id),
+                    schedule_id: *schedule_id,
+                    label: label.clone(),
+                    prompt: prompt.clone(),
+                    fired_at: *fired_at,
+                },
+            ),
             ManagerBlockPayloadDto::BoardNotification {
                 from_cursor,
                 to_cursor,
                 event_count,
                 markdown,
                 delivered_at,
-            } => self.push_boundary(TurnItem::BoardNotification {
-                key: format!("bn-{}", block.id),
-                from_cursor: *from_cursor,
-                to_cursor: *to_cursor,
-                event_count: *event_count,
-                markdown: markdown.clone(),
-                delivered_at: *delivered_at,
-            }),
+            } => self.push_boundary(
+                block.id,
+                TurnItem::BoardNotification {
+                    key: format!("bn-{}", block.id),
+                    from_cursor: *from_cursor,
+                    to_cursor: *to_cursor,
+                    event_count: *event_count,
+                    markdown: markdown.clone(),
+                    delivered_at: *delivered_at,
+                },
+            ),
             ManagerBlockPayloadDto::SubagentNotification {
                 subagent_id,
                 role,
                 status,
                 summary,
                 notified_at,
-            } => self.push_boundary(TurnItem::SubagentNotification {
-                key: format!("sn-{}", block.id),
-                subagent_id: *subagent_id,
-                role: role.clone(),
-                status: *status,
-                summary: summary.clone(),
-                notified_at: *notified_at,
-            }),
+            } => self.push_boundary(
+                block.id,
+                TurnItem::SubagentNotification {
+                    key: format!("sn-{}", block.id),
+                    subagent_id: *subagent_id,
+                    role: role.clone(),
+                    status: *status,
+                    summary: summary.clone(),
+                    notified_at: *notified_at,
+                },
+            ),
             _ => self.push_assistant_block(block, index),
         }
     }
@@ -2425,11 +2352,13 @@ impl TurnBuilder {
             }
             ManagerBlockPayloadDto::Thinking { content } => {
                 self.ensure_key(format!("a-{}", block.id));
-                self.trace.push(RawTraceEntry::Thinking {
-                    id: block.id,
+                let id = self.next_thinking_id();
+                self.trace.push(RawTraceEntry::Thinking(ThinkingStep {
+                    id,
                     content: content.clone(),
                     streaming: false,
-                });
+                    measured_duration_ms: None,
+                }));
             }
             ManagerBlockPayloadDto::ToolCall {
                 call_id,
@@ -2440,15 +2369,14 @@ impl TurnBuilder {
             } => {
                 self.ensure_key(format!("a-{}", block.id));
                 self.seen_calls.extend(std::iter::once(call_id.clone()));
-                let tool = build_tool_execution(
-                    block.id,
-                    call_id,
-                    name,
-                    input,
-                    presentation,
-                    index.results_by_block.get(&block.id),
-                );
-                self.trace.push(RawTraceEntry::Tool(tool));
+                let outcome = index.results_by_block.get(&block.id);
+                let tool =
+                    build_tool_execution(block.id, call_id, name, input, presentation, outcome);
+                self.trace.push(RawTraceEntry::Tool {
+                    tool,
+                    started_at_ms: block.created_at,
+                    ended_at_ms: outcome.map(|res| res.completed_at_ms),
+                });
             }
             ManagerBlockPayloadDto::ApprovalRequest { target, reason, .. } => {
                 self.ensure_key(format!("a-{}", block.id));
@@ -2497,11 +2425,13 @@ impl TurnBuilder {
         self.ensure_key(format!("stream-{}", tail.stream_id));
         match &tail.kind {
             ManagerStreamKind::Thinking => {
-                self.trace.push(RawTraceEntry::Thinking {
-                    id: synthetic_id,
+                let id = self.next_thinking_id();
+                self.trace.push(RawTraceEntry::Thinking(ThinkingStep {
+                    id,
                     content: tail.content.clone(),
                     streaming: true,
-                });
+                    measured_duration_ms: None,
+                }));
             }
             ManagerStreamKind::ToolCall {
                 call_id,
@@ -2517,7 +2447,11 @@ impl TurnBuilder {
                         presentation.as_ref(),
                         None,
                     );
-                    self.trace.push(RawTraceEntry::Tool(tool));
+                    self.trace.push(RawTraceEntry::Tool {
+                        tool,
+                        started_at_ms: tail.updated_at,
+                        ended_at_ms: None,
+                    });
                 }
             }
             ManagerStreamKind::Text => {
@@ -2638,82 +2572,6 @@ fn build_turns(
     builder.finish()
 }
 
-fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode> {
-    let mut nodes = Vec::new();
-    let mut exploration: Vec<ToolExecution> = Vec::new();
-
-    let flush_exploration = |buf: &mut Vec<ToolExecution>, out: &mut Vec<SpineNode>| {
-        if let Some(first) = buf.first() {
-            let id = first.stable_id();
-            out.push(SpineNode::ExplorationGroup {
-                id,
-                tools: std::mem::take(buf),
-            });
-        }
-    };
-
-    for entry in entries {
-        match entry {
-            RawTraceEntry::Tool(tool) if tool.kind.category() == ManagerToolCategory::Explore => {
-                exploration.push(tool);
-            }
-            RawTraceEntry::Tool(tool)
-                if tool.kind == ManagerToolKind::Think && tool.status != ToolRunStatus::Error =>
-            {
-                flush_exploration(&mut exploration, &mut nodes);
-                let content = tool
-                    .description
-                    .filter(|d| !d.trim().is_empty())
-                    .or_else(|| tool.output.filter(|o| !o.trim().is_empty()))
-                    .unwrap_or(tool.summary);
-                nodes.push(SpineNode::Thinking {
-                    id: tool.block_id,
-                    content,
-                    streaming: tool.status == ToolRunStatus::Running,
-                });
-            }
-            RawTraceEntry::Tool(tool) => {
-                flush_exploration(&mut exploration, &mut nodes);
-                nodes.push(SpineNode::Milestone(tool));
-            }
-            RawTraceEntry::Thinking {
-                id,
-                content,
-                streaming,
-            } => {
-                flush_exploration(&mut exploration, &mut nodes);
-                nodes.push(SpineNode::Thinking {
-                    id,
-                    content,
-                    streaming,
-                });
-            }
-            RawTraceEntry::Approval {
-                target,
-                reason,
-                decision,
-            } => {
-                flush_exploration(&mut exploration, &mut nodes);
-                nodes.push(SpineNode::Approval {
-                    target,
-                    reason,
-                    decision,
-                });
-            }
-            RawTraceEntry::Stopped { block_id, detail } => {
-                flush_exploration(&mut exploration, &mut nodes);
-                nodes.push(SpineNode::Stopped { block_id, detail });
-            }
-            RawTraceEntry::TurnError { block_id, message } => {
-                flush_exploration(&mut exploration, &mut nodes);
-                nodes.push(SpineNode::TurnError { block_id, message });
-            }
-        }
-    }
-    flush_exploration(&mut exploration, &mut nodes);
-    nodes
-}
-
 #[cfg(test)]
 mod tests {
     use beamshift_contracts::{
@@ -2726,7 +2584,10 @@ mod tests {
         AssistantSegment, SpineNode, TurnItem, build_turns, format_compaction_reason,
         format_model_switch_labels,
     };
-    use crate::manager::tool_view::{ToolRunStatus, ToolStableId};
+    use crate::manager::chain_summary::CollapsibleToolKind;
+    use crate::manager::tool_view::{
+        ChainStableId, ExpandKey, ThinkingStableId, ToolRunStatus, ToolStableId,
+    };
 
     fn presentation(
         kind: ManagerToolKind,
@@ -2800,14 +2661,14 @@ mod tests {
         let [AssistantSegment::Spine(nodes)] = segments.as_slice() else {
             return Err("expected single spine segment");
         };
-        let [SpineNode::ExplorationGroup { id, tools }] = nodes.as_slice() else {
-            return Err("expected single exploration group");
+        let [SpineNode::ToolChain { id, tools }] = nodes.as_slice() else {
+            return Err("expected single tool chain");
         };
         assert_eq!(*id, ToolStableId::Call(String::from("c1")));
         assert_eq!(tools.len(), 2);
-        assert_eq!(tools[0].status, ToolRunStatus::Done);
-        assert_eq!(tools[1].status, ToolRunStatus::Running);
-        assert_eq!(tools[1].kind, ManagerToolKind::BoardRead);
+        assert_eq!(tools[0].tool.status, ToolRunStatus::Done);
+        assert_eq!(tools[1].tool.status, ToolRunStatus::Running);
+        assert_eq!(tools[1].kind, CollapsibleToolKind::BoardRead);
         Ok(())
     }
 
@@ -2861,9 +2722,10 @@ mod tests {
         let [AssistantSegment::Spine(s_nodes)] = s_seg.as_slice() else {
             return Err("expected streaming spine");
         };
-        let [SpineNode::ExplorationGroup { id: stream_id, .. }] = s_nodes.as_slice() else {
-            return Err("expected streaming exploration group");
+        let [SpineNode::Tool(stream_tool)] = s_nodes.as_slice() else {
+            return Err("expected streaming standalone tool");
         };
+        let stream_id = stream_tool.stable_id();
 
         let [
             TurnItem::Assistant {
@@ -2876,17 +2738,67 @@ mod tests {
         let [AssistantSegment::Spine(p_nodes)] = p_seg.as_slice() else {
             return Err("expected persisted spine");
         };
-        let [
-            SpineNode::ExplorationGroup {
-                id: persisted_id, ..
-            },
-        ] = p_nodes.as_slice()
-        else {
-            return Err("expected persisted exploration group");
+        let [SpineNode::Tool(persisted_tool)] = p_nodes.as_slice() else {
+            return Err("expected persisted standalone tool");
         };
+        let persisted_id = persisted_tool.stable_id();
 
         assert_eq!(stream_id, persisted_id);
-        assert_eq!(*stream_id, ToolStableId::Call(String::from("call-stable")));
+        assert_eq!(stream_id, ToolStableId::Call(String::from("call-stable")));
+
+        let grown = build_turns(
+            &[ManagerBlockDto {
+                id: 99,
+                created_at: 2,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("call-stable"),
+                    name: String::from("run_command"),
+                    input: String::from(r#"{"CommandLine":"git status"}"#),
+                    interactive: false,
+                    presentation: presentation(
+                        ManagerToolKind::Command,
+                        "git status",
+                        "git status",
+                    ),
+                },
+            }],
+            &[ManagerStreamingTailDto {
+                stream_id: String::from("s2"),
+                kind: ManagerStreamKind::ToolCall {
+                    call_id: String::from("call-second"),
+                    name: String::from("run_command"),
+                    presentation: Box::new(presentation(
+                        ManagerToolKind::Command,
+                        "git diff",
+                        "git diff",
+                    )),
+                },
+                content: String::from(r#"{"CommandLine":"git diff"}"#),
+                updated_at: 3,
+            }],
+        );
+        let [
+            TurnItem::Assistant {
+                segments: g_seg, ..
+            },
+        ] = grown.as_slice()
+        else {
+            return Err("expected grown assistant turn");
+        };
+        let [AssistantSegment::Spine(g_nodes)] = g_seg.as_slice() else {
+            return Err("expected grown spine");
+        };
+        let [
+            SpineNode::ToolChain {
+                id: grown_id,
+                tools,
+            },
+        ] = g_nodes.as_slice()
+        else {
+            return Err("expected grown tool chain");
+        };
+        assert_eq!(*grown_id, stream_id);
+        assert_eq!(tools.len(), 2);
         Ok(())
     }
 
@@ -2962,12 +2874,309 @@ mod tests {
         assert!(matches!(
             nodes.as_slice(),
             [
-                SpineNode::ExplorationGroup { .. },
+                SpineNode::Tool(_),
                 SpineNode::Milestone(_),
-                SpineNode::Thinking { content, .. },
-                SpineNode::ExplorationGroup { .. },
-            ] if content == "Check git log next"
+                SpineNode::Thinking(step),
+                SpineNode::Tool(_),
+            ] if step.content == "Check git log next"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn build_turns_splits_chains_on_prose_and_errors_and_groups_interleaved_activity()
+    -> Result<(), &'static str> {
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 1,
+                created_at: 1_700_000_000_000,
+                payload: ManagerBlockPayloadDto::Thinking {
+                    content: String::from("First thought"),
+                },
+            },
+            ManagerBlockDto {
+                id: 2,
+                created_at: 1_700_000_015_000,
+                payload: ManagerBlockPayloadDto::Thinking {
+                    content: String::from("Second thought"),
+                },
+            },
+            ManagerBlockDto {
+                id: 3,
+                created_at: 1_700_000_020_000,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("e1"),
+                    name: String::from("edit_file"),
+                    input: String::new(),
+                    interactive: false,
+                    presentation: presentation(ManagerToolKind::Edit, "a.rs", "a.rs"),
+                },
+            },
+            ManagerBlockDto {
+                id: 4,
+                created_at: 1_700_000_021_000,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("e2"),
+                    name: String::from("edit_file"),
+                    input: String::new(),
+                    interactive: false,
+                    presentation: presentation(ManagerToolKind::Edit, "b.rs", "b.rs"),
+                },
+            },
+            ManagerBlockDto {
+                id: 5,
+                created_at: 1_700_000_022_000,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("cmd-fail"),
+                    name: String::from("run_command"),
+                    input: String::new(),
+                    interactive: false,
+                    presentation: presentation(
+                        ManagerToolKind::Command,
+                        "cargo test",
+                        "cargo test",
+                    ),
+                },
+            },
+            ManagerBlockDto {
+                id: 6,
+                created_at: 1_700_000_023_000,
+                payload: ManagerBlockPayloadDto::ToolError {
+                    call_id: String::from("cmd-fail"),
+                    source_block_id: 5,
+                    message: String::from("test failed"),
+                },
+            },
+            ManagerBlockDto {
+                id: 7,
+                created_at: 1_700_000_024_000,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::Assistant,
+                    content: String::from("Found the failure."),
+                    queued_from: None,
+                },
+            },
+            ManagerBlockDto {
+                id: 8,
+                created_at: 1_700_000_025_000,
+                payload: ManagerBlockPayloadDto::Thinking {
+                    content: String::from("Re-running checks"),
+                },
+            },
+        ];
+        let tails = vec![ManagerStreamingTailDto {
+            stream_id: String::from("tail-think"),
+            kind: ManagerStreamKind::Thinking,
+            content: String::from("Verifying fix"),
+            updated_at: 1_700_000_037_000,
+        }];
+
+        let turns = build_turns(&blocks, &tails);
+        let [TurnItem::Assistant { segments, .. }] = turns.as_slice() else {
+            return Err("expected single assistant turn");
+        };
+        let [
+            AssistantSegment::Spine(before_prose),
+            AssistantSegment::Prose { content, .. },
+            AssistantSegment::Spine(after_prose),
+        ] = segments.as_slice()
+        else {
+            return Err("expected spine, prose, spine segments");
+        };
+        assert_eq!(content, "Found the failure.");
+        let [
+            SpineNode::ActivityChain {
+                id: activity_id,
+                items,
+            },
+            SpineNode::Milestone(failed_cmd),
+        ] = before_prose.as_slice()
+        else {
+            return Err("expected activity chain and failed milestone before prose");
+        };
+        assert_eq!(
+            *activity_id,
+            ChainStableId::Thinking(ThinkingStableId::TurnSlot {
+                turn_anchor: 0,
+                ordinal: 0,
+            })
+        );
+        assert_eq!(items.len(), 4);
+        assert_eq!(failed_cmd.status, ToolRunStatus::Error);
+
+        let [
+            SpineNode::ThinkingChain {
+                id: second_think_id,
+                steps: live_steps,
+            },
+        ] = after_prose.as_slice()
+        else {
+            return Err("expected live thinking chain after prose");
+        };
+        assert_eq!(
+            *second_think_id,
+            ThinkingStableId::TurnSlot {
+                turn_anchor: 0,
+                ordinal: 2,
+            }
+        );
+        assert_eq!(live_steps.len(), 2);
+        assert_eq!(live_steps[0].measured_duration_ms, None);
+        assert_eq!(live_steps[1].measured_duration_ms, None);
+        assert!(live_steps[1].streaming);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_thinking_and_think_tool_keep_identical_expand_keys_when_persisted()
+    -> Result<(), &'static str> {
+        let user_block = ManagerBlockDto {
+            id: 50,
+            created_at: 1_000,
+            payload: ManagerBlockPayloadDto::Text {
+                role: ManagerRole::User,
+                content: String::from("Investigate the issue"),
+                queued_from: None,
+            },
+        };
+        let persisted_first_thought = ManagerBlockDto {
+            id: 51,
+            created_at: 2_000,
+            payload: ManagerBlockPayloadDto::Thinking {
+                content: String::from("First thought"),
+            },
+        };
+
+        let while_streaming = build_turns(
+            &[user_block.clone(), persisted_first_thought.clone()],
+            &[ManagerStreamingTailDto {
+                stream_id: String::from("ephemeral-stream-99"),
+                kind: ManagerStreamKind::Thinking,
+                content: String::from("Second thought streaming"),
+                updated_at: 3_000,
+            }],
+        );
+        let after_persisted = build_turns(
+            &[
+                user_block.clone(),
+                persisted_first_thought,
+                ManagerBlockDto {
+                    id: 52,
+                    created_at: 4_000,
+                    payload: ManagerBlockPayloadDto::Thinking {
+                        content: String::from("Second thought final"),
+                    },
+                },
+            ],
+            &[],
+        );
+
+        let extract_second_step_key = |turns: &[TurnItem]| -> Result<ExpandKey, &'static str> {
+            let [TurnItem::User { .. }, TurnItem::Assistant { segments, .. }] = turns else {
+                return Err("expected user + assistant turns");
+            };
+            let [AssistantSegment::Spine(nodes)] = segments.as_slice() else {
+                return Err("expected single spine segment");
+            };
+            let [SpineNode::ThinkingChain { steps, .. }] = nodes.as_slice() else {
+                return Err("expected thinking chain");
+            };
+            Ok(ExpandKey::ThinkingStep(steps[1].id.clone()))
+        };
+
+        let streaming_key = extract_second_step_key(&while_streaming)?;
+        let persisted_key = extract_second_step_key(&after_persisted)?;
+        assert_eq!(streaming_key, persisted_key);
+        assert_eq!(
+            streaming_key,
+            ExpandKey::ThinkingStep(ThinkingStableId::TurnSlot {
+                turn_anchor: 50,
+                ordinal: 1,
+            })
+        );
+
+        let think_streaming = build_turns(
+            std::slice::from_ref(&user_block),
+            &[ManagerStreamingTailDto {
+                stream_id: String::from("stream-think-tool"),
+                kind: ManagerStreamKind::ToolCall {
+                    call_id: String::from("call-think-1"),
+                    name: String::from("think"),
+                    presentation: Box::new(presentation(
+                        ManagerToolKind::Think,
+                        "Thought",
+                        "Checking invariants",
+                    )),
+                },
+                content: String::from(r#"{"thought":"Checking invariants"}"#),
+                updated_at: 5_000,
+            }],
+        );
+        let think_persisted = build_turns(
+            &[
+                user_block,
+                ManagerBlockDto {
+                    id: 60,
+                    created_at: 5_000,
+                    payload: ManagerBlockPayloadDto::ToolCall {
+                        call_id: String::from("call-think-1"),
+                        name: String::from("think"),
+                        input: String::from(r#"{"thought":"Checking invariants"}"#),
+                        interactive: false,
+                        presentation: presentation(
+                            ManagerToolKind::Think,
+                            "Thought",
+                            "Checking invariants",
+                        ),
+                    },
+                },
+                ManagerBlockDto {
+                    id: 61,
+                    created_at: 7_400,
+                    payload: ManagerBlockPayloadDto::ToolResult {
+                        call_id: String::from("call-think-1"),
+                        source_block_id: 60,
+                        content: String::from("Checking invariants"),
+                        render_version: 1,
+                        task_id: None,
+                        draft_path: None,
+                        status_label: None,
+                        description: None,
+                        quotes: Vec::new(),
+                    },
+                },
+            ],
+            &[],
+        );
+
+        let extract_think_step =
+            |turns: &[TurnItem]| -> Result<(ExpandKey, Option<u64>), &'static str> {
+                let [TurnItem::User { .. }, TurnItem::Assistant { segments, .. }] = turns else {
+                    return Err("expected user + assistant turns");
+                };
+                let [AssistantSegment::Spine(nodes)] = segments.as_slice() else {
+                    return Err("expected single spine segment");
+                };
+                let [SpineNode::Thinking(step)] = nodes.as_slice() else {
+                    return Err("expected standalone thinking node");
+                };
+                Ok((
+                    ExpandKey::ThinkingStep(step.id.clone()),
+                    step.measured_duration_ms,
+                ))
+            };
+
+        let (think_stream_key, think_stream_dur) = extract_think_step(&think_streaming)?;
+        let (think_done_key, think_done_dur) = extract_think_step(&think_persisted)?;
+        assert_eq!(think_stream_key, think_done_key);
+        assert_eq!(
+            think_stream_key,
+            ExpandKey::ThinkingStep(ThinkingStableId::Tool(ToolStableId::Call(String::from(
+                "call-think-1"
+            ))))
+        );
+        assert_eq!(think_stream_dur, None);
+        assert_eq!(think_done_dur, Some(2_400));
         Ok(())
     }
 
@@ -3075,10 +3284,7 @@ mod tests {
         };
         assert!(matches!(
             nodes.as_slice(),
-            [
-                SpineNode::ExplorationGroup { .. },
-                SpineNode::Stopped { detail: None, .. }
-            ]
+            [SpineNode::Tool(_), SpineNode::Stopped { detail: None, .. }]
         ));
         assert_eq!(
             turns[3],

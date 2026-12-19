@@ -2,6 +2,7 @@
 
 mod attachments;
 mod boot_status;
+mod chain_summary;
 mod composer;
 mod dictate;
 mod exploration;
@@ -13,6 +14,7 @@ mod railbar;
 mod rich_copy;
 mod schedules;
 mod spine;
+mod spine_chains;
 mod subagents;
 mod time_format;
 mod tool_view;

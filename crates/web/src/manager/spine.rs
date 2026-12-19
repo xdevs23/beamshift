@@ -37,7 +37,7 @@ use crate::manager::tool_view::{
     ExpandKey, MilestoneToolRow, ShimmerPace, ThinkingStableId, ToolExecution, ToolRunStatus,
     spine_item_class, working_spine_dot_node,
 };
-use crate::markdown::{render_markdown, render_markdown_prose};
+use crate::markdown::{MarkdownFileScope, render_markdown, render_markdown_prose};
 use crate::styles::{BTN, BTN_PRIMARY, POP_SHEET};
 
 #[derive(Clone, Copy)]
@@ -1005,8 +1005,7 @@ fn BoardNotificationDivider(
                         body.with_value(|raw| {
                             render_markdown(
                                 raw,
-                                &pid,
-                                &root,
+                                MarkdownFileScope::manager(&pid, &root),
                                 "text-[13px] leading-[1.55] text-text gap-1.5 [&_p]:leading-[1.55]",
                             )
                         })
@@ -1311,8 +1310,7 @@ fn UserBubbleDisplay(
                     original.with_value(|raw| {
                         render_markdown(
                             raw,
-                            &pid,
-                            &root,
+                            MarkdownFileScope::manager(&pid, &root),
                             "text-[14px] leading-[1.6] text-text-strong gap-2 [&_p]:leading-[1.7]",
                         )
                     })
@@ -1621,7 +1619,11 @@ fn AssistantTurnItem(
                             .into_any(),
                             AssistantSegment::Prose { content, streaming } => view! {
                                 <div class="pr-8 max-md:pr-7 min-w-0">
-                                    {render_markdown_prose(&content, &pid, &root, streaming)}
+                                    {render_markdown_prose(
+                                        &content,
+                                        MarkdownFileScope::manager(&pid, &root),
+                                        streaming,
+                                    )}
                                 </div>
                             }
                             .into_any(),

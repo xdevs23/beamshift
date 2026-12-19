@@ -63,7 +63,7 @@ use pressure::{
     select_oldest_candidate_with_rss,
 };
 
-pub(crate) const MANAGER_PROJECT_MOUNT_PATH: &str = "/project";
+pub(crate) use beamshift_contracts::MANAGER_PROJECT_MOUNT_PATH;
 const MANAGER_WORKSPACES_DIR: &str = "manager-workspaces";
 const LAUNCHER_STDERR_TAIL_BYTES: usize = 8 * 1024;
 const LAUNCHER_STDERR_READ_CHUNK_BYTES: usize = 1024;

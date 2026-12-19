@@ -14,7 +14,7 @@ use crate::icons::{
     IconFileText, IconQuote,
 };
 use crate::manager::boot_status::progress_percent;
-use crate::markdown::{render_inline_markdown, safe_project_file_href};
+use crate::markdown::{MarkdownFileScope, render_inline_markdown, safe_project_file_href};
 
 const SHIMMER_FAST_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-shimmer-fast";
 const SHIMMER_CALM_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_20%,var(--text-strong)_50%,var(--text-muted)_80%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-shimmer-calm";
@@ -491,7 +491,7 @@ fn render_quotes_section(
         .map(|quote| {
             view! {
                 <div class="border-l-2 border-border-strong pl-2.5 text-[13px] leading-[1.55] text-text">
-                    {render_inline_markdown(quote, project_id, project_root)}
+                    {render_inline_markdown(quote, MarkdownFileScope::manager(project_id, project_root))}
                 </div>
             }
             .into_any()
@@ -517,7 +517,9 @@ fn draft_card_href(
     if let Some(id) = draft_id.filter(|&id| id > 0) {
         return Some(api::draft_content_url(id));
     }
-    draft_path.and_then(|path| safe_project_file_href(path, project_id, project_root))
+    draft_path.and_then(|path| {
+        safe_project_file_href(path, MarkdownFileScope::manager(project_id, project_root))
+    })
 }
 
 fn draft_card_subtitle(draft_kind: Option<DraftKindWire>, task_id: Option<i64>) -> String {

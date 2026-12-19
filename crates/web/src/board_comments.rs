@@ -17,7 +17,7 @@ use crate::board_fields::{SaveError, SaveFailure, SaveIndicator, SaveState, run_
 use crate::board_form::{AuthorBadge, blur_event_target};
 use crate::board_state::BoardCtx;
 use crate::icons::{IconPaperclip, IconReply, IconTrash};
-use crate::markdown::render_markdown;
+use crate::markdown::{MarkdownFileScope, render_markdown};
 use crate::sessions::format_relative_age;
 use crate::staged_attachments::{
     StagedAttachmentController, StagedAttachmentEndpoint, attach_picked_files, handle_staged_drop,
@@ -449,8 +449,7 @@ fn CommentCardBlocks(
                                         project_root.with_value(|root| {
                                             render_markdown(
                                                 &content,
-                                                pid,
-                                                root,
+                                                MarkdownFileScope::project(pid, root),
                                                 "text-[13px] leading-[1.5] text-text gap-1.5",
                                             )
                                         })

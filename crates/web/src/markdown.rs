@@ -1,16 +1,53 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod autolink;
+#[cfg(test)]
+mod tests;
+
+use beamshift_contracts::MANAGER_PROJECT_MOUNT_PATH;
 use leptos::prelude::*;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::project_file_url;
+pub(crate) use autolink::autolink_external_urls;
+
+use crate::api::{project_file_url, project_worktree_file_url};
 use crate::clipboard::write_text_to_clipboard;
 use crate::icons::{IconCheck, IconCopy};
-use crate::links::LinkTarget;
+use crate::links::{LinkTarget, split_line_col_suffix};
 use crate::manager::COPY_FEEDBACK_MS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkdownFileScope<'a> {
+    pub project_id: &'a str,
+    pub project_root: &'a str,
+    pub worktree_id: Option<&'a str>,
+    pub allow_vm_mount: bool,
+}
+
+impl<'a> MarkdownFileScope<'a> {
+    #[must_use]
+    pub const fn project(project_id: &'a str, project_root: &'a str) -> Self {
+        Self {
+            project_id,
+            project_root,
+            worktree_id: None,
+            allow_vm_mount: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn manager(project_id: &'a str, project_root: &'a str) -> Self {
+        Self {
+            project_id,
+            project_root,
+            worktree_id: None,
+            allow_vm_mount: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MdNode {
@@ -34,6 +71,8 @@ pub(crate) enum MdNode {
         rows: Vec<Vec<Vec<MdNode>>>,
     },
     Text(String),
+    PlainText(String),
+    RawHtml(String),
     Strong(Vec<MdNode>),
     Emphasis(Vec<MdNode>),
     Strikethrough(Vec<MdNode>),
@@ -77,15 +116,18 @@ enum OpenFrame {
         href: Option<String>,
         children: Vec<MdNode>,
     },
+    Image {
+        alt: String,
+        depth: usize,
+    },
 }
 
 pub fn render_markdown_prose(
     content: &str,
-    project_id: &str,
-    project_root: &str,
+    scope: MarkdownFileScope<'_>,
     streaming: bool,
 ) -> impl IntoView + use<> {
-    let nodes = parse_markdown(content, project_id, project_root);
+    let nodes = parse_markdown(content, scope);
     let last_idx = nodes.len().saturating_sub(1);
     view! {
         <div
@@ -103,11 +145,10 @@ pub fn render_markdown_prose(
 
 pub fn render_markdown(
     content: &str,
-    project_id: &str,
-    project_root: &str,
+    scope: MarkdownFileScope<'_>,
     class: &'static str,
 ) -> impl IntoView + use<> {
-    let nodes = parse_markdown(content, project_id, project_root);
+    let nodes = parse_markdown(content, scope);
     view! {
         <div class=format!("[overflow-wrap:anywhere] min-w-0 flex flex-col {class}")>
             {nodes
@@ -120,10 +161,9 @@ pub fn render_markdown(
 
 pub fn render_inline_markdown(
     content: &str,
-    project_id: &str,
-    project_root: &str,
+    scope: MarkdownFileScope<'_>,
 ) -> impl IntoView + use<> {
-    let nodes = parse_markdown(content, project_id, project_root);
+    let nodes = parse_markdown(content, scope);
     nodes
         .into_iter()
         .map(|node| match node {
@@ -133,30 +173,48 @@ pub fn render_inline_markdown(
         .collect_view()
 }
 
-pub fn safe_project_file_href(raw: &str, project_id: &str, project_root: &str) -> Option<String> {
+pub fn safe_project_file_href(raw: &str, scope: MarkdownFileScope<'_>) -> Option<String> {
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
-    let (path_part, fragment) = split_fragment(raw);
+    let (path_part, fragment) = match split_fragment(raw) {
+        (path, Some(frag)) => (path, Some(frag.to_owned())),
+        (path, None) => match split_line_col_suffix(path) {
+            Some((base, frag)) => (base, Some(frag)),
+            None => (path, None),
+        },
+    };
+    resolve_project_file_path(path_part, fragment.as_deref(), scope)
+}
+
+fn resolve_project_file_path(
+    path_part: &str,
+    fragment: Option<&str>,
+    scope: MarkdownFileScope<'_>,
+) -> Option<String> {
+    if path_part.is_empty() || path_part.chars().any(char::is_control) {
+        return None;
+    }
     if path_part.starts_with('/') {
-        let rel = strip_project_root(path_part, project_root)?;
-        return format_project_href(project_id, &rel, fragment);
+        let rel = strip_project_root(path_part, scope)?;
+        return format_project_href(scope, &rel, fragment);
     }
     if path_part.contains("://") || path_part.contains(':') {
         return None;
     }
     let clean = normalize_relative_path(path_part)?;
-    format_project_href(project_id, &clean, fragment)
+    format_project_href(scope, &clean, fragment)
 }
 
-fn parse_markdown(input: &str, project_id: &str, project_root: &str) -> Vec<MdNode> {
-    parse_markdown_nodes(input, |link_type, raw| {
+fn parse_markdown(input: &str, scope: MarkdownFileScope<'_>) -> Vec<MdNode> {
+    let nodes = parse_markdown_nodes(input, |link_type, raw| {
         if link_type == LinkType::Email {
             None
         } else {
-            resolve_safe_href(raw, project_id, project_root)
+            resolve_safe_href(raw, scope)
         }
-    })
+    });
+    autolink::autolink_nodes(nodes, scope)
 }
 
 pub(crate) fn parse_markdown_nodes<F>(input: &str, resolve_href: F) -> Vec<MdNode>
@@ -186,6 +244,24 @@ fn apply_event<F>(stack: &mut Vec<OpenFrame>, event: Event<'_>, resolve_href: &F
 where
     F: Fn(LinkType, &str) -> Option<String>,
 {
+    if let Some(OpenFrame::Image { alt, depth }) = stack.last_mut() {
+        match event {
+            Event::Start(Tag::Image { .. }) => *depth += 1,
+            Event::End(TagEnd::Image) => {
+                *depth -= 1;
+                if *depth == 0
+                    && let Some(OpenFrame::Image { alt, .. }) = stack.pop()
+                    && !alt.is_empty()
+                {
+                    push_node(stack, MdNode::PlainText(alt));
+                }
+            }
+            Event::Text(text) | Event::Code(text) => alt.push_str(text.as_ref()),
+            Event::SoftBreak | Event::HardBreak => alt.push(' '),
+            _ => {}
+        }
+        return;
+    }
     match event {
         Event::Start(tag) => {
             if let Some(frame) = open_tag(tag, resolve_href) {
@@ -204,7 +280,9 @@ where
         Event::SoftBreak => push_node(stack, MdNode::SoftBreak),
         Event::HardBreak => push_node(stack, MdNode::HardBreak),
         Event::Rule => push_node(stack, MdNode::Rule),
-        Event::Html(raw) | Event::InlineHtml(raw) => push_text(stack, raw.as_ref()),
+        Event::Html(raw) | Event::InlineHtml(raw) => {
+            push_node(stack, MdNode::RawHtml(raw.into_string()));
+        }
         Event::FootnoteReference(_)
         | Event::TaskListMarker(_)
         | Event::InlineMath(_)
@@ -257,6 +335,10 @@ where
         } => Some(OpenFrame::Link {
             href: resolve_href(link_type, dest_url.as_ref()),
             children: Vec::new(),
+        }),
+        Tag::Image { .. } => Some(OpenFrame::Image {
+            alt: String::new(),
+            depth: 1,
         }),
         _ => None,
     }
@@ -322,19 +404,34 @@ fn close_frame(stack: &mut [OpenFrame], frame: OpenFrame) {
         OpenFrame::Emphasis(children) => push_node(stack, MdNode::Emphasis(children)),
         OpenFrame::Strikethrough(children) => push_node(stack, MdNode::Strikethrough(children)),
         OpenFrame::Link { href, children } => push_node(stack, MdNode::Link { href, children }),
+        OpenFrame::Image { alt, .. } => {
+            if !alt.is_empty() {
+                push_node(stack, MdNode::PlainText(alt));
+            }
+        }
     }
 }
 
 fn push_text(stack: &mut [OpenFrame], text: &str) {
     if let Some(OpenFrame::CodeBlock { code, .. }) = stack.last_mut() {
         code.push_str(text);
-    } else {
-        push_node(stack, MdNode::Text(text.to_owned()));
+    } else if let Some(children) = active_children_mut(stack) {
+        if let Some(MdNode::Text(existing)) = children.last_mut() {
+            existing.push_str(text);
+        } else {
+            children.push(MdNode::Text(text.to_owned()));
+        }
     }
 }
 
 fn push_node(stack: &mut [OpenFrame], node: MdNode) {
-    let target = match stack.last_mut() {
+    if let Some(children) = active_children_mut(stack) {
+        children.push(node);
+    }
+}
+
+fn active_children_mut(stack: &mut [OpenFrame]) -> Option<&mut Vec<MdNode>> {
+    match stack.last_mut() {
         Some(
             OpenFrame::Root(children)
             | OpenFrame::Heading { children, .. }
@@ -348,9 +445,6 @@ fn push_node(stack: &mut [OpenFrame], node: MdNode) {
             | OpenFrame::Link { children, .. },
         ) => Some(children),
         _ => None,
-    };
-    if let Some(children) = target {
-        children.push(node);
     }
 }
 
@@ -391,7 +485,9 @@ fn render_node(node: MdNode, show_caret: bool) -> AnyView {
         MdNode::List { start, items } => render_list(start, items),
         MdNode::Rule => view! { <hr class="border-0 border-t border-divider my-1" /> }.into_any(),
         MdNode::Table { head, rows } => render_table(head, rows),
-        MdNode::Text(value) => view! { <span>{value}</span> }.into_any(),
+        MdNode::Text(value) | MdNode::PlainText(value) | MdNode::RawHtml(value) => {
+            view! { <span>{value}</span> }.into_any()
+        }
         MdNode::Strong(children) => {
             view! { <strong class="font-semibold text-text-strong">{render_children(children, false)}</strong> }.into_any()
         }
@@ -577,7 +673,7 @@ fn FencedCodeBlock(language: String, code: String) -> impl IntoView {
     }
 }
 
-fn resolve_safe_href(raw: &str, project_id: &str, project_root: &str) -> Option<String> {
+fn resolve_safe_href(raw: &str, scope: MarkdownFileScope<'_>) -> Option<String> {
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
@@ -585,12 +681,12 @@ fn resolve_safe_href(raw: &str, project_id: &str, project_root: &str) -> Option<
         return match target {
             LinkTarget::ExternalUrl(url) => Some(url),
             LinkTarget::LocalFile { path, fragment } => {
-                let rel = strip_project_root(&path, project_root)?;
-                format_project_href(project_id, &rel, fragment.as_deref())
+                let rel = strip_project_root(&path, scope)?;
+                format_project_href(scope, &rel, fragment.as_deref())
             }
         };
     }
-    safe_project_file_href(raw, project_id, project_root)
+    safe_project_file_href(raw, scope)
 }
 
 fn split_fragment(raw: &str) -> (&str, Option<&str>) {
@@ -623,28 +719,40 @@ fn normalize_relative_path(raw: &str) -> Option<String> {
     }
 }
 
-fn strip_project_root(absolute_path: &str, project_root: &str) -> Option<String> {
-    if !absolute_path.starts_with('/') || project_root.is_empty() {
+fn strip_project_root(absolute_path: &str, scope: MarkdownFileScope<'_>) -> Option<String> {
+    if !absolute_path.starts_with('/') {
         return None;
     }
-    let norm_root = project_root.trim_end_matches('/');
-    if norm_root.is_empty() {
-        return None;
+    let norm_root = scope.project_root.trim_end_matches('/');
+    if !norm_root.is_empty()
+        && let Some(rest) = absolute_path.strip_prefix(norm_root)
+        && let Some(rel) = rest.strip_prefix('/')
+    {
+        return normalize_relative_path(rel);
     }
-    let prefix = format!("{norm_root}/");
-    let rest = absolute_path.strip_prefix(&prefix)?;
-    normalize_relative_path(rest)
+    if scope.allow_vm_mount
+        && let Some(rest) = absolute_path.strip_prefix(MANAGER_PROJECT_MOUNT_PATH)
+        && let Some(rel) = rest.strip_prefix('/')
+    {
+        return normalize_relative_path(rel);
+    }
+    None
 }
 
 fn format_project_href(
-    project_id: &str,
+    scope: MarkdownFileScope<'_>,
     relative_path: &str,
     fragment: Option<&str>,
 ) -> Option<String> {
-    if project_id.is_empty() || relative_path.is_empty() {
+    if scope.project_id.is_empty() || relative_path.is_empty() {
         return None;
     }
-    let base = project_file_url(project_id, relative_path);
+    let base = match scope.worktree_id.filter(|id| !id.is_empty()) {
+        Some(worktree_id) => {
+            project_worktree_file_url(scope.project_id, worktree_id, relative_path)
+        }
+        None => project_file_url(scope.project_id, relative_path),
+    };
     Some(match fragment {
         Some(frag) => format!("{base}#{frag}"),
         None => base,

@@ -20,7 +20,7 @@ use crate::icons::{
 };
 use crate::manager::COPY_FEEDBACK_MS;
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
-use crate::markdown::render_markdown;
+use crate::markdown::{MarkdownFileScope, render_markdown};
 use crate::styles::ICON_BTN;
 
 use super::card::{CompactSubagentCard, SubagentStopButton};
@@ -249,8 +249,7 @@ pub(super) fn DrawerSubmittedResult(
                             <div class="min-w-0">
                                 {render_markdown(
                                     &content,
-                                    &pid,
-                                    &root,
+                                    MarkdownFileScope::manager(&pid, &root),
                                     "text-[13.5px] leading-[1.6] text-text gap-2 [&_p]:leading-[1.65]",
                                 )}
                             </div>

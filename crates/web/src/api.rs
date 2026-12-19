@@ -609,12 +609,27 @@ pub async fn stop_manager_subagent(
 
 pub fn project_file_url(project_id: &str, relative_path: &str) -> String {
     let encoded_id = encode_path_segment(project_id);
-    let encoded_path = relative_path
+    let encoded_path = encode_relative_path(relative_path);
+    format!("/api/projects/{encoded_id}/files/{encoded_path}")
+}
+
+pub fn project_worktree_file_url(
+    project_id: &str,
+    worktree_id: &str,
+    relative_path: &str,
+) -> String {
+    let encoded_id = encode_path_segment(project_id);
+    let encoded_wt = encode_path_segment(worktree_id);
+    let encoded_path = encode_relative_path(relative_path);
+    format!("/api/projects/{encoded_id}/worktrees/{encoded_wt}/files/{encoded_path}")
+}
+
+fn encode_relative_path(relative_path: &str) -> String {
+    relative_path
         .split('/')
         .map(encode_path_segment)
         .collect::<Vec<_>>()
-        .join("/");
-    format!("/api/projects/{encoded_id}/files/{encoded_path}")
+        .join("/")
 }
 
 pub fn draft_content_url(draft_id: i64) -> String {

@@ -3,11 +3,11 @@
 use pulldown_cmark::LinkType;
 
 use crate::links::{is_safe_http_url, strip_prefix_ignore_ascii_case};
-use crate::markdown::{MdNode, parse_markdown_nodes};
+use crate::markdown::{MdNode, autolink_external_urls, parse_markdown_nodes};
 
 #[must_use]
 pub(crate) fn markdown_to_sanitized_html(input: &str) -> String {
-    let nodes = parse_markdown_nodes(input, safe_rich_copy_href);
+    let nodes = autolink_external_urls(parse_markdown_nodes(input, safe_rich_copy_href));
     let mut out = String::with_capacity(input.len());
     render_html_nodes(&mut out, &nodes);
     out
@@ -78,7 +78,9 @@ fn render_html_node(out: &mut String, node: &MdNode) {
         MdNode::List { start, items } => render_html_list(out, *start, items),
         MdNode::Rule => out.push_str("<hr>"),
         MdNode::Table { head, rows } => render_html_table(out, head, rows),
-        MdNode::Text(value) => push_escaped_html(out, value),
+        MdNode::Text(value) | MdNode::PlainText(value) | MdNode::RawHtml(value) => {
+            push_escaped_html(out, value);
+        }
         MdNode::Strong(children) => {
             out.push_str("<strong>");
             render_html_nodes(out, children);
@@ -333,7 +335,7 @@ mod tests {
             concat!(
                 "<p>js mixed entity proto data vb file rel empty space ",
                 "<a href=\"https://example.com\">padded</a> ",
-                "&lt;  https://example.com  &gt; ",
+                "&lt;  <a href=\"https://example.com\">https://example.com</a>  &gt; ",
                 "&lt;a href=&quot;javascript:alert(1)&quot;&gt;raw&lt;/a&gt;</p>",
             )
         );
@@ -351,6 +353,28 @@ mod tests {
         assert_eq!(
             markdown_to_sanitized_html(md),
             "<p>5 &lt; 10 &amp; 10 &gt; 5 with &quot;double&quot; and &#39;single&#39; and &lt;script&gt;</p>"
+        );
+    }
+
+    #[test]
+    fn autolinks_bare_http_urls_in_rich_copy_without_linking_file_paths_or_unsafe_schemes() {
+        let md = concat!(
+            "Visit https://example.org/wiki/Conway's_Game_of_Life and ",
+            "HTTP://EXAMPLE.COM/path?a=1&b=2. ",
+            "Keep crates/web/src/lib.rs:42, /project/Cargo.toml, `https://example.com/code`, ",
+            "file:///project/Cargo.toml, javascript:alert(1), and ",
+            "![see https://example.com/alt](https://example.com/img.png) plain.",
+        );
+        assert_eq!(
+            markdown_to_sanitized_html(md),
+            concat!(
+                "<p>Visit <a href=\"https://example.org/wiki/Conway&#39;s_Game_of_Life\">",
+                "https://example.org/wiki/Conway&#39;s_Game_of_Life</a> and ",
+                "<a href=\"HTTP://EXAMPLE.COM/path?a=1&amp;b=2\">HTTP://EXAMPLE.COM/path?a=1&amp;b=2</a>. ",
+                "Keep crates/web/src/lib.rs:42, /project/Cargo.toml, <code>https://example.com/code</code>, ",
+                "file:///project/Cargo.toml, javascript:alert(1), and ",
+                "see https://example.com/alt plain.</p>",
+            )
         );
     }
 }

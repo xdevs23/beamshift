@@ -188,6 +188,7 @@ pub struct ManagerToolPresentationDto {
     pub quotes: Vec<String>,
 }
 
+pub const MANAGER_PROJECT_MOUNT_PATH: &str = "/project";
 pub const MAX_CUSTOM_MODEL_SLUG_LEN: usize = 256;
 pub const CUSTOM_MODEL_DEFAULT_EFFORT: ReasoningEffortLevel = ReasoningEffortLevel::Medium;
 pub const CUSTOM_MODEL_FALLBACK_EFFORTS: &[ReasoningEffortLevel] = ReasoningEffortLevel::ALL;

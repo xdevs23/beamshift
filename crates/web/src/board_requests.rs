@@ -12,7 +12,7 @@ use crate::board_state::BoardCtx;
 use crate::icons::{
     IconCheck, IconChevronDown, IconChevronRight, IconCircleQuestionMark, IconTrash,
 };
-use crate::markdown::render_markdown;
+use crate::markdown::{MarkdownFileScope, render_markdown};
 use crate::sessions::format_relative_age;
 use crate::styles::{BTN, BTN_PRIMARY, FIELD, ROW_ACTION};
 
@@ -173,8 +173,7 @@ fn OpenRequestCard(
             </div>
             {render_markdown(
                 &request.question,
-                &project_id,
-                &project_root,
+                MarkdownFileScope::project(&project_id, &project_root),
                 "text-[13px] leading-[1.5] text-text-strong gap-1.5",
             )}
             <textarea
@@ -262,8 +261,7 @@ fn ResolvedRequestRow(
             </div>
             {render_markdown(
                 &request.question,
-                &project_id,
-                &project_root,
+                MarkdownFileScope::project(&project_id, &project_root),
                 "text-[12.5px] leading-[1.5] text-text-muted gap-1.5",
             )}
             {if is_dismissed && request.answer.trim().is_empty() {
@@ -283,8 +281,7 @@ fn ResolvedRequestRow(
                     <div class=format!("pl-[9px] border-l-2 {border}")>
                         {render_markdown(
                             &request.answer,
-                            &project_id,
-                            &project_root,
+                            MarkdownFileScope::project(&project_id, &project_root),
                             "text-[13px] leading-[1.5] text-text gap-1.5",
                         )}
                     </div>

@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod paths;
+mod scan;
+#[cfg(test)]
+mod tests;
 
 use beamshift_contracts::{SPAN_WIDE, TermRow, TermSpan};
 
 pub use paths::{extract_path_candidates, inspect_path_at};
+use scan::next_explicit_url_span;
+pub(crate) use scan::{
+    DetectedLinkKind, detect_inline_code_link, scan_text_links, split_line_col_suffix,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkSegment {
@@ -353,37 +360,6 @@ pub(super) fn mask_explicit_url_cells(cells: &mut [(char, u16, u16)]) {
     }
 }
 
-fn next_explicit_url_span(
-    cells: &[(char, u16, u16)],
-    mut pos: usize,
-) -> Option<(usize, usize, LinkTarget)> {
-    while pos < cells.len() {
-        let Some(scheme_len) = match_scheme_at(cells, pos) else {
-            pos += 1;
-            continue;
-        };
-        if pos > 0 && is_scheme_blocker(cells[pos - 1].0) {
-            pos += 1;
-            continue;
-        }
-        let mut end = pos + scheme_len;
-        while end < cells.len() && is_url_body_char(cells[end].0) {
-            end += 1;
-        }
-        let trimmed_end = trim_url_end(cells, pos, end);
-        let raw_uri: String = cells[pos..trimmed_end]
-            .iter()
-            .map(|(ch, _, _)| *ch)
-            .filter(|ch| *ch != '\0')
-            .collect();
-        if let Some(target) = LinkTarget::parse_uri(&raw_uri) {
-            return Some((pos, trimmed_end, target));
-        }
-        pos = end.max(pos + 1);
-    }
-    None
-}
-
 pub(super) fn logical_line_bounds(lines: &[TermRow], row_idx: usize) -> (usize, usize) {
     let mut start = row_idx;
     while start > 0 && lines.get(start - 1).is_some_and(|line| line.wrapped) {
@@ -410,89 +386,6 @@ pub(crate) fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -
     let head = input.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
         .then(|| &input[prefix.len()..])
-}
-
-fn match_scheme_at(cells: &[(char, u16, u16)], start: usize) -> Option<usize> {
-    if matches_ascii_literal(cells, start, "https://") {
-        Some(8)
-    } else if matches_ascii_literal(cells, start, "http://")
-        || matches_ascii_literal(cells, start, "file://")
-    {
-        Some(7)
-    } else {
-        None
-    }
-}
-
-fn matches_ascii_literal(cells: &[(char, u16, u16)], start: usize, literal: &str) -> bool {
-    let bytes = literal.as_bytes();
-    if start + bytes.len() > cells.len() {
-        return false;
-    }
-    bytes.iter().enumerate().all(|(offset, expected)| {
-        cells[start + offset]
-            .0
-            .eq_ignore_ascii_case(&char::from(*expected))
-    })
-}
-
-const fn is_scheme_blocker(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
-}
-
-pub(super) fn is_url_body_char(ch: char) -> bool {
-    if ch == '\0' {
-        return true;
-    }
-    if ch.is_whitespace() || ch.is_control() {
-        return false;
-    }
-    if matches!(ch, '<' | '>' | '"' | '\'' | '`') {
-        return false;
-    }
-    !('\u{2500}'..='\u{257F}').contains(&ch)
-}
-
-fn trim_url_end(cells: &[(char, u16, u16)], start: usize, mut end: usize) -> usize {
-    while end > start {
-        let last = cells[end - 1].0;
-        if last == '\0' {
-            end -= 1;
-            continue;
-        }
-        let strip = match last {
-            '.' | ',' | ';' | ':' | '!' | '?' => true,
-            ')' => unmatched_closer(cells, start, end, '(', ')'),
-            ']' => unmatched_closer(cells, start, end, '[', ']'),
-            '}' => unmatched_closer(cells, start, end, '{', '}'),
-            _ => false,
-        };
-        if strip {
-            end -= 1;
-        } else {
-            break;
-        }
-    }
-    end
-}
-
-fn unmatched_closer(
-    cells: &[(char, u16, u16)],
-    start: usize,
-    end: usize,
-    open: char,
-    close: char,
-) -> bool {
-    let mut opens = 0_usize;
-    let mut closes = 0_usize;
-    for (ch, _, _) in &cells[start..end] {
-        if *ch == open {
-            opens += 1;
-        } else if *ch == close {
-            closes += 1;
-        }
-    }
-    closes > opens
 }
 
 fn build_segments(slice: &[(char, u16, u16)]) -> Vec<LinkSegment> {

@@ -4,10 +4,13 @@ use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{MAX_CHECK_PATH_BYTES, TermRow};
 
+use super::scan::{
+    ScanSurface, ScannedPathSpan, is_box_border_char, is_url_body_char, scan_path_spans,
+};
 use super::{
     GridCell, LinkHit, LinkSegment, LinkStyle, LinkTarget, build_row_cells, build_segments,
-    collect_explicit_url_ranges, find_explicit_url_hit_in_cells, is_url_body_char,
-    logical_line_bounds, mask_explicit_url_cells,
+    collect_explicit_url_ranges, find_explicit_url_hit_in_cells, logical_line_bounds,
+    mask_explicit_url_cells,
 };
 
 const MIN_ALT_WRAP_SPAN: usize = 20;
@@ -507,20 +510,12 @@ fn collect_softwrap_tokens(
     excluded_cells: &mut HashSet<(u16, u16)>,
     out: &mut Vec<PathSpanCandidate>,
 ) {
-    let mut pos = 0;
-    while pos < cells.len() {
-        while pos < cells.len() && is_hard_delimiter(cells[pos].0) {
-            pos += 1;
-        }
-        let start = pos;
-        while pos < cells.len() && !is_hard_delimiter(cells[pos].0) {
-            pos += 1;
-        }
-        if pos <= start {
-            continue;
-        }
-        let token = &cells[start..pos];
-        if contains_scheme_separator(token) {
+    let mut spans = Vec::new();
+    scan_path_spans(
+        cells,
+        0,
+        ScanSurface::Terminal,
+        |token| {
             let spans_multiple_rows = token
                 .first()
                 .zip(token.last())
@@ -528,10 +523,10 @@ fn collect_softwrap_tokens(
             if spans_multiple_rows {
                 excluded_cells.extend(token.iter().map(|&(_, r, c)| (r, c)));
             }
-        } else {
-            extract_candidates_from_token(token, true, out);
-        }
-    }
+        },
+        &mut spans,
+    );
+    push_scanned_candidates(cells, spans, true, out);
 }
 
 fn append_row_slice(
@@ -641,207 +636,31 @@ fn collect_tokens_from_cells(
     require_multi_row: bool,
     out: &mut Vec<PathSpanCandidate>,
 ) {
-    let mut pos = 0;
-    while pos < cells.len() {
-        while pos < cells.len() && is_hard_delimiter(cells[pos].0) {
-            pos += 1;
-        }
-        let start = pos;
-        while pos < cells.len() && !is_hard_delimiter(cells[pos].0) {
-            pos += 1;
-        }
-        if pos > start && !contains_scheme_separator(&cells[start..pos]) {
-            extract_candidates_from_token(&cells[start..pos], require_multi_row, out);
-        }
-    }
+    let mut spans = Vec::new();
+    scan_path_spans(cells, 0, ScanSurface::Terminal, |_| {}, &mut spans);
+    push_scanned_candidates(cells, spans, require_multi_row, out);
 }
 
-fn extract_candidates_from_token(
-    token: &[(char, u16, u16)],
+fn push_scanned_candidates(
+    cells: &[(char, u16, u16)],
+    spans: Vec<ScannedPathSpan>,
     require_multi_row: bool,
     out: &mut Vec<PathSpanCandidate>,
 ) {
-    let mut idx = 0;
-    while idx < token.len() {
-        while idx < token.len() && matches!(token[idx].0, ':' | '#') {
-            idx += 1;
+    for span in spans {
+        let segments = build_segments(&cells[span.start..span.end]);
+        let row_count_ok = !require_multi_row || segments.len() >= 2;
+        if !segments.is_empty() && row_count_ok {
+            out.push(PathSpanCandidate {
+                check_path: span.path,
+                fragment: span.fragment,
+                segments,
+                cell_count: span.end - span.start,
+            });
         }
-        if idx >= token.len() {
-            break;
-        }
-        let start = idx;
-        while idx < token.len() && !matches!(token[idx].0, ':' | '#') {
-            idx += 1;
-        }
-        let raw_path_end = idx;
-        let (path_end, full_end, fragment, next_idx) = if idx < token.len() && token[idx].0 == '#' {
-            if let Some((frag_end, frag)) = parse_line_fragment(token, idx) {
-                (raw_path_end, frag_end, Some(frag), frag_end)
-            } else {
-                let trimmed = trim_trailing_punct(token, start, raw_path_end);
-                (trimmed, trimmed, None, idx + 1)
-            }
-        } else if idx < token.len() && token[idx].0 == ':' {
-            if let Some(suffix_end) = parse_line_col_suffix(token, idx) {
-                (raw_path_end, suffix_end, None, suffix_end)
-            } else {
-                let trimmed = trim_trailing_punct(token, start, raw_path_end);
-                (trimmed, trimmed, None, idx + 1)
-            }
-        } else {
-            let trimmed = trim_trailing_punct(token, start, raw_path_end);
-            (trimmed, trimmed, None, raw_path_end)
-        };
-
-        if path_end > start {
-            let check_path = cells_to_string(&token[start..path_end]);
-            if is_path_candidate(&check_path) {
-                let segments = build_segments(&token[start..full_end]);
-                let row_count_ok = !require_multi_row || segments.len() >= 2;
-                if !segments.is_empty() && row_count_ok {
-                    out.push(PathSpanCandidate {
-                        check_path,
-                        fragment,
-                        segments,
-                        cell_count: full_end - start,
-                    });
-                }
-            }
-        }
-
-        idx = next_idx.max(idx + 1);
     }
-}
-
-fn parse_line_col_suffix(token: &[(char, u16, u16)], colon_idx: usize) -> Option<usize> {
-    let first_end = scan_ascii_digits(token, colon_idx + 1)?;
-    let end = if first_end < token.len() && token[first_end].0 == ':' {
-        scan_ascii_digits(token, first_end + 1).unwrap_or(first_end)
-    } else {
-        first_end
-    };
-    if end < token.len() && !matches!(token[end].0, ':' | '.' | '!') {
-        return None;
-    }
-    Some(end)
-}
-
-fn parse_line_fragment(token: &[(char, u16, u16)], hash_idx: usize) -> Option<(usize, String)> {
-    let l_idx = hash_idx + 1;
-    if l_idx >= token.len() || token[l_idx].0 != 'L' {
-        return None;
-    }
-    let first_end = scan_ascii_digits(token, l_idx + 1)?;
-    let mut end = first_end;
-    if end + 1 < token.len()
-        && token[end].0 == '-'
-        && token[end + 1].0 == 'L'
-        && let Some(second_end) = scan_ascii_digits(token, end + 2)
-    {
-        end = second_end;
-    }
-    if end < token.len() && !matches!(token[end].0, '.' | '!') {
-        return None;
-    }
-    let fragment = cells_to_string(&token[l_idx..end]);
-    Some((end, fragment))
-}
-
-fn scan_ascii_digits(token: &[(char, u16, u16)], start: usize) -> Option<usize> {
-    let mut idx = start;
-    while idx < token.len() && token[idx].0.is_ascii_digit() {
-        idx += 1;
-    }
-    (idx > start).then_some(idx)
-}
-
-fn trim_trailing_punct(token: &[(char, u16, u16)], start: usize, mut end: usize) -> usize {
-    while end > start && matches!(token[end - 1].0, '.' | '!') {
-        end -= 1;
-    }
-    end
-}
-
-fn cells_to_string(slice: &[(char, u16, u16)]) -> String {
-    slice
-        .iter()
-        .map(|(ch, _, _)| *ch)
-        .filter(|ch| *ch != '\0')
-        .collect()
-}
-
-fn contains_scheme_separator(slice: &[(char, u16, u16)]) -> bool {
-    slice
-        .windows(3)
-        .any(|win| win[0].0 == ':' && win[1].0 == '/' && win[2].0 == '/')
-}
-
-fn is_path_candidate(path: &str) -> bool {
-    if path.len() < 2
-        || path.len() > MAX_CHECK_PATH_BYTES
-        || path.ends_with('/')
-        || path.contains("//")
-        || path.chars().any(char::is_control)
-    {
-        return false;
-    }
-    if let Some(rest) = path.strip_prefix('/') {
-        return !rest.is_empty() && !matches!(rest, "." | "..");
-    }
-    if let Some(rest) = path.strip_prefix("~/") {
-        return !rest.is_empty() && !matches!(rest, "." | "..");
-    }
-    if let Some(rest) = path.strip_prefix("./").or_else(|| path.strip_prefix("../")) {
-        return !rest.is_empty() && !matches!(rest, "." | "..");
-    }
-    let Some((first, tail)) = path.split_once('/') else {
-        return false;
-    };
-    if first.is_empty() || tail.is_empty() {
-        return false;
-    }
-    let last = path.rsplit('/').next().unwrap_or("");
-    if last.is_empty() || matches!(last, "." | "..") {
-        return false;
-    }
-    let all_numeric_segments = path
-        .split('/')
-        .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()));
-    !all_numeric_segments
-}
-
-const fn is_box_border_char(ch: char) -> bool {
-    matches!(ch, '\u{2500}'..='\u{259F}')
 }
 
 fn is_softwrap_char(ch: char) -> bool {
-    is_url_body_char(ch) && !is_box_border_char(ch)
-}
-
-fn is_hard_delimiter(ch: char) -> bool {
-    if ch == '\0' {
-        return false;
-    }
-    ch.is_whitespace()
-        || ch.is_control()
-        || is_box_border_char(ch)
-        || matches!(
-            ch,
-            '"' | '\''
-                | '`'
-                | '<'
-                | '>'
-                | '|'
-                | '*'
-                | '?'
-                | ';'
-                | ','
-                | '='
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-        )
+    is_url_body_char(ch)
 }

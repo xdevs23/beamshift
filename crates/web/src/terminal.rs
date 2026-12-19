@@ -16,9 +16,9 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    CanvasRenderingContext2d, ClipboardEvent, CloseEvent, Event, EventTarget, HtmlCanvasElement,
-    HtmlElement, KeyboardEvent, MessageEvent, MouseEvent, PointerEvent, ResizeObserver, WebSocket,
-    WheelEvent, Window,
+    CanvasRenderingContext2d, ClipboardEvent, CloseEvent, Event, EventTarget, FontFace,
+    FontFaceSetLoadEvent, HtmlCanvasElement, HtmlElement, KeyboardEvent, MessageEvent, MouseEvent,
+    PointerEvent, ResizeObserver, WebSocket, WheelEvent, Window,
 };
 
 use crate::attachment_drop::{FileDropOverlay, FileDropZone};
@@ -60,6 +60,7 @@ use window_clipboard_events::attach_window_clipboard_listeners;
 
 // Matches Alacritty IosevkaTerm Nerd Font Mono 10.5pt (14px at 96 CSS dpi) with 1.25 natural cell height.
 const FONT_SIZE_PT: &str = "10.5pt";
+const TERMINAL_FONT_FAMILY_NAME: &str = "IosevkaTerm Nerd Font Mono";
 const FONT_FAMILY: &str = "\"IosevkaTerm Nerd Font Mono\", ui-monospace, monospace";
 const CELL_HEIGHT_PX: f64 = 18.0;
 const BASELINE_OFFSET_PX: f64 = 14.0;
@@ -269,6 +270,10 @@ struct LiveTermConn {
 }
 
 impl LiveTermConn {
+    fn is_open(&self) -> bool {
+        self.socket.ready_state() == WebSocket::OPEN
+    }
+
     fn send(&self, msg: &TermClientMessage) -> bool {
         send_on_socket(&self.socket, msg)
     }
@@ -2780,8 +2785,7 @@ fn install_resize_listener(
     let Some(window) = web_sys::window() else {
         return;
     };
-    let font_grid = Rc::clone(&grid);
-    let font_conn = Rc::clone(&conn);
+    install_font_refit_listener(&window, canvas_ref, &grid, &conn);
     let on_resize = Rc::new(Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
         crate::dom_events::sync_keyboard_inset();
         refit_terminal_canvas(canvas_ref, &grid, &conn);
@@ -2794,20 +2798,86 @@ fn install_resize_listener(
             .collect::<Vec<_>>(),
     );
     on_cleanup(move || resize_listeners.dispose());
+}
 
-    // Re-measure cell_width once self-hosted web fonts finish loading so click/hover hit-testing
-    // matches the rendered glyph advance instead of an initial fallback monospace width.
-    if let Some(document) = window.document()
-        && let Ok(fonts) = Reflect::get(&document, &JsValue::from_str("fonts"))
-        && let Ok(ready) = Reflect::get(&fonts, &JsValue::from_str("ready"))
-        && let Ok(promise) = ready.dyn_into::<js_sys::Promise>()
-    {
+fn install_font_refit_listener(
+    window: &Window,
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: &Rc<RefCell<TermGridState>>,
+    conn: &Rc<RefCell<Option<LiveTermConn>>>,
+) {
+    let Some(fonts) = window.document().map(|document| document.fonts()) else {
+        return;
+    };
+    let on_fonts_loaded = {
+        let grid = Rc::clone(grid);
+        let conn = Rc::clone(conn);
+        Rc::new(Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+            if font_load_event_affects_terminal(&event) {
+                refit_terminal_after_font_load(canvas_ref, &grid, &conn);
+            }
+        }))
+    };
+    let font_target: EventTarget = fonts.clone().into();
+    let font_watch = StoredValue::new_local(AttachedEventListener::attach(
+        font_target,
+        "loadingdone",
+        &on_fonts_loaded,
+    ));
+    on_cleanup(move || font_watch.dispose());
+
+    let font_set = FontSet::new();
+    let mut promises = vec![fonts.load(&font_set.regular)];
+    if let Ok(ready) = fonts.ready() {
+        promises.push(ready);
+    }
+    for promise in promises {
+        let grid = Rc::clone(grid);
+        let conn = Rc::clone(conn);
         spawn_local(async move {
             if JsFuture::from(promise).await.is_ok() {
-                refit_terminal_canvas(canvas_ref, &font_grid, &font_conn);
+                refit_terminal_after_font_load(canvas_ref, &grid, &conn);
             }
         });
     }
+}
+
+fn is_terminal_font_family(family: &str) -> bool {
+    family
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .eq_ignore_ascii_case(TERMINAL_FONT_FAMILY_NAME)
+}
+
+fn font_load_event_affects_terminal(event: &Event) -> bool {
+    let Some(load_event) = event.dyn_ref::<FontFaceSetLoadEvent>() else {
+        return false;
+    };
+    load_event.fontfaces().iter().any(|item| {
+        item.dyn_ref::<FontFace>()
+            .is_some_and(|face| is_terminal_font_family(&face.family()))
+    })
+}
+
+fn refit_terminal_after_font_load(
+    canvas_ref: NodeRef<html::Canvas>,
+    grid: &Rc<RefCell<TermGridState>>,
+    conn: &Rc<RefCell<Option<LiveTermConn>>>,
+) {
+    let Some(canvas) = canvas_ref.try_get_untracked().flatten() else {
+        return;
+    };
+    let prev_size = {
+        let state = grid.borrow();
+        (state.cols, state.rows)
+    };
+    let next_size = fit_canvas_and_measure(&canvas, grid);
+    if next_size != prev_size && conn.borrow().as_ref().is_some_and(LiveTermConn::is_open) {
+        let (cols, rows) = next_size;
+        send_or_report_dropped(conn, &TermClientMessage::Resize { cols, rows });
+    }
+    paint_canvas(&canvas, &grid.borrow());
 }
 
 fn refit_terminal_canvas(
@@ -3473,4 +3543,20 @@ fn get_ctx(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
         .ok()
         .flatten()
         .and_then(|obj| obj.dyn_into::<CanvasRenderingContext2d>().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_terminal_font_family;
+
+    #[test]
+    fn terminal_font_family_matching_ignores_quotes_and_rejects_ui_fonts() {
+        assert!(is_terminal_font_family("IosevkaTerm Nerd Font Mono"));
+        assert!(is_terminal_font_family("\"IosevkaTerm Nerd Font Mono\""));
+        assert!(is_terminal_font_family(" 'IosevkaTerm Nerd Font Mono' "));
+        assert!(is_terminal_font_family("iosevkaterm nerd font mono"));
+        assert!(!is_terminal_font_family("Mona Sans"));
+        assert!(!is_terminal_font_family("\"Figtree\""));
+        assert!(!is_terminal_font_family(""));
+    }
 }

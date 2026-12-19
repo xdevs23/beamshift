@@ -408,7 +408,7 @@
 
       dummyWebDistFor = pkgs: pkgs.runCommand "beamshift-dummy-web-dist" { } ''
         mkdir -p "$out"
-        : > "$out/index.html"
+        cp "${./crates/web/index.html}" "$out/index.html"
         : > "$out/style.css"
         : > "$out/beamshift_web.js"
         : > "$out/beamshift_web_bg.wasm"
@@ -469,14 +469,24 @@
         pkgs.tailwindcss_4
       ];
 
-      beamshiftFontsFor = pkgs: pkgs.runCommand "beamshift-fonts" { } ''
+      beamshiftFontsFor = pkgs: pkgs.runCommand "beamshift-fonts" {
+        nativeBuildInputs = [ pkgs.woff2 ];
+      } ''
         mkdir -p "$out"
-        ln -s "${pkgs.mona-sans}/share/fonts/truetype/MonaSansVF[wdth,opsz,wght].ttf" "$out/MonaSans.ttf"
-        ln -s "${pkgs.figtree}/share/fonts/truetype/Figtree[wght].ttf" "$out/Figtree.ttf"
-        ln -s "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Regular.ttf" "$out/"
-        ln -s "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Medium.ttf" "$out/"
-        ln -s "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-SemiBold.ttf" "$out/"
-        ln -s "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Bold.ttf" "$out/"
+        work="$(mktemp -d)"
+        convert_font() {
+          local src="$1"
+          local name="$2"
+          cp "$src" "$work/$name.ttf"
+          woff2_compress "$work/$name.ttf"
+          mv "$work/$name.woff2" "$out/$name.woff2"
+        }
+        convert_font "${pkgs.mona-sans}/share/fonts/truetype/MonaSansVF[wdth,opsz,wght].ttf" "MonaSans"
+        convert_font "${pkgs.figtree}/share/fonts/truetype/Figtree[wght].ttf" "Figtree"
+        convert_font "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Regular.ttf" "IosevkaTermNerdFontMono-Regular"
+        convert_font "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Medium.ttf" "IosevkaTermNerdFontMono-Medium"
+        convert_font "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-SemiBold.ttf" "IosevkaTermNerdFontMono-SemiBold"
+        convert_font "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Bold.ttf" "IosevkaTermNerdFontMono-Bold"
       '';
 
       beamshiftClipboardShimDepsFor = pkgs:
@@ -606,6 +616,7 @@
           CARGO_HOME = "/build/cargo-home";
           CARGO_TARGET_DIR = "/build/target";
           nativeBuildInputs = [
+            pkgs.binaryen
             pkgs.cargo
             pkgs.rustc
             pkgs.lld
@@ -627,6 +638,9 @@
             wasm-bindgen --target web --no-typescript \
               --out-dir "$out" \
               /build/target/wasm32-unknown-unknown/release/beamshift_web.wasm
+            wasm-opt -Oz --all-features --strip-debug --strip-producers \
+              "$out/beamshift_web_bg.wasm" -o "$out/beamshift_web_bg.wasm.opt"
+            mv "$out/beamshift_web_bg.wasm.opt" "$out/beamshift_web_bg.wasm"
             runHook postInstall
           '';
         };
@@ -637,7 +651,12 @@
           wasm = beamshiftWebWasmFor pkgs;
           lucideSprite = lucideSpriteFor pkgs;
         in
-        pkgs.runCommand "beamshift-web-0.1.0" { } ''
+        pkgs.runCommand "beamshift-web-0.1.0" {
+          nativeBuildInputs = [
+            pkgs.brotli
+            pkgs.gzip
+          ];
+        } ''
           mkdir -p "$out"
           cp "${css}/index.html" "$out/"
           cp "${css}/style.css" "$out/"
@@ -645,6 +664,15 @@
           cp "${wasm}/beamshift_web_bg.wasm" "$out/"
           cp "${lucideSprite}/lucide-sprite.svg" "$out/"
           cp "${lucideSprite}/lucide-LICENSE" "$out/"
+          for f in \
+            "$out/style.css" \
+            "$out/beamshift_web.js" \
+            "$out/beamshift_web_bg.wasm" \
+            "$out/lucide-sprite.svg" \
+            "$out/lucide-LICENSE"; do
+            brotli -f -q 11 -o "$f.br" "$f"
+            gzip -n -9 -k "$f"
+          done
         '';
 
       sherpaOnnxFor = pkgs:

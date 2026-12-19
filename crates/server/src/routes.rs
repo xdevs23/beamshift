@@ -26,7 +26,7 @@ use tracing::error;
 
 use crate::agentd_bridge::{self, AgentdBroker};
 use crate::api;
-use crate::assets;
+use crate::assets::{self, FontAssetCache};
 use crate::attachments_api;
 use crate::auth;
 use crate::board_api;
@@ -95,7 +95,7 @@ pub struct ServerContext {
     pub board_attachments: Arc<BoardAttachmentStore>,
     pub opening_tabs: Arc<OpeningTabs>,
     pub voice: Arc<VoiceRuntime>,
-    pub fonts_dir: Option<PathBuf>,
+    pub fonts: FontAssetCache,
     pub tls_enabled: bool,
     pub boot_id: String,
     pub shutdown: CancellationToken,

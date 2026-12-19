@@ -6,42 +6,42 @@
 
 @font-face {
   font-family: "Mona Sans";
-  src: local("Mona Sans"), url("/assets/fonts/MonaSans.ttf") format("truetype");
+  src: local("Mona Sans"), url("/assets/fonts/MonaSans.woff2") format("woff2");
   font-weight: 200 900;
   font-stretch: 75% 125%;
   font-display: swap;
 }
 @font-face {
   font-family: "Figtree";
-  src: local("Figtree"), url("/assets/fonts/Figtree.ttf") format("truetype");
+  src: local("Figtree"), url("/assets/fonts/Figtree.woff2") format("woff2");
   font-weight: 300 900;
   font-display: swap;
 }
 @font-face {
   font-family: "IosevkaTerm Nerd Font Mono";
   src: local("IosevkaTerm Nerd Font Mono"), local("IosevkaTerm NFM"),
-    url("/assets/fonts/IosevkaTermNerdFontMono-Regular.ttf") format("truetype");
+    url("/assets/fonts/IosevkaTermNerdFontMono-Regular.woff2") format("woff2");
   font-weight: 400;
   font-display: swap;
 }
 @font-face {
   font-family: "IosevkaTerm Nerd Font Mono";
   src: local("IosevkaTerm Nerd Font Mono Medium"), local("IosevkaTerm NFM Medium"),
-    url("/assets/fonts/IosevkaTermNerdFontMono-Medium.ttf") format("truetype");
+    url("/assets/fonts/IosevkaTermNerdFontMono-Medium.woff2") format("woff2");
   font-weight: 500;
   font-display: swap;
 }
 @font-face {
   font-family: "IosevkaTerm Nerd Font Mono";
   src: local("IosevkaTerm Nerd Font Mono SemiBold"), local("IosevkaTerm NFM SemiBold"),
-    url("/assets/fonts/IosevkaTermNerdFontMono-SemiBold.ttf") format("truetype");
+    url("/assets/fonts/IosevkaTermNerdFontMono-SemiBold.woff2") format("woff2");
   font-weight: 600;
   font-display: swap;
 }
 @font-face {
   font-family: "IosevkaTerm Nerd Font Mono";
   src: local("IosevkaTerm Nerd Font Mono Bold"), local("IosevkaTerm NFM Bold"),
-    url("/assets/fonts/IosevkaTermNerdFontMono-Bold.ttf") format("truetype");
+    url("/assets/fonts/IosevkaTermNerdFontMono-Bold.woff2") format("woff2");
   font-weight: 700;
   font-display: swap;
 }

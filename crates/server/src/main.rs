@@ -104,6 +104,7 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 use agentd_bridge::AgentdBroker;
+use assets::FontAssetCache;
 use board_attachments::BoardAttachmentStore;
 use board_notifier::{BoardNotifier, BoardNotifierConfig};
 use bus::ChangeHub;
@@ -329,7 +330,7 @@ async fn initialize_runtime(
         board_attachments: connected.board_attachments,
         opening_tabs: connected.opening_tabs,
         voice,
-        fonts_dir: paths.fonts_dir,
+        fonts: FontAssetCache::new(paths.fonts_dir),
         tls_enabled,
         boot_id,
         shutdown,

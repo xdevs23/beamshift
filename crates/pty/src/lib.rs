@@ -42,7 +42,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 pub use error::{InvalidHostFileReason, PtyError};
-use grid::{GridDimensions, capture_frame};
+use grid::{GridDimensions, capture_frame, capture_history_slice};
 use host_memory::HostMemoryMonitor;
 pub use osc52::ClipboardStoreUpdate;
 use runtime_tabs::{OpeningReservation, RuntimeTabs};
@@ -101,13 +101,53 @@ impl PtyRuntime {
         let clipboard_stores = session.clipboard_stores.subscribe();
         let snapshot = {
             let guard = lock_unpoison(&session.inner);
-            let frame = capture_frame(&guard.term);
+            let frame = capture_frame(&guard.term, guard.scrollback.history_base());
             frame.into_snapshot(guard.meta.title.clone())
         };
         Ok(TermSubscription {
             snapshot,
             updates,
             clipboard_stores,
+        })
+    }
+
+    pub fn fetch_history_lines(
+        &self,
+        id: &TabId,
+        start_line: u64,
+        end_line: u64,
+        max_payload_bytes: usize,
+    ) -> Result<TermServerMessage, PtyError> {
+        let session = self.get_session(id)?;
+        let (history_base, slice) = {
+            let guard = lock_unpoison(&session.inner);
+            let history_base = guard.scrollback.history_base();
+            let slice = capture_history_slice(
+                &guard.term,
+                history_base,
+                start_line,
+                end_line,
+                max_payload_bytes,
+            );
+            (history_base, slice)
+        };
+        Ok(match slice {
+            Some(slice) => TermServerMessage::HistoryLines {
+                start_line: slice.start_line,
+                history_base: slice.history_base,
+                history_size: slice.history_size,
+                lines: slice.lines,
+                has_more: slice.has_more,
+                unavailable: false,
+            },
+            None => TermServerMessage::HistoryLines {
+                start_line,
+                history_base,
+                history_size: 0,
+                lines: Vec::new(),
+                has_more: false,
+                unavailable: true,
+            },
         })
     }
 
@@ -841,7 +881,7 @@ fn spawn_frame_broadcaster(handle: Arc<SessionHandle>, notify: Arc<Notify>) {
             let (message, should_stop) = {
                 let mut guard = lock_unpoison(&handle.inner);
                 let stop = guard.closed || guard.boot_phase.is_detached();
-                let frame = capture_frame(&guard.term);
+                let frame = capture_frame(&guard.term, guard.scrollback.history_base());
                 let update = frame.diff_update(&guard.last_rows, guard.meta.title.clone());
                 guard.last_rows = frame.lines;
                 (update, stop)

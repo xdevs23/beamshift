@@ -335,7 +335,7 @@ impl TouchGesture {
             )
         };
         if steps != 0 {
-            send_scroll_steps(modes, steps, cell, 0, self.paste_ctx, &self.conn);
+            send_scroll_steps(modes, steps, cell, 0, false, self.paste_ctx, &self.conn);
         }
     }
 

@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::mem;
 use std::rc::Rc;
 
+use beamshift_contracts::TermRow;
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsValue;
@@ -13,10 +14,15 @@ use web_sys::{HtmlCanvasElement, MouseEvent, PointerEvent};
 use super::link_copy::{
     LinkCopyController, LinkCopyState, show_paste_failure, show_terminal_toast,
 };
+use super::selection::{
+    BufferPos, SelectionCache, SelectionCoords, SelectionOrigin, SelectionState,
+    missing_lines_toast, request_missing_history_lines, visible_selection_range,
+    widen_scrollback_to_whole_glyphs,
+};
 use super::{
-    CELL_HEIGHT_PX, CellPos, LiveTermConn, PasteCtx, SelectionOrigin, SelectionState,
-    TermGridState, clear_grid_selection, extract_selection_text, float_to_u16, paint_canvas,
-    send_pasted_text, warn_terminal_failure, widen_to_whole_glyphs,
+    CELL_HEIGHT_PX, CellPos, LiveTermConn, PasteCtx, TermGridState, clear_grid_selection,
+    extract_selection_text, float_to_u16, paint_canvas, send_pasted_text, send_to_live_conn,
+    warn_terminal_failure, widen_to_whole_glyphs,
 };
 use crate::clipboard;
 use crate::icons::{IconCheck, IconClipboardPaste, IconClose, IconCopy, IconLink};
@@ -64,8 +70,13 @@ pub(super) struct TouchSelectionLayout {
 }
 
 impl TouchSelectionLayout {
-    fn of(selection: SelectionState, cell_width: f64, cols: u16, link: Option<LinkTarget>) -> Self {
-        let (start, end) = selection.ordered();
+    fn of(
+        start: CellPos,
+        end: CellPos,
+        cell_width: f64,
+        cols: u16,
+        link: Option<LinkTarget>,
+    ) -> Self {
         let start_handle = CellBoundary::before(start).point(cell_width);
         let end_handle = CellBoundary::after(end).point(cell_width);
         let center_x_px = if start.row == end.row {
@@ -155,10 +166,145 @@ impl CellBoundary {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BufferBoundary {
+    row: u64,
+    col: u16,
+}
+
+impl BufferBoundary {
+    const fn before(pos: BufferPos) -> Self {
+        Self {
+            row: pos.row,
+            col: pos.col,
+        }
+    }
+
+    const fn after(pos: BufferPos) -> Self {
+        Self {
+            row: pos.row,
+            col: pos.col.saturating_add(1),
+        }
+    }
+
+    fn from_viewport(cell: CellBoundary, viewport_top: u64) -> Self {
+        Self {
+            row: viewport_top.saturating_add(u64::from(cell.row)),
+            col: cell.col,
+        }
+    }
+
+    fn cells_to(self, other: Self, cols: u16) -> Option<(BufferPos, BufferPos)> {
+        let (low, high) = if self <= other {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let start = if low.col >= cols {
+            BufferPos {
+                row: low.row.checked_add(1)?,
+                col: 0,
+            }
+        } else {
+            BufferPos {
+                row: low.row,
+                col: low.col,
+            }
+        };
+        let end = match high.col.checked_sub(1) {
+            Some(col) => BufferPos { row: high.row, col },
+            None => BufferPos {
+                row: high.row.checked_sub(1)?,
+                col: cols.checked_sub(1)?,
+            },
+        };
+        (start <= end).then_some((start, end))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FixedBoundary {
+    Viewport(CellBoundary),
+    Scrollback(BufferBoundary),
+}
+
+fn fixed_boundary_for_handle(
+    selection: SelectionState,
+    handle: SelectionHandle,
+) -> Option<FixedBoundary> {
+    match selection.coords {
+        SelectionCoords::Viewport { .. } => {
+            let (start, end) = selection.coords.ordered_viewport()?;
+            Some(FixedBoundary::Viewport(match handle {
+                SelectionHandle::Start => CellBoundary::after(end),
+                SelectionHandle::End => CellBoundary::before(start),
+            }))
+        }
+        SelectionCoords::Scrollback { .. } => {
+            let (start, end) = selection.coords.ordered_scrollback()?;
+            Some(FixedBoundary::Scrollback(match handle {
+                SelectionHandle::Start => BufferBoundary::after(end),
+                SelectionHandle::End => BufferBoundary::before(start),
+            }))
+        }
+    }
+}
+
+fn drag_scrollback_selection(
+    fixed: BufferBoundary,
+    tip: CellBoundary,
+    viewport_top: u64,
+    rows: u16,
+    cols: u16,
+    lines: &[TermRow],
+    cache: &mut SelectionCache,
+) -> Option<SelectionState> {
+    let tip_buf = BufferBoundary::from_viewport(tip, viewport_top);
+    let (start, end) = fixed.cells_to(tip_buf, cols)?;
+    let (start, end) =
+        widen_scrollback_to_whole_glyphs(lines, cache, viewport_top, rows, cols, start, end);
+    let next = SelectionState::from_scrollback_range(start, end, SelectionOrigin::Touch);
+    cache.sync_with_selection(next, viewport_top, lines);
+    Some(next)
+}
+
+fn apply_handle_drag(state: &mut TermGridState, fixed: FixedBoundary, tip: CellBoundary) -> bool {
+    match fixed {
+        FixedBoundary::Viewport(fixed_cell) => {
+            let Some((start, end)) = fixed_cell.cells_to(tip, state.cols) else {
+                return false;
+            };
+            select_range(state, start, end)
+        }
+        FixedBoundary::Scrollback(fixed_buf) => {
+            let viewport_top = state.viewport_top();
+            let rows = state.rows;
+            let cols = state.cols;
+            let Some(next) = drag_scrollback_selection(
+                fixed_buf,
+                tip,
+                viewport_top,
+                rows,
+                cols,
+                &state.lines,
+                &mut state.selection_cache,
+            ) else {
+                return false;
+            };
+            let changed = state.selection != Some(next);
+            if changed {
+                state.set_selection(Some(next));
+            }
+            state.links.pending_click = None;
+            changed
+        }
+    }
+}
+
 fn touch_selection(state: &TermGridState) -> Option<SelectionState> {
     state
         .selection
-        .filter(|selection| selection.origin == SelectionOrigin::Touch && selection.has_range)
+        .filter(|selection| selection.origin == SelectionOrigin::Touch && selection.has_range())
 }
 
 pub(super) fn is_held(state: &TermGridState) -> bool {
@@ -167,16 +313,16 @@ pub(super) fn is_held(state: &TermGridState) -> bool {
 
 pub(super) fn select_range(state: &mut TermGridState, start: CellPos, end: CellPos) -> bool {
     let (start, end) = widen_to_whole_glyphs(state, start, end);
-    let next = SelectionState {
-        anchor: start,
-        active: end,
-        dragging: false,
-        has_range: true,
-        origin: SelectionOrigin::Touch,
-    };
+    let next = SelectionState::from_viewport_range(
+        start,
+        end,
+        SelectionOrigin::Touch,
+        state.modes.alt_screen(),
+        state.viewport_top(),
+    );
     let changed = state.selection != Some(next);
     if changed {
-        state.set_selection(Some(next));
+        state.begin_selection(next);
     }
     state.links.pending_click = None;
     changed
@@ -189,16 +335,16 @@ pub(super) fn select_link_range(
     target: LinkTarget,
 ) -> bool {
     let (start, end) = widen_to_whole_glyphs(state, start, end);
-    let next = SelectionState {
-        anchor: start,
-        active: end,
-        dragging: false,
-        has_range: true,
-        origin: SelectionOrigin::Touch,
-    };
+    let next = SelectionState::from_viewport_range(
+        start,
+        end,
+        SelectionOrigin::Touch,
+        state.modes.alt_screen(),
+        state.viewport_top(),
+    );
     let changed =
         state.selection != Some(next) || state.touch_selected_link.as_ref() != Some(&target);
-    state.set_selection(Some(next));
+    state.begin_selection(next);
     state.touch_selected_link = Some(target);
     state.links.pending_click = None;
     changed
@@ -228,7 +374,7 @@ pub(super) fn dismiss_highlight(canvas: &HtmlCanvasElement, grid: &RefCell<TermG
     let mut state = grid.borrow_mut();
     let shown = state
         .selection
-        .is_some_and(|selection| selection.has_range && !selection.dragging);
+        .is_some_and(|selection| selection.has_range() && !selection.dragging);
     if shown {
         state.set_selection(None);
         paint_canvas(canvas, &state);
@@ -237,14 +383,19 @@ pub(super) fn dismiss_highlight(canvas: &HtmlCanvasElement, grid: &RefCell<TermG
 }
 
 pub(super) fn publish_layout(state: &TermGridState) {
-    let next = touch_selection(state).map(|selection| {
-        TouchSelectionLayout::of(
-            selection,
-            state.cell_width,
-            state.cols,
-            state.touch_selected_link.clone(),
-        )
-    });
+    let next = touch_selection(state)
+        .and_then(|selection| {
+            visible_selection_range(selection, state.viewport_top(), state.rows, state.cols)
+        })
+        .map(|(start, end)| {
+            TouchSelectionLayout::of(
+                start,
+                end,
+                state.cell_width,
+                state.cols,
+                state.touch_selected_link.clone(),
+            )
+        });
     state.touch_selection_layout.maybe_update(|current| {
         let changed = *current != next;
         if changed {
@@ -294,7 +445,7 @@ impl SelectionHandle {
 #[derive(Debug, Clone, Copy)]
 struct HandleDrag {
     pointer_id: i32,
-    fixed: CellBoundary,
+    fixed: FixedBoundary,
     grab_dx: f64,
     grab_dy: f64,
 }
@@ -347,10 +498,17 @@ impl SelectionTarget {
         let Some(selection) = touch_selection(&state) else {
             return;
         };
-        let (start, end) = selection.ordered();
-        let (moving, fixed) = match handle {
-            SelectionHandle::Start => (CellBoundary::before(start), CellBoundary::after(end)),
-            SelectionHandle::End => (CellBoundary::after(end), CellBoundary::before(start)),
+        let Some((start, end)) =
+            visible_selection_range(selection, state.viewport_top(), state.rows, state.cols)
+        else {
+            return;
+        };
+        let Some(fixed) = fixed_boundary_for_handle(selection, handle) else {
+            return;
+        };
+        let moving = match handle {
+            SelectionHandle::Start => CellBoundary::before(start),
+            SelectionHandle::End => CellBoundary::after(end),
         };
         let tip = moving.point(state.cell_width);
         let rect = canvas.get_bounding_client_rect();
@@ -381,21 +539,25 @@ impl SelectionTarget {
             self.drag.set_value(None);
             return;
         };
-        let mut state = grid.borrow_mut();
-        if touch_selection(&state).is_none() || event.buttons() == 0 {
-            self.drag.set_value(None);
-            return;
-        }
-        let tip = CellBoundary::nearest(
-            &canvas,
-            &state,
-            f64::from(event.client_x()) - drag.grab_dx,
-            f64::from(event.client_y()) - drag.grab_dy,
-        );
-        if let Some((start, end)) = drag.fixed.cells_to(tip, state.cols)
-            && select_range(&mut state, start, end)
-        {
-            paint_canvas(&canvas, &state);
+        let changed = {
+            let mut state = grid.borrow_mut();
+            if touch_selection(&state).is_none() || event.buttons() == 0 {
+                self.drag.set_value(None);
+                return;
+            }
+            let tip = CellBoundary::nearest(
+                &canvas,
+                &state,
+                f64::from(event.client_x()) - drag.grab_dx,
+                f64::from(event.client_y()) - drag.grab_dy,
+            );
+            apply_handle_drag(&mut state, drag.fixed, tip)
+        };
+        if changed {
+            if let Some(conn) = self.conn.try_get_value() {
+                request_missing_history_lines(&grid, |msg| send_to_live_conn(&conn, msg));
+            }
+            paint_canvas(&canvas, &grid.borrow());
         }
     }
 
@@ -424,22 +586,33 @@ impl SelectionTarget {
             let state = grid.borrow();
             (state.selection, extract_selection_text(&state))
         };
-        let Some(text) = selected else {
+        let Some(extracted) = selected else {
             self.clear();
             show_terminal_toast(on_toast, "Nothing selected", false);
             return;
         };
+        if extracted.text.is_empty() {
+            let notice = missing_lines_toast(false, extracted.missing_lines);
+            show_terminal_toast(on_toast, &notice, true);
+            return;
+        }
         let Some(window) = web_sys::window() else {
             return;
         };
+        let missing_lines = extracted.missing_lines;
         self.paste_ctx.clear_captured_clipboard();
-        let pending = clipboard::start_clipboard_text_write(&window, text);
+        let pending = clipboard::start_clipboard_text_write(&window, extracted.text);
         let canvas_ref = self.paste_ctx.canvas_ref;
         spawn_local(async move {
             match pending.finish().await {
                 Ok(()) => {
-                    clear_selection_if_unchanged(canvas_ref, &grid, copied_selection);
-                    show_terminal_toast(on_toast, "Copied", false);
+                    if missing_lines > 0 {
+                        let notice = missing_lines_toast(true, missing_lines);
+                        show_terminal_toast(on_toast, &notice, true);
+                    } else {
+                        clear_selection_if_unchanged(canvas_ref, &grid, copied_selection);
+                        show_terminal_toast(on_toast, "Copied", false);
+                    }
                 }
                 Err(failure) => {
                     failure.report();
@@ -670,5 +843,114 @@ fn SelectionActionBar(
                 <IconClose />
             </button>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::{TermColor, TermHistoryRow, TermRow, TermSpan};
+
+    use super::{
+        BufferBoundary, CellBoundary, FixedBoundary, SelectionHandle, drag_scrollback_selection,
+        fixed_boundary_for_handle,
+    };
+    use crate::terminal::selection::{
+        BufferPos, ExtractedSelection, HistoryLinesReply, SelectionCache, SelectionCoords,
+        SelectionOrigin, SelectionState, apply_history_lines, extract_selection_text,
+    };
+
+    fn text_row(row: u16, text: &str) -> TermRow {
+        TermRow {
+            row,
+            wrapped: false,
+            spans: vec![TermSpan {
+                col: 0,
+                text: text.to_owned(),
+                fg: TermColor::DefaultFg,
+                bg: TermColor::DefaultBg,
+                flags: 0,
+                link: None,
+            }],
+        }
+    }
+
+    fn history_row(text: &str) -> TermHistoryRow {
+        TermHistoryRow {
+            wrapped: false,
+            spans: vec![TermSpan {
+                col: 0,
+                text: text.to_owned(),
+                fg: TermColor::DefaultFg,
+                bg: TermColor::DefaultBg,
+                flags: 0,
+                link: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn touch_end_handle_drag_preserves_offscreen_anchor_and_cached_rows() -> Result<(), &'static str>
+    {
+        let initial = SelectionState::from_scrollback_range(
+            BufferPos { row: 10, col: 2 },
+            BufferPos { row: 15, col: 4 },
+            SelectionOrigin::Touch,
+        );
+        let visible = vec![text_row(0, "row-15"), text_row(1, "row-16")];
+        let mut cache = SelectionCache::default();
+        cache.reset_for_selection(initial, 15, &visible);
+        assert!(apply_history_lines(
+            Some(initial),
+            false,
+            0,
+            &mut cache,
+            HistoryLinesReply {
+                start_line: 10,
+                lines: vec![
+                    history_row("row-10"),
+                    history_row("row-11"),
+                    history_row("row-12"),
+                    history_row("row-13"),
+                    history_row("row-14"),
+                ],
+                has_more: false,
+                unavailable: false,
+            },
+        ));
+
+        let fixed =
+            fixed_boundary_for_handle(initial, SelectionHandle::End).ok_or("missing boundary")?;
+        assert_eq!(
+            fixed,
+            FixedBoundary::Scrollback(BufferBoundary { row: 10, col: 2 })
+        );
+        let FixedBoundary::Scrollback(fixed_buf) = fixed else {
+            return Err("expected scrollback boundary");
+        };
+
+        let dragged = drag_scrollback_selection(
+            fixed_buf,
+            CellBoundary { row: 1, col: 6 },
+            15,
+            2,
+            20,
+            &visible,
+            &mut cache,
+        );
+        assert_eq!(
+            dragged.map(|sel| sel.coords),
+            Some(SelectionCoords::Scrollback {
+                anchor: BufferPos { row: 10, col: 2 },
+                active: BufferPos { row: 16, col: 5 },
+            })
+        );
+        assert_eq!(
+            extract_selection_text(dragged, &visible, &cache, 15, 2, 20),
+            Some(ExtractedSelection {
+                text: String::from("w-10\nrow-11\nrow-12\nrow-13\nrow-14\nrow-15\nrow-16"),
+                missing_lines: 0,
+            })
+        );
+        Ok(())
     }
 }

@@ -2,10 +2,17 @@
 
 use std::path::PathBuf;
 
+use alacritty_terminal::Term;
+use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+use beamshift_contracts::SPAN_WIDE;
 use beamshift_core::project::ProjectId;
-use beamshift_core::terminal::{LaunchSpec, TabOwner};
+use beamshift_core::terminal::{LaunchSpec, TabOwner, TerminalSize};
 use beamshift_isolated_vm::{VmHostFile, VmToolchain};
 
+use crate::grid::{GridDimensions, capture_frame, capture_history_slice};
+use crate::scrollback::{PrimaryScrollback, unbounded_term_config};
 use crate::{InvalidHostFileReason, PtyError, PtyRuntime};
 
 fn sample_vm_spec() -> LaunchSpec {
@@ -126,4 +133,181 @@ fn build_command_rejects_nul_in_host_file_path() {
             reason: InvalidHostFileReason::PathContainsNul,
         }) if env_var == "BEAMSHIFT_EXTRA_HOST_FILE"
     ));
+}
+
+fn feed_term(term: &mut Term<VoidListener>, bytes: &[u8]) {
+    let mut processor: Processor<StdSyncHandler> = Processor::new();
+    processor.advance(term, bytes);
+}
+
+const TEST_SLICE_BUDGET_BYTES: usize = 1024 * 1024;
+
+#[test]
+fn capture_history_slice_extracts_scrollback_screen_and_wide_glyphs() -> Result<(), &'static str> {
+    let size = TerminalSize::new(20, 3).ok_or("invalid terminal size")?;
+    let dims = GridDimensions::from_terminal_size(size);
+    let mut term = Term::new(unbounded_term_config(), &dims, VoidListener);
+    feed_term(
+        &mut term,
+        b"row-0\r\nrow-1\r\nrow-2\r\nwide-\xe4\xb8\xad!\r\nrow-4\r\nrow-5",
+    );
+
+    let slice = capture_history_slice(&term, 0, 1, 5, TEST_SLICE_BUDGET_BYTES)
+        .ok_or("expected primary screen history slice")?;
+    assert_eq!(slice.start_line, 1);
+    assert_eq!(slice.history_base, 0);
+    assert_eq!(slice.history_size, 3);
+    assert!(!slice.has_more);
+    assert_eq!(slice.lines.len(), 5);
+    assert_eq!(slice.lines[0].spans[0].text, "row-1");
+    assert_eq!(slice.lines[1].spans[0].text, "row-2");
+    assert_eq!(slice.lines[2].spans[0].text, "wide-");
+    assert_eq!(slice.lines[2].spans[1].text, "\u{4e2d}");
+    assert_eq!(slice.lines[2].spans[1].flags & SPAN_WIDE, SPAN_WIDE);
+    assert_eq!(slice.lines[2].spans[2].text, "!");
+    assert_eq!(slice.lines[3].spans[0].text, "row-4");
+    assert_eq!(slice.lines[4].spans[0].text, "row-5");
+
+    let clamped = capture_history_slice(&term, 0, 4, u64::MAX, TEST_SLICE_BUDGET_BYTES)
+        .ok_or("expected clamped slice")?;
+    assert_eq!(clamped.lines.len(), 2);
+    assert!(!clamped.has_more);
+    assert_eq!(clamped.lines[1].spans[0].text, "row-5");
+
+    let out_of_range = capture_history_slice(&term, 0, 50, 60, TEST_SLICE_BUDGET_BYTES)
+        .ok_or("expected out-of-range slice")?;
+    assert!(out_of_range.lines.is_empty());
+    assert!(!out_of_range.has_more);
+
+    let inverted = capture_history_slice(&term, 0, 4, 2, TEST_SLICE_BUDGET_BYTES)
+        .ok_or("expected inverted slice")?;
+    assert!(inverted.lines.is_empty());
+    assert!(!inverted.has_more);
+    Ok(())
+}
+
+#[test]
+fn capture_history_slice_returns_none_in_alt_screen() -> Result<(), &'static str> {
+    let size = TerminalSize::new(20, 3).ok_or("invalid terminal size")?;
+    let dims = GridDimensions::from_terminal_size(size);
+    let mut term = Term::new(unbounded_term_config(), &dims, VoidListener);
+    feed_term(&mut term, b"line-0\r\nline-1\r\nline-2\r\nline-3");
+    feed_term(&mut term, b"\x1b[?1049halt-screen");
+
+    assert!(capture_history_slice(&term, 0, 0, 3, TEST_SLICE_BUDGET_BYTES).is_none());
+
+    feed_term(&mut term, b"\x1b[?1049l");
+    let restored = capture_history_slice(&term, 0, 0, 3, TEST_SLICE_BUDGET_BYTES)
+        .ok_or("expected primary screen slice after leaving alt screen")?;
+    assert_eq!(restored.lines.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn capture_history_slice_while_scrolled_up_and_paginated_by_byte_budget() -> Result<(), &'static str>
+{
+    let size = TerminalSize::new(20, 3).ok_or("invalid terminal size")?;
+    let dims = GridDimensions::from_terminal_size(size);
+    let mut term = Term::new(unbounded_term_config(), &dims, VoidListener);
+    feed_term(
+        &mut term,
+        b"line-0\r\nline-1\r\nline-2\r\nline-3\r\nline-4\r\nline-5\r\nline-6",
+    );
+    term.scroll_display(Scroll::Delta(3));
+    let frame = capture_frame(&term, 0);
+    assert_eq!(frame.display_offset, 3);
+    assert_eq!(frame.history_size, 4);
+
+    let full = capture_history_slice(&term, 0, 0, u64::MAX, TEST_SLICE_BUDGET_BYTES)
+        .ok_or("expected slice while scrolled up")?;
+    let full_texts: Vec<&str> = full
+        .lines
+        .iter()
+        .map(|row| row.spans[0].text.as_str())
+        .collect();
+    assert_eq!(
+        full_texts,
+        vec![
+            "line-0", "line-1", "line-2", "line-3", "line-4", "line-5", "line-6"
+        ]
+    );
+
+    let mut paged_texts = Vec::new();
+    let mut cursor = 0_u64;
+    let mut pages = 0_usize;
+    loop {
+        let page = capture_history_slice(&term, 0, cursor, u64::MAX, 600)
+            .ok_or("expected paginated slice")?;
+        assert!(!page.lines.is_empty());
+        pages += 1;
+        for row in &page.lines {
+            paged_texts.push(row.spans[0].text.clone());
+        }
+        let received = u64::try_from(page.lines.len()).map_err(|_| "page len overflow")?;
+        cursor = page.start_line.saturating_add(received);
+        if !page.has_more {
+            break;
+        }
+    }
+    assert!(pages > 1);
+    assert_eq!(
+        paged_texts,
+        vec![
+            "line-0", "line-1", "line-2", "line-3", "line-4", "line-5", "line-6"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn primary_scrollback_history_base_tracks_trim_clear_and_simultaneous_growth()
+-> Result<(), &'static str> {
+    let size = TerminalSize::new(20, 3).ok_or("invalid terminal size")?;
+    let dims = GridDimensions::from_terminal_size(size);
+    let mut term = Term::new(unbounded_term_config(), &dims, VoidListener);
+    let mut scrollback = PrimaryScrollback::default();
+
+    feed_term(
+        &mut term,
+        b"L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6\r\nL7\r\nL8",
+    );
+    assert!(scrollback.record_growth(&term).is_some());
+    assert_eq!(scrollback.history_base(), 0);
+    assert_eq!(term.grid().history_size(), 6);
+
+    let (before, after) = scrollback.trim_term_to(&mut term, 3);
+    assert_eq!((before, after), (6, 3));
+    assert_eq!(scrollback.history_base(), 3);
+
+    feed_term(&mut term, b"\r\nL9\r\nL10");
+    assert!(scrollback.record_growth(&term).is_none());
+    assert_eq!(scrollback.history_base(), 3);
+    assert_eq!(term.grid().history_size(), 5);
+
+    let slice = capture_history_slice(
+        &term,
+        scrollback.history_base(),
+        0,
+        10,
+        TEST_SLICE_BUDGET_BYTES,
+    )
+    .ok_or("expected slice after trim and growth")?;
+    assert_eq!(slice.start_line, 3);
+    assert_eq!(slice.history_base, 3);
+    let texts: Vec<&str> = slice
+        .lines
+        .iter()
+        .map(|row| row.spans[0].text.as_str())
+        .collect();
+    assert_eq!(texts, vec!["L3", "L4", "L5", "L6", "L7", "L8", "L9", "L10"]);
+
+    feed_term(&mut term, b"\x1b[3J");
+    scrollback.sync(&term);
+    assert_eq!(scrollback.history_base(), 8);
+    assert_eq!(term.grid().history_size(), 0);
+
+    let frame = capture_frame(&term, scrollback.history_base());
+    assert_eq!(frame.history_base, 8);
+    assert_eq!(frame.history_size, 0);
+    Ok(())
 }

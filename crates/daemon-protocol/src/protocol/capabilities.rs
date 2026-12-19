@@ -18,6 +18,7 @@ pub enum DaemonCapability {
     ClipboardBridge,
     HostCommands,
     GenericHostFiles,
+    TabHistorySlice,
     Unknown(String),
 }
 
@@ -32,6 +33,7 @@ impl DaemonCapability {
             Self::ClipboardBridge => "clipboard_bridge",
             Self::HostCommands => "host_commands",
             Self::GenericHostFiles => "generic_host_files",
+            Self::TabHistorySlice => "tab_history_slice",
             Self::Unknown(name) => name.as_str(),
         }
     }
@@ -45,6 +47,7 @@ impl DaemonCapability {
             "clipboard_bridge" => Some(Self::ClipboardBridge),
             "host_commands" => Some(Self::HostCommands),
             "generic_host_files" => Some(Self::GenericHostFiles),
+            "tab_history_slice" => Some(Self::TabHistorySlice),
             _ => None,
         }
     }
@@ -110,7 +113,10 @@ impl DaemonCapabilities {
         Self::legacy_baseline()
             .supported
             .into_iter()
-            .chain([DaemonCapability::GenericHostFiles])
+            .chain([
+                DaemonCapability::GenericHostFiles,
+                DaemonCapability::TabHistorySlice,
+            ])
             .collect()
     }
 

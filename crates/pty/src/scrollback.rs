@@ -46,9 +46,14 @@ pub(crate) struct ScrollbackGrowth {
 pub(crate) struct PrimaryScrollback {
     lines: usize,
     lines_at_last_pressure_check: usize,
+    history_base: u64,
 }
 
 impl PrimaryScrollback {
+    pub(crate) const fn history_base(&self) -> u64 {
+        self.history_base
+    }
+
     pub(crate) fn record_growth<T: EventListener>(
         &mut self,
         term: &Term<T>,
@@ -70,7 +75,32 @@ impl PrimaryScrollback {
         }
     }
 
+    pub(crate) fn trim_term_to<T: EventListener>(
+        &mut self,
+        term: &mut Term<T>,
+        lines_after: usize,
+    ) -> (usize, usize) {
+        let Some(lines_before) = primary_history_size(term) else {
+            return (self.lines, self.lines);
+        };
+        self.set_lines(lines_before);
+        term.set_options(TermConfig {
+            scrolling_history: lines_after,
+            ..unbounded_term_config()
+        });
+        term.set_options(unbounded_term_config());
+        let actual_after = primary_history_size(term).unwrap_or(lines_after);
+        self.set_lines(actual_after);
+        (lines_before, actual_after)
+    }
+
     fn set_lines(&mut self, lines: usize) {
+        if let Some(dropped) = self.lines.checked_sub(lines)
+            && dropped > 0
+        {
+            let delta = u64::try_from(dropped).unwrap_or(u64::MAX);
+            self.history_base = self.history_base.saturating_add(delta);
+        }
         self.lines = lines;
         self.lines_at_last_pressure_check = self.lines_at_last_pressure_check.min(lines);
     }
@@ -91,15 +121,11 @@ pub(crate) fn reclaim_scrollback_under_pressure(
     let (lines_before, lines_after, viewport_changed) = {
         let mut guard = lock_unpoison(&session.inner);
         let session_inner = &mut *guard;
-        let lines_before = session_inner.scrollback.lines;
-        let lines_after = lines_before / 2;
         let viewport_before = viewport_position(&session_inner.term);
-        session_inner.term.set_options(TermConfig {
-            scrolling_history: lines_after,
-            ..unbounded_term_config()
-        });
-        session_inner.term.set_options(unbounded_term_config());
-        session_inner.scrollback.set_lines(lines_after);
+        let target_lines = session_inner.scrollback.lines / 2;
+        let (lines_before, lines_after) = session_inner
+            .scrollback
+            .trim_term_to(&mut session_inner.term, target_lines);
         let viewport_changed = viewport_position(&session_inner.term) != viewport_before;
         (lines_before, lines_after, viewport_changed)
     };
@@ -132,7 +158,8 @@ fn find_largest_scrollback(tabs: &Mutex<RuntimeTabs>) -> Option<(TabId, Arc<Sess
         .map(|(tab_id, session)| {
             let bytes = {
                 let guard = lock_unpoison(&session.inner);
-                estimate_row_bytes(guard.scrollback.lines, guard.term.columns())
+                primary_history_size(&guard.term)
+                    .map_or(0, |lines| estimate_row_bytes(lines, guard.term.columns()))
             };
             (bytes, tab_id, session)
         })

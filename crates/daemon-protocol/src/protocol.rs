@@ -167,6 +167,10 @@ define_wire_enum! {
         Scroll {
             delta: i32,
         },
+        FetchHistoryLines {
+            start_line: u64,
+            end_line: u64,
+        },
     }
     unknown = unit;
 }

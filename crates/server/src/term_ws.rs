@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use beamshift_actor::lock_unpoison;
 use beamshift_contracts::{TermClientMessage, TermServerMessage};
 use beamshift_core::terminal::TabId;
 use beamshift_daemon_protocol::client::{
@@ -16,11 +17,43 @@ use beamshift_daemon_protocol::client::{
 use beamshift_daemon_protocol::protocol::{DaemonCapability, TabStreamInbound};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::clipboard::ClipboardBroker;
 use crate::routes::ServerContext;
+
+#[derive(Default)]
+struct DirectReplySlot {
+    pending: Mutex<Option<TermServerMessage>>,
+    notify: Notify,
+}
+
+impl DirectReplySlot {
+    fn replace(&self, message: TermServerMessage) {
+        *lock_unpoison(&self.pending) = Some(message);
+        self.notify.notify_one();
+    }
+
+    async fn next(&self) -> TermServerMessage {
+        loop {
+            let notified = self.notify.notified();
+            if let Some(message) = lock_unpoison(&self.pending).take() {
+                return message;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClientForwardPlan {
+    SendInput(Vec<u8>),
+    SendInbound(TabStreamInbound),
+    ReplyDirect(TermServerMessage),
+    Ignore,
+}
 
 pub async fn upgrade(
     upgrade: WebSocketUpgrade,
@@ -57,13 +90,30 @@ async fn serve_terminal(
         return;
     }
 
+    let direct_replies = DirectReplySlot::default();
     let stop = context.shutdown.child_token();
     let to_daemon = async {
-        pump_browser_to_daemon(stream, writer, &context.daemon, &tab_id, &stop).await;
+        pump_browser_to_daemon(
+            stream,
+            writer,
+            &context.daemon,
+            &tab_id,
+            &direct_replies,
+            &stop,
+        )
+        .await;
         stop.cancel();
     };
     let to_browser = async {
-        pump_daemon_to_browser(reader, &mut sink, &tab_id, &context.clipboard, &stop).await;
+        pump_daemon_to_browser(
+            reader,
+            &mut sink,
+            &tab_id,
+            &context.clipboard,
+            &direct_replies,
+            &stop,
+        )
+        .await;
         stop.cancel();
     };
     let ((), ()) = tokio::join!(to_daemon, to_browser);
@@ -80,6 +130,7 @@ async fn pump_browser_to_daemon(
     mut terminal: TabStreamWriter,
     daemon: &DaemonClient,
     tab_id: &TabId,
+    direct_replies: &DirectReplySlot,
     stop: &CancellationToken,
 ) {
     loop {
@@ -102,7 +153,7 @@ async fn pump_browser_to_daemon(
         };
         let sent = tokio::select! {
             () = stop.cancelled() => return,
-            sent = forward_client_message(&mut terminal, daemon, tab_id, message) => sent,
+            sent = forward_client_message(&mut terminal, daemon, tab_id, direct_replies, message) => sent,
         };
         if let Err(err) = sent {
             warn!(tab = %tab_id, error = &err as &dyn Error, "failed to forward terminal input");
@@ -116,23 +167,24 @@ async fn pump_daemon_to_browser(
     sink: &mut SplitSink<WebSocket, Message>,
     tab_id: &TabId,
     clipboard: &ClipboardBroker,
+    direct_replies: &DirectReplySlot,
     stop: &CancellationToken,
 ) {
     loop {
-        let outbound = tokio::select! {
+        let message = tokio::select! {
             () = stop.cancelled() => return,
-            outbound = terminal.next() => outbound,
-        };
-        let message = match outbound {
-            Ok(Some(TabStreamMessage::Term(message))) => message,
-            Ok(Some(TabStreamMessage::ClipboardCopy { text })) => {
-                TermServerMessage::ClipboardCopy { text }
-            }
-            Ok(None) => return,
-            Err(err) => {
-                debug!(tab = %tab_id, error = &err as &dyn Error, "terminal daemon stream ended");
-                return;
-            }
+            reply = direct_replies.next() => reply,
+            outbound = terminal.next() => match outbound {
+                Ok(Some(TabStreamMessage::Term(message))) => message,
+                Ok(Some(TabStreamMessage::ClipboardCopy { text })) => {
+                    TermServerMessage::ClipboardCopy { text }
+                }
+                Ok(None) => return,
+                Err(err) => {
+                    debug!(tab = %tab_id, error = &err as &dyn Error, "terminal daemon stream ended");
+                    return;
+                }
+            },
         };
         if matches!(message, TermServerMessage::ClipboardCopy { .. }) {
             clipboard.clear_staged(tab_id, None);
@@ -147,31 +199,78 @@ async fn pump_daemon_to_browser(
     }
 }
 
+fn plan_client_message(
+    message: TermClientMessage,
+    supports_scroll: bool,
+    supports_history_slice: bool,
+) -> ClientForwardPlan {
+    match message {
+        TermClientMessage::Input { data } => ClientForwardPlan::SendInput(data.into_bytes()),
+        TermClientMessage::Resize { cols, rows } => {
+            ClientForwardPlan::SendInbound(TabStreamInbound::Resize {
+                cols: cols.clamp(2, 500),
+                rows: rows.clamp(2, 200),
+            })
+        }
+        TermClientMessage::Scroll { delta } => {
+            if supports_scroll {
+                ClientForwardPlan::SendInbound(TabStreamInbound::Scroll { delta })
+            } else {
+                ClientForwardPlan::Ignore
+            }
+        }
+        TermClientMessage::FetchHistoryLines {
+            start_line,
+            end_line,
+        } => {
+            if supports_history_slice {
+                ClientForwardPlan::SendInbound(TabStreamInbound::FetchHistoryLines {
+                    start_line,
+                    end_line,
+                })
+            } else {
+                ClientForwardPlan::ReplyDirect(TermServerMessage::HistoryLines {
+                    start_line,
+                    history_base: 0,
+                    history_size: 0,
+                    lines: Vec::new(),
+                    has_more: false,
+                    unavailable: true,
+                })
+            }
+        }
+    }
+}
+
 async fn forward_client_message(
     terminal: &mut TabStreamWriter,
     daemon: &DaemonClient,
     tab_id: &TabId,
+    direct_replies: &DirectReplySlot,
     message: TermClientMessage,
 ) -> Result<(), DaemonClientError> {
-    match message {
-        TermClientMessage::Input { data } => terminal.send_input(data.as_bytes()).await,
-        TermClientMessage::Resize { cols, rows } => {
-            terminal
-                .send(&TabStreamInbound::Resize {
-                    cols: cols.clamp(2, 500),
-                    rows: rows.clamp(2, 200),
-                })
-                .await
+    let plan = plan_client_message(
+        message,
+        daemon.supports(DaemonCapability::TabScroll),
+        daemon.supports(DaemonCapability::TabHistorySlice),
+    );
+    match plan {
+        ClientForwardPlan::SendInput(bytes) => terminal.send_input(&bytes).await,
+        ClientForwardPlan::SendInbound(inbound) => terminal.send(&inbound).await,
+        ClientForwardPlan::ReplyDirect(reply) => {
+            debug!(
+                tab = %tab_id,
+                "returning unavailable history slice because daemon does not support tab_history_slice"
+            );
+            direct_replies.replace(reply);
+            Ok(())
         }
-        TermClientMessage::Scroll { delta } => {
-            if !daemon.supports(DaemonCapability::TabScroll) {
-                debug!(
-                    tab = %tab_id,
-                    "ignoring terminal scroll because daemon does not support tab_scroll"
-                );
-                return Ok(());
-            }
-            terminal.send(&TabStreamInbound::Scroll { delta }).await
+        ClientForwardPlan::Ignore => {
+            debug!(
+                tab = %tab_id,
+                "ignoring terminal scroll because daemon does not support tab_scroll"
+            );
+            Ok(())
         }
     }
 }
@@ -186,4 +285,66 @@ async fn send_term_message(
     sink.send(Message::Text(encoded.into()))
         .await
         .map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::{TermClientMessage, TermServerMessage};
+    use beamshift_daemon_protocol::protocol::TabStreamInbound;
+
+    use super::{ClientForwardPlan, DirectReplySlot, plan_client_message};
+
+    #[test]
+    fn fetch_history_lines_returns_unavailable_reply_when_daemon_lacks_capability() {
+        let plan = plan_client_message(
+            TermClientMessage::FetchHistoryLines {
+                start_line: 40,
+                end_line: 80,
+            },
+            true,
+            false,
+        );
+        assert_eq!(
+            plan,
+            ClientForwardPlan::ReplyDirect(TermServerMessage::HistoryLines {
+                start_line: 40,
+                history_base: 0,
+                history_size: 0,
+                lines: Vec::new(),
+                has_more: false,
+                unavailable: true,
+            })
+        );
+
+        let supported = plan_client_message(
+            TermClientMessage::FetchHistoryLines {
+                start_line: 40,
+                end_line: 80,
+            },
+            true,
+            true,
+        );
+        assert_eq!(
+            supported,
+            ClientForwardPlan::SendInbound(TabStreamInbound::FetchHistoryLines {
+                start_line: 40,
+                end_line: 80,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_reply_slot_delivers_latest_refusal_without_blocking() {
+        let slot = DirectReplySlot::default();
+        let refusal = TermServerMessage::HistoryLines {
+            start_line: 5,
+            history_base: 0,
+            history_size: 0,
+            lines: Vec::new(),
+            has_more: false,
+            unavailable: true,
+        };
+        slot.replace(refusal.clone());
+        assert_eq!(slot.next().await, refusal);
+    }
 }

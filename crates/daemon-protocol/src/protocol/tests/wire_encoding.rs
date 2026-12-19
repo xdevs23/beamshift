@@ -277,6 +277,15 @@ fn decodes_unknown_wire_variants_and_formats_structured_errors() -> Result<(), B
         serde_json::from_str::<TabStreamInbound>(r#"{"FutureAction":{"v":1}}"#)?,
         TabStreamInbound::Unknown
     );
+    let fetch_history = TabStreamInbound::FetchHistoryLines {
+        start_line: 10,
+        end_line: 42,
+    };
+    let encoded_fetch = serde_json::to_string(&fetch_history)?;
+    assert_eq!(
+        serde_json::from_str::<TabStreamInbound>(&encoded_fetch)?,
+        fetch_history
+    );
 
     let unknown_err: DaemonErrorWire = serde_json::from_str(r#"{"FutureError":{"code":99}}"#)?;
     assert_eq!(

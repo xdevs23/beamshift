@@ -416,6 +416,7 @@ pub enum TermClientMessage {
     Input { data: String },
     Resize { cols: u16, rows: u16 },
     Scroll { delta: i32 },
+    FetchHistoryLines { start_line: u64, end_line: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,6 +442,13 @@ pub struct TermSpan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TermRow {
     pub row: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wrapped: bool,
+    pub spans: Vec<TermSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermHistoryRow {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wrapped: bool,
     pub spans: Vec<TermSpan>,
@@ -631,6 +639,8 @@ pub enum TermServerMessage {
         rows: u16,
         display_offset: usize,
         history_size: usize,
+        #[serde(default)]
+        history_base: u64,
         cursor: TermCursor,
         modes: TermModes,
         title: Option<String>,
@@ -641,6 +651,8 @@ pub enum TermServerMessage {
         rows: u16,
         display_offset: usize,
         history_size: usize,
+        #[serde(default)]
+        history_base: u64,
         cursor: TermCursor,
         modes: TermModes,
         title: Option<String>,
@@ -655,6 +667,17 @@ pub enum TermServerMessage {
     },
     ClipboardCopy {
         text: String,
+    },
+    HistoryLines {
+        start_line: u64,
+        #[serde(default)]
+        history_base: u64,
+        history_size: usize,
+        lines: Vec<TermHistoryRow>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_more: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unavailable: bool,
     },
     #[serde(other)]
     Unknown,
@@ -1324,6 +1347,7 @@ impl fmt::Debug for DecideHostCommandRequest {
 mod tests {
     use super::{
         CreateTaskRequest, SubTaskRecord, TaskRecord, TaskStatusWire, TaskTrackWire, TaskTypeWire,
+        TermClientMessage, TermColor, TermHistoryRow, TermServerMessage, TermSpan,
         UpdateTaskRequest,
     };
 
@@ -1410,6 +1434,81 @@ mod tests {
         let update_research: UpdateTaskRequest =
             serde_json::from_str(r#"{"task_type":"research"}"#)?;
         assert_eq!(update_research.task_type, Some(TaskTypeWire::Research));
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_history_slice_messages_round_trip() -> Result<(), serde_json::Error> {
+        let req = TermClientMessage::FetchHistoryLines {
+            start_line: 12,
+            end_line: 48,
+        };
+        let encoded_req = serde_json::to_string(&req)?;
+        assert_eq!(
+            serde_json::from_str::<TermClientMessage>(&encoded_req)?,
+            req
+        );
+
+        let resp = TermServerMessage::HistoryLines {
+            start_line: 12,
+            history_base: 10,
+            history_size: 100,
+            lines: vec![TermHistoryRow {
+                wrapped: true,
+                spans: vec![TermSpan {
+                    col: 0,
+                    text: String::from("line-12"),
+                    fg: TermColor::DefaultFg,
+                    bg: TermColor::DefaultBg,
+                    flags: 0,
+                    link: None,
+                }],
+            }],
+            has_more: true,
+            unavailable: false,
+        };
+        let encoded_resp = serde_json::to_string(&resp)?;
+        assert_eq!(
+            serde_json::from_str::<TermServerMessage>(&encoded_resp)?,
+            resp
+        );
+
+        let legacy_snapshot: TermServerMessage = serde_json::from_str(
+            r#"{"type":"snapshot","cols":80,"rows":24,"display_offset":0,"history_size":5,"cursor":{"col":0,"row":0,"shape":"block","visible":true},"modes":{"bits":0},"title":null,"lines":[]}"#,
+        )?;
+        assert!(matches!(
+            legacy_snapshot,
+            TermServerMessage::Snapshot {
+                history_base: 0,
+                ..
+            }
+        ));
+
+        let legacy_update: TermServerMessage = serde_json::from_str(
+            r#"{"type":"update","cols":80,"rows":24,"display_offset":0,"history_size":5,"cursor":{"col":0,"row":0,"shape":"block","visible":true},"modes":{"bits":0},"title":null,"rows_changed":[]}"#,
+        )?;
+        assert!(matches!(
+            legacy_update,
+            TermServerMessage::Update {
+                history_base: 0,
+                ..
+            }
+        ));
+
+        let legacy_history: TermServerMessage = serde_json::from_str(
+            r#"{"type":"history-lines","start_line":3,"history_size":10,"lines":[]}"#,
+        )?;
+        assert_eq!(
+            legacy_history,
+            TermServerMessage::HistoryLines {
+                start_line: 3,
+                history_base: 0,
+                history_size: 10,
+                lines: Vec::new(),
+                has_more: false,
+                unavailable: false,
+            }
+        );
         Ok(())
     }
 }

@@ -11,9 +11,10 @@ pub use block::{
     StoredConversationConfig, StreamableBlockKind,
 };
 pub use conversation::{
-    BoardNotificationAppendOutcome, CasOutcome, Conversation, ConversationId, ConversationKind,
-    ConversationKindParseError, CursorAdvance, DemotedQueuedMessage, ForkContinuation,
-    MovedConversation, ObservedState, ParkingReason, StandingGrant, StandingMode,
+    BoardNotificationAppendOutcome, BoardNotificationCursorUpdate, CasOutcome, Conversation,
+    ConversationId, ConversationKind, ConversationKindParseError, CursorAdvance,
+    DemotedQueuedMessage, ForkContinuation, MovedConversation, ObservedState, ParkingReason,
+    StandingGrant, StandingMode,
 };
 pub use store::LedgerStore;
 pub use streaming::{StreamId, StreamingDelta, StreamingKind, StreamingTail};

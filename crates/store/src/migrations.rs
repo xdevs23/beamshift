@@ -980,4 +980,70 @@ pub const MIGRATIONS: &[Migration] = &[
             WHERE subagent_id IS NOT NULL;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(30),
+        name: "add_board_draft_rejection_notifications",
+        sql: "ALTER TABLE board_drafts
+            ADD COLUMN last_touched_conversation_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL;
+        ALTER TABLE board_drafts
+            ADD COLUMN pending_rejection_event_seq INTEGER REFERENCES board_events(seq) ON DELETE SET NULL;
+        CREATE INDEX idx_board_drafts_pending_rejection
+            ON board_drafts(last_touched_conversation_id, pending_rejection_event_seq)
+            WHERE pending_rejection_event_seq IS NOT NULL AND last_touched_conversation_id IS NOT NULL;
+        CREATE INDEX idx_board_drafts_last_touched_conv
+            ON board_drafts(last_touched_conversation_id)
+            WHERE last_touched_conversation_id IS NOT NULL;
+        CREATE INDEX idx_board_drafts_pending_rejection_seq
+            ON board_drafts(pending_rejection_event_seq)
+            WHERE pending_rejection_event_seq IS NOT NULL;
+        CREATE TRIGGER trg_conversations_clear_draft_pending
+        BEFORE DELETE ON conversations
+        BEGIN
+            UPDATE board_drafts
+            SET pending_rejection_event_seq = NULL
+            WHERE last_touched_conversation_id = OLD.id
+              AND pending_rejection_event_seq IS NOT NULL;
+        END;
+        CREATE TRIGGER trg_board_drafts_clear_pending_on_conv_null
+        AFTER UPDATE OF last_touched_conversation_id ON board_drafts
+        WHEN NEW.last_touched_conversation_id IS NULL
+          AND NEW.pending_rejection_event_seq IS NOT NULL
+        BEGIN
+            UPDATE board_drafts
+            SET pending_rejection_event_seq = NULL
+            WHERE id = NEW.id;
+        END;
+        UPDATE board_drafts
+        SET last_touched_conversation_id = (
+            SELECT c.id
+            FROM board_events AS e
+            JOIN conversations AS c
+                ON e.actor_subject = 'manager:' || CAST(c.id AS TEXT)
+            WHERE e.kind = 'draft_attached'
+              AND e.project_id = board_drafts.project_id
+              AND e.created_at = board_drafts.created_at
+              AND (
+                  (board_drafts.task_id IS NOT NULL AND e.task_id = board_drafts.task_id)
+                  OR (board_drafts.milestone_id IS NOT NULL AND e.task_id IS NULL AND e.milestone_id = board_drafts.milestone_id)
+              )
+              AND e.summary = 'Attached ' || board_drafts.kind || ' draft \"'
+                  || CASE
+                      WHEN length(board_drafts.title) > 100
+                          THEN substr(board_drafts.title, 1, 100) || '...'
+                      ELSE board_drafts.title
+                     END
+                  || '\" to '
+                  || CASE
+                      WHEN board_drafts.task_id IS NOT NULL
+                          THEN '#' || CAST(board_drafts.task_id AS TEXT)
+                      ELSE 'M' || CAST(board_drafts.milestone_id AS TEXT)
+                     END
+              AND c.project_id = board_drafts.project_id
+              AND c.conversation_kind = 'manager'
+            ORDER BY e.seq DESC
+            LIMIT 1
+        )
+        WHERE last_touched_conversation_id IS NULL;",
+        disables_foreign_keys: false,
+    },
 ];

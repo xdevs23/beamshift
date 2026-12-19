@@ -1200,7 +1200,7 @@ impl ManagerRunner {
         trailing_prompt: &mut TrailingUserPrompt,
         turn_cancel: &CancellationToken,
     ) -> Result<(), ManagerRunnerError> {
-        if !ctx.conversation.board_notifications_enabled || turn_cancel.is_cancelled() {
+        if turn_cancel.is_cancelled() {
             return Ok(());
         }
         let store = Arc::clone(&self.store);
@@ -1215,9 +1215,6 @@ impl ManagerRunner {
             else {
                 return Ok(None);
             };
-            if !fresh_conv.board_notifications_enabled {
-                return Ok(None);
-            }
             match flush_board_notifications_for_conversation(
                 &store,
                 &fresh_conv,

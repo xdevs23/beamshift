@@ -9,10 +9,13 @@ use crate::board_comment::{
     CommentAttachmentId, CommentAttachmentRecord, DeletedTaskComment, NewTaskComment, TaskComment,
     TaskCommentId,
 };
-use crate::board_draft::{BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft};
+use crate::board_draft::{
+    BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft, PendingDraftRejection,
+};
 use crate::board_event::{BoardEvent, BoardEventActor};
 use crate::board_evidence::{NewTaskEvidence, TaskEvidence};
 use crate::board_request::{NewTaskRequest, TaskRequest, TaskRequestId, TaskRequestResolution};
+use crate::ledger::ConversationId;
 use crate::project::ProjectId;
 use crate::task_snippet::{NewTaskSnippet, TaskSnippet, TaskSnippetId};
 
@@ -798,6 +801,15 @@ pub trait BoardStore: Send + Sync {
     ) -> Result<BoardDraft, Self::Error>;
 
     fn delete_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error>;
+
+    fn list_pending_draft_rejection_conversations(
+        &self,
+    ) -> Result<Vec<ConversationId>, Self::Error>;
+
+    fn list_pending_draft_rejections_for_conversation(
+        &self,
+        conv_id: ConversationId,
+    ) -> Result<Vec<PendingDraftRejection>, Self::Error>;
 
     fn create_task_comment(
         &self,

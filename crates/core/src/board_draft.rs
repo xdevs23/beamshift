@@ -5,6 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::board::{MilestoneId, TaskId};
+use crate::ledger::ConversationId;
 use crate::project::ProjectId;
 
 pub const MAX_DRAFT_TITLE_CHARS: usize = 240;
@@ -169,6 +170,14 @@ impl DraftTarget {
             Self::Milestone(id) => Some(id),
         }
     }
+
+    #[must_use]
+    pub fn display_key(self) -> String {
+        match self {
+            Self::Task(task_id) => task_id.display_key(),
+            Self::Milestone(milestone_id) => milestone_id.display_key(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +195,19 @@ pub struct BoardDraft {
     pub created_at: i64,
     pub updated_at: i64,
     pub decided_at: Option<i64>,
+    pub last_touched_conversation_id: Option<ConversationId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDraftRejection {
+    pub draft: BoardDraft,
+    pub event_seq: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PendingDraftRejectionRef {
+    pub draft_id: DraftId,
+    pub event_seq: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +217,7 @@ pub struct NewBoardDraft {
     file_path: String,
     stored_file: Option<String>,
     author: String,
+    last_touched_conversation_id: Option<ConversationId>,
 }
 
 impl NewBoardDraft {
@@ -222,6 +245,7 @@ impl NewBoardDraft {
             file_path: file_path.to_owned(),
             stored_file: None,
             author: author.to_owned(),
+            last_touched_conversation_id: None,
         })
     }
 
@@ -229,6 +253,12 @@ impl NewBoardDraft {
         let validated = validate_stored_file_name(stored_file)?;
         self.stored_file = Some(validated.to_owned());
         Ok(self)
+    }
+
+    #[must_use]
+    pub const fn with_touched_conversation(mut self, conversation_id: ConversationId) -> Self {
+        self.last_touched_conversation_id = Some(conversation_id);
+        self
     }
 
     #[must_use]
@@ -254,6 +284,11 @@ impl NewBoardDraft {
     #[must_use]
     pub fn author(&self) -> &str {
         &self.author
+    }
+
+    #[must_use]
+    pub const fn last_touched_conversation_id(&self) -> Option<ConversationId> {
+        self.last_touched_conversation_id
     }
 }
 

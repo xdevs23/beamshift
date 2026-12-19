@@ -7,10 +7,10 @@ use std::path::PathBuf;
 
 use beamshift_core::board::{BoardStore, NewTask, TaskStatus};
 use beamshift_core::ledger::{
-    BlockPayload, BlockRef, BoardNotificationAppendOutcome, CompactionCause, ConversationId,
-    CursorAdvance, DemotedQueuedMessage, ForkContinuation, LedgerStore, NewBlock, ReasoningEffort,
-    RenderVersion, Role, StatusKind, StoredConversationConfig, StreamId, StreamingDelta,
-    StreamingKind,
+    BlockPayload, BlockRef, BoardNotificationAppendOutcome, BoardNotificationCursorUpdate,
+    CompactionCause, ConversationId, CursorAdvance, DemotedQueuedMessage, ForkContinuation,
+    LedgerStore, NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind,
+    StoredConversationConfig, StreamId, StreamingDelta, StreamingKind,
 };
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
@@ -1071,7 +1071,7 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(29));
+    assert_eq!(status.schema_version, SchemaVersion::new(30));
     assert!(status.foreign_keys_enabled);
 
     let conv_id = ConversationId::new(7);
@@ -1195,7 +1195,7 @@ fn migration_26_upgrades_v25_db_and_scheduled_wake_preserves_history_on_schedule
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(29));
+    assert_eq!(status.schema_version, SchemaVersion::new(30));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v25");
@@ -1321,7 +1321,7 @@ fn migration_27_upgrades_v26_db_and_board_notification_block_round_trips_and_cas
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(29));
+    assert_eq!(status.schema_version, SchemaVersion::new(30));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v26");
@@ -1508,27 +1508,33 @@ fn board_notifications_conditional_append_and_cursor_advance() -> Result<(), Led
     assert!(enabled_conv.board_notifications_enabled);
     assert!(!disabled_conv.board_notifications_enabled);
 
+    let try_advance = |conv_id, expected_cursor, new_cursor, block: &NewBlock, skip| {
+        store.try_append_board_notification(
+            conv_id,
+            BoardNotificationCursorUpdate::Advance {
+                expected_cursor,
+                new_cursor,
+            },
+            &[],
+            block,
+            skip,
+        )
+    };
     let cursor_after = create_recorded_task(&store, &project_id, "Task 2")?;
     let block = board_notification_block(cursor_before, cursor_after);
 
     assert_eq!(
-        store.try_append_board_notification(
+        try_advance(
             ConversationId::new(99_999),
             cursor_before,
             cursor_after,
             &block,
-            true,
+            true
         )?,
         BoardNotificationAppendOutcome::Missing
     );
     assert_eq!(
-        store.try_append_board_notification(
-            disabled_conv.id,
-            cursor_before,
-            cursor_after,
-            &block,
-            true,
-        )?,
+        try_advance(disabled_conv.id, cursor_before, cursor_after, &block, true)?,
         BoardNotificationAppendOutcome::Disabled
     );
     for (expected, next) in [
@@ -1537,13 +1543,7 @@ fn board_notifications_conditional_append_and_cursor_advance() -> Result<(), Led
     ] {
         let candidate = board_notification_block(expected, next);
         assert_eq!(
-            store.try_append_board_notification(
-                enabled_conv.id,
-                expected,
-                next,
-                &candidate,
-                true
-            )?,
+            try_advance(enabled_conv.id, expected, next, &candidate, true)?,
             BoardNotificationAppendOutcome::AlreadyAdvanced
         );
     }
@@ -1556,13 +1556,7 @@ fn board_notifications_conditional_append_and_cursor_advance() -> Result<(), Led
     )?;
     assert_eq!(stopped_ids.len(), 1);
     assert_eq!(
-        store.try_append_board_notification(
-            enabled_conv.id,
-            cursor_before,
-            cursor_after,
-            &block,
-            true,
-        )?,
+        try_advance(enabled_conv.id, cursor_before, cursor_after, &block, true)?,
         BoardNotificationAppendOutcome::SkippedStopped
     );
     let still_waiting = store
@@ -1570,13 +1564,7 @@ fn board_notifications_conditional_append_and_cursor_advance() -> Result<(), Led
         .ok_or(LedgerTestError::MissingConversation(enabled_conv.id))?;
     assert_eq!(still_waiting.board_notifications_cursor, cursor_before);
 
-    let outcome = store.try_append_board_notification(
-        enabled_conv.id,
-        cursor_before,
-        cursor_after,
-        &block,
-        false,
-    )?;
+    let outcome = try_advance(enabled_conv.id, cursor_before, cursor_after, &block, false)?;
     assert!(matches!(
         outcome,
         BoardNotificationAppendOutcome::Appended(_)
@@ -1800,7 +1788,7 @@ fn migration_29_upgrades_v28_db_and_subagent_notification_round_trips_and_nullif
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(29));
+    assert_eq!(status.schema_version, SchemaVersion::new(30));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v28");

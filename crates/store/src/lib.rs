@@ -4,6 +4,8 @@
 mod auth;
 mod board;
 mod board_comments;
+#[cfg(test)]
+mod board_draft_tests;
 mod board_drafts;
 mod board_events;
 mod board_evidence;

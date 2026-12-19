@@ -2,12 +2,14 @@
 
 use std::error::Error;
 
+use crate::board_draft::PendingDraftRejectionRef;
 use crate::ledger::block::{
     Block, BlockId, NewBlock, StoredConversationConfig, StreamableBlockKind,
 };
 use crate::ledger::conversation::{
-    BoardNotificationAppendOutcome, CasOutcome, Conversation, ConversationId, CursorAdvance,
-    ForkContinuation, MovedConversation, ObservedState, StandingGrant, StandingMode,
+    BoardNotificationAppendOutcome, BoardNotificationCursorUpdate, CasOutcome, Conversation,
+    ConversationId, CursorAdvance, ForkContinuation, MovedConversation, ObservedState,
+    StandingGrant, StandingMode,
 };
 use crate::ledger::streaming::{StreamId, StreamingDelta, StreamingTail};
 use crate::project::ProjectId;
@@ -66,6 +68,11 @@ pub trait LedgerStore: Send + Sync {
     fn fork_conversation(&self, parent_id: ConversationId) -> Result<Conversation, Self::Error>;
 
     fn list_blocks(&self, id: ConversationId) -> Result<Vec<Block>, Self::Error>;
+
+    fn latest_conversation_block_id(
+        &self,
+        id: ConversationId,
+    ) -> Result<Option<BlockId>, Self::Error>;
 
     fn latest_project_conversation_config(
         &self,
@@ -160,8 +167,8 @@ pub trait LedgerStore: Send + Sync {
     fn try_append_board_notification(
         &self,
         conv_id: ConversationId,
-        expected_cursor: i64,
-        new_cursor: i64,
+        cursor_update: BoardNotificationCursorUpdate,
+        delivered_rejections: &[PendingDraftRejectionRef],
         block: &NewBlock,
         skip_if_stopped: bool,
     ) -> Result<BoardNotificationAppendOutcome, Self::Error>;

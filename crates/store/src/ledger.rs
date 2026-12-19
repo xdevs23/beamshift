@@ -9,11 +9,13 @@ mod streaming;
 #[cfg(test)]
 mod tests;
 
+use beamshift_core::board_draft::PendingDraftRejectionRef;
 use beamshift_core::ledger::{
-    Block, BlockId, BoardNotificationAppendOutcome, CasOutcome, Conversation, ConversationId,
-    ConversationKind, CursorAdvance, DemotedQueuedMessage, ForkContinuation, LedgerStore,
-    MovedConversation, NewBlock, ObservedState, StandingGrant, StandingMode,
-    StoredConversationConfig, StreamId, StreamableBlockKind, StreamingDelta, StreamingTail,
+    Block, BlockId, BoardNotificationAppendOutcome, BoardNotificationCursorUpdate, CasOutcome,
+    Conversation, ConversationId, ConversationKind, CursorAdvance, DemotedQueuedMessage,
+    ForkContinuation, LedgerStore, MovedConversation, NewBlock, ObservedState, StandingGrant,
+    StandingMode, StoredConversationConfig, StreamId, StreamableBlockKind, StreamingDelta,
+    StreamingTail,
 };
 use beamshift_core::project::ProjectId;
 use beamshift_ledger::agency::{
@@ -222,6 +224,25 @@ impl LedgerStore for SqliteStore {
         self.with_connection(move |connection| {
             ensure_conversation_exists(connection, id)?;
             block_read::read_blocks(connection, id)
+        })
+    }
+
+    fn latest_conversation_block_id(
+        &self,
+        id: ConversationId,
+    ) -> Result<Option<BlockId>, Self::Error> {
+        self.with_connection(move |connection| {
+            let latest: Option<i64> = connection
+                .query_row(
+                    "SELECT MAX(block_id) FROM conversation_blocks WHERE conversation_id = ?1;",
+                    params![id.as_i64()],
+                    |row| row.get(0),
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "read latest conversation block id",
+                    source,
+                })?;
+            Ok(latest.map(BlockId::new))
         })
     }
 
@@ -576,12 +597,13 @@ impl LedgerStore for SqliteStore {
     fn try_append_board_notification(
         &self,
         conv_id: ConversationId,
-        expected_cursor: i64,
-        new_cursor: i64,
+        cursor_update: BoardNotificationCursorUpdate,
+        delivered_rejections: &[PendingDraftRejectionRef],
         block: &NewBlock,
         skip_if_stopped: bool,
     ) -> Result<BoardNotificationAppendOutcome, Self::Error> {
         let block = block.clone();
+        let delivered_rejections = delivered_rejections.to_vec();
         let now = unix_millis_now()?;
         self.transact(move |tx| {
             let Some(conversation) = query_conversation(tx, conv_id)?
@@ -589,13 +611,25 @@ impl LedgerStore for SqliteStore {
             else {
                 return Ok(BoardNotificationAppendOutcome::Missing);
             };
-            if !conversation.board_notifications_enabled {
-                return Ok(BoardNotificationAppendOutcome::Disabled);
-            }
-            if conversation.board_notifications_cursor != expected_cursor
-                || new_cursor <= expected_cursor
-            {
-                return Ok(BoardNotificationAppendOutcome::AlreadyAdvanced);
+            match cursor_update {
+                BoardNotificationCursorUpdate::Advance {
+                    expected_cursor,
+                    new_cursor,
+                } => {
+                    if !conversation.board_notifications_enabled {
+                        return Ok(BoardNotificationAppendOutcome::Disabled);
+                    }
+                    if conversation.board_notifications_cursor != expected_cursor
+                        || new_cursor <= expected_cursor
+                    {
+                        return Ok(BoardNotificationAppendOutcome::AlreadyAdvanced);
+                    }
+                }
+                BoardNotificationCursorUpdate::Unchanged => {
+                    if delivered_rejections.is_empty() {
+                        return Ok(BoardNotificationAppendOutcome::AlreadyAdvanced);
+                    }
+                }
             }
             if skip_if_stopped {
                 let blocks = block_read::read_blocks(tx, conv_id)?;
@@ -603,16 +637,33 @@ impl LedgerStore for SqliteStore {
                     return Ok(BoardNotificationAppendOutcome::SkippedStopped);
                 }
             }
+            let cleared_rejections = if delivered_rejections.is_empty() {
+                0
+            } else {
+                crate::board_drafts::clear_pending_draft_rejections(
+                    tx,
+                    conv_id,
+                    &conversation.project_id,
+                    &delivered_rejections,
+                )?
+            };
+            if matches!(cursor_update, BoardNotificationCursorUpdate::Unchanged)
+                && cleared_rejections == 0
+            {
+                return Ok(BoardNotificationAppendOutcome::AlreadyAdvanced);
+            }
             let block_id = block_insert::insert_block(tx, conv_id, &block, &[], now)?;
-            let updated = execute(
-                tx,
-                "advance board notifications cursor on append",
-                "UPDATE conversations
-                 SET board_notifications_cursor = ?2
-                 WHERE id = ?1;",
-                params![conv_id.as_i64(), new_cursor],
-            )?;
-            verify_single_row("advance board notifications cursor on append", updated)?;
+            if let BoardNotificationCursorUpdate::Advance { new_cursor, .. } = cursor_update {
+                let updated = execute(
+                    tx,
+                    "advance board notifications cursor on append",
+                    "UPDATE conversations
+                     SET board_notifications_cursor = ?2
+                     WHERE id = ?1;",
+                    params![conv_id.as_i64(), new_cursor],
+                )?;
+                verify_single_row("advance board notifications cursor on append", updated)?;
+            }
             Ok(BoardNotificationAppendOutcome::Appended(block_id))
         })
     }
@@ -948,6 +999,8 @@ fn move_project_conversation(
         target_project_id,
         now,
     )?;
+    let cleared_drafts =
+        crate::board_drafts::clear_conversation_draft_references(tx, id, source_project_id)?;
     let removed_sessions = execute(
         tx,
         "delete manager session on conversation move",
@@ -963,6 +1016,7 @@ fn move_project_conversation(
         detached_children,
         moved_schedules,
         moved_subagents,
+        cleared_drafts,
         removed_sessions,
         demoted_count = demoted_messages.len(),
         "moved manager conversation between projects"

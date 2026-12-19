@@ -121,6 +121,7 @@ pub(super) async fn handle_attach_draft(
     );
     let new_draft = NewBoardDraft::new(kind, &args.title, &display_path, &principal.author_label)
         .and_then(|draft| draft.with_stored_file(managed_name.as_str()))
+        .map(|draft| draft.with_touched_conversation(*conv_id))
         .map_err(ToolCallError::Draft)?;
 
     let mut draft_guard = copy_draft_from_manager_workspace(

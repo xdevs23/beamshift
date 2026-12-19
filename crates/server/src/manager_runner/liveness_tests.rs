@@ -12,6 +12,11 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
 use beamshift_contracts::{HarnessId, InvalidHarnessId};
+use beamshift_core::board::{BoardStore, NewTask, TaskStatus, TaskTrack};
+use beamshift_core::board_draft::{
+    BoardDraftRejection, DraftDecision, DraftDecisionAction, DraftKind, DraftTarget, NewBoardDraft,
+};
+use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
     BlockPayload, ConversationId, LedgerStore, NewBlock, Role, StatusKind, StreamId,
@@ -39,7 +44,7 @@ use crate::mcp_auth::{McpAuthError, McpTokenBroker, load_or_create_signing_key};
 
 use super::error::ManagerRunnerError;
 use super::liveness::BackgroundWorkFuture;
-use super::prompt::resolve_turn_config;
+use super::prompt::{extract_trailing_user_prompt, resolve_turn_config};
 use super::{
     ActiveTurnHandle, BackgroundWorkController, ManagerRunner, ManagerRunnerConfig,
     StartedPeerSession, WakeEligibility, WakeEligibilityError,
@@ -111,7 +116,10 @@ enum LivenessTestError {
     InvalidHarness(InvalidHarnessId),
     WakeEligibility(WakeEligibilityError),
     Runner(Box<ManagerRunnerError>),
+    Draft(BoardDraftRejection),
     MissingTurnContext,
+    MissingTrailingPrompt,
+    UnexpectedBlock(&'static str),
     BusClosed,
 }
 
@@ -126,7 +134,10 @@ impl fmt::Display for LivenessTestError {
             Self::InvalidHarness(err) => err.fmt(formatter),
             Self::WakeEligibility(err) => err.fmt(formatter),
             Self::Runner(err) => err.fmt(formatter),
+            Self::Draft(err) => err.fmt(formatter),
             Self::MissingTurnContext => formatter.write_str("missing turn context"),
+            Self::MissingTrailingPrompt => formatter.write_str("missing trailing user prompt"),
+            Self::UnexpectedBlock(msg) => formatter.write_str(msg),
             Self::BusClosed => formatter.write_str("change bus closed unexpectedly"),
         }
     }
@@ -143,7 +154,11 @@ impl Error for LivenessTestError {
             Self::InvalidHarness(err) => Some(err),
             Self::WakeEligibility(err) => Some(err),
             Self::Runner(err) => Some(err.as_ref()),
-            Self::MissingTurnContext | Self::BusClosed => None,
+            Self::Draft(err) => Some(err),
+            Self::MissingTurnContext
+            | Self::MissingTrailingPrompt
+            | Self::UnexpectedBlock(_)
+            | Self::BusClosed => None,
         }
     }
 }
@@ -193,6 +208,12 @@ impl From<WakeEligibilityError> for LivenessTestError {
 impl From<ManagerRunnerError> for LivenessTestError {
     fn from(err: ManagerRunnerError) -> Self {
         Self::Runner(Box::new(err))
+    }
+}
+
+impl From<BoardDraftRejection> for LivenessTestError {
+    fn from(err: BoardDraftRejection) -> Self {
+        Self::Draft(err)
     }
 }
 
@@ -646,6 +667,105 @@ async fn cancel_turns_for_harness_stops_background_work_and_clears_stale_peer_wi
     assert_eq!(
         crate::manager_vm::test_support::is_vm_busy(&fixture.pool, conv.id).await,
         None
+    );
+
+    fixture.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn flush_board_notifications_before_prompt_flushes_pending_draft_rejection_when_notifications_disabled()
+-> Result<(), LivenessTestError> {
+    let fixture = LivenessFixture::new("beamshift-liveness-preprompt-draft").await?;
+    let project_id = fixture.create_project("proj-preprompt-draft")?;
+    let task = fixture.store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Typography polish"),
+            description: String::new(),
+            status: Some(TaskStatus::InProgress),
+            track: Some(TaskTrack::Manual),
+        },
+        None,
+    )?;
+
+    let first_pm = fixture.store.create_conversation(&project_id)?;
+    assert!(first_pm.board_notifications_enabled);
+    let pm = fixture.store.create_conversation(&project_id)?;
+    assert!(!pm.board_notifications_enabled);
+    let initial_cursor = pm.board_notifications_cursor;
+
+    let prompt_ids = fixture.store.append_blocks(
+        pm.id,
+        &[NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: String::from("Continue iterating on the draft"),
+            queued_from: None,
+        })],
+    )?;
+    assert_eq!(prompt_ids.len(), 1);
+
+    let draft_input = NewBoardDraft::new(
+        DraftKind::Design,
+        "Typography spec",
+        "design/type.html",
+        "Project Manager",
+    )?
+    .with_touched_conversation(pm.id);
+    let draft = fixture.store.create_board_draft(
+        DraftTarget::Task(task.id),
+        &draft_input,
+        &BoardEventActor::user(),
+    )?;
+    let feedback = "Revise typography hierarchy and increase heading contrast.";
+    let rejected = fixture.store.decide_board_draft(
+        draft.id,
+        &DraftDecision::new(DraftDecisionAction::Reject, feedback)?,
+    )?;
+    assert_eq!(rejected.feedback, feedback);
+
+    let mut ctx = fixture
+        .runner
+        .load_turn_context(pm.id)
+        .await?
+        .ok_or(LivenessTestError::MissingTurnContext)?;
+    let mut trailing_prompt = extract_trailing_user_prompt(&ctx.blocks)
+        .ok_or(LivenessTestError::MissingTrailingPrompt)?;
+
+    fixture
+        .runner
+        .flush_board_notifications_before_prompt(
+            pm.id,
+            &mut ctx,
+            &mut trailing_prompt,
+            &CancellationToken::new(),
+        )
+        .await?;
+
+    assert_eq!(ctx.blocks.len(), 2);
+    let BlockPayload::BoardNotification {
+        event_count,
+        markdown,
+        ..
+    } = &ctx.blocks[1].payload
+    else {
+        return Err(LivenessTestError::UnexpectedBlock(
+            "expected BoardNotification block flushed before prompt",
+        ));
+    };
+    assert_eq!(*event_count, 1);
+    assert!(markdown.contains(feedback));
+    assert_eq!(ctx.conversation.board_notifications_cursor, initial_cursor);
+
+    let stored_blocks = fixture.store.list_blocks(pm.id)?;
+    assert_eq!(stored_blocks.len(), 2);
+    assert!(
+        fixture
+            .store
+            .list_pending_draft_rejections_for_conversation(pm.id)?
+            .is_empty()
     );
 
     fixture.finish().await;

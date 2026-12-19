@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeSet;
+
+use beamshift_core::board::BoardStore;
+use beamshift_core::board_draft::{PendingDraftRejection, PendingDraftRejectionRef};
 use beamshift_core::board_event::{
-    BoardChangesPage, BoardChangesStatus, format_board_notification_items_markdown,
+    BoardChangesPage, BoardChangesStatus, BoardEventActor, format_board_notification_items_markdown,
 };
 use beamshift_core::ledger::{
-    BlockId, BlockPayload, BoardNotificationAppendOutcome, Conversation, LedgerStore, NewBlock,
+    BlockId, BlockPayload, BoardNotificationAppendOutcome, BoardNotificationCursorUpdate,
+    Conversation, ConversationId, LedgerStore, NewBlock,
 };
 use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
 use beamshift_store::{SqliteStore, StoreError};
@@ -31,16 +36,187 @@ pub(crate) fn build_pm_principal(conv: &Conversation) -> McpPrincipal {
 }
 
 #[must_use]
-pub(crate) fn format_pm_board_notification(page: &BoardChangesPage) -> String {
-    let items = format_board_notification_items_markdown(&page.events);
-    if page.has_more {
-        format!(
-            "{items}\n\n_{} more board change(s) up to cursor #{}; call board_get_changes(after_cursor: {}) for the rest._",
-            page.remaining_count, page.latest_cursor, page.next_cursor
-        )
-    } else {
-        items
+fn format_pending_draft_rejection_markdown(rejection: &PendingDraftRejection) -> String {
+    let draft = &rejection.draft;
+    let actor = BoardEventActor::user();
+    let mut out = format!(
+        "- [#{}] Draft #{} \"{}\" on {} (`{}`) was rejected (by {}):",
+        rejection.event_seq,
+        draft.id,
+        draft.title,
+        draft.target.display_key(),
+        draft.file_path,
+        actor.label,
+    );
+    for line in draft.feedback.lines() {
+        out.push('\n');
+        if line.is_empty() {
+            out.push_str("  >");
+        } else {
+            out.push_str("  > ");
+            out.push_str(line);
+        }
     }
+    out
+}
+
+#[must_use]
+fn format_pm_notification_markdown(
+    page: Option<&BoardChangesPage>,
+    pending_rejections: &[PendingDraftRejection],
+) -> String {
+    let rejection_seqs: BTreeSet<i64> = pending_rejections
+        .iter()
+        .map(|rejection| rejection.event_seq)
+        .collect();
+    let mut entries: Vec<(i64, usize, String)> = Vec::new();
+    if let Some(page) = page {
+        for (idx, event) in page.events.iter().enumerate() {
+            if !rejection_seqs.contains(&event.seq) {
+                entries.push((
+                    event.seq,
+                    idx,
+                    format_board_notification_items_markdown(std::slice::from_ref(event)),
+                ));
+            }
+        }
+    }
+    for (idx, rejection) in pending_rejections.iter().enumerate() {
+        entries.push((
+            rejection.event_seq,
+            idx,
+            format_pending_draft_rejection_markdown(rejection),
+        ));
+    }
+    entries.sort_by_key(|(seq, idx, _)| (*seq, *idx));
+    let mut out = entries
+        .into_iter()
+        .map(|(_, _, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(page) = page
+        && page.has_more
+        && page.remaining_count > 0
+    {
+        let footer = format!(
+            "_{} more board change(s) up to cursor #{}; call board_get_changes(after_cursor: {}) for the rest._",
+            page.remaining_count, page.latest_cursor, page.next_cursor
+        );
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&footer);
+    }
+    out
+}
+
+fn rejection_refs(rejections: &[PendingDraftRejection]) -> Vec<PendingDraftRejectionRef> {
+    rejections
+        .iter()
+        .map(|rejection| PendingDraftRejectionRef {
+            draft_id: rejection.draft.id,
+            event_seq: rejection.event_seq,
+        })
+        .collect()
+}
+
+fn rejection_cursor_bounds(rejections: &[PendingDraftRejection]) -> Option<(i64, i64)> {
+    let min_seq = rejections
+        .iter()
+        .map(|rejection| rejection.event_seq)
+        .min()?;
+    let max_seq = rejections
+        .iter()
+        .map(|rejection| rejection.event_seq)
+        .max()?;
+    Some((min_seq.saturating_sub(1), max_seq))
+}
+
+const fn map_append_outcome(outcome: BoardNotificationAppendOutcome) -> FlushOutcome {
+    match outcome {
+        BoardNotificationAppendOutcome::Appended(block_id) => FlushOutcome::Appended(block_id),
+        BoardNotificationAppendOutcome::SkippedStopped => FlushOutcome::SkippedStopped,
+        BoardNotificationAppendOutcome::Disabled
+        | BoardNotificationAppendOutcome::AlreadyAdvanced
+        | BoardNotificationAppendOutcome::Missing => FlushOutcome::None,
+    }
+}
+
+fn append_pending_rejections_only(
+    store: &SqliteStore,
+    conv_id: ConversationId,
+    pending_rejections: &[PendingDraftRejection],
+    skip_if_stopped: bool,
+    now_ms: i64,
+) -> Result<FlushOutcome, StoreError> {
+    let Some((from_cursor, to_cursor)) = rejection_cursor_bounds(pending_rejections) else {
+        return Ok(FlushOutcome::None);
+    };
+    let refs = rejection_refs(pending_rejections);
+    let event_count = u32::try_from(pending_rejections.len()).unwrap_or(u32::MAX);
+    let block = NewBlock::visible(BlockPayload::BoardNotification {
+        from_cursor,
+        to_cursor,
+        event_count,
+        markdown: format_pm_notification_markdown(None, pending_rejections),
+        delivered_at: now_ms,
+    });
+    Ok(map_append_outcome(store.try_append_board_notification(
+        conv_id,
+        BoardNotificationCursorUpdate::Unchanged,
+        &refs,
+        &block,
+        skip_if_stopped,
+    )?))
+}
+
+fn append_board_update_with_rejections(
+    store: &SqliteStore,
+    conv: &Conversation,
+    page: Option<&BoardChangesPage>,
+    new_cursor: i64,
+    pending_rejections: &[PendingDraftRejection],
+    skip_if_stopped: bool,
+    now_ms: i64,
+) -> Result<FlushOutcome, StoreError> {
+    let total_events = match page {
+        Some(page) => {
+            let pre_cursor_rejections = pending_rejections
+                .iter()
+                .filter(|rejection| rejection.event_seq <= conv.board_notifications_cursor)
+                .count();
+            page.returned_count
+                .saturating_add(page.remaining_count)
+                .saturating_add(pre_cursor_rejections)
+        }
+        None => pending_rejections.len(),
+    };
+    let (from_cursor, to_cursor) = match rejection_cursor_bounds(pending_rejections) {
+        Some((rej_from, rej_to)) => (
+            conv.board_notifications_cursor.min(rej_from),
+            new_cursor.max(rej_to),
+        ),
+        None => (conv.board_notifications_cursor, new_cursor),
+    };
+    let event_count = u32::try_from(total_events).unwrap_or(u32::MAX);
+    let refs = rejection_refs(pending_rejections);
+    let block = NewBlock::visible(BlockPayload::BoardNotification {
+        from_cursor,
+        to_cursor,
+        event_count,
+        markdown: format_pm_notification_markdown(page, pending_rejections),
+        delivered_at: now_ms,
+    });
+    Ok(map_append_outcome(store.try_append_board_notification(
+        conv.id,
+        BoardNotificationCursorUpdate::Advance {
+            expected_cursor: conv.board_notifications_cursor,
+            new_cursor,
+        },
+        &refs,
+        &block,
+        skip_if_stopped,
+    )?))
 }
 
 pub(crate) fn flush_board_notifications_for_conversation(
@@ -50,8 +226,16 @@ pub(crate) fn flush_board_notifications_for_conversation(
     now_ms: i64,
 ) -> Result<FlushOutcome, StoreError> {
     if !conv.board_notifications_enabled {
-        return Ok(FlushOutcome::None);
+        let pending_rejections = store.list_pending_draft_rejections_for_conversation(conv.id)?;
+        return append_pending_rejections_only(
+            store,
+            conv.id,
+            &pending_rejections,
+            skip_if_stopped,
+            now_ms,
+        );
     }
+
     let principal = build_pm_principal(conv);
     let page = query_board_changes_page(
         store,
@@ -63,9 +247,23 @@ pub(crate) fn flush_board_notifications_for_conversation(
             exclude_self: true,
         },
     )?;
+    let pending_rejections: Vec<PendingDraftRejection> = store
+        .list_pending_draft_rejections_for_conversation(conv.id)?
+        .into_iter()
+        .filter(|rejection| rejection.event_seq <= page.latest_cursor)
+        .collect();
+
     match page.status {
-        BoardChangesStatus::Bootstrap | BoardChangesStatus::UpToDate => Ok(FlushOutcome::None),
-        BoardChangesStatus::FilteredEmpty => {
+        BoardChangesStatus::Bootstrap | BoardChangesStatus::UpToDate => {
+            append_pending_rejections_only(
+                store,
+                conv.id,
+                &pending_rejections,
+                skip_if_stopped,
+                now_ms,
+            )
+        }
+        BoardChangesStatus::FilteredEmpty if pending_rejections.is_empty() => {
             let advanced = store.advance_board_notifications_cursor(
                 conv.id,
                 conv.board_notifications_cursor,
@@ -77,36 +275,30 @@ pub(crate) fn flush_board_notifications_for_conversation(
                 FlushOutcome::None
             })
         }
+        BoardChangesStatus::FilteredEmpty => append_board_update_with_rejections(
+            store,
+            conv,
+            None,
+            page.next_cursor,
+            &pending_rejections,
+            skip_if_stopped,
+            now_ms,
+        ),
         BoardChangesStatus::ChangesAvailable => {
             let new_cursor = if page.has_more {
                 page.latest_cursor.max(page.next_cursor)
             } else {
                 page.next_cursor
             };
-            let total_events = page.returned_count.saturating_add(page.remaining_count);
-            let event_count = u32::try_from(total_events).unwrap_or(u32::MAX);
-            let block = NewBlock::visible(BlockPayload::BoardNotification {
-                from_cursor: conv.board_notifications_cursor,
-                to_cursor: new_cursor,
-                event_count,
-                markdown: format_pm_board_notification(&page),
-                delivered_at: now_ms,
-            });
-            match store.try_append_board_notification(
-                conv.id,
-                conv.board_notifications_cursor,
+            append_board_update_with_rejections(
+                store,
+                conv,
+                Some(&page),
                 new_cursor,
-                &block,
+                &pending_rejections,
                 skip_if_stopped,
-            )? {
-                BoardNotificationAppendOutcome::Appended(block_id) => {
-                    Ok(FlushOutcome::Appended(block_id))
-                }
-                BoardNotificationAppendOutcome::SkippedStopped => Ok(FlushOutcome::SkippedStopped),
-                BoardNotificationAppendOutcome::Disabled
-                | BoardNotificationAppendOutcome::AlreadyAdvanced
-                | BoardNotificationAppendOutcome::Missing => Ok(FlushOutcome::None),
-            }
+                now_ms,
+            )
         }
     }
 }

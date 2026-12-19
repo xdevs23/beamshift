@@ -94,6 +94,15 @@ pub struct Conversation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardNotificationCursorUpdate {
+    Advance {
+        expected_cursor: i64,
+        new_cursor: i64,
+    },
+    Unchanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardNotificationAppendOutcome {
     Appended(BlockId),
     SkippedStopped,

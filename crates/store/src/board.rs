@@ -12,12 +12,15 @@ use beamshift_core::board_comment::{
     CommentAttachmentId, CommentAttachmentRecord, DeletedTaskComment, NewTaskComment, TaskComment,
     TaskCommentId,
 };
-use beamshift_core::board_draft::{BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft};
+use beamshift_core::board_draft::{
+    BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft, PendingDraftRejection,
+};
 use beamshift_core::board_event::{BoardEvent, BoardEventActor, BoardEventKind};
 use beamshift_core::board_evidence::{NewTaskEvidence, TaskEvidence};
 use beamshift_core::board_request::{
     NewTaskRequest, TaskRequest, TaskRequestId, TaskRequestResolution,
 };
+use beamshift_core::ledger::ConversationId;
 use beamshift_core::project::ProjectId;
 use beamshift_core::task_snippet::{NewTaskSnippet, TaskSnippet, TaskSnippetId};
 use rusqlite::types::Value as SqlValue;
@@ -30,6 +33,7 @@ use crate::board_comments::{
 };
 use crate::board_drafts::{
     insert_board_draft, insert_board_draft_guarded, query_board_draft, query_board_drafts,
+    query_pending_draft_rejection_conversations, query_pending_draft_rejections_for_conversation,
     remove_board_draft, update_board_draft_decision,
 };
 use crate::board_events::{
@@ -439,6 +443,21 @@ impl BoardStore for SqliteStore {
     fn delete_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error> {
         let now = unix_millis_now()?;
         self.transact(move |transaction| remove_board_draft(transaction, id, now))
+    }
+
+    fn list_pending_draft_rejection_conversations(
+        &self,
+    ) -> Result<Vec<ConversationId>, Self::Error> {
+        self.with_connection(|connection| query_pending_draft_rejection_conversations(connection))
+    }
+
+    fn list_pending_draft_rejections_for_conversation(
+        &self,
+        conv_id: ConversationId,
+    ) -> Result<Vec<PendingDraftRejection>, Self::Error> {
+        self.with_connection(move |connection| {
+            query_pending_draft_rejections_for_conversation(connection, conv_id)
+        })
     }
 
     fn create_task_comment(

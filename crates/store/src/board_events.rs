@@ -140,6 +140,14 @@ pub(crate) fn record_board_event(
     Ok(())
 }
 
+pub(crate) fn record_board_event_with_seq(
+    transaction: &Transaction<'_>,
+    event: &NewBoardEvent<'_>,
+) -> Result<i64, StoreError> {
+    record_board_event(transaction, event)?;
+    Ok(transaction.last_insert_rowid())
+}
+
 pub(crate) fn query_latest_board_event_cursor(
     connection: &Connection,
     project_id: &ProjectId,

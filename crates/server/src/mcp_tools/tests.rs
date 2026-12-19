@@ -18,7 +18,7 @@ use beamshift_core::board::{
 use beamshift_core::board_comment::{CommentAttachmentId, NewTaskComment};
 use beamshift_core::board_draft::{BoardDraftRejection, DraftKind, DraftStatus};
 use beamshift_core::board_event::BoardEventActor;
-use beamshift_core::ledger::ConversationId;
+use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::terminal::TabId;
@@ -27,7 +27,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::draft_storage::open_managed_draft_file;
+use crate::draft_storage::{OpenManagedDraftError, open_managed_draft_file};
 use crate::manager_vm::workspace_dir_for;
 
 use super::attach_draft::{DraftFileError, handle_attach_draft};
@@ -782,10 +782,10 @@ async fn attach_draft_rejects_manual_session_and_non_manager_subjects() -> Resul
 }
 
 #[tokio::test]
-async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), String> {
-    let (dir, store, project_id) =
-        setup_store("beamshift-mcp-draft-pm").map_err(|err| err.to_string())?;
-    let conv_id = ConversationId::new(42);
+async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), TrackMcpTestError> {
+    let (dir, store, project_id) = setup_changes_store("beamshift-mcp-draft-pm")?;
+    let conv = store.create_conversation(&project_id)?;
+    let conv_id = conv.id;
     let pm = McpPrincipal::for_role(
         String::from("jti-pm"),
         McpSubject::ManagerConversation(conv_id),
@@ -794,28 +794,26 @@ async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), S
         String::from("Project Manager"),
     );
 
-    let task = store
-        .create_task(
-            &NewTask {
-                project_id: project_id.clone(),
-                parent_task_id: None,
-                milestone_id: None,
-                title: String::from("Landing page"),
-                description: String::new(),
-                status: Some(TaskStatus::InProgress),
-                track: Some(TaskTrack::Manual),
-            },
-            None,
-        )
-        .map_err(|err| err.to_string())?;
+    let task = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Landing page"),
+            description: String::new(),
+            status: Some(TaskStatus::InProgress),
+            track: Some(TaskTrack::Manual),
+        },
+        None,
+    )?;
 
     let workspace = workspace_dir_for(&dir.path, conv_id);
     let draft_source = workspace.join("design/landing.html");
     if let Some(parent) = draft_source.parent() {
-        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        fs::create_dir_all(parent)?;
     }
     let expected_body = "<h1>Landing Draft</h1>";
-    fs::write(&draft_source, expected_body).map_err(|err| err.to_string())?;
+    fs::write(&draft_source, expected_body)?;
 
     let invocation = call_tool_with_test_ctx(
         &store,
@@ -831,38 +829,31 @@ async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), S
     )
     .await;
     let ToolInvocation::Result(tool_result) = invocation else {
-        return Err(String::from("expected ToolInvocation::Result"));
+        return Err(TrackMcpTestError::UnexpectedInvocation);
     };
-    let created: DraftPayload = decode_ok_json(tool_result).map_err(|err| err.to_string())?;
+    let created: DraftPayload = decode_typed_payload(tool_result)?;
     assert_eq!(created.task_id, Some(task.id.as_i64()));
     assert_eq!(created.kind, DraftKind::Design.as_str());
     assert_eq!(created.title, "Landing layout");
     assert_eq!(created.file_path, "design/landing.html");
     assert_eq!(created.status, DraftStatus::Waiting.as_str());
 
-    let board = store
-        .load_board(&project_id)
-        .map_err(|err| err.to_string())?;
+    let board = store.load_board(&project_id)?;
     let stored = board
         .drafts
         .iter()
         .find(|draft| draft.id.as_i64() == created.id)
-        .ok_or_else(|| String::from("missing stored draft in board"))?;
+        .ok_or(TrackMcpTestError::MissingStoredDraft)?;
+    assert_eq!(stored.last_touched_conversation_id, Some(conv_id));
     let stored_name = stored
         .stored_file
         .as_deref()
-        .ok_or_else(|| String::from("missing managed draft filename"))?;
-    let (mut file, meta, rel_path) = open_managed_draft_file(&dir.path, &project_id, stored_name)
-        .map_err(|err| err.to_string())?;
-    assert_eq!(
-        meta.len(),
-        u64::try_from(expected_body.len()).map_err(|err| err.to_string())?
-    );
+        .ok_or(TrackMcpTestError::MissingManagedFilename)?;
+    let (mut file, meta, rel_path) = open_managed_draft_file(&dir.path, &project_id, stored_name)?;
+    assert_eq!(usize::try_from(meta.len()), Ok(expected_body.len()));
     assert_eq!(rel_path, PathBuf::from(stored_name));
     let mut actual_body = String::new();
-    let bytes_read = file
-        .read_to_string(&mut actual_body)
-        .map_err(|err| err.to_string())?;
+    let bytes_read = file.read_to_string(&mut actual_body)?;
     assert_eq!(bytes_read, expected_body.len());
     assert_eq!(actual_body, expected_body);
 
@@ -990,7 +981,11 @@ enum TrackMcpTestError {
     Store(StoreError),
     Json(serde_json::Error),
     Tool(ToolCallError),
+    OpenDraft(OpenManagedDraftError),
     MissingTextContent,
+    UnexpectedInvocation,
+    MissingStoredDraft,
+    MissingManagedFilename,
 }
 
 impl fmt::Display for TrackMcpTestError {
@@ -1000,7 +995,11 @@ impl fmt::Display for TrackMcpTestError {
             Self::Store(err) => err.fmt(formatter),
             Self::Json(err) => err.fmt(formatter),
             Self::Tool(err) => err.fmt(formatter),
+            Self::OpenDraft(err) => err.fmt(formatter),
             Self::MissingTextContent => formatter.write_str("missing text content"),
+            Self::UnexpectedInvocation => formatter.write_str("expected ToolInvocation::Result"),
+            Self::MissingStoredDraft => formatter.write_str("missing stored draft in board"),
+            Self::MissingManagedFilename => formatter.write_str("missing managed draft filename"),
         }
     }
 }
@@ -1011,7 +1010,12 @@ impl Error for TrackMcpTestError {
             Self::Io(err) => Some(err),
             Self::Store(err) => Some(err),
             Self::Json(err) => Some(err),
-            Self::Tool(_) | Self::MissingTextContent => None,
+            Self::OpenDraft(err) => Some(err),
+            Self::Tool(_)
+            | Self::MissingTextContent
+            | Self::UnexpectedInvocation
+            | Self::MissingStoredDraft
+            | Self::MissingManagedFilename => None,
         }
     }
 }
@@ -1037,6 +1041,12 @@ impl From<serde_json::Error> for TrackMcpTestError {
 impl From<ToolCallError> for TrackMcpTestError {
     fn from(err: ToolCallError) -> Self {
         Self::Tool(err)
+    }
+}
+
+impl From<OpenManagedDraftError> for TrackMcpTestError {
+    fn from(err: OpenManagedDraftError) -> Self {
+        Self::OpenDraft(err)
     }
 }
 

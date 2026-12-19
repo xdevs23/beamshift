@@ -774,7 +774,7 @@ pub fn ManagerChatView(
                 subagent_spine_ctx=subagent_spine_ctx
                 on_edit_project=on_edit_project
             />
-            <div class="flex-none px-6 max-md:px-3 pt-2 pb-[72px] max-md:pb-3 relative z-[30]">
+            <div class="flex-none px-6 max-md:px-3 pt-2 pb-4 max-md:pb-3 relative z-[30]">
                 <div class="w-[min(780px,100%)] mx-auto flex flex-col gap-2">
                     <Show when=move || !ctx.thread.queued_messages.with(Vec::is_empty)>
                         <WaitingQueueStrip

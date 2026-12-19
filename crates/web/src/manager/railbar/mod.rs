@@ -27,7 +27,8 @@ use crate::manager::railbar::mobile_drawer::{MobileChatDrawer, MobileDrawerProps
 use crate::manager::railbar::slim_rail::{SlimRailProps, SlimRailView};
 pub(super) use crate::manager::railbar::stage_bar::StageUtilityBar;
 pub(super) use crate::manager::railbar::state::RailbarState;
-use crate::manager::railbar::state::{focus_composer_input, hidden_ids_for_project};
+pub(in crate::manager) use crate::manager::railbar::state::focus_composer_input;
+use crate::manager::railbar::state::hidden_ids_for_project;
 use crate::manager::railbar::tree::{FilterMode, build_grouped_tree};
 use crate::manager::schedules::SchedulesControlCtx;
 
@@ -65,6 +66,7 @@ pub(super) struct RailbarCtx {
     pub(super) on_transfer: Callback<i64>,
     pub(super) on_commit_delete: Callback<(String, i64)>,
     pub(super) on_keepalive_delete: Callback<(String, i64)>,
+    pub(super) on_dismiss_stage_popovers: Callback<()>,
 }
 
 struct RailbarCallbacks {
@@ -93,12 +95,14 @@ fn build_railbar_callbacks(
     active_conversation_id: Memo<Option<i64>>,
 ) -> RailbarCallbacks {
     let on_select = Callback::new(move |cid: i64| {
+        ctx.on_dismiss_stage_popovers.run(());
         state.mark_read_and_republish(cid);
         state.close_mobile_drawer(false);
         ctx.on_select.run(cid);
     });
 
     let on_new_chat = Callback::new(move |()| {
+        ctx.on_dismiss_stage_popovers.run(());
         state.delete_flow.clear_confirm_without_focus();
         state.close_mobile_drawer(false);
         ctx.on_new_chat.run(());
@@ -106,6 +110,7 @@ fn build_railbar_callbacks(
     });
 
     let on_transfer = Callback::new(move |cid: i64| {
+        ctx.on_dismiss_stage_popovers.run(());
         state.close_mobile_drawer(false);
         ctx.on_transfer.run(cid);
     });
@@ -275,7 +280,10 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
         <aside
             class=dock_cls
             aria-label="Project Manager chats"
-            on:click=move |event| event.stop_propagation()
+            on:click=move |event| {
+                event.stop_propagation();
+                ctx.on_dismiss_stage_popovers.run(());
+            }
         >
             <Show
                 when=move || state.collapsed.get()

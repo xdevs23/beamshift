@@ -552,6 +552,21 @@ pub struct ManagerTurnRecoveryDto {
     pub can_resume: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerOwningVmState {
+    Running,
+    Idle,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerOwningVmDto {
+    pub vm_id: String,
+    pub state: ManagerOwningVmState,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerConversationResponse {
     pub conversations: Vec<ManagerConversationDto>,
@@ -572,6 +587,8 @@ pub struct ManagerConversationResponse {
     pub subagents: Vec<ManagerSubagentDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<ManagerTurnRecoveryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owning_vm: Option<ManagerOwningVmDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -720,10 +737,10 @@ pub struct ManagerCatalogResponse {
 mod tests {
     use super::{
         CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, MAX_CUSTOM_MODEL_SLUG_LEN,
-        ManagerConversationDto, ManagerConversationResponse, ManagerRecoveryTargetKind,
-        ManagerTurnRecoveryDto, ReasoningEffortLevel, RecoverManagerTurnMode,
-        RecoverManagerTurnRequest, RecoverManagerTurnResponse, is_valid_custom_model_slug,
-        normalize_custom_model_slug,
+        ManagerConversationDto, ManagerConversationResponse, ManagerOwningVmDto,
+        ManagerOwningVmState, ManagerRecoveryTargetKind, ManagerTurnRecoveryDto,
+        ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
+        RecoverManagerTurnResponse, is_valid_custom_model_slug, normalize_custom_model_slug,
     };
 
     #[test]
@@ -795,6 +812,7 @@ mod tests {
         assert!(parsed.latest_project_settings.is_none());
         assert!(parsed.subagents.is_empty());
         assert_eq!(parsed.recovery, None);
+        assert!(parsed.owning_vm.is_none());
 
         let mut active = parsed;
         active.has_background_work = true;
@@ -803,6 +821,10 @@ mod tests {
             kind: ManagerRecoveryTargetKind::TurnError,
             can_resume: true,
         });
+        active.owning_vm = Some(ManagerOwningVmDto {
+            vm_id: String::from("vm-owner-1"),
+            state: ManagerOwningVmState::Running,
+        });
         let serialized = serde_json::to_string(&active)?;
         let round_tripped: ManagerConversationResponse = serde_json::from_str(&serialized)?;
         assert!(!round_tripped.is_running);
@@ -810,6 +832,13 @@ mod tests {
         assert!(round_tripped.latest_project_settings.is_none());
         assert!(round_tripped.subagents.is_empty());
         assert_eq!(round_tripped.recovery, active.recovery);
+        assert_eq!(
+            round_tripped.owning_vm,
+            Some(ManagerOwningVmDto {
+                vm_id: String::from("vm-owner-1"),
+                state: ManagerOwningVmState::Running,
+            })
+        );
         Ok(())
     }
 

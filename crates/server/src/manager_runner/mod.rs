@@ -54,7 +54,8 @@ use crate::clock::current_unix_millis;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::filter_allowed_models;
 use crate::manager_vm::{
-    BootStatusSink, ManagerVmLease, ManagerVmLeaseError, ManagerVmPool, ProjectMountDir,
+    BootStatusSink, EvictMatchingVmOutcome, ManagerVmLease, ManagerVmLeaseError, ManagerVmPool,
+    ProjectMountDir, VmOwnership,
 };
 
 use error::ManagerRunnerError;
@@ -165,6 +166,13 @@ pub struct ManagerRunner {
     waker_tx: mpsc::UnboundedSender<ConversationId>,
     tasks: TaskTracker,
     shutdown: CancellationToken,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOwningVmOutcome {
+    Stopped,
+    NotOwned,
+    EvictionFailed,
 }
 
 impl ManagerRunner {
@@ -424,6 +432,75 @@ impl ManagerRunner {
             .await
     }
 
+    pub async fn stop_owning_vm(
+        &self,
+        conv_id: ConversationId,
+        expected_vm_id: &str,
+    ) -> StopOwningVmOutcome {
+        let (outcome, had_active_work) = self
+            .with_conversation_stop_lock(conv_id, || async {
+                if self.manager_vms.vm_ownership(conv_id, expected_vm_id).await
+                    != VmOwnership::Owned
+                {
+                    return (StopOwningVmOutcome::NotOwned, false);
+                }
+                let had_active_work =
+                    self.is_turn_running(conv_id) || self.has_background_work(conv_id);
+                if had_active_work {
+                    self.cancel_turn_locked(conv_id).await;
+                    if let Some(recovered) = self
+                        .run_store_op(conv_id, "recover conversation on VM stop", move |store| {
+                            recover_conversation_blocks(store, conv_id, CANCELLED_TOOL_ERROR, true)
+                        })
+                        .await
+                        && recovered
+                    {
+                        debug!(
+                            conversation_id = conv_id.as_i64(),
+                            "recovered interrupted manager conversation during VM stop"
+                        );
+                    }
+                }
+                self.forget_peer_sessions(conv_id);
+                let outcome = match self
+                    .manager_vms
+                    .evict_conversation_if_vm(conv_id, expected_vm_id)
+                    .await
+                {
+                    EvictMatchingVmOutcome::Stopped | EvictMatchingVmOutcome::AlreadyAbsent => {
+                        StopOwningVmOutcome::Stopped
+                    }
+                    EvictMatchingVmOutcome::VmChanged => StopOwningVmOutcome::NotOwned,
+                    EvictMatchingVmOutcome::Failed => StopOwningVmOutcome::EvictionFailed,
+                };
+                (outcome, had_active_work)
+            })
+            .await;
+
+        if had_active_work {
+            self.bus.push(ChangeTopic::Ledger);
+        }
+        if had_active_work || outcome == StopOwningVmOutcome::Stopped {
+            self.schedule_notify.notify_one();
+            self.board_notify.notify_one();
+        }
+        outcome
+    }
+
+    fn forget_peer_sessions(&self, conv_id: ConversationId) {
+        let mut peers = lock_unpoison(&self.peer_sessions);
+        let before = peers.len();
+        peers.retain(|_, session| session.conv_id != conv_id);
+        let removed_peers = before.saturating_sub(peers.len());
+        drop(peers);
+        if removed_peers > 0 {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                removed_peers, "cleared peer sessions during conversation cleanup"
+            );
+        }
+    }
+
     pub fn forget_conversation(&self, conv_id: ConversationId) {
         if lock_unpoison(&self.pending_wakes).remove(&conv_id) {
             debug!(
@@ -440,17 +517,7 @@ impl ManagerRunner {
                 "cleared pending recovery mode during conversation cleanup"
             );
         }
-        let mut peers = lock_unpoison(&self.peer_sessions);
-        let before = peers.len();
-        peers.retain(|_, session| session.conv_id != conv_id);
-        let removed_peers = before.saturating_sub(peers.len());
-        drop(peers);
-        if removed_peers > 0 {
-            debug!(
-                conversation_id = conv_id.as_i64(),
-                removed_peers, "cleared peer sessions during conversation cleanup"
-            );
-        }
+        self.forget_peer_sessions(conv_id);
         self.session.forget_conversation(conv_id);
     }
 

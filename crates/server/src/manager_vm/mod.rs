@@ -20,8 +20,11 @@ use std::time::Instant;
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::SessionKey;
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError, ConfinedRoot};
-use beamshift_contracts::HarnessId;
-use beamshift_contracts::{ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto};
+use beamshift_contracts::{
+    HarnessId, ManagerNixProgressDto, ManagerOwningVmDto, ManagerOwningVmState, ManagerRunStage,
+    ManagerRunStatusDto,
+};
+use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionStore, VmId};
 use beamshift_core::project::ProjectId;
@@ -385,6 +388,21 @@ pub struct ManagerVmPool {
     shutdown: CancellationToken,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmOwnership {
+    Owned,
+    DifferentVm,
+    Absent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictMatchingVmOutcome {
+    Stopped,
+    AlreadyAbsent,
+    VmChanged,
+    Failed,
+}
+
 impl ManagerVmPool {
     #[must_use]
     pub fn new(config: ManagerVmPoolConfig) -> Self {
@@ -714,6 +732,78 @@ impl ManagerVmPool {
         if let Some(entry) = guard.get_mut(&conv_id) {
             entry.busy = false;
             entry.last_active_at = Instant::now();
+        }
+    }
+
+    pub async fn owning_vm(&self, conv_id: ConversationId) -> Option<ManagerOwningVmDto> {
+        let guard = self.vms.lock().await;
+        let entry = guard.get(&conv_id)?;
+        let vm_id = entry.vm_id.as_ref()?.as_str().to_owned();
+        let state = if entry.busy {
+            ManagerOwningVmState::Running
+        } else {
+            ManagerOwningVmState::Idle
+        };
+        Some(ManagerOwningVmDto { vm_id, state })
+    }
+
+    pub async fn conversation_for_vm(&self, vm_id: &str) -> Option<ConversationId> {
+        let in_memory = {
+            let guard = self.vms.lock().await;
+            guard
+                .iter()
+                .filter_map(|(&conv_id, entry)| {
+                    (entry.vm_id.as_ref().map(VmId::as_str) == Some(vm_id)).then_some(conv_id)
+                })
+                .min_by_key(|conv_id| conv_id.as_i64())
+        };
+        if in_memory.is_some() {
+            return in_memory;
+        }
+        let store = Arc::clone(&self.store);
+        let target_vm_id = vm_id.to_owned();
+        match task::spawn_blocking(move || store.list_active_manager_sessions()).await {
+            Ok(Ok(sessions)) => sessions
+                .into_iter()
+                .filter(|session| {
+                    session.vm_id.as_ref().map(VmId::as_str) == Some(target_vm_id.as_str())
+                })
+                .map(|session| session.conversation_id)
+                .min_by_key(|conv_id| conv_id.as_i64()),
+            Ok(Err(err)) => {
+                warn!(
+                    %vm_id,
+                    error = &err as &dyn Error,
+                    "failed to query persisted manager sessions while resolving VM owner"
+                );
+                None
+            }
+            Err(err) => {
+                warn!(
+                    %vm_id,
+                    %err,
+                    "persisted manager session lookup task ended abnormally while resolving VM owner"
+                );
+                None
+            }
+        }
+    }
+
+    pub async fn vm_ownership(&self, conv_id: ConversationId, expected_vm_id: &str) -> VmOwnership {
+        let in_memory = {
+            let guard = self.vms.lock().await;
+            guard.get(&conv_id).map(|entry| entry.vm_id.clone())
+        };
+        match in_memory {
+            Some(Some(current_vm_id)) if current_vm_id.as_str() == expected_vm_id => {
+                VmOwnership::Owned
+            }
+            Some(_) => VmOwnership::DifferentVm,
+            None => match self.persisted_vm_id(conv_id).await {
+                Some(persisted) if persisted.as_str() == expected_vm_id => VmOwnership::Owned,
+                Some(_) => VmOwnership::DifferentVm,
+                None => VmOwnership::Absent,
+            },
         }
     }
 
@@ -1070,6 +1160,30 @@ impl ManagerVmPool {
         stopped
     }
 
+    pub async fn evict_conversation_if_vm(
+        &self,
+        conv_id: ConversationId,
+        expected_vm_id: &str,
+    ) -> EvictMatchingVmOutcome {
+        let conv_lock = self.conversation_lock(conv_id);
+        let conv_guard = conv_lock.lock().await;
+        let outcome = match self.vm_ownership(conv_id, expected_vm_id).await {
+            VmOwnership::Owned => {
+                if self.evict_conversation_locked(conv_id).await {
+                    EvictMatchingVmOutcome::Stopped
+                } else {
+                    EvictMatchingVmOutcome::Failed
+                }
+            }
+            VmOwnership::DifferentVm => EvictMatchingVmOutcome::VmChanged,
+            VmOwnership::Absent => EvictMatchingVmOutcome::AlreadyAbsent,
+        };
+        drop(conv_guard);
+        drop(conv_lock);
+        self.prune_conversation_lock(conv_id);
+        outcome
+    }
+
     pub async fn evict_if_idle(&self, conv_id: ConversationId) -> bool {
         let conv_lock = self.conversation_lock(conv_id);
         let Ok(conv_guard) = conv_lock.try_lock() else {
@@ -1325,26 +1439,32 @@ impl ManagerVmPool {
         stderr_drain: Option<StderrDrainHandle>,
         mounts: ValidatedMounts,
     ) {
-        let mut guard = self.vms.lock().await;
-        if guard
-            .insert(
-                conv_id,
-                ManagedVmEntry {
-                    vm_id,
-                    child,
-                    stderr_drain,
-                    mounted_git_dir: mounts.git_dir,
-                    mounted_project_dir: mounts.project_dir,
-                    busy: true,
-                    last_active_at: Instant::now(),
-                },
-            )
-            .is_none()
-        {
+        let has_vm_id = vm_id.is_some();
+        let inserted_new = {
+            let mut guard = self.vms.lock().await;
+            guard
+                .insert(
+                    conv_id,
+                    ManagedVmEntry {
+                        vm_id,
+                        child,
+                        stderr_drain,
+                        mounted_git_dir: mounts.git_dir,
+                        mounted_project_dir: mounts.project_dir,
+                        busy: true,
+                        last_active_at: Instant::now(),
+                    },
+                )
+                .is_none()
+        };
+        if inserted_new {
             debug!(
                 conversation_id = conv_id.as_i64(),
                 "recorded booted manager VM entry"
             );
+        }
+        if has_vm_id {
+            self.bus.push(ChangeTopic::Ledger);
         }
     }
 
@@ -1638,6 +1758,7 @@ impl ManagerVmPool {
         let (registry_verified, vm_ids) = self
             .lookup_eviction_vm_ids(conv_id, tracked_vm_id.as_ref())
             .await;
+        let had_vm = !vm_ids.is_empty();
 
         let mut remaining_vm_ids = Vec::new();
         for vm_id in vm_ids {
@@ -1687,7 +1808,33 @@ impl ManagerVmPool {
                 );
             }
         }
+        if had_vm {
+            self.bus.push(ChangeTopic::Ledger);
+        }
         true
+    }
+
+    async fn persisted_vm_id(&self, conv_id: ConversationId) -> Option<VmId> {
+        let store = Arc::clone(&self.store);
+        match task::spawn_blocking(move || store.get_manager_session(conv_id)).await {
+            Ok(Ok(session)) => session.and_then(|record| record.vm_id),
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to read persisted manager session VM id"
+                );
+                None
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "persisted manager session VM lookup task ended abnormally"
+                );
+                None
+            }
+        }
     }
 
     async fn lookup_eviction_vm_ids(
@@ -1695,28 +1842,7 @@ impl ManagerVmPool {
         conv_id: ConversationId,
         tracked_vm_id: Option<&VmId>,
     ) -> (bool, BTreeSet<String>) {
-        let store_for_lookup = Arc::clone(&self.store);
-        let persisted_vm_id =
-            match task::spawn_blocking(move || store_for_lookup.get_manager_session(conv_id)).await
-            {
-                Ok(Ok(session)) => session.and_then(|record| record.vm_id),
-                Ok(Err(err)) => {
-                    warn!(
-                        conversation_id = conv_id.as_i64(),
-                        error = &err as &dyn Error,
-                        "failed to read persisted manager session VM id during eviction"
-                    );
-                    None
-                }
-                Err(err) => {
-                    warn!(
-                        conversation_id = conv_id.as_i64(),
-                        %err,
-                        "persisted manager session VM lookup task ended abnormally"
-                    );
-                    None
-                }
-            };
+        let persisted_vm_id = self.persisted_vm_id(conv_id).await;
 
         let workspace_dir = self.workspace_dir(conv_id);
         let discovered_vm_ids = match task::spawn_blocking(move || {
@@ -2520,6 +2646,7 @@ pub(crate) mod test_support {
     use std::time::Instant;
 
     use beamshift_core::ledger::ConversationId;
+    use beamshift_core::manager_session::VmId;
 
     use super::{ManagedVmEntry, ManagerVmPool};
 
@@ -2528,11 +2655,29 @@ pub(crate) mod test_support {
         conv_id: ConversationId,
         busy: bool,
     ) {
+        insert_tracked_vm_entry(pool, conv_id, None, busy).await;
+    }
+
+    pub(crate) async fn insert_tracked_vm_with_id(
+        pool: &ManagerVmPool,
+        conv_id: ConversationId,
+        vm_id: VmId,
+        busy: bool,
+    ) {
+        insert_tracked_vm_entry(pool, conv_id, Some(vm_id), busy).await;
+    }
+
+    async fn insert_tracked_vm_entry(
+        pool: &ManagerVmPool,
+        conv_id: ConversationId,
+        vm_id: Option<VmId>,
+        busy: bool,
+    ) {
         let mut guard = pool.vms.lock().await;
         let replaced = guard.insert(
             conv_id,
             ManagedVmEntry {
-                vm_id: None,
+                vm_id,
                 child: None,
                 stderr_drain: None,
                 mounted_git_dir: None,

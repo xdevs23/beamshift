@@ -438,6 +438,7 @@ pub async fn get_conversation(
     let response = load_conversation_response(
         &context.store,
         &context.manager_runner,
+        &context.manager_vms,
         &context.harnesses,
         ProjectId::new(project_id),
         query.conversation_id,
@@ -519,13 +520,14 @@ fn load_active_conversation_payload(
 pub(crate) async fn load_conversation_response(
     store: &Arc<SqliteStore>,
     manager_runner: &Arc<ManagerRunner>,
+    manager_vms: &Arc<ManagerVmPool>,
     harnesses: &Arc<HarnessPolicy>,
     project_id: ProjectId,
     requested_conversation_id: Option<i64>,
 ) -> Result<ManagerConversationResponse, ManagerApiError> {
     let manager_runner = Arc::clone(manager_runner);
     let harnesses = Arc::clone(harnesses);
-    run_storage(store, move |store| {
+    let mut response = run_storage(store, move |store| {
         ensure_project_exists(store, &project_id)?;
         let conversations = store
             .list_conversations(&project_id)
@@ -586,9 +588,14 @@ pub(crate) async fn load_conversation_response(
             run_status: payload.run_status,
             subagents: payload.subagents,
             recovery: payload.recovery,
+            owning_vm: None,
         })
     })
-    .await
+    .await?;
+    if let Some(active) = response.active_conversation.as_ref() {
+        response.owning_vm = manager_vms.owning_vm(ConversationId::new(active.id)).await;
+    }
+    Ok(response)
 }
 
 pub async fn create_conversation(
@@ -2824,7 +2831,7 @@ pub(super) mod delete_conversation_tests {
                 schedule_events += 1;
             }
         }
-        assert_eq!(ledger_events, 2);
+        assert_eq!(ledger_events, 3);
         assert_eq!(schedule_events, 1);
 
         fixture.finish().await;
@@ -3809,6 +3816,7 @@ mod create_conversation_tests {
         let idle = super::load_conversation_response(
             &fixture.store,
             &fixture.runner,
+            &fixture.pool,
             &fixture.harnesses,
             project_id.clone(),
             Some(conv.id.as_i64()),
@@ -3821,6 +3829,7 @@ mod create_conversation_tests {
         let bg_only = super::load_conversation_response(
             &fixture.store,
             &fixture.runner,
+            &fixture.pool,
             &fixture.harnesses,
             project_id.clone(),
             Some(conv.id.as_i64()),
@@ -3833,6 +3842,7 @@ mod create_conversation_tests {
         let both = super::load_conversation_response(
             &fixture.store,
             &fixture.runner,
+            &fixture.pool,
             &fixture.harnesses,
             project_id.clone(),
             Some(conv.id.as_i64()),
@@ -3845,6 +3855,7 @@ mod create_conversation_tests {
         let turn_only = super::load_conversation_response(
             &fixture.store,
             &fixture.runner,
+            &fixture.pool,
             &fixture.harnesses,
             project_id,
             Some(conv.id.as_i64()),
@@ -3992,6 +4003,7 @@ mod create_conversation_tests {
             load_conversation_response(
                 &fixture.store,
                 &fixture.runner,
+                &fixture.pool,
                 &fixture.harnesses,
                 project_id.clone(),
                 Some(sub_conv_id.as_i64()),
@@ -4094,6 +4106,7 @@ mod create_conversation_tests {
         let alpha_resp = load_conversation_response(
             &fixture.store,
             &fixture.runner,
+            &fixture.pool,
             &fixture.harnesses,
             alpha_project.clone(),
             Some(alpha_first.id),
@@ -4110,6 +4123,7 @@ mod create_conversation_tests {
         let beta_resp = load_conversation_response(
             &fixture.store,
             &fixture.runner,
+            &fixture.pool,
             &fixture.harnesses,
             beta_project.clone(),
             None,
@@ -4340,6 +4354,7 @@ mod create_conversation_tests {
         let response = super::load_conversation_response(
             &fixture.store,
             &fixture.runner,
+            &fixture.pool,
             &fixture.harnesses,
             project_id,
             Some(conv.id.as_i64()),
@@ -4370,6 +4385,7 @@ mod create_conversation_tests {
         let live_response = super::load_conversation_response(
             &fixture.store,
             &fixture.runner,
+            &fixture.pool,
             &fixture.harnesses,
             ProjectId::new("proj-conv-summaries"),
             Some(conv.id.as_i64()),
@@ -4383,6 +4399,493 @@ mod create_conversation_tests {
                 .as_ref()
                 .is_some_and(|active| active.is_running)
         );
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn load_conversation_response_exposes_owning_vm_and_stop_evicts_cleanly()
+    -> Result<(), DeleteTestError> {
+        use beamshift_contracts::{ManagerOwningVmDto, ManagerOwningVmState};
+        use beamshift_core::manager_session::{ManagerSessionStore, VmId};
+
+        use crate::api::stop_manager_vm_if_owned;
+        use crate::manager_runner::WakeEligibility;
+        use crate::manager_vm::test_support::{insert_tracked_vm, insert_tracked_vm_with_id};
+
+        let fixture = TestManagerFixture::new("beamshift-owning-vm-idle").await?;
+        fixture.runner.unlatch();
+        let project_id = create_test_project(&fixture.store, "proj-owning-vm", &fixture.dir.path)?;
+        let conv = fixture.store.create_conversation(&project_id)?;
+
+        let initial = super::load_conversation_response(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.pool,
+            &fixture.harnesses,
+            project_id.clone(),
+            Some(conv.id.as_i64()),
+        )
+        .await?;
+        assert_eq!(initial.owning_vm, None);
+
+        insert_tracked_vm(&fixture.pool, conv.id, true).await;
+        let booting = super::load_conversation_response(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.pool,
+            &fixture.harnesses,
+            project_id.clone(),
+            Some(conv.id.as_i64()),
+        )
+        .await?;
+        assert_eq!(booting.owning_vm, None);
+
+        let vm_id = VmId::new("vm-mgr-idle-1");
+        fixture.store.set_manager_session_vm(conv.id, &vm_id)?;
+        insert_tracked_vm_with_id(&fixture.pool, conv.id, vm_id.clone(), false).await;
+
+        let warm_idle = super::load_conversation_response(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.pool,
+            &fixture.harnesses,
+            project_id.clone(),
+            Some(conv.id.as_i64()),
+        )
+        .await?;
+        assert_eq!(
+            warm_idle.owning_vm,
+            Some(ManagerOwningVmDto {
+                vm_id: String::from("vm-mgr-idle-1"),
+                state: ManagerOwningVmState::Idle,
+            })
+        );
+
+        let handled = stop_manager_vm_if_owned(
+            &fixture.pool,
+            &fixture.runner,
+            &fixture.mcp_auth,
+            &fixture.agentd,
+            &fixture.bus,
+            vm_id.as_str(),
+        )
+        .await;
+        assert!(matches!(handled, Ok(true)));
+
+        let after_stop = super::load_conversation_response(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.pool,
+            &fixture.harnesses,
+            project_id.clone(),
+            Some(conv.id.as_i64()),
+        )
+        .await?;
+        assert_eq!(after_stop.owning_vm, None);
+        assert!(after_stop.blocks.is_empty());
+        assert!(
+            fixture
+                .store
+                .get_manager_session(conv.id)?
+                .and_then(|record| record.vm_id)
+                .is_none()
+        );
+        assert_eq!(
+            fixture.runner.can_be_woken_up(conv.id).await.ok(),
+            Some(WakeEligibility::Ready)
+        );
+
+        let second_stop = stop_manager_vm_if_owned(
+            &fixture.pool,
+            &fixture.runner,
+            &fixture.mcp_auth,
+            &fixture.agentd,
+            &fixture.bus,
+            vm_id.as_str(),
+        )
+        .await;
+        assert!(matches!(second_stop, Ok(false)));
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_owning_vm_cancels_active_work_and_allows_fresh_resume()
+    -> Result<(), DeleteTestError> {
+        use beamshift_contracts::{ManagerOwningVmDto, ManagerOwningVmState};
+        use beamshift_core::ledger::{NewBlock, StatusKind};
+        use beamshift_core::manager_session::VmId;
+
+        use crate::api::stop_manager_vm_if_owned;
+        use crate::manager_runner::liveness_tests::FakeBackgroundWork;
+        use crate::manager_runner::{BackgroundWorkController, WakeEligibility};
+        use crate::manager_vm::test_support::insert_tracked_vm_with_id;
+
+        let fixture = TestManagerFixture::new("beamshift-owning-vm-busy").await?;
+        fixture.runner.unlatch();
+        let background = Arc::new(FakeBackgroundWork::default());
+        fixture
+            .runner
+            .register_background_work(Arc::clone(&background) as Arc<dyn BackgroundWorkController>);
+        let project_id =
+            create_test_project(&fixture.store, "proj-owning-vm-busy", &fixture.dir.path)?;
+        let (conv, _) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Run a long inspection"),
+                queued_from: None,
+            })],
+        )?;
+
+        let vm_id = VmId::new("vm-mgr-busy-7");
+        insert_tracked_vm_with_id(&fixture.pool, conv.id, vm_id.clone(), true).await;
+        background.set_active(conv.id, true);
+        fixture.runner.wake(conv.id);
+
+        let busy_snapshot = super::load_conversation_response(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.pool,
+            &fixture.harnesses,
+            project_id.clone(),
+            Some(conv.id.as_i64()),
+        )
+        .await?;
+        assert!(busy_snapshot.is_running);
+        assert!(busy_snapshot.has_background_work);
+        assert_eq!(
+            busy_snapshot.owning_vm,
+            Some(ManagerOwningVmDto {
+                vm_id: String::from("vm-mgr-busy-7"),
+                state: ManagerOwningVmState::Running,
+            })
+        );
+
+        let handled = stop_manager_vm_if_owned(
+            &fixture.pool,
+            &fixture.runner,
+            &fixture.mcp_auth,
+            &fixture.agentd,
+            &fixture.bus,
+            vm_id.as_str(),
+        )
+        .await;
+        assert!(matches!(handled, Ok(true)));
+        assert!(!fixture.runner.is_turn_running(conv.id));
+        assert!(!fixture.runner.has_background_work(conv.id));
+        assert_eq!(background.stopped_conversations(), vec![conv.id]);
+
+        let blocks = fixture.store.list_blocks(conv.id)?;
+        assert!(matches!(
+            blocks.last().map(|block| &block.payload),
+            Some(BlockPayload::Status {
+                kind: StatusKind::Interrupted { .. }
+            })
+        ));
+
+        let stopped_snapshot = super::load_conversation_response(
+            &fixture.store,
+            &fixture.runner,
+            &fixture.pool,
+            &fixture.harnesses,
+            project_id,
+            Some(conv.id.as_i64()),
+        )
+        .await?;
+        assert!(!stopped_snapshot.is_running);
+        assert!(!stopped_snapshot.has_background_work);
+        assert_eq!(stopped_snapshot.owning_vm, None);
+
+        let appended = fixture.store.append_blocks(
+            conv.id,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Continue on a fresh VM"),
+                queued_from: None,
+            })],
+        )?;
+        assert_eq!(appended.len(), 1);
+        assert_eq!(
+            fixture.runner.can_be_woken_up(conv.id).await.ok(),
+            Some(WakeEligibility::Ready)
+        );
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_vm_stop_with_history_and_unhandled_block_preserves_ledger_and_wake_eligibility()
+    -> Result<(), DeleteTestError> {
+        use std::str::FromStr;
+
+        use beamshift_contracts::HarnessId;
+        use beamshift_core::ledger::{CursorAdvance, NewBlock};
+        use beamshift_core::manager_session::{ManagerSessionStore, VmId};
+
+        use crate::api::stop_manager_vm_if_owned;
+        use crate::manager_runner::WakeEligibility;
+        use crate::manager_vm::test_support::insert_tracked_vm_with_id;
+
+        let fixture = TestManagerFixture::new("beamshift-owning-vm-idle-history").await?;
+        fixture.runner.unlatch();
+        let project_id = create_test_project(
+            &fixture.store,
+            "proj-owning-vm-idle-history",
+            &fixture.dir.path,
+        )?;
+        let (conv, initial_ids) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("Initial question"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("Completed answer"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("Newly arrived follow-up"),
+                    queued_from: None,
+                }),
+            ],
+        )?;
+        let assistant_block_id = initial_ids[1];
+        let advanced = fixture.store.advance_cursor(conv.id, assistant_block_id)?;
+        assert_eq!(advanced, CursorAdvance::Advanced);
+
+        let harness = HarnessId::from_str("opencode")?;
+        let vm_id = VmId::new("vm-mgr-idle-history-1");
+        let record = fixture
+            .store
+            .upsert_manager_session(conv.id, &harness, None, Some(&vm_id))?;
+        assert_eq!(record.vm_id.as_ref(), Some(&vm_id));
+        insert_tracked_vm_with_id(&fixture.pool, conv.id, vm_id.clone(), false).await;
+
+        let handled = stop_manager_vm_if_owned(
+            &fixture.pool,
+            &fixture.runner,
+            &fixture.mcp_auth,
+            &fixture.agentd,
+            &fixture.bus,
+            vm_id.as_str(),
+        )
+        .await;
+        assert!(matches!(handled, Ok(true)));
+
+        let blocks_after = fixture.store.list_blocks(conv.id)?;
+        assert_eq!(blocks_after.len(), 3);
+        assert!(
+            blocks_after
+                .iter()
+                .all(|block| !matches!(block.payload, BlockPayload::Status { .. }))
+        );
+        assert!(
+            fixture
+                .store
+                .get_manager_session(conv.id)?
+                .and_then(|record| record.vm_id)
+                .is_none()
+        );
+        assert_eq!(fixture.pool.owning_vm(conv.id).await, None);
+        assert_eq!(
+            fixture.runner.can_be_woken_up(conv.id).await.ok(),
+            Some(WakeEligibility::Ready)
+        );
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_vm_stop_does_not_cancel_replacement_turn_or_evict_replacement_vm()
+    -> Result<(), DeleteTestError> {
+        use beamshift_contracts::{ManagerOwningVmDto, ManagerOwningVmState};
+        use beamshift_core::ledger::NewBlock;
+        use beamshift_core::manager_session::VmId;
+
+        use crate::manager_runner::liveness_tests::FakeBackgroundWork;
+        use crate::manager_runner::{BackgroundWorkController, StopOwningVmOutcome};
+        use crate::manager_vm::test_support::insert_tracked_vm_with_id;
+
+        let fixture = TestManagerFixture::new("beamshift-owning-vm-stale").await?;
+        fixture.runner.unlatch();
+        let background = Arc::new(FakeBackgroundWork::default());
+        fixture
+            .runner
+            .register_background_work(Arc::clone(&background) as Arc<dyn BackgroundWorkController>);
+        let project_id =
+            create_test_project(&fixture.store, "proj-owning-vm-stale", &fixture.dir.path)?;
+        let (conv, _) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Continue work on replacement VM"),
+                queued_from: None,
+            })],
+        )?;
+
+        let replacement_vm_id = VmId::new("vm-replacement-y");
+        insert_tracked_vm_with_id(&fixture.pool, conv.id, replacement_vm_id.clone(), true).await;
+        background.set_active(conv.id, true);
+        fixture.runner.wake(conv.id);
+
+        let outcome = fixture.runner.stop_owning_vm(conv.id, "vm-stale-x").await;
+        assert_eq!(outcome, StopOwningVmOutcome::NotOwned);
+        assert!(fixture.runner.is_turn_running(conv.id));
+        assert!(fixture.runner.has_background_work(conv.id));
+        assert!(background.stopped_conversations().is_empty());
+        assert_eq!(
+            fixture.pool.owning_vm(conv.id).await,
+            Some(ManagerOwningVmDto {
+                vm_id: replacement_vm_id.into_inner(),
+                state: ManagerOwningVmState::Running,
+            })
+        );
+        let blocks = fixture.store.list_blocks(conv.id)?;
+        assert_eq!(blocks.len(), 1);
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persisted_orphaned_manager_vm_routes_through_stop_manager_vm_if_owned()
+    -> Result<(), DeleteTestError> {
+        use std::str::FromStr;
+
+        use beamshift_contracts::HarnessId;
+        use beamshift_core::manager_session::{ManagerSessionStore, VmId};
+        use beamshift_core::mcp_auth::McpTabScope;
+        use beamshift_core::terminal::TabId;
+        use beamshift_ledger::bus::AttachOutcome;
+
+        use crate::api::stop_manager_vm_if_owned;
+
+        let fixture = TestManagerFixture::new("beamshift-owning-vm-orphan").await?;
+        fixture.runner.unlatch();
+        let project_id =
+            create_test_project(&fixture.store, "proj-owning-vm-orphan", &fixture.dir.path)?;
+        let conv = fixture.store.create_conversation(&project_id)?;
+
+        let harness = HarnessId::from_str("opencode")?;
+        let orphan_vm_id = VmId::new("vm-orphan-persisted-9");
+        let record =
+            fixture
+                .store
+                .upsert_manager_session(conv.id, &harness, None, Some(&orphan_vm_id))?;
+        assert_eq!(record.vm_id.as_ref(), Some(&orphan_vm_id));
+
+        assert_eq!(
+            fixture
+                .pool
+                .conversation_for_vm(orphan_vm_id.as_str())
+                .await,
+            Some(conv.id)
+        );
+
+        let orphan_tab_id = TabId::new("tab-orphan-1");
+        let mcp_file = fixture
+            .mcp_auth
+            .provision_tab(
+                &orphan_tab_id,
+                &project_id,
+                McpTabScope::ManualSession,
+                String::from("test-orphan"),
+            )
+            .await?;
+        fixture
+            .mcp_auth
+            .bind_vm(&orphan_tab_id, orphan_vm_id.as_str())
+            .await;
+        let agentd_file = fixture.agentd.provision_vm(orphan_vm_id.as_str()).await?;
+        assert!(mcp_file.exists());
+        assert!(fixture.mcp_auth.has_vm_session(orphan_vm_id.as_str()));
+        assert!(agentd_file.exists());
+
+        let (mut signals, attach_outcome) = fixture.bus.attach(None);
+        assert!(matches!(attach_outcome, AttachOutcome::Replayed { .. }));
+        let handled = stop_manager_vm_if_owned(
+            &fixture.pool,
+            &fixture.runner,
+            &fixture.mcp_auth,
+            &fixture.agentd,
+            &fixture.bus,
+            orphan_vm_id.as_str(),
+        )
+        .await;
+        assert!(matches!(handled, Ok(true)));
+        assert!(
+            fixture
+                .store
+                .get_manager_session(conv.id)?
+                .and_then(|record| record.vm_id)
+                .is_none()
+        );
+        assert!(!fixture.mcp_auth.has_vm_session(orphan_vm_id.as_str()));
+        assert!(!mcp_file.exists());
+        assert!(!agentd_file.exists());
+
+        let mut seen_ledger = false;
+        while let Ok(envelope) = signals.try_recv() {
+            if envelope.event.topic == ChangeTopic::Ledger {
+                seen_ledger = true;
+            }
+        }
+        assert!(seen_ledger);
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conversation_for_vm_breaks_ties_deterministically_and_eviction_publishes_ledger()
+    -> Result<(), DeleteTestError> {
+        use beamshift_core::manager_session::VmId;
+        use beamshift_ledger::bus::AttachOutcome;
+
+        use crate::manager_vm::test_support::insert_tracked_vm_with_id;
+
+        let fixture = TestManagerFixture::new("beamshift-owning-vm-deterministic").await?;
+        let project_id = create_test_project(
+            &fixture.store,
+            "proj-owning-vm-deterministic",
+            &fixture.dir.path,
+        )?;
+        let conv_low = fixture.store.create_conversation(&project_id)?;
+        let conv_high = fixture.store.create_conversation(&project_id)?;
+        assert!(conv_low.id.as_i64() < conv_high.id.as_i64());
+
+        let shared_vm_id = VmId::new("vm-shared-tiebreak");
+        insert_tracked_vm_with_id(&fixture.pool, conv_high.id, shared_vm_id.clone(), false).await;
+        insert_tracked_vm_with_id(&fixture.pool, conv_low.id, shared_vm_id.clone(), false).await;
+
+        assert_eq!(
+            fixture
+                .pool
+                .conversation_for_vm(shared_vm_id.as_str())
+                .await,
+            Some(conv_low.id)
+        );
+
+        let (mut signals, attach_outcome) = fixture.bus.attach(None);
+        assert!(matches!(attach_outcome, AttachOutcome::Replayed { .. }));
+        assert!(fixture.pool.evict_conversation(conv_low.id).await);
+        let mut seen_ledger = false;
+        while let Ok(envelope) = signals.try_recv() {
+            if envelope.event.topic == ChangeTopic::Ledger {
+                seen_ledger = true;
+            }
+        }
+        assert!(seen_ledger);
 
         fixture.finish().await;
         Ok(())

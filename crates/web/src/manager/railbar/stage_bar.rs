@@ -7,13 +7,19 @@ use leptos::prelude::*;
 use crate::icons::{
     IconBell, IconBellOff, IconChevronDown, IconGitFork, IconLoaderCircle, IconMessageSquare,
 };
+use crate::manager::composer::ComposerPopover;
+use crate::manager::owning_vm::{OwningVmControl, OwningVmControlCtx, close_siblings_for_stop_vm};
 use crate::manager::railbar::chat_list::title_for_display;
 use crate::manager::railbar::tree::visible_effective_parent;
 use crate::manager::railbar::{RailbarCtx, RailbarState, hidden_ids_for_project};
 use crate::manager::schedules::SchedulesControl;
 
 #[component]
-pub(in crate::manager) fn StageUtilityBar(ctx: RailbarCtx, state: RailbarState) -> impl IntoView {
+pub(in crate::manager) fn StageUtilityBar(
+    ctx: RailbarCtx,
+    state: RailbarState,
+    owning_vm: OwningVmControlCtx,
+) -> impl IntoView {
     let active_title = Memo::new(move |_| {
         ctx.active_conversation
             .with(|conv| title_for_display(conv.as_ref()))
@@ -35,10 +41,19 @@ pub(in crate::manager) fn StageUtilityBar(ctx: RailbarCtx, state: RailbarState) 
 
     let has_unread = Memo::new(move |_| !state.unread_ids.with(HashSet::is_empty));
 
+    let close_siblings_for_vm_control = Callback::new(move |()| {
+        state.close_mobile_drawer(false);
+        close_siblings_for_stop_vm(ctx.schedules.open, ctx.composer_popover);
+    });
+
     view! {
         <div
             class="flex-none w-[min(780px,calc(100%-48px))] max-md:w-full max-md:px-3 max-md:py-2 max-md:border-b max-md:border-divider mx-auto md:pb-2.5 flex items-center justify-between gap-2.5 relative z-[35]"
-            on:click=move |event| event.stop_propagation()
+            on:click=move |event| {
+                event.stop_propagation();
+                owning_vm.confirm_open.set(false);
+                ctx.composer_popover.set(ComposerPopover::None);
+            }
         >
             <div class="hidden md:inline-flex items-center gap-[7px] min-w-0 text-[12.5px] text-text-muted">
                 <span class="font-semibold text-text-strong truncate">
@@ -64,6 +79,8 @@ pub(in crate::manager) fn StageUtilityBar(ctx: RailbarCtx, state: RailbarState) 
                 aria-label="Open chats"
                 on:click=move |_| {
                     ctx.schedules.open.set(false);
+                    owning_vm.confirm_open.set(false);
+                    ctx.composer_popover.set(ComposerPopover::None);
                     state.mobile_drawer_open.update(|open| *open = !*open);
                 }
             >
@@ -76,7 +93,15 @@ pub(in crate::manager) fn StageUtilityBar(ctx: RailbarCtx, state: RailbarState) 
             </button>
 
             <div class="inline-flex items-center gap-1.5 flex-none">
-                <BoardNotificationsToggle ctx=ctx state=state />
+                <OwningVmControl
+                    ctx=owning_vm
+                    on_before_action=close_siblings_for_vm_control
+                />
+                <BoardNotificationsToggle
+                    ctx=ctx
+                    state=state
+                    confirm_vm_open=owning_vm.confirm_open
+                />
                 <SchedulesControl ctx=ctx.schedules />
             </div>
         </div>
@@ -84,7 +109,11 @@ pub(in crate::manager) fn StageUtilityBar(ctx: RailbarCtx, state: RailbarState) 
 }
 
 #[component]
-fn BoardNotificationsToggle(ctx: RailbarCtx, state: RailbarState) -> impl IntoView {
+fn BoardNotificationsToggle(
+    ctx: RailbarCtx,
+    state: RailbarState,
+    confirm_vm_open: RwSignal<bool>,
+) -> impl IntoView {
     let active_state = Memo::new(move |_| {
         ctx.active_conversation.with(|conv| {
             conv.as_ref()
@@ -135,6 +164,8 @@ fn BoardNotificationsToggle(ctx: RailbarCtx, state: RailbarState) -> impl IntoVi
                     }
                     state.close_mobile_drawer(false);
                     ctx.schedules.open.set(false);
+                    confirm_vm_open.set(false);
+                    ctx.composer_popover.set(ComposerPopover::None);
                     if let Some((cid, enabled)) = active_state.get_untracked() {
                         ctx.on_toggle_board_notifications.run((cid, !enabled));
                     }

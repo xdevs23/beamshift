@@ -597,6 +597,7 @@ async fn list_subagents_and_manager_snapshot_include_latest_activity()
     let snapshot = load_conversation_response(
         &server.store,
         &server.runtime.manager_runner,
+        &server.runtime.manager_vms,
         &server.harnesses,
         server.project_a.clone(),
         Some(server.primary_chat.as_i64()),
@@ -836,6 +837,7 @@ async fn routes_enforce_auth_project_conversation_and_subagent_ledger_isolation(
     let snapshot = load_conversation_response(
         &server.store,
         &server.runtime.manager_runner,
+        &server.runtime.manager_vms,
         &server.harnesses,
         server.project_a.clone(),
         Some(server.primary_chat.as_i64()),

@@ -409,6 +409,7 @@ mod tests {
         let before = load_conversation_response(
             &fixture.store,
             &fixture.runner,
+            &fixture.pool,
             &fixture.harnesses,
             project_id.clone(),
             Some(conv.id.as_i64()),
@@ -771,6 +772,7 @@ mod tests {
         let before = load_conversation_response(
             &fixture.store,
             &fixture.runner,
+            &fixture.pool,
             &fixture.harnesses,
             project_id.clone(),
             Some(conv.id.as_i64()),
@@ -843,6 +845,7 @@ mod tests {
         let snap = load_conversation_response(
             &fixture.store,
             &fixture.runner,
+            &fixture.pool,
             &fixture.harnesses,
             project_a.clone(),
             Some(completed.id.as_i64()),
@@ -939,6 +942,7 @@ mod tests {
         let snap = load_conversation_response(
             &fixture.store,
             &fixture.runner,
+            &fixture.pool,
             &fixture.harnesses,
             project_id.clone(),
             Some(conv.id.as_i64()),
@@ -1027,6 +1031,7 @@ mod tests {
         let empty_snap = load_conversation_response(
             &fixture.store,
             &fixture.runner,
+            &fixture.pool,
             &fixture.harnesses,
             project_id.clone(),
             Some(empty_branch.conversation.id),
@@ -1057,6 +1062,7 @@ mod tests {
         let prefixed_snap = load_conversation_response(
             &fixture.store,
             &fixture.runner,
+            &fixture.pool,
             &fixture.harnesses,
             project_id,
             Some(prefixed_branch.conversation.id),

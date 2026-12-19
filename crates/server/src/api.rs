@@ -15,6 +15,7 @@ use beamshift_contracts::{
     ProjectSourceKindWire, ScratchSummary, StopVmResponse, TabKindWire, TabOwnerWire, TabStateWire,
     TabSummary, UpdateProjectRequest, VmCatalogResponse,
 };
+use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::project::{
     NewProject, Project, ProjectId, ProjectSourceKind, ProjectStore, ProjectUpdate,
@@ -31,12 +32,16 @@ use tokio::task;
 use tracing::{error, warn};
 use uuid::Uuid;
 
+use crate::agentd_bridge::AgentdBroker;
+use crate::bus::ChangeHub;
 use crate::draft_storage;
 use crate::fs_browse::{self, FsBrowseError};
 use crate::git_repos;
 use crate::harness_consent_api::ensure_entrypoint_allowed_async;
 use crate::harness_policy::{HarnessPolicy, InvalidEntrypoint};
-use crate::manager_vm::ConversationDirScope;
+use crate::manager_runner::{ManagerRunner, StopOwningVmOutcome};
+use crate::manager_vm::{ConversationDirScope, ManagerVmPool};
+use crate::mcp_auth::McpTokenBroker;
 use crate::routes::ServerContext;
 use crate::scratch::{self, ProjectRoots, ScratchError};
 use crate::scratch_cleanup::load_project_roots;
@@ -1047,6 +1052,23 @@ pub async fn stop_vm(
     Path(vm_id): Path<String>,
 ) -> Result<(StatusCode, Json<StopVmResponse>), ApiError> {
     let valid_id = validate_vm_id(&vm_id)?;
+    if stop_manager_vm_if_owned(
+        &context.manager_vms,
+        &context.manager_runner,
+        &context.mcp_auth,
+        &context.agentd,
+        &context.bus,
+        &valid_id,
+    )
+    .await?
+    {
+        return Ok((
+            StatusCode::OK,
+            Json(StopVmResponse {
+                deleted_scratch: None,
+            }),
+        ));
+    }
     let vm_owners: Vec<TabOwner> = context
         .daemon
         .list_tabs(None)
@@ -1083,6 +1105,33 @@ pub async fn stop_vm(
         None => None,
     };
     Ok((StatusCode::OK, Json(StopVmResponse { deleted_scratch })))
+}
+
+pub(crate) async fn stop_manager_vm_if_owned(
+    manager_vms: &ManagerVmPool,
+    manager_runner: &ManagerRunner,
+    mcp_auth: &McpTokenBroker,
+    agentd: &AgentdBroker,
+    bus: &ChangeHub,
+    vm_id: &str,
+) -> Result<bool, ApiError> {
+    let Some(conv_id) = manager_vms.conversation_for_vm(vm_id).await else {
+        return Ok(false);
+    };
+    match manager_runner.stop_owning_vm(conv_id, vm_id).await {
+        StopOwningVmOutcome::Stopped => {
+            mcp_auth.revoke_vm(vm_id).await;
+            agentd.revoke_vm(vm_id).await;
+            bus.publish(ChangeSignal::new(ChangeTopic::Tabs));
+            Ok(true)
+        }
+        StopOwningVmOutcome::NotOwned => Ok(false),
+        StopOwningVmOutcome::EvictionFailed => {
+            mcp_auth.revoke_vm(vm_id).await;
+            agentd.revoke_vm(vm_id).await;
+            Err(ApiError::internal(format!("Failed to stop VM {vm_id}.")))
+        }
+    }
 }
 
 async fn verify_project_vm(

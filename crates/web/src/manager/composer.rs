@@ -78,6 +78,7 @@ pub struct ComposerActions {
     pub send: Callback<()>,
     pub stop: Callback<()>,
     pub composer_blur: Callback<ComposerFocusTransition>,
+    pub close_stage_popovers: Callback<()>,
     pub show_toast: Callback<(String, bool)>,
 }
 
@@ -285,7 +286,10 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
                     drop_state.active.get(),
                 )
             }
-            on:click=move |event| event.stop_propagation()
+            on:click=move |event| {
+                event.stop_propagation();
+                actions.close_stage_popovers.run(());
+            }
             on:pointerdown=move |_| focus_guard.on_pointerdown()
             on:pointerup=move |_| focus_guard.on_pointerup()
             on:pointercancel=move |_| focus_guard.on_pointercancel()
@@ -728,6 +732,22 @@ fn focus_textarea_ref(textarea_ref: &NodeRef<Textarea>) {
     }
 }
 
+pub(in crate::manager) fn toggle_composer_popover(
+    open_popover: RwSignal<ComposerPopover>,
+    target: ComposerPopover,
+    close_stage_popovers: Callback<()>,
+) {
+    let opening = open_popover.get_untracked() != target;
+    if opening {
+        close_stage_popovers.run(());
+    }
+    open_popover.set(if opening {
+        target
+    } else {
+        ComposerPopover::None
+    });
+}
+
 #[component]
 fn ComposerLeftBar(
     signals: ComposerSignals,
@@ -740,13 +760,7 @@ fn ComposerLeftBar(
         if signals.deleting_active.get_untracked() {
             return;
         }
-        signals.open_popover.update(|current| {
-            *current = if *current == target {
-                ComposerPopover::None
-            } else {
-                target
-            };
-        });
+        toggle_composer_popover(signals.open_popover, target, actions.close_stage_popovers);
     };
 
     let on_pick_files = move || {

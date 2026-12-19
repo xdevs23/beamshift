@@ -7,6 +7,7 @@ mod dictate;
 mod exploration;
 mod model_selection;
 mod new_chat;
+mod owning_vm;
 mod pickers;
 mod railbar;
 mod schedules;
@@ -22,7 +23,7 @@ use beamshift_contracts::{
     CreateManagerConversationRequest, ForkManagerContinuationKind, ForkManagerContinuationRequest,
     HarnessId, ManagerBlockDto, ManagerCatalogResponse, ManagerConversationDto,
     ManagerConversationResponse, ManagerConversationSettingsDto, ManagerModelDto,
-    ManagerQueuedMessageDto, ManagerRunStatusDto, ManagerStreamingTailDto,
+    ManagerOwningVmDto, ManagerQueuedMessageDto, ManagerRunStatusDto, ManagerStreamingTailDto,
     ManagerSubagentDetailResponse, ManagerSubagentDto, ManagerTurnRecoveryDto, ProjectRecord,
     ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
     SendManagerMessageRequest, UpdateManagerSettingsRequest,
@@ -60,6 +61,7 @@ use crate::manager::new_chat::{
     merge_failed_send_draft, migrate_new_chat_draft_storage, plan_materialization_completion,
     plan_unmounted_send_persistence, should_materialize_on_blur,
 };
+use crate::manager::owning_vm::OwningVmControlCtx;
 use crate::manager::railbar::{RailbarCtx, RailbarDockAndDrawer, RailbarState, StageUtilityBar};
 use crate::manager::schedules::SchedulesControlCtx;
 use crate::manager::spine::{
@@ -164,6 +166,7 @@ struct ThreadSignals {
     run_status: Memo<Option<ManagerRunStatusDto>>,
     subagents: Memo<Vec<ManagerSubagentDto>>,
     recovery: Memo<Option<ManagerTurnRecoveryDto>>,
+    owning_vm: Memo<Option<ManagerOwningVmDto>>,
     background_work_label: Memo<Option<String>>,
     active_working: Memo<bool>,
     has_messages: Memo<bool>,
@@ -178,6 +181,7 @@ struct ResetTargets {
     attachments: StagedAttachmentController,
     open_popover: RwSignal<ComposerPopover>,
     schedules_menu_open: RwSignal<bool>,
+    stop_vm_confirm_open: RwSignal<bool>,
     transfer_modal_conv_id: RwSignal<Option<i64>>,
     inspected_subagent_id: RwSignal<Option<i64>>,
     inspected_subagent_detail: RwSignal<Option<ManagerSubagentDetailResponse>>,
@@ -202,10 +206,12 @@ struct ActionCtx {
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
     schedules_menu_open: RwSignal<bool>,
+    stop_vm_confirm_open: RwSignal<bool>,
     transfer_modal_conv_id: RwSignal<Option<i64>>,
     inspected_subagent_id: RwSignal<Option<i64>>,
     inspected_subagent_detail: RwSignal<Option<ManagerSubagentDetailResponse>>,
     stopping_subagent_ids: RwSignal<HashSet<i64>>,
+    stopping_vm_ids: RwSignal<HashSet<String>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
     sending_targets: RwSignal<HashSet<(String, ThreadTarget)>>,
@@ -294,13 +300,9 @@ impl ActionCtx {
         let (snapshot, set_snapshot) = signal(Option::<ManagerConversationResponse>::None);
         let (local_refresh, set_local_refresh) = signal(0_u64);
         let sending_targets = RwSignal::new(HashSet::<(String, ThreadTarget)>::new());
-        let recovering_targets =
-            RwSignal::new(HashMap::<(String, i64), RecoverManagerTurnMode>::new());
         let awaiting_run_snapshot = RwSignal::new(HashSet::<(String, i64)>::new());
         let deleting_targets = RwSignal::new(HashSet::<(String, i64)>::new());
         let transferring_targets = RwSignal::new(HashSet::<(String, i64)>::new());
-        let toggling_board_notifications = RwSignal::new(HashSet::<i64>::new());
-        let deleted_conversations = RwSignal::new(HashSet::<(String, i64)>::new());
         let loader_state = StoredValue::new(LoaderState::new());
         let materializer =
             use_context::<ManagerMaterializerCtx>().unwrap_or_else(ManagerMaterializerCtx::new);
@@ -354,19 +356,21 @@ impl ActionCtx {
             thread_target,
             thread_epoch,
             schedules_menu_open: RwSignal::new(false),
+            stop_vm_confirm_open: RwSignal::new(false),
             transfer_modal_conv_id: RwSignal::new(None),
             inspected_subagent_id: RwSignal::new(None),
             inspected_subagent_detail: RwSignal::new(None),
             stopping_subagent_ids: RwSignal::new(HashSet::new()),
+            stopping_vm_ids: RwSignal::new(HashSet::new()),
             quote_popover: RwSignal::new(None),
             pinned_to_bottom: RwSignal::new(true),
             sending_targets,
-            recovering_targets,
+            recovering_targets: RwSignal::new(HashMap::new()),
             awaiting_run_snapshot,
             deleting_targets,
             transferring_targets,
-            toggling_board_notifications,
-            deleted_conversations,
+            toggling_board_notifications: RwSignal::new(HashSet::new()),
+            deleted_conversations: RwSignal::new(HashSet::new()),
             loader_state,
             materializer,
             set_stopping,
@@ -405,6 +409,7 @@ impl ActionCtx {
             attachments: self.composer.attachments,
             open_popover: self.composer.open_popover,
             schedules_menu_open: self.schedules_menu_open,
+            stop_vm_confirm_open: self.stop_vm_confirm_open,
             transfer_modal_conv_id: self.transfer_modal_conv_id,
             inspected_subagent_id: self.inspected_subagent_id,
             inspected_subagent_detail: self.inspected_subagent_detail,
@@ -469,6 +474,8 @@ impl ActionCtx {
 
     fn build_schedules_ctx(&self, schedules_rev: ReadSignal<u64>) -> SchedulesControlCtx {
         let schedules_menu_open = self.schedules_menu_open;
+        let stop_vm_confirm_open = self.stop_vm_confirm_open;
+        let open_popover = self.composer.open_popover;
         SchedulesControlCtx {
             project_id: self.thread.project_id,
             active_conversation: self.thread.active_conversation,
@@ -476,9 +483,65 @@ impl ActionCtx {
             schedules_rev,
             open: schedules_menu_open,
             on_open_toggle: Callback::new(move |()| {
+                stop_vm_confirm_open.set(false);
+                open_popover.set(ComposerPopover::None);
                 schedules_menu_open.update(|open| *open = !*open);
             }),
         }
+    }
+
+    fn build_owning_vm_ctx(&self) -> OwningVmControlCtx {
+        OwningVmControlCtx {
+            owning_vm: self.thread.owning_vm,
+            activity: self.thread.activity,
+            conversation_busy: self.composer.deleting_active,
+            stopping_vm_ids: self.stopping_vm_ids,
+            confirm_open: self.stop_vm_confirm_open,
+            on_stop_vm: self.build_stop_owning_vm_callback(),
+        }
+    }
+
+    fn build_stop_owning_vm_callback(&self) -> Callback<String> {
+        let stopping_vm_ids = self.stopping_vm_ids;
+        let stop_vm_confirm_open = self.stop_vm_confirm_open;
+        let set_snapshot = self.set_snapshot;
+        let set_local_refresh = self.set_local_refresh;
+        let show_toast = self.show_toast;
+        Callback::new(move |vm_id: String| {
+            let inserted = stopping_vm_ids.try_update(|pending| pending.insert(vm_id.clone()));
+            if inserted != Some(true) {
+                return;
+            }
+            if !stop_vm_confirm_open.is_disposed() {
+                stop_vm_confirm_open.set(false);
+            }
+            spawn_local(async move {
+                let result = api::stop_vm(&vm_id).await;
+                if !stopping_vm_ids.is_disposed() {
+                    stopping_vm_ids.update(|pending| {
+                        let removed = pending.remove(&vm_id);
+                        if !removed {
+                            web_sys::console::debug_1(&JsValue::from_str(
+                                "stopping vm id already cleared",
+                            ));
+                        }
+                    });
+                }
+                if !set_snapshot.is_disposed() {
+                    let succeeded = result.is_ok();
+                    set_snapshot.maybe_update(|maybe_snap| {
+                        apply_stop_vm_snapshot_outcome(maybe_snap, &vm_id, succeeded)
+                    });
+                }
+                if !set_local_refresh.is_disposed() {
+                    set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                }
+                match result {
+                    Ok(_) => show_toast.run((format!("Stopped VM {vm_id}"), false)),
+                    Err(err) => show_toast.run((err.to_string(), true)),
+                }
+            });
+        })
     }
 
     fn build_railbar_ctx(
@@ -532,6 +595,30 @@ impl ActionCtx {
             }),
             on_commit_delete: self.build_commit_delete_callback(dictation),
             on_keepalive_delete: self.build_keepalive_delete_callback(dictation),
+            on_dismiss_stage_popovers: Callback::new(move |()| {
+                dismiss_all_stage_popovers(
+                    ctx.schedules_menu_open,
+                    ctx.stop_vm_confirm_open,
+                    ctx.composer.open_popover,
+                );
+            }),
+        }
+    }
+
+    fn build_transfer_modal_ctx(
+        &self,
+        projects: Memo<Vec<ProjectRecord>>,
+        dictation: ManagerDictation,
+        on_register_project: Callback<ProjectRecord>,
+        on_select_project: Callback<String>,
+    ) -> TransferModalCtx {
+        TransferModalCtx {
+            modal_conv_id: self.transfer_modal_conv_id,
+            source_project_id: self.thread.project_id,
+            projects,
+            transferring_targets: self.transferring_targets,
+            on_register_project,
+            on_transferred: self.build_transferred_callback(dictation, on_select_project),
         }
     }
 }
@@ -607,15 +694,10 @@ pub fn ManagerChatView(
     let on_withdraw_queued =
         build_withdraw_callback(ctx.thread, ctx.set_local_refresh, ctx.show_toast);
     let railbar_ctx = ctx.build_railbar_ctx(dictation, schedules_rev);
+    let owning_vm_ctx = ctx.build_owning_vm_ctx();
     let railbar_state = RailbarState::new(railbar_ctx);
-    let transfer_modal_ctx = TransferModalCtx {
-        modal_conv_id: ctx.transfer_modal_conv_id,
-        source_project_id: ctx.thread.project_id,
-        projects,
-        transferring_targets: ctx.transferring_targets,
-        on_register_project,
-        on_transferred: ctx.build_transferred_callback(dictation, on_select_project),
-    };
+    let transfer_modal_ctx =
+        ctx.build_transfer_modal_ctx(projects, dictation, on_register_project, on_select_project);
 
     let stage_cls = move || manager_stage_class(railbar_state.collapsed.get());
 
@@ -623,8 +705,11 @@ pub fn ManagerChatView(
         <div
             class=stage_cls
             on:click=move |_| {
-                ctx.composer.open_popover.set(ComposerPopover::None);
-                ctx.schedules_menu_open.set(false);
+                dismiss_all_stage_popovers(
+                    ctx.schedules_menu_open,
+                    ctx.stop_vm_confirm_open,
+                    ctx.composer.open_popover,
+                );
                 ctx.spine_ui.fork_menu_block.set(None);
                 if !has_active_prose_selection() {
                     ctx.quote_popover.set(None);
@@ -632,7 +717,7 @@ pub fn ManagerChatView(
             }
         >
             <RailbarDockAndDrawer ctx=railbar_ctx state=railbar_state />
-            <StageUtilityBar ctx=railbar_ctx state=railbar_state />
+            <StageUtilityBar ctx=railbar_ctx state=railbar_state owning_vm=owning_vm_ctx />
             <ScrollableThreadPane
                 active_project=active_project
                 thread=ctx.thread
@@ -1042,6 +1127,7 @@ fn setup_project_reset(ctx: &ActionCtx, dictation: ManagerDictation, targets: &R
             targets.attachments.reset_for_project_switch(&pid);
             targets.open_popover.set(ComposerPopover::None);
             targets.schedules_menu_open.set(false);
+            targets.stop_vm_confirm_open.set(false);
             targets.transfer_modal_conv_id.set(None);
             targets.inspected_subagent_id.set(None);
             targets.inspected_subagent_detail.set(None);
@@ -1555,6 +1641,53 @@ fn setup_draft_sync(
     on_cleanup(move || sync_draft.stop());
 }
 
+fn close_stage_popovers(schedules_menu_open: RwSignal<bool>, stop_vm_confirm_open: RwSignal<bool>) {
+    stop_vm_confirm_open.set(false);
+    schedules_menu_open.set(false);
+}
+
+fn dismiss_all_stage_popovers(
+    schedules_menu_open: RwSignal<bool>,
+    stop_vm_confirm_open: RwSignal<bool>,
+    composer_popover: RwSignal<ComposerPopover>,
+) {
+    close_stage_popovers(schedules_menu_open, stop_vm_confirm_open);
+    composer_popover.set(ComposerPopover::None);
+}
+
+fn resolve_owning_vm(
+    target: ThreadTarget,
+    snapshot: Option<&ManagerConversationResponse>,
+) -> Option<ManagerOwningVmDto> {
+    if target == ThreadTarget::NewChat {
+        return None;
+    }
+    let resp = snapshot?;
+    if let ThreadTarget::Selected(cid) = target
+        && resp.active_conversation.as_ref().map(|c| c.id) != Some(cid)
+    {
+        return None;
+    }
+    resp.owning_vm.clone()
+}
+
+fn apply_stop_vm_snapshot_outcome(
+    snapshot: &mut Option<ManagerConversationResponse>,
+    vm_id: &str,
+    succeeded: bool,
+) -> bool {
+    if !succeeded {
+        return false;
+    }
+    if let Some(snap) = snapshot.as_mut()
+        && snap.owning_vm.as_ref().is_some_and(|vm| vm.vm_id == vm_id)
+    {
+        snap.owning_vm = None;
+        return true;
+    }
+    false
+}
+
 fn derive_composer_activity(
     thread_target: RwSignal<ThreadTarget>,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
@@ -1698,6 +1831,10 @@ fn derive_thread_signals(
         let target = thread_target.get();
         snapshot.with(|snap| resolve_snapshot_recovery(target, snap.as_ref()))
     });
+    let owning_vm = Memo::new(move |_| {
+        let target = thread_target.get();
+        snapshot.with(|snap| resolve_owning_vm(target, snap.as_ref()))
+    });
     let awaiting_snapshot = Memo::new(move |_| {
         let target_conv_id = match thread_target.get() {
             ThreadTarget::Selected(id) => Some(id),
@@ -1732,6 +1869,7 @@ fn derive_thread_signals(
         run_status,
         subagents,
         recovery,
+        owning_vm,
         background_work_label,
         active_working,
         has_messages,
@@ -1838,6 +1976,9 @@ impl ActionCtx {
             }
         });
 
+        let schedules_menu_open = self.schedules_menu_open;
+        let stop_vm_confirm_open = self.stop_vm_confirm_open;
+
         ComposerActions {
             dictation,
             select_model,
@@ -1846,6 +1987,9 @@ impl ActionCtx {
             send: self.build_send_callback(),
             stop: self.build_stop_callback(dictation),
             composer_blur: self.build_composer_blur_callback(dictation),
+            close_stage_popovers: Callback::new(move |()| {
+                close_stage_popovers(schedules_menu_open, stop_vm_confirm_open);
+            }),
             show_toast,
         }
     }
@@ -2633,6 +2777,7 @@ fn clear_snapshot_active_fields(resp: &mut ManagerConversationResponse) {
     resp.run_status = None;
     resp.subagents.clear();
     resp.recovery = None;
+    resp.owning_vm = None;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3777,13 +3922,20 @@ fn read_quote_selection(container: &Node) -> Option<QuoteSelection> {
 
 #[cfg(test)]
 mod tests {
-    use beamshift_contracts::ManagerConversationDto;
+    use beamshift_contracts::{
+        ManagerConversationDto, ManagerConversationResponse, ManagerOwningVmDto,
+        ManagerOwningVmState,
+    };
+    use leptos::prelude::*;
 
     use super::{
-        DeleteFailureRecovery, ThreadTarget, merge_moved_draft, plan_delete_failure_recovery,
-        prune_conversation_from_list,
+        DeleteFailureRecovery, ThreadTarget, apply_stop_vm_snapshot_outcome, close_stage_popovers,
+        dismiss_all_stage_popovers, merge_moved_draft, plan_delete_failure_recovery,
+        prune_conversation_from_list, resolve_owning_vm,
     };
     use crate::client_state::PersistedManagerTarget;
+    use crate::manager::composer::{ComposerPopover, toggle_composer_popover};
+    use crate::manager::owning_vm::close_siblings_for_stop_vm;
 
     fn sample_conv(id: i64, parent_id: Option<i64>) -> ManagerConversationDto {
         ManagerConversationDto {
@@ -3798,6 +3950,29 @@ mod tests {
             preview: String::new(),
             last_activity_at: Some(1_000),
             is_running: false,
+        }
+    }
+
+    fn sample_snapshot(
+        conv_id: i64,
+        owning_vm: Option<ManagerOwningVmDto>,
+    ) -> ManagerConversationResponse {
+        let conv = sample_conv(conv_id, None);
+        ManagerConversationResponse {
+            conversations: vec![conv.clone()],
+            active_conversation: Some(conv),
+            blocks: Vec::new(),
+            streaming_tails: Vec::new(),
+            queued_messages: Vec::new(),
+            queued_parked_by_stop: false,
+            settings: None,
+            latest_project_settings: None,
+            is_running: false,
+            has_background_work: false,
+            run_status: None,
+            subagents: Vec::new(),
+            recovery: None,
+            owning_vm,
         }
     }
 
@@ -3890,9 +4065,7 @@ mod tests {
 
     #[test]
     fn resolve_snapshot_recovery_hides_stale_recovery_on_conversation_switch_mismatch() {
-        use beamshift_contracts::{
-            ManagerConversationResponse, ManagerRecoveryTargetKind, ManagerTurnRecoveryDto,
-        };
+        use beamshift_contracts::{ManagerRecoveryTargetKind, ManagerTurnRecoveryDto};
 
         use super::resolve_snapshot_recovery;
 
@@ -3915,6 +4088,7 @@ mod tests {
             run_status: None,
             subagents: Vec::new(),
             recovery: Some(expected),
+            owning_vm: None,
         };
 
         assert_eq!(
@@ -3937,5 +4111,96 @@ mod tests {
             resolve_snapshot_recovery(ThreadTarget::Selected(1), None),
             None
         );
+    }
+
+    #[test]
+    fn resolve_owning_vm_hides_stale_vm_during_conversation_switch() {
+        let vm = ManagerOwningVmDto {
+            vm_id: String::from("vm-conv-10"),
+            state: ManagerOwningVmState::Idle,
+        };
+        let snap = sample_snapshot(10, Some(vm.clone()));
+
+        assert_eq!(
+            resolve_owning_vm(ThreadTarget::Selected(10), Some(&snap)),
+            Some(vm.clone())
+        );
+        assert_eq!(
+            resolve_owning_vm(ThreadTarget::Latest, Some(&snap)),
+            Some(vm)
+        );
+        assert_eq!(
+            resolve_owning_vm(ThreadTarget::Selected(22), Some(&snap)),
+            None
+        );
+        assert_eq!(resolve_owning_vm(ThreadTarget::NewChat, Some(&snap)), None);
+        assert_eq!(resolve_owning_vm(ThreadTarget::Selected(10), None), None);
+    }
+
+    #[test]
+    fn stop_vm_failure_keeps_owning_vm_visible_while_success_clears_matching_vm() {
+        let vm = ManagerOwningVmDto {
+            vm_id: String::from("vm-conv-10"),
+            state: ManagerOwningVmState::Running,
+        };
+        let mut snap = Some(sample_snapshot(10, Some(vm.clone())));
+
+        assert!(!apply_stop_vm_snapshot_outcome(
+            &mut snap,
+            "vm-conv-10",
+            false
+        ));
+        assert_eq!(
+            snap.as_ref().and_then(|resp| resp.owning_vm.clone()),
+            Some(vm.clone())
+        );
+
+        assert!(!apply_stop_vm_snapshot_outcome(
+            &mut snap,
+            "vm-other-99",
+            true
+        ));
+        assert_eq!(
+            snap.as_ref().and_then(|resp| resp.owning_vm.clone()),
+            Some(vm)
+        );
+
+        assert!(apply_stop_vm_snapshot_outcome(
+            &mut snap,
+            "vm-conv-10",
+            true
+        ));
+        assert_eq!(snap.as_ref().and_then(|resp| resp.owning_vm.clone()), None);
+    }
+
+    #[test]
+    fn stop_vm_popover_and_composer_pickers_are_mutually_exclusive() {
+        let root_owner = Owner::new();
+        root_owner.with(|| {
+            let schedules_open = RwSignal::new(true);
+            let stop_vm_confirm_open = RwSignal::new(false);
+            let composer_popover = RwSignal::new(ComposerPopover::Model);
+
+            close_siblings_for_stop_vm(schedules_open, composer_popover);
+            stop_vm_confirm_open.set(true);
+            assert!(!schedules_open.get_untracked());
+            assert_eq!(composer_popover.get_untracked(), ComposerPopover::None);
+            assert!(stop_vm_confirm_open.get_untracked());
+
+            let close_stage = Callback::new(move |()| {
+                close_stage_popovers(schedules_open, stop_vm_confirm_open);
+            });
+            toggle_composer_popover(composer_popover, ComposerPopover::Effort, close_stage);
+            assert_eq!(composer_popover.get_untracked(), ComposerPopover::Effort);
+            assert!(!stop_vm_confirm_open.get_untracked());
+            assert!(!schedules_open.get_untracked());
+
+            schedules_open.set(true);
+            stop_vm_confirm_open.set(true);
+            dismiss_all_stage_popovers(schedules_open, stop_vm_confirm_open, composer_popover);
+            assert!(!schedules_open.get_untracked());
+            assert!(!stop_vm_confirm_open.get_untracked());
+            assert_eq!(composer_popover.get_untracked(), ComposerPopover::None);
+        });
     }
 }

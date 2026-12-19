@@ -388,6 +388,7 @@ mod tests {
             run_status: None,
             subagents: Vec::new(),
             recovery: None,
+            owning_vm: None,
         }
     }
 

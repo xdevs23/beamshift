@@ -8,27 +8,70 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use beamshift_confined_fs::resolve_or_keep;
+use beamshift_core::change::ChangeTopic;
+use beamshift_core::ledger::LedgerStore;
+use beamshift_core::manager_session::{ManagerSessionStore, VmId};
+use beamshift_core::mcp_auth::McpTabScope;
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_core::terminal::TabId;
 use beamshift_core::worktree::{NewProjectWorktree, WorktreeId, WorktreeStore};
-use beamshift_daemon_protocol::client::DaemonClientError;
-use beamshift_daemon_protocol::protocol::DaemonErrorWire;
+use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError};
+use beamshift_daemon_protocol::frame::{FrameReader, FrameWriter};
+use beamshift_daemon_protocol::protocol::{
+    ClientHello, DaemonCapability, DaemonErrorWire, RpcRequest, RpcResponse, VmToolchainWire,
+};
+use beamshift_daemon_protocol::run_dir::RunDirectory;
+use beamshift_harness::HarnessLayerError;
+use beamshift_isolated_vm::VmToolchain;
+use beamshift_ledger::reactive;
 use beamshift_store::{SqliteStore, StoreError};
+use beamshift_voice::VoiceRuntime;
+use tokio::net::UnixListener;
+use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use super::{
     ApiError, create_init_git_project_blocking, persist_managed_project,
-    persist_managed_project_with_worktree_id,
+    persist_managed_project_with_worktree_id, stop_vm,
 };
+use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
+use crate::board_attachments::BoardAttachmentStore;
+use crate::bus::ChangeHub;
+use crate::clipboard::ClipboardBroker;
+use crate::dashboard::DashboardHub;
+use crate::file_share::FileShareBroker;
 use crate::git_repos::{self, GitRepoError};
+use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
+use crate::harness_policy::test_support::test_harness_policy;
+use crate::local_attachments::{LocalAttachmentError, LocalAttachmentStore};
+use crate::manager_attachments::{ManagerAttachmentOpenError, ManagerAttachmentStore};
+use crate::manager_runner::{ManagerRunner, ManagerRunnerConfig};
+use crate::manager_vm::test_support::insert_tracked_vm_with_id;
+use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
+use crate::mcp_auth::{McpAuthError, McpTokenBroker, load_or_create_signing_key};
+use crate::opening_tabs::OpeningTabs;
+use crate::routes::ServerContext;
 use crate::scratch_cleanup::ScratchCleanup;
+use crate::subagent_manager::{SubagentManager, SubagentManagerConfig};
+use crate::vm_files::VmFileBroker;
 
 #[derive(Debug)]
 enum ApiTestError {
     Io(io::Error),
     Store(StoreError),
     Git(GitRepoError),
+    Daemon(DaemonClientError),
+    Harness(HarnessLayerError),
+    Credentials(GuestCredentialsError),
+    McpAuth(McpAuthError),
+    Agentd(AgentdBridgeError),
+    LocalAttachments(LocalAttachmentError),
+    StagedAttachments(ManagerAttachmentOpenError),
     Api {
         status: StatusCode,
         code: &'static str,
@@ -44,6 +87,13 @@ impl fmt::Display for ApiTestError {
             Self::Io(err) => err.fmt(formatter),
             Self::Store(err) => err.fmt(formatter),
             Self::Git(err) => err.fmt(formatter),
+            Self::Daemon(err) => err.fmt(formatter),
+            Self::Harness(err) => err.fmt(formatter),
+            Self::Credentials(err) => err.fmt(formatter),
+            Self::McpAuth(err) => err.fmt(formatter),
+            Self::Agentd(err) => err.fmt(formatter),
+            Self::LocalAttachments(err) => err.fmt(formatter),
+            Self::StagedAttachments(err) => err.fmt(formatter),
             Self::Api { status, code } => write!(formatter, "{status}: {code}"),
             Self::GitCommandFailed { stderr } => formatter.write_str(stderr),
         }
@@ -56,6 +106,13 @@ impl Error for ApiTestError {
             Self::Io(err) => Some(err),
             Self::Store(err) => Some(err),
             Self::Git(err) => Some(err),
+            Self::Daemon(err) => Some(err),
+            Self::Harness(err) => Some(err),
+            Self::Credentials(err) => Some(err),
+            Self::McpAuth(err) => Some(err),
+            Self::Agentd(err) => Some(err),
+            Self::LocalAttachments(err) => Some(err),
+            Self::StagedAttachments(err) => Some(err),
             Self::Api { .. } | Self::GitCommandFailed { .. } => None,
         }
     }
@@ -76,6 +133,48 @@ impl From<StoreError> for ApiTestError {
 impl From<GitRepoError> for ApiTestError {
     fn from(err: GitRepoError) -> Self {
         Self::Git(err)
+    }
+}
+
+impl From<DaemonClientError> for ApiTestError {
+    fn from(err: DaemonClientError) -> Self {
+        Self::Daemon(err)
+    }
+}
+
+impl From<HarnessLayerError> for ApiTestError {
+    fn from(err: HarnessLayerError) -> Self {
+        Self::Harness(err)
+    }
+}
+
+impl From<GuestCredentialsError> for ApiTestError {
+    fn from(err: GuestCredentialsError) -> Self {
+        Self::Credentials(err)
+    }
+}
+
+impl From<McpAuthError> for ApiTestError {
+    fn from(err: McpAuthError) -> Self {
+        Self::McpAuth(err)
+    }
+}
+
+impl From<AgentdBridgeError> for ApiTestError {
+    fn from(err: AgentdBridgeError) -> Self {
+        Self::Agentd(err)
+    }
+}
+
+impl From<LocalAttachmentError> for ApiTestError {
+    fn from(err: LocalAttachmentError) -> Self {
+        Self::LocalAttachments(err)
+    }
+}
+
+impl From<ManagerAttachmentOpenError> for ApiTestError {
+    fn from(err: ManagerAttachmentOpenError) -> Self {
+        Self::StagedAttachments(err)
     }
 }
 
@@ -256,5 +355,317 @@ fn persist_managed_project_supports_cloned_empty_remote_and_rolls_back_on_failur
     assert!(store.list_worktrees(&fail_id)?.is_empty());
     assert!(!fail_bare.exists());
     assert!(!dir.path.join("worktrees").join(fail_id.as_str()).exists());
+    Ok(())
+}
+
+async fn connect_ping_only_daemon(
+    data_dir: &Path,
+) -> Result<(DaemonClient, tokio::task::JoinHandle<()>), ApiTestError> {
+    let run_dir = RunDirectory::new(data_dir);
+    let socket_path = run_dir.socket_path();
+    if let Some(parent) = socket_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let listener = UnixListener::bind(&socket_path)?;
+    let server_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let (read_half, write_half) = stream.split();
+            let mut reader = FrameReader::new(read_half);
+            let mut writer = FrameWriter::new(write_half);
+            if matches!(
+                reader.read::<ClientHello>().await,
+                Ok(Some(ClientHello::Rpc(RpcRequest::Ping)))
+            ) {
+                let pong = RpcResponse::Pong {
+                    protocol_version: Some(beamshift_contracts::PROTOCOL_VERSION),
+                    daemon_pid: std::process::id(),
+                    capabilities: Some(vec![DaemonCapability::Tabs]),
+                };
+                if let Err(err) = writer.write(&pong).await {
+                    eprintln!("fake daemon pong write failed: {err}");
+                }
+            }
+        }
+    });
+    let client = DaemonClient::connect_or_spawn(
+        data_dir.to_path_buf(),
+        PathBuf::from("/nonexistent/beamshift-daemon"),
+        VmToolchainWire {
+            agentic_vm_flake: None,
+            vm_flake_attr: None,
+            launcher_bin: None,
+            attach_bin: None,
+            manager_bin: None,
+            nix_bin: PathBuf::from("nix"),
+        },
+    )
+    .await?;
+    Ok((client, server_task))
+}
+
+async fn watch_tabs_signal(
+    defer_signal: &beamshift_ledger::reactivity::DeferSignal,
+    tabs_tx: &mpsc::UnboundedSender<()>,
+) {
+    reactive! {
+        defer_signal.react();
+        if tabs_tx.send(()).is_err() {
+            eprintln!("tabs test receiver dropped");
+        }
+    }
+}
+
+struct ManagerTestStack {
+    manager_vms: Arc<ManagerVmPool>,
+    manager_runner: Arc<ManagerRunner>,
+    subagents: Arc<SubagentManager>,
+    schedule_notify: Arc<Notify>,
+    board_notify: Arc<Notify>,
+    mem_tx: watch::Sender<Option<crate::dashboard::HostMemorySample>>,
+    wake_rx: mpsc::UnboundedReceiver<beamshift_core::ledger::ConversationId>,
+}
+
+fn build_manager_test_stack(
+    data_dir: &Path,
+    store: &Arc<SqliteStore>,
+    harnesses: &Arc<crate::harness_policy::HarnessPolicy>,
+    bus: &Arc<ChangeHub>,
+    agentd: &Arc<AgentdBroker>,
+    mcp_auth: &Arc<McpTokenBroker>,
+    shutdown: &CancellationToken,
+) -> ManagerTestStack {
+    let (mem_tx, mem_rx) = watch::channel(None);
+    let manager_vms = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
+        data_dir: data_dir.to_path_buf(),
+        toolchain: VmToolchain::with_default_nix(),
+        store: Arc::clone(store),
+        harnesses: Arc::clone(harnesses),
+        bus: Arc::clone(bus),
+        agentd: Arc::clone(agentd),
+        mcp_auth: Arc::clone(mcp_auth),
+        memory_samples: mem_rx,
+        shutdown: shutdown.clone(),
+    }));
+    let schedule_notify = Arc::new(Notify::new());
+    let board_notify = Arc::new(Notify::new());
+    let (manager_runner, wake_rx) = ManagerRunner::new(ManagerRunnerConfig {
+        store: Arc::clone(store),
+        harnesses: Arc::clone(harnesses),
+        bus: Arc::clone(bus),
+        agentd: Arc::clone(agentd),
+        manager_vms: Arc::clone(&manager_vms),
+        schedule_notify: Arc::clone(&schedule_notify),
+        board_notify: Arc::clone(&board_notify),
+        shutdown: shutdown.clone(),
+    });
+    let subagents = SubagentManager::new(SubagentManagerConfig {
+        store: Arc::clone(store),
+        harnesses: Arc::clone(harnesses),
+        bus: Arc::clone(bus),
+        agentd: Arc::clone(agentd),
+        mcp_auth: Arc::clone(mcp_auth),
+        manager_vms: Arc::clone(&manager_vms),
+        manager_runner: Arc::clone(&manager_runner),
+        shutdown: shutdown.clone(),
+    });
+    ManagerTestStack {
+        manager_vms,
+        manager_runner,
+        subagents,
+        schedule_notify,
+        board_notify,
+        mem_tx,
+        wake_rx,
+    }
+}
+
+struct StopVmRouteFixture {
+    dir: TempDir,
+    context: Arc<ServerContext>,
+    mem_tx: watch::Sender<Option<crate::dashboard::HostMemorySample>>,
+    wake_rx: mpsc::UnboundedReceiver<beamshift_core::ledger::ConversationId>,
+    daemon_task: tokio::task::JoinHandle<()>,
+}
+
+impl StopVmRouteFixture {
+    async fn new(
+        prefix: &str,
+    ) -> Result<(Self, beamshift_ledger::reactivity::DeferSignal), ApiTestError> {
+        let dir = TempDir::new(prefix)?;
+        let store = Arc::new(SqliteStore::open(&dir.path)?);
+        let harnesses = test_harness_policy()?;
+        let (daemon, daemon_task) = connect_ping_only_daemon(&dir.path).await?;
+        let (bus, defer_signal) = ChangeHub::new();
+        let bus = Arc::new(bus);
+        let guest_credentials =
+            Arc::new(GuestCredentials::start(dir.path.join("guest-credentials")).await?);
+        let cred_handle = guest_credentials.handle();
+        let clipboard = Arc::new(ClipboardBroker::new(
+            String::from("http://127.0.0.1:0/clipboard"),
+            cred_handle.clone(),
+        ));
+        let signing_key = load_or_create_signing_key(&dir.path)?;
+        let mcp_auth = Arc::new(McpTokenBroker::new(
+            String::from("http://127.0.0.1:0/mcp"),
+            signing_key,
+            cred_handle.clone(),
+        ));
+        let agentd = Arc::new(AgentdBroker::new(
+            String::from("ws://127.0.0.1:0/agentd"),
+            cred_handle,
+        ));
+        let shutdown = CancellationToken::new();
+        let manager = build_manager_test_stack(
+            &dir.path, &store, &harnesses, &bus, &agentd, &mcp_auth, &shutdown,
+        );
+        let context = Arc::new(ServerContext {
+            data_dir: dir.path.clone(),
+            store: Arc::clone(&store),
+            harnesses,
+            daemon: Arc::new(daemon),
+            vm_attach_lock: Arc::new(Mutex::new(())),
+            project_lifecycle_lock: Arc::new(Mutex::new(())),
+            host_command_conclusions: Arc::new(Mutex::new(())),
+            host_command_tasks: TaskTracker::new(),
+            scratch_cleanup: Arc::new(ScratchCleanup::new(Arc::clone(&store))),
+            bus,
+            schedule_notify: manager.schedule_notify,
+            board_notify: manager.board_notify,
+            guest_credentials,
+            clipboard,
+            mcp_auth,
+            agentd,
+            manager_vms: manager.manager_vms,
+            manager_runner: manager.manager_runner,
+            subagents: manager.subagents,
+            vm_files: Arc::new(VmFileBroker::new()),
+            file_shares: Arc::new(FileShareBroker::new()),
+            dashboard: Arc::new(DashboardHub::new()),
+            local_attachments: Arc::new(LocalAttachmentStore::open(dir.path.join("uploads"))?),
+            manager_attachments: Arc::new(ManagerAttachmentStore::open_under_data_dir(&dir.path)?),
+            board_attachments: Arc::new(BoardAttachmentStore::open_under_data_dir(&dir.path)?),
+            opening_tabs: Arc::new(OpeningTabs::default()),
+            voice: Arc::new(VoiceRuntime::new(&dir.path)),
+            fonts: crate::assets::FontAssetCache::new(None),
+            tls_enabled: false,
+            boot_id: Uuid::new_v4().to_string(),
+            shutdown,
+        });
+        Ok((
+            Self {
+                dir,
+                context,
+                mem_tx: manager.mem_tx,
+                wake_rx: manager.wake_rx,
+                daemon_task,
+            },
+            defer_signal,
+        ))
+    }
+
+    async fn shutdown(self, tabs_task: tokio::task::JoinHandle<()>) {
+        let guest_credentials = Arc::clone(&self.context.guest_credentials);
+        self.context.shutdown.cancel();
+        drop(self.mem_tx);
+        drop(self.wake_rx);
+        drop(self.context);
+        if let Err(err) = tabs_task.await {
+            eprintln!("tabs watcher task join failed: {err}");
+        }
+        if let Err(err) = self.daemon_task.await {
+            eprintln!("fake daemon task join failed: {err}");
+        }
+        if let Ok(creds) = Arc::try_unwrap(guest_credentials) {
+            creds.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn stop_vm_route_evicts_manager_vm_revokes_credentials_and_publishes_topics()
+-> Result<(), ApiTestError> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("beamshift-api-stop-vm").await?;
+    let project_id = ProjectId::new("proj-stop-vm-route");
+    let project_root = fixture.dir.path.join("project-root");
+    fs::create_dir_all(&project_root)?;
+    let created = fixture.context.store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("Stop VM Route"),
+        root_path: project_root.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(created.id, project_id);
+
+    let conv = fixture.context.store.create_conversation(&project_id)?;
+    let vm_id = VmId::new("vm-route-stop-42");
+    insert_tracked_vm_with_id(&fixture.context.manager_vms, conv.id, vm_id.clone(), false).await;
+
+    let tab_id = TabId::new("tab-route-stop-42");
+    let mcp_file = fixture
+        .context
+        .mcp_auth
+        .provision_tab(
+            &tab_id,
+            &project_id,
+            McpTabScope::ManualSession,
+            String::from("test-session"),
+        )
+        .await?;
+    fixture
+        .context
+        .mcp_auth
+        .bind_vm(&tab_id, vm_id.as_str())
+        .await;
+    let agentd_file = fixture.context.agentd.provision_vm(vm_id.as_str()).await?;
+    assert!(mcp_file.exists());
+    assert!(fixture.context.mcp_auth.has_vm_session(vm_id.as_str()));
+    assert!(agentd_file.exists());
+
+    let (mut ledger_rx, attach_outcome) = fixture.context.bus.attach(None);
+    assert!(matches!(
+        attach_outcome,
+        beamshift_ledger::bus::AttachOutcome::Replayed { .. }
+    ));
+    let (tabs_tx, mut tabs_rx) = mpsc::unbounded_channel();
+    let tabs_shutdown = fixture.context.shutdown.clone();
+    let tabs_task = tokio::spawn(async move {
+        tokio::select! {
+            () = tabs_shutdown.cancelled() => {}
+            () = watch_tabs_signal(&defer_signal, &tabs_tx) => {}
+        }
+    });
+    assert_eq!(tabs_rx.recv().await, Some(()));
+
+    let (status, body) = stop_vm(
+        State(Arc::clone(&fixture.context)),
+        AxumPath(vm_id.as_str().to_owned()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.0.deleted_scratch.is_none());
+    assert_eq!(fixture.context.manager_vms.owning_vm(conv.id).await, None);
+    assert!(
+        fixture
+            .context
+            .store
+            .get_manager_session(conv.id)?
+            .and_then(|record| record.vm_id)
+            .is_none()
+    );
+    assert!(!fixture.context.mcp_auth.has_vm_session(vm_id.as_str()));
+    assert!(!mcp_file.exists());
+    assert!(!agentd_file.exists());
+
+    let mut seen_ledger = false;
+    while let Ok(envelope) = ledger_rx.try_recv() {
+        if envelope.event.topic == ChangeTopic::Ledger {
+            seen_ledger = true;
+        }
+    }
+    assert!(seen_ledger);
+    assert_eq!(tabs_rx.recv().await, Some(()));
+
+    fixture.shutdown(tabs_task).await;
     Ok(())
 }

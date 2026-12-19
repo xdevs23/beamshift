@@ -71,6 +71,7 @@ impl From<McpAuthError> for TestSubagentRuntimeError {
 pub(crate) struct TestSubagentRuntime {
     pub(crate) agentd: Arc<AgentdBroker>,
     pub(crate) mcp_auth: Arc<McpTokenBroker>,
+    pub(crate) manager_vms: Arc<ManagerVmPool>,
     pub(crate) manager_runner: Arc<ManagerRunner>,
     pub(crate) subagents: Arc<SubagentManager>,
     pub(crate) wake_rx: mpsc::UnboundedReceiver<ConversationId>,
@@ -136,6 +137,7 @@ impl TestSubagentRuntime {
         Ok(Self {
             agentd,
             mcp_auth,
+            manager_vms,
             manager_runner,
             subagents,
             wake_rx,

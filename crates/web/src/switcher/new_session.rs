@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::{ProjectRecord, VmCatalogResponse};
+use beamshift_contracts::{ProjectRecord, ProjectWorktreeRecord, VmCatalogResponse};
 use leptos::html;
 use leptos::prelude::*;
 
@@ -11,9 +11,12 @@ use super::rows::{
 };
 use super::{LaunchTarget, PaneEntry, SwitcherCtx, SwitcherPane};
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
-use crate::icons::{IconArrowLeft, IconChevronDown, IconChevronRight, IconGitBranch, IconLock};
+use crate::icons::{
+    IconArrowLeft, IconChevronDown, IconChevronRight, IconGitBranch, IconLock, IconPlus,
+};
 use crate::project_display::{
-    host_shell_label, is_managed_git, project_hover_title, project_subtitle,
+    default_project_worktree, host_shell_label, is_managed_git, project_hover_title,
+    project_subtitle, worktree_branch_label,
 };
 use crate::sessions::SessionRequest;
 use crate::tiles::{ScratchPill, ScratchTile, TileSize, project_tile};
@@ -181,33 +184,39 @@ fn CompactProjectRow(ctx: SwitcherCtx, project: ProjectRecord) -> impl IntoView 
 
 #[component]
 pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoView {
-    let (chip, folder) = match &target {
-        LaunchTarget::Project(project) => {
-            let note = if is_managed_git(project) {
-                format!("New worktree · {}", project_subtitle(project).as_str())
-            } else {
-                project.root_path.clone()
-            };
-            (
-                view! {
-                    {project_tile(&project.id, &project.name, TileSize::Small)}
-                    <span class="truncate">{project.name.clone()}</span>
-                }
-                .into_any(),
-                note,
-            )
+    let create_worktree = RwSignal::new(false);
+    let is_managed = matches!(&target, LaunchTarget::Project(project) if is_managed_git(project));
+
+    let chip = match &target {
+        LaunchTarget::Project(project) => view! {
+            {project_tile(&project.id, &project.name, TileSize::Small)}
+            <span class="truncate">{project.name.clone()}</span>
         }
-        LaunchTarget::Scratch => (
-            view! {
-                <ScratchTile size=TileSize::Small />
-                <span class="truncate">
-                    "No project "
-                    <span class="font-medium text-text-muted">"· Scratch"</span>
-                </span>
-            }
-            .into_any(),
-            String::from(SCRATCH_FOLDER_NOTE),
-        ),
+        .into_any(),
+        LaunchTarget::Scratch => view! {
+            <ScratchTile size=TileSize::Small />
+            <span class="truncate">
+                "No project "
+                <span class="font-medium text-text-muted">"· Scratch"</span>
+            </span>
+        }
+        .into_any(),
+    };
+
+    let target_for_note = target.clone();
+    let folder = move || match &target_for_note {
+        LaunchTarget::Project(project) if is_managed_git(project) => {
+            let isolated = create_worktree.get();
+            ctx.worktrees_by_project.with(|map| {
+                managed_project_launch_note(
+                    project,
+                    map.get(&project.id).map(Vec::as_slice),
+                    isolated,
+                )
+            })
+        }
+        LaunchTarget::Project(project) => project.root_path.clone(),
+        LaunchTarget::Scratch => String::from(SCRATCH_FOLDER_NOTE),
     };
 
     view! {
@@ -224,8 +233,32 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoVie
                 {chip}
             </span>
         </div>
-        <div class="flex-none px-2.5 pt-1 pb-1.5 flex flex-col gap-px min-w-0">
-            <h3 class="font-display text-[13.5px] font-semibold tracking-[-0.01em] text-text-strong">"Choose harness"</h3>
+        <div class="flex-none px-2.5 pt-1 pb-1.5 flex flex-col gap-0.5 min-w-0">
+            <div class="flex items-center justify-between gap-2 min-w-0">
+                <h3 class="font-display text-[13.5px] font-semibold tracking-[-0.01em] text-text-strong">"Choose harness"</h3>
+                {is_managed.then(|| {
+                    view! {
+                        <button
+                            type="button"
+                            data-nav=""
+                            role="switch"
+                            aria-checked=move || if create_worktree.get() { "true" } else { "false" }
+                            class=move || {
+                                if create_worktree.get() {
+                                    "flex-none h-6 px-2 rounded-md inline-flex items-center gap-1 text-[11px] font-medium bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent transition-colors cursor-pointer"
+                                } else {
+                                    "flex-none h-6 px-2 rounded-md inline-flex items-center gap-1 text-[11px] font-medium text-text-muted hover:bg-hover hover:text-text-strong focus-visible:bg-hover focus-visible:text-text-strong focus-visible:outline-none shadow-[inset_0_0_0_1px_var(--border)] transition-colors cursor-pointer"
+                                }
+                            }
+                            title="Launch in a new isolated worktree"
+                            on:click=move |_| create_worktree.update(|flag| *flag = !*flag)
+                        >
+                            <IconPlus class="!w-3 !h-3 flex-none" />
+                            <span>"New worktree"</span>
+                        </button>
+                    }
+                })}
+            </div>
             <span class="font-mono text-[11px] text-text-faint truncate">{folder}</span>
         </div>
         <div class=PANE_SCROLL>
@@ -238,7 +271,8 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoVie
                     };
                     return view! { <EmptyNote text=String::from(note) /> }.into_any();
                 };
-                harness_options(&catalog, &target)
+                let isolated = create_worktree.get();
+                harness_options(&catalog, &target, isolated)
                     .into_iter()
                     .enumerate()
                     .map(|(index, option)| view! { <HarnessRow ctx=ctx option=option position=index /> })
@@ -249,6 +283,30 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoVie
     }
 }
 
+fn managed_project_launch_note(
+    project: &ProjectRecord,
+    worktrees: Option<&[ProjectWorktreeRecord]>,
+    create_worktree: bool,
+) -> String {
+    let subtitle = project_subtitle(project);
+    if create_worktree {
+        return format!("New isolated worktree · {}", subtitle.as_str());
+    }
+    let Some(list) = worktrees else {
+        return subtitle.as_str().to_owned();
+    };
+    if let Some(target_wt) = default_project_worktree(list) {
+        let branch = worktree_branch_label(target_wt);
+        if target_wt.is_primary {
+            format!("{branch} (primary) · {}", subtitle.as_str())
+        } else {
+            format!("{branch} · {}", subtitle.as_str())
+        }
+    } else {
+        format!("Default branch · {}", subtitle.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HarnessOption {
     label: String,
@@ -256,7 +314,13 @@ struct HarnessOption {
     request: SessionRequest,
 }
 
-fn harness_options(catalog: &VmCatalogResponse, target: &LaunchTarget) -> Vec<HarnessOption> {
+fn harness_options(
+    catalog: &VmCatalogResponse,
+    target: &LaunchTarget,
+    create_worktree: bool,
+) -> Vec<HarnessOption> {
+    let isolated = matches!(target, LaunchTarget::Project(project) if is_managed_git(project))
+        && create_worktree;
     let vm_options = catalog.entrypoints.iter().map(|entrypoint| HarnessOption {
         label: entrypoint.label.clone(),
         flag: entrypoint.flag.clone(),
@@ -267,6 +331,7 @@ fn harness_options(catalog: &VmCatalogResponse, target: &LaunchTarget) -> Vec<Ha
             label: entrypoint.label.clone(),
             worktree_id: None,
             branch: None,
+            create_worktree: isolated,
         },
     });
     let host_option = match target {
@@ -280,6 +345,7 @@ fn harness_options(catalog: &VmCatalogResponse, target: &LaunchTarget) -> Vec<Ha
                     label: shell,
                     worktree_id: None,
                     branch: None,
+                    create_worktree: isolated,
                 },
             })
         }
@@ -376,5 +442,168 @@ fn HarnessRow(ctx: SwitcherCtx, option: HarnessOption, position: usize) -> impl 
             }
             .into_any()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::{
+        ProjectRecord, ProjectSourceKindWire, ProjectWorktreeRecord, VmCatalogResponse,
+        VmEntrypoint,
+    };
+
+    use super::{LaunchTarget, harness_options, managed_project_launch_note};
+    use crate::project_display::default_project_worktree;
+    use crate::sessions::SessionRequest;
+
+    fn sample_project(source_kind: ProjectSourceKindWire) -> ProjectRecord {
+        ProjectRecord {
+            id: String::from("proj-1"),
+            name: String::from("Ledger"),
+            root_path: String::from("/srv/repos/proj-1.git"),
+            source_kind,
+            remote_url: Some(String::from("https://example.invalid/org/ledger.git")),
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    fn sample_worktree(
+        id: &str,
+        branch: &str,
+        is_primary: bool,
+        exists: bool,
+        updated_at: i64,
+    ) -> ProjectWorktreeRecord {
+        ProjectWorktreeRecord {
+            id: id.to_owned(),
+            project_id: String::from("proj-1"),
+            name: branch.to_owned(),
+            branch: Some(branch.to_owned()),
+            current_branch: Some(branch.to_owned()),
+            dirty: false,
+            exists,
+            path: format!("/srv/wt/{id}"),
+            is_primary,
+            created_at: 1,
+            updated_at,
+        }
+    }
+
+    fn sample_catalog() -> VmCatalogResponse {
+        VmCatalogResponse {
+            running: Vec::new(),
+            entrypoints: vec![VmEntrypoint {
+                id: String::from("shell"),
+                label: String::from("Shell"),
+                flag: String::from("vm shell"),
+                harness: None,
+            }],
+            host_shell: Some(String::from("bash")),
+        }
+    }
+
+    #[test]
+    fn managed_project_launch_note_reflects_loading_missing_target_and_isolated_toggle() {
+        let project = sample_project(ProjectSourceKindWire::ManagedGit);
+        assert_eq!(
+            managed_project_launch_note(&project, None, false),
+            "org/ledger"
+        );
+        assert_eq!(
+            managed_project_launch_note(&project, None, true),
+            "New isolated worktree · org/ledger"
+        );
+        assert_eq!(
+            managed_project_launch_note(&project, Some(&[]), false),
+            "Default branch · org/ledger"
+        );
+
+        let missing_primary = sample_worktree("wt-1", "main", true, false, 100);
+        assert_eq!(
+            managed_project_launch_note(&project, Some(&[missing_primary]), false),
+            "Default branch · org/ledger"
+        );
+
+        let primary = sample_worktree("wt-1", "main", true, true, 100);
+        let feature = sample_worktree("wt-2", "feat/sync", false, true, 100);
+        assert_eq!(
+            default_project_worktree(&[feature.clone(), primary.clone()]).map(|wt| wt.id.as_str()),
+            Some("wt-1")
+        );
+        assert_eq!(
+            managed_project_launch_note(&project, Some(&[feature, primary.clone()]), false),
+            "main (primary) · org/ledger"
+        );
+
+        let newer_feature = sample_worktree("wt-2", "feat/sync", false, true, 200);
+        assert_eq!(
+            managed_project_launch_note(
+                &project,
+                Some(&[primary.clone(), newer_feature.clone()]),
+                false
+            ),
+            "feat/sync · org/ledger"
+        );
+        assert_eq!(
+            managed_project_launch_note(&project, Some(&[primary, newer_feature]), true),
+            "New isolated worktree · org/ledger"
+        );
+    }
+
+    #[test]
+    fn harness_options_pass_create_worktree_only_for_managed_projects() {
+        let catalog = sample_catalog();
+        let managed = LaunchTarget::Project(sample_project(ProjectSourceKindWire::ManagedGit));
+        let local = LaunchTarget::Project(sample_project(ProjectSourceKindWire::Local));
+
+        let managed_default = harness_options(&catalog, &managed, false);
+        assert_eq!(managed_default.len(), 2);
+        assert!(matches!(
+            managed_default[0].request,
+            SessionRequest::LaunchVm {
+                create_worktree: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            managed_default[1].request,
+            SessionRequest::HostShell {
+                create_worktree: false,
+                ..
+            }
+        ));
+
+        let managed_isolated = harness_options(&catalog, &managed, true);
+        assert!(matches!(
+            managed_isolated[0].request,
+            SessionRequest::LaunchVm {
+                create_worktree: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            managed_isolated[1].request,
+            SessionRequest::HostShell {
+                create_worktree: true,
+                ..
+            }
+        ));
+
+        let local_options = harness_options(&catalog, &local, true);
+        assert!(matches!(
+            local_options[0].request,
+            SessionRequest::LaunchVm {
+                create_worktree: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            local_options[1].request,
+            SessionRequest::HostShell {
+                create_worktree: false,
+                ..
+            }
+        ));
     }
 }

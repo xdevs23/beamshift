@@ -193,41 +193,7 @@ impl ProjectStore for SqliteStore {
     fn create_project(&self, input: &NewProject) -> Result<Project, Self::Error> {
         let now = unix_millis_now()?;
         let input = input.clone();
-        self.transact(move |transaction| {
-            let rows = transaction
-                .execute(
-                    "INSERT INTO projects (id, name, root_path, source_kind, remote_url, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
-                    params![
-                        input.id.as_str(),
-                        input.name.as_str(),
-                        input.root_path.as_str(),
-                        input.source_kind.as_str(),
-                        input.remote_url.as_deref(),
-                        now,
-                        now,
-                    ],
-                )
-                .map_err(|source| {
-                    map_project_write_error("create_project", &input.root_path, source)
-                })?;
-            if rows != 1 {
-                return Err(StoreError::VerifyPragma {
-                    pragma: "create_project affected rows",
-                    expected: "1",
-                    actual: rows.to_string(),
-                });
-            }
-            Ok(Project {
-                id: input.id.clone(),
-                name: input.name.clone(),
-                root_path: input.root_path.clone(),
-                source_kind: input.source_kind,
-                remote_url: input.remote_url.clone(),
-                created_at: now,
-                updated_at: now,
-            })
-        })
+        self.transact(move |transaction| insert_project_in_tx(transaction, &input, now))
     }
 
     fn update_project(&self, input: &ProjectUpdate) -> Result<Option<Project>, Self::Error> {
@@ -337,6 +303,44 @@ impl ProjectStore for SqliteStore {
             Ok(deleted > 0)
         })
     }
+}
+
+pub(crate) fn insert_project_in_tx(
+    transaction: &Transaction<'_>,
+    input: &NewProject,
+    now: i64,
+) -> Result<Project, StoreError> {
+    let rows = transaction
+        .execute(
+            "INSERT INTO projects (id, name, root_path, source_kind, remote_url, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+            params![
+                input.id.as_str(),
+                input.name.as_str(),
+                input.root_path.as_str(),
+                input.source_kind.as_str(),
+                input.remote_url.as_deref(),
+                now,
+                now,
+            ],
+        )
+        .map_err(|source| map_project_write_error("create_project", &input.root_path, source))?;
+    if rows != 1 {
+        return Err(StoreError::VerifyPragma {
+            pragma: "create_project affected rows",
+            expected: "1",
+            actual: rows.to_string(),
+        });
+    }
+    Ok(Project {
+        id: input.id.clone(),
+        name: input.name.clone(),
+        root_path: input.root_path.clone(),
+        source_kind: input.source_kind,
+        remote_url: input.remote_url.clone(),
+        created_at: now,
+        updated_at: now,
+    })
 }
 
 pub(crate) fn query_all_projects(connection: &Connection) -> Result<Vec<Project>, StoreError> {

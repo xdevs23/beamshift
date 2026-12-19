@@ -25,6 +25,7 @@ use beamshift_contracts::{ManagerNixProgressDto, ManagerRunStage, ManagerRunStat
 use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionStore, VmId};
 use beamshift_core::project::ProjectId;
+use beamshift_core::worktree::WorktreeId;
 use beamshift_daemon_protocol::run_dir::RunDirectory;
 use beamshift_isolated_vm::{
     VmStopOutcome, VmToolchain, find_running_vms_for_workdir, find_running_vms_under_dir,
@@ -44,6 +45,7 @@ use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
 use crate::bus::ChangeHub;
 use crate::dashboard::{HostMemorySample, read_host_memory_sample};
 use crate::fs_browse::path_has_control_chars;
+use crate::git_repos;
 use crate::harness_policy::HarnessPolicy;
 use crate::mcp_auth::{McpAuthError, McpTokenBroker};
 use crate::private_files::{PreviousAccess, create_private_dir};
@@ -62,6 +64,15 @@ pub(crate) const MANAGER_PROJECT_MOUNT_PATH: &str = "/project";
 const MANAGER_WORKSPACES_DIR: &str = "manager-workspaces";
 const LAUNCHER_STDERR_TAIL_BYTES: usize = 8 * 1024;
 const LAUNCHER_STDERR_READ_CHUNK_BYTES: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProjectMountDir {
+    Local(PathBuf),
+    ManagedWorktree {
+        worktree_id: WorktreeId,
+        path: PathBuf,
+    },
+}
 
 #[must_use]
 pub fn workspace_dir_for(data_dir: &Path, conv_id: ConversationId) -> PathBuf {
@@ -507,7 +518,7 @@ impl ManagerVmPool {
         conv_id: ConversationId,
         project_id: &ProjectId,
         git_dir: Option<&Path>,
-        project_dir: Option<&Path>,
+        project_dir: Option<&ProjectMountDir>,
         cancel: &CancellationToken,
         status_sink: Option<BootStatusSink>,
     ) -> Result<ManagerVmLease, ManagerVmLeaseError> {
@@ -518,7 +529,9 @@ impl ManagerVmPool {
             return Err(ManagerVmLeaseError::Cancelled);
         }
 
-        let validated_mounts = self.validate_mounts(git_dir, project_dir).await?;
+        let validated_mounts = self
+            .validate_mounts(project_id, git_dir, project_dir)
+            .await?;
         if cancel.is_cancelled() || self.shutdown.is_cancelled() {
             return Err(ManagerVmLeaseError::Cancelled);
         }
@@ -570,17 +583,19 @@ impl ManagerVmPool {
 
     async fn validate_mounts(
         &self,
+        project_id: &ProjectId,
         git_dir: Option<&Path>,
-        project_dir: Option<&Path>,
+        project_dir: Option<&ProjectMountDir>,
     ) -> Result<ValidatedMounts, ManagerVmLeaseError> {
+        let project_id = project_id.clone();
         let git_dir = git_dir.map(Path::to_path_buf);
-        let project_dir = project_dir.map(Path::to_path_buf);
+        let project_dir = project_dir.cloned();
         let data_dir = self.data_dir.clone();
         task::spawn_blocking(move || ValidatedMounts {
             git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
             project_dir: project_dir
-                .as_deref()
-                .and_then(|dir| validate_project_mount_dir(dir, &data_dir)),
+                .as_ref()
+                .and_then(|dir| validate_project_mount(dir, &project_id, &data_dir)),
         })
         .await
         .map_err(|source| ManagerVmLeaseError::BlockingTask { source })
@@ -1831,6 +1846,59 @@ impl ManagerVmPool {
             }
         }
     }
+}
+
+#[must_use]
+pub(crate) fn validate_project_mount(
+    project_dir: &ProjectMountDir,
+    project_id: &ProjectId,
+    data_dir: &Path,
+) -> Option<PathBuf> {
+    match project_dir {
+        ProjectMountDir::Local(path) => validate_project_mount_dir(path, data_dir),
+        ProjectMountDir::ManagedWorktree { worktree_id, path } => {
+            validate_managed_worktree_mount_dir(path, project_id, worktree_id, data_dir)
+        }
+    }
+}
+
+fn validate_managed_worktree_mount_dir(
+    worktree_dir: &Path,
+    project_id: &ProjectId,
+    worktree_id: &WorktreeId,
+    data_dir: &Path,
+) -> Option<PathBuf> {
+    if !worktree_dir.is_absolute() || path_has_control_chars(worktree_dir) {
+        warn!(
+            path = %worktree_dir.display(),
+            "refusing to mount invalid managed primary worktree directory"
+        );
+        return None;
+    }
+    let resolved = match git_repos::resolve_trusted_worktree_path(
+        data_dir,
+        project_id,
+        worktree_id,
+        worktree_dir,
+    ) {
+        Ok(path) => path,
+        Err(err) => {
+            warn!(
+                path = %worktree_dir.display(),
+                %err,
+                "refusing to mount managed primary worktree outside trusted storage"
+            );
+            return None;
+        }
+    };
+    if path_has_control_chars(&resolved) {
+        warn!(
+            path = %resolved.display(),
+            "refusing to mount resolved managed primary worktree with control characters"
+        );
+        return None;
+    }
+    Some(resolved)
 }
 
 #[must_use]

@@ -216,6 +216,7 @@ impl Error for StoredValueError {
 pub enum ManagedGitStoreError {
     RootPathImmutable { id: String },
     DuplicateWorktreePath { path: String },
+    PrimaryWorktreeAlreadyExists { project_id: String },
 }
 
 impl fmt::Display for ManagedGitStoreError {
@@ -228,6 +229,10 @@ impl fmt::Display for ManagedGitStoreError {
             Self::DuplicateWorktreePath { path } => {
                 write!(formatter, "a worktree already exists at {path}")
             }
+            Self::PrimaryWorktreeAlreadyExists { project_id } => write!(
+                formatter,
+                "managed Git project {project_id} already has a primary worktree"
+            ),
         }
     }
 }

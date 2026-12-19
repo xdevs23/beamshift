@@ -87,6 +87,7 @@ pub enum SessionRequest {
         label: String,
         worktree_id: Option<String>,
         branch: Option<String>,
+        create_worktree: bool,
     },
     AttachVm {
         owner: SessionOwner,
@@ -97,6 +98,7 @@ pub enum SessionRequest {
         label: String,
         worktree_id: Option<String>,
         branch: Option<String>,
+        create_worktree: bool,
     },
 }
 

@@ -130,10 +130,10 @@ pub(super) fn NewGitProjectForm(
                     </span>
                     <div class="flex-1 min-w-0 flex flex-col gap-px">
                         <span class="text-[11.5px] font-semibold text-text-faint">"Managed repository"</span>
-                        <span class="text-xs text-text truncate">"Server-managed bare Git repo · no local folder required"</span>
+                        <span class="text-xs text-text truncate">"Server-managed Git repo · starts on the default branch"</span>
                     </div>
                     <span class="flex-none px-2 py-0.5 rounded-[5px] bg-hover shadow-[inset_0_0_0_1px_var(--border)] text-[11px] font-medium text-text-muted whitespace-nowrap">
-                        "Bare repo"
+                        "Managed Git"
                     </span>
                 </div>
 
@@ -142,7 +142,7 @@ pub(super) fn NewGitProjectForm(
 
             <footer class="flex-none flex items-center justify-end gap-2 px-5 pt-3 pb-4 max-sm:px-3 max-sm:py-3 max-sm:flex-wrap shadow-[inset_0_1px_0_0_var(--border)]">
                 <span class="mr-auto text-xs text-text-faint max-sm:w-full max-sm:mr-0 max-sm:mb-0.5">
-                    "Sessions run in isolated worktrees"
+                    "Starts on the default branch · add worktrees for parallel sessions"
                 </span>
                 <button
                     type="button"
@@ -296,7 +296,7 @@ fn CloneInfoWell(st: BrowserState) -> impl IntoView {
                     {move || {
                         st.git.with(|draft| {
                             remote_repo_slug(&draft.clone_url).map_or_else(
-                                || String::from("Cloned into server-managed bare repo"),
+                                || String::from("Cloned into server-managed Git repo"),
                                 |slug| format!("Remote: {slug}"),
                             )
                         })

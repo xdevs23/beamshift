@@ -30,6 +30,55 @@ enum LauncherTab {
     Existing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LauncherTabState {
+    tab: LauncherTab,
+    user_picked_tab: bool,
+}
+
+const fn initial_launcher_tab(worktrees: &[ProjectWorktreeRecord]) -> LauncherTab {
+    if worktrees.is_empty() {
+        LauncherTab::NewWorktree
+    } else {
+        LauncherTab::Existing
+    }
+}
+
+const fn reconcile_launcher_tab(
+    current: LauncherTabState,
+    project_switched: bool,
+    worktrees: &[ProjectWorktreeRecord],
+    loading: bool,
+    has_error: bool,
+) -> LauncherTabState {
+    if project_switched {
+        return LauncherTabState {
+            tab: initial_launcher_tab(worktrees),
+            user_picked_tab: false,
+        };
+    }
+    if worktrees.is_empty() {
+        if !loading && !has_error && matches!(current.tab, LauncherTab::Existing) {
+            return LauncherTabState {
+                tab: LauncherTab::NewWorktree,
+                user_picked_tab: false,
+            };
+        }
+        return current;
+    }
+    if !current.user_picked_tab {
+        return LauncherTabState {
+            tab: LauncherTab::Existing,
+            user_picked_tab: false,
+        };
+    }
+    current
+}
+
+const fn can_delete_worktree(worktree: &ProjectWorktreeRecord, is_open: bool) -> bool {
+    !worktree.is_primary && !is_open
+}
+
 #[derive(Clone, Copy)]
 pub struct WorktreeLauncherCtx {
     pub project_id: Memo<Option<String>>,
@@ -105,7 +154,12 @@ pub fn WorktreeLauncherCard(ctx: WorktreeLauncherCtx) -> impl IntoView {
 
 #[component]
 fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
-    let tab = RwSignal::new(LauncherTab::NewWorktree);
+    let tab = RwSignal::new(
+        ctx.worktrees
+            .with_untracked(|list| initial_launcher_tab(list)),
+    );
+    let user_picked_tab = RwSignal::new(false);
+    let last_project_id = RwSignal::new(ctx.project_id.get_untracked());
     let branch_draft = RwSignal::new(String::new());
     let selected_wt_id = RwSignal::new(Option::<String>::None);
     let confirm_delete_id = RwSignal::new(Option::<String>::None);
@@ -114,7 +168,26 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
     let now_secs = use_minute_clock();
 
     let sync_selection = Effect::new(move |_| {
+        let project_id = ctx.project_id.get();
         let list = ctx.worktrees.get();
+        let loading = ctx.worktrees_loading.get();
+        let has_error = ctx.worktrees_error.with(Option::is_some);
+        let project_switched = project_id != last_project_id.get_untracked();
+        if project_switched {
+            last_project_id.set(project_id);
+        }
+        let current_state = LauncherTabState {
+            tab: tab.get_untracked(),
+            user_picked_tab: user_picked_tab.get_untracked(),
+        };
+        let next_state =
+            reconcile_launcher_tab(current_state, project_switched, &list, loading, has_error);
+        if next_state.tab != current_state.tab {
+            tab.set(next_state.tab);
+        }
+        if next_state.user_picked_tab != current_state.user_picked_tab {
+            user_picked_tab.set(next_state.user_picked_tab);
+        }
         let current = selected_wt_id.get_untracked();
         let still_present = current
             .as_deref()
@@ -123,7 +196,7 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
             selected_wt_id.set(list.first().map(|wt| wt.id.clone()));
         }
         if let Some(confirm_id) = confirm_delete_id.get_untracked()
-            && list.iter().all(|wt| wt.id != confirm_id)
+            && !list.iter().any(|wt| wt.id == confirm_id && !wt.is_primary)
         {
             confirm_delete_id.set(None);
         }
@@ -139,6 +212,7 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
         }
         branch_draft.set(String::new());
         selected_wt_id.set(Some(wt_id));
+        user_picked_tab.set(true);
         tab.set(LauncherTab::Existing);
     });
 
@@ -158,30 +232,32 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
                 <button
                     type="button"
                     role="radio"
-                    aria-checked=move || if tab.get() == LauncherTab::NewWorktree { "true" } else { "false" }
-                    disabled=move || creating_wt.get()
-                    class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5 px-2 disabled:opacity-45 disabled:cursor-default")
-                    on:click=move |_| {
-                        confirm_delete_id.set(None);
-                        tab.set(LauncherTab::NewWorktree);
-                    }
-                >
-                    <IconPlus class="!w-3.5 !h-3.5 flex-none" />
-                    <span class="truncate">"New worktree"</span>
-                </button>
-                <button
-                    type="button"
-                    role="radio"
                     aria-checked=move || if tab.get() == LauncherTab::Existing { "true" } else { "false" }
                     disabled=move || creating_wt.get()
                     class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5 px-2 disabled:opacity-45 disabled:cursor-default")
                     on:click=move |_| {
                         confirm_delete_id.set(None);
+                        user_picked_tab.set(true);
                         tab.set(LauncherTab::Existing);
                     }
                 >
                     <IconClock class="!w-3.5 !h-3.5 flex-none" />
                     <span class="truncate tabular-nums">{existing_tab_label}</span>
+                </button>
+                <button
+                    type="button"
+                    role="radio"
+                    aria-checked=move || if tab.get() == LauncherTab::NewWorktree { "true" } else { "false" }
+                    disabled=move || creating_wt.get()
+                    class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5 px-2 disabled:opacity-45 disabled:cursor-default")
+                    on:click=move |_| {
+                        confirm_delete_id.set(None);
+                        user_picked_tab.set(true);
+                        tab.set(LauncherTab::NewWorktree);
+                    }
+                >
+                    <IconPlus class="!w-3.5 !h-3.5 flex-none" />
+                    <span class="truncate">"New worktree"</span>
                 </button>
             </div>
 
@@ -273,7 +349,7 @@ fn NewWorktreePane(
                     <label for="wt-new-branch-input" class="text-[12px] font-medium text-text-muted">
                         "Branch name"
                     </label>
-                    <span class="text-[11px] text-text-faint">"optional"</span>
+                    <span class="text-[11px] text-text-faint">"existing, new, or auto"</span>
                 </div>
                 <div class="relative flex items-center gap-1.5 min-w-0">
                     <div class="relative flex-1 min-w-0 flex items-center">
@@ -282,7 +358,7 @@ fn NewWorktreePane(
                             id="wt-new-branch-input"
                             type="text"
                             class=format!("{FIELD} w-full h-9 max-md:h-11 pl-8 pr-2.5 rounded-[7px] border-0 font-mono [font-variant-ligatures:none] !text-[12.5px] max-md:!text-base")
-                            placeholder="Auto (session/…)"
+                            placeholder="Existing or new branch (blank = auto)"
                             aria-label="New worktree branch name"
                             autocomplete="off"
                             spellcheck="false"
@@ -369,6 +445,7 @@ fn NewWorktreePane(
                                                             label: label.clone(),
                                                             worktree_id: None,
                                                             branch: branch.clone(),
+                                                            create_worktree: true,
                                                         });
                                                     })),
                                                 );
@@ -418,6 +495,7 @@ fn NewWorktreePane(
                                                     label: label.clone(),
                                                     worktree_id: None,
                                                     branch,
+                                                    create_worktree: true,
                                                 });
                                             }
                                         >
@@ -467,6 +545,7 @@ fn NewWorktreePane(
                                         label: shell_label.clone(),
                                         worktree_id: None,
                                         branch,
+                                        create_worktree: true,
                                     });
                                 }
                             >
@@ -624,6 +703,8 @@ fn ExistingWorktreeRow(
         })
     });
     let is_dirty = Memo::new(move |_| worktree.with(|wt| wt.as_ref().is_some_and(|r| r.dirty)));
+    let is_primary =
+        Memo::new(move |_| worktree.with(|wt| wt.as_ref().is_some_and(|r| r.is_primary)));
     let updated_at =
         Memo::new(move |_| worktree.with(|wt| wt.as_ref().map_or(0, |r| r.updated_at)));
     let relative_age = Memo::new(move |_| format_relative_age(updated_at.get(), now_secs.get()));
@@ -642,6 +723,13 @@ fn ExistingWorktreeRow(
                     })
                 })
             })
+        })
+    });
+    let can_delete = Memo::new(move |_| {
+        let open = is_open.get();
+        worktree.with(|wt| {
+            wt.as_ref()
+                .is_some_and(|record| can_delete_worktree(record, open))
         })
     });
     let is_selected = Memo::new(move |_| {
@@ -678,6 +766,11 @@ fn ExistingWorktreeRow(
                     <span class="font-mono text-[12.5px] font-medium text-text-strong truncate">
                         {move || branch_label.get()}
                     </span>
+                    <Show when=move || is_primary.get()>
+                        <span class="flex-none px-1.5 py-px rounded-[5px] bg-hover shadow-[inset_0_0_0_1px_var(--border)] text-[10.5px] font-medium text-text-muted whitespace-nowrap">
+                            "Primary"
+                        </span>
+                    </Show>
                 </span>
                 <span class="flex items-center gap-1.5 text-[11.5px] text-text-muted min-w-0">
                     <Show
@@ -700,65 +793,73 @@ fn ExistingWorktreeRow(
                     let exec_id = wt_id_exec.clone();
                     let req_id = wt_id_request.clone();
                     view! {
-                        <Show
-                            when=move || is_confirming.get()
-                            fallback=move || {
-                                let req_id = req_id.clone();
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="w-8 h-8 max-md:w-11 max-md:h-11 mr-0.5 flex-none rounded-[7px] grid place-items-center text-text-faint hover:bg-danger-bg hover:text-danger-text transition-colors cursor-pointer"
-                                        aria-label=move || format!("Delete {}", branch_label.get())
-                                        title=move || {
-                                            if is_dirty.get() {
-                                                "Delete worktree (has uncommitted changes)"
-                                            } else {
-                                                "Delete worktree"
-                                            }
-                                        }
-                                        on:click=move |_| confirm_delete_id.set(Some(req_id.clone()))
-                                    >
-                                        <IconTrash class="!w-3.5 !h-3.5" />
-                                    </button>
-                                }
-                            }
-                        >
+                        <Show when=move || can_delete.get()>
                             {
                                 let exec_id = exec_id.clone();
+                                let req_id = req_id.clone();
                                 view! {
-                                    <span class="flex items-center gap-1 mr-1 flex-none">
-                                        <button
-                                            type="button"
-                                            class=format!("{BTN_DANGER} !min-h-8 max-md:!min-h-11 !px-2.5 !text-xs")
-                                            disabled=move || is_deleting.get()
-                                            on:click=move |_| {
-                                                on_delete.run((
-                                                    exec_id.clone(),
-                                                    branch_label.get_untracked(),
-                                                    is_dirty.get_untracked(),
-                                                ));
+                                    <Show
+                                        when=move || is_confirming.get()
+                                        fallback=move || {
+                                            let req_id = req_id.clone();
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="w-8 h-8 max-md:w-11 max-md:h-11 mr-0.5 flex-none rounded-[7px] grid place-items-center text-text-faint hover:bg-danger-bg hover:text-danger-text transition-colors cursor-pointer"
+                                                    aria-label=move || format!("Delete {}", branch_label.get())
+                                                    title=move || {
+                                                        if is_dirty.get() {
+                                                            "Delete worktree (has uncommitted changes)"
+                                                        } else {
+                                                            "Delete worktree"
+                                                        }
+                                                    }
+                                                    on:click=move |_| confirm_delete_id.set(Some(req_id.clone()))
+                                                >
+                                                    <IconTrash class="!w-3.5 !h-3.5" />
+                                                </button>
                                             }
-                                        >
-                                            {move || {
-                                                if is_deleting.get() {
-                                                    "Deleting…"
-                                                } else if is_dirty.get() {
-                                                    "Force discard?"
-                                                } else {
-                                                    "Confirm?"
-                                                }
-                                            }}
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class="w-7 h-7 max-md:w-11 max-md:h-11 flex-none rounded-[7px] grid place-items-center text-text-faint hover:bg-hover hover:text-text-strong cursor-pointer"
-                                            aria-label="Cancel delete"
-                                            disabled=move || is_deleting.get()
-                                            on:click=move |_| confirm_delete_id.set(None)
-                                        >
-                                            <IconClose class="!w-3 !h-3" />
-                                        </button>
-                                    </span>
+                                        }
+                                    >
+                                        {
+                                            let exec_id = exec_id.clone();
+                                            view! {
+                                                <span class="flex items-center gap-1 mr-1 flex-none">
+                                                    <button
+                                                        type="button"
+                                                        class=format!("{BTN_DANGER} !min-h-8 max-md:!min-h-11 !px-2.5 !text-xs")
+                                                        disabled=move || is_deleting.get()
+                                                        on:click=move |_| {
+                                                            on_delete.run((
+                                                                exec_id.clone(),
+                                                                branch_label.get_untracked(),
+                                                                is_dirty.get_untracked(),
+                                                            ));
+                                                        }
+                                                    >
+                                                        {move || {
+                                                            if is_deleting.get() {
+                                                                "Deleting…"
+                                                            } else if is_dirty.get() {
+                                                                "Force discard?"
+                                                            } else {
+                                                                "Confirm?"
+                                                            }
+                                                        }}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="w-7 h-7 max-md:w-11 max-md:h-11 flex-none rounded-[7px] grid place-items-center text-text-faint hover:bg-hover hover:text-text-strong cursor-pointer"
+                                                        aria-label="Cancel delete"
+                                                        disabled=move || is_deleting.get()
+                                                        on:click=move |_| confirm_delete_id.set(None)
+                                                    >
+                                                        <IconClose class="!w-3 !h-3" />
+                                                    </button>
+                                                </span>
+                                            }
+                                        }
+                                    </Show>
                                 }
                             }
                         </Show>
@@ -868,6 +969,7 @@ fn SelectedWorktreeHarnessBar(
                                                                 label: launch_label.clone(),
                                                                 worktree_id: Some(wt_id.clone()),
                                                                 branch: None,
+                                                                create_worktree: false,
                                                             });
                                                         })),
                                                     );
@@ -904,6 +1006,7 @@ fn SelectedWorktreeHarnessBar(
                                                         label: launch_label.clone(),
                                                         worktree_id: Some(wt_id),
                                                         branch: None,
+                                                        create_worktree: false,
                                                     });
                                                 }
                                             >
@@ -931,6 +1034,7 @@ fn SelectedWorktreeHarnessBar(
                                         label: shell_label.clone(),
                                         worktree_id: Some(wt_id),
                                         branch: None,
+                                        create_worktree: false,
                                     });
                                 }
                             >
@@ -963,4 +1067,106 @@ fn worktree_has_live_session(
             .as_deref()
             .is_some_and(|dir| find_worktree_for_path(list, dir).is_some())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::ProjectWorktreeRecord;
+
+    use super::{
+        LauncherTab, LauncherTabState, can_delete_worktree, initial_launcher_tab,
+        reconcile_launcher_tab,
+    };
+
+    fn sample_worktree(id: &str, is_primary: bool) -> ProjectWorktreeRecord {
+        ProjectWorktreeRecord {
+            id: id.to_owned(),
+            project_id: String::from("proj-1"),
+            name: String::from("main"),
+            branch: Some(String::from("main")),
+            current_branch: Some(String::from("main")),
+            dirty: false,
+            exists: true,
+            path: format!("/tmp/wt/{id}"),
+            is_primary,
+            created_at: 100,
+            updated_at: 100,
+        }
+    }
+
+    #[test]
+    fn launcher_tab_transitions_handle_load_empty_list_and_project_switch() {
+        let primary = sample_worktree("wt-primary", true);
+        assert_eq!(initial_launcher_tab(&[]), LauncherTab::NewWorktree);
+        assert_eq!(
+            initial_launcher_tab(&[primary.clone()]),
+            LauncherTab::Existing
+        );
+
+        let initial_new = LauncherTabState {
+            tab: LauncherTab::NewWorktree,
+            user_picked_tab: false,
+        };
+        assert_eq!(
+            reconcile_launcher_tab(initial_new, false, &[primary.clone()], false, false),
+            LauncherTabState {
+                tab: LauncherTab::Existing,
+                user_picked_tab: false,
+            }
+        );
+
+        let user_new = LauncherTabState {
+            tab: LauncherTab::NewWorktree,
+            user_picked_tab: true,
+        };
+        assert_eq!(
+            reconcile_launcher_tab(user_new, false, &[primary.clone()], false, false),
+            user_new
+        );
+
+        let existing_picked = LauncherTabState {
+            tab: LauncherTab::Existing,
+            user_picked_tab: true,
+        };
+        assert_eq!(
+            reconcile_launcher_tab(existing_picked, false, &[], false, false),
+            LauncherTabState {
+                tab: LauncherTab::NewWorktree,
+                user_picked_tab: false,
+            }
+        );
+        assert_eq!(
+            reconcile_launcher_tab(existing_picked, false, &[], true, false),
+            existing_picked
+        );
+        assert_eq!(
+            reconcile_launcher_tab(existing_picked, false, &[], false, true),
+            existing_picked
+        );
+
+        assert_eq!(
+            reconcile_launcher_tab(user_new, true, &[primary], false, false),
+            LauncherTabState {
+                tab: LauncherTab::Existing,
+                user_picked_tab: false,
+            }
+        );
+        assert_eq!(
+            reconcile_launcher_tab(existing_picked, true, &[], false, false),
+            LauncherTabState {
+                tab: LauncherTab::NewWorktree,
+                user_picked_tab: false,
+            }
+        );
+    }
+
+    #[test]
+    fn primary_and_open_worktrees_hide_delete_action() {
+        let primary = sample_worktree("wt-primary", true);
+        let secondary = sample_worktree("wt-feat", false);
+        assert!(!can_delete_worktree(&primary, false));
+        assert!(!can_delete_worktree(&primary, true));
+        assert!(can_delete_worktree(&secondary, false));
+        assert!(!can_delete_worktree(&secondary, true));
+    }
 }

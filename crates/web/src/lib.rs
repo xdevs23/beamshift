@@ -1261,6 +1261,7 @@ fn build_open_tab_callback(open_session: Callback<SessionRequest>) -> Callback<O
                 label,
                 worktree_id,
                 branch,
+                create_worktree,
             } => SessionRequest::LaunchVm {
                 owner: sessions::SessionOwner::Project(project_id),
                 entrypoint,
@@ -1268,17 +1269,20 @@ fn build_open_tab_callback(open_session: Callback<SessionRequest>) -> Callback<O
                 label,
                 worktree_id,
                 branch,
+                create_worktree,
             },
             OpenTabAction::Local {
                 project_id,
                 label,
                 worktree_id,
                 branch,
+                create_worktree,
             } => SessionRequest::HostShell {
                 project_id,
                 label,
                 worktree_id,
                 branch,
+                create_worktree,
             },
         };
         open_session.run(request);

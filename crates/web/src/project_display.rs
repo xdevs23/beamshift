@@ -176,6 +176,20 @@ pub fn find_tab_worktree_branch(
         .map(str::to_owned)
 }
 
+pub fn default_project_worktree(
+    worktrees: &[ProjectWorktreeRecord],
+) -> Option<&ProjectWorktreeRecord> {
+    worktrees
+        .iter()
+        .filter(|worktree| worktree.exists)
+        .max_by(|left, right| {
+            left.updated_at
+                .cmp(&right.updated_at)
+                .then_with(|| left.is_primary.cmp(&right.is_primary))
+                .then_with(|| right.id.cmp(&left.id))
+        })
+}
+
 pub fn format_worktree_count(count: usize) -> String {
     if count == 1 {
         String::from("1 worktree")
@@ -263,5 +277,54 @@ pub fn BranchPill(branch: String, style: BranchPillStyle) -> impl IntoView {
             <IconGitBranch class="!w-3 !h-3 flex-none" />
             <span class="truncate">{branch}</span>
         </span>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::ProjectWorktreeRecord;
+
+    use super::default_project_worktree;
+
+    fn sample_worktree(
+        id: &str,
+        branch: &str,
+        is_primary: bool,
+        exists: bool,
+        updated_at: i64,
+    ) -> ProjectWorktreeRecord {
+        ProjectWorktreeRecord {
+            id: id.to_owned(),
+            project_id: String::from("proj-1"),
+            name: branch.to_owned(),
+            branch: Some(branch.to_owned()),
+            current_branch: Some(branch.to_owned()),
+            dirty: false,
+            exists,
+            path: format!("/srv/wt/{id}"),
+            is_primary,
+            created_at: 1,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn default_project_worktree_skips_missing_and_prefers_recent_then_primary() {
+        let missing_newer = sample_worktree("wt-missing", "feat/gone", false, false, 500);
+        let primary = sample_worktree("wt-primary", "main", true, true, 100);
+        let feature_same_age = sample_worktree("wt-feat", "feat/same", false, true, 100);
+        let feature_newer = sample_worktree("wt-newer", "feat/newer", false, true, 200);
+
+        assert_eq!(default_project_worktree(&[missing_newer.clone()]), None);
+        assert_eq!(
+            default_project_worktree(&[missing_newer.clone(), feature_same_age, primary.clone()])
+                .map(|wt| wt.id.as_str()),
+            Some("wt-primary")
+        );
+        assert_eq!(
+            default_project_worktree(&[missing_newer, primary, feature_newer])
+                .map(|wt| wt.id.as_str()),
+            Some("wt-newer")
+        );
     }
 }

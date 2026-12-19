@@ -552,12 +552,14 @@ async fn send_session_request(
             entrypoint,
             worktree_id,
             branch,
+            create_worktree,
             ..
         } => {
             let payload = OpenTabRequest::Launch {
                 entrypoint: entrypoint.clone(),
                 worktree_id: worktree_id.clone(),
                 branch: branch.clone(),
+                create_worktree: *create_worktree,
                 cols,
                 rows,
             };
@@ -601,6 +603,7 @@ async fn send_session_request(
             project_id,
             worktree_id,
             branch,
+            create_worktree,
             ..
         } => {
             api::open_tab(
@@ -608,6 +611,7 @@ async fn send_session_request(
                 &OpenTabRequest::Local {
                     worktree_id: worktree_id.clone(),
                     branch: branch.clone(),
+                    create_worktree: *create_worktree,
                     cols,
                     rows,
                 },

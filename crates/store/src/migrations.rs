@@ -1054,4 +1054,14 @@ pub const MIGRATIONS: &[Migration] = &[
             CHECK (task_type IN ('bug', 'feature', 'todo', 'chore', 'research'));",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(32),
+        name: "add_worktree_is_primary",
+        sql: "ALTER TABLE project_worktrees
+            ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1));
+        CREATE UNIQUE INDEX idx_project_worktrees_single_primary
+            ON project_worktrees(project_id)
+            WHERE is_primary = 1;",
+        disables_foreign_keys: false,
+    },
 ];

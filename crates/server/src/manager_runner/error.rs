@@ -25,6 +25,9 @@ pub enum ManagerRunnerError {
     LoadProject {
         source: StoreError,
     },
+    LoadPrimaryWorktree {
+        source: StoreError,
+    },
     ProjectNotFound,
     LoadSession {
         source: StoreError,
@@ -87,6 +90,9 @@ impl fmt::Display for ManagerRunnerError {
                 )
             }
             Self::LoadProject { source } => write!(formatter, "Failed to load project: {source}"),
+            Self::LoadPrimaryWorktree { source } => {
+                write!(formatter, "Failed to load primary worktree: {source}")
+            }
             Self::ProjectNotFound => {
                 formatter.write_str("Project not found for manager conversation.")
             }
@@ -154,6 +160,7 @@ impl Error for ManagerRunnerError {
             | Self::LoadBlocks { source }
             | Self::LoadParentBlocks { source }
             | Self::LoadProject { source }
+            | Self::LoadPrimaryWorktree { source }
             | Self::LoadSession { source }
             | Self::LoadParentSession { source }
             | Self::LoadCatalog { source }

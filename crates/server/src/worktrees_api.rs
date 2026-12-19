@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::fs;
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -31,9 +33,20 @@ pub struct DeleteWorktreeQuery {
     pub force: Option<u8>,
 }
 
+pub struct SessionWorktreeRollback {
+    pub worktree_id: WorktreeId,
+    pub path: String,
+    pub created_branch: Option<String>,
+}
+
 pub struct SessionWorktree {
     pub worktree: ProjectWorktree,
-    pub created: bool,
+    pub rollback: Option<SessionWorktreeRollback>,
+}
+
+struct CreatedWorktreeRecord {
+    worktree: ProjectWorktree,
+    branch_created: bool,
 }
 
 pub async fn list_worktrees(
@@ -90,9 +103,14 @@ pub async fn create_worktree(
             &bare_repo,
             payload.name.as_deref(),
             payload.branch.as_deref(),
+            false,
         )?;
-        let state = git_repos::inspect_worktree(&bare_repo, &created.id, Path::new(&created.path));
-        Ok(worktree_to_record(created, state))
+        let state = git_repos::inspect_worktree(
+            &bare_repo,
+            &created.worktree.id,
+            Path::new(&created.worktree.path),
+        );
+        Ok(worktree_to_record(created.worktree, state))
     })
     .await
     .map_err(|_| ApiError::internal("worktree creation task failed"))?;
@@ -120,45 +138,7 @@ pub async fn delete_worktree(
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
     let result = task::spawn_blocking(move || -> Result<(), ApiError> {
-        let project = store
-            .get_project(&pid)
-            .map_err(ApiError::from_store)?
-            .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
-        let bare_repo = managed_git_dir(&project)?;
-
-        let worktree = store
-            .get_worktree(&wt_id)
-            .map_err(ApiError::from_store)?
-            .filter(|item| item.project_id == pid)
-            .ok_or_else(|| ApiError::not_found("worktree_not_found", "Worktree not found."))?;
-
-        if worktree_has_active_session(&worktree.path, &live_tabs, store.as_ref())? {
-            return Err(ApiError::conflict(
-                "worktree_in_use",
-                "Close active terminals and stop running VMs in this worktree before deleting it.",
-            ));
-        }
-
-        git_repos::remove_worktree(
-            &data_dir,
-            bare_repo,
-            &project.id,
-            &worktree.id,
-            Path::new(&worktree.path),
-            force,
-        )
-        .map_err(|err| map_git_repo_error(&err))?;
-
-        let deleted = store
-            .delete_worktree(&worktree.id)
-            .map_err(ApiError::from_store)?;
-        if !deleted {
-            return Err(ApiError::not_found(
-                "worktree_not_found",
-                "Worktree not found.",
-            ));
-        }
-        Ok(())
+        delete_worktree_blocking(&data_dir, store.as_ref(), &pid, &wt_id, &live_tabs, force)
     })
     .await
     .map_err(|_| ApiError::internal("worktree deletion task failed"))?;
@@ -168,80 +148,241 @@ pub async fn delete_worktree(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn delete_worktree_blocking(
+    data_dir: &Path,
+    store: &SqliteStore,
+    pid: &ProjectId,
+    wt_id: &WorktreeId,
+    live_tabs: &[TabMeta],
+    force: bool,
+) -> Result<(), ApiError> {
+    let project = store
+        .get_project(pid)
+        .map_err(ApiError::from_store)?
+        .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
+    let bare_repo = managed_git_dir(&project)?;
+
+    let worktree = store
+        .get_worktree(wt_id)
+        .map_err(ApiError::from_store)?
+        .filter(|item| item.project_id == *pid)
+        .ok_or_else(|| ApiError::not_found("worktree_not_found", "Worktree not found."))?;
+
+    if worktree.is_primary {
+        return Err(ApiError::conflict(
+            "primary_worktree_protected",
+            "The primary worktree cannot be deleted while the project exists.",
+        ));
+    }
+
+    if worktree_has_active_session(&worktree.path, live_tabs, store)? {
+        return Err(ApiError::conflict(
+            "worktree_in_use",
+            "Close active terminals and stop running VMs in this worktree before deleting it.",
+        ));
+    }
+
+    git_repos::remove_worktree(
+        data_dir,
+        bare_repo,
+        &project.id,
+        &worktree.id,
+        Path::new(&worktree.path),
+        force,
+    )
+    .map_err(|err| map_git_repo_error(&err))?;
+
+    let deleted = store
+        .delete_worktree(&worktree.id)
+        .map_err(ApiError::from_store)?;
+    if !deleted {
+        return Err(ApiError::not_found(
+            "worktree_not_found",
+            "Worktree not found.",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn resolve_or_create_for_session(
     context: &ServerContext,
     project: &Project,
     worktree_id: Option<String>,
     branch: Option<String>,
+    create_worktree: bool,
+    _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<SessionWorktree, ApiError> {
-    let requested_wt = worktree_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    let requested_branch = branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-
-    if requested_wt.is_some() && requested_branch.is_some() {
-        return Err(ApiError::bad_request(
-            "conflicting_worktree_options",
-            "Specify either worktree_id or branch, not both.",
-        ));
-    }
-
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
     let project_owned = project.clone();
 
-    task::spawn_blocking(move || -> Result<SessionWorktree, ApiError> {
-        let bare_repo = managed_git_dir(&project_owned)?.to_path_buf();
-        if let Some(wt_id_raw) = requested_wt {
-            let wt_id = WorktreeId::new(wt_id_raw);
-            let existing = store
-                .get_worktree(&wt_id)
-                .map_err(ApiError::from_store)?
-                .filter(|item| item.project_id == project_owned.id)
-                .ok_or_else(|| ApiError::not_found("worktree_not_found", "Worktree not found."))?;
-            if !Path::new(&existing.path).is_dir() {
-                return Err(ApiError::not_found(
-                    "worktree_missing_on_disk",
-                    "Worktree directory is missing on disk.",
-                ));
-            }
-            let touched = store
-                .touch_worktree(&existing.id)
-                .map_err(ApiError::from_store)?
-                .unwrap_or(existing);
-            return Ok(SessionWorktree {
-                worktree: touched,
-                created: false,
-            });
-        }
-
-        let created = create_worktree_blocking(
+    task::spawn_blocking(move || {
+        resolve_or_create_for_session_blocking(
             &data_dir,
             store.as_ref(),
             &project_owned,
-            &bare_repo,
-            None,
-            requested_branch.as_deref(),
-        )?;
-        Ok(SessionWorktree {
-            worktree: created,
-            created: true,
-        })
+            worktree_id.as_deref(),
+            branch.as_deref(),
+            create_worktree,
+        )
     })
     .await
     .map_err(|_| ApiError::internal("worktree session setup task failed"))?
 }
 
+fn resolve_or_create_for_session_blocking(
+    data_dir: &Path,
+    store: &SqliteStore,
+    project: &Project,
+    worktree_id: Option<&str>,
+    branch: Option<&str>,
+    create_worktree: bool,
+) -> Result<SessionWorktree, ApiError> {
+    let requested_wt = worktree_id.map(str::trim).filter(|value| !value.is_empty());
+    let requested_branch = branch.map(str::trim).filter(|value| !value.is_empty());
+
+    if requested_wt.is_some() && (requested_branch.is_some() || create_worktree) {
+        return Err(ApiError::bad_request(
+            "conflicting_worktree_options",
+            "Specify either worktree_id or new worktree options, not both.",
+        ));
+    }
+
+    let bare_repo = managed_git_dir(project)?;
+
+    if let Some(wt_id_raw) = requested_wt {
+        let wt_id = WorktreeId::new(wt_id_raw);
+        let existing = store
+            .get_worktree(&wt_id)
+            .map_err(ApiError::from_store)?
+            .filter(|item| item.project_id == project.id)
+            .ok_or_else(|| ApiError::not_found("worktree_not_found", "Worktree not found."))?;
+        if !Path::new(&existing.path).is_dir() {
+            if existing.is_primary {
+                heal_missing_primary_worktree(data_dir, bare_repo, project, &existing)?;
+            } else {
+                return Err(ApiError::not_found(
+                    "worktree_missing_on_disk",
+                    "Worktree directory is missing on disk.",
+                ));
+            }
+        }
+        let touched = store
+            .touch_worktree(&existing.id)
+            .map_err(ApiError::from_store)?
+            .unwrap_or(existing);
+        return Ok(SessionWorktree {
+            worktree: touched,
+            rollback: None,
+        });
+    }
+
+    if requested_branch.is_some() || create_worktree {
+        let created = create_worktree_blocking(
+            data_dir,
+            store,
+            project,
+            bare_repo,
+            None,
+            requested_branch,
+            false,
+        )?;
+        return Ok(session_worktree_from_created(created));
+    }
+
+    let existing = store
+        .list_worktrees(&project.id)
+        .map_err(ApiError::from_store)?;
+    if let Some(selected) = select_default_session_worktree(&existing) {
+        if selected.is_primary && !Path::new(&selected.path).is_dir() {
+            heal_missing_primary_worktree(data_dir, bare_repo, project, selected)?;
+        }
+        let touched = store
+            .touch_worktree(&selected.id)
+            .map_err(ApiError::from_store)?
+            .unwrap_or_else(|| selected.clone());
+        return Ok(SessionWorktree {
+            worktree: touched,
+            rollback: None,
+        });
+    }
+
+    let default_branch =
+        git_repos::read_default_branch(bare_repo).map_err(|err| map_git_repo_error(&err))?;
+    let created = create_worktree_blocking(
+        data_dir,
+        store,
+        project,
+        bare_repo,
+        Some(&default_branch),
+        Some(&default_branch),
+        true,
+    )?;
+    Ok(session_worktree_from_created(created))
+}
+
+fn heal_missing_primary_worktree(
+    data_dir: &Path,
+    bare_repo: &Path,
+    project: &Project,
+    primary: &ProjectWorktree,
+) -> Result<(), ApiError> {
+    let branch = match primary
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(recorded) => recorded.to_owned(),
+        None => {
+            git_repos::read_default_branch(bare_repo).map_err(|err| map_git_repo_error(&err))?
+        }
+    };
+    let recreated = git_repos::recreate_worktree(
+        data_dir,
+        bare_repo,
+        &project.id,
+        &primary.id,
+        Path::new(&primary.path),
+        &branch,
+    )
+    .map_err(|err| map_git_repo_error(&err))?;
+    drop(recreated);
+    Ok(())
+}
+
+fn select_default_session_worktree(worktrees: &[ProjectWorktree]) -> Option<&ProjectWorktree> {
+    worktrees
+        .iter()
+        .filter(|wt| wt.is_primary || Path::new(&wt.path).is_dir())
+        .max_by(|left, right| {
+            left.updated_at
+                .cmp(&right.updated_at)
+                .then_with(|| left.is_primary.cmp(&right.is_primary))
+                .then_with(|| right.id.as_str().cmp(left.id.as_str()))
+        })
+}
+
+fn session_worktree_from_created(created: CreatedWorktreeRecord) -> SessionWorktree {
+    let created_branch = created
+        .branch_created
+        .then(|| created.worktree.branch.clone())
+        .flatten();
+    let rollback = SessionWorktreeRollback {
+        worktree_id: created.worktree.id.clone(),
+        path: created.worktree.path.clone(),
+        created_branch,
+    };
+    SessionWorktree {
+        worktree: created.worktree,
+        rollback: Some(rollback),
+    }
+}
+
 pub async fn rollback_created_session_worktree(
     context: &ServerContext,
     project: &Project,
-    worktree: &ProjectWorktree,
+    rollback: SessionWorktreeRollback,
 ) {
     let Some(bare_repo) = project.managed_git_dir().map(Path::to_path_buf) else {
         return;
@@ -249,46 +390,72 @@ pub async fn rollback_created_session_worktree(
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
     let project_id = project.id.clone();
-    let wt_id = worktree.id.clone();
-    let wt_path = worktree.path.clone();
-    let wt_branch = worktree.branch.clone();
     let outcome = task::spawn_blocking(move || {
-        if let Err(err) = git_repos::remove_worktree(
+        rollback_created_session_worktree_blocking(
             &data_dir,
             &bare_repo,
             &project_id,
-            &wt_id,
-            Path::new(&wt_path),
-            true,
-        ) {
-            warn!(
-                worktree_id = %wt_id,
-                path = %wt_path,
-                %err,
-                "failed to remove auto-created worktree after tab launch error"
-            );
-        }
-        if let Some(branch) = wt_branch.as_deref()
-            && let Err(err) = git_repos::delete_branch(&bare_repo, branch)
-        {
-            warn!(
-                worktree_id = %wt_id,
-                branch,
-                %err,
-                "failed to delete auto-created branch after tab launch error"
-            );
-        }
-        if let Err(err) = store.delete_worktree(&wt_id) {
-            warn!(
-                worktree_id = %wt_id,
-                %err,
-                "failed to delete auto-created worktree row after tab launch error"
-            );
-        }
+            store.as_ref(),
+            &rollback,
+        );
     })
     .await;
     if let Err(err) = outcome {
         warn!(%err, "worktree rollback task failed");
+    }
+}
+
+fn rollback_created_session_worktree_blocking(
+    data_dir: &Path,
+    bare_repo: &Path,
+    project_id: &ProjectId,
+    store: &SqliteStore,
+    rollback: &SessionWorktreeRollback,
+) {
+    let wt_path = Path::new(&rollback.path);
+    let removed_or_gone = match git_repos::remove_worktree(
+        data_dir,
+        bare_repo,
+        project_id,
+        &rollback.worktree_id,
+        wt_path,
+        true,
+    ) {
+        Ok(()) => true,
+        Err(err) => {
+            warn!(
+                worktree_id = %rollback.worktree_id,
+                path = %rollback.path,
+                %err,
+                "failed to remove auto-created worktree after tab launch error"
+            );
+            matches!(fs::symlink_metadata(wt_path), Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound)
+        }
+    };
+    if !removed_or_gone {
+        warn!(
+            worktree_id = %rollback.worktree_id,
+            path = %rollback.path,
+            "keeping worktree database row because directory still exists on disk"
+        );
+        return;
+    }
+    if let Some(branch) = rollback.created_branch.as_deref()
+        && let Err(err) = git_repos::delete_branch(bare_repo, branch)
+    {
+        warn!(
+            worktree_id = %rollback.worktree_id,
+            branch,
+            %err,
+            "failed to delete auto-created branch after tab launch error"
+        );
+    }
+    if let Err(err) = store.delete_worktree(&rollback.worktree_id) {
+        warn!(
+            worktree_id = %rollback.worktree_id,
+            %err,
+            "failed to delete auto-created worktree row after tab launch error"
+        );
     }
 }
 
@@ -326,8 +493,8 @@ pub fn map_git_repo_error(err: &GitRepoError) -> ApiError {
         GitRepoError::InvalidBranchName { .. } => {
             ApiError::bad_request("invalid_branch_name", err.to_string())
         }
-        GitRepoError::BranchAlreadyExists { .. } => {
-            ApiError::conflict("branch_already_exists", err.to_string())
+        GitRepoError::BranchAlreadyCheckedOut { .. } => {
+            ApiError::conflict("branch_already_checked_out", err.to_string())
         }
         GitRepoError::WorktreeDirty { path } => {
             warn!(path = %path.display(), "refused to remove dirty worktree");
@@ -370,8 +537,10 @@ pub fn map_git_repo_error(err: &GitRepoError) -> ApiError {
                 | GitOperation::UpdateRef
                 | GitOperation::Config
                 | GitOperation::ShowRef
+                | GitOperation::ForEachRef
                 | GitOperation::RevParse
                 | GitOperation::SymbolicRef
+                | GitOperation::WorktreeList
                 | GitOperation::WorktreeAdd
                 | GitOperation::WorktreePrune
                 | GitOperation::BranchDelete
@@ -403,7 +572,8 @@ fn create_worktree_blocking(
     bare_repo: &Path,
     raw_name: Option<&str>,
     raw_branch: Option<&str>,
-) -> Result<ProjectWorktree, ApiError> {
+    is_primary: bool,
+) -> Result<CreatedWorktreeRecord, ApiError> {
     let branch = match raw_branch.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => {
             git_repos::validate_branch_name(value).map_err(|err| map_git_repo_error(&err))?
@@ -416,10 +586,11 @@ fn create_worktree_blocking(
     };
 
     let worktree_id = WorktreeId::new(Uuid::new_v4().to_string());
-    let wt_path =
+    let created_git =
         git_repos::create_worktree(data_dir, bare_repo, &project.id, &worktree_id, &branch)
             .map_err(|err| map_git_repo_error(&err))?;
-    let wt_path_str = git_repos::path_to_utf8(&wt_path).map_err(|err| map_git_repo_error(&err))?;
+    let wt_path_str =
+        git_repos::path_to_utf8(&created_git.path).map_err(|err| map_git_repo_error(&err))?;
 
     let input = NewProjectWorktree {
         id: worktree_id,
@@ -427,25 +598,30 @@ fn create_worktree_blocking(
         name,
         branch: Some(branch),
         path: wt_path_str,
+        is_primary,
     };
     match store.create_worktree(&input) {
-        Ok(created) => Ok(created),
+        Ok(worktree) => Ok(CreatedWorktreeRecord {
+            worktree,
+            branch_created: created_git.branch_created,
+        }),
         Err(err) => {
             if let Err(cleanup_err) = git_repos::remove_worktree(
                 data_dir,
                 bare_repo,
                 &project.id,
                 &input.id,
-                &wt_path,
+                &created_git.path,
                 true,
             ) {
                 warn!(
-                    path = %wt_path.display(),
+                    path = %created_git.path.display(),
                     %cleanup_err,
                     "failed to remove git worktree after database insert failure"
                 );
             }
-            if let Some(branch_name) = input.branch.as_deref()
+            if created_git.branch_created
+                && let Some(branch_name) = input.branch.as_deref()
                 && let Err(cleanup_err) = git_repos::delete_branch(bare_repo, branch_name)
             {
                 warn!(
@@ -511,8 +687,13 @@ fn worktree_to_record(worktree: ProjectWorktree, state: WorktreeGitState) -> Pro
         branch: worktree.branch,
         current_branch: state.current_branch,
         dirty: state.dirty,
+        exists: state.exists,
         path: worktree.path,
+        is_primary: worktree.is_primary,
         created_at: worktree.created_at,
         updated_at: worktree.updated_at,
     }
 }
+
+#[cfg(test)]
+mod tests;

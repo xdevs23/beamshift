@@ -1384,6 +1384,7 @@
           SHERPA_ONNX_LIB_DIR = "${sherpaLibDir}/lib";
           nativeBuildInputs = [
             pkgs.cargo
+            pkgs.git
             pkgs.rustc
             pkgs.zstd
           ];

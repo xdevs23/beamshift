@@ -166,6 +166,10 @@ pub struct UpdateProjectRequest {
     pub root_path: Option<String>,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectWorktreeRecord {
     pub id: String,
@@ -175,7 +179,11 @@ pub struct ProjectWorktreeRecord {
     pub branch: Option<String>,
     pub current_branch: Option<String>,
     pub dirty: bool,
+    #[serde(default = "default_true")]
+    pub exists: bool,
     pub path: String,
+    #[serde(default)]
+    pub is_primary: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -356,6 +364,8 @@ pub enum OpenTabRequest {
         worktree_id: Option<String>,
         #[serde(default)]
         branch: Option<String>,
+        #[serde(default)]
+        create_worktree: bool,
         cols: u16,
         rows: u16,
     },
@@ -369,6 +379,8 @@ pub enum OpenTabRequest {
         worktree_id: Option<String>,
         #[serde(default)]
         branch: Option<String>,
+        #[serde(default)]
+        create_worktree: bool,
         cols: u16,
         rows: u16,
     },

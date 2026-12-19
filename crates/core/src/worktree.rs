@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::project::ProjectId;
+use crate::project::{NewProject, Project, ProjectId};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorktreeId(String);
@@ -44,6 +44,7 @@ pub struct ProjectWorktree {
     pub name: String,
     pub branch: Option<String>,
     pub path: String,
+    pub is_primary: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -55,6 +56,7 @@ pub struct NewProjectWorktree {
     pub name: String,
     pub branch: Option<String>,
     pub path: String,
+    pub is_primary: bool,
 }
 
 pub trait WorktreeStore: Send + Sync {
@@ -66,7 +68,18 @@ pub trait WorktreeStore: Send + Sync {
 
     fn get_worktree(&self, id: &WorktreeId) -> Result<Option<ProjectWorktree>, Self::Error>;
 
+    fn get_primary_worktree(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Option<ProjectWorktree>, Self::Error>;
+
     fn create_worktree(&self, input: &NewProjectWorktree) -> Result<ProjectWorktree, Self::Error>;
+
+    fn create_project_with_primary_worktree(
+        &self,
+        project: &NewProject,
+        worktree: &NewProjectWorktree,
+    ) -> Result<(Project, ProjectWorktree), Self::Error>;
 
     fn touch_worktree(&self, id: &WorktreeId) -> Result<Option<ProjectWorktree>, Self::Error>;
 

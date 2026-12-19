@@ -32,8 +32,10 @@ pub enum GitOperation {
     Clone,
     Config,
     ShowRef,
+    ForEachRef,
     RevParse,
     SymbolicRef,
+    WorktreeList,
     WorktreeAdd,
     WorktreeRemove,
     WorktreePrune,
@@ -52,8 +54,10 @@ impl GitOperation {
             Self::Clone => "clone",
             Self::Config => "config",
             Self::ShowRef => "show-ref",
+            Self::ForEachRef => "for-each-ref",
             Self::RevParse => "rev-parse",
             Self::SymbolicRef => "symbolic-ref",
+            Self::WorktreeList => "worktree list",
             Self::WorktreeAdd => "worktree add",
             Self::WorktreeRemove => "worktree remove",
             Self::WorktreePrune => "worktree prune",
@@ -82,6 +86,21 @@ pub struct WorktreeGitState {
     pub exists: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedWorktree {
+    pub path: PathBuf,
+    pub branch_created: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitWorktreeEntry {
+    path: PathBuf,
+    branch: Option<String>,
+    bare: bool,
+    locked: bool,
+    prunable: bool,
+}
+
 #[derive(Debug)]
 pub enum GitRepoError {
     EmptyRemoteUrl,
@@ -90,7 +109,7 @@ pub enum GitRepoError {
     InvalidBranchName {
         branch: String,
     },
-    BranchAlreadyExists {
+    BranchAlreadyCheckedOut {
         branch: String,
     },
     WorktreeDirty {
@@ -134,8 +153,11 @@ impl fmt::Display for GitRepoError {
             Self::InvalidBranchName { branch } => {
                 write!(formatter, "Invalid Git branch name: {branch}.")
             }
-            Self::BranchAlreadyExists { branch } => {
-                write!(formatter, "Branch '{branch}' already exists.")
+            Self::BranchAlreadyCheckedOut { branch } => {
+                write!(
+                    formatter,
+                    "Branch '{branch}' is already checked out in another worktree."
+                )
             }
             Self::WorktreeDirty { path } => write!(
                 formatter,
@@ -190,7 +212,7 @@ impl Error for GitRepoError {
             | Self::InvalidRemoteUrl
             | Self::EmptyBranchName
             | Self::InvalidBranchName { .. }
-            | Self::BranchAlreadyExists { .. }
+            | Self::BranchAlreadyCheckedOut { .. }
             | Self::WorktreeDirty { .. }
             | Self::WorktreeMissing { .. }
             | Self::UntrustedWorktreePath { .. }
@@ -361,13 +383,47 @@ pub fn clone_bare_repo(
     Ok(resolve_or_keep(bare_path))
 }
 
+pub fn read_default_branch(bare_repo: &Path) -> Result<String, GitRepoError> {
+    let symbolic = run_git_raw(GitOperation::SymbolicRef, GitNetwork::Offline, |cmd| {
+        cmd.arg("--git-dir")
+            .arg(bare_repo)
+            .args(["symbolic-ref", "--short", "HEAD"])
+    })?;
+    let head_branch = if symbolic.status.success() {
+        non_empty_trimmed_stdout(&symbolic.stdout)
+    } else {
+        None
+    };
+
+    if let Some(branch) = head_branch.as_deref()
+        && branch_exists(bare_repo, branch)?
+    {
+        return validate_branch_name(branch);
+    }
+
+    let local_branches = list_local_branch_names(bare_repo)?;
+    if let Some(preferred) = local_branches
+        .iter()
+        .find(|name| name.as_str() == DEFAULT_INITIAL_BRANCH)
+        .or_else(|| local_branches.iter().find(|name| name.as_str() == "master"))
+        .or_else(|| local_branches.first())
+    {
+        return validate_branch_name(preferred);
+    }
+
+    match head_branch.as_deref() {
+        Some(branch) => validate_branch_name(branch),
+        None => Ok(DEFAULT_INITIAL_BRANCH.to_owned()),
+    }
+}
+
 pub fn create_worktree(
     data_dir: &Path,
     bare_repo: &Path,
     project_id: &ProjectId,
     worktree_id: &WorktreeId,
     branch: &str,
-) -> Result<PathBuf, GitRepoError> {
+) -> Result<CreatedWorktree, GitRepoError> {
     validate_single_segment(project_id.as_str(), "project identifier")?;
     validate_single_segment(worktree_id.as_str(), "worktree identifier")?;
     let valid_branch = validate_branch_name(branch)?;
@@ -376,38 +432,86 @@ pub fn create_worktree(
     let project_worktrees_dir = prepare_private_subdir(&worktrees_root, project_id.as_str())?;
     let wt_path = project_worktrees_dir.join(worktree_id.as_str());
 
-    if branch_exists(bare_repo, &valid_branch)? {
-        return Err(GitRepoError::BranchAlreadyExists {
-            branch: valid_branch,
+    add_worktree_at_path(bare_repo, &wt_path, &valid_branch)
+}
+
+pub fn recreate_worktree(
+    data_dir: &Path,
+    bare_repo: &Path,
+    project_id: &ProjectId,
+    worktree_id: &WorktreeId,
+    expected_path: &Path,
+    branch: &str,
+) -> Result<CreatedWorktree, GitRepoError> {
+    validate_single_segment(project_id.as_str(), "project identifier")?;
+    validate_single_segment(worktree_id.as_str(), "worktree identifier")?;
+    let valid_branch = validate_branch_name(branch)?;
+
+    let worktrees_root = prepare_private_subdir(data_dir, WORKTREES_DIR_NAME)?;
+    let project_worktrees_dir = prepare_private_subdir(&worktrees_root, project_id.as_str())?;
+    let managed_path = resolve_or_keep(project_worktrees_dir.join(worktree_id.as_str()));
+    if resolve_or_keep(expected_path.to_path_buf()) != managed_path {
+        return Err(GitRepoError::UntrustedWorktreePath {
+            path: expected_path.to_path_buf(),
         });
     }
+    match fs::symlink_metadata(&managed_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) | Err(_) => {
+            return Err(GitRepoError::UntrustedWorktreePath { path: managed_path });
+        }
+    }
 
-    let has_head = has_head_commit(bare_repo)?;
-    let outcome = if has_head {
+    add_worktree_at_path(bare_repo, &managed_path, &valid_branch)
+}
+
+fn add_worktree_at_path(
+    bare_repo: &Path,
+    wt_path: &Path,
+    valid_branch: &str,
+) -> Result<CreatedWorktree, GitRepoError> {
+    prune_worktrees_best_effort(bare_repo);
+    let branch_existed = branch_exists(bare_repo, valid_branch)?;
+    let outcome = if branch_existed {
+        if is_branch_checked_out(bare_repo, valid_branch)? {
+            return Err(GitRepoError::BranchAlreadyCheckedOut {
+                branch: valid_branch.to_owned(),
+            });
+        }
         run_git_checked(GitOperation::WorktreeAdd, GitNetwork::Offline, |cmd| {
             cmd.arg("--git-dir")
                 .arg(bare_repo)
-                .args(["worktree", "add", "-b", &valid_branch, "--"])
-                .arg(&wt_path)
+                .args(["worktree", "add", "--"])
+                .arg(wt_path)
+                .arg(valid_branch)
+        })
+    } else if has_head_commit(bare_repo)? {
+        run_git_checked(GitOperation::WorktreeAdd, GitNetwork::Offline, |cmd| {
+            cmd.arg("--git-dir")
+                .arg(bare_repo)
+                .args(["worktree", "add", "-b", valid_branch, "--"])
+                .arg(wt_path)
                 .arg("HEAD")
         })
     } else {
         run_git_checked(GitOperation::WorktreeAdd, GitNetwork::Offline, |cmd| {
             cmd.arg("--git-dir")
                 .arg(bare_repo)
-                .args(["worktree", "add", "--orphan", "-b", &valid_branch, "--"])
-                .arg(&wt_path)
+                .args(["worktree", "add", "--orphan", "-b", valid_branch, "--"])
+                .arg(wt_path)
         })
     };
 
     if let Err(err) = outcome {
-        cleanup_dir_best_effort(&wt_path);
+        cleanup_dir_best_effort(wt_path);
         prune_worktrees_best_effort(bare_repo);
-        delete_branch_best_effort(bare_repo, &valid_branch);
         return Err(err);
     }
 
-    Ok(resolve_or_keep(wt_path))
+    Ok(CreatedWorktree {
+        path: resolve_or_keep(wt_path.to_path_buf()),
+        branch_created: !branch_existed,
+    })
 }
 
 pub fn inspect_worktree(
@@ -735,7 +839,7 @@ fn resolve_trusted_worktree_git_dir(
     Ok(canonical_candidate)
 }
 
-fn resolve_trusted_worktree_path(
+pub(crate) fn resolve_trusted_worktree_path(
     data_dir: &Path,
     project_id: &ProjectId,
     worktree_id: &WorktreeId,
@@ -812,6 +916,86 @@ fn branch_exists(bare_repo: &Path, branch: &str) -> Result<bool, GitRepoError> {
             .args(["show-ref", "--verify", "--quiet", &ref_name])
     })?;
     Ok(output.status.success())
+}
+
+fn list_local_branch_names(bare_repo: &Path) -> Result<Vec<String>, GitRepoError> {
+    let output = run_git_output_checked(GitOperation::ForEachRef, GitNetwork::Offline, |cmd| {
+        cmd.arg("--git-dir").arg(bare_repo).args([
+            "for-each-ref",
+            "--sort=refname",
+            "--format=%(refname:lstrip=2)",
+            "refs/heads",
+        ])
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn is_branch_checked_out(bare_repo: &Path, branch: &str) -> Result<bool, GitRepoError> {
+    let output = run_git_output_checked(GitOperation::WorktreeList, GitNetwork::Offline, |cmd| {
+        cmd.arg("--git-dir")
+            .arg(bare_repo)
+            .args(["worktree", "list", "--porcelain"])
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_worktree_list_porcelain(&stdout)
+        .into_iter()
+        .any(|entry| {
+            !entry.bare
+                && !entry.prunable
+                && entry.branch.as_deref() == Some(branch)
+                && (entry.path.exists() || entry.locked)
+        }))
+}
+
+fn parse_worktree_list_porcelain(output: &str) -> Vec<GitWorktreeEntry> {
+    let mut entries = Vec::new();
+    let mut current: Option<GitWorktreeEntry> = None;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            current = Some(GitWorktreeEntry {
+                path: PathBuf::from(path),
+                branch: None,
+                bare: false,
+                locked: false,
+                prunable: false,
+            });
+            continue;
+        }
+        let Some(entry) = current.as_mut() else {
+            continue;
+        };
+        if let Some(branch_ref) = line.strip_prefix("branch ") {
+            entry.branch = branch_ref.strip_prefix("refs/heads/").map(str::to_owned);
+        } else if line == "bare" {
+            entry.bare = true;
+        } else if line == "locked" || line.starts_with("locked ") {
+            entry.locked = true;
+        } else if line == "prunable" || line.starts_with("prunable ") {
+            entry.prunable = true;
+        }
+    }
+
+    if let Some(entry) = current {
+        entries.push(entry);
+    }
+    entries
 }
 
 fn has_head_commit(bare_repo: &Path) -> Result<bool, GitRepoError> {
@@ -927,13 +1111,5 @@ fn prune_worktrees_best_effort(bare_repo: &Path) {
     }
 }
 
-fn delete_branch_best_effort(bare_repo: &Path, branch: &str) {
-    if let Err(err) = delete_branch(bare_repo, branch) {
-        warn!(
-            repo = %bare_repo.display(),
-            branch,
-            %err,
-            "failed to delete git branch after cleanup"
-        );
-    }
-}
+#[cfg(test)]
+mod tests;

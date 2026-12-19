@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::error::Error;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use beamshift_core::project::ProjectId;
+use beamshift_core::worktree::WorktreeId;
+use uuid::Uuid;
+
+use super::{
+    GitRepoError, GitWorktreeEntry, create_worktree, init_bare_repo, inspect_worktree,
+    is_branch_checked_out, list_local_branch_names, parse_worktree_list_porcelain,
+    read_default_branch, recreate_worktree, remove_worktree,
+};
+
+#[derive(Debug)]
+enum GitRepoTestError {
+    Io(io::Error),
+    Git(GitRepoError),
+    CommandFailed(String),
+}
+
+impl fmt::Display for GitRepoTestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => err.fmt(formatter),
+            Self::Git(err) => err.fmt(formatter),
+            Self::CommandFailed(msg) => formatter.write_str(msg),
+        }
+    }
+}
+
+impl Error for GitRepoTestError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Git(err) => Some(err),
+            Self::CommandFailed(_) => None,
+        }
+    }
+}
+
+impl From<io::Error> for GitRepoTestError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<GitRepoError> for GitRepoTestError {
+    fn from(err: GitRepoError) -> Self {
+        Self::Git(err)
+    }
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Result<Self, io::Error> {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.path) {
+            eprintln!("failed to clean up temp dir {}: {err}", self.path.display());
+        }
+    }
+}
+
+fn run_git(git_dir: &Path, args: &[&str]) -> Result<String, GitRepoTestError> {
+    let output = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(GitRepoTestError::CommandFailed(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn run_git_status(git_dir: &Path, args: &[&str]) -> Result<(), GitRepoTestError> {
+    let output = run_git(git_dir, args)?;
+    drop(output);
+    Ok(())
+}
+
+#[test]
+fn parse_worktree_list_porcelain_handles_bare_active_detached_locked_and_prunable() {
+    let raw = "\
+worktree /srv/repos/p1.git
+bare
+
+worktree /srv/worktrees/p1/wt-main
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /srv/worktrees/p1/wt-detached
+HEAD 2222222222222222222222222222222222222222
+detached
+
+worktree /srv/worktrees/p1/wt-locked
+HEAD 4444444444444444444444444444444444444444
+branch refs/heads/locked-branch
+locked removable drive
+
+worktree /srv/worktrees/p1/wt-locked-bare
+HEAD 5555555555555555555555555555555555555555
+branch refs/heads/locked-plain
+locked
+
+worktree /srv/worktrees/p1/wt-gone
+HEAD 3333333333333333333333333333333333333333
+branch refs/heads/stale
+prunable gitdir file points to non-existent location
+";
+    let entries = parse_worktree_list_porcelain(raw);
+    assert_eq!(
+        entries,
+        vec![
+            GitWorktreeEntry {
+                path: PathBuf::from("/srv/repos/p1.git"),
+                branch: None,
+                bare: true,
+                locked: false,
+                prunable: false,
+            },
+            GitWorktreeEntry {
+                path: PathBuf::from("/srv/worktrees/p1/wt-main"),
+                branch: Some(String::from("main")),
+                bare: false,
+                locked: false,
+                prunable: false,
+            },
+            GitWorktreeEntry {
+                path: PathBuf::from("/srv/worktrees/p1/wt-detached"),
+                branch: None,
+                bare: false,
+                locked: false,
+                prunable: false,
+            },
+            GitWorktreeEntry {
+                path: PathBuf::from("/srv/worktrees/p1/wt-locked"),
+                branch: Some(String::from("locked-branch")),
+                bare: false,
+                locked: true,
+                prunable: false,
+            },
+            GitWorktreeEntry {
+                path: PathBuf::from("/srv/worktrees/p1/wt-locked-bare"),
+                branch: Some(String::from("locked-plain")),
+                bare: false,
+                locked: true,
+                prunable: false,
+            },
+            GitWorktreeEntry {
+                path: PathBuf::from("/srv/worktrees/p1/wt-gone"),
+                branch: Some(String::from("stale")),
+                bare: false,
+                locked: false,
+                prunable: true,
+            },
+        ]
+    );
+}
+
+#[test]
+fn create_worktree_attaches_existing_branch_rejects_checked_out_and_creates_new()
+-> Result<(), GitRepoTestError> {
+    let dir = TempDir::new("beamshift-git-repos")?;
+    let project_id = ProjectId::new("proj-1");
+    let bare = init_bare_repo(&dir.path, &project_id, "main")?;
+
+    let primary_id = WorktreeId::new("wt-primary");
+    let primary = create_worktree(&dir.path, &bare, &project_id, &primary_id, "main")?;
+    assert!(!primary.branch_created);
+    assert!(primary.path.is_dir());
+    let state = inspect_worktree(&bare, &primary_id, &primary.path);
+    assert_eq!(state.current_branch.as_deref(), Some("main"));
+    assert!(!state.dirty);
+    assert!(state.exists);
+
+    let duplicate = create_worktree(
+        &dir.path,
+        &bare,
+        &project_id,
+        &WorktreeId::new("wt-dup"),
+        "main",
+    );
+    assert!(matches!(
+        duplicate,
+        Err(GitRepoError::BranchAlreadyCheckedOut { ref branch }) if branch == "main"
+    ));
+
+    let feature_id = WorktreeId::new("wt-feature");
+    let feature = create_worktree(&dir.path, &bare, &project_id, &feature_id, "feat/login")?;
+    assert!(feature.branch_created);
+    assert!(feature.path.is_dir());
+    let feature_state = inspect_worktree(&bare, &feature_id, &feature.path);
+    assert_eq!(feature_state.current_branch.as_deref(), Some("feat/login"));
+
+    remove_worktree(
+        &dir.path,
+        &bare,
+        &project_id,
+        &feature_id,
+        &feature.path,
+        false,
+    )?;
+
+    let reattach_id = WorktreeId::new("wt-feature-reattach");
+    let reattached = create_worktree(&dir.path, &bare, &project_id, &reattach_id, "feat/login")?;
+    assert!(!reattached.branch_created);
+    assert_eq!(
+        inspect_worktree(&bare, &reattach_id, &reattached.path)
+            .current_branch
+            .as_deref(),
+        Some("feat/login")
+    );
+    Ok(())
+}
+
+#[test]
+fn locked_worktree_with_missing_dir_reports_branch_checked_out() -> Result<(), GitRepoTestError> {
+    let dir = TempDir::new("beamshift-git-locked")?;
+    let project_id = ProjectId::new("proj-locked");
+    let bare = init_bare_repo(&dir.path, &project_id, "main")?;
+
+    let wt_id = WorktreeId::new("wt-locked");
+    let created = create_worktree(&dir.path, &bare, &project_id, &wt_id, "feat/locked")?;
+    let wt_path_str = created.path.to_string_lossy().into_owned();
+    run_git_status(&bare, &["worktree", "lock", &wt_path_str])?;
+    fs::remove_dir_all(&created.path)?;
+    assert!(!created.path.exists());
+
+    assert!(is_branch_checked_out(&bare, "feat/locked")?);
+    let duplicate = create_worktree(
+        &dir.path,
+        &bare,
+        &project_id,
+        &WorktreeId::new("wt-other"),
+        "feat/locked",
+    );
+    assert!(matches!(
+        duplicate,
+        Err(GitRepoError::BranchAlreadyCheckedOut { ref branch }) if branch == "feat/locked"
+    ));
+    Ok(())
+}
+
+#[test]
+fn create_worktree_and_read_default_branch_handle_empty_unborn_and_detached_repos()
+-> Result<(), GitRepoTestError> {
+    let dir = TempDir::new("beamshift-git-empty")?;
+    let empty_bare = dir.path.join("repos").join("empty.git");
+    fs::create_dir_all(&empty_bare)?;
+    run_git_status(&empty_bare, &["init", "--bare", "--initial-branch=trunk"])?;
+    assert_eq!(read_default_branch(&empty_bare)?, "trunk");
+
+    let project_id = ProjectId::new("empty");
+    let wt_id = WorktreeId::new("wt-orphan");
+    let created = create_worktree(&dir.path, &empty_bare, &project_id, &wt_id, "trunk")?;
+    assert!(created.branch_created);
+    assert!(created.path.is_dir());
+    let state = inspect_worktree(&empty_bare, &wt_id, &created.path);
+    assert_eq!(state.current_branch.as_deref(), Some("trunk"));
+    assert!(!state.dirty);
+
+    let seeded_id = ProjectId::new("seeded");
+    let seeded_bare = init_bare_repo(&dir.path, &seeded_id, "develop")?;
+    assert_eq!(read_default_branch(&seeded_bare)?, "develop");
+
+    let head_oid = run_git(&seeded_bare, &["rev-parse", "HEAD"])?;
+    fs::write(seeded_bare.join("HEAD"), format!("{head_oid}\n"))?;
+    assert_eq!(read_default_branch(&seeded_bare)?, "develop");
+
+    let bare_no_branches = dir.path.join("repos").join("detached-empty.git");
+    fs::create_dir_all(&bare_no_branches)?;
+    run_git_status(&bare_no_branches, &["init", "--bare"])?;
+    fs::write(
+        bare_no_branches.join("HEAD"),
+        "0000000000000000000000000000000000000000\n",
+    )?;
+    assert_eq!(read_default_branch(&bare_no_branches)?, "main");
+    Ok(())
+}
+
+#[test]
+fn read_default_branch_prefers_existing_local_branches_over_unborn_head()
+-> Result<(), GitRepoTestError> {
+    let dir = TempDir::new("beamshift-git-unborn-head")?;
+    let project_id = ProjectId::new("unborn-head");
+    let bare = init_bare_repo(&dir.path, &project_id, "develop")?;
+    let commit_oid = run_git(&bare, &["rev-parse", "refs/heads/develop"])?;
+
+    run_git_status(&bare, &["update-ref", "refs/heads/release", &commit_oid])?;
+    run_git_status(&bare, &["symbolic-ref", "HEAD", "refs/heads/unborn"])?;
+    assert_eq!(read_default_branch(&bare)?, "develop");
+
+    run_git_status(&bare, &["update-ref", "refs/heads/master", &commit_oid])?;
+    assert_eq!(read_default_branch(&bare)?, "master");
+
+    run_git_status(&bare, &["update-ref", "refs/heads/main", &commit_oid])?;
+    assert_eq!(read_default_branch(&bare)?, "main");
+    Ok(())
+}
+
+#[test]
+fn list_local_branch_names_ignores_colliding_tag_names() -> Result<(), GitRepoTestError> {
+    let dir = TempDir::new("beamshift-git-tag-collision")?;
+    let project_id = ProjectId::new("tag-collision");
+    let bare = init_bare_repo(&dir.path, &project_id, "release")?;
+    let commit_oid = run_git(&bare, &["rev-parse", "refs/heads/release"])?;
+    run_git_status(&bare, &["update-ref", "refs/tags/release", &commit_oid])?;
+
+    let branches = list_local_branch_names(&bare)?;
+    assert_eq!(branches, vec![String::from("release")]);
+    Ok(())
+}
+
+#[test]
+fn recreate_worktree_heals_missing_directory_and_rejects_untrusted_path()
+-> Result<(), GitRepoTestError> {
+    let dir = TempDir::new("beamshift-git-recreate")?;
+    let project_id = ProjectId::new("proj-recreate");
+    let bare = init_bare_repo(&dir.path, &project_id, "main")?;
+    let wt_id = WorktreeId::new("wt-primary");
+
+    let created = create_worktree(&dir.path, &bare, &project_id, &wt_id, "main")?;
+    fs::remove_dir_all(&created.path)?;
+    assert!(!created.path.exists());
+
+    let untrusted = recreate_worktree(
+        &dir.path,
+        &bare,
+        &project_id,
+        &wt_id,
+        &dir.path.join("outside"),
+        "main",
+    );
+    assert!(matches!(
+        untrusted,
+        Err(GitRepoError::UntrustedWorktreePath { .. })
+    ));
+
+    let healed = recreate_worktree(&dir.path, &bare, &project_id, &wt_id, &created.path, "main")?;
+    assert_eq!(healed.path, created.path);
+    assert!(healed.path.is_dir());
+    let state = inspect_worktree(&bare, &wt_id, &healed.path);
+    assert!(state.exists);
+    assert_eq!(state.current_branch.as_deref(), Some("main"));
+    Ok(())
+}

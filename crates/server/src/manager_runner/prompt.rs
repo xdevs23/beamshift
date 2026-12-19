@@ -11,6 +11,7 @@ use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::project::{Project, ProjectSourceKind};
 use beamshift_core::schedule::{DEFAULT_VM_TIMEZONE, MIN_RECURRING_INTERVAL_SECS, ScheduleId};
 use beamshift_core::subagent::{SubagentId, SubagentStatus};
+use beamshift_core::worktree::ProjectWorktree;
 use beamshift_ledger::agency::Agency;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -20,7 +21,7 @@ use crate::harness_policy::HarnessPolicy;
 use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
 use crate::manager_catalog::{ConversationConfig, effort_to_wire, resolve_config};
 use crate::manager_records::{active_conversation_config, latest_conversation_config_for_harness};
-use crate::manager_vm::MANAGER_PROJECT_MOUNT_PATH;
+use crate::manager_vm::{MANAGER_PROJECT_MOUNT_PATH, ProjectMountDir};
 
 use super::TurnContext;
 use super::error::ManagerRunnerError;
@@ -213,26 +214,63 @@ pub(super) fn resolve_project_git_dir(project: &Project) -> Option<PathBuf> {
     dot_git.is_dir().then_some(dot_git)
 }
 
-pub(super) fn resolve_project_dir(project: &Project) -> Option<PathBuf> {
-    if project.source_kind != ProjectSourceKind::Local || project.root_path.trim().is_empty() {
-        return None;
+pub(super) fn resolve_project_dir(
+    project: &Project,
+    primary_worktree: Option<&ProjectWorktree>,
+) -> Option<ProjectMountDir> {
+    match project.source_kind {
+        ProjectSourceKind::Local => {
+            if project.root_path.trim().is_empty() {
+                return None;
+            }
+            Some(ProjectMountDir::Local(PathBuf::from(&project.root_path)))
+        }
+        ProjectSourceKind::ManagedGit => {
+            let worktree = primary_worktree?;
+            if !worktree.is_primary
+                || worktree.project_id != project.id
+                || worktree.path.trim().is_empty()
+            {
+                return None;
+            }
+            let path = PathBuf::from(&worktree.path);
+            path.is_dir().then(|| ProjectMountDir::ManagedWorktree {
+                worktree_id: worktree.id.clone(),
+                path,
+            })
+        }
     }
-    Some(PathBuf::from(&project.root_path))
 }
 
 pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -> String {
     let mut prompt = format!(
         "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. Classify tasks and subtasks with `task_type` (`bug`, `feature`, `todo`, `chore`, `research`; defaults to `todo`) when creating or refining work. You may mark subtasks done after review, but neither you nor other agents can move tasks out of `recorded` (e.g., `recorded` -> `ready`) or back into `recorded`: only the user promotes `recorded` tasks to `ready`, shelves tasks into `recorded`, or confirms top-level tasks `done`. Your working directory is scoped exclusively to this single conversation and is not visible to other Project Manager chats or coding agents; persist any design or technical draft, spec, or note meant to be shared across chats, with coding agents, or with the user on the board via task descriptions, comments, or `board_attach_draft`, never by referencing a local workspace file path alone. Use `board_list_drafts` and `board_get_draft` to discover and read existing board drafts. When creating or refining tasks from user feedback, attach exact verbatim user quotes with `board_add_snippet` (and remove outdated or mistaken quotes with `board_delete_snippet`). When board notifications are enabled for this conversation, project board updates (comments, task changes, requests, and drafts) arrive automatically; you can also call board_get_changes with after_cursor to poll incremental changes. You can also schedule future wakes for this conversation with schedule_create, schedule_list, schedule_update, and schedule_cancel (cron expressions default to {DEFAULT_VM_TIMEZONE} matching the VM, recurring intervals require at least {MIN_RECURRING_INTERVAL_SECS} seconds, and due schedules wake this conversation automatically). To delegate parallel research, analysis, or drafting work, use the Beamshift subagent MCP tools (`subagent_list_models`, `subagent_spawn`, `subagent_send_message`, `subagent_stop`, `subagent_list`, and `subagent_get_result`) rather than built-in CLI subagents; after spawning subagents, end your turn instead of polling and Beamshift will wake this conversation automatically when subagent results arrive. Do not run host commands.",
     );
-    if has_project_dir {
-        prompt.push_str(" A read-only view of the project's local working tree is mounted at ");
-        prompt.push_str(MANAGER_PROJECT_MOUNT_PATH);
-        prompt.push_str("; inspect source files there read-only.");
-    }
-    if has_git_repo {
-        prompt.push_str(
-            " A read-only Git mirror of the project repository is mounted at /repo.git; inspect code or history with read-only git commands against it.",
-        );
+    match (has_git_repo, has_project_dir) {
+        (true, true) => {
+            prompt.push_str(
+                " A read-only checkout of the project's primary default-branch worktree is mounted at ",
+            );
+            prompt.push_str(MANAGER_PROJECT_MOUNT_PATH);
+            prompt.push_str(
+                "; browse and read source files directly there. A read-only Git repository is mounted at /repo.git; run read-only git commands against /repo.git rather than ",
+            );
+            prompt.push_str(MANAGER_PROJECT_MOUNT_PATH);
+            prompt.push_str(" because ");
+            prompt.push_str(MANAGER_PROJECT_MOUNT_PATH);
+            prompt.push_str("/.git references a host path that is unavailable inside the VM.");
+        }
+        (false, true) => {
+            prompt.push_str(" A read-only view of the project's local working tree is mounted at ");
+            prompt.push_str(MANAGER_PROJECT_MOUNT_PATH);
+            prompt.push_str("; inspect source files there read-only.");
+        }
+        (true, false) => {
+            prompt.push_str(
+                " A read-only Git mirror of the project repository is mounted at /repo.git; inspect code or history with read-only git commands against it.",
+            );
+        }
+        (false, false) => {}
     }
     prompt
 }
@@ -715,6 +753,7 @@ mod tests {
     use beamshift_confined_fs::resolve_existing_path;
     use beamshift_contracts::{HarnessId, InvalidHarnessId};
     use beamshift_core::project::{Project, ProjectId, ProjectSourceKind};
+    use beamshift_core::worktree::{ProjectWorktree, WorktreeId};
     use beamshift_harness::HarnessLayerError;
     use uuid::Uuid;
 
@@ -722,7 +761,7 @@ mod tests {
     use super::{manager_system_prompt, resolve_project_dir};
     use crate::fs_browse::{FsBrowseError, validate_project_directory};
     use crate::harness_policy::test_support::test_harness_policy;
-    use crate::manager_vm::validate_project_mount_dir;
+    use crate::manager_vm::{ProjectMountDir, validate_project_mount, validate_project_mount_dir};
 
     #[derive(Debug)]
     enum PromptTestError {
@@ -856,18 +895,26 @@ mod tests {
         let git_only = manager_system_prompt(true, false);
         assert!(!git_only.contains("/project"));
         assert!(git_only.contains("/repo.git"));
+        assert!(!git_only.contains("primary default-branch worktree"));
         assert!(!git_only.contains("/home/"));
         assert!(!git_only.contains("/tmp/"));
 
         let project_only = manager_system_prompt(false, true);
         assert!(project_only.contains("/project"));
+        assert!(project_only.contains("local working tree"));
         assert!(!project_only.contains("/repo.git"));
         assert!(!project_only.contains("/home/"));
         assert!(!project_only.contains("/tmp/"));
 
         let both = manager_system_prompt(true, true);
         assert!(both.contains("/project"));
+        assert!(
+            both.contains("read-only checkout of the project's primary default-branch worktree")
+        );
         assert!(both.contains("/repo.git"));
+        assert!(both.contains("run read-only git commands against /repo.git"));
+        assert!(both.contains("/project/.git"));
+        assert!(!both.contains("local working tree"));
         assert!(!both.contains("/home/"));
         assert!(!both.contains("/tmp/"));
     }
@@ -884,14 +931,67 @@ mod tests {
 
         let expected_sibling = resolve_existing_path(&sibling_project)?;
         assert_eq!(
-            resolve_project_dir(&local_project(&sibling_project.to_string_lossy())),
-            Some(sibling_project.clone())
+            resolve_project_dir(&local_project(&sibling_project.to_string_lossy()), None),
+            Some(ProjectMountDir::Local(sibling_project.clone()))
         );
-        assert_eq!(resolve_project_dir(&local_project("   ")), None);
+        assert_eq!(resolve_project_dir(&local_project("   "), None), None);
 
         let mut managed = local_project(&sibling_project.to_string_lossy());
         managed.source_kind = ProjectSourceKind::ManagedGit;
-        assert_eq!(resolve_project_dir(&managed), None);
+        assert_eq!(resolve_project_dir(&managed, None), None);
+
+        let managed_wt_id = WorktreeId::new("wt-primary");
+        let managed_wt_dir = data_dir
+            .join("worktrees")
+            .join(managed.id.as_str())
+            .join(managed_wt_id.as_str());
+        fs::create_dir_all(&managed_wt_dir)?;
+        let expected_managed_wt = resolve_existing_path(&managed_wt_dir)?;
+        let primary_wt = ProjectWorktree {
+            id: managed_wt_id.clone(),
+            project_id: managed.id.clone(),
+            name: String::from("main"),
+            branch: Some(String::from("main")),
+            path: managed_wt_dir.to_string_lossy().into_owned(),
+            is_primary: true,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let resolved_managed = resolve_project_dir(&managed, Some(&primary_wt));
+        assert_eq!(
+            resolved_managed,
+            Some(ProjectMountDir::ManagedWorktree {
+                worktree_id: managed_wt_id.clone(),
+                path: managed_wt_dir.clone(),
+            })
+        );
+        assert_eq!(
+            resolved_managed
+                .as_ref()
+                .and_then(|dir| validate_project_mount(dir, &managed.id, &data_dir)),
+            Some(expected_managed_wt)
+        );
+
+        let escaped_managed = ProjectMountDir::ManagedWorktree {
+            worktree_id: managed_wt_id,
+            path: sessions_dir.clone(),
+        };
+        assert_eq!(
+            validate_project_mount(&escaped_managed, &managed.id, &data_dir),
+            None
+        );
+
+        let mut non_primary_wt = primary_wt.clone();
+        non_primary_wt.is_primary = false;
+        assert_eq!(resolve_project_dir(&managed, Some(&non_primary_wt)), None);
+
+        let mut missing_wt = primary_wt;
+        missing_wt.path = data_dir
+            .join("worktrees")
+            .join("missing")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(resolve_project_dir(&managed, Some(&missing_wt)), None);
 
         assert_eq!(
             validate_project_mount_dir(&sibling_project, &data_dir),

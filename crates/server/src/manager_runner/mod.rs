@@ -31,7 +31,8 @@ use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::{
     HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, TurnId,
 };
-use beamshift_core::project::ProjectStore;
+use beamshift_core::project::{ProjectSourceKind, ProjectStore};
+use beamshift_core::worktree::WorktreeStore;
 use beamshift_ledger::agency::{
     SessionActor, SessionError, WorkRequest, interrupted_recovery_batch, ratchet, turn_error_batch,
     unresolved_tool_error_batch, unresumed_interrupt,
@@ -50,7 +51,9 @@ use crate::bus::ChangeHub;
 use crate::clock::current_unix_millis;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::filter_allowed_models;
-use crate::manager_vm::{BootStatusSink, ManagerVmLease, ManagerVmLeaseError, ManagerVmPool};
+use crate::manager_vm::{
+    BootStatusSink, ManagerVmLease, ManagerVmLeaseError, ManagerVmPool, ProjectMountDir,
+};
 
 use error::ManagerRunnerError;
 use events::CANCELLED_TOOL_ERROR;
@@ -99,7 +102,7 @@ struct TurnContext {
     conversation: Conversation,
     blocks: Vec<Block>,
     git_dir: Option<PathBuf>,
-    project_dir: Option<PathBuf>,
+    project_dir: Option<ProjectMountDir>,
     existing_session: Option<ManagerSessionRecord>,
     parent_session: Option<ManagerSessionRecord>,
     parent_last_block_id: Option<BlockId>,
@@ -973,7 +976,7 @@ impl ManagerRunner {
                 conv_id,
                 &ctx.conversation.project_id,
                 ctx.git_dir.as_deref(),
-                ctx.project_dir.as_deref(),
+                ctx.project_dir.as_ref(),
                 turn_cancel,
                 Some(status_sink),
             )
@@ -1306,8 +1309,15 @@ impl ManagerRunner {
                 .list_catalog_models()
                 .map_err(|source| ManagerRunnerError::LoadCatalog { source })?;
             let models = filter_allowed_models(&harnesses, raw_models, &allowed_harnesses);
+            let primary_worktree = if project.source_kind == ProjectSourceKind::ManagedGit {
+                store
+                    .get_primary_worktree(&project.id)
+                    .map_err(|source| ManagerRunnerError::LoadPrimaryWorktree { source })?
+            } else {
+                None
+            };
             let git_dir = resolve_project_git_dir(&project);
-            let project_dir = resolve_project_dir(&project);
+            let project_dir = resolve_project_dir(&project, primary_worktree.as_ref());
             Ok(Some(TurnContext {
                 conversation,
                 blocks,

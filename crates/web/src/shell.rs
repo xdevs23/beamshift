@@ -65,12 +65,14 @@ pub enum OpenTabAction {
         label: String,
         worktree_id: Option<String>,
         branch: Option<String>,
+        create_worktree: bool,
     },
     Local {
         project_id: String,
         label: String,
         worktree_id: Option<String>,
         branch: Option<String>,
+        create_worktree: bool,
     },
 }
 
@@ -1303,6 +1305,7 @@ fn VmPickerPopover(
                         label: shell_label(),
                         worktree_id: None,
                         branch: None,
+                        create_worktree: false,
                     });
                 }
             >
@@ -1382,6 +1385,7 @@ fn VmCatalogGroups(
                                             label: label.clone(),
                                             worktree_id: None,
                                             branch: None,
+                                            create_worktree: false,
                                         };
                                         consent_ctx.request_unlock(
                                             locked.clone(),
@@ -1429,6 +1433,7 @@ fn VmCatalogGroups(
                                             label: label.clone(),
                                             worktree_id: None,
                                             branch: None,
+                                            create_worktree: false,
                                         });
                                     }
                                 >

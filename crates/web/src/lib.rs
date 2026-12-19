@@ -55,6 +55,7 @@ mod session_actions;
 mod sessions;
 mod shell;
 mod socket;
+mod spinner;
 mod staged_attachments;
 mod staged_attachments_ui;
 mod stages;

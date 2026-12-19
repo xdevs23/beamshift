@@ -991,3 +991,49 @@ body[data-dragging-project] * {
   scrollbar-width: thin;
   scrollbar-color: var(--dock-border-strong) transparent;
 }
+
+@property --spinner-cutout-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@keyframes spinner-cutout-sweep {
+  from {
+    --spinner-cutout-angle: 0deg;
+  }
+  to {
+    --spinner-cutout-angle: 360deg;
+  }
+}
+
+@layer components {
+  .css-spinner {
+    display: inline-block;
+    width: 14px;
+    height: 14px;
+    flex: none;
+    border-radius: 9999px;
+    border: 1.5px solid currentColor;
+    box-sizing: border-box;
+    pointer-events: none;
+    -webkit-mask-image: conic-gradient(
+      from var(--spinner-cutout-angle),
+      transparent 0deg 86deg,
+      #000 90deg 356deg,
+      transparent 360deg
+    );
+    mask-image: conic-gradient(
+      from var(--spinner-cutout-angle),
+      transparent 0deg 86deg,
+      #000 90deg 356deg,
+      transparent 360deg
+    );
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .css-spinner {
+      animation: spinner-cutout-sweep var(--spinner-duration, 0.85s) linear infinite;
+    }
+  }
+}

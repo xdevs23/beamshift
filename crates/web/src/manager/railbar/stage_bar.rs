@@ -8,8 +8,8 @@ use wasm_bindgen::JsCast;
 use web_sys::{HtmlInputElement, KeyboardEvent, MouseEvent};
 
 use crate::icons::{
-    IconBell, IconBellOff, IconCheck, IconChevronDown, IconClose, IconGitFork, IconLoaderCircle,
-    IconMessageSquare, IconPencil, IconSparkles,
+    IconBell, IconBellOff, IconCheck, IconChevronDown, IconClose, IconGitFork, IconMessageSquare,
+    IconPencil, IconSparkles,
 };
 use crate::manager::composer::ComposerPopover;
 use crate::manager::owning_vm::{OwningVmControl, OwningVmControlCtx, close_siblings_for_stop_vm};
@@ -20,6 +20,7 @@ use crate::manager::railbar::{
     RailbarCtx, RailbarState, focus_and_select_input, focus_html_element, hidden_ids_for_project,
 };
 use crate::manager::schedules::SchedulesControl;
+use crate::spinner::Spinner;
 
 #[component]
 pub(in crate::manager) fn StageUtilityBar(
@@ -415,7 +416,7 @@ fn RegenerateTitleButton(
                     when=move || is_regenerating.get()
                     fallback=|| view! { <IconSparkles class="!w-3.5 !h-3.5" /> }
                 >
-                    <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" />
+                    <Spinner class="!w-3.5 !h-3.5" />
                 </Show>
             </button>
         </Show>
@@ -489,7 +490,7 @@ fn BoardNotificationsToggle(
             >
                 {move || {
                     if is_toggling.get() {
-                        view! { <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" /> }.into_any()
+                        view! { <Spinner class="!w-3.5 !h-3.5" /> }.into_any()
                     } else if is_enabled.get() {
                         view! { <IconBell class="!w-3.5 !h-3.5" /> }.into_any()
                     } else {

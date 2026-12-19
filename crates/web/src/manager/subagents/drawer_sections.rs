@@ -16,11 +16,12 @@ use crate::clipboard::write_text_to_clipboard;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconArrowLeft, IconBot, IconCheck, IconChevronRight, IconCircleCheck,
-    IconClose, IconCopy, IconFolder, IconLoaderCircle,
+    IconClose, IconCopy, IconFolder,
 };
 use crate::manager::COPY_FEEDBACK_MS;
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
 use crate::markdown::{MarkdownFileScope, render_markdown};
+use crate::spinner::Spinner;
 use crate::styles::ICON_BTN;
 
 use super::card::{CompactSubagentCard, SubagentStopButton};
@@ -376,7 +377,7 @@ pub(super) fn DrawerTranscriptSection(
                 when=move || !(loading.get() && detail.with(Option::is_none))
                 fallback=|| view! {
                     <div class="py-8 flex items-center justify-center gap-2 text-[13px] text-text-muted">
-                        <IconLoaderCircle class="!w-4 !h-4 motion-safe:animate-spin" />
+                        <Spinner class="!w-4 !h-4" />
                         <span>"Loading subagent transcript\u{2026}"</span>
                     </div>
                 }

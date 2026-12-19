@@ -7,10 +7,11 @@ use leptos::html::{Button, Div};
 use leptos::prelude::*;
 use web_sys::{HtmlElement, Node};
 
-use crate::icons::{IconAlertCircle, IconClose, IconLoaderCircle, IconStop};
+use crate::icons::{IconAlertCircle, IconClose, IconStop};
 use crate::manager::composer::{ComposerActivity, ComposerPopover};
 use crate::manager::pickers::attach_window_escape;
 use crate::manager::railbar::{focus_composer_input, focus_html_element};
+use crate::spinner::Spinner;
 use crate::styles::POP_SHEET;
 
 #[derive(Clone, Copy)]
@@ -370,8 +371,7 @@ fn OwningVmTriggerButton(
         >
             {move || {
                 if button_state.get().is_stopping() {
-                    view! { <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin flex-none" /> }
-                        .into_any()
+                    view! { <Spinner class="!w-3.5 !h-3.5 flex-none" /> }.into_any()
                 } else {
                     view! { <IconStop class="!w-3 !h-3 fill-current flex-none" /> }.into_any()
                 }
@@ -490,8 +490,7 @@ fn StopVmConfirmPopover(
                 >
                     {move || {
                         if button_state.get().is_stopping() {
-                            view! { <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin flex-none" /> }
-                                .into_any()
+                            view! { <Spinner class="!w-3.5 !h-3.5 flex-none" /> }.into_any()
                         } else {
                             view! { <IconStop class="!w-3 !h-3 fill-current flex-none" /> }
                                 .into_any()

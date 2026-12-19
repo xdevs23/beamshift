@@ -8,9 +8,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlInputElement, KeyboardEvent, MouseEvent};
 
-use crate::icons::{
-    IconArrowUpRight, IconCheck, IconClose, IconLoaderCircle, IconPencil, IconTrash,
-};
+use crate::icons::{IconArrowUpRight, IconCheck, IconClose, IconPencil, IconTrash};
 use crate::manager::railbar::delete_flow::RailbarDeleteController;
 use crate::manager::railbar::rename_flow::{
     RailbarRenameController, RenameCommit, RenameSurface, format_title_rejection,
@@ -20,6 +18,7 @@ use crate::manager::railbar::tree::{
     conversation_title, format_chat_age,
 };
 use crate::manager::railbar::{focus_and_select_input, focus_html_element};
+use crate::spinner::Spinner;
 
 #[derive(Clone, Copy)]
 pub(super) struct ChatListProps {
@@ -410,7 +409,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                         }
                                     >
                                         <span class="inline-flex text-live" aria-label="Running">
-                                            <IconLoaderCircle class="!w-[13px] !h-[13px] animate-spin" />
+                                            <Spinner class="!w-[13px] !h-[13px]" />
                                         </span>
                                     </Show>
                                 </span>
@@ -443,7 +442,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                                 when=move || is_saving_rename.get()
                                                 fallback=|| view! { <IconPencil class="!w-[13px] !h-[13px]" /> }
                                             >
-                                                <IconLoaderCircle class="!w-[13px] !h-[13px] animate-spin" />
+                                                <Spinner class="!w-[13px] !h-[13px]" />
                                             </Show>
                                         </button>
                                         <button
@@ -465,7 +464,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                                 when=move || is_transferring.get()
                                                 fallback=|| view! { <IconArrowUpRight class="!w-[13px] !h-[13px]" /> }
                                             >
-                                                <IconLoaderCircle class="!w-[13px] !h-[13px] animate-spin" />
+                                                <Spinner class="!w-[13px] !h-[13px]" />
                                             </Show>
                                         </button>
                                         <button

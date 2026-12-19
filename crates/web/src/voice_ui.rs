@@ -2,9 +2,8 @@
 
 use leptos::prelude::*;
 
-use crate::icons::{
-    IconAlertCircle, IconArrowDownToLine, IconDownload, IconLoaderCircle, IconMic, IconStop,
-};
+use crate::icons::{IconAlertCircle, IconArrowDownToLine, IconDownload, IconMic, IconStop};
+use crate::spinner::Spinner;
 use crate::styles::{
     BTN, BTN_PRIMARY, COMPANION_DESKTOP_BASE, COMPANION_DESKTOP_BUSY, COMPANION_DESKTOP_IDLE,
     COMPANION_FOCUS, COMPANION_MOBILE_BASE, COMPANION_MOBILE_GLASS, COMPANION_MOTION, ISLAND,
@@ -176,7 +175,7 @@ fn IslandContent(
             }
         }
         IslandLook::Busy => view! {
-            <IconLoaderCircle class="!w-3.5 !h-3.5 motion-safe:animate-[spin_2.4s_linear_infinite]" />
+            <Spinner class="!w-3.5 !h-3.5 [--spinner-duration:2.4s]" />
             <span>{move || voice.phase.with(busy_label)}</span>
         }
         .into_any(),

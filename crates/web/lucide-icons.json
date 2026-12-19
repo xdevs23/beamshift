@@ -47,7 +47,6 @@
     {"component": "IconCornerUpLeft", "lucide_name": "corner-up-left"},
     {"component": "IconDownload", "lucide_name": "download"},
     {"component": "IconArrowDownToLine", "lucide_name": "arrow-down-to-line"},
-    {"component": "IconLoaderCircle", "lucide_name": "loader-circle"},
     {"component": "IconStar", "lucide_name": "star"},
     {"component": "IconLayers", "lucide_name": "layers"},
     {"component": "IconSlidersHorizontal", "lucide_name": "sliders-horizontal"},

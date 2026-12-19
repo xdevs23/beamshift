@@ -19,10 +19,9 @@ use super::{
     send_pasted_text, warn_terminal_failure, widen_to_whole_glyphs,
 };
 use crate::clipboard;
-use crate::icons::{
-    IconCheck, IconClipboardPaste, IconClose, IconCopy, IconLink, IconLoaderCircle,
-};
+use crate::icons::{IconCheck, IconClipboardPaste, IconClose, IconCopy, IconLink};
 use crate::links::LinkTarget;
+use crate::spinner::Spinner;
 use crate::styles::POP_SHEET;
 
 // Product choice: the visible teardrop of a selection handle.
@@ -657,10 +656,7 @@ fn SelectionActionBar(
                 >
                     {move || match link_copy.state() {
                         LinkCopyState::Idle => view! { <IconLink /> }.into_any(),
-                        LinkCopyState::Loading => {
-                            view! { <IconLoaderCircle class="motion-safe:animate-spin" /> }
-                                .into_any()
-                        }
+                        LinkCopyState::Loading => view! { <Spinner class="!w-4 !h-4" /> }.into_any(),
                         LinkCopyState::Copied => view! { <IconCheck /> }.into_any(),
                     }}
                 </button>

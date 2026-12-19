@@ -15,8 +15,9 @@ use web_sys::{
 };
 
 use crate::clipboard;
-use crate::icons::{IconCheck, IconClipboardPaste, IconCopy, IconLink, IconLoaderCircle};
+use crate::icons::{IconCheck, IconClipboardPaste, IconCopy, IconLink};
 use crate::links::{LinkHit, LinkTarget};
+use crate::spinner::Spinner;
 use crate::styles::POP_SHEET;
 
 use super::link_copy::{
@@ -331,7 +332,7 @@ fn LinkContextMenuSurface(
                         }
                         .into_any(),
                         LinkCopyState::Loading => view! {
-                            <IconLoaderCircle class="motion-safe:animate-spin" />
+                            <Spinner class="!w-4 !h-4" />
                             <span>"Minting..."</span>
                         }
                         .into_any(),

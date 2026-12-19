@@ -10,8 +10,8 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api;
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::icons::{
-    IconChevronRight, IconClock, IconClose, IconGitBranch, IconLoaderCircle, IconLock, IconPlus,
-    IconTerminal, IconTrash,
+    IconChevronRight, IconClock, IconClose, IconGitBranch, IconLock, IconPlus, IconTerminal,
+    IconTrash,
 };
 use crate::project_display::{
     find_tab_worktree, find_worktree_for_path, format_worktree_count, host_shell_label,
@@ -19,6 +19,7 @@ use crate::project_display::{
 };
 use crate::sessions::{format_relative_age, use_minute_clock};
 use crate::shell::OpenTabAction;
+use crate::spinner::Spinner;
 use crate::styles::{
     BTN, BTN_DANGER, FIELD, POP_SHEET, SEGMENT_GROUP, SEGMENT_OPTION, STAGE_CARD, STAGE_ICON_BOX,
 };
@@ -375,7 +376,7 @@ fn NewWorktreePane(
                         disabled=move || creating_wt.get()
                     >
                         {move || if creating_wt.get() {
-                            view! { <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" /> }.into_any()
+                            view! { <Spinner class="!w-3.5 !h-3.5" /> }.into_any()
                         } else {
                             view! { <IconPlus class="!w-3.5 !h-3.5" /> }.into_any()
                         }}

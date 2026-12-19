@@ -6,11 +6,12 @@ use wasm_bindgen_futures::spawn_local;
 
 use super::{BrowserState, DeleteConfirmState, DialogBodyKind, ProjectDeleteControls};
 use crate::api;
-use crate::icons::{IconDownload, IconFolder, IconGitBranch, IconLoaderCircle};
+use crate::icons::{IconDownload, IconFolder, IconGitBranch};
 use crate::project_create_fields::{
     CreateSourceMode, ProjectCreateDraft, project_field_class, project_mono_field_class,
 };
 use crate::project_display::remote_repo_slug;
+use crate::spinner::Spinner;
 use crate::styles::{BTN, BTN_PRIMARY, SEGMENT_GROUP, SEGMENT_OPTION};
 
 #[component]
@@ -275,7 +276,7 @@ fn CloneGitFooter(st: BrowserState, on_close: Callback<()>) -> impl IntoView {
                 }
             >
                 <Show when=move || st.submitting.get()>
-                    <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" />
+                    <Spinner class="!w-3.5 !h-3.5" />
                 </Show>
                 <span>{move || if st.submitting.get() { "Cloning…" } else { "Clone project" }}</span>
             </button>

@@ -6,10 +6,9 @@ use beamshift_contracts::{ManagerSubagentDto, ManagerSubagentStatus};
 use leptos::prelude::*;
 
 use crate::harness_consent::HarnessConsentCtx;
-use crate::icons::{
-    IconAlertCircle, IconBot, IconChevronRight, IconCircleCheck, IconLoaderCircle, IconStop,
-};
+use crate::icons::{IconAlertCircle, IconBot, IconChevronRight, IconCircleCheck, IconStop};
 use crate::manager::tool_view::{ShimmerPace, running_spine_dot_node, spine_item_class};
+use crate::spinner::Spinner;
 
 use super::{
     SubagentSpineContext, find_subagent_by_id, format_subagent_model_badge,
@@ -220,7 +219,7 @@ pub(super) fn SubagentStopButton(
                 when=move || is_stopping.get()
                 fallback=|| view! { <IconStop class="!w-2.5 !h-2.5 fill-current" /> }
             >
-                <IconLoaderCircle class="!w-3 !h-3 motion-safe:animate-spin" />
+                <Spinner class="!w-3 !h-3" />
             </Show>
             <span>"Stop"</span>
         </button>

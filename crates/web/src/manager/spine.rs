@@ -17,8 +17,7 @@ use crate::attachment_blocks::{AttachmentBlockItem, AttachmentBlockList};
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconArrowRight, IconBell, IconCheck, IconChevronRight, IconClock, IconGitFork,
-    IconLayers, IconLoaderCircle, IconMessageSquare, IconPencil, IconPlay, IconRefreshCw,
-    IconShield, IconStop,
+    IconLayers, IconMessageSquare, IconPencil, IconPlay, IconRefreshCw, IconShield, IconStop,
 };
 use crate::manager::attachments::manager_conversation_attachments_base_url;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
@@ -38,6 +37,7 @@ use crate::manager::tool_view::{
     spine_item_class, working_spine_dot_node,
 };
 use crate::markdown::{MarkdownFileScope, render_markdown, render_markdown_prose};
+use crate::spinner::Spinner;
 use crate::styles::{BTN, BTN_PRIMARY, POP_SHEET};
 
 #[derive(Clone, Copy)]
@@ -485,7 +485,7 @@ fn TrailingFallbackRecoveryRow(
                             }
                         >
                             {if spinning {
-                                view! { <IconLoaderCircle class="!w-3 h-3 motion-safe:animate-spin flex-none" /> }.into_any()
+                                view! { <Spinner class="!w-3 !h-3 flex-none" /> }.into_any()
                             } else {
                                 view! { <IconPlay class="!w-3 h-3 flex-none" /> }.into_any()
                             }}
@@ -1338,7 +1338,7 @@ fn UserBubbleDisplay(
                                     }
                                 >
                                     {if spinning {
-                                        view! { <IconLoaderCircle class="!w-3 h-3 motion-safe:animate-spin flex-none" /> }.into_any()
+                                        view! { <Spinner class="!w-3 !h-3 flex-none" /> }.into_any()
                                     } else {
                                         view! { <IconPlay class="!w-3 h-3 flex-none" /> }.into_any()
                                     }}
@@ -1908,7 +1908,7 @@ fn RecoveryActionButtons(
                 }
             >
                 {if retry_spinning {
-                    view! { <IconLoaderCircle class="!w-3 h-3 motion-safe:animate-spin flex-none" /> }.into_any()
+                    view! { <Spinner class="!w-3 !h-3 flex-none" /> }.into_any()
                 } else {
                     view! { <IconRefreshCw class="!w-3 h-3 flex-none" /> }.into_any()
                 }}
@@ -1926,7 +1926,7 @@ fn RecoveryActionButtons(
                     }
                 >
                     {if resume_spinning {
-                        view! { <IconLoaderCircle class="!w-3 h-3 motion-safe:animate-spin flex-none" /> }.into_any()
+                        view! { <Spinner class="!w-3 !h-3 flex-none" /> }.into_any()
                     } else {
                         view! { <IconPlay class="!w-3 h-3 flex-none" /> }.into_any()
                     }}

@@ -2,9 +2,8 @@
 
 use leptos::prelude::*;
 
-use crate::icons::{
-    IconAlertCircle, IconBraces, IconClose, IconFile, IconFileText, IconLoaderCircle, IconUpload,
-};
+use crate::icons::{IconAlertCircle, IconBraces, IconClose, IconFile, IconFileText, IconUpload};
+use crate::spinner::Spinner;
 use crate::staged_attachments::{
     FileVisualKind, StagedAttachmentController, StagedAttachmentStatus, classify_file_kind,
     format_file_size,
@@ -233,7 +232,7 @@ fn ImageAttachmentCard(
                         let pct = status.uploaded_percent();
                         view! {
                             <div class="absolute inset-0 bg-canvas/60 backdrop-blur-[3px] flex flex-col items-center justify-center gap-1 px-2 pointer-events-none">
-                                <IconLoaderCircle class="!w-4 !h-4 animate-spin text-text-strong" />
+                                <Spinner class="!w-4 !h-4 text-text-strong" />
                                 <span class="text-[11px] font-semibold tabular-nums text-text-strong">
                                     {format!("{pct}%")}
                                 </span>
@@ -313,7 +312,7 @@ fn FileAttachmentCard(
                             view! { <IconAlertCircle class="!w-4 !h-4" /> }.into_any()
                         }
                         Some(StagedAttachmentStatus::Uploading { .. }) => {
-                            view! { <IconLoaderCircle class="!w-4 !h-4 animate-spin" /> }.into_any()
+                            view! { <Spinner class="!w-4 !h-4" /> }.into_any()
                         }
                         _ => render_file_kind_icon(visual_kind),
                     })

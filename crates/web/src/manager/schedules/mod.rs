@@ -13,7 +13,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api;
-use crate::icons::{IconClock, IconClose, IconLoaderCircle, IconPlus};
+use crate::icons::{IconClock, IconClose, IconPlus};
 use crate::manager::pickers::attach_window_escape;
 use crate::manager::railbar::focus_html_element;
 use crate::manager::schedules::card::{ScheduleCard, ScheduleCardActions, build_card_actions};
@@ -21,6 +21,7 @@ use crate::manager::schedules::form::CreateScheduleForm;
 use crate::manager::schedules::format::{
     ScheduleCounts, ScheduleScope, count_schedules, filter_schedules, resolve_scope,
 };
+use crate::spinner::Spinner;
 use crate::styles::{POP_SHEET, SEGMENT_GROUP, SEGMENT_OPTION};
 
 #[derive(Clone, Copy)]
@@ -352,7 +353,7 @@ fn SchedulesListView(
 
             <Show when=move || loading.get() && visible_schedules.with(Vec::is_empty)>
                 <div class="py-6 flex items-center justify-center gap-2 text-[12px] text-text-muted">
-                    <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" />
+                    <Spinner class="!w-3.5 !h-3.5" />
                     <span>"Loading schedules…"</span>
                 </div>
             </Show>

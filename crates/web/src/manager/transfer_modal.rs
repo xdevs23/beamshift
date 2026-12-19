@@ -18,8 +18,9 @@ use self::a11y::{attach_transfer_dialog_keydown, capture_active_html_element, fo
 use self::new_project::NewProjectSection;
 use self::selectors::{DestinationSelector, ExistingProjectList, ModeSelector};
 use self::submit::submit_transfer;
-use crate::icons::{IconClose, IconLoaderCircle};
+use crate::icons::IconClose;
 use crate::project_create_fields::ProjectCreateDraft;
+use crate::spinner::Spinner;
 use crate::styles::{BTN, BTN_PRIMARY, ICON_BTN};
 
 pub(super) use self::a11y::focus_manager_post_transfer;
@@ -388,7 +389,7 @@ fn TransferModalFooter(
                 }
             >
                 <Show when=move || st.submitting.get()>
-                    <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" />
+                    <Spinner class="!w-3.5 !h-3.5" />
                 </Show>
                 <span>{submit_label}</span>
             </button>

@@ -13,9 +13,10 @@ use web_sys::{Element, EventTarget, HtmlElement, KeyboardEvent};
 use crate::client_state::ManagerModelPrefs;
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::icons::{
-    IconCheck, IconChevronRight, IconClose, IconLayers, IconLoaderCircle, IconLock, IconPlus,
-    IconRefreshCw, IconSearch, IconStar,
+    IconCheck, IconChevronRight, IconClose, IconLayers, IconLock, IconPlus, IconRefreshCw,
+    IconSearch, IconStar,
 };
+use crate::spinner::Spinner;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RailFilter {
@@ -862,7 +863,7 @@ fn ModelPickerList(
                                         <NonFreeChip />
                                     </div>
                                     <div class="w-full px-3 py-2.5 rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)] flex items-center gap-2.5 text-[12.5px] text-text-muted">
-                                        <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin flex-none" />
+                                        <Spinner class="!w-3.5 !h-3.5 flex-none" />
                                         <span>"Discovering models…"</span>
                                     </div>
                                 </div>

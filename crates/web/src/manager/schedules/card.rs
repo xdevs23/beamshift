@@ -10,13 +10,14 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{self, ClientApiError};
 use crate::icons::{
-    IconAlertCircle, IconCircleCheck, IconCircleX, IconFolder, IconLoaderCircle, IconMessageSquare,
-    IconPause, IconPlay, IconTrash,
+    IconAlertCircle, IconCircleCheck, IconCircleX, IconFolder, IconMessageSquare, IconPause,
+    IconPlay, IconTrash,
 };
 use crate::manager::schedules::format::{
     format_fires, format_schedule_timestamp_utc, format_trigger, outcome_presentation,
     schedule_title, status_presentation, target_pill_label,
 };
+use crate::spinner::Spinner;
 
 #[derive(Clone, Copy)]
 pub(super) struct ScheduleCardActions {
@@ -364,7 +365,7 @@ fn CardControls(
                     role="status"
                     aria-label="Updating schedule"
                 >
-                    <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" />
+                    <Spinner class="!w-3.5 !h-3.5" />
                 </span>
             </Show>
             <Show when=move || can_toggle.get()>

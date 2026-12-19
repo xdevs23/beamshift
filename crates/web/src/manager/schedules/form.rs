@@ -9,7 +9,6 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api;
 use crate::harness_consent::HarnessConsentCtx;
-use crate::icons::IconLoaderCircle;
 use crate::manager::pickers::{effort_label, is_harness_locked_in_picker};
 use crate::manager::schedules::form_request::{
     FormActionKind, FormSignals, FormTriggerKind, build_create_request, derive_override_options,
@@ -18,6 +17,7 @@ use crate::manager::schedules::form_request::{
 use crate::manager::schedules::format::{
     IntervalUnit, format_schedule_timestamp_utc, parse_local_datetime_millis,
 };
+use crate::spinner::Spinner;
 use crate::styles::{BTN, BTN_PRIMARY, FIELD, SEGMENT_GROUP, SEGMENT_OPTION};
 
 #[component]
@@ -94,7 +94,7 @@ pub(super) fn CreateScheduleForm(
                     disabled=move || form.submitting.get()
                 >
                     <Show when=move || form.submitting.get()>
-                        <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" />
+                        <Spinner class="!w-3.5 !h-3.5" />
                     </Show>
                     <span>
                         {move || if form.submitting.get() { "Creating…" } else { "Create schedule" }}

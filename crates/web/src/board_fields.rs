@@ -5,6 +5,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::ClientApiError;
 use crate::icons::IconCheck;
+use crate::spinner::Spinner;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveFailure {
@@ -180,7 +181,7 @@ pub fn SaveIndicator(state: RwSignal<SaveState>) -> impl IntoView {
             {move || match state.get() {
                 SaveState::Idle | SaveState::Failed(_) => ().into_any(),
                 SaveState::Saving => view! {
-                    <span class="w-[11px] h-[11px] rounded-full border-[1.5px] border-border-strong border-t-text motion-safe:animate-spin" aria-hidden="true"></span>
+                    <Spinner class="!w-[11px] !h-[11px] text-text" />
                     <span>"Saving…"</span>
                 }
                 .into_any(),

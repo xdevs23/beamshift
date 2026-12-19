@@ -17,14 +17,15 @@ use crate::attachment_drop::DragDropState;
 use crate::client_state::ManagerModelPrefs;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
-    IconChevronDown, IconClose, IconLoaderCircle, IconMic, IconPaperclip, IconQuote,
-    IconSendHorizontal, IconSlidersHorizontal, IconStop,
+    IconChevronDown, IconClose, IconMic, IconPaperclip, IconQuote, IconSendHorizontal,
+    IconSlidersHorizontal, IconStop,
 };
 use crate::manager::dictate::{DictatePhase, ManagerDictation, format_elapsed};
 use crate::manager::pickers::{
     EffortMeter, EffortPickerPopover, ModelPickerPopover, custom_model_dto, effort_label,
     effort_short_label,
 };
+use crate::spinner::Spinner;
 use crate::staged_attachments::{
     StagedAttachmentController, attach_picked_files, handle_staged_drop, handle_staged_paste,
     send_block_reason,
@@ -540,7 +541,7 @@ fn DictationLiveBanner(dictation: ManagerDictation, draft_text: RwSignal<String>
                         let phase = dictation.phase.get();
                         match phase {
                             DictatePhase::Preparing | DictatePhase::Finishing => view! {
-                                <IconLoaderCircle class="!w-3 !h-3 animate-spin flex-none" />
+                                <Spinner class="!w-3 !h-3 flex-none" />
                                 <span>{dictation_phase_announcement(phase)}</span>
                             }
                             .into_any(),
@@ -890,7 +891,7 @@ fn DictateButton(
             {move || match dictation.phase.get() {
                 DictatePhase::Idle => view! { <IconMic class="!w-3.5 !h-3.5" /> }.into_any(),
                 DictatePhase::Preparing | DictatePhase::Finishing => {
-                    view! { <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" /> }.into_any()
+                    view! { <Spinner class="!w-3.5 !h-3.5" /> }.into_any()
                 }
                 DictatePhase::Listening => view! {
                     <span
@@ -1112,7 +1113,7 @@ fn ComposerRightBar(
                         when=move || sending.get()
                         fallback=|| view! { <IconSendHorizontal class="!w-3.5 !h-3.5" /> }
                     >
-                        <IconLoaderCircle class="!w-3.5 !h-3.5 animate-spin" />
+                        <Spinner class="!w-3.5 !h-3.5" />
                     </Show>
                 </button>
             </Show>

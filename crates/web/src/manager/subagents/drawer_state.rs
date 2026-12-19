@@ -27,6 +27,7 @@ pub struct SubagentDrawerCtx {
     pub stopping_ids: RwSignal<HashSet<i64>>,
     pub on_stop: Callback<i64>,
     pub on_open_task: Callback<i64>,
+    pub show_toast: Callback<(String, bool)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,6 +347,7 @@ pub(super) fn derive_drawer_view_state(ctx: SubagentDrawerCtx) -> DrawerViewStat
             branch_into_draft: noop_branch,
             recover_turn: noop_recover,
             open_task: ctx.on_open_task,
+            show_toast: ctx.show_toast,
         },
     }
 }

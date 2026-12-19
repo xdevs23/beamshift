@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use leptos::prelude::*;
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
@@ -13,7 +13,7 @@ use crate::links::LinkTarget;
 use crate::manager::COPY_FEEDBACK_MS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum MdNode {
+pub(crate) enum MdNode {
     Heading {
         level: u8,
         children: Vec<MdNode>,
@@ -150,12 +150,25 @@ pub fn safe_project_file_href(raw: &str, project_id: &str, project_root: &str) -
 }
 
 fn parse_markdown(input: &str, project_id: &str, project_root: &str) -> Vec<MdNode> {
+    parse_markdown_nodes(input, |link_type, raw| {
+        if link_type == LinkType::Email {
+            None
+        } else {
+            resolve_safe_href(raw, project_id, project_root)
+        }
+    })
+}
+
+pub(crate) fn parse_markdown_nodes<F>(input: &str, resolve_href: F) -> Vec<MdNode>
+where
+    F: Fn(LinkType, &str) -> Option<String>,
+{
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES;
     let parser = Parser::new_ext(input, options);
     let mut stack = vec![OpenFrame::Root(Vec::new())];
 
     for event in parser {
-        apply_event(&mut stack, event, project_id, project_root);
+        apply_event(&mut stack, event, &resolve_href);
     }
 
     while stack.len() > 1 {
@@ -169,10 +182,13 @@ fn parse_markdown(input: &str, project_id: &str, project_root: &str) -> Vec<MdNo
     }
 }
 
-fn apply_event(stack: &mut Vec<OpenFrame>, event: Event<'_>, project_id: &str, project_root: &str) {
+fn apply_event<F>(stack: &mut Vec<OpenFrame>, event: Event<'_>, resolve_href: &F)
+where
+    F: Fn(LinkType, &str) -> Option<String>,
+{
     match event {
         Event::Start(tag) => {
-            if let Some(frame) = open_tag(tag, project_id, project_root) {
+            if let Some(frame) = open_tag(tag, resolve_href) {
                 stack.push(frame);
             }
         }
@@ -196,7 +212,10 @@ fn apply_event(stack: &mut Vec<OpenFrame>, event: Event<'_>, project_id: &str, p
     }
 }
 
-fn open_tag(tag: Tag<'_>, project_id: &str, project_root: &str) -> Option<OpenFrame> {
+fn open_tag<F>(tag: Tag<'_>, resolve_href: &F) -> Option<OpenFrame>
+where
+    F: Fn(LinkType, &str) -> Option<String>,
+{
     match tag {
         Tag::Heading { level, .. } => Some(OpenFrame::Heading {
             level: heading_level_u8(level),
@@ -231,8 +250,12 @@ fn open_tag(tag: Tag<'_>, project_id: &str, project_root: &str) -> Option<OpenFr
         Tag::Strong => Some(OpenFrame::Strong(Vec::new())),
         Tag::Emphasis => Some(OpenFrame::Emphasis(Vec::new())),
         Tag::Strikethrough => Some(OpenFrame::Strikethrough(Vec::new())),
-        Tag::Link { dest_url, .. } => Some(OpenFrame::Link {
-            href: resolve_safe_href(dest_url.as_ref(), project_id, project_root),
+        Tag::Link {
+            link_type,
+            dest_url,
+            ..
+        } => Some(OpenFrame::Link {
+            href: resolve_href(link_type, dest_url.as_ref()),
             children: Vec::new(),
         }),
         _ => None,

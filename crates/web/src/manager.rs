@@ -10,6 +10,7 @@ mod new_chat;
 mod owning_vm;
 mod pickers;
 mod railbar;
+mod rich_copy;
 mod schedules;
 mod spine;
 mod subagents;
@@ -690,6 +691,7 @@ pub fn ManagerChatView(
         stopping_ids: ctx.stopping_subagent_ids,
         on_stop: on_stop_subagent,
         on_open_task: spine_callbacks.open_task,
+        show_toast: ctx.show_toast,
     };
     let on_withdraw_queued =
         build_withdraw_callback(ctx.thread, ctx.set_local_refresh, ctx.show_toast);
@@ -2271,6 +2273,7 @@ impl ActionCtx {
             branch_into_draft,
             recover_turn: self.build_recover_turn_callback(),
             open_task,
+            show_toast: self.show_toast,
         }
     }
 

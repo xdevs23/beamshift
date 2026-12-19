@@ -2,6 +2,7 @@
 
 mod optional_navigator;
 mod reply;
+mod rich_write;
 mod saved_focus;
 mod stream_write;
 mod text_read;
@@ -21,6 +22,7 @@ use reply::{
     RendezvousEndpoint, delete_staged_clipboard, fire_delete_staged_clipboard, post_blob_stream,
     post_error_status, post_reply_status, post_staged_blob,
 };
+pub use rich_write::{RichClipboardWriteOutcome, start_clipboard_html_write};
 use stream_write::{serve_clear, serve_write};
 pub use text_read::{ClipboardReadError, start_clipboard_text_read};
 pub use text_write::{

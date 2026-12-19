@@ -46,6 +46,7 @@ mod icons;
 mod links;
 mod manager;
 mod markdown;
+mod markdown_html;
 mod mobile_keys;
 mod project_create_fields;
 mod project_display;

@@ -406,7 +406,7 @@ pub(crate) fn span_end_col(span: &TermSpan) -> u16 {
     span.col.saturating_add(cells)
 }
 
-fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
     let head = input.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
         .then(|| &input[prefix.len()..])

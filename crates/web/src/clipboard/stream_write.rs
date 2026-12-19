@@ -185,20 +185,21 @@ async fn read_body(body: Result<Promise, JsValue>) -> Result<JsValue, ServeWrite
         .map_err(ServeWriteError::BodyNotRead)
 }
 
-pub(super) fn start_clipboard_item_write(
+pub(super) fn start_clipboard_entries_write(
     window: &Window,
-    mime: &str,
-    value: &JsValue,
+    entries: &[(&str, &JsValue)],
 ) -> Result<Promise, BlobWriteError> {
     let ctor = Reflect::get(window, &JsValue::from_str("ClipboardItem"))
         .ok()
         .and_then(|val| val.dyn_into::<Function>().ok())
         .ok_or(BlobWriteError::ClipboardItemUnavailable)?;
     let entry_map = Object::new();
-    if !Reflect::set(&entry_map, &JsValue::from_str(mime), value)
-        .map_err(BlobWriteError::ItemNotBuilt)?
-    {
-        return Err(BlobWriteError::ItemEntryRefused);
+    for (mime, value) in entries {
+        if !Reflect::set(&entry_map, &JsValue::from_str(mime), value)
+            .map_err(BlobWriteError::ItemNotBuilt)?
+        {
+            return Err(BlobWriteError::ItemEntryRefused);
+        }
     }
     let ctor_args = Array::of1(&entry_map);
     let item = Reflect::construct(&ctor, &ctor_args).map_err(BlobWriteError::ItemNotBuilt)?;
@@ -215,6 +216,14 @@ pub(super) fn start_clipboard_item_write(
         .map_err(BlobWriteError::WriteNotCalled)?
         .dyn_into::<Promise>()
         .map_err(|_| BlobWriteError::WriteNotPromise)
+}
+
+pub(super) fn start_clipboard_item_write(
+    window: &Window,
+    mime: &str,
+    value: &JsValue,
+) -> Result<Promise, BlobWriteError> {
+    start_clipboard_entries_write(window, &[(mime, value)])
 }
 
 async fn write_blob_via_api(

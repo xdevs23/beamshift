@@ -11,20 +11,16 @@ use beamshift_contracts::{
 };
 use leptos::html::Textarea;
 use leptos::prelude::*;
-use wasm_bindgen::JsCast;
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
+use super::rich_copy::RichCopyButton;
 use crate::attachment_blocks::{AttachmentBlockItem, AttachmentBlockList};
-use crate::clipboard::write_text_to_clipboard;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconArrowRight, IconBell, IconBrain, IconCheck, IconChevronRight, IconClock,
-    IconCopy, IconGitFork, IconLayers, IconLoaderCircle, IconMessageSquare, IconPencil, IconPlay,
+    IconGitFork, IconLayers, IconLoaderCircle, IconMessageSquare, IconPencil, IconPlay,
     IconRefreshCw, IconShield, IconStop,
 };
-use crate::manager::COPY_FEEDBACK_MS;
 use crate::manager::attachments::manager_conversation_attachments_base_url;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
 use crate::manager::exploration::ExplorationGroupRow;
@@ -45,7 +41,6 @@ pub struct SpineUiState {
     pub expanded: RwSignal<HashSet<ExpandKey>>,
     pub editing: RwSignal<Option<(i64, String)>>,
     pub fork_menu_block: RwSignal<Option<i64>>,
-    pub copied_turn: RwSignal<Option<String>>,
 }
 
 impl SpineUiState {
@@ -54,7 +49,6 @@ impl SpineUiState {
             expanded: RwSignal::new(HashSet::new()),
             editing: RwSignal::new(None),
             fork_menu_block: RwSignal::new(None),
-            copied_turn: RwSignal::new(None),
         }
     }
 
@@ -62,7 +56,6 @@ impl SpineUiState {
         self.expanded.set(HashSet::new());
         self.editing.set(None);
         self.fork_menu_block.set(None);
-        self.copied_turn.set(None);
     }
 }
 
@@ -96,6 +89,7 @@ pub struct SpineCallbacks {
     pub branch_into_draft: Callback<BranchIntoDraftRequest>,
     pub recover_turn: Callback<(i64, RecoverManagerTurnMode)>,
     pub open_task: Callback<i64>,
+    pub show_toast: Callback<(String, bool)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -693,12 +687,11 @@ fn KeyedTurnSlot(
                 }
                 .into_any(),
                 TurnItem::Assistant {
-                    key,
                     segments,
                     copy_text,
+                    ..
                 } => view! {
                     <AssistantTurnItem
-                        turn_key=key
                         segments=segments
                         copy_text=copy_text
                         show_working=show_inline_working
@@ -709,6 +702,7 @@ fn KeyedTurnSlot(
                         ui=ui
                         recovery_ctx=recovery_ctx
                         on_open_task=callbacks.open_task
+                        show_toast=callbacks.show_toast
                         subagents=subagents
                     />
                 }
@@ -1597,7 +1591,6 @@ fn UserInlineEditor(
 
 #[component]
 fn AssistantTurnItem(
-    turn_key: String,
     segments: Vec<AssistantSegment>,
     copy_text: String,
     show_working: Memo<bool>,
@@ -1608,48 +1601,10 @@ fn AssistantTurnItem(
     ui: SpineUiState,
     recovery_ctx: SpineRecoveryCtx,
     on_open_task: Callback<i64>,
+    show_toast: Callback<(String, bool)>,
     subagents: Option<SubagentSpineContext>,
 ) -> impl IntoView {
     let has_copy = !copy_text.trim().is_empty();
-    let copy_payload = StoredValue::new(copy_text);
-    let key_store = StoredValue::new(turn_key);
-    let is_copied = Memo::new(move |_| {
-        key_store.with_value(|k| {
-            ui.copied_turn
-                .with(|cur| cur.as_deref() == Some(k.as_str()))
-        })
-    });
-
-    let on_copy = move |_| {
-        let text = copy_payload.get_value();
-        let my_key = key_store.get_value();
-        spawn_local(async move {
-            let Some(window) = web_sys::window() else {
-                return;
-            };
-            match write_text_to_clipboard(&window, &text).await {
-                Ok(()) => {
-                    if ui.copied_turn.try_get_untracked().is_some() {
-                        ui.copied_turn.set(Some(my_key.clone()));
-                    }
-                    let reset = Closure::once_into_js(move || {
-                        if ui.copied_turn.try_get_untracked().flatten().as_deref()
-                            == Some(my_key.as_str())
-                        {
-                            ui.copied_turn.set(None);
-                        }
-                    });
-                    if let Err(err) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                        reset.unchecked_ref(),
-                        COPY_FEEDBACK_MS,
-                    ) {
-                        web_sys::console::warn_2(&"copy reset timer failed".into(), &err);
-                    }
-                }
-                Err(err) => err.report(),
-            }
-        });
-    };
 
     let pid = project_id.get_untracked();
     let root = project_root.get_untracked();
@@ -1660,26 +1615,11 @@ fn AssistantTurnItem(
         <div class="group relative min-w-0">
             {has_copy.then(|| {
                 view! {
-                    <button
-                        type="button"
-                        aria-label="Copy reply"
-                        title="Copy reply"
-                        class=move || {
-                            if is_copied.get() {
-                                "absolute top-0.5 right-0 z-[2] w-7 h-7 rounded-[8px] grid place-items-center text-live bg-hover opacity-100 cursor-pointer transition-all"
-                            } else {
-                                "absolute top-0.5 right-0 z-[2] w-7 h-7 rounded-[8px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong opacity-0 group-hover:opacity-100 focus-visible:opacity-100 max-md:opacity-80 cursor-pointer transition-all"
-                            }
-                        }
-                        on:click=on_copy
-                    >
-                        <Show
-                            when=move || is_copied.get()
-                            fallback=|| view! { <IconCopy class="!w-3.5 !h-3.5" /> }
-                        >
-                            <IconCheck class="!w-3.5 !h-3.5" />
-                        </Show>
-                    </button>
+                    <RichCopyButton
+                        markdown=copy_text
+                        show_toast=show_toast
+                        class="absolute top-0.5 right-0 z-[2]"
+                    />
                 }
             })}
 

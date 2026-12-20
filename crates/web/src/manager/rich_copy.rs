@@ -215,16 +215,11 @@ fn trigger_copy(state: CopyFeedbackState, format: CopyFormat, text: String) {
     state.copy_with_format(&window, format, text);
 }
 
-fn copy_button_class(copied: bool, placement_class: &'static str) -> String {
-    let base = if copied {
+const fn copy_button_class(copied: bool) -> &'static str {
+    if copied {
         "h-7 px-2 rounded-[8px] inline-flex items-center gap-1.5 text-[11.5px] font-medium whitespace-nowrap text-live bg-surface shadow-[inset_0_0_0_1px_var(--border-strong)] opacity-100 cursor-pointer transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
     } else {
         "w-7 h-7 rounded-[8px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-85 max-md:opacity-85 cursor-pointer transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-    };
-    if placement_class.is_empty() {
-        base.to_owned()
-    } else {
-        format!("{placement_class} {base}")
     }
 }
 
@@ -232,7 +227,6 @@ fn copy_button_class(copied: bool, placement_class: &'static str) -> String {
 pub(super) fn RichCopyButton(
     markdown: String,
     show_toast: Callback<(String, bool)>,
-    #[prop(optional)] class: &'static str,
 ) -> impl IntoView {
     let markdown_store = StoredValue::new(markdown);
     let copied_format = RwSignal::new(Option::<CopyFormat>::None);
@@ -276,7 +270,7 @@ pub(super) fn RichCopyButton(
                 type="button"
                 aria-label=COPY_BUTTON_ARIA_LABEL
                 title=COPY_ACTION_HINT
-                class=move || copy_button_class(copied_format.get().is_some(), class)
+                class=move || copy_button_class(copied_format.get().is_some())
                 on:click=on_click
                 on:keydown=on_keydown
             >

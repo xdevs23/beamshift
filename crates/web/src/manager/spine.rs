@@ -417,7 +417,7 @@ pub fn ManagerThreadView(
             {subagents.map(|sub_ctx| {
                 view! {
                     <Show when=move || !unlinked_active.with(Vec::is_empty)>
-                        <div class="pr-8 max-md:pr-7 flex flex-col gap-2 min-w-0">
+                        <div class="flex flex-col gap-2 min-w-0">
                             <span class="text-[11.5px] font-medium text-text-muted px-0.5">
                                 "Active subagents"
                             </span>
@@ -442,7 +442,7 @@ pub fn ManagerThreadView(
                 }
             })}
             <Show when=move || show_standalone_working.get()>
-                <div class="pr-8 max-md:pr-7 min-w-0">
+                <div class="min-w-0">
                     <WorkingSpineRow
                         run_status=run_status
                         background_work_label=background_work_label
@@ -1584,61 +1584,59 @@ fn AssistantTurnItem(
     let ends_with_spine = matches!(segments.last(), Some(AssistantSegment::Spine(_)));
 
     view! {
-        <div class="group relative min-w-0">
+        <div class="group min-w-0 flex flex-col gap-3">
+            {segments
+                .into_iter()
+                .enumerate()
+                .map(|(idx, segment)| {
+                    let is_last = idx + 1 == segment_count;
+                    match segment {
+                        AssistantSegment::Spine(nodes) => view! {
+                            <SpineRun
+                                nodes=nodes
+                                show_trailing_working=is_last.then_some(show_working)
+                                run_status=run_status
+                                background_work_label=background_work_label
+                                expanded=ui.expanded
+                                project_id=project_id
+                                project_root=project_root
+                                recovery_ctx=recovery_ctx
+                                on_open_task=on_open_task
+                                subagents=subagents
+                            />
+                        }
+                        .into_any(),
+                        AssistantSegment::Prose { content, streaming } => view! {
+                            <div class="min-w-0">
+                                {render_markdown_prose(
+                                    &content,
+                                    MarkdownFileScope::manager(&pid, &root),
+                                    streaming,
+                                )}
+                            </div>
+                        }
+                        .into_any(),
+                    }
+                })
+                .collect_view()}
+            <Show when=move || !ends_with_spine && show_working.get()>
+                <div class="flex flex-col gap-2 min-w-0">
+                    <WorkingSpineRow
+                        run_status=run_status
+                        background_work_label=background_work_label
+                    />
+                </div>
+            </Show>
             {has_copy.then(|| {
                 view! {
-                    <RichCopyButton
-                        markdown=copy_text
-                        show_toast=show_toast
-                        class="absolute top-0.5 right-0 z-[2]"
-                    />
-                }
-            })}
-
-            <div class="flex flex-col gap-3 min-w-0">
-                {segments
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, segment)| {
-                        let is_last = idx + 1 == segment_count;
-                        match segment {
-                            AssistantSegment::Spine(nodes) => view! {
-                                <SpineRun
-                                    nodes=nodes
-                                    show_trailing_working=is_last.then_some(show_working)
-                                    run_status=run_status
-                                    background_work_label=background_work_label
-                                    expanded=ui.expanded
-                                    project_id=project_id
-                                    project_root=project_root
-                                    recovery_ctx=recovery_ctx
-                                    on_open_task=on_open_task
-                                    subagents=subagents
-                                />
-                            }
-                            .into_any(),
-                            AssistantSegment::Prose { content, streaming } => view! {
-                                <div class="pr-8 max-md:pr-7 min-w-0">
-                                    {render_markdown_prose(
-                                        &content,
-                                        MarkdownFileScope::manager(&pid, &root),
-                                        streaming,
-                                    )}
-                                </div>
-                            }
-                            .into_any(),
-                        }
-                    })
-                    .collect_view()}
-                <Show when=move || !ends_with_spine && show_working.get()>
-                    <div class="flex flex-col gap-2 min-w-0 pr-8 max-md:pr-7">
-                        <WorkingSpineRow
-                            run_status=run_status
-                            background_work_label=background_work_label
+                    <div class="flex items-center -mt-1.5">
+                        <RichCopyButton
+                            markdown=copy_text
+                            show_toast=show_toast
                         />
                     </div>
-                </Show>
-            </div>
+                }
+            })}
         </div>
     }
 }
@@ -1658,7 +1656,7 @@ fn SpineRun(
 ) -> impl IntoView {
     let total = nodes.len();
     view! {
-        <div class="flex flex-col gap-2 min-w-0 pr-8 max-md:pr-7">
+        <div class="flex flex-col gap-2 min-w-0">
             {nodes
                 .into_iter()
                 .enumerate()

@@ -537,3 +537,42 @@ fn safe_project_file_href_validates_roots_locations_and_rejects_escapes() {
     assert_eq!(safe_project_file_href("javascript:alert(1)", scope), None);
     assert_eq!(safe_project_file_href("12:30", scope), None);
 }
+
+#[test]
+fn board_notification_scope_links_draft_content_without_linking_bare_draft_filenames() {
+    let nodes = parse_markdown(
+        "Draft #39 ([`spinner-polish-railbar-draft-r1.html`](/api/drafts/39/content)) and bare `rim-shine-notifications-draft-r1.html`",
+        MarkdownFileScope::none(),
+    );
+    assert_eq!(
+        nodes,
+        vec![MdNode::Paragraph(vec![
+            text("Draft #39 ("),
+            link_code(
+                "/api/drafts/39/content",
+                "spinner-polish-railbar-draft-r1.html"
+            ),
+            text(") and bare "),
+            code("rim-shine-notifications-draft-r1.html"),
+        ])]
+    );
+
+    let bad = parse_markdown(
+        "[bad](/api/drafts/../content) [alpha](/api/drafts/abc/content)",
+        MarkdownFileScope::none(),
+    );
+    assert_eq!(
+        bad,
+        vec![MdNode::Paragraph(vec![
+            MdNode::Link {
+                href: None,
+                children: vec![text("bad")],
+            },
+            text(" "),
+            MdNode::Link {
+                href: None,
+                children: vec![text("alpha")],
+            },
+        ])]
+    );
+}

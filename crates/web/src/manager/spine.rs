@@ -751,9 +751,6 @@ fn KeyedTurnSlot(
                         event_count=event_count
                         markdown=markdown
                         delivered_at=delivered_at
-                        project_id=project_id
-                        project_root=project_root
-                        worktree_id=worktree_id
                     />
                 }
                 .into_any(),
@@ -982,9 +979,6 @@ fn BoardNotificationDivider(
     event_count: u32,
     markdown: String,
     delivered_at: i64,
-    project_id: Memo<String>,
-    project_root: Memo<String>,
-    worktree_id: Memo<Option<String>>,
 ) -> impl IntoView {
     let change_label = if event_count == 1 {
         String::from("1 change")
@@ -1034,18 +1028,13 @@ fn BoardNotificationDivider(
             </div>
             {has_body.then(|| view! {
                 <div class="w-full max-w-[640px] px-3.5 py-2.5 rounded-[12px] bg-well/65 border-l-2 border-info shadow-[inset_0_0_0_1px_var(--border)]">
-                    {move || {
-                        let pid = project_id.get();
-                        let root = project_root.get();
-                        let wt_id = worktree_id.get();
-                        body.with_value(|raw| {
-                            render_markdown(
-                                raw,
-                                MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
-                                "text-[13px] leading-[1.55] text-text gap-1.5 [&_p]:leading-[1.55]",
-                            )
-                        })
-                    }}
+                    {body.with_value(|raw| {
+                        render_markdown(
+                            raw,
+                            MarkdownFileScope::none(),
+                            "text-[13px] leading-[1.55] text-text gap-1.5 [&_p]:leading-[1.55]",
+                        )
+                    })}
                 </div>
             })}
         </div>

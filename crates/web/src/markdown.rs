@@ -29,6 +29,16 @@ pub struct MarkdownFileScope<'a> {
 
 impl<'a> MarkdownFileScope<'a> {
     #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            project_id: "",
+            project_root: "",
+            worktree_id: None,
+            allow_vm_mount: false,
+        }
+    }
+
+    #[must_use]
     pub const fn project(project_id: &'a str, project_root: &'a str) -> Self {
         Self {
             project_id,
@@ -677,9 +687,22 @@ fn FencedCodeBlock(language: String, code: String) -> impl IntoView {
     }
 }
 
+fn safe_draft_content_href(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix("/api/drafts/")?;
+    let id = rest.strip_suffix("/content")?;
+    if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) {
+        Some(raw.to_owned())
+    } else {
+        None
+    }
+}
+
 fn resolve_safe_href(raw: &str, scope: MarkdownFileScope<'_>) -> Option<String> {
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return None;
+    }
+    if let Some(draft_href) = safe_draft_content_href(raw) {
+        return Some(draft_href);
     }
     if let Some(target) = LinkTarget::parse_uri(raw) {
         return match target {

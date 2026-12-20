@@ -40,12 +40,13 @@ fn format_pending_draft_rejection_markdown(rejection: &PendingDraftRejection) ->
     let draft = &rejection.draft;
     let actor = BoardEventActor::user();
     let mut out = format!(
-        "- [#{}] Draft #{} \"{}\" on {} (`{}`) was rejected (by {}):",
+        "- [#{}] Draft #{} \"{}\" on {} ([`{}`](/api/drafts/{}/content)) was rejected (by {}):",
         rejection.event_seq,
         draft.id,
         draft.title,
         draft.target.display_key(),
         draft.file_path,
+        draft.id,
         actor.label,
     );
     for line in draft.feedback.lines() {

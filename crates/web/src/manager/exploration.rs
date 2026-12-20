@@ -185,26 +185,16 @@ fn ChainRow(
     let key = StoredValue::new(ExpandKey::Chain(id));
     let any_running = running_pace.is_some();
     let has_chips = !header.chips.is_empty();
-    let has_live_target = header.live_target.is_some();
     let stored_items = StoredValue::new(display_items);
 
-    let title_tooltip = header.title.clone();
-    let title_cls = if let Some(pace) = running_pace {
-        let flex_cls = if has_live_target {
-            "flex-[0_1_auto]"
-        } else {
-            "flex-1"
-        };
+    let title_tooltip = header.title;
+    let clause_text_cls = if let Some(pace) = running_pace {
         format!(
-            "text-[13px] font-medium tabular-nums min-w-0 truncate {flex_cls} {}",
+            "text-[13px] font-medium tabular-nums min-w-0 truncate {}",
             pace.text_class()
         )
-    } else if has_chips {
-        String::from(
-            "text-[13px] font-medium text-text tabular-nums min-w-0 truncate flex-[0_1_auto]",
-        )
     } else {
-        String::from("text-[13px] font-medium text-text tabular-nums min-w-0 flex-1 truncate")
+        String::from("text-[13px] font-medium text-text tabular-nums min-w-0 truncate")
     };
 
     view! {
@@ -217,28 +207,49 @@ fn ChainRow(
                     aria-expanded=move || {
                         aria_expanded_str(key.with_value(|k| is_expanded(expanded, k)))
                     }
-                    class="w-full min-h-[34px] px-2 pl-1.5 py-1 rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
+                    class="w-full min-h-[34px] px-2 pl-1.5 py-[7px] rounded-[9px] flex items-start gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
                     on:click=move |_| key.with_value(|k| toggle_expand(expanded, k))
                 >
-                    <span class=title_cls title=title_tooltip>
-                        {header.title}
-                    </span>
-                    {header.live_target.map(|target| {
-                        let target_tooltip = target.clone();
-                        view! {
-                            <span
-                                class="font-mono text-[12px] text-text-muted truncate flex-1 min-w-0"
-                                title=target_tooltip
-                            >
-                                {target}
+                    <span class="flex-1 min-w-0 flex flex-wrap items-center gap-x-2 gap-y-1 leading-[20px]">
+                        <span class="flex-[0_1_auto] min-w-0 max-w-full overflow-hidden" title=title_tooltip>
+                            <span class="flex flex-wrap items-center -ml-3 gap-y-0.5 leading-[20px]">
+                                {header
+                                    .clauses
+                                    .into_iter()
+                                    .map(|clause| {
+                                        let text_cls = clause_text_cls.clone();
+                                        view! {
+                                            <span class="inline-flex items-center max-w-full whitespace-nowrap">
+                                                <span
+                                                    class="w-3 text-center text-[13px] text-text-muted/70 select-none flex-none"
+                                                    aria-hidden="true"
+                                                >
+                                                    "·"
+                                                </span>
+                                                <span class=text_cls>{clause}</span>
+                                            </span>
+                                        }
+                                    })
+                                    .collect_view()}
                             </span>
-                        }
-                    })}
-                    {has_chips.then(|| render_preview_chips(header.chips, header.overflow_count))}
+                        </span>
+                        {header.live_target.map(|target| {
+                            let target_tooltip = target.clone();
+                            view! {
+                                <span
+                                    class="font-mono text-[12px] text-text-muted truncate flex-[1_1_14rem] min-w-0 max-w-full"
+                                    title=target_tooltip
+                                >
+                                    {target}
+                                </span>
+                            }
+                        })}
+                        {has_chips.then(|| render_preview_chips(header.chips, header.overflow_count))}
+                    </span>
                     <span class=move || {
                         let base =
                             rotating_chevron_class(key.with_value(|k| is_expanded(expanded, k)));
-                        format!("ml-auto {base}")
+                        format!("mt-[4px] {base}")
                     }>
                         <IconChevronRight class="!w-3 !h-3" />
                     </span>
@@ -277,7 +288,7 @@ fn ChainRow(
 
 fn render_preview_chips(chips: Vec<String>, overflow: usize) -> impl IntoView {
     view! {
-        <span class="flex items-center gap-1.5 flex-1 min-w-0 overflow-hidden">
+        <span class="flex flex-wrap items-center gap-1.5 flex-[1_1_12rem] min-w-0">
             {chips
                 .into_iter()
                 .map(|chip| {

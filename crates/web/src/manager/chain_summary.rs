@@ -101,9 +101,39 @@ pub(super) enum ChainIconKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ChainHeader {
     pub title: String,
+    pub clauses: Vec<String>,
     pub live_target: Option<String>,
     pub chips: Vec<String>,
     pub overflow_count: usize,
+}
+
+impl ChainHeader {
+    fn single(title: String, live_target: Option<String>) -> Self {
+        let clauses = vec![title.clone()];
+        Self {
+            title,
+            clauses,
+            live_target,
+            chips: Vec::new(),
+            overflow_count: 0,
+        }
+    }
+
+    fn from_clauses(
+        clauses: Vec<String>,
+        live_target: Option<String>,
+        chips: Vec<String>,
+        overflow_count: usize,
+    ) -> Self {
+        let title = clauses.join(" · ");
+        Self {
+            title,
+            clauses,
+            live_target,
+            chips,
+            overflow_count,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -435,14 +465,20 @@ fn push_counted_action(
             "{done_verb} {}",
             plural(finished, singular, plural_word)
         )),
-        (finished, active) => clauses.push(format!(
-            "{done_verb} {} · {running_verb} {active}",
-            plural(finished, singular, plural_word)
-        )),
+        (finished, active) => {
+            clauses.push(format!(
+                "{done_verb} {}",
+                plural(finished, singular, plural_word)
+            ));
+            clauses.push(format!("{running_verb} {active}"));
+        }
     }
 }
 
-fn format_chain_title(tools: &[&CollapsibleTool], thinking_steps: &[&ThinkingStep]) -> String {
+fn format_chain_clauses(
+    tools: &[&CollapsibleTool],
+    thinking_steps: &[&ThinkingStep],
+) -> Vec<String> {
     let counts = ToolChainCounts::from_tools(tools);
     let mut clauses = Vec::new();
     let files_total = counts.file_reads.total();
@@ -493,9 +529,13 @@ fn format_chain_title(tools: &[&CollapsibleTool], thinking_steps: &[&ThinkingSte
         (0, active) => clauses.push(format!("Running {active} board checks")),
         (1, 0) => clauses.push(String::from("Checked board")),
         (finished, 0) => clauses.push(format!("Ran {finished} board checks")),
-        (1, active) => clauses.push(format!("Checked board · Checking {active}")),
+        (1, active) => {
+            clauses.push(String::from("Checked board"));
+            clauses.push(format!("Checking {active}"));
+        }
         (finished, active) => {
-            clauses.push(format!("Ran {finished} board checks · Checking {active}"));
+            clauses.push(format!("Ran {finished} board checks"));
+            clauses.push(format!("Checking {active}"));
         }
     }
     match (counts.web_lookups.done, counts.web_lookups.running) {
@@ -504,9 +544,13 @@ fn format_chain_title(tools: &[&CollapsibleTool], thinking_steps: &[&ThinkingSte
         (0, active) => clauses.push(format!("Running {active} web searches")),
         (1, 0) => clauses.push(String::from("Searched web")),
         (finished, 0) => clauses.push(format!("Ran {finished} web searches")),
-        (1, active) => clauses.push(format!("Searched web · Searching {active}")),
+        (1, active) => {
+            clauses.push(String::from("Searched web"));
+            clauses.push(format!("Searching {active}"));
+        }
         (finished, active) => {
-            clauses.push(format!("Ran {finished} web searches · Searching {active}"));
+            clauses.push(format!("Ran {finished} web searches"));
+            clauses.push(format!("Searching {active}"));
         }
     }
     if !counts.schema_tools.is_empty() {
@@ -525,15 +569,15 @@ fn format_chain_title(tools: &[&CollapsibleTool], thinking_steps: &[&ThinkingSte
         (finished, 0) => clauses.push(plural(finished, "thought", "thoughts")),
         (0, 1) => clauses.push(String::from("Thinking")),
         (0, active) => clauses.push(format!("Thinking ({active})")),
-        (finished, _) => clauses.push(format!(
-            "{} · Thinking",
-            plural(finished, "thought", "thoughts")
-        )),
+        (finished, _) => {
+            clauses.push(plural(finished, "thought", "thoughts"));
+            clauses.push(String::from("Thinking"));
+        }
     }
     if clauses.is_empty() {
-        String::from("Explored")
+        vec![String::from("Explored")]
     } else {
-        clauses.join(" · ")
+        clauses
     }
 }
 
@@ -610,29 +654,17 @@ fn build_chain_header_from_parts(
             } else {
                 tool_display_target(only)
             };
-            return ChainHeader {
-                title: String::from(running_header_title(only.kind)),
-                live_target,
-                chips: Vec::new(),
-                overflow_count: 0,
-            };
+            return ChainHeader::single(String::from(running_header_title(only.kind)), live_target);
         }
-        return ChainHeader {
-            title: single_tool_title(only),
-            live_target: None,
-            chips: Vec::new(),
-            overflow_count: 0,
-        };
+        return ChainHeader::single(single_tool_title(only), None);
     }
 
     if running_tool.is_some() || streaming_thought.is_some() {
         if all_schemas {
-            return ChainHeader {
-                title: SchemaToolsSummary::from_tools(tools.iter().copied()).batch_label(),
-                live_target: None,
-                chips: Vec::new(),
-                overflow_count: 0,
-            };
+            return ChainHeader::single(
+                SchemaToolsSummary::from_tools(tools.iter().copied()).batch_label(),
+                None,
+            );
         }
         let live_target = match (running_tool, streaming_thought) {
             (Some(tool), _) if tool.kind == CollapsibleToolKind::Schema => None,
@@ -640,31 +672,29 @@ fn build_chain_header_from_parts(
             (None, Some(thought)) => first_non_empty_line(&thought.content).map(str::to_owned),
             (None, None) => None,
         };
-        return ChainHeader {
-            title: format_chain_title(tools, thinking_steps),
+        return ChainHeader::from_clauses(
+            format_chain_clauses(tools, thinking_steps),
             live_target,
-            chips: Vec::new(),
-            overflow_count: 0,
-        };
+            Vec::new(),
+            0,
+        );
     }
 
     if all_schemas {
-        return ChainHeader {
-            title: SchemaToolsSummary::from_tools(tools.iter().copied())
+        return ChainHeader::single(
+            SchemaToolsSummary::from_tools(tools.iter().copied())
                 .finished_summary(SchemaSummaryScope::Standalone),
-            live_target: None,
-            chips: Vec::new(),
-            overflow_count: 0,
-        };
+            None,
+        );
     }
 
     let (chips, overflow_count) = collect_preview_chips(tools);
-    ChainHeader {
-        title: format_chain_title(tools, thinking_steps),
-        live_target: None,
+    ChainHeader::from_clauses(
+        format_chain_clauses(tools, thinking_steps),
+        None,
         chips,
         overflow_count,
-    }
+    )
 }
 
 #[must_use]
@@ -1454,11 +1484,76 @@ mod tests {
         ];
         let live_pres = build_activity_chain_presentation(live_items);
         assert_eq!(live_pres.header.title, "Ran 2 commands · Thinking");
+        assert_eq!(live_pres.header.clauses, vec!["Ran 2 commands", "Thinking"]);
         assert_eq!(
             live_pres.header.live_target.as_deref(),
             Some("Reviewing output")
         );
         assert_eq!(live_pres.running_pace, Some(ShimmerPace::Calm));
+
+        let crowded_items = vec![
+            QuietStep::Tool(done(20, CollapsibleToolKind::FileRead, "a.rs")),
+            QuietStep::Tool(done(21, CollapsibleToolKind::Command, "cmd1")),
+            QuietStep::Tool(collapsible(
+                22,
+                CollapsibleToolKind::Command,
+                "rg -i -l foo",
+                "rg -i -l foo",
+                ToolRunStatus::Running,
+            )),
+            QuietStep::Tool(done(23, CollapsibleToolKind::BoardRead, "overview")),
+            QuietStep::Tool(done(24, CollapsibleToolKind::BoardRead, "task")),
+            QuietStep::Tool(done(
+                25,
+                CollapsibleToolKind::Schema,
+                "beamshift/board_get_task.json",
+            )),
+            QuietStep::Thinking(ThinkingStep {
+                id: ThinkingStableId::TurnSlot {
+                    turn_anchor: 3,
+                    ordinal: 0,
+                },
+                content: String::from("Step one"),
+                streaming: false,
+                measured_duration_ms: None,
+            }),
+            QuietStep::Thinking(ThinkingStep {
+                id: ThinkingStableId::TurnSlot {
+                    turn_anchor: 3,
+                    ordinal: 1,
+                },
+                content: String::from("Step two"),
+                streaming: false,
+                measured_duration_ms: None,
+            }),
+        ];
+        let crowded_pres = build_activity_chain_presentation(crowded_items);
+        assert_eq!(
+            crowded_pres.header.clauses,
+            vec![
+                "Explored 1 file",
+                "Ran 1 command",
+                "Running 1",
+                "Ran 2 board checks",
+                "Loaded board tools",
+                "2 thoughts",
+            ]
+        );
+        assert!(
+            crowded_pres
+                .header
+                .clauses
+                .iter()
+                .all(|clause| !clause.contains(" · "))
+        );
+        assert_eq!(
+            crowded_pres.header.title,
+            "Explored 1 file · Ran 1 command · Running 1 · Ran 2 board checks · Loaded board tools · 2 thoughts"
+        );
+        assert_eq!(
+            crowded_pres.header.live_target.as_deref(),
+            Some("rg -i -l foo")
+        );
     }
 
     #[test]

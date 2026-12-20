@@ -6,11 +6,11 @@
         "ultra-vm": "ultra-vm"
       },
       "locked": {
-        "lastModified": 1797633943,
-        "narHash": "sha256-3fMSFJs5sunPrnDLGBJqBhzjaKXGyy7TuLQp24DgCEk=",
+        "lastModified": 1797796858,
+        "narHash": "sha256-gKbJBj/RAzm/SQHTr6KcmKpnSab403xF1CKythcRhXc=",
         "owner": "xdevs23",
         "repo": "agentic-vm",
-        "rev": "a51644edace8949a78e70b58ef15c08aa3e2901e",
+        "rev": "fa299b261db0bf6f2dc4d9192f3eca7a37b74b58",
         "type": "github"
       },
       "original": {
@@ -29,11 +29,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797465998,
-        "narHash": "sha256-Gw0OpjTWvNJLRVkrhQASuUq+Q98dO0O/uEQVpK9OLsU=",
+        "lastModified": 1797779086,
+        "narHash": "sha256-/NpPWGmFcNlk2GaFKgu5BEJvCXyptfVQlfZoYeQlhkU=",
         "owner": "xdevs23",
         "repo": "claude-code-10x",
-        "rev": "364ee1da4b6a890a710862c8b36799b3955cdfc2",
+        "rev": "800faa8332b8dd975b6a92ecc94f1c59d8ef7235",
         "type": "gitlab"
       },
       "original": {
@@ -305,11 +305,11 @@
         "voidport": "voidport"
       },
       "locked": {
-        "lastModified": 1797374364,
-        "narHash": "sha256-G8VbSacgR1jRhX33Y6mJ88od2/2C+d0YjD4r8MIQbDo=",
+        "lastModified": 1797779035,
+        "narHash": "sha256-t3SDVuutiwVYlPgA6uHUGFeVSBcPOhpyVFRnXHOBNLw=",
         "owner": "xdevs23",
         "repo": "ultra-vm",
-        "rev": "9179f0e03f093bc9aec33a0154c3c37789d594b5",
+        "rev": "8350855ec2d2f4a807f456c5b346f92703441030",
         "type": "github"
       },
       "original": {
@@ -327,16 +327,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1797370739,
-        "narHash": "sha256-W8kCO/L5gp+Vg04WZthJcFZ5f35/xdy5P9pZQ74J7gU=",
+        "lastModified": 1797774643,
+        "narHash": "sha256-yDD4YnaJ3TmkPDYhhhx7gtDFVmfVMPC98v/f7LaCsiU=",
         "owner": "xdevs23",
         "repo": "voidport",
-        "rev": "23d9cc3f053ceb50eb23276e938733d9818189ca",
+        "rev": "3ec4b8804eee869cb80395ee78630bf2f707e49e",
         "type": "github"
       },
       "original": {
         "owner": "xdevs23",
-        "ref": "v2.0.0-beta24",
+        "ref": "v2.0.0-beta25",
         "repo": "voidport",
         "type": "github"
       }
